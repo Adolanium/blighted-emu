@@ -575,6 +575,13 @@ pub struct WeaponRow {
     /// `BaseStaggerDamage`: the grit its hits take from a target whose grit is on, before the
     /// attack's `StaggerDmgModifier` ([`AttackRow::stagger`]); 0 for an empty cell.
     pub stagger_damage: f64,
+    /// the `DamageModifier` of the ammo it shoots with none in its slot (`DefaultArrow`,
+    /// `DefaultShot`), on each of its normal shots; 1 for a weapon that shoots no ammo item.
+    /// Observed (retail captures of build 25810808; no player there holds an ammo item): the
+    /// bow's row `BowAttack1` of 1.0 hits for 1.2, and a musket's crit adds 0.3 x 1.2. A
+    /// blunderbuss pellet of 0.19 hits for 0.205 and 0.239: 0.19 x 1.2, by 0.90 (the share the
+    /// same player's greatsword hits have there) and by 1.05 (that share and the crit's 0.15)
+    pub shot_damage: f64,
 }
 
 /// How a weapon with `CanBlockRanged` blocks a projectile (build 25810808: shields 0 and 1,
@@ -587,6 +594,22 @@ pub struct RangedBlock {
     /// `RangedBlockStaminaDamageScaling`: the share of the block's stamina the hit takes
     /// (Inferred: 1 without the cell).
     pub stamina_scale: f64,
+}
+
+/// the ammo item of an `AmmoType` that needs no item in the slot: this, then the type
+const DEFAULT_AMMO: &str = "Default";
+
+/// the factor of the default ammo of `ammo_type` among `ammo_damage` (each ammo item's
+/// `DamageModifier`)
+fn default_ammo_damage(ammo_damage: &[(String, f64)], ammo_type: Option<&str>) -> f64 {
+    ammo_type
+        .map(|kind| format!("{DEFAULT_AMMO}{kind}"))
+        .and_then(|ammo| {
+            ammo_damage
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&ammo))
+        })
+        .map_or(PLAIN_MOD, |(_, factor)| *factor)
 }
 
 /// The health share of a ranged block without `RangedBlockHealthDamageScaling`.
@@ -998,6 +1021,8 @@ pub struct CombatSource {
     pub gathering_types: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `AmmoType`) of the weapons that shoot.
     pub ammo_types: Vec<(String, String)>,
+    /// `AmmoItemDefinitions`: (id, `DamageModifier`) of every ammo item.
+    pub ammo_damage: Vec<(String, f64)>,
     /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
     pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
@@ -1054,6 +1079,12 @@ impl CombatSource {
                     },
                 ))
             })
+            .collect();
+        let ammo_damage: Vec<(String, f64)> = tables
+            .ammo_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.ammo_id.clone(), row.damage_modifier))
             .collect();
         Self {
             base_types: base_rows()
@@ -1158,6 +1189,10 @@ impl CombatSource {
                             stagger_damage: row
                                 .base_stagger_damage
                                 .map_or(0.0, |damage| damage as f64),
+                            shot_damage: default_ammo_damage(
+                                &ammo_damage,
+                                row.ammo_type.as_deref(),
+                            ),
                             ranged_block: row.can_block_ranged.unwrap_or_default().then(|| {
                                 RangedBlock {
                                     health_scale: row
@@ -1206,6 +1241,7 @@ impl CombatSource {
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
                 .collect(),
+            ammo_damage,
             combo_rules: tables
                 .weapon_item_definitions
                 .iter()
@@ -1464,6 +1500,8 @@ pub struct CombatData {
     item_armors: HashMap<String, ArmorRow>,
     /// The ranged attack profile of each weapon item that has one, by lower-case item id.
     item_ranged_profiles: HashMap<String, String>,
+    /// The damage factor of each ammo item, by lower-case item id.
+    ammo_damage: HashMap<String, f64>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1653,6 +1691,11 @@ impl CombatData {
                 ))
             })
             .collect();
+        let ammo_damage = source
+            .ammo_damage
+            .iter()
+            .map(|(id, factor)| (id.to_lowercase(), *factor))
+            .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
             .iter()
@@ -1721,11 +1764,19 @@ impl CombatData {
                 .or_insert(MobType::PLAIN);
         }
         for (id, base_id) in source.variants {
-            let kind = base
-                .get(&lowercase_crc32(&base_id))
-                .cloned()
-                .unwrap_or(MobType::PLAIN);
-            mob_types.entry(lowercase_crc32(&id)).or_insert(kind);
+            let (id, base_id) = (lowercase_crc32(&id), lowercase_crc32(&base_id));
+            match base.get(&base_id) {
+                // the base row a variant names counts before a base row of the variant's own id
+                // (retail health of Wereraven_20211 and Werewolf_20211)
+                Some(kind) if id != base_id => {
+                    mob_types.insert(id, kind.clone());
+                }
+                kind => {
+                    mob_types
+                        .entry(id)
+                        .or_insert_with(|| kind.cloned().unwrap_or(MobType::PLAIN));
+                }
+            }
         }
         Ok(Self {
             mob_types,
@@ -1735,6 +1786,7 @@ impl CombatData {
             item_weapons,
             item_armors,
             item_ranged_profiles,
+            ammo_damage,
             item_heals,
             item_pvp_damage,
             table_attacks,
@@ -1815,6 +1867,17 @@ impl CombatData {
         self.item_ranged_profiles
             .get(&item_id.to_lowercase())
             .map(String::as_str)
+    }
+
+    /// The damage factor (`DamageModifier`) of ammo item `ammo_id`, which multiplies each shot
+    /// fired with it; 1 for an item that is no ammo. Case does not matter. Observed (retail
+    /// captures of build 25810808): mobs with `ShotT2` (1.2) hit for 1.2 times their row, the
+    /// musket's 0.4 for 0.48 and the pistol's 0.33 and 0.17 for 0.4 and 0.2.
+    pub fn ammo_damage(&self, ammo_id: &str) -> f64 {
+        self.ammo_damage
+            .get(&ammo_id.to_lowercase())
+            .copied()
+            .unwrap_or(PLAIN_MOD)
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -2600,6 +2663,9 @@ mod tests {
     const ICE_GAUNTLET_TAGS: &str = "MagicGauntlet,Ice";
     /// The ice gauntlet's `RangedAttackProfile`.
     const ICE_PROFILE: &str = "IceMagic";
+    /// The shot of the gun mobs, with its `DamageModifier`.
+    const SHOT_AMMO: &str = "ShotT2";
+    const SHOT_AMMO_DAMAGE: f64 = 1.2;
 
     fn sword_row() -> WeaponRow {
         WeaponRow {
@@ -2615,6 +2681,7 @@ mod tests {
             block_stability: 0.0,
             ranged_block: None,
             stagger_damage: 0.0,
+            shot_damage: PLAIN_MOD,
         }
     }
 
@@ -2697,6 +2764,7 @@ mod tests {
             weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
             gathering_types: Vec::new(),
             ammo_types: Vec::new(),
+            ammo_damage: vec![(SHOT_AMMO.to_owned(), SHOT_AMMO_DAMAGE)],
             combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
@@ -3091,6 +3159,19 @@ mod tests {
     }
 
     #[test]
+    fn a_variant_that_names_another_row_counts_before_its_own_base_row() {
+        const DOUBLE: &str = "Boar_Double";
+        let mut source = source();
+        source.base_types.push((DOUBLE.to_owned(), MobType::PLAIN));
+        source.variants.extend([
+            (DOUBLE.to_owned(), "Boar_20".to_owned()),
+            (DOUBLE.to_owned(), DOUBLE.to_owned()),
+        ]);
+        let data = CombatData::build(source, &rows()).expect("data");
+        assert_eq!(data.mob_type(lowercase_crc32(DOUBLE)), Some(&boar()));
+    }
+
+    #[test]
     fn levels_are_read_by_level() {
         let data = data();
         assert_eq!(
@@ -3169,5 +3250,24 @@ mod tests {
         );
         assert_eq!(data.ranged_profile_of_item("1hSwordT1"), None, "no profile");
         assert_eq!(data.ranged_profile_of_item("NoSuchItem"), None);
+    }
+
+    #[test]
+    fn an_ammo_item_has_its_damage_factor() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        assert_eq!(
+            data.ammo_damage(&SHOT_AMMO.to_uppercase()),
+            SHOT_AMMO_DAMAGE
+        );
+        assert_eq!(data.ammo_damage("NoSuchAmmo"), PLAIN_MOD);
+    }
+
+    #[test]
+    fn only_a_weapon_that_shoots_ammo_has_the_default_ammo_s_factor() {
+        const ARROW_DAMAGE: f64 = 1.2;
+        let ammo = [("DefaultArrow".to_owned(), ARROW_DAMAGE)];
+        assert_eq!(default_ammo_damage(&ammo, Some("arrow")), ARROW_DAMAGE);
+        assert_eq!(default_ammo_damage(&ammo, Some("Thrown")), PLAIN_MOD);
+        assert_eq!(default_ammo_damage(&ammo, None), PLAIN_MOD, "a fire staff");
     }
 }

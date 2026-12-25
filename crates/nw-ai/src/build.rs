@@ -407,6 +407,7 @@ impl Build {
             damage_table: None,
             damage_table_id: None,
             weapon_item: None,
+            ammo_item: None,
             default_tags: Vec::new(),
             nw_tags: Vec::new(),
             triggers: Vec::new(),

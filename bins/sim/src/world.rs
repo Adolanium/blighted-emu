@@ -1787,6 +1787,8 @@ pub struct SimWorld {
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
     combat_messages: Vec<Outgoing>,
+    /// The titles players earned in play, until the loop stores and announces them.
+    title_news: Vec<social::TitleNews>,
     /// The players the AFK rule removes, until the server loop takes them ([`afk`]).
     afk_removals: Vec<u64>,
     /// Messages that go out after the bundles of this tick: an answer that must reach the client
@@ -2074,6 +2076,7 @@ impl SimWorld {
             tick_replicas: HashMap::new(),
             mob_trails: mob_trail::MobTrails::default(),
             combat_messages: Vec::new(),
+            title_news: Vec::new(),
             afk_removals: Vec::new(),
             after_bundles: Vec::new(),
             swings: Vec::new(),
@@ -2609,7 +2612,7 @@ impl SimWorld {
             if let Some(script) = &motion.script {
                 player
                     .script
-                    .go_on_from(script, &self.combat.scripts, number);
+                    .go_on_from(script, &self.combat.scripts, number, at);
             }
             player.mount.go_on_from(motion.mount);
             if let Some(own) = motion.own {
@@ -2801,9 +2804,9 @@ impl SimWorld {
     /// Reads one input message of the player of `connection`, received at `now_ms`: the travel
     /// keys, the mount keys (a dash or a ride changes the speeds the move takes), the move
     /// ([`Self::move_from_input`]), the interaction, the swings at quest objects, the fishing
-    /// pole, and the attacks once per rising edge of the attack bits (M6-B spec section 6) unless
-    /// a fishing pole or a song holds the attack key. Each record holds the fields it leaves out
-    /// as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
+    /// pole, and the attacks once per rising edge of the attack bits (M6-B spec section 6). The
+    /// player's script swings no weapon with the fishing pole out or in a performance. Each record
+    /// holds the fields it leaves out as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
     /// that is new to the server (a lost input before) reads the newer one's flags, view and
     /// camera, as the client's own record held them. A player frozen for its handoff reads no
     /// input: its offer carries its last record, and the taker runs the newer ones (live
@@ -2899,8 +2902,11 @@ impl SimWorld {
         let combat = Arc::clone(&self.combat.data);
         let bodies_started = Instant::now();
         let targets: Vec<Target> = self.character_bodies_near(server_at);
-        let characters: Vec<nw_sim_core::CharacterBody> =
-            targets.iter().map(|(_, body)| *body).collect();
+        let characters: Vec<nw_sim_core::CharacterBody> = targets
+            .iter()
+            .filter(|(mob, _)| !self.passes_bodies(*mob))
+            .map(|(_, body)| *body)
+            .collect();
         // The other players it fights stop no body, and a homing goes to them as to the mobs.
         let targets: Vec<Target> = targets
             .into_iter()
@@ -2927,6 +2933,14 @@ impl SimWorld {
         let level: &dyn Ground = match &with_solids {
             Some(ground) => ground,
             None => &*level_ground,
+        };
+        let with_objects = self
+            .encounter_objects
+            .solids()
+            .map(|solids| LevelGround::new(level, solids));
+        let level: &dyn Ground = match &with_objects {
+            Some(ground) => ground,
+            None => level,
         };
         // The mobs' capsules stop the body as the client's ([`Self::character_bodies_near`]).
         let ground = AmongCharacters {
@@ -3263,9 +3277,17 @@ impl SimWorld {
         let player = self.world.get::<Player>(entity)?;
         let ground = player.level_ground(&self.ground);
         let sea_level_m = self.settings.ocean_level_m;
-        Some(match player.solids.clone() {
-            Some(solids) => look(&LevelGround::new(&*ground, solids), at, sea_level_m),
-            None => look(&*ground, at, sea_level_m),
+        let with_solids = player
+            .solids
+            .clone()
+            .map(|solids| LevelGround::new(&*ground, solids));
+        let level: &dyn Ground = match &with_solids {
+            Some(ground) => ground,
+            None => &*ground,
+        };
+        Some(match self.encounter_objects.solids() {
+            Some(solids) => look(&LevelGround::new(level, solids), at, sea_level_m),
+            None => look(level, at, sea_level_m),
         })
     }
 
@@ -3790,6 +3812,7 @@ impl SimWorld {
             .retain(|_, ghosts| now_ms.saturating_sub(ghosts.received_ms) <= ttl);
         self.release_ghost_ids();
         self.answer_slow_activations(now_ms);
+        self.leave_unused_solo_raids();
         self.end_lingering(None, now_ms);
         let handoffs = self.start_handoffs(now_ms);
         let ghosts = self.ghosts_out();
@@ -3842,6 +3865,7 @@ impl SimWorld {
         self.tick_war_fight();
         self.tick_control_points();
         self.tick_town_stations();
+        self.tick_object_solids(now_ms);
         self.tick_seasonal_spawns(now_ms);
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));
@@ -5777,7 +5801,10 @@ impl SimWorld {
             let carried = quests_of(quests, now_ms, &player);
             let mut offer = handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode);
             if let Some(motion) = &mut offer.motion {
-                motion.script = player.script.carried(&self.combat.scripts, player.number);
+                motion.script =
+                    player
+                        .script
+                        .carried(&self.combat.scripts, player.number, position);
             }
             starts.push(HandoffStart {
                 target: target.clone(),
@@ -9087,7 +9114,8 @@ pub(crate) mod tests {
             if let Some(card) = mob_card(&world, &output.messages, &who, mob) {
                 break card;
             }
-            assert!(now < NOW + 2 * RESPAWN_MS, "the mob respawns with a card");
+            // a player stands near: the longest wait, 2.5 times the quiet time
+            assert!(now < NOW + 3 * RESPAWN_MS, "the mob respawns with a card");
         };
         assert!(world.mobs.health(mob).is_some_and(|health| health > 0));
         let id_after = nw_messages::raw_id_of_entity(mob);

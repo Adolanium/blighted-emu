@@ -62,6 +62,9 @@ pub struct SceneMob {
     pub category_id: String,
     /// Its level; 0 takes the level of the level's spawns of its row.
     pub level: u32,
+    /// takes the level of its area; the file already holds that level in `level`
+    #[serde(skip)]
+    pub takes_area_level: bool,
     /// Its world place.
     pub position: Position,
 }
@@ -228,6 +231,7 @@ impl RandomEncounters {
                     position: mob.position,
                     is_encounter: false,
                     territory_ids: territory_ids.clone(),
+                    respawn: None,
                 });
                 world.vitals_ai.push(SpawnAi::default());
             }
@@ -446,6 +450,7 @@ mod tests {
             vitals_id: row.to_owned(),
             category_id: CATEGORY.to_owned(),
             level: 60,
+            takes_area_level: false,
             position,
         }
     }
@@ -644,6 +649,7 @@ mod tests {
                 position: FIRST,
                 is_encounter: false,
                 territory_ids: vec![TERRITORY],
+                respawn: None,
             }
         );
         let (masters, unmatched) = EncounterSpawns::of(&encounters, LEVEL, &world.vitals);

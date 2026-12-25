@@ -104,8 +104,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open world encounter slices (barrels, carts at quest places) have no solid at their spawner place: not done; no live record proves the client shows them solid.",
-              "proof": "none"
+              "check": "The objects of world events (explosive barrels, altars, rubble piles) are solid for a player, with the body of the game's own slice, from their card until they break, and again when they come back (2026-12-25, tests). Before, the client stood on a barrel that our server did not have, and pulled the player back. Not done: an object whose timeline moves its body (the holdout's moving door, the gates and bridges of some instances) has no body from this yet.",
+              "proof": "tests"
             },
             {
               "check": "A harvested gather node of a variant row leaves its stump as a solid (2026-12-21, tests): the game's master tree, mineral and plant slices give the stump its own rigid body. Before, the server dropped every stump, so a player walked through it.",
@@ -272,7 +272,7 @@
               "proof": "tests"
             },
             {
-              "check": "`config/servers.env.example` lists every environment variable the servers read: the secrets, the content and game folders and the sim's debug switches, with the servers that read each one (2026-11-20).",
+              "check": "`config/servers.env.example` lists every environment variable the servers read: the secrets, the content and game folders, the solo dungeon switch and the sim's debug switches, with the servers that read each one (2026-11-20).",
               "proof": "code"
             },
             {
@@ -2039,6 +2039,22 @@
             {
               "check": "A player's body meets a mob where the client still shows the mob, 0.2 s after its place on the server (2026-12-23, tests). The time is our own choice from the client's records of the live test. Before, a mob that lunged pulled the player by up to 0.66 m.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob that stands in a player on foot pushes the player's body out, as fast as the client does (2026-12-24, tests; the speed is from a client record). Before, the server left the body in the mob and pulled the player back.",
+              "proof": "tests"
+            },
+            {
+              "check": "A wall or a rock pushes a player's body that is a little in it out, as the client does (built only for a body that a climb left in it; everywhere else it is not built: a first version made the replays of recorded play a little worse).",
+              "proof": "none"
+            },
+            {
+              "check": "In a climb the body goes through the wall and the edge by the climb's own steps, as on the client (2026-12-25, tests). Before, the server's walls held it and the player was pulled by up to 8 cm in a step. A hit, a death or a teleport ends this at once. A body that the climb leaves in a wall is pushed out of it at the client's speed.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player with no key held stands at once when an attack's clip stands, as the client does (2026-12-25, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -2505,6 +2521,14 @@
             },
             {
               "check": "A creature's hit volumes come from the character its slice names (2026-12-24, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's attack lunge goes the way the body looks, and it does not turn to a target that comes near after the start (2026-12-24, tests only), as in the game client.",
+              "proof": "tests"
+            },
+            {
+              "check": "In a great axe whirlwind the player walks by the keys, up to 8 m/s with the speed upgrade, as in the game client (2026-12-25, tests against a record of the client). Before, the server kept the body still and pulled the player back.",
               "proof": "tests"
             }
           ]
@@ -3162,6 +3186,18 @@
             {
               "check": "Bow Rain of Arrows (R) and Poison Shot (F): the ability's aim tag holds to the fragment end on ours and ends near 533 to 567 ms on the client and retail, and the rain shot starts 1 record after the click on ours and about 4 to 5 records on retail; the client rule is not known yet.",
               "proof": "none"
+            },
+            {
+              "check": "The server tells the game the right time inside each attack of a chain (2026-12-24, tests only). Before, it sent the time since the first attack of the chain, so the game thought a new swing was over and ended it early. It showed most with the void blade of the void gauntlet: heavy and light attacks broke, and a second press put the blade away on the server but not in the game. The same wrong time went out for the chains of every weapon.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: a slowed swing can still last one step (1/30 second) longer on the server than in the game, because the game does not send the number it slows its own swing with.",
+              "proof": "none"
+            },
+            {
+              "check": "In a heavy aim of the fire staff the player walks by the keys at the speed of the game client, also with the haste of the staff's passive (2026-12-25, tests against a record of the client). Before, the server kept the body still.",
+              "proof": "tests"
             }
           ]
         },
@@ -3485,7 +3521,7 @@
               "proof": "code"
             },
             {
-              "check": "Respawn is now the retail 62 s (the data's 360 s rule is Unknown).",
+              "check": "Mobs come back by the kind of their spawner, not after one fixed time (2026-12-25, tests).",
               "proof": "tests"
             },
             {
@@ -3651,6 +3687,22 @@
             {
               "check": "An encounter object that is an encounter of its own shows its card until its mobs are dead (2026-12-24, tests): the monoliths of the first Restless Shores expedition. Open: a monolith's own second wave does not come.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob whose spawner takes the level of its area has that level (2026-12-24, tests only), such as the coyotes and sand elementals of Brimstone Sands. The retail recordings show the area's level at every such place they cover. Needs new world and random encounter files.",
+              "proof": "tests"
+            },
+            {
+              "check": "A creature kind that a level table names as a variant of another kind takes that kind's health (2026-12-24, tests only): a raven and a wolf kind had too much.",
+              "proof": "tests"
+            },
+            {
+              "check": "A rat nest keeps three rats at its three points (2026-12-24, tests only). Before, one rat stood in its middle. Not known: how fast a dead rat of a nest comes back.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not known: the level, health and number of the spawns that no retail recording shows. The recordings cover about one spawn in six. The damage of about two thirds of the mob kinds has too few recorded hits to judge.",
+              "proof": "none"
             }
           ]
         },
@@ -3949,6 +4001,10 @@
             {
               "check": "Not known: how a retail mob chooses the player it fights when nobody has hit it and it changes its target. The points of the game's targeting profiles were tried on 5,670 first picks of the retail recordings: where they differ from the server's present choice (the most threat, else the nearest), they name the retail target less often, so the present choice stays.",
               "proof": "none"
+            },
+            {
+              "check": "A mob that leaps or lunges in an attack stops at the player's body (2026-12-24, tests only). Before, the leap put the mob on top of the player, and the game then pushed the player out while the server kept the player where they were. Attacks that go through a player on retail, such as a scarab's charge, still do.",
+              "proof": "tests"
             }
           ]
         },
@@ -4142,6 +4198,14 @@
               "proof": "tests"
             },
             {
+              "check": "A gun mob's shot hits by the damage factor of the ammo that the mob wears (2026-12-25, tests): 1.2 for the musket, pistol and navigator mobs, 1 for all others. Of 898 such shots in the retail captures 14 fit before and 577 fit now; most of the others were blocked.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's normal shot with a bow, a musket or a blunderbuss takes the factor 1.2 of the game's default ammo, as the retail captures show (2026-12-25, tests). An ability of the weapon does not: 14 hits of the explosive arrow show it. Thrown weapons and magic have no ammo factor. Not known: the same factor on a shot at another player.",
+              "proof": "tests"
+            },
+            {
               "check": "Group aggro does not chain: a mob that got its target from its group does not share it on (play test 2026-11-30: one hit gave 15 beach boars up to 98 m away the player; in 9 retail boar fights no other boar within 20 m joined).",
               "proof": "tests"
             },
@@ -4154,8 +4218,8 @@
               "proof": "none"
             },
             {
-              "check": "Not done: mob respawn time per spawn. Every world spawn comes back after one fixed time (129 s since 2026-11-30, the middle value of retail; 62 s before). Retail: 105 kills at spawners whose data says 360 s came back after 90 s or more in 82 cases (median 129 s), the same spawn always after the same time; the beach's first mate came back after 62 s on retail too. The rule that gives each spawn its time is not known.",
-              "proof": "none"
+              "check": "A dead mob comes back by a rule read from the retail captures (2026-12-25, tests): the mobs of an area spawner (nest rats, scorpion swarms) after their spawner's own time, named mobs after 90 s, elites after 360 s, every other mob when no player was near its camp for 120 s, and at the latest 300 s after its death. Of 422 returns in the captures 206 fit within 2 s; the one fixed time of before fits 13. Not known: why some named mobs stay dead longer than 90 s, and what other players near a camp did to a return in a capture.",
+              "proof": "tests"
             },
             {
               "check": "The Demon Storm veil takes hits on its real hit box (play test 2026-11-30: the veil could not be broken; the server tested hits against a small body at the veil's spawn point, 3.2 m behind its face, and 161 swings at the face touched nothing). The box of a damageable structure comes from its slice, turned and scaled by its placement (`open-world/structure-boxes.json`); melee swings, shots and area hits use it; the veil comes back after its spawner's 10 s (retail: 13 s). Not done: a player breaking the veil and walking through was not played; the second veil of the Monarch's Bluffs cave has a mesh body, not a box, and still uses the small body. Played live on 2026-12-01: a player broke the veil and went through.",
@@ -5268,7 +5332,7 @@
               "proof": "tests"
             },
             {
-              "check": "With the pole out the attack key casts and reels with no weapon swing: the server's action runner starts the fishing action (it now knows the worn pole and reads the real fishing state), and that action keeps the attack actions off (a tester's report of 2026-12-11; tests).",
+              "check": "With the pole out the attack key swings no weapon, held or let go, and the same holds in a musical performance (2026-12-25, tests through the keys).",
               "proof": "tests"
             },
             {
@@ -5278,6 +5342,10 @@
             {
               "check": "The reel, the line tension, the catch, its loot and the fishing quest steps after a hook: not seen live yet.",
               "proof": "none"
+            },
+            {
+              "check": "The server checks the fishing state that the game sends with each step (2026-12-25, tests; the rule is from two retail captures). It counts only when it is a state that the server gave this player and the game can still be in. Any other claim reads as the state of the server.",
+              "proof": "tests"
             }
           ]
         },
@@ -5879,6 +5947,10 @@
             {
               "check": "The group finder does not refuse a direct invite for gear, PvP flag, faction, expedition limit or mutation level.",
               "proof": "none"
+            },
+            {
+              "check": "Old titles do not pop up again at a login or a sim change (2026-12-24, tests only). Before, each request for the title list also sent the unlock message with every unseen title, and the game showed a pop-up for each. Now a request gets the list alone, with the ten newest unseen titles at most marked as new. A title earned in play is told once, in that moment; that retail tells it in that moment is inferred.",
+              "proof": "tests"
             }
           ]
         },
@@ -6255,6 +6327,14 @@
             {
               "check": "The players of an expedition can vote to leave it (2026-12-24, tests): the vote runs 30 s, a new one waits 600 s, and the run closes 10 s after the vote passed, as in a retail capture. That more than half of the votes is enough is inferred.",
               "proof": "tests"
+            },
+            {
+              "check": "A host can let one player enter every expedition, raid and season trial alone (2026-12-24, tests only): `allowed` in `[solo_dungeons]` of `config/edge.toml`. One setting changes both the Enter button of the game and the group check of the server. It is off by default, which keeps the retail group sizes.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: a group that enters an expedition without the matchmaking queue does not get the shared \"dungeon is open\" sign of its group.",
+              "proof": "none"
             }
           ]
         },
@@ -7343,6 +7423,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: press Q for the void blade, do light and heavy attacks, press Q again. The normal gauntlet attacks must come back at once. Do light chains with two other weapons too.\n- Solo dungeons: set `allowed = true` in `[solo_dungeons]`, start the servers and the game again. Go alone into one expedition, one raid and one season trial, and come out again. Then open a raid door, walk away without entering, and see that the raid of one ends.",
     "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
     "**Live check of the mobs that had lost their look (2026-12-24, tests only).** Build the content again, then start the servers. See the Ancient Guardian mage summon its skeletons, an elite undead pirate brute and a named undead shaman at a siren cage, and the briar tangles of the Cutlass Keys raid. Fight a boss: its marker, its helpers and its ice bridges should be as on retail. The new tables are proven by tests only, not by live play.\n\nThe light bots of this version are proven live in the tutorial only. Their other systems (quests, gear, trade, houses, dungeons, player fights, wars) are not proven live.",
     "**Live check: a server on tables built only from the install (2026-12-23, tests only).**\n\n- Build the content again with `just content` (the world files, the mob table, the expedition, war, invasion, breach, town and tutorial tables are new), then start the servers.\n- Tutorial: play it from the ship to the beach; the triggers, the chests and the captain's bag must work.\n- Breach: win one portal, one hive and one monolith; look at the difficulty on the map.\n- Expedition: run Amrine and Starstone; each gate must open, and none may stay shut for good.\n- War and invasion: the fort's gates, turrets and the invasion waves.\n- Outpost Rush: build a gate and a turret.\n- Town: lights, stations, house plots and the trading post.\n- Die in the open world and at an expedition boss: you must come back at a point of the level.",
@@ -7898,6 +7979,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-24",
+  "updated": "2026-12-25",
   "lastCommit": "f1042a76"
 }

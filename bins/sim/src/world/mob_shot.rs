@@ -689,7 +689,9 @@ mod tests {
 
     use nw_sim_core::Motion;
 
-    use crate::combat::test_support::TEST_RANGED_ITEM;
+    use crate::combat::test_support::{
+        TEST_RANGED_ITEM, TEST_STRONG_AMMO, TEST_STRONG_AMMO_DAMAGE,
+    };
     use crate::mob_ai::Strike;
     use crate::mob_ai::test_support::{
         TEST_MOB_ROW, TEST_MOB_TABLE, TEST_RANGED_ATTACK, TEST_SHOT_RANGE_M, TEST_SHOT_SLICE,
@@ -735,6 +737,7 @@ mod tests {
                 ranged: Some(RangedClip {
                     attack: TEST_RANGED_ATTACK.to_owned(),
                     slice: slice.map(str::to_owned),
+                    ammo: None,
                     lead: false,
                     lead_max_rad: 0.0,
                     speed_mps: Some(TEST_SHOT_SPEED_MPS),
@@ -789,6 +792,29 @@ mod tests {
         assert_eq!(world.mob_shots_due(NOW + flight_ms).len(), 1);
         assert!(health_of(&mut world) < full);
         assert!(world.mob_shots.is_empty());
+    }
+
+    #[test]
+    fn a_mob_shot_hits_by_its_ammo_s_factor() {
+        let mut world = range();
+        let player = world.player_by_number(1);
+        let mut hit = |ammo: Option<&str>| {
+            let mut shot = shot_at(Some(TEST_RANGED_ITEM));
+            let clip = shot
+                .strike
+                .as_mut()
+                .and_then(|strike| strike.ranged.as_mut());
+            clip.expect("ranged").ammo = ammo.map(str::to_owned);
+            let (amount, ..) = world.mob_intent_hit(&shot, None, player).expect("a hit");
+            f64::from(amount)
+        };
+        let bare = hit(None);
+        assert_eq!(hit(Some("no such ammo")), bare);
+        let strong = bare * TEST_STRONG_AMMO_DAMAGE;
+        assert!(
+            (hit(Some(TEST_STRONG_AMMO)) - strong).abs() <= 1.0,
+            "{bare}"
+        );
     }
 
     /// A clip without a projectile slice flies at its own `ProjectileSpeed` (the risen

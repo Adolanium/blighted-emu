@@ -33,7 +33,7 @@ pub struct HomingRun {
     step: HomingStep,
     /// Where the body stood at its start, m.
     start: [f32; 3],
-    /// The way it looks for targets, rad: the body's at its start, or its keys'.
+    /// The way it looks for targets, rad: its keys', or the body's with none.
     way_rad: f32,
     /// The target it keeps ([`HomingStep::locks_place`], [`HomingStep::switches_target`]).
     target: Option<Target>,
@@ -50,7 +50,8 @@ pub struct HomingRun {
 pub struct HomingBody {
     /// Where it stands, m.
     pub at: [f32; 3],
-    /// The way its keys ask for, rad; `None` with no key.
+    /// the way its keys ask for, rad. `None` with no key and for a player whose attacks face with
+    /// the body (`FUN_144604e50` asks for the setting `AttackFacing`)
     pub input_way_rad: Option<f32>,
 }
 
@@ -147,7 +148,8 @@ impl HomingRun {
     /// seconds on: its times are the layer's, with the layer's speed (`FUN_144893e70`, which
     /// `FUN_14460b180`, `FUN_14460b370` and `FUN_144620bd0` ask). Once it moved by time, the clip
     /// and the keys move the body no more until the step ends, there or not (`FUN_14460af50`:
-    /// while `+0x184` is above 0).
+    /// while `+0x184` is above 0). One that finds no target ends there and takes none later: it only
+    /// turns to its way if it falls back (`FUN_14460f6a0` sets `+0x181` and `+0x182`).
     #[must_use]
     pub fn drive(
         &mut self,
@@ -165,22 +167,16 @@ impl HomingRun {
             asked
         };
         if !(self.step.locks_place && self.target.is_some()) {
-            if !self.step.repeats_input
-                && let Some(way) = body.input_way_rad
-            {
-                self.way_rad = way;
+            if !self.step.repeats_input {
+                self.way_rad = body.input_way_rad.unwrap_or(asked.yaw);
             }
             self.follow(locked, bodies);
         }
         let at = [body.at[0], body.at[1]];
         let Some((_, target)) = self.target else {
-            // With no target it can still turn to the keys' way; it moves to targets only.
-            let falls_back = self.step.falls_back_to_input;
-            let yaw = if falls_back {
-                self.turn(asked.yaw, self.way_rad, layer_s)
-            } else {
-                asked.yaw
-            };
+            self.arrived = true;
+            self.turned |= !self.step.falls_back_to_input;
+            let yaw = self.turn(asked.yaw, self.way_rad, layer_s);
             return ScriptedStep { yaw, ..asked };
         };
         let middle = target.nearest_middle(at[0], at[1]);
@@ -475,6 +471,26 @@ mod tests {
         };
         for body in [foe(0.0, -2.0), foe(0.0, REACH_M + 1.0), high] {
             assert_eq!(play(from_rest(step()), &[(1, body)]), ([0.0; 2], 0.0));
+        }
+    }
+
+    /// client trace of 2026-12-24, records 16004 to 16012: a lunge with no mob ahead goes on by its
+    /// clip. ours turned back to a mob that came into reach
+    #[test]
+    fn a_lunge_with_no_target_at_its_start_takes_none_later() {
+        const CLIP_M: f32 = 0.5;
+        let mut run = from_rest(step());
+        let clip = ScriptedStep {
+            move_m: [0.0, CLIP_M],
+            ..REST
+        };
+        let near = [(1, foe(1.0, 3.0))];
+        for bodies in [&[][..], &near] {
+            let body = HomingBody {
+                at: [0.0; 3],
+                input_way_rad: None,
+            };
+            assert_eq!(run.drive(clip, body, (None, bodies), FRAME_S), clip);
         }
     }
 

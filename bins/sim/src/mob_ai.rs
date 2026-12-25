@@ -254,6 +254,9 @@ const MS_PER_SECOND_F32: f32 = 1_000.0;
 /// The procedural clips of a fragment and their parameters (Observed in `npc_boar_anims.adb`).
 const DAMAGE_CLIP: &str = "CAGE-Damage";
 const DAMAGE_ROW_PARAM: &str = "DamageTableRow";
+const COLLISION_OFF_CLIP: &str = "DisableCollision";
+/// turns the collision with other characters off
+const ACTOR_COLLISION_PARAM: &str = "ModifyActorCollision";
 /// The `CAGE-Damage` parameter that names a clip's hit: the clips of one key are one hit.
 const DAMAGE_KEY_PARAM: &str = "DamageKey";
 const SHAPE_RADIUS_PARAM: &str = "MeleeAttackShapeRadius";
@@ -395,6 +398,8 @@ struct Names {
     stagger_tracker: Option<NameId>,
     damage_clip: Option<NameId>,
     homing_clip: Option<NameId>,
+    collision_off_clip: Option<NameId>,
+    actor_collision: Option<NameId>,
     damage_row: Option<NameId>,
     damage_key: Option<NameId>,
     shape_radius: Option<NameId>,
@@ -514,6 +519,8 @@ impl MobAi {
             stagger_tracker: name(STAGGER_TRACKER_EFFECT),
             damage_clip: name(DAMAGE_CLIP),
             homing_clip: name(HOMING_CLIP),
+            collision_off_clip: name(COLLISION_OFF_CLIP),
+            actor_collision: name(ACTOR_COLLISION_PARAM),
             damage_row: name(DAMAGE_ROW_PARAM),
             damage_key: name(DAMAGE_KEY_PARAM),
             shape_radius: name(SHAPE_RADIUS_PARAM),
@@ -1401,6 +1408,8 @@ pub struct RangedClip {
     /// `SliceOverride`: the projectile slice (lower-case pak path); `None` when the clip names
     /// none.
     pub slice: Option<String>,
+    /// the creature's ammo item, whose damage factor the shot takes
+    pub ammo: Option<String>,
     /// `AILeadTarget`: it aims where the target will be when it gets there.
     pub lead: bool,
     /// `AILeadTargetMaxAngle`: how far from the target the lead may turn the aim (radians).
@@ -1641,6 +1650,10 @@ struct MindState {
     swings: u32,
     /// The `Homing` clips of the attack it plays.
     homing: Vec<HomingRun>,
+    /// when its action's clips turn its collision with characters off, from and to, ms
+    collision_off_ms: Vec<(u64, u64)>,
+    /// the last time that its collision with characters was off, first and last step, ms
+    passed_ms: Option<(u64, u64)>,
     /// The root motion of the CAGE action it plays, when the action's animation moves it.
     root: Option<RootRun>,
     /// The way it walks around solids to its motion's goal ([`nw_sim_core::way_search`]).
@@ -2271,10 +2284,29 @@ impl MindState {
         }
     }
 
+    /// whether its collision with characters is off at `now_ms`
+    fn passes_bodies(&self, now_ms: u64) -> bool {
+        self.collision_off_ms
+            .iter()
+            .any(|(from, to)| (*from..*to).contains(&now_ms))
+    }
+
+    /// keeps when its collision with characters was off, for the clients show it later
+    fn note_passing(&mut self, now_ms: u64, last_ms: u64) {
+        if self.passes_bodies(now_ms) {
+            let from = self
+                .passed_ms
+                .filter(|(_, to)| *to >= last_ms)
+                .map_or(now_ms, |(from, _)| from);
+            self.passed_ms = Some((from, now_ms));
+        }
+    }
+
     /// The attack it plays ends: its damage windows, its homing clips and its root motion with
     /// it.
     fn end_attack(&mut self) {
         self.windows.clear();
+        self.collision_off_ms.clear();
         self.homing.clear();
         self.root = None;
     }
@@ -2286,7 +2318,8 @@ impl MindState {
     /// The root moves the mob in the steps that no homing clip moves it, by the same floor rule
     /// (`floor_line` on its ground: no solid, no ledge, no place the walk map closes); a step the
     /// floor stops ends the root motion, and a step stops where its body meets its target's or a
-    /// near player's ([`Self::clear_of`]). Inferred from the retail knife attacks of the chaplain
+    /// near player's ([`Self::clear_of`]), as a homing clip's does. Live 2026-12-25 02:09:10: a hound's
+    /// homing bite went from 2.93 to 0.12 m of the player's middle. Inferred from the retail knife attacks of the chaplain
     /// (`Playthrough_Part_01`, `Attack_Close_1H_Knife_01`): in 3 of its 5 starts the body went
     /// 1.06 to 2.08 m in its homing clip's move (from 0.15 s, over 0.33 to 0.5 s), then drifted
     /// 0.5 to 0.8 m more at the slow pace of its root up to 0.8 to 1.3 s; a homing move that also
@@ -2320,7 +2353,19 @@ impl MindState {
             position: *at,
             yaw: self.yaw,
         };
-        mob_homing::step(&mut self.homing, now_ms, &mut body, target, rooted, &floor);
+        let mut homing = std::mem::take(&mut self.homing);
+        mob_homing::step(
+            &mut homing,
+            now_ms,
+            &mut body,
+            target,
+            rooted,
+            |from, to| {
+                let goal = self.clear_of(from.position, to, target, players, from.yaw, now_ms);
+                floor(from.position, goal)
+            },
+        );
+        self.homing = homing;
         let homed = body.position != *at;
         if let Some(run) = self.root.as_mut() {
             let [east, north] = run.step(now_ms, body.yaw);
@@ -2329,7 +2374,7 @@ impl MindState {
                 y: body.position.y + north,
                 z: body.position.z,
             };
-            let goal = self.clear_of(body.position, step, target, players, body.yaw);
+            let goal = self.clear_of(body.position, step, target, players, body.yaw, now_ms);
             let moves = goal.horizontal_distance(body.position) > ROOT_STEP_EPSILON_M;
             if !rooted && !homed && moves {
                 match floor(body.position, goal) {
@@ -2385,6 +2430,10 @@ impl MindState {
     /// of the player's middle, and 397 of the 477 pull-backs of 0.3 m or more of that fight put
     /// the player nearer the swordsman than its client had it: the client kept its player out
     /// of the body that the server had walked into it.
+    ///
+    /// no body stops it while a `DisableCollision` clip has its collision with characters off.
+    /// Observed (retail, 1,030 ledgers): attacks with the clip end 0.3 m or more in the player in
+    /// 19.6% of 443 cases, the others in 2.5% of 15,814 (findings 2026-12-24, mob body collision)
     fn clear_of(
         &self,
         from: Position,
@@ -2392,7 +2441,11 @@ impl MindState {
         target: Option<Position>,
         players: &[Seen],
         yaw: f32,
+        now_ms: u64,
     ) -> Position {
+        if self.passes_bodies(now_ms) {
+            return to;
+        }
         let own = CharacterBody {
             x: from.x,
             y: from.y,
@@ -2743,6 +2796,7 @@ impl MindState {
                         ranged: ranged.map(|ranged| RangedClip {
                             attack: ai.name(ranged.attack).to_owned(),
                             slice: ranged.slice.map(|slice| ai.name(slice).to_lowercase()),
+                            ammo: arch.ammo_item.map(|item| ai.name(item).to_owned()),
                             lead: ranged.lead,
                             lead_max_rad: ranged.lead_max_rad,
                             speed_mps: ranged.speed_mps,
@@ -2885,6 +2939,26 @@ impl MindState {
             .map(|clip| HomingRun::new(*clip, now_ms, ends_ms))
             .collect();
         let homing = clips.first();
+        // Seconds of a fragment.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "seconds of a fragment"
+        )]
+        let at_ms = |seconds: f32| now_ms + (seconds * MS_PER_S).round() as u64;
+        self.collision_off_ms = body
+            .iter()
+            .chain(weapon)
+            .filter(|window| {
+                Some(window.kind) == ai.names.collision_off_clip
+                    && param_of(window, ai.names.actor_collision)
+                        .is_some_and(|value| ai.name(value) == PARAM_TRUE)
+            })
+            .map(|window| {
+                let ends_ms = window.end_s.map_or(u64::MAX, at_ms);
+                (at_ms(window.start_s), ends_ms)
+            })
+            .collect();
         self.swings = self.swings.wrapping_add(1);
         let swing = self.swings;
         for window in once_each(windows).filter(is_damage) {
@@ -3146,7 +3220,14 @@ impl MindState {
         };
         // A move stops at its target's body and at the players' bodies: a run to the target
         // arrives there.
-        let stop = self.clear_of(*at, mover.position, target_at, around.seen, mover.yaw);
+        let stop = self.clear_of(
+            *at,
+            mover.position,
+            target_at,
+            around.seen,
+            mover.yaw,
+            now_ms,
+        );
         let outcome = if stop == mover.position {
             outcome
         } else {
@@ -3395,6 +3476,8 @@ impl TreeMind {
                 windows: Vec::new(),
                 swings: 0,
                 homing: Vec::new(),
+                collision_off_ms: Vec::new(),
+                passed_ms: None,
                 root: None,
                 path: None,
                 next_path_ms: 0,
@@ -3973,6 +4056,13 @@ impl TreeMind {
         self.state.archetype
     }
 
+    /// whether its collision with characters was off at `at_ms`, a moment ago
+    pub fn passed_bodies(&self, at_ms: u64) -> bool {
+        self.state
+            .passed_ms
+            .is_some_and(|(from, to)| (from..=to).contains(&at_ms))
+    }
+
     /// Where it faces.
     pub const fn yaw(&self) -> f32 {
         self.state.yaw
@@ -4332,11 +4422,10 @@ impl TreeMind {
         if now_ms < self.state.next_tick_ms {
             return thought;
         }
-        let dt_ms = self
-            .state
-            .last_step_ms
-            .map_or(0, |last| now_ms.saturating_sub(last).min(MAX_STEP_MS));
+        let last_ms = self.state.last_step_ms.unwrap_or(now_ms);
+        let dt_ms = now_ms.saturating_sub(last_ms).min(MAX_STEP_MS);
         self.state.last_step_ms = Some(now_ms);
+        self.state.note_passing(now_ms, last_ms);
         // A step below a second.
         #[allow(clippy::cast_precision_loss, reason = "a step below a second")]
         let dt_s = dt_ms as f32 / MS_PER_S;
@@ -6124,7 +6213,9 @@ mod tests {
     use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M};
     use nw_world::records::SpawnAi as DesignSpawn;
 
-    use super::test_support::{TEST_ASSET, nearest_ally_in, test_ai, test_ai_data};
+    use super::test_support::{
+        TEST_ASSET, TEST_ATTACK_TASK, nearest_ally_in, test_ai, test_ai_data,
+    };
     use super::*;
 
     const GROUND_Z: f32 = 10.0;
@@ -6462,6 +6553,119 @@ mod tests {
         );
     }
 
+    /// live 2026-12-25 02:09:10: a hound's homing bite went from 2.93 to 0.12 m of the player's middle.
+    /// it stops where the bodies meet, at its target and at another player, and still turns and ends
+    /// with its clip
+    #[test]
+    fn a_homing_bite_stops_at_a_player_s_body() {
+        const TICK_MS: u64 = 33;
+        const END_MS: u64 = 600;
+        const AWAY_M: f32 = 2.93;
+        const OTHER_ENTITY: u64 = 7;
+        const SCALE: f32 = 1.4;
+        const HOUND: MobBody = MobBody {
+            radius_m: 0.7,
+            offset_m: [0.0, 0.1],
+            half_line_m: [0.0, 0.45],
+        };
+        /// the hound's nose, the middle line's end and the radii before it
+        const TOUCH_M: f32 =
+            (HOUND.offset_m[1] + HOUND.half_line_m[1] + HOUND.radius_m) * SCALE + PLAYER_RADIUS_M;
+        const FAR_M: f32 = 4.5;
+        let ai = test_ai(&[]);
+        let clip = HomingClip::from_params(
+            0.0,
+            Some(0.5),
+            [
+                (crate::mob_homing::RADIUS_PARAM, "5"),
+                (crate::mob_homing::MAX_ANGLE_PARAM, "180"),
+                (crate::mob_homing::HEIGHT_PARAM, "5"),
+                (crate::mob_homing::TURN_RATE_PARAM, "0.4"),
+                (crate::mob_homing::EXPONENTIAL_PARAM, PARAM_TRUE),
+                (crate::mob_homing::MOVE_TO_TARGET_PARAM, PARAM_TRUE),
+                (crate::mob_homing::MOVE_TO_DISTANCE_PARAM, "0"),
+                (crate::mob_homing::MOVE_TO_DURATION_PARAM, "0.3"),
+            ],
+        );
+        let ahead = |metres: f32| Position {
+            y: START.y + metres,
+            ..START
+        };
+        let near = [Seen {
+            entity: OTHER_ENTITY,
+            position: ahead(AWAY_M),
+        }];
+        for (target, seen, turned_rad) in [
+            (ahead(AWAY_M), &[][..], 1.0),
+            (ahead(FAR_M), &near[..], 0.0),
+        ] {
+            let mut mind = TreeMind::new(&ai, 0, START, turned_rad, 1, None).expect("a tree");
+            mind.set_scale(SCALE);
+            mind.set_body(HOUND);
+            mind.state.homing = vec![HomingRun::new(clip, 0, None)];
+            let mut at = START;
+            for now in (0..=END_MS).step_by(TICK_MS as usize) {
+                let ground = FlatGround(GROUND_Z);
+                mind.state
+                    .home_in(&ai, &mut at, Some(target), seen, &ground, now, false);
+            }
+            let left_m = at.horizontal_distance(ahead(AWAY_M));
+            assert!((left_m - TOUCH_M).abs() < 0.05, "{left_m}, {TOUCH_M}");
+            assert!(yaw_gap(mind.state.yaw, 0.0).abs() < 0.05, "it faces it");
+            assert!(mind.state.homing.is_empty(), "its clip ended");
+        }
+    }
+
+    /// a `DisableCollision` clip lets the mob through the player's body while it runs, as retail's
+    /// scarab charge (14 of 18 end in the player)
+    #[test]
+    fn a_collision_off_clip_lets_a_mob_through_a_player() {
+        const FROM_S: f32 = 0.5;
+        const TO_S: f32 = 1.0;
+        const STEP_MS: u64 = 100;
+        const END_MS: u64 = 1_500;
+        let mut data = test_ai_data();
+        let clip = ProcWindow {
+            kind: data.intern(COLLISION_OFF_CLIP),
+            start_s: FROM_S,
+            end_s: Some(TO_S),
+            params: vec![(data.intern(ACTOR_COLLISION_PARAM), data.intern(PARAM_TRUE))],
+        };
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack task");
+        let action = data.grids[0].action(task).expect("its action");
+        data.cage_actions[action as usize].variants[0]
+            .windows
+            .push(clip);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let cage = ai.cage_action(action).expect("the attack");
+        mind.state
+            .open_windows(&ai, &[], cage, 0, Some(END_MS), false);
+        let player = Position {
+            y: START.y + 1.0,
+            ..START
+        };
+        let through = Position {
+            y: START.y + 2.0,
+            ..START
+        };
+        let mut last_ms = 0;
+        for now_ms in (0..END_MS).step_by(STEP_MS as usize) {
+            mind.state.note_passing(now_ms, last_ms);
+            last_ms = now_ms;
+            let end = mind
+                .state
+                .clear_of(START, through, Some(player), &[], 0.0, now_ms);
+            let off = (500..1_000).contains(&now_ms);
+            assert_eq!(end == through, off, "at {now_ms}");
+        }
+        for (at_ms, off) in [(400, false), (500, true), (900, true), (1_000, false)] {
+            assert_eq!(mind.passed_bodies(at_ms), off, "shown later, at {at_ms}");
+        }
+        mind.state.end_attack();
+        assert!(!mind.state.passes_bodies(700), "the action ended");
+    }
+
     /// A mob's step stops where its body meets the player's: its body's middle (its offset at its
     /// scale, ahead of it) stays its radius at its scale plus the player's from the player (the
     /// young alligator's 1 m body at `CharacterScale` 0.4; live 2026-12-11, section 18: an
@@ -6522,7 +6726,7 @@ mod tests {
         };
         let stop = mind
             .state
-            .clear_of(START, through, None, &near(player), 0.0);
+            .clear_of(START, through, None, &near(player), 0.0, 0);
         assert!(
             (stop.horizontal_distance(player) - TEST_STOP_M).abs() < 1e-3,
             "{stop:?}"
@@ -6532,7 +6736,8 @@ mod tests {
             ..player
         };
         assert_eq!(
-            mind.state.clear_of(START, through, None, &near(above), 0.0),
+            mind.state
+                .clear_of(START, through, None, &near(above), 0.0, 0),
             through,
             "a player above its head"
         );
@@ -8777,7 +8982,6 @@ mod tests {
     /// `Attack_Lunge_L_Quad`: two equal clips, one hit).
     #[test]
     fn a_clip_written_twice_is_one_hit() {
-        use super::test_support::TEST_ATTACK_TASK;
         let mut data = test_ai_data();
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack task");
         let action = data.grids[0].action(task).expect("its action") as usize;

@@ -168,6 +168,17 @@ impl TrackedBody {
     ) -> Tracked {
         self.character
             .step_scripted(input, step, ground, sea_level_m);
+        self.tracked()
+    }
+
+    /// Moves it by one input record of `dt_s` seconds whose script takes the body through the level
+    /// ([`Character::step_through_level`]).
+    pub fn record_through_level(&mut self, step: ScriptedStep, dt_s: f32) -> Tracked {
+        self.character.step_through_level(step, dt_s);
+        self.tracked()
+    }
+
+    const fn tracked(&self) -> Tracked {
         Tracked {
             position: self.character.position(),
             on_floor: self.character.is_grounded(),

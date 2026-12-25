@@ -312,6 +312,10 @@ pub(super) enum FishingAction {
 struct Steps {
     /// The next step's sequence.
     next: u16,
+    /// The states of the steps of the client's newest acknowledgement, the ones it went through
+    /// taken off; empty after a handoff, until it has a step of this sim: the giver's steps are
+    /// not here.
+    acknowledged: Vec<FishingState>,
     /// The steps the client has not acknowledged.
     unacknowledged: Vec<StateTransition>,
     /// The version of the newest list sent.
@@ -324,6 +328,7 @@ impl Default for Steps {
     fn default() -> Self {
         Self {
             next: 0,
+            acknowledged: vec![FishingState::FishingUnequipped],
             unacknowledged: Vec::new(),
             version: FIRST_VERSION,
             changed: false,
@@ -372,6 +377,11 @@ impl PlayerFishing {
         Self {
             steps: Steps {
                 next: next_sequence,
+                acknowledged: if next_sequence == 0 {
+                    vec![FishingState::FishingUnequipped]
+                } else {
+                    Vec::new()
+                },
                 version: list_version.max(FIRST_VERSION),
                 ..Steps::default()
             },
@@ -417,9 +427,38 @@ impl PlayerFishing {
 
     /// The client has every step before `next_sequence`: they leave the list.
     pub(super) fn acknowledge(&mut self, next_sequence: u16) {
-        self.steps
-            .unacknowledged
-            .retain(|step| next_sequence.wrapping_sub(step.sequence) as i16 <= 0);
+        let steps = &mut self.steps;
+        let waits = |step: &StateTransition| next_sequence.wrapping_sub(step.sequence) as i16 <= 0;
+        let (unacknowledged, had): (Vec<_>, Vec<_>) =
+            steps.unacknowledged.drain(..).partition(waits);
+        steps.unacknowledged = unacknowledged;
+        if !had.is_empty() {
+            steps.acknowledged = had.iter().map(|step| step.state).collect();
+        }
+    }
+
+    /// The fishing state the next input record counts for, which claims `claim`: the claim when it
+    /// is a state the server gave the client and the client may be in, else the newest state. The
+    /// client acknowledges the steps of a list at once and goes through them one record at a time
+    /// (retail, two fishing sessions: 7 of 2,897 records claim the first of two steps right after
+    /// the acknowledgement of both).
+    pub(super) fn record_state(&mut self, claim: Option<u8>) -> FishingState {
+        let Steps {
+            acknowledged,
+            unacknowledged,
+            ..
+        } = &mut self.steps;
+        let counts = claim
+            .and_then(|claim| FishingState::of(claim.into()))
+            .filter(|state| {
+                acknowledged.is_empty()
+                    || acknowledged.contains(state)
+                    || unacknowledged.iter().any(|step| step.state == *state)
+            });
+        if acknowledged.len() > 1 {
+            acknowledged.remove(0);
+        }
+        counts.unwrap_or(self.state)
     }
 
     /// The own fishing state for the next bundle: the whole list with the first card, the list
@@ -943,14 +982,6 @@ impl SimWorld {
             };
             self.fishing_actions(entity, actions, now_ms);
         }
-    }
-
-    /// Whether the attack key of the client of `connection` fishes: its pole is out.
-    pub fn fishing_holds_attack(&self, connection: &ConnectionRef) -> bool {
-        self.by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .is_some_and(|player| player.fishing.pole_out())
     }
 
     /// A fishing call of the client of `connection`: an acknowledgement, or a bait to apply (557
@@ -1915,6 +1946,57 @@ mod tests {
         assert_eq!(member.component, FISHING_COMPONENT);
     }
 
+    /// The states that count when the next record claims them.
+    fn counted(fishing: &PlayerFishing) -> Vec<FishingState> {
+        (0..=u8::MAX)
+            .filter_map(|claim| FishingState::of(claim.into()).map(|state| (claim, state)))
+            .filter(|(claim, state)| fishing.clone().record_state(Some(*claim)) == *state)
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// a record's fishing state counts from the step the client may still be in to the newest one,
+    /// also with two steps at once; any other claim reads as the newest state
+    #[test]
+    fn a_claimed_fishing_state_counts_only_while_the_client_may_be_in_it() {
+        use FishingState::{
+            CastStart, FishingEnded, FishingEquipped, FishingStarted, FishingUnequipped,
+        };
+        let mut fishing = PlayerFishing::default();
+        assert_eq!(counted(&fishing), [FishingUnequipped]);
+        fishing.enter(FishingStarted);
+        fishing.acknowledge(1);
+        assert_eq!(counted(&fishing), [FishingStarted]);
+        fishing.end();
+        assert_eq!(
+            counted(&fishing),
+            [FishingEquipped, FishingStarted, FishingEnded]
+        );
+        for claim in [None, Some(u8::MAX), u8::try_from(CastStart.value()).ok()] {
+            assert_eq!(fishing.record_state(claim), FishingEquipped, "{claim:?}");
+        }
+        fishing.acknowledge(3);
+        assert_eq!(counted(&fishing), [FishingEquipped, FishingEnded]);
+        let ended = u8::try_from(FishingEnded.value()).ok();
+        assert_eq!(fishing.record_state(ended), FishingEnded);
+        assert_eq!(counted(&fishing), [FishingEquipped]);
+        fishing.acknowledge(3);
+        assert_eq!(counted(&fishing), [FishingEquipped]);
+    }
+
+    /// after a handoff the claim counts until the client has a step of the new sim
+    #[test]
+    fn a_claimed_fishing_state_goes_over_a_handoff() {
+        use FishingState::{FishingEquipped, FishingUnequipped, StartedEquippingFishing};
+        const NEXT: u16 = 4;
+        let mut fishing = PlayerFishing::continuing(NEXT, FIRST_VERSION, None);
+        assert!(counted(&fishing).contains(&FishingEquipped));
+        assert_eq!(fishing.record_state(None), FishingUnequipped);
+        fishing.enter(StartedEquippingFishing);
+        fishing.acknowledge(NEXT + 1);
+        assert_eq!(counted(&fishing), [StartedEquippingFishing]);
+    }
+
     /// A shore along x: dry land west of [`SHORE_X`], a lake east of it.
     struct Shore {
         sea_level_m: f32,
@@ -2178,8 +2260,8 @@ mod tests {
     /// A musket in weapon option 1, then the fishing key (retail `Fishing`: the pole in the
     /// gather hand at `FishingEquipped`, 1782652225355, and back in its slot at
     /// `FishingUnequipped`, 1782652274088): the musket goes away, the pole is in slot 9 and in
-    /// the hand while it is out, the attack key fishes (no shot: the server reads no attack
-    /// key and holds no drawn weapon), and the put-away takes the pole out of the hand.
+    /// the hand while it is out with no weapon drawn, and the put-away takes the pole out of the
+    /// hand.
     #[test]
     fn the_pole_is_in_the_gather_hand_while_it_is_out_and_the_musket_stays_away() {
         use nw_content::fishing::FishingRules;
@@ -2253,6 +2335,10 @@ mod tests {
                 .map(|item| item.item_index);
             (shown, gear.hands().drawn, gear.drawn())
         };
+        let pole_out = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.fishing.pole_out()
+        };
         let toggle = FishingKeys {
             toggle: true,
             ..FishingKeys::default()
@@ -2274,10 +2360,7 @@ mod tests {
             (Some(pole.item_index), Some(slot::GATHERABLE_HAND), None),
             "the pole is in the gather hand"
         );
-        assert!(
-            world.fishing_holds_attack(&player_connection),
-            "the attack key casts"
-        );
+        assert!(pole_out(&world), "the attack key casts");
         press(&mut world, 2, NOW + EQUIP_MS);
         world.tick_fishing(NOW + EQUIP_MS + UNEQUIP_MS);
         assert_eq!(
@@ -2285,7 +2368,7 @@ mod tests {
             (None, None, None),
             "the pole is back in its slot; the musket stays away"
         );
-        assert!(!world.fishing_holds_attack(&player_connection));
+        assert!(!pole_out(&world));
         assert!(world.wears_pole(entity));
     }
 

@@ -88,6 +88,8 @@ pub mod keys {
     pub const ACTIVITY_PENALTIES: &str = "javelin.gamemode-activity-type-penalty-overrides";
     /// Game modes the matchmaking service runs.
     pub const MATCHMAKING_MODES: &str = "javelin.game-mode-matchmaking-service-enabled-modes";
+    /// The client's dungeon screens ask for no least group size (client cvar `FUN_1400c3ca0`).
+    pub const EASY_DUNGEON_TESTING: &str = "javelin.enable-easy-dungeon-testing";
     /// Company-only war slots.
     pub const COMPANY_ONLY_WAR_SLOTS: &str = "javelin.social.enable-company-only-war-slots";
     /// The server's Twitch system.
@@ -471,6 +473,8 @@ pub struct GameModes {
     pub activity_penalty_seconds: Vec<(String, u64)>,
     /// `game-mode-matchmaking-service-enabled-modes`.
     pub matchmaking_modes: Vec<String>,
+    /// `enable-easy-dungeon-testing`; `None`: the client default, off.
+    pub easy_dungeon_testing: Option<bool>,
 }
 
 /// The travel keys (the client's registration `FUN_14358d7c0` for the housing ones and
@@ -650,6 +654,7 @@ impl GameplayConfig {
                 scheduler_cadence_seconds: entries(stack, keys::SCHEDULER_CADENCE, whole)?,
                 activity_penalty_seconds: entries(stack, keys::ACTIVITY_PENALTIES, whole)?,
                 matchmaking_modes: stack.texts(keys::MATCHMAKING_MODES)?,
+                easy_dungeon_testing: stack.bool(keys::EASY_DUNGEON_TESTING)?,
             },
             company_only_war_slots: stack.bool(keys::COMPANY_ONLY_WAR_SLOTS)?,
             twitch_system: stack.bool(keys::TWITCH_SYSTEM)?,
@@ -684,6 +689,12 @@ impl GameplayConfig {
     /// (retail: no item record of 730 ledgers lost durability, through deaths and gathers).
     pub fn durability_loss(&self) -> bool {
         self.item_durability_loss.unwrap_or(DURABILITY_LOSS_DEFAULT)
+    }
+
+    /// Whether one player alone may enter an expedition, a raid or a season trial:
+    /// `javelin.enable-easy-dungeon-testing`, off by default (retail's group size).
+    pub fn solo_dungeons(&self) -> bool {
+        self.game_modes.easy_dungeon_testing.unwrap_or_default()
     }
 
     /// Whether an item of `item_class` (an `ItemClass` cell, `+`-separated, for example
@@ -869,6 +880,7 @@ mod tests {
                     ("Catacombs".to_owned(), 300)
                 ],
                 matchmaking_modes: vec!["OutpostRush".to_owned(), "Dungeon".to_owned()],
+                easy_dungeon_testing: None,
             }
         );
         assert_eq!(config.company_only_war_slots, Some(false));

@@ -1413,6 +1413,7 @@ mod unit_tests {
             damage_table: None,
             damage_table_id: None,
             weapon_item: None,
+            ammo_item: None,
             default_tags: tags.iter().map(|tag| decoder.intern(tag)).collect(),
             nw_tags: Vec::new(),
             triggers: Vec::new(),

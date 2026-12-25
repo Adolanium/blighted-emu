@@ -217,8 +217,9 @@ impl HomingRun {
 /// One step at `now_ms` of the homing runs of a mob's attack on `body`, whose target stands at
 /// `target`: each clip that starts takes the target when it stands in its wedge (else the clip
 /// does nothing); each running clip turns the body and moves it in. A `rooted` body only turns
-/// (its move curve goes on without travel). `slide(from, to)` is where the move from `from` to
-/// `to` ends on the floors, `None` when a wall or an edge stops it: that ends the clip's move.
+/// (its move curve goes on without travel). `slide(from, to)` is where the move of the body
+/// `from` to `to` ends on the floors and before the players' bodies, `None` when a wall or an edge
+/// stops it: that ends the clip's move.
 /// The runs that are over leave `runs`.
 pub fn step(
     runs: &mut Vec<HomingRun>,
@@ -226,7 +227,7 @@ pub fn step(
     body: &mut Body,
     target: Option<Position>,
     rooted: bool,
-    mut slide: impl FnMut(Position, Position) -> Option<Position>,
+    mut slide: impl FnMut(Body, Position) -> Option<Position>,
 ) {
     for run in runs.iter_mut() {
         if now_ms < run.starts_ms {
@@ -286,7 +287,7 @@ pub fn step(
             y: body.position.y + step[1],
             z: body.position.z,
         };
-        match slide(body.position, goal) {
+        match slide(*body, goal) {
             Some(end) => body.position = end,
             None => started.move_done = true,
         }
@@ -446,7 +447,7 @@ mod tests {
         }
     }
 
-    fn free(_: Position, to: Position) -> Option<Position> {
+    fn free(_: Body, to: Position) -> Option<Position> {
         Some(to)
     }
 

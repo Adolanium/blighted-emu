@@ -138,6 +138,8 @@ const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The level whose world file names the capitals of `alias-spawners`.
 const ALIAS_SPAWNERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The levels of the random encounter file.
+const RANDOM_ENCOUNTERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels of the map cut: the sims share only the open world.
 const MAP_CUT_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
@@ -701,19 +703,6 @@ pub const STEPS: [StepSpec; 52] = [
         &[],
     ),
     install_step(
-        Step::Collision,
-        "collision",
-        StepLevels::Named(&COLLISION_LEVELS),
-        &[StepFile::Level(COLLISION)],
-        &[
-            StepFile::Level(WORLD),
-            StepFile::Level(WATER),
-            StepFile::Build(TOWN_PROPS),
-            StepFile::Build(TOWN_STATIONS),
-            StepFile::Build(STATION_BUILDINGS),
-        ],
-    ),
-    install_step(
         Step::Roads,
         "roads",
         StepLevels::Named(&ROADS_LEVELS),
@@ -828,9 +817,9 @@ pub const STEPS: [StepSpec; 52] = [
     install_step(
         Step::RandomEncounters,
         "random-encounters",
-        StepLevels::None,
+        StepLevels::Named(&RANDOM_ENCOUNTERS_LEVELS),
         &[StepFile::Build(RANDOM_ENCOUNTERS)],
-        &[],
+        &[StepFile::Build(BUNDLE), StepFile::Level(WORLD)],
     ),
     install_step(
         Step::SeasonalSpawns,
@@ -934,21 +923,6 @@ pub const STEPS: [StepSpec; 52] = [
         needs_server_pak: false,
     },
     StepSpec {
-        step: Step::MapCut,
-        command: "map-cut",
-        levels: StepLevels::Named(&MAP_CUT_LEVELS),
-        outputs: &[StepFile::Build(MAP_CUT)],
-        inputs: &[
-            StepFile::Level(WORLD),
-            StepFile::Level(ROADS),
-            StepFile::Level(QUEST_VOLUMES),
-            StepFile::Level(COLLISION),
-            StepFile::Build(BUNDLE),
-        ],
-        needs_game_dir: false,
-        needs_server_pak: false,
-    },
-    StepSpec {
         step: Step::PlayerBuilds,
         command: "player-builds",
         levels: StepLevels::None,
@@ -1030,6 +1004,35 @@ pub const STEPS: [StepSpec; 52] = [
             StepFile::Build(BUNDLE),
         ],
     ),
+    install_step(
+        Step::Collision,
+        "collision",
+        StepLevels::Named(&COLLISION_LEVELS),
+        &[StepFile::Level(COLLISION)],
+        &[
+            StepFile::Level(WORLD),
+            StepFile::Level(WATER),
+            StepFile::Build(TOWN_PROPS),
+            StepFile::Build(TOWN_STATIONS),
+            StepFile::Build(STATION_BUILDINGS),
+            StepFile::Build(ENCOUNTER_OBJECTS),
+        ],
+    ),
+    StepSpec {
+        step: Step::MapCut,
+        command: "map-cut",
+        levels: StepLevels::Named(&MAP_CUT_LEVELS),
+        outputs: &[StepFile::Build(MAP_CUT)],
+        inputs: &[
+            StepFile::Level(WORLD),
+            StepFile::Level(ROADS),
+            StepFile::Level(QUEST_VOLUMES),
+            StepFile::Level(COLLISION),
+            StepFile::Build(BUNDLE),
+        ],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
     install_step(
         Step::DungeonEntrances,
         "dungeon-entrances",
@@ -1723,7 +1726,8 @@ mod tests {
                 "water/ftue_v2",
                 "town-props",
                 "town-stations",
-                "station-buildings"
+                "station-buildings",
+                "encounter-objects"
             ]
         );
         let catacombs = FileRef::level(COLLISION, CATACOMB_LEVEL);

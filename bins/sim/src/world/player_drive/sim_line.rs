@@ -50,6 +50,9 @@ const PUSH_RECORDS: usize = 90;
 const OPEN_RECORDS: usize = 80;
 const READY_RECORDS: usize = 960;
 const TWO_SIMS: [&str; 2] = ["sim-a", "sim-b"];
+/// No mob wakes for a player this far from it, m: a mob of the cave would kill the one who waits
+/// for the wall and does not fight back.
+const MOBS_ASLEEP_M: f32 = 0.01;
 
 /// The two sims by the real map cut: `sim-b` has the block of the cave's middle, `sim-a` every
 /// other one.
@@ -107,7 +110,8 @@ struct Crossing {
 impl Crossing {
     /// The player stands where it fires the north cannon.
     fn new() -> Self {
-        let (config, level, _) = retail_config_and_world("cannon-cave");
+        let (mut config, level, _) = retail_config_and_world("cannon-cave");
+        config.combat.wake_radius_m = Some(MOBS_ASLEEP_M);
         let cut = real_table();
         let [world, other] = TWO_SIMS.map(|name| {
             let mut world = offline_world(&config, &level, false).expect("world");

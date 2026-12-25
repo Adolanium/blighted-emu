@@ -176,7 +176,8 @@ pub use seasons::{
 };
 pub use session::{create_launcher_session, delete_launcher_session, launcher_session_account};
 pub use social::{
-    AccountTitle, StoredPlayer, clear_new_account_titles, earn_account_titles, stored_players,
+    AccountTitle, AccountTitles, StoredPlayer, clear_new_account_titles, earn_account_titles,
+    stored_players,
 };
 pub use social_graph::{
     CREST_LEN, CROSSPLAY_LEN, CoinReturn, Company, CompanyInvite, CompanyListing, CompanyMember,

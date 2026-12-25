@@ -30,7 +30,7 @@ use nw_content::combat::{
     AffixDamage, AttackRow, CombatData, DamageCategory, IncomingHit, LevelRow, MobGuard,
     RangedBlock, TauntRow, WeaponRow,
 };
-use nw_content::passive_abilities::Trigger;
+use nw_content::passive_abilities::{HitTraits, Trigger};
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
 use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
@@ -1029,7 +1029,7 @@ impl SimWorld {
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let attack = PlayerAttack {
             base_damage: weapon.base_damage * gear_score.map_or(1.0, weapon_damage_scale),
-            coefficient: row.coefficient,
+            coefficient: row.coefficient * self.shot_damage(&weapon, row),
             scaling: self.damage_scaling(entity, &weapon),
             can_crit: row.can_crit,
             crit_chance,
@@ -1390,6 +1390,21 @@ impl SimWorld {
         Err(AttackRefusal::TooFast)
     }
 
+    /// the ammo's damage factor on a hit of `row` with `weapon`, on a mob or a player (the
+    /// latter Inferred)
+    fn shot_damage(&self, weapon: &WeaponRow, row: &AttackRow) -> f64 {
+        let shot = self
+            .content
+            .passive_abilities
+            .hit(RowKey::of(&row.table, &row.damage_id))
+            .is_some_and(HitTraits::takes_ammo);
+        if shot {
+            weapon.shot_damage
+        } else {
+            PLAIN_DAMAGE_FACTOR
+        }
+    }
+
     /// Lands one hit of `strike` at `now_ms`: rolls the damage of its weapon (else the config's)
     /// and row against the target's level, applies it here or sends it to the target's sim, and
     /// tells the attacker with the message `dealt` makes of the amount, the crit, the kill and the
@@ -1466,7 +1481,7 @@ impl SimWorld {
         let attack = PlayerAttack {
             base_damage: weapon.base_damage
                 * held.map_or(1.0, |(_, gear_score)| weapon_damage_scale(gear_score)),
-            coefficient: row.coefficient,
+            coefficient: row.coefficient * self.shot_damage(&weapon, row),
             scaling: self.damage_scaling(entity, &weapon),
             can_crit: row.can_crit,
             crit_chance,
@@ -2446,7 +2461,10 @@ impl SimWorld {
         living.extend(self.mobs.living_awake_near(at));
         living
             .into_iter()
-            .map(|(mob, place)| (mob, self.mob_trails.shown(mob).unwrap_or(place)))
+            .map(|(mob, place)| {
+                let shown = self.mob_trails.shown(mob);
+                (mob, shown.map_or(place, |(_, shown_at)| shown_at))
+            })
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
             .map(|(mob, place)| {
                 let body = self
@@ -2456,6 +2474,14 @@ impl SimWorld {
                 (mob, body)
             })
             .collect()
+    }
+
+    /// whether mob `mob` goes through the players' bodies where their clients show it: a clip has its
+    /// collision off
+    pub(super) fn passes_bodies(&self, mob: u64) -> bool {
+        self.mob_trails
+            .shown(mob)
+            .is_some_and(|(shown_ms, _)| self.mobs.passed_bodies(mob, shown_ms))
     }
 
     /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
@@ -3328,6 +3354,11 @@ impl SimWorld {
                 .weapon
                 .as_deref()
                 .and_then(|weapon| data.weapon_of_item(weapon));
+            let ammo = strike
+                .ranged
+                .as_ref()
+                .and_then(|clip| clip.ammo.as_deref())
+                .map_or(PLAIN_DAMAGE_FACTOR, |ammo| data.ammo_damage(ammo));
             let incoming = self.incoming_hit(intent.mob, defender, row);
             let block_stamina = weapon
                 // A few dozen stamina points.
@@ -3337,7 +3368,7 @@ impl SimWorld {
             return MobHitStyle {
                 tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
                 affix: row.affix,
-                damage_scale: row.coefficient,
+                damage_scale: row.coefficient * ammo,
                 block_stamina: block_stamina * empower,
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
                 ranged: false,
@@ -3922,7 +3953,7 @@ pub(super) mod tests {
     use crate::combat::test_support::{TEST_PLAYER_HEALTH, test_data_of};
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
-    use crate::mobs::{VitalsSpawn, mob_entity};
+    use crate::mobs::{RESPAWN_LOOK_MS, VitalsSpawn, mob_entity};
     use crate::travel_rules::tests::respawn_rules;
     use crate::world::duel::tests::{statuses, winner};
     use crate::world::game_mode_entity::PLAYING_STATUS;
@@ -3950,7 +3981,8 @@ pub(super) mod tests {
     const MOB_HEALTH: u32 = 1000;
     const INTERVAL_MS: u64 = crate::config::DEFAULT_MIN_ATTACK_INTERVAL_MS;
     const TICK_MS: u64 = 33;
-    const MOB_RESPAWN_MS: u64 = crate::config::DEFAULT_MOB_RESPAWN_MS;
+    /// retail's longest wait for a normal dead mob
+    const LONGEST_MOB_RESPAWN_MS: u64 = 300_000;
     /// The committed `min_respawn_ms`.
     const MIN_RESPAWN_MS: u64 = 2_000;
     /// Far beyond any wait.
@@ -8072,9 +8104,11 @@ pub(super) mod tests {
             world.attack(&connection(1), mob(), LIGHT, killed_at + INTERVAL_MS),
             Err(AttackRefusal::TargetDead)
         );
-        tick(&mut world, killed_at + MOB_RESPAWN_MS - 1);
+        // the player stays beside it: the longest wait, then the next look at the dead mobs
+        let due_at = killed_at + LONGEST_MOB_RESPAWN_MS;
+        tick(&mut world, due_at - 1);
         assert!(mob_health(&mut world).is_dead());
-        tick(&mut world, killed_at + MOB_RESPAWN_MS);
+        tick(&mut world, due_at.next_multiple_of(RESPAWN_LOOK_MS));
         assert_eq!(mob_health(&mut world).current(), MOB_HEALTH);
     }
 

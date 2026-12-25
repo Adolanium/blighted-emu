@@ -26,16 +26,16 @@ use super::components::{
     set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
 use super::facets;
-use super::layers::{Layer, layers, update};
+use super::layers::{Layer, layers, running_speed, update};
 use super::machine::Machine;
 use super::motion::{self, ClipStep, ScriptMotion, take_motion};
 use super::player::{
     CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
     PlayerObjects, StatusEffectEnd, collision_ignores, condition, hand_maps, make_player, marker,
-    set_body, set_builder, set_gear, set_input, tag,
+    set_body, set_body_slows, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
-use super::steps::{StepEvent, take_steps};
+use super::steps::{StepEvent, body_slows, take_steps};
 use super::template::{build_template, make_sequence_times};
 use super::value::Address;
 use crate::character::CapsuleShape;
@@ -151,6 +151,8 @@ pub struct RunnerStep {
     pub motion: ScriptMotion,
     /// What the clip of [`ScriptMotion::clip`]'s layer did with the body.
     pub clip_step: ClipStep,
+    /// How long the record is for the body, s: shorter while its attack waits for the round trip.
+    pub body_s: f32,
     /// What the script asked of the server, in order.
     pub events: Vec<StepEvent>,
     /// The CRC-32 of the id of each status effect the script put on, in order.
@@ -190,6 +192,7 @@ impl PlayerRunner {
         let Self {
             machine, objects, ..
         } = self;
+        let slows = body_slows(machine, objects.instance)?;
         set_body(&mut machine.host, objects, &facts.body)?;
         let rotation = facts
             .body
@@ -210,9 +213,15 @@ impl PlayerRunner {
         machine.host.round_trip = facts.round_trip;
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
+        set_body_slows(machine, objects, slows)?;
         facets::place_climb(machine, objects)?;
         update(machine, objects.instance, frame_s)?;
-        let motion = take_motion(machine, objects, frame_s)?;
+        let body_s = if slows {
+            frame_s * running_speed(machine, objects.instance)?
+        } else {
+            frame_s
+        };
+        let motion = take_motion(machine, objects, slows, frame_s)?;
         let clip_step = match motion.clip {
             Some(clip) => clip_step(machine, objects.instance, clip.layer)?,
             None => ClipStep::default(),
@@ -221,6 +230,7 @@ impl PlayerRunner {
             layers: layers(machine, objects.instance, objects.ctx)?,
             motion,
             clip_step,
+            body_s,
             events: take_steps(&mut machine.host),
             status_effects: machine.host.take_status_effects(),
             status_effect_ends: machine.host.take_status_effect_ends(),
@@ -282,22 +292,23 @@ mod local_data_tests {
 
     use nw_content::ContentBundle;
     use nw_content::combat::CombatSource;
+    use nw_content::fishing::FISHING_POLE_CLASS;
     use nw_content::gathering::Gatherables;
     use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
-    use nw_content::player_items::PlayerItems;
+    use nw_content::player_items::{PlayerItem, PlayerItems};
     use nw_content::status_effects::{
         JUMP_PADS_CATEGORY, JumpKind, JumpModifier, StatusEffectRules,
     };
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::player_builds::{PlayerBuilds, WeaponMastery};
-    use nw_messages::ClientActivity;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
     use nw_messages::client_input::{Bit8, GATHER_KIND, InputPosition, InteractionRequest};
     use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice, JUMP_PAD_FLAG_BIT};
-    use nw_messages::paperdoll::SlotBits;
+    use nw_messages::paperdoll::{SlotBits, slot};
     use nw_messages::wire::RAW_ID_LEN;
+    use nw_messages::{ClientActivity, FishingState, Hands, PerformanceStage};
 
     use super::super::CONTROL_FREE;
     use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer, PlayerBuses};
@@ -339,22 +350,27 @@ mod local_data_tests {
     /// The body of a player over flat ground at height 0 after `step`, as the server moves it:
     /// the clip's root with its own lift, the keys, and gravity off the floor.
     fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
-        let motion = &step.motion;
+        let RunnerStep {
+            motion,
+            body_s: frame_s,
+            ..
+        } = step;
+        let frame_s = *frame_s;
         let BodyStep {
             rotation,
             step: along,
             own_mps,
-        } = motion.body_step(step.clip_step, FRAME_S);
+        } = motion.body_step(step.clip_step, frame_s);
         let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
-            fall_mps + along.gravity * FALL_GRAVITY_MPS2 * FRAME_S
+            fall_mps + along.gravity * FALL_GRAVITY_MPS2 * frame_s
         } else {
             0.0
         };
-        let height = (body.place[2] + along.lift_m - fall_mps * FRAME_S).max(0.0);
+        let height = (body.place[2] + along.lift_m - fall_mps * frame_s).max(0.0);
         let went = [
-            along.move_m[0] / FRAME_S,
-            along.move_m[1] / FRAME_S,
-            (height - body.place[2]) / FRAME_S,
+            along.move_m[0] / frame_s,
+            along.move_m[1] / frame_s,
+            (height - body.place[2]) / frame_s,
         ];
         let body = PlayerBody {
             place: [
@@ -406,6 +422,9 @@ mod local_data_tests {
         presses: Option<(u16, u32)>,
         /// The place its camera is locked on.
         locked_on: Option<InputPosition>,
+        /// The fishing states the server gives it, each from its record on, with the gear it then
+        /// has.
+        fishing: Vec<(u16, FishingState, PlayerGear)>,
         /// The round trip of its network.
         round_trip: Duration,
         /// The record before which it changes the sim.
@@ -496,6 +515,7 @@ mod local_data_tests {
                 holds: Vec::new(),
                 effects: None,
                 spell_says: None,
+                fishing: Vec::new(),
                 round_trip: Duration::ZERO,
                 next_sim_at: None,
             }
@@ -571,6 +591,14 @@ mod local_data_tests {
                     record.row_3_position = Some(target);
                 }
                 before = controls;
+                let mut state = scene.state;
+                let given = scene.fishing.iter().rfind(|(from, ..)| *from <= counter);
+                if let Some((from, fishing, now_has)) = given {
+                    state.fishing = *fishing;
+                    if *from == counter {
+                        gear = now_has.clone();
+                    }
+                }
                 let facts = RunnerFacts {
                     control: CONTROL_FREE,
                     body: PlayerBody {
@@ -578,7 +606,7 @@ mod local_data_tests {
                         ..body
                     },
                     gear: &gear,
-                    state: scene.state,
+                    state,
                     spell_place: asks_for_ray.then_some(SpellPlace::Passed),
                     gathering: scene.gathering.unwrap_or_default(),
                     cooldowns: PlayerCooldowns::default(),
@@ -868,18 +896,7 @@ mod local_data_tests {
                 active: in_hand,
                 attached: in_hand,
                 worn: tool
-                    .map(|tool| WornItem {
-                        slot: GATHER_HAND,
-                        classes: tool.classes.clone(),
-                        facts: ItemFacts {
-                            weapon: tool.weapon,
-                            equippable: true,
-                            tags: tool.tags.clone(),
-                            gathers: tool.gathers.clone(),
-                            ..ItemFacts::default()
-                        },
-                        loaded_ammo: 0,
-                    })
+                    .map(|tool| worn_tool(GATHER_HAND, tool))
                     .into_iter()
                     .collect(),
                 ..PlayerGear::default()
@@ -1138,6 +1155,189 @@ mod local_data_tests {
         let heavy = play(&sword, &[REST, (30, &[ClientKey::Attack]), (60, &[])]);
         assert_eq!(base(&heavy), [SWORD_IDLE, CHARGE, HEAVY, SWORD_IDLE]);
         assert_eq!(hit_rows(&heavy), [HEAVY_ROW]);
+    }
+
+    /// `tool` in paperdoll slot `slot`.
+    fn worn_tool(slot: u32, tool: &PlayerItem) -> WornItem {
+        WornItem {
+            slot,
+            classes: tool.classes.clone(),
+            facts: ItemFacts {
+                weapon: tool.weapon,
+                equippable: true,
+                tags: tool.tags.clone(),
+                gathers: tool.gathers.clone(),
+                ..ItemFacts::default()
+            },
+            loaded_ammo: 0,
+        }
+    }
+
+    /// A sword put away, as a player has it with a tool in the hands.
+    fn sword_put_away() -> PlayerGear {
+        let mut sword = gear(MAIN_HAND_1);
+        sword.sheathed = SlotBits::of(MAIN_HAND_1..=OFF_HAND_1);
+        sword
+    }
+
+    /// The sword put away and `pole` in its slot, and in the gather hand with `in_hand`.
+    fn with_pole(pole: &PlayerItem, in_hand: bool) -> PlayerGear {
+        const FISHING_SLOT: u32 = 37;
+        let mut gear = sword_put_away();
+        gear.worn.push(worn_tool(FISHING_SLOT, pole));
+        if in_hand {
+            let hands = Hands {
+                drawn: Some(slot::GATHERABLE_HAND),
+                active: Some(MAIN_HAND_1),
+                attached: true,
+                ..Hands::default()
+            };
+            gear.worn.push(worn_tool(slot::GATHERABLE_HAND, pole));
+            gear.sheathed = hands.sheathed();
+            gear.attached = hands.attached();
+        }
+        gear
+    }
+
+    /// The game's first fishing pole.
+    fn fishing_pole() -> &'static PlayerItem {
+        let is_pole =
+            |item: &PlayerItem| item.classes.iter().any(|class| class == FISHING_POLE_CLASS);
+        let mut items = arsenal().items.iter().map(|(_, item)| item);
+        items.find(|item| item.weapon && is_pole(item)).unwrap()
+    }
+
+    /// The attack key held to a charged heavy attack, let go, then pressed short.
+    const ATTACK_KEY: [(u16, &[ClientKey]); 4] = [
+        (30, &[ClientKey::Attack]),
+        (40, &[]),
+        (3, &[ClientKey::Attack]),
+        (40, &[]),
+    ];
+
+    /// The attacks of the sword that the player of `scene` plays while it holds `keys`, and its
+    /// hits.
+    fn swings(scene: &Scene, keys: &[(u16, &[ClientKey])]) -> (Vec<u32>, Vec<u32>) {
+        let records = play_scene(template(), scene, keys).unwrap();
+        let mut played = base(&records);
+        played.retain(|sequence| [CHARGE, LIGHT, HEAVY].contains(sequence));
+        (played, hit_rows(&records))
+    }
+
+    /// the attack key swings a sword that is put away, so the two tests after this one say
+    /// something
+    #[test]
+    fn the_attack_key_swings_with_nothing_in_the_way() {
+        let scene = Scene {
+            gear: sword_put_away(),
+            ..Scene::default()
+        };
+        let (played, _) = swings(&scene, &[&[REST][..], &ATTACK_KEY].concat());
+        assert_eq!(played, [CHARGE, HEAVY, CHARGE, LIGHT]);
+    }
+
+    /// the attack key fishes with the pole out: the script swings no weapon in any fishing state
+    /// the pole is out in
+    #[test]
+    fn the_attack_key_swings_no_weapon_with_the_pole_out() {
+        use FishingState::{FishingEnded, FishingEquipped, StartedEquippingFishing};
+        const TAKES_OUT: u16 = REST.0 + 2;
+        const EQUIP_RECORDS: u16 = 16;
+        const OUT: u16 = TAKES_OUT + EQUIP_RECORDS;
+        const FISHES: u16 = OUT + REST.0;
+        let pole = fishing_pole();
+        let mut swung = Vec::new();
+        for value in FishingEquipped.value()..=FishingEnded.value() {
+            let fishes = FishingState::of(value).unwrap();
+            let scene = Scene {
+                gear: with_pole(pole, false),
+                fishing: vec![
+                    (TAKES_OUT, StartedEquippingFishing, with_pole(pole, false)),
+                    (OUT, FishingEquipped, with_pole(pole, true)),
+                    (FISHES, fishes, with_pole(pole, true)),
+                ],
+                ..Scene::default()
+            };
+            let toggle: [(u16, &[ClientKey]); 3] =
+                [REST, (1, &[ClientKey::Fishing]), (FISHES - TAKES_OUT, &[])];
+            let (played, hits) = swings(&scene, &[&toggle[..], &ATTACK_KEY].concat());
+            if !played.is_empty() || !hits.is_empty() {
+                swung.push((fishes, played, hits));
+            }
+        }
+        assert!(swung.is_empty(), "{swung:?}");
+    }
+
+    /// a client that claims an old fishing state gains nothing: with the pole in the hand the script
+    /// does the same in each state, whatever the keys
+    #[test]
+    fn a_false_fishing_state_changes_nothing_with_the_pole_in_the_hand() {
+        use ClientKey::{Ability1, Attack, Block, Dodge, Forward, Jump, Weapon2};
+        const CLAIMS_AT: u16 = 4;
+        const KEYS: [(u16, &[ClientKey]); 13] = [
+            (CLAIMS_AT + 2, &[]),
+            (12, &[Attack]),
+            (4, &[]),
+            (6, &[Block]),
+            (4, &[Block, Attack]),
+            (3, &[Ability1]),
+            (8, &[Forward]),
+            (2, &[Forward, Dodge]),
+            (14, &[Forward]),
+            (3, &[Jump]),
+            (3, &[Weapon2]),
+            (4, &[Attack]),
+            (8, &[]),
+        ];
+        let pole = fishing_pole();
+        let steps = |claimed: FishingState| -> Vec<RunnerStep> {
+            let scene = Scene {
+                gear: with_pole(pole, true),
+                fishing: vec![
+                    (1, FishingState::FishingEquipped, with_pole(pole, true)),
+                    (CLAIMS_AT, claimed, with_pole(pole, true)),
+                ],
+                ..Scene::default()
+            };
+            let records = play_scene(template(), &scene, &KEYS).unwrap();
+            records.into_iter().map(|record| record.step).collect()
+        };
+        let honest = steps(FishingState::FishingEquipped);
+        let states = FishingState::FishingUnequipped.value()..=FishingState::FishingEnded.value();
+        let claims: Vec<FishingState> = states.filter_map(FishingState::of).collect();
+        let changed = errors_of(&claims, |claimed| {
+            let first = steps(*claimed)
+                .iter()
+                .zip(&honest)
+                .position(|(now, then)| now != then);
+            first
+                .map(|at| format!("{claimed:?} from record {}", at + 1))
+                .into_iter()
+                .collect()
+        });
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    /// the attack key plays notes in a performance: the script swings no weapon in any stage
+    #[test]
+    fn the_attack_key_swings_no_weapon_in_a_performance() {
+        const STAGES: std::ops::RangeInclusive<u8> =
+            PerformanceStage::WaitingToJoin as u8..=PerformanceStage::PostShow as u8;
+        for performance_stage in STAGES {
+            let scene = Scene {
+                gear: sword_put_away(),
+                state: PlayerState {
+                    performance_stage,
+                    ..Scene::default().state
+                },
+                ..Scene::default()
+            };
+            let (played, hits) = swings(&scene, &[&[REST][..], &ATTACK_KEY].concat());
+            assert!(
+                played.is_empty() && hits.is_empty(),
+                "{performance_stage}: {played:?}"
+            );
+        }
     }
 
     /// A light attack with the key held again before its end goes into the second charge of the
@@ -1566,16 +1766,15 @@ mod local_data_tests {
         }
 
         /// How far the body goes in each of `records` records from the first of `sequence`, m,
-        /// when a player who learned the whole tree holds the key of `ability` for `held` records
-        /// at a round trip of `round_trip`.
+        /// when a player who learned the whole tree and has `ability` on the first ability key
+        /// holds `keys` after a rest, else as in `scene`.
         fn cast_moves(
             &'static self,
-            (ability, held): (&str, u16),
-            round_trip: Duration,
+            (ability, keys): NamedKeys,
+            scene: Scene,
             sequence: u32,
             records: usize,
         ) -> Vec<f32> {
-            const CAST: u16 = 60;
             let holds =
                 |weapon: &&WeaponMastery| weapon.nodes.iter().any(|node| node.id == ability);
             let weapon = self.builds.weapons.iter().find(holds).unwrap();
@@ -1585,16 +1784,14 @@ mod local_data_tests {
                 gear: self.gear(weapon),
                 effects: Some(&self.effects),
                 abilities: on_the_first_key(lowercase_crc32(ability), learned),
-                round_trip,
-                ..Scene::default()
+                ..scene
             };
-            let keys: [(u16, &[ClientKey]); 3] =
-                [REST, (held, &[ClientKey::Ability1]), (CAST, &[])];
+            let keys = [&[REST], keys].concat();
             let played = play_scene(&self.template, &scene, &keys).unwrap();
             let first = played
                 .iter()
                 .position(|record| record.step.layers[0].sequence == Some(sequence))
-                .unwrap();
+                .unwrap_or_else(|| panic!("{:?}", base(&played)));
             played[first - 1..]
                 .windows(2)
                 .take(records)
@@ -1606,6 +1803,12 @@ mod local_data_tests {
                 .collect()
         }
     }
+
+    /// A name, and the keys held one after another with their count of records.
+    type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
+
+    /// The time of a cast with no key held.
+    const CAST: (u16, &[ClientKey]) = (60, &[]);
 
     /// The abilities of a player who `learned` these and has `ability` on its first ability key.
     fn on_the_first_key(ability: u32, learned: Vec<u32>) -> AbilitiesOfPlayer {
@@ -1637,11 +1840,15 @@ mod local_data_tests {
     /// clip time, also in the loop and in the stop after it.
     #[test]
     fn a_lunge_s_clips_start_as_the_client_s() {
-        const LUNGE: (&str, u16) = ("Ability_Rapier_Aerial_Lunge_Intro", 10);
+        const LUNGE: NamedKeys = (
+            "Ability_Rapier_Aerial_Lunge_Intro",
+            &[(10, &[ClientKey::Ability1]), CAST],
+        );
         const LOOP: u32 = 25;
         const STOP: u32 = 946;
         let arsenal = arsenal();
-        let went = |sequence, records| arsenal.cast_moves(LUNGE, Duration::ZERO, sequence, records);
+        let went =
+            |sequence, records| arsenal.cast_moves(LUNGE, Scene::default(), sequence, records);
         assert_went_as_the_client(&went(LOOP, 1), &[0.299]);
         assert_went_as_the_client(&went(STOP, 3), &[0.309, 0.250, 0.197]);
     }
@@ -1651,10 +1858,13 @@ mod local_data_tests {
     /// own beginning, and the time of the first clip does not move it.
     #[test]
     fn a_net_shot_s_second_clip_starts_as_the_client_s() {
-        const NET_SHOT: (&str, u16) = ("Ability_Blunderbuss_NetShot", 6);
+        const NET_SHOT: NamedKeys = (
+            "Ability_Blunderbuss_NetShot",
+            &[(6, &[ClientKey::Ability1]), CAST],
+        );
         const SHOT: u32 = 4465;
         assert_went_as_the_client(
-            &arsenal().cast_moves(NET_SHOT, Duration::ZERO, SHOT, 7),
+            &arsenal().cast_moves(NET_SHOT, Scene::default(), SHOT, 7),
             &[0.0, 0.0, 0.0, 0.0, 0.0, 0.077, 0.012],
         );
     }
@@ -1664,18 +1874,74 @@ mod local_data_tests {
     /// 2026-12-23, records 12141 to 12147 of the use at 12133, at a round trip of 44 ms.
     #[test]
     fn a_whirling_blade_waits_for_the_camera_as_the_client_s() {
-        const WHIRLING_BLADE: (&str, u16) = ("Ability_Sword_WhirlingBlade", 6);
+        const WHIRLING_BLADE: NamedKeys = (
+            "Ability_Sword_WhirlingBlade",
+            &[(6, &[ClientKey::Ability1]), CAST],
+        );
         const SPIN: u32 = 4957;
         const ROUND_TRIP: Duration = Duration::from_millis(44);
         const STANDS: usize = 8;
         let client_m = [0.065, 0.230, 0.348, 0.414, 0.439, 0.430, 0.386];
         let records = STANDS + client_m.len();
-        let went = arsenal().cast_moves(WHIRLING_BLADE, ROUND_TRIP, SPIN, records);
+        let scene = Scene {
+            round_trip: ROUND_TRIP,
+            ..Scene::default()
+        };
+        let went = arsenal().cast_moves(WHIRLING_BLADE, scene, SPIN, records);
         assert_went_as_the_client(&went[STANDS..], &client_m);
     }
 
-    /// A name, and the keys held one after another with their count of records.
-    type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
+    /// the great axe's whirlwind moves by the keys while its clip is scaled to nothing: it goes as
+    /// the client's own body did in the owner's client trace of 2026-12-24, records 9516 to 9525
+    /// with the way forward held, at a round trip of 67 ms
+    #[test]
+    fn a_whirlwind_goes_by_the_keys_as_the_client_s() {
+        const FORWARD: &[ClientKey] = &[ClientKey::Forward];
+        const WHIRLWIND: NamedKeys = (
+            "Ability_Greataxe_Whirlwind",
+            &[
+                (3, &[ClientKey::Ability1, ClientKey::Forward]),
+                (60, FORWARD),
+            ],
+        );
+        const SPIN: u32 = 4899;
+        const ROUND_TRIP: Duration = Duration::from_millis(67);
+        let client_m = [
+            0.034, 0.065, 0.093, 0.124, 0.154, 0.184, 0.215, 0.234, 0.235, 0.234,
+        ];
+        let scene = Scene {
+            round_trip: ROUND_TRIP,
+            ..Scene::default()
+        };
+        let went = arsenal().cast_moves(WHIRLWIND, scene, SPIN, client_m.len());
+        assert_went_as_the_client(&went, &client_m);
+    }
+
+    /// the fire staff's heavy aim moves by the keys: it goes as the client's own velocity did in
+    /// the owner's client trace of 2026-12-24, records 6882 to 6890, from a stand
+    #[test]
+    fn a_heavy_aim_goes_by_the_keys_as_the_client_s() {
+        const FLAME_AIM: NamedKeys = (
+            "Ability_Firestaff_FlameThrower",
+            &[
+                (6, &[ClientKey::Ability1]),
+                (40, &[]),
+                (30, &[ClientKey::Forward]),
+            ],
+        );
+        const AIM_STRAFE: u32 = 2278;
+        /// the fire staff's passive the player held in these records
+        const HASTE: &str = "Status_Passive_Firestaff_Pyro_Haste";
+        let client_m = [
+            0.0143, 0.0286, 0.0429, 0.0572, 0.0715, 0.0858, 0.0979, 0.0978, 0.0978,
+        ];
+        let arsenal = arsenal();
+        let haste = arsenal.effects.by_id(HASTE).unwrap().move_speed_mod as f32;
+        let mut scene = Scene::default();
+        scene.state.multipliers.move_speed += haste;
+        let went = arsenal.cast_moves(FLAME_AIM, scene, AIM_STRAFE, client_m.len());
+        assert_went_as_the_client(&went, &client_m);
+    }
 
     /// Every weapon of the mastery trees plays its attacks, its aim or block, its moves and
     /// each of its active abilities with no error, and every ability starts.

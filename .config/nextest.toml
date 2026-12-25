@@ -6,7 +6,11 @@
 # The slow group: tests on the real level and the retail data (mob AI on the real ground, quest
 # walks, the level's boards, stations and doors) and players on the installed script. About 1.5
 # to 2.4 GB each.
-sim-slow = { max-threads = 2 }
+sim-slow = { max-threads = 3 }
+# The sweeps over the player's whole script and the long clock test of an honest client: 171 to
+# 637 s each (2026-12-25). They run next to the slow group: in its places the run would pass its
+# time limit.
+sim-script-sweep = { max-threads = 4 }
 # Movement tests on the real level's player ground: about 1.1 GB each.
 sim-level = { max-threads = 2 }
 
@@ -33,6 +37,12 @@ filter = """package(sim) & (
 )"""
 test-group = "sim-slow"
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.sim.overrides]]
+filter = """(package(nw-sim-core) & test(/^slayer_script::runner::local_data_tests::every_/))
+    | (package(sim) & test(=world::anti_cheat::tests::an_honest_client_with_its_history_and_retail_bursts_counts_nothing))"""
+test-group = "sim-script-sweep"
+slow-timeout = { period = "60s", terminate-after = 13 }
 
 [[profile.sim.overrides]]
 filter = """(package(nw-sim-core) & test(/^(character|level_ground)::tests::/) & test(/railing|stairs|table_edge|fault_places|fire_cannon/))

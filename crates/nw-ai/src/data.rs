@@ -25,7 +25,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 11;
+const SCHEMA_VERSION: u32 = 12;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +136,8 @@ pub struct Archetype {
     /// mouth slot (a creature's natural weapon). Its weapon row gives a blocked hit's
     /// `BlockStaminaDamage` and the ranged profile its `CAGE-RangedAttack` clips fire from.
     pub weapon_item: Option<NameId>,
+    /// the ammo item of the slice paperdoll (slot 13): its damage factor counts for each shot
+    pub ammo_item: Option<NameId>,
     /// The Mannequin tags the creature always has (slice default tags and main-hand weapon
     /// tags, as the creature animation table).
     pub default_tags: Vec<NameId>,
@@ -1457,6 +1459,7 @@ mod tests {
                 damage_table: None,
                 damage_table_id: None,
                 weapon_item: None,
+                ammo_item: None,
                 default_tags: Vec::new(),
                 nw_tags: Vec::new(),
                 triggers: Vec::new(),

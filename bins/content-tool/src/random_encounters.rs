@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use nw_content::ContentBundle;
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RANDOM_ENCOUNTERS};
+use nw_world::area_levels::AreaLevels;
 use nw_world::level_script::{ScriptEntity, SliceScript, Spawner, Transform, slice_script};
 use nw_world::random_encounters::{
     EncounterChoice, HeldSpawner, MASTER_PREFIX, RandomEncounter, RandomEncounters, SceneMob,
 };
+use nw_world::records::{VitalsSpawn, WorldFile};
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
@@ -22,6 +25,7 @@ use crate::dungeon_scripts::{
 };
 use crate::error::ToolError;
 use crate::seasonal_spawns::area_spawner;
+use crate::world::area_levels;
 
 /// The most slices from a master's spawner to a scene's: the master names a category, whose
 /// spawner names a scene (Observed: `randomencounter_category_16bs_sandelemental`), with one
@@ -105,6 +109,7 @@ fn scene_mob(script: &SliceScript, entity: &ScriptEntity, frame: &Transform) -> 
         vitals_id: variant.vitals_id.clone(),
         category_id: variant.category_id.clone(),
         level: variant.level,
+        takes_area_level: variant.takes_area_level,
         position: position_of(&frame.then(&script.placement_of(entity.id))),
     })
 }
@@ -377,16 +382,38 @@ fn held_of(
     Ok(held)
 }
 
-/// Writes the random encounter file of `layout` from the paks of `index`.
+/// Gives each choice's mob that takes the level of its area that level: the area of the spawn of
+/// `vitals` nearest to it.
+fn take_area_levels(
+    encounters: &mut [RandomEncounter],
+    levels: &AreaLevels,
+    vitals: &[VitalsSpawn],
+) {
+    let mobs = encounters
+        .iter_mut()
+        .flat_map(|encounter| &mut encounter.choices)
+        .flat_map(|choice| &mut choice.mobs)
+        .filter(|mob| mob.takes_area_level);
+    for mob in mobs {
+        if let Some(level) = levels.level_near(vitals, &mob.position) {
+            mob.level = level;
+        }
+    }
+}
+
+/// Writes the random encounter file of `layout` from the paks of `index`, its content bundle and
+/// its open world file.
 ///
 /// # Errors
 ///
-/// Returns [`ToolError`] when a capitals file, a slice or an alias asset cannot be read, or the
-/// file cannot be written.
+/// Returns [`ToolError`] when the bundle, the world file, a capitals file, a slice or an alias
+/// asset cannot be read, or the file cannot be written.
 pub fn build_random_encounters(
     index: &PakIndex,
     layout: &ContentLayout,
 ) -> Result<RandomEncountersReport, ToolError> {
+    let levels = area_levels(&ContentBundle::load(layout)?.tables);
+    let vitals = WorldFile::load(layout, OPEN_WORLD_LEVEL)?.vitals;
     let mut slices = PakSlices::new(index);
     let mut report = RandomEncountersReport::default();
     let mut encounters = Vec::new();
@@ -413,6 +440,7 @@ pub fn build_random_encounters(
             _ => report.skipped += 1,
         }
     }
+    take_area_levels(&mut encounters, &levels, &vitals);
     let mut placed: BTreeMap<String, Vec<Transform>> = BTreeMap::new();
     for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, |path| !is_master(path))? {
         placed.entry(path).or_default().push(capital);
@@ -494,7 +522,7 @@ mod tests {
                         vitals_id: SOLDIER.to_owned(),
                         category_id: CATEGORY.to_owned(),
                         level: LEVEL,
-                        buckets: None,
+                        ..VitalsVariant::default()
                     }),
                     ..ScriptEntity::default()
                 },
@@ -515,6 +543,7 @@ mod tests {
                 vitals_id: SOLDIER.to_owned(),
                 category_id: CATEGORY.to_owned(),
                 level: LEVEL,
+                takes_area_level: false,
                 position: [109.25, 200.5, 30.0],
             }]
         );
@@ -580,7 +609,7 @@ mod tests {
                     vitals_id: RABBIT.to_owned(),
                     category_id: RABBIT.to_owned(),
                     level: LEVEL,
-                    buckets: None,
+                    ..VitalsVariant::default()
                 }),
                 ..ScriptEntity::default()
             }],
@@ -758,5 +787,40 @@ mod tests {
             .map(|mob| (mob.vitals_id.as_str(), mob.position))
             .collect();
         assert_eq!(listed, vec![(RABBIT, [100.0, 200.0, 30.0])]);
+    }
+
+    #[test]
+    fn a_choices_mob_with_the_switch_takes_the_level_of_the_nearest_spawns_area() {
+        const AREA: u16 = 9178;
+        let mob = |takes_area_level| SceneMob {
+            level: LEVEL,
+            takes_area_level,
+            position: CAPITAL.map(|value| value as f32),
+            ..SceneMob::default()
+        };
+        let mut encounters = [RandomEncounter {
+            choices: vec![EncounterChoice {
+                mobs: vec![mob(true), mob(false)],
+                ..EncounterChoice::default()
+            }],
+            ..RandomEncounter::default()
+        }];
+        let vitals = [VitalsSpawn {
+            territory_ids: vec![AREA],
+            ..VitalsSpawn::default()
+        }];
+
+        take_area_levels(
+            &mut encounters,
+            &AreaLevels::of([(AREA.into(), Some(63))]),
+            &vitals,
+        );
+
+        let levels: Vec<u32> = encounters[0].choices[0]
+            .mobs
+            .iter()
+            .map(|mob| mob.level)
+            .collect();
+        assert_eq!(levels, [63, LEVEL]);
     }
 }

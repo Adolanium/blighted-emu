@@ -245,6 +245,7 @@ fn read_vitals(fields: &Fields<'_>) -> Result<VitalsSpawn, MetadataError> {
         position: fields.position()?,
         is_encounter: fields.value(FIELD_IS_ENCOUNTER, Element::as_bool)?,
         territory_ids: fields.territory_ids()?,
+        respawn: None,
     })
 }
 
@@ -480,6 +481,7 @@ mod tests {
                 position: POSITION,
                 is_encounter: false,
                 territory_ids: vec![TERRITORY],
+                respawn: None,
             }]
         );
         assert_eq!(skipped.fields[&(SECTION_VITALS, UNKNOWN_FIELD)], 1);

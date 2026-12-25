@@ -35,6 +35,7 @@ mod scripted_client;
 pub mod secrets;
 pub mod shop;
 pub mod signature;
+pub mod solo_dungeons;
 pub mod stats;
 pub mod steam_ticket;
 pub mod store;

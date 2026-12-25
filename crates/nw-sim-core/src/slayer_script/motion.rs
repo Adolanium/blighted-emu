@@ -151,6 +151,9 @@ pub struct ScriptMotion {
     /// The velocity along the ground the body brakes from when nothing moves it, m/s: its own one
     /// of the last record, or none after the script's stop (ctx `0x928`, `FUN_144836ff0`).
     pub velocity_mps: [f32; 2],
+    /// Whether it stands at once and has no brake when nothing moves it: a body that slows with its
+    /// layer (`FUN_142a29f70` asks the bit of `FUN_142a242b0`).
+    pub stands: bool,
     /// The velocity in the world that adds to every other motion, m/s: what the script added
     /// and the kept velocity after its brake.
     pub added_mps: [f32; 3],
@@ -201,17 +204,15 @@ impl ScriptMotion {
     /// The body's step of a record of `frame_s` seconds with the step `clip` of the clip of
     /// [`Self::clip`]'s layer. The client's frame joins it
     /// (`FUN_14483ed60`, `FUN_142a29f70`): the clip's root, scaled per axis and turned by the
-    /// body's yaw, moves the body in place of the keys; with neither, the body's own velocity
-    /// brakes at [`REST_BRAKE_MPS2`]; the added velocity comes on top.
+    /// body's yaw, moves the body in place of the keys while it moves at all. With neither, a
+    /// clip that plays at any scale but none holds the body, one that slows stands ([`Self::stands`]),
+    /// and any other brakes from its own velocity at [`REST_BRAKE_MPS2`]. The added velocity comes on
+    /// top. Observed (client trace of 2026-12-23): under such a clip that stands the client stood at
+    /// once in 38 of 39 records that started at 1 to 9 m/s with no keys.
     #[must_use]
     pub fn body_step(&self, clip: ClipStep, frame_s: f32) -> BodyStep {
         let [added_x, added_y, added_z] = self.added_mps;
         let [pushed_x, pushed_y, pushed_z] = self.added_m;
-        let own_lift_m = match (self.clip, self.asked_mps) {
-            (Some(scale), _) => clip.local_m[2] * scale.scale[2],
-            (None, Some([_, _, z])) => z * frame_s,
-            (None, None) => 0.0,
-        };
         let (forward, right) = yaw_axes(self.yaw_rad);
         let turned = |[right_m, forward_m]: [f32; 2]| {
             [
@@ -227,21 +228,28 @@ impl ScriptMotion {
                 z * scale.scale[2],
             )
         });
-        let (move_m, turn_rad) = match (self.clip, self.asked_mps) {
-            (Some(scale), _) => (
-                turned([
-                    clip.local_m[0] * scale.scale[0],
-                    clip.local_m[1] * scale.scale[1],
-                ]),
-                clip.turn_rad * scale.turn_share,
-            ),
-            (None, Some([x, y, _])) => ([x * frame_s, y * frame_s], 0.0),
+        // a clip that stands leaves the body to the keys (`FUN_142a29f70`)
+        let clip_m = self.clip.and_then(|scale| {
+            let [x, y, z] = scale.scale;
+            let [right_m, forward_m, up_m] = clip.local_m;
+            let root_m = [right_m * x, forward_m * y, up_m * z];
+            moves(root_m).then_some(root_m)
+        });
+        let fitted = moves([fit_m[0], fit_m[1], fit_lift_m]);
+        let held = self.clip.is_some_and(|scale| moves(scale.scale));
+        let (move_m, own_lift_m) = match (clip_m, self.asked_mps) {
+            (Some([right_m, forward_m, up_m]), _) => (turned([right_m, forward_m]), up_m),
+            (None, Some([x, y, z])) => ([x * frame_s, y * frame_s], z * frame_s),
+            (None, None) if fitted || held || self.stands => ([0.0; 2], 0.0),
             (None, None) => {
                 let [x, y] = self.velocity_mps;
                 let [x, y, _] = braked([x, y, 0.0, 0.0], REST_BRAKE_MPS2, frame_s);
                 ([x * frame_s, y * frame_s], 0.0)
             }
         };
+        let turn_rad = self
+            .clip
+            .map_or(0.0, |scale| clip.turn_rad * scale.turn_share);
         let per_s = if frame_s > 0.0 { 1.0 / frame_s } else { 0.0 };
         BodyStep {
             rotation: if turn_rad == 0.0 {
@@ -303,7 +311,7 @@ pub(super) fn reset(
 }
 
 /// Reads what the script asked of the body in a record of `frame_s` seconds and brakes the kept
-/// velocity, as `FUN_14484d4c0` does before it adds it.
+/// velocity, as `FUN_14484d4c0` does before it adds it. `slows`: the body slows with its layer.
 ///
 /// # Errors
 ///
@@ -311,6 +319,7 @@ pub(super) fn reset(
 pub(super) fn take_motion(
     machine: &mut Machine<'_, PlayerHost>,
     objects: &PlayerObjects,
+    slows: bool,
     frame_s: f32,
 ) -> Result<ScriptMotion, MachineError> {
     let PlayerObjects { alc, body, .. } = *objects;
@@ -346,6 +355,7 @@ pub(super) fn take_motion(
         rotation: [sin, cos],
         asked_mps: asked.then_some([asked_mps[0], asked_mps[1], asked_mps[2]]),
         velocity_mps: [velocity_x, velocity_y],
+        stands: slows,
         added_mps: [added[0] + x, added[1] + y, added[2] + z],
         added_m: [push_x, push_y, push_z],
         clip,
@@ -408,6 +418,12 @@ fn braked(kept: [f32; 4], brake: [f32; 4], frame_s: f32) -> [f32; 3] {
 
 fn length([x, y, z]: [f32; 3]) -> f32 {
     (x * x + y * y + z * z).sqrt()
+}
+
+/// Whether a step goes any way: the client's test of each axis against [`f32::EPSILON`]
+/// (`DAT_14a310fd0`, set from `0x147fd7930`).
+fn moves(step_m: [f32; 3]) -> bool {
+    step_m.iter().any(|part| part.abs() > f32::EPSILON)
 }
 
 fn is_on(machine: &mut Machine<'_, PlayerHost>, at: Address) -> Result<bool, MachineError> {
@@ -473,6 +489,7 @@ mod tests {
         rotation: [std::f32::consts::FRAC_1_SQRT_2; 2],
         asked_mps: None,
         velocity_mps: [0.0; 2],
+        stands: false,
         added_mps: [0.0; 3],
         added_m: [0.0; 3],
         clip: None,
@@ -513,6 +530,51 @@ mod tests {
             [-1.0, 0.0],
             REST.yaw_rad + 0.1,
         );
+    }
+
+    /// a clip that stands, or whose root is scaled to nothing, leaves the body to the keys and
+    /// still turns it. with no keys the body brakes under the scaled one, and stands under the other
+    /// or when it slows (`FUN_142a29f70`)
+    #[test]
+    fn a_clip_that_stands_leaves_the_body_to_the_keys() {
+        let clip = |local_m, scale| {
+            let clip = ClipScale {
+                scale: [scale; 3],
+                turn_share: 1.0,
+                layer: 0,
+                fit: ClipFit::NONE,
+            };
+            let turned = ClipStep {
+                local_m,
+                turn_rad: 0.1,
+            };
+            (turned, clip)
+        };
+        let stands_still = clip([0.0; 3], 1.0);
+        let scaled_to_nothing = clip([0.0, 0.5, 0.0], 0.0);
+        for ((step, scale), no_keys_m) in [(stands_still, 0.0), (scaled_to_nothing, 0.2)] {
+            const KEYS: Option<[f32; 3]> = Some([3.0, 0.0, 0.0]);
+            for (asked_mps, stands, went_m) in [
+                (KEYS, false, 0.3),
+                (KEYS, true, 0.3),
+                (None, false, no_keys_m),
+                (None, true, 0.0),
+            ] {
+                let motion = ScriptMotion {
+                    asked_mps,
+                    stands,
+                    velocity_mps: [4.0, 0.0],
+                    clip: Some(scale),
+                    ..REST
+                };
+                let went = motion.body_step(step, FRAME_S);
+                near(went.step, [went_m, 0.0], REST.yaw_rad + 0.1);
+                assert!(
+                    (went.own_mps[0] - went_m / FRAME_S).abs() < 1e-4,
+                    "{went:?}"
+                );
+            }
+        }
     }
 
     /// The first record of a climb, live 2026-12-22 18:37:10.704 UTC, record 4147: `Mantle_Low`

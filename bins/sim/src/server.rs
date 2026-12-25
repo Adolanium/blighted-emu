@@ -65,6 +65,7 @@ use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
 use nw_messages::social::group_calls::START_ABANDON_VOTE_TYPE_INDEX;
 use nw_messages::social::{PlayerCall, SocialCall};
+use nw_messages::titles::TITLES_UNLOCK_TYPE_INDEX;
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
@@ -78,8 +79,7 @@ use nw_messages::{
 };
 use nw_messages::{FishingClientMsg, MusicClientMsg};
 use nw_messages::{
-    GameModeClientMsg, PayUpkeepCostMsg, TitlesUnlockMsg, TownProjectCallMsg, WarClientMsg,
-    WarSignupClientMsg,
+    GameModeClientMsg, PayUpkeepCostMsg, TownProjectCallMsg, WarClientMsg, WarSignupClientMsg,
     turrets::{BuildDefensiveStructureMsg, TurretClientMsg},
 };
 use nw_reflect::Envelope;
@@ -1307,7 +1307,9 @@ impl Loop {
     }
 
     /// Answers a title call (4143 → 4147, 4144): the titles the player earned now are stored
-    /// on its account, and the account's titles go back with their new marks.
+    /// on its account, and the account's titles go back with their new marks. No title is
+    /// announced here (Observed: retail answers with a 4147 alone); see
+    /// [`Self::announce_titles`].
     fn title_call(&mut self, connection: &ConnectionRef, request: TitleRequest) {
         let call = request.type_index();
         let db = self.db.clone();
@@ -1319,21 +1321,11 @@ impl Loop {
                 self.look_up(connection, call, async move {
                     let account =
                         earn_account_titles(&db, earned.character, &earned.account).await?;
-                    // The titles this earn made new go first as an unlock (3585).
-                    let unlocked: Vec<u32> = account
-                        .iter()
-                        .filter(|title| title.is_new && earned.account.contains(&title.title))
-                        .map(|title| title.title)
-                        .collect();
-                    let mut answers = Vec::new();
-                    if !unlocked.is_empty() {
-                        answers.push(ServerMessage::TitlesUnlock(TitlesUnlockMsg {
-                            header,
-                            titles: unlocked,
-                        }));
-                    }
-                    answers.push(titles_answer(header, &account, &earned.character_titles));
-                    Ok(answers)
+                    Ok(vec![titles_answer(
+                        header,
+                        &account.all,
+                        &earned.character_titles,
+                    )])
                 });
             }
             TitleRequest::ClearNew { .. } => {
@@ -1345,6 +1337,20 @@ impl Loop {
                     Ok(Vec::new())
                 });
             }
+        }
+    }
+
+    /// Stores the titles that players earned in play and announces (3585) to each player those
+    /// that its account did not have.
+    fn announce_titles(&mut self) {
+        for news in self.world.take_title_news() {
+            let db = self.db.clone();
+            let connection = news.connection.clone();
+            self.look_up(&connection, TITLES_UNLOCK_TYPE_INDEX, async move {
+                let stored =
+                    earn_account_titles(&db, news.earned.character, &news.earned.account).await?;
+                Ok(news.announcement(stored.added).into_iter().collect())
+            });
         }
     }
 
@@ -2082,6 +2088,7 @@ impl Loop {
         self.write_audit(now_ms);
         self.run_economy_jobs();
         self.run_skin_jobs();
+        self.announce_titles();
         self.run_territory_jobs(now_ms);
         self.run_clock_jobs(now_ms);
         self.run_map_jobs(now_ms);

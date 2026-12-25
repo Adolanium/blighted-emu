@@ -70,6 +70,7 @@ use super::unix_ns;
 
 pub(super) mod object_hits;
 mod object_scripts;
+mod object_solids;
 
 use object_scripts::ScriptRun;
 
@@ -1450,6 +1451,8 @@ pub(super) struct EncounterObjects {
     kinds: HashMap<String, ObjectKind>,
     /// The objects standing, by entity number.
     objects: HashMap<u64, StartObject>,
+    /// The solids of those that stand ([`object_solids`]).
+    solids: object_solids::ObjectSolids,
     /// The objects spawned so far: each gets its own number and id.
     spawned: u64,
     /// The server time of the last tick (ms since 2000-01-01): the life block of a defended

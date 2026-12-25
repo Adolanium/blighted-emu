@@ -225,12 +225,14 @@ const SLOW_WAITS: i64 = 0x54;
 const INSTANCE_ASKS: i64 = 0x470;
 const QUESTION_NAME: i64 = 0x10;
 /// Whether the attack of the player waits (`FUN_144610540`, answered by `FUN_14214cbe0`, which
-/// names its abilities): the state and the sequence asked for, none for the ones that run, and
-/// the answer.
+/// names its abilities): the state and the sequence asked for, none for the ones that run, then
+/// whether the body slows with its layer (`FUN_142a242b0`) and whether the attack waits for the
+/// camera.
 const WAITS_QUESTION: u32 = 0x336f_b11c;
 const WAITS_OBJECT: i64 = 0x20;
 const WAITS_STATE: i64 = 0x28;
 const WAITS_SEQUENCE: i64 = 0x2c;
+const SLOWS_ANSWER: i64 = 0x30;
 const WAITS_ANSWER: i64 = 0x34;
 const NONE_ASKED: u32 = u32::MAX;
 /// The sequence time while the camera turns the player (`FUN_141ff9e60`: the markers `0x21` and
@@ -702,6 +704,63 @@ pub(super) fn answer(
     Some(answered())
 }
 
+/// Whether the body slows with the layer the script instance `instance` runs, while an attack of
+/// the player waits for the round trip of its network.
+pub(super) fn body_slows(
+    machine: &mut Machine<'_, PlayerHost>,
+    instance: Address,
+) -> Result<bool, MachineError> {
+    attack_waits(machine, instance, SLOWS_ANSWER)
+}
+
+/// The byte at `answer` of [`WAITS_QUESTION`] for the state and the sequence that run.
+fn attack_waits(
+    machine: &mut Machine<'_, PlayerHost>,
+    instance: Address,
+    answer: i64,
+) -> Result<bool, MachineError> {
+    let none = Value::Bits(NONE_ASKED.into());
+    let answer = ask_script(
+        machine,
+        instance,
+        WAITS_QUESTION,
+        &[
+            (WAITS_OBJECT, QWORD, Value::Bits(0)),
+            (WAITS_STATE, DWORD, none),
+            (WAITS_SEQUENCE, DWORD, none),
+            (SLOWS_ANSWER, BYTE, Value::Bits(0)),
+            (WAITS_ANSWER, BYTE, Value::Bits(0)),
+        ],
+        (answer, BYTE),
+    )?;
+    Ok(low_byte(answer)? != 0)
+}
+
+/// Has the script instance `instance` answer the question `name` with these fields; gives the
+/// field at `answer`.
+fn ask_script(
+    machine: &mut Machine<'_, PlayerHost>,
+    instance: Address,
+    name: u32,
+    fields: &[(i64, u32, Value)],
+    (answer, bytes): (i64, u32),
+) -> Result<Value, MachineError> {
+    let question = machine.allocate();
+    let name = (QUESTION_NAME, DWORD, Value::Bits(name.into()));
+    for (at, bytes, value) in std::iter::once(&name).chain(fields) {
+        machine.write(question.at(*at), *bytes, *value)?;
+    }
+    call_method(
+        machine,
+        instance,
+        INSTANCE_ASKS,
+        &[Value::Address(question)],
+    )?;
+    let answer = machine.read(question.at(answer), bytes)?;
+    machine.free(question)?;
+    Ok(answer)
+}
+
 /// One entry of a step's table as it runs.
 struct StepRun<'m, 's> {
     machine: &'m mut Machine<'s, PlayerHost>,
@@ -870,54 +929,22 @@ impl StepRun<'_, '_> {
 
     /// Whether the player's attack slows only once the camera no longer turns the player.
     fn waits_for_the_camera(&mut self) -> Result<bool, MachineError> {
-        let none = Value::Bits(NONE_ASKED.into());
-        let answer = self.ask_script(
-            WAITS_QUESTION,
-            &[
-                (WAITS_OBJECT, QWORD, Value::Bits(0)),
-                (WAITS_STATE, DWORD, none),
-                (WAITS_SEQUENCE, DWORD, none),
-                (WAITS_ANSWER, BYTE, Value::Bits(0)),
-            ],
-            (WAITS_ANSWER, BYTE),
-        )?;
-        Ok(low_byte(answer)? != 0)
+        let instance = self.instance()?;
+        attack_waits(self.machine, instance, WAITS_ANSWER)
     }
 
     /// The sequence time while the camera turns the player; `None` while it does not.
     fn camera_turns_at(&mut self) -> Result<Option<f32>, MachineError> {
-        let time_s = self
-            .ask_script(
-                TURNS_QUESTION,
-                &[(TURNS_ANSWER, DWORD, Value::of_float(NOT_TURNING))],
-                (TURNS_ANSWER, DWORD),
-            )?
-            .float()?;
-        Ok((time_s != NOT_TURNING).then_some(time_s))
-    }
-
-    /// Has the script answer the question `name` with these fields; gives the field at `answer`.
-    fn ask_script(
-        &mut self,
-        name: u32,
-        fields: &[(i64, u32, Value)],
-        (answer, bytes): (i64, u32),
-    ) -> Result<Value, MachineError> {
         let instance = self.instance()?;
-        let question = self.machine.allocate();
-        let name = (QUESTION_NAME, DWORD, Value::Bits(name.into()));
-        for (at, bytes, value) in std::iter::once(&name).chain(fields) {
-            self.machine.write(question.at(*at), *bytes, *value)?;
-        }
-        call_method(
+        let time_s = ask_script(
             self.machine,
             instance,
-            INSTANCE_ASKS,
-            &[Value::Address(question)],
-        )?;
-        let answer = self.machine.read(question.at(answer), bytes)?;
-        self.machine.free(question)?;
-        Ok(answer)
+            TURNS_QUESTION,
+            &[(TURNS_ANSWER, DWORD, Value::of_float(NOT_TURNING))],
+            (TURNS_ANSWER, DWORD),
+        )?
+        .float()?;
+        Ok((time_s != NOT_TURNING).then_some(time_s))
     }
 
     /// The number of the layer the step runs on.

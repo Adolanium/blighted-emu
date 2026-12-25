@@ -23,8 +23,12 @@ pub const DEFAULT_PRONOUN: u8 = 0;
 /// The faction of a character in none (the faction state every new character starts with).
 pub const NO_FACTION: u8 = 0;
 
-/// 4147: the account titles, then the character titles not already in that list. A new mark stays
-/// on the account title that has it.
+/// The most titles a 4147 marks new (`javelin.player-titles.max-new-titles`; Observed: a full
+/// retail list has 10).
+const MAX_NEW_TITLES: usize = 10;
+
+/// 4147: the titles of `account` (the newest first), then the character titles not already in
+/// that list. Of the account titles with a new mark, the [`MAX_NEW_TITLES`] newest show it.
 pub fn titles_answer(
     header: FacetHeader,
     account: &[AccountTitle],
@@ -40,6 +44,7 @@ pub fn titles_answer(
         .iter()
         .filter(|title| title.is_new)
         .map(|title| title.title)
+        .take(MAX_NEW_TITLES)
         .collect();
     ServerMessage::AvailableTitles(AvailableTitlesMsg {
         header,
@@ -296,5 +301,26 @@ mod tests {
         assert_eq!(list.available, [STOIC, FRESH_START, CULT_INITIATE]);
         assert_eq!(list.new, [FRESH_START]);
         assert_eq!(list.header, header);
+    }
+
+    #[test]
+    fn the_title_list_marks_only_the_ten_newest_titles_new() {
+        const TITLES: u32 = 32;
+        const NEWEST: u32 = 10;
+        let account: Vec<AccountTitle> = (0..TITLES)
+            .map(|title| AccountTitle {
+                title,
+                is_new: true,
+            })
+            .collect();
+        let header = FacetHeader {
+            target: 1,
+            entity: 2,
+        };
+        let ServerMessage::AvailableTitles(list) = titles_answer(header, &account, &[]) else {
+            panic!("a title list");
+        };
+        assert_eq!(list.available, (0..TITLES).collect::<Vec<_>>());
+        assert_eq!(list.new, (0..NEWEST).collect::<Vec<_>>());
     }
 }

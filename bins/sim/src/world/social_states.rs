@@ -21,7 +21,9 @@ use nw_messages::social::group_data::{
 use nw_messages::social::group_finder::{
     GROUP_FINDER_DATA_TYPE_INDEX, GroupFinderGroupDataState, group_finder_entity_members,
 };
-use nw_messages::social::raid_data::{RAID_DATA_TYPE_INDEX, RaidDataState, raid_entity_members};
+use nw_messages::social::raid_data::{
+    RAID_DATA_TYPE_INDEX, RAID_TYPE_PLAYER, RaidDataState, raid_entity_members,
+};
 use nw_messages::social::states::{
     CHAT_STATE_COMPONENT, CHAT_STATE_TYPE_INDEX, GROUPS_STATE_COMPONENT, GROUPS_STATE_TYPE_INDEX,
     GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX,
@@ -40,6 +42,8 @@ use bevy_ecs::entity::Entity;
 pub(super) const GROUP_ENTITY_BASE: u64 = 1 << 35;
 /// Percent of a full bar.
 const PERCENT: u64 = 100;
+/// The member count of a raid of one.
+const ALONE: u8 = 1;
 /// The `guildId` of no company.
 const NO_COMPANY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 /// The least time between two places of a player told to the social service, milliseconds
@@ -240,6 +244,16 @@ impl PlayerSocial {
     /// The raid id of the raid the player is in; `None` when it is in none.
     pub(super) fn raid_id(&self) -> Option<u64> {
         self.raid.as_ref().and_then(|raid| raid.state.raid_id)
+    }
+
+    /// The raid entity id of the players' raid that the player is alone in. Only a raid made for a
+    /// solo entry is one: every other players' raid ends with its last but one member
+    /// (`nw_social` player raids).
+    pub(super) fn solo_raid(&self) -> Option<[u8; RAW_ID_LEN]> {
+        let raid = self.raid.as_ref()?;
+        let alone =
+            raid.state.raid_type == Some(RAID_TYPE_PLAYER) && raid.state.members == Some(ALONE);
+        alone.then_some(raid.entity)
     }
 
     /// The company the player is in; `None` when it is in none.

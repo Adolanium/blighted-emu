@@ -8,10 +8,15 @@ use std::collections::HashMap;
 
 use nw_bus::ConnectionRef;
 use nw_content::titles::{TitleProgress, TitleScope};
-use nw_messages::{ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, PlayerDataView};
+use nw_messages::social::SocialFacet;
+use nw_messages::{
+    ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, PlayerDataView, ServerMessage, TitlesUnlockMsg,
+};
 use uuid::Uuid;
 
+use super::level_flow::AchievementRules;
 use super::{Player, SimWorld};
+use crate::player_content::PlayerContent;
 use crate::social::player_view;
 
 /// The titles one character earned now, by whose they are.
@@ -23,6 +28,83 @@ pub struct EarnedTitles {
     pub account: Vec<u32>,
     /// Its own titles (`TitleType` `Character`).
     pub character_titles: Vec<u32>,
+}
+
+impl EarnedTitles {
+    /// The titles `player` earned now by its level, ranks, achievements and meta achievements.
+    pub(super) fn of(
+        content: &PlayerContent,
+        achievements: &AchievementRules,
+        player: &Player,
+    ) -> Self {
+        let progression = &content.progression;
+        // Weapon masteries and trade skills are categorical progressions of one list.
+        let rank = |id: &str| u32::from(player.masteries.rank(progression, id));
+        let achievement = |id: &str| player.flow.has_achievement(achievements, id);
+        let meta_achievement = |id: &str| player.meta.is_completed(id);
+        let progress = TitleProgress {
+            level: progression.level_of(player.experience),
+            rank: &rank,
+            achievement: &achievement,
+            meta_achievement: &meta_achievement,
+        };
+        let mut earned = Self {
+            character: player.character,
+            account: Vec::new(),
+            character_titles: Vec::new(),
+        };
+        for title in content.titles.earned(&progress) {
+            match title.scope {
+                TitleScope::Account => earned.account.push(title.id),
+                TitleScope::Character => earned.character_titles.push(title.id),
+            }
+        }
+        earned
+    }
+
+    /// How many titles there are.
+    pub(super) const fn count(&self) -> usize {
+        self.account.len() + self.character_titles.len()
+    }
+
+    /// Leaves out the titles of `known`.
+    pub(super) fn without(mut self, known: &[u32]) -> Self {
+        self.account.retain(|title| !known.contains(title));
+        self.character_titles.retain(|title| !known.contains(title));
+        self
+    }
+
+    /// Every title.
+    pub(super) fn all(&self) -> impl Iterator<Item = u32> + '_ {
+        self.account.iter().chain(&self.character_titles).copied()
+    }
+}
+
+/// The titles a player earned in play, to store and then to announce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleNews {
+    /// The player's client.
+    pub connection: ConnectionRef,
+    /// The player's entity number.
+    pub player: u64,
+    /// The titles.
+    pub earned: EarnedTitles,
+}
+
+impl TitleNews {
+    /// The announcement (3585) once the account titles are stored and `added` are the ones the
+    /// account did not have; `None` when nothing is new. Inferred: no capture holds the moment
+    /// a player earns a title, and the client shows each title of a 3585 it does not have yet.
+    pub fn announcement(&self, added: Vec<u32>) -> Option<ServerMessage> {
+        let mut titles = added;
+        titles.extend(&self.earned.character_titles);
+        (!titles.is_empty()).then(|| {
+            ServerMessage::TitlesUnlock(TitlesUnlockMsg {
+                header: SocialFacet::Social.header(self.player),
+                titles,
+            })
+        })
+    }
 }
 
 /// The most other players a viewer with cull limit `percent` sees: that share of `max_visible`,
@@ -105,47 +187,16 @@ impl SimWorld {
     pub fn earned_titles(&self, connection: &ConnectionRef) -> Option<EarnedTitles> {
         let entity = self.by_connection.get(connection)?;
         let player = self.world.get::<Player>(*entity)?;
-        let content = &self.content;
-        let achievements = player.progression().achievements;
-        // Weapon masteries and trade skills are categorical progressions of one list.
-        let rank = |id: &str| {
-            content
-                .progression
-                .categoricals()
-                .find(|categorical| categorical.id.eq_ignore_ascii_case(id))
-                .map_or(0, |categorical| {
-                    u32::from(
-                        categorical
-                            .rank_of(player.masteries.experience(categorical))
-                            .0,
-                    )
-                })
-        };
-        let achievement = |id: &str| {
-            content
-                .achievements
-                .index(id)
-                .is_some_and(|bit| achievements.binary_search(&bit).is_ok())
-        };
-        let meta_achievement = |id: &str| player.meta.is_completed(id);
-        let progress = TitleProgress {
-            level: content.progression.level_of(player.experience),
-            rank: &rank,
-            achievement: &achievement,
-            meta_achievement: &meta_achievement,
-        };
-        let mut earned = EarnedTitles {
-            character: player.character,
-            account: Vec::new(),
-            character_titles: Vec::new(),
-        };
-        for title in content.titles.earned(&progress) {
-            match title.scope {
-                TitleScope::Account => earned.account.push(title.id),
-                TitleScope::Character => earned.character_titles.push(title.id),
-            }
-        }
-        Some(earned)
+        Some(EarnedTitles::of(
+            &self.content,
+            &self.achievement_rules,
+            player,
+        ))
+    }
+
+    /// The titles that players earned in play since the last call.
+    pub fn take_title_news(&mut self) -> Vec<TitleNews> {
+        std::mem::take(&mut self.title_news)
     }
 }
 
@@ -227,6 +278,42 @@ mod tests {
         assert_eq!(
             Some(earned.character),
             world.character_of(&connection(PLAYER))
+        );
+    }
+
+    #[test]
+    fn a_title_earned_in_play_is_announced_once_and_one_from_before_is_not() {
+        const KILLS_TITLE: u32 = 7;
+        const OWN_TITLE: u32 = 8;
+        let news = |account: &[u32], character_titles: &[u32]| TitleNews {
+            connection: connection(PLAYER),
+            player: PLAYER,
+            earned: EarnedTitles {
+                character: Uuid::from_u128(1),
+                account: account.to_vec(),
+                character_titles: character_titles.to_vec(),
+            },
+        };
+        let unlock = |titles: &[u32]| {
+            Some(ServerMessage::TitlesUnlock(TitlesUnlockMsg {
+                header: SocialFacet::Social.header(PLAYER),
+                titles: titles.to_vec(),
+            }))
+        };
+        let earned = news(&[KILLS_TITLE], &[]);
+        assert_eq!(
+            earned.announcement(vec![KILLS_TITLE]),
+            unlock(&[KILLS_TITLE])
+        );
+        assert_eq!(
+            earned.announcement(Vec::new()),
+            None,
+            "another character of the account earned it before"
+        );
+        assert_eq!(
+            news(&[], &[OWN_TITLE]).announcement(Vec::new()),
+            unlock(&[OWN_TITLE]),
+            "a title of the character alone"
         );
     }
 

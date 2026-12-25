@@ -15,13 +15,21 @@
 //! source's file name with `_` and a number or a GUID's hex digits. Observed (data): no copy
 //! name of a capital names two slices outside `coatgen/`; retail showed the source slice
 //! `dg_enc_catacombs_hazard_fire_oilseep_sm` as the card of `Catacombs_Hazard_Fire_Pit`.
+//!
+//! An area spawner that keeps a mob at each of its locations is one vitals spawn in the level, at
+//! the spawner's own place ([`MobGroup`]). Observed (data): the 12 rat nests of the open world
+//! (`totem_rat_nest*`) keep 3 rats at 3 locations. Observed (retail captures): 3 rats at once,
+//! each time at the same points.
 
 use std::collections::{HashMap, HashSet};
 
+use nw_formats::objectstream::lowercase_crc32;
+
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
-use crate::level_script::{AssetRef, DYNAMIC_SLICE_SUFFIX, SliceScript, Transform};
-use crate::records::{Capital, ChildSlice, Position, VitalsSpawn};
+use crate::level_script::{AssetRef, DYNAMIC_SLICE_SUFFIX, SliceScript, SpawnerKind, Transform};
+use crate::records::{Capital, ChildSlice, Position, SpawnAi, VitalsSpawn, WorldFile};
 use crate::slice_data::MAX_SPAWN_DEPTH;
+use crate::spawner_mobs::SpawnerMob;
 
 /// The folder of the flat copies.
 const FLAT_COPY_FOLDER: &str = "coatgen/";
@@ -103,6 +111,83 @@ pub fn flat_copy_source_file(path: &str) -> Option<String> {
     (!source.is_empty() && (number || guid)).then(|| format!("{source}{DYNAMIC_SLICE_SUFFIX}"))
 }
 
+/// The mobs of an area spawner that keeps one alive at each of its locations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MobGroup {
+    /// Their vitals row.
+    pub row: u32,
+    /// The spawner's place in its slice.
+    pub at: Transform,
+    /// Its locations in the slice.
+    pub places: Vec<Transform>,
+}
+
+/// A [`MobGroup`] of a slice placed in the level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedGroup {
+    /// Its vitals row.
+    pub row: u32,
+    /// The world place of its spawner: the level lists one spawn there.
+    pub at: Position,
+    /// The world places of its mobs.
+    pub places: Vec<Position>,
+    /// The slice that holds its spawner.
+    pub slice: AssetRef,
+}
+
+/// The mob groups of `script`: its area spawners with a vitals row, two locations or more and a
+/// live count that fills them.
+pub fn mob_groups(script: &SliceScript) -> Vec<MobGroup> {
+    script
+        .entities
+        .iter()
+        .filter_map(|entity| {
+            let locations = &entity.spawner.as_ref()?.locations;
+            let rules = entity
+                .rules
+                .filter(|rules| rules.kind == SpawnerKind::Area)?;
+            let live = usize::try_from(rules.live_count).ok()?;
+            (locations.len() > 1 && live >= locations.len()).then_some(())?;
+            Some(MobGroup {
+                row: lowercase_crc32(&entity.variant.as_ref()?.vitals_id),
+                at: script.placement_of(entity.id),
+                places: locations
+                    .iter()
+                    .map(|id| script.placement_of(*id))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// Stands a mob of each of `groups` at each of its places: the one spawn that `world` lists at the
+/// spawner's place goes to the first, and a copy of it to each other.
+pub fn stand_groups(world: &mut WorldFile, groups: &[PlacedGroup]) {
+    for group in groups {
+        let Some(index) = world
+            .vitals
+            .iter()
+            .position(|spawn| spawn.vitals_id == group.row && on_place(&spawn.position, &group.at))
+        else {
+            continue;
+        };
+        let Some((first, others)) = group.places.split_first() else {
+            continue;
+        };
+        world
+            .vitals_ai
+            .resize(world.vitals.len(), SpawnAi::default());
+        world.vitals[index].position = *first;
+        for place in others {
+            world.vitals.push(VitalsSpawn {
+                position: *place,
+                ..world.vitals[index].clone()
+            });
+            world.vitals_ai.push(world.vitals_ai[index].clone());
+        }
+    }
+}
+
 /// The slices that slices place, and the entries of the aliases they place.
 #[derive(Debug, Clone, Default)]
 pub struct SliceChildren {
@@ -110,6 +195,16 @@ pub struct SliceChildren {
     pub children: HashMap<String, Vec<PlacedChild>>,
     /// The entry slices of each alias, by pak path.
     pub aliases: HashMap<String, Vec<AssetRef>>,
+    /// The mobs that the spawners of each slice name, by pak path.
+    pub spawner_mobs: HashMap<String, Vec<SpawnerMob<Transform>>>,
+    /// The mob groups of each slice, by pak path.
+    pub mob_groups: HashMap<String, Vec<MobGroup>>,
+}
+
+/// The world place of `placed`.
+#[allow(clippy::cast_possible_truncation, reason = "world metres")]
+fn position_of(placed: &Transform) -> Position {
+    placed.translation.map(|value| value as f32)
 }
 
 impl SliceChildren {
@@ -133,7 +228,50 @@ impl SliceChildren {
     /// levels of nesting: its asset and world position, depth first.
     pub fn under(&self, slice: &str, placed: &Transform) -> Vec<(AssetRef, Position)> {
         let mut found = Vec::new();
-        self.walk(slice, placed, MAX_SPAWN_DEPTH, &mut found);
+        self.walk(slice, placed, MAX_SPAWN_DEPTH, &mut |asset, at| {
+            found.push((asset.clone(), position_of(at)));
+        });
+        found
+    }
+
+    /// The mobs that the spawners of slice `slice` placed at `placed` and of every slice under it
+    /// name, at their world places.
+    pub fn spawner_mobs_under(&self, slice: &str, placed: &Transform) -> Vec<SpawnerMob<Position>> {
+        let mobs_of = |slice: &str, placed: &Transform| -> Vec<SpawnerMob<Position>> {
+            self.spawner_mobs
+                .get(slice)
+                .into_iter()
+                .flatten()
+                .map(|mob| mob.placed_at(position_of(&placed.then(&mob.at))))
+                .collect()
+        };
+        let mut found = mobs_of(slice, placed);
+        self.walk(slice, placed, MAX_SPAWN_DEPTH, &mut |asset, at| {
+            found.extend(mobs_of(&asset.path, at));
+        });
+        found
+    }
+
+    /// The mob groups of every slice under slice `slice` placed at `placed`. Those of `slice`
+    /// itself stay out: in the open world these are the object groups that the sim runs
+    /// ([`crate::seasonal_spawns`]).
+    pub fn groups_under(&self, slice: &str, placed: &Transform) -> Vec<PlacedGroup> {
+        let mut found = Vec::new();
+        self.walk(slice, placed, MAX_SPAWN_DEPTH, &mut |asset, at| {
+            let groups = self.mob_groups.get(&asset.path).into_iter().flatten();
+            found.extend(groups.map(|group| {
+                PlacedGroup {
+                    row: group.row,
+                    at: position_of(&at.then(&group.at)),
+                    places: group
+                        .places
+                        .iter()
+                        .map(|place| position_of(&at.then(place)))
+                        .collect(),
+                    slice: asset.clone(),
+                }
+            }));
+        });
         found
     }
 
@@ -142,22 +280,20 @@ impl SliceChildren {
         slice: &str,
         placed: &Transform,
         depth: usize,
-        found: &mut Vec<(AssetRef, Position)>,
+        visit: &mut impl FnMut(&AssetRef, &Transform),
     ) {
         let Some(depth) = depth.checked_sub(1) else {
             return;
         };
         for child in self.children.get(slice).into_iter().flatten() {
             let at = placed.then(&child.at);
-            #[allow(clippy::cast_possible_truncation, reason = "world metres")]
-            let position = at.translation.map(|value| value as f32);
             let entries = child
                 .alias
                 .iter()
                 .flat_map(|alias| self.aliases.get(&alias.path).into_iter().flatten());
             for asset in child.slice.iter().chain(entries) {
-                found.push((asset.clone(), position));
-                self.walk(&asset.path, &at, depth, found);
+                visit(asset, &at);
+                self.walk(&asset.path, &at, depth, visit);
             }
         }
     }
@@ -204,7 +340,9 @@ pub fn on_spawns(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level_script::{EncounterStage, ScriptEntity, SpawnDefinition, Spawner};
+    use crate::level_script::{
+        EncounterStage, ScriptEntity, SpawnDefinition, Spawner, SpawnerRules, VitalsVariant,
+    };
     use crate::slice_data::GUID_LEN;
 
     const RIG: &str = "slices/catacombs/axe_rig.dynamicslice";
@@ -213,6 +351,9 @@ mod tests {
     const RIG_OFFSET: [f64; 3] = [2.0, 0.0, 0.0];
     const LOCATION_OFFSET: [f64; 3] = [0.0, 3.0, 0.0];
     const SPAWNER: u64 = 0x10;
+    const ROW: u32 = 7;
+    const RAT: &str = "Test_Rat";
+    const OTHER_LOCATION: u64 = 0x12;
     const LOCATION: u64 = 0x11;
 
     fn asset(path: &str, byte: u8) -> AssetRef {
@@ -226,6 +367,15 @@ mod tests {
         Transform {
             translation,
             ..Transform::default()
+        }
+    }
+
+    fn mob<P>(at: P) -> SpawnerMob<P> {
+        SpawnerMob {
+            row: ROW,
+            at,
+            takes_area_level: true,
+            respawn: None,
         }
     }
 
@@ -317,12 +467,97 @@ mod tests {
                 ),
             ]),
             aliases: HashMap::from([(ALIAS.to_owned(), vec![axe.clone()])]),
+            spawner_mobs: HashMap::from([(AXE.to_owned(), vec![mob(moved(RIG_OFFSET))])]),
+            ..SliceChildren::default()
         };
         let found = children.under("capital", &moved([100.0, 200.0, 10.0]));
         assert_eq!(
             found,
             vec![(rig, [102.0, 200.0, 10.0]), (axe, [102.0, 203.0, 10.0])]
         );
+        assert_eq!(
+            children.spawner_mobs_under("capital", &moved([100.0, 200.0, 10.0])),
+            [mob([104.0, 203.0, 10.0])]
+        );
+    }
+
+    /// A nest: an area spawner of `RAT` that keeps `live_count` alive at two locations.
+    fn nest(live_count: u32) -> SliceScript {
+        let mut nest = script(Spawner {
+            locations: vec![LOCATION, OTHER_LOCATION],
+            ..Spawner::default()
+        });
+        nest.entities[0].variant = Some(VitalsVariant {
+            vitals_id: RAT.to_owned(),
+            ..VitalsVariant::default()
+        });
+        nest.entities[0].rules = Some(SpawnerRules {
+            kind: SpawnerKind::Area,
+            live_count,
+            respawn_s: [9.0, 9.0],
+            spawn_on_enable: true,
+            respawn_after_death: true,
+            maintain_population: true,
+        });
+        nest.entities.push(ScriptEntity {
+            id: OTHER_LOCATION,
+            ..ScriptEntity::default()
+        });
+        nest
+    }
+
+    #[test]
+    fn a_nest_stands_a_mob_at_each_location() {
+        const NEST: &str = "slices/totem_rat_nest.dynamicslice";
+        let children = SliceChildren {
+            children: HashMap::from([(
+                "capital".to_owned(),
+                vec![PlacedChild {
+                    at: Transform::default(),
+                    slice: Some(asset(NEST, 1)),
+                    alias: None,
+                }],
+            )]),
+            mob_groups: HashMap::from([(NEST.to_owned(), mob_groups(&nest(2)))]),
+            ..SliceChildren::default()
+        };
+        let row = lowercase_crc32(RAT);
+        let rat = |vitals_id, position| VitalsSpawn {
+            vitals_id,
+            level: 66,
+            position,
+            ..VitalsSpawn::default()
+        };
+        let middle = [102.0, 200.0, 10.0];
+        let mut world = WorldFile {
+            vitals: vec![rat(ROW, middle), rat(row, middle)],
+            ..WorldFile::default()
+        };
+
+        let groups = children.groups_under("capital", &moved([100.0, 200.0, 10.0]));
+        stand_groups(&mut world, &groups);
+
+        assert_eq!(groups[0].slice, asset(NEST, 1));
+        assert_eq!(
+            world.vitals,
+            [
+                rat(ROW, middle),
+                rat(row, [100.0, 203.0, 10.0]),
+                rat(row, [100.0, 200.0, 10.0]),
+            ]
+        );
+        assert_eq!(world.vitals_ai.len(), world.vitals.len());
+        assert!(
+            children
+                .groups_under(NEST, &Transform::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_spawner_with_fewer_mobs_than_locations_is_no_group() {
+        assert_eq!(mob_groups(&nest(2)).len(), 1);
+        assert!(mob_groups(&nest(1)).is_empty());
     }
 
     #[test]
@@ -336,7 +571,7 @@ mod tests {
                     alias: None,
                 }],
             )]),
-            aliases: HashMap::new(),
+            ..SliceChildren::default()
         };
         assert_eq!(
             looped.under(RIG, &Transform::default()).len(),

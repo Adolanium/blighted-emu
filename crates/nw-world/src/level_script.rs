@@ -616,6 +616,8 @@ pub struct VitalsVariant {
     pub category_id: String,
     /// `m_vitalsLevel`; 0 takes the level of the vitals row.
     pub level: u32,
+    /// `m_useTerritoryLevelOverride`: the level of the mob's area counts, not its own
+    pub takes_area_level: bool,
     /// The buff buckets its spawner gives its mob; `None` for a spawner without some.
     pub buckets: Option<SpawnerBuckets>,
 }
@@ -1498,6 +1500,7 @@ struct Names {
     vitals_row: u32,
     category_row: u32,
     vitals_level: u32,
+    territory_level: u32,
     auto_activate: u32,
     auto_activate_delay: u32,
     grace_period: u32,
@@ -1596,6 +1599,7 @@ impl Names {
             vitals_row: lowercase_crc32("m_vitalsTableRowId"),
             category_row: lowercase_crc32("m_vitalsCategoryTableRowId"),
             vitals_level: lowercase_crc32("m_vitalsLevel"),
+            territory_level: lowercase_crc32("m_useTerritoryLevelOverride"),
             auto_activate: lowercase_crc32("m_autoActivate"),
             auto_activate_delay: lowercase_crc32("m_autoActivateDelayMS"),
             grace_period: lowercase_crc32("m_gracePeriod"),
@@ -2529,6 +2533,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     vitals_id: text(component, names.vitals_row, FIELD_DEPTH)?,
                     category_id: text(component, names.category_row, FIELD_DEPTH)?,
                     level: number(component, names.vitals_level)?,
+                    takes_area_level: flag(component, names.territory_level)?,
                     buckets: None,
                 });
             }
@@ -4066,6 +4071,7 @@ pub(crate) mod tests {
                         value("m_vitalsTableRowId", VITALS.as_bytes()),
                         value("m_vitalsCategoryTableRowId", VITALS.as_bytes()),
                         value("m_vitalsLevel", &0_u32.to_be_bytes()),
+                        value("m_useTerritoryLevelOverride", &[1]),
                     ],
                 )],
             ),
@@ -4093,6 +4099,7 @@ pub(crate) mod tests {
                 vitals_id: VITALS.to_owned(),
                 category_id: VITALS.to_owned(),
                 level: 0,
+                takes_area_level: true,
                 buckets: Some(SpawnerBuckets {
                     ids: vec!["TestBuffs".to_owned()],
                     replaces_own: true,

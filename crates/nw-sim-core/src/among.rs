@@ -197,7 +197,8 @@ impl<G: ?Sized> AmongCharacters<'_, G> {
     /// that reaches into the heights of the player's capsule ([`CharacterBody::spans`]) pushes
     /// it straight away from the body's middle line on the ground plane, at the height of the
     /// player's middle. The rule of [`Self::character_wall`]: a capsule meets a body at both
-    /// radii, and one that stands in a body (a negative gap) may leave it but not go deeper.
+    /// radii, and a body that it stands in (a negative gap) pushes it out (`push_out` of the
+    /// slide).
     fn character_contacts(
         &self,
         [bottom, top]: [Position; 2],

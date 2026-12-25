@@ -471,6 +471,7 @@ impl SocialWorld {
                 group,
             } => self.join_raid(character, raid, group),
             SocialInput::RaidLeave { character, raid } => self.leave_raid(character, raid),
+            SocialInput::SoloRaid { character } => self.make_solo_raid(character),
             SocialInput::RaidInvite {
                 character,
                 raid,

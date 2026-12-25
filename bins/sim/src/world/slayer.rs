@@ -9,8 +9,9 @@
 //! ([`SlayerTrack::advance`]), and the other players get the same layers. A server event (a hit,
 //! a death, a ride, a gather) sets a fact that the script reads, and the script plays it.
 //!
-//! The sequence time of a layer is the sum of the input records' frame times since the record
-//! that started its fragment, that record's own included ([`SequenceClock`] has the wire form).
+//! The sequence time of a layer is the runner's own clip time ([`Layer::time_s`]): it starts again
+//! with each new sequence, inside one state too, and a slowed swing counts slower
+//! ([`SequenceClock`] has the wire form).
 
 use nw_bus::RunnerMotion;
 use nw_content::player_slayer::CLIENT_SEQUENCE_OFFSET;
@@ -135,9 +136,8 @@ struct ScriptDrive {
     /// Whether each layer's rest started again with the body since the last own state
     /// ([`UPPER_REST_RESTART_BODY_STATES`]).
     rest_restarted: [bool; SCRIPT_LAYERS],
-    /// Seconds into the first slot's sequence, the start record's frame included; `None` before
-    /// the runner played one.
-    body_s: Option<f32>,
+    /// Seconds into each layer's sequence as the own states send them ([`clip_seconds`]).
+    clip_s: [f32; SCRIPT_LAYERS],
     /// The frame time of the record that started the first slot's fragment, s.
     body_start_s: f32,
     /// The player's settings mask (message 2515).
@@ -159,7 +159,7 @@ impl Default for ScriptDrive {
             sent: Default::default(),
             cleared: [false; SCRIPT_LAYERS],
             rest_restarted: [false; SCRIPT_LAYERS],
-            body_s: None,
+            clip_s: [0.0; SCRIPT_LAYERS],
             body_start_s: 0.0,
             settings: UNCHANGED_CLIENT_SETTINGS,
             auto_traverse: false,
@@ -173,6 +173,24 @@ fn layer_play(plays: &[Layer], layer: usize) -> Option<&Layer> {
     plays
         .iter()
         .find(|play| usize::from(play.layer) == layer && play.state.is_some())
+}
+
+/// Seconds into the sequence of a layer after a record of `frame_s` seconds, `sent_s` before it:
+/// the runner's clip time. A sequence that goes on adds what the runner added, for the first own
+/// state may have set the client's time apart from it ([`SlayerTrack::spawned`]). The runner
+/// counts no time for a rest or a stopped layer, so the records do.
+///
+/// The client writes the sent time straight into its layer's clip time (`FUN_146083e80`).
+/// Live 2026-12-24, void blade: the third light sent the time since the first (1.03 s instead of
+/// 0.03 s), so the client ended the swing at once and played on without it.
+fn clip_seconds(before: Option<&Layer>, now: Option<&Layer>, sent_s: f32, frame_s: f32) -> f32 {
+    match (before, now.filter(|now| !upper_at_rest(now))) {
+        (Some(before), Some(now)) if before.run == now.run && before.sequence == now.sequence => {
+            sent_s + (now.time_s - before.time_s)
+        }
+        (_, Some(now)) => now.time_s,
+        (_, None) => sent_s + frame_s,
+    }
 }
 
 /// Whether `play` of layer `layer` is what the first own state gave the client, whose first
@@ -346,14 +364,14 @@ impl SlayerTrack {
                 .filter(|play| spawn_plays(play, layer))
                 .copied()
         });
-        let body_s = match (layer_play(&script.plays, BODY_LAYER), &sent[BODY_LAYER]) {
-            (Some(_), None) => script.body_s,
-            _ => Some(SequenceClock::spawn_seconds()),
-        };
+        let mut clip_s = script.clip_s;
+        if layer_play(&script.plays, BODY_LAYER).is_none() || sent[BODY_LAYER].is_some() {
+            clip_s[BODY_LAYER] = SequenceClock::spawn_seconds();
+        }
         self.script = ScriptDrive {
             sent,
             cleared: [false; SCRIPT_LAYERS],
-            body_s,
+            clip_s,
             flags_sent: 0,
             ..script
         };
@@ -389,7 +407,7 @@ impl SlayerTrack {
         RunnerMotion {
             plays: self.script.plays.clone(),
             started: self.script.started.to_vec(),
-            body_s: self.script.body_s,
+            clip_s: self.script.clip_s.to_vec(),
             body_start_s: self.script.body_start_s,
             newest_frame_s: self.newest_frame_s,
             accuracy: self.script.accuracy,
@@ -406,6 +424,10 @@ impl SlayerTrack {
         for (layer, start) in started.iter_mut().zip(motion.started) {
             *layer = start;
         }
+        let mut clip_s = [0.0; SCRIPT_LAYERS];
+        for (layer, seconds) in clip_s.iter_mut().zip(motion.clip_s) {
+            *layer = seconds;
+        }
         self.script = ScriptDrive {
             tags: ScriptTags::default(),
             accuracy: motion.accuracy,
@@ -414,7 +436,7 @@ impl SlayerTrack {
             sent: Default::default(),
             cleared: [false; SCRIPT_LAYERS],
             rest_restarted: [false; SCRIPT_LAYERS],
-            body_s: motion.body_s,
+            clip_s,
             body_start_s: motion.body_start_s,
             settings: motion.settings,
             auto_traverse: motion.auto_traverse,
@@ -462,9 +484,13 @@ impl SlayerTrack {
         let mut body_restarts_rest = false;
         for layer in 0..SCRIPT_LAYERS {
             let now = layer_play(plays, layer);
-            let fresh = now.is_some_and(|now| {
-                layer_play(&self.script.plays, layer).is_none_or(|before| now.starts_after(before))
-            });
+            let before = layer_play(&self.script.plays, layer);
+            let fresh = now.is_some_and(|now| before.is_none_or(|before| now.starts_after(before)));
+            self.script.clip_s[layer] = if fresh {
+                clip_seconds(None, now, 0.0, frame_s)
+            } else {
+                clip_seconds(before, now, self.script.clip_s[layer], frame_s)
+            };
             if fresh {
                 self.script.started[layer] = counter;
             }
@@ -479,17 +505,13 @@ impl SlayerTrack {
                 && now.is_some_and(upper_at_rest)
             {
                 self.script.started[layer] = counter;
+                self.script.clip_s[layer] = frame_s;
                 self.script.rest_restarted[layer] = true;
             }
             if layer == BODY_LAYER {
-                self.script.body_s = match (now, self.script.body_s) {
-                    (Some(_), Some(seconds)) if !fresh => Some(seconds + frame_s),
-                    (Some(_), _) => {
-                        self.script.body_start_s = frame_s;
-                        Some(frame_s)
-                    }
-                    (None, seconds) => seconds,
-                };
+                if fresh {
+                    self.script.body_start_s = frame_s;
+                }
                 body_started = fresh;
             }
         }
@@ -649,8 +671,8 @@ impl SlayerTrack {
     }
 
     /// Seconds into the first slot's sequence: the runner's layer 0's.
-    fn body_seconds(&self) -> f32 {
-        self.script.body_s.unwrap_or_default()
+    const fn body_seconds(&self) -> f32 {
+        self.script.clip_s[BODY_LAYER]
     }
 
     /// Moves on to the tick whose own state is numbered `number` at state time `state_ms`: its
@@ -700,8 +722,7 @@ impl SlayerTrack {
         };
     }
 
-    /// Seconds into each upper slot's sequence as the own client counts them: from the record
-    /// its fragment started in, that record's frame included, as the first slot's
+    /// Seconds into each upper slot's sequence as the own client counts them, as the first slot's
     /// ([`SlayerTrack::body_seconds`]); `None` for a slot whose time ended. Observed (patched
     /// client trace, live play 2026-12-17, 833 take-overs): the client took the sent times as its
     /// own clip times; the first slot's time matched the records since its start in 679 of 801
@@ -711,13 +732,7 @@ impl SlayerTrack {
     /// take-over, and each take-over played the shot and its sound again.
     fn own_upper_seconds(&self) -> [Option<f32>; UPPER_SLOTS] {
         std::array::from_fn(|slot| {
-            self.upper_seconds.seconds[slot].map(|_| {
-                let records = self
-                    .newest_counter
-                    .wrapping_sub(self.script.started[slot + 1])
-                    .saturating_add(1);
-                f32::from(records) * self.newest_frame_s
-            })
+            self.upper_seconds.seconds[slot].map(|_| self.script.clip_s[slot + 1])
         })
     }
 
@@ -797,10 +812,12 @@ impl SlayerTrack {
         })
     }
 
-    /// Seconds from the newest first-slot start's record (the sequence time counts the start
-    /// record's frame too).
+    /// Seconds from the record of the newest first-slot start, over every sequence of its state.
     fn since_start_s(&self) -> f32 {
-        self.body_seconds() - self.script.body_start_s
+        let records = self
+            .newest_counter
+            .wrapping_sub(self.script.started[BODY_LAYER]);
+        f32::from(records) * self.newest_frame_s
     }
 
     /// Whether the players who see this one still get its floor bit set for its jump: the
@@ -878,6 +895,7 @@ impl SlayerTrack {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::SEQUENCE_TIME_REL_ZERO;
 
     use super::*;
 
@@ -922,8 +940,26 @@ mod tests {
         track
     }
 
-    /// Record `counter` played `plays`; the own state `counter` goes out.
+    /// Record `counter` played `plays` at full speed, as the runner times them; the own state
+    /// `counter` goes out.
     fn tick(track: &mut SlayerTrack, plays: &[Layer], counter: u16) -> SlayerDue {
+        let timed: Vec<Layer> = plays
+            .iter()
+            .map(|now| {
+                let before = layer_play(track.layers(), usize::from(now.layer))
+                    .filter(|before| (before.run, before.sequence) == (now.run, now.sequence))
+                    .map_or(0.0, |before| before.time_s);
+                Layer {
+                    time_s: now.sequence.map_or(0.0, |_| before + FRAME_S),
+                    ..*now
+                }
+            })
+            .collect();
+        send(track, &timed, counter)
+    }
+
+    /// Record `counter` played `plays`, with their times; the own state `counter` goes out.
+    fn send(track: &mut SlayerTrack, plays: &[Layer], counter: u16) -> SlayerDue {
         track.took(plays, ScriptTags::default(), (counter, FRAME_S));
         track.advance(counter, NOW_MS + u64::from(counter - FIRST) * FRAME_MS);
         track.take_due()
@@ -1063,6 +1099,97 @@ mod tests {
         assert!((draw_s - 4.0 * FRAME_S).abs() < f32::EPSILON, "{draw_s}");
         assert!((aim_s - 3.0 * FRAME_S).abs() < f32::EPSILON, "{aim_s}");
         assert_eq!(fourth, None);
+    }
+
+    #[test]
+    fn an_upper_sequence_inside_a_state_starts_its_own_time() {
+        let mut track = spawned();
+        let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
+        let draw = [stand, play(1, DRAW, Some(DRAW_SEQUENCE), 0)];
+        for counter in FIRST..FIRST + 5 {
+            let _ = tick(&mut track, &draw, counter);
+        }
+        let next = Layer {
+            run: 1,
+            ..play(1, DRAW, Some(AIM_SEQUENCE), 0)
+        };
+        let _ = tick(&mut track, &[stand, next], FIRST + 5);
+        assert_eq!(track.own_upper_seconds()[0], Some(FRAME_S));
+    }
+
+    /// The void blade presses of the live play of 2026-12-24 as the runner played them: the
+    /// record, the sequence, its time and its run. The pull (185), three lights (129, 504, 130)
+    /// in one state, then a light that the second press of the key ends (126: the blade goes
+    /// away) and the stand of the gauntlet.
+    #[test]
+    fn the_blade_s_lights_and_its_put_away_send_their_own_times() {
+        const ATTACK: u32 = 7;
+        const GAUNTLET_STAND_SEQUENCE: u32 = 1018;
+        const CHAIN_START: u16 = 404;
+        const LAST_LIGHT_START: u16 = 921;
+        /// The first record's time in the wire's half bits: the part that the client keeps when a
+        /// state leaves it out.
+        const FIRST_TIME_BITS: u16 = 0x2844;
+        const RECORDED: [(u16, u32, f32, u32); 20] = [
+            (404, 185, 0.033_333_335, 16),
+            (405, 185, 0.066_666_67, 16),
+            (406, 129, 0.033_333_335, 17),
+            (407, 129, 0.060_687_77, 17),
+            (408, 129, 0.088_042_2, 17),
+            (418, 129, 0.385_695_22, 17),
+            (419, 129, 0.419_028_55, 17),
+            (420, 504, 0.033_333_335, 19),
+            (421, 504, 0.060_107_097, 19),
+            (422, 504, 0.086_988_82, 19),
+            (432, 504, 0.388_827_68, 19),
+            (433, 504, 0.422_161, 19),
+            (434, 130, 0.033_333_335, 21),
+            (435, 130, 0.061_702_132, 21),
+            (921, 129, 0.033_333_335, 55),
+            (944, 129, 0.759_425_2, 55),
+            (945, 129, 0.792_758_6, 55),
+            (946, 129, 0.826_091_95, 55),
+            (947, 126, 0.033_333_335, 56),
+            (948, GAUNTLET_STAND_SEQUENCE, 0.033_333_335, 57),
+        ];
+        /// The most the added up times may lie from the recorded ones, s.
+        const ROUNDING_S: f32 = 1e-5;
+        let mut track = spawned();
+        let mut run_before = None;
+        let mut client_abs = FIRST_TIME_BITS;
+        for (counter, sequence, time_s, run) in RECORDED {
+            let (state, started) = match counter {
+                _ if sequence == GAUNTLET_STAND_SEQUENCE => (STAND, counter),
+                LAST_LIGHT_START.. => (ATTACK, LAST_LIGHT_START),
+                _ => (ATTACK, CHAIN_START),
+            };
+            let layer = Layer {
+                layer: 0,
+                state: Some(state),
+                sequence: Some(sequence),
+                time_s,
+                run,
+                started,
+            };
+            let due = send(&mut track, &[layer], counter);
+            let (_, sent_s) = track.played();
+            assert!(
+                (sent_s - time_s).abs() < ROUNDING_S,
+                "record {counter}: sent {sent_s}, played {time_s}"
+            );
+            if let Some(abs) = due.time.and_then(|time| time.abs) {
+                client_abs = abs;
+            }
+            if run_before.replace(run) != Some(run) {
+                let state = due.state.expect("the new sequence goes out");
+                assert_eq!(state.sequence, wire_sequence(Some(sequence)));
+                assert_eq!(
+                    (client_abs, due.time.expect("its time").rel),
+                    (FIRST_TIME_BITS, SEQUENCE_TIME_REL_ZERO),
+                    "record {counter}: the client starts the sequence at its first frame"
+                );
+            }
+        }
     }
 
     #[test]

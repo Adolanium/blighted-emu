@@ -34,8 +34,10 @@ const LAYER_SEQUENCE: i64 = 0x58;
 const SEQUENCE_NUMBER: i64 = 0x0;
 /// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
 pub(super) const LAYER_TIME: i64 = 0x188;
-/// The speed of the layer, a factor.
+/// The speed of the layer, a factor, and the instance's slot that gives that of the layer it ran
+/// last (`0x1460871d0`).
 const LAYER_SPEED: i64 = 0x14;
+const INSTANCE_SPEED: i64 = 0x2d8;
 /// The number of the layer's run of a sequence: the start of any sequence (`FUN_14608c600`)
 /// adds one, and nothing else writes it (`0x1460887f0` reads it for the ctx's slot `0x1a8`).
 const LAYER_RUN: i64 = 0x2a0;
@@ -141,6 +143,16 @@ pub(super) fn set_layer_speed<H: Host>(
     let start = machine.read(instance.at(LAYERS_START), QWORD)?.address()?;
     let at = i64::from(layer) * LAYER_BYTES + LAYER_SPEED;
     machine.write(start.at(at), DWORD, Value::of_float(speed))
+}
+
+/// The speed of the layer that the script instance `instance` ran last.
+pub(super) fn running_speed<H: Host>(
+    machine: &mut Machine<'_, H>,
+    instance: Address,
+) -> Result<f32, MachineError> {
+    call_method(machine, instance, INSTANCE_SPEED, &[])?
+        .float
+        .float()
 }
 
 /// The speed of the first layer of the script instance `instance`.
