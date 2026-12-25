@@ -2152,24 +2152,26 @@ impl Mobs {
             .or_else(|| self.summoned.get(&index).map(|summoned| &summoned.spawn))
     }
 
-    /// Mob `owner`'s tree spawned `summon`: its mobs, of the summoner's level, stand at the
+    /// Mob `owner`'s tree spawned `summon`: its mobs, of the summoner's level and minion row
+    /// ([`SliceVitals`](crate::mob_ai::SliceVitals)), stand at the
     /// summon's place (else the summoner's) on a ring, awake. A slice without a vitals id in the
     /// mob prefab table (no retail card of it) spawns nothing: the client could not show it.
     /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
     /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets). It
     /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
     fn summon(&mut self, owner: u32, summon: Summon, now_ms: u64) {
-        let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset) else {
+        let (Some((caster, level)), Some(home)) = (
+            self.spawn_of(owner)
+                .map(|spawn| (spawn.vitals_id, spawn.level)),
+            self.live.get(&owner).map(|mob| mob.position),
+        ) else {
+            return;
+        };
+        let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset, caster) else {
             tracing::debug!(
                 owner = mob_entity(owner),
                 "summon of a slice without a card"
             );
-            return;
-        };
-        let (Some(level), Some(home)) = (
-            self.spawn_of(owner).map(|spawn| spawn.level),
-            self.live.get(&owner).map(|mob| mob.position),
-        ) else {
             return;
         };
         let at = summon.at.unwrap_or(home);
@@ -3800,10 +3802,10 @@ mod tests {
         const ADDS: u32 = 3;
         const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
         let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
-        mobs.ai = Arc::new(
-            MobAi::empty()
-                .with_slice_vitals(SliceVitals::from([(SLICE, lowercase_crc32(TEST_MOB))])),
-        );
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), SLICE, true)],
+            HashMap::new(),
+        )));
         mobs.set_cells(every);
         let before = mobs.live_entities().len();
         mobs.summon(
@@ -5378,7 +5380,7 @@ mod retail_tests {
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
-    use crate::mob_ai::{AiRates, LookAssets, ObjectivePlace};
+    use crate::mob_ai::{AiRates, LookAssets, ObjectivePlace, SliceVitals};
 
     /// The slice assets of the beach boar, the tutorial's swarmer and the risen (their
     /// creature animation rows).
@@ -5500,10 +5502,12 @@ mod retail_tests {
         );
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
-        let slice_vitals = kinds
-            .iter()
-            .map(|(id, asset)| (*asset, lowercase_crc32(id)))
-            .collect();
+        let slice_vitals = SliceVitals::of(
+            kinds
+                .iter()
+                .map(|(id, asset)| (lowercase_crc32(id), *asset, true)),
+            HashMap::new(),
+        );
         combat.ai = Arc::new(
             MobAi::new(retail_data(), AiRates::default(), looks).with_slice_vitals(slice_vitals),
         );

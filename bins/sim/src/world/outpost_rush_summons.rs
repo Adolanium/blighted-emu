@@ -70,9 +70,10 @@
 //! goes at the close. The portal's place on the island has no capture: the layout's spawner plus
 //! the capital.
 //!
-//! Not built: the summons' cards keep their prefab's affiliations (team 1's pair) for both
-//! teams (a mob card has no per-mob member; `members.rs`), and a hit of a player on its own
-//! team's summon is not refused (`attack.rs`).
+//! A summon's card has the pair of its team over its prefab's
+//! ([`super::members::summon_affiliations`]).
+//!
+//! Not built: a hit of a player on its own team's summon is not refused (`attack.rs`).
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;

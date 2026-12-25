@@ -11,18 +11,20 @@
 //! [`SENT_CLASSES`]. The ALC and the vitals are live, so they go into `unfilled`. Unknown: when
 //! a spell entity sends its projectile, temporary affiliation, territory interface or event
 //! timeline classes 16, 3563, 1746 and 366 (retail sends them for some spells with the
-//! component and not for others), so they are left out.
+//! component and not for others), so they are left out, but for the affiliation of the spells of
+//! [`MEASURED_SPELL_SIDES`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::layout::{ContentLayout, SPELL_SLICES};
+use nw_content::measured::prefabs::{MEASURED_SPELL_SIDES, MeasuredSide};
 use nw_content::service_table;
 use nw_content::spell_slices::{SpellSliceFile, SpellSliceRow};
 use nw_formats::asset_catalog::{DYNAMIC_SLICE_EXTENSION, SLICES_FOLDER};
 use nw_formats::objectstream::{Element, lowercase_crc32};
-use nw_messages::{ALC_TYPE_INDEX, MessageError, VITALS_TYPE_INDEX};
+use nw_messages::{ALC_TYPE_INDEX, BundleMember, MemberState, MessageError, VITALS_TYPE_INDEX};
 use nw_world::camps::{DAMAGE_RECEIVER, POSITION, VITALS};
 use nw_world::level_script::pak_path;
 use nw_world::prefab_slices::{ALC, ALIGN_TO_TERRAIN, GATHERABLE_CONTROLLER};
@@ -31,7 +33,10 @@ use nw_world::stations::{DELAYED_EVENT, OWNERSHIP};
 
 use crate::collision::PakIndex;
 use crate::error::ToolError;
-use crate::slice_states::{BEAM_ATTACK, EVENT_TIMELINE, TIMELINE, rest_members};
+use crate::slice_states::{
+    BEAM_ATTACK, EVENT_TIMELINE, TEMPORARY_AFFILIATION, TIMELINE, member, rest_members,
+    temporary_affiliations,
+};
 use crate::world::stream_of;
 
 /// The spell component (member class 2912).
@@ -107,7 +112,7 @@ fn slice_paths(tables: &Tables) -> BTreeMap<SpellKey, String> {
 
 /// The row of the slice `root` for spell 0, without its asset; `None` when it has no spell
 /// component.
-fn slice_row(root: &Element) -> Result<Option<SpellSliceRow>, MessageError> {
+fn slice_row(path: &str, root: &Element) -> Result<Option<SpellSliceRow>, MessageError> {
     let components = replicated_components(root);
     // Observed (4 slices of build 25810808 with two): the state goes to the last one.
     let of_class = |class| {
@@ -121,6 +126,17 @@ fn slice_row(root: &Element) -> Result<Option<SpellSliceRow>, MessageError> {
     let live = |class, type_index: u64| {
         of_class(class).map(|component| format!("{}:{type_index}", component.index))
     };
+    let mut members = rest_members(
+        components
+            .iter()
+            .filter(|component| SENT_CLASSES.contains(&component.class)),
+    )?;
+    if MEASURED_SPELL_SIDES.contains(&path)
+        && let Some(component) = of_class(TEMPORARY_AFFILIATION)
+    {
+        let side = temporary_affiliations(MeasuredSide::Boss.affiliations());
+        members.push(hex::encode(member(component, side).encode()?));
+    }
     Ok(Some(SpellSliceRow {
         spell: 0,
         parent: None,
@@ -130,16 +146,23 @@ fn slice_row(root: &Element) -> Result<Option<SpellSliceRow>, MessageError> {
             .filter(|ownership| ownership.flag(OWNERSHIP_SENT_FIELD))
             .map(|ownership| u64::from(ownership.index)),
         position_component: of_class(POSITION).map(|position| u64::from(position.index)),
-        members: rest_members(
-            components
-                .iter()
-                .filter(|component| SENT_CLASSES.contains(&component.class)),
-        )?,
+        members,
         unfilled: [live(ALC, ALC_TYPE_INDEX), live(VITALS, VITALS_TYPE_INDEX)]
             .into_iter()
             .flatten()
             .collect(),
     }))
+}
+
+/// Whether the row of the slice `path` in `rows` sends a temporary affiliation.
+fn has_side(rows: &HashMap<String, Option<SpellSliceRow>>, path: &str) -> bool {
+    rows.get(path)
+        .and_then(Option::as_ref)
+        .into_iter()
+        .flat_map(|row| &row.members)
+        .filter_map(|member| hex::decode(member).ok())
+        .filter_map(|bytes| BundleMember::read_from(&bytes).ok())
+        .any(|(member, _)| matches!(member.state, MemberState::TemporaryAffiliation(_)))
 }
 
 /// Writes the spell slice file of `layout` from the paks of `index` and the spell rows of
@@ -165,11 +188,19 @@ pub fn build_spell_slices(
     let mut rows = HashMap::new();
     let mut without_spell = 0;
     for (path, read) in index.read_each(&wanted, |path, bytes| {
-        Ok::<_, ToolError>(slice_row(&stream_of(path, &bytes)?)?)
+        Ok::<_, ToolError>(slice_row(path, &stream_of(path, &bytes)?)?)
     }) {
         let row = read.map_err(crate::source::SourceError::from)??;
         without_spell += usize::from(row.is_none());
         rows.insert(path, row);
+    }
+    let unmet: Vec<String> = MEASURED_SPELL_SIDES
+        .iter()
+        .filter(|path| !has_side(&rows, path))
+        .map(|path| (*path).to_owned())
+        .collect();
+    if !unmet.is_empty() {
+        return Err(ToolError::MeasuredSpellSides(unmet));
     }
     let mut report = SpellSlicesReport {
         path: layout.file(SPELL_SLICES),
@@ -203,8 +234,32 @@ mod tests {
     use super::*;
     use nw_content::generated::SpellData;
 
+    use crate::slice_states::tests::{component, slice};
+
     fn row(cells: serde_json::Value) -> SpellData {
         serde_json::from_value(cells).expect("row")
+    }
+
+    #[test]
+    fn a_spell_of_a_measured_side_sends_it() {
+        let root = slice(
+            true,
+            vec![
+                component(SPELL, 1, Vec::new()),
+                component(TEMPORARY_AFFILIATION, 4, Vec::new()),
+            ],
+        );
+        let sent = |path: &str| {
+            let row = slice_row(path, &root).expect("a state").expect("a spell");
+            has_side(&HashMap::from([(path.to_owned(), Some(row))]), path)
+        };
+        for path in MEASURED_SPELL_SIDES {
+            assert!(sent(path), "{path}");
+        }
+        assert!(!sent(
+            "slices/characters/spellslices/test_spell.dynamicslice"
+        ));
+        assert!(!has_side(&HashMap::new(), MEASURED_SPELL_SIDES[0]));
     }
 
     #[test]

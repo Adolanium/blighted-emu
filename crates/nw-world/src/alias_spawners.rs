@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The alias point spawners of the open world (`open-world/alias-spawners.json`, written by
-//! `content-tool alias-spawners`, read by the open world sims): each point spawner capital whose
-//! spawner spawns one of several creature slices of an alias asset, with the vitals row it gives
-//! its mob and the alias entries (slice, asset, `Percent`).
+//! `content-tool alias-spawners`, read by the open world sims): each spawner capital that names the
+//! vitals row of its mob, with that row and the creature slices it may spawn: its own slice, or
+//! the entries of its alias asset (slice, asset, `Percent`).
 //!
-//! The level metadata lists such a spawner once per alias entry: as many vitals spawns of the
-//! spawner's row as its alias has entries, all on the capital's place. Retail keeps one mob
-//! alive per spawner, shown as one of the entries' slices, picked anew at each spawn.
+//! A row can have more than one slice in the mob prefab table, so a spawner with one slice needs
+//! its look here too. Inferred: its mob shows the slice that it names.
+//!
+//! The level metadata lists a spawner with an alias once per alias entry: as many vitals spawns
+//! of the spawner's row as its alias has entries, all on the capital's place. Retail keeps one
+//! mob alive per spawner, shown as one of the entries' slices, picked anew at each spawn.
 //!
 //! Observed (data, build 25810808, open world): 1,144 point spawner capitals with an alias of
 //! more than one entry stand on as many vitals spawns of their row as the alias has entries
@@ -57,14 +60,14 @@ pub struct SpawnLook {
     pub percent: u32,
 }
 
-/// One alias point spawner of the open world.
+/// One spawner of the open world with the slices it may spawn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AliasSpawner {
     /// The world place of its capital.
     pub capital: Position,
     /// The vitals row it gives its mob.
     pub vitals_id: String,
-    /// Its alias entries, in the alias's order.
+    /// The slices it may spawn: its own, or its alias's entries in their order.
     pub looks: Vec<SpawnLook>,
 }
 
@@ -77,7 +80,7 @@ pub struct RowSpawner {
     pub vitals_id: String,
 }
 
-/// The alias point spawners of one level.
+/// The spawners of one level that name the row of their mob.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AliasSpawners {
     /// The level folder they stand in.
@@ -560,6 +563,20 @@ mod tests {
             (looks.merged(), looks.dropped(), looks.unmatched()),
             (1, 1, 0)
         );
+    }
+
+    #[test]
+    fn a_spawner_of_one_slice_gives_its_one_spawn_that_look() {
+        let mut spawners = axe_throwers();
+        spawners.spawners[0].looks.truncate(1);
+        let vitals = vec![spawn(ROW, PLACE)];
+        let looks = SpawnLooks::of(&spawners, LEVEL, &vitals);
+        assert_eq!(looks.kept(&vitals), vitals);
+        assert_eq!(
+            looks.looks(&vitals[0]),
+            Some(&spawners.spawners[0].looks[..])
+        );
+        assert_eq!((looks.dropped(), looks.unmatched()), (0, 0));
     }
 
     #[test]

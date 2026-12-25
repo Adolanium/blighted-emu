@@ -25,16 +25,19 @@
 //! - an ownership names no owner and the rule `m_initialPermissionRule`, or the first that its
 //!   `m_canBe...` fields allow.
 
+use nw_content::variation_rows::VariationRows;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::player_components::ALIGN_TO_TERRAIN_TYPE_INDEX;
+use nw_messages::temporary_affiliation::{Affiliation, TemporaryAffiliationState};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
 use nw_messages::turrets::{PROJECTILE_SPAWNER_TYPE_INDEX, ProjectileSpawnerState};
+use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
 use nw_messages::{
     BuildableControllerState, BuildableGridState, BundleMember, ContainerState,
     DamageReceiverState, DelayedEventState, DoorComponentState, DoorState, FullList,
     GatherableControllerState, GridSide, InteractState, MemberState, MessageError, OwnershipState,
-    PlacementObstructionState, TerritoryInterfaceState,
+    PlacementObstructionState, ReplicatedList, TerritoryInterfaceState,
 };
 use nw_world::prefab_slices::{
     ALIGN_TO_TERRAIN, DAMAGE_RECEIVER, DELAYED_EVENT, GATHERABLE_CONTROLLER, PROJECTILE_SPAWNER,
@@ -79,9 +82,15 @@ pub const SLAYER_SCRIPT: ComponentClass = uuid(0x3d93_9617_3f24_41dc_a05f_2f29_8
 
 /// The boss phase component (member class 403).
 pub const BOSS_PHASE: ComponentClass = uuid(0x735b_7bc7_87c7_4fed_ae64_eb03_a080_14ce);
+/// The marker of a boss: its name and health bar (member class 5399).
+pub const MARKER: ComponentClass = uuid(0x9802_1a39_d35a_423d_bdcd_86aa_c61c_6207);
 /// The temporary affiliation component (member class 3563).
 pub const TEMPORARY_AFFILIATION: ComponentClass = uuid(0x171f_a882_c8af_41df_bd19_09cb_bfeb_1c1c);
 
+/// `MB::MarkerComponentReplicatedState`.
+pub const MARKER_TYPE_INDEX: u64 = 5399;
+/// The slot byte and child mask of a marker's enabled flag.
+const MARKER_HEAD: [u8; 2] = [0x01, 0x01];
 /// `MB::SlayerScriptReplicatedState`.
 const SLAYER_SCRIPT_TYPE_INDEX: u64 = 3362;
 /// A slayer script that has spawned nothing: slot 0, its third child, a full list at
@@ -211,6 +220,39 @@ pub fn rest_state(component: &ReplicatedComponent) -> Option<MemberState> {
         ))),
         _ => None,
     }
+}
+
+/// The state of a boss marker that shows, or that does not show yet.
+pub fn marker(shows: bool) -> MemberState {
+    let mut body = MARKER_HEAD.to_vec();
+    body.push(u8::from(shows));
+    recorded(MARKER_TYPE_INDEX, body)
+}
+
+/// The state of the variation component `component`: the row of its variant in the variation
+/// tables `variants`.
+pub fn variation(
+    component: &ReplicatedComponent<'_>,
+    variants: &VariationRows,
+) -> Option<MemberState> {
+    let row = variants.row(
+        component.text("m_variationTableUniqueName")?,
+        component.text("m_selectedVariant")?,
+    )?;
+    Some(recorded(VARIATION_TYPE_INDEX, variation_body(row)))
+}
+
+/// The temporary affiliations `groups`: the id of each group and its kind.
+pub fn temporary_affiliations(groups: impl IntoIterator<Item = (u32, u32)>) -> MemberState {
+    MemberState::TemporaryAffiliation(TemporaryAffiliationState {
+        affiliations: Some(ReplicatedList::Full(FullList {
+            version: Some(FIRST_LIST_VERSION),
+            elements: groups
+                .into_iter()
+                .map(|(id, kind)| Affiliation { id, kind })
+                .collect(),
+        })),
+    })
 }
 
 /// The member of `component` with the state `state`.

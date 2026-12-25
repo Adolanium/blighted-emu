@@ -15,13 +15,17 @@
 //!   active), then drawn right after the card ([`paperdoll_first`], [`paperdoll_drawn`]);
 //! - the boss phase: phase 0;
 //! - the temporary affiliations: the slice's `m_affiliationsToApplyOnInstantiation`, each the
-//!   CRC-32 of its group name and its kind; a slice without one sends none;
+//!   CRC-32 of its group name and its kind; a slice without one has the side that its area gives
+//!   it ([`measured_side`]), or sends none;
+//! - the marker of a boss ([`measured_marker`]);
+//! - the variation of a kind that stands: the row of its variant in the variation table;
 //! - a turret nobody uses, which the sim turns to its mob's facing;
 //! - every other class with a state at rest ([`rest_state`]).
 //!
 //! The vitals state of a mob is the sim's own, and so are the status effects: a mob sends them
 //! only when it has some, so the prefab gives their component alone. An object, whose health the
-//! sim never changes, has its row's vitals here. At death the delayed events of the slice's
+//! sim never changes, has its row's vitals here: a kind that stands and has no damage receiver, or
+//! that retail never hurt ([`is_measured_object`]). At death the delayed events of the slice's
 //! [`ON_DEATH_ENTITY`] start with their delay; when the body goes: [`crate::body_times`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -29,16 +33,21 @@ use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::layout::{ContentLayout, MOB_PREFABS, write_atomic};
+use nw_content::measured::prefabs::{
+    MEASURED_LOOKS, MEASURED_MARKERS, MEASURED_OBJECTS, MEASURED_SIDES, TREE_SUMMONS,
+    is_measured_look, is_measured_object, measured_marker, measured_side,
+};
 use nw_content::starter::StarterKits;
+use nw_content::variation_rows::VariationRows;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::paperdoll::slot::{MAIN_HAND_OPTION_1, OFF_HAND_OPTION_1};
-use nw_messages::temporary_affiliation::{Affiliation, TemporaryAffiliationState};
+use nw_messages::temporary_affiliation::TEMPORARY_AFFILIATION_TYPE_INDEX;
 use nw_messages::{
     AlcState, BOSS_PHASE_TYPE_INDEX, DelayedEventState, FullList, ItemVisual, MemberState,
     PaperdollPublic, PaperdollState, ReplicatedList, SlotBits, VitalsState, stamina_segments,
 };
-use nw_world::level_script::{SliceScript, slice_script};
+use nw_world::level_script::{SliceScript, VARIATION_DATA_TYPE, slice_script};
 use nw_world::prefab_slices::{
     ALC, DELAYED_EVENT, ON_DEATH_ENTITY, PAPERDOLL, PrefabSlice, STATUS_EFFECTS, SlicePlace,
     SliceStamina, VITALS,
@@ -55,7 +64,8 @@ use crate::error::ToolError;
 use crate::minions::minion_rows;
 use crate::slice_events::{EventSlice, SliceTimelines};
 use crate::slice_states::{
-    BOSS_PHASE, FIRST_LIST_VERSION, INTERACT, TEMPORARY_AFFILIATION, rest_state,
+    BOSS_PHASE, INTERACT, MARKER, MARKER_TYPE_INDEX, TEMPORARY_AFFILIATION, marker, rest_state,
+    temporary_affiliations, variation,
 };
 use crate::source::GameSource;
 use crate::war_forts::{TURRET, resting_turret};
@@ -112,6 +122,9 @@ pub enum MobPrefabsError {
     /// A state of a prefab cannot be written.
     #[error("slice prefab state: {0}")]
     State(#[from] nw_messages::MessageError),
+    /// The measured facts that the prefabs of the paks do not bear out.
+    #[error("measured facts without their prefab: {}", .0.join(", "))]
+    Measured(Vec<String>),
 }
 
 /// One state of a table entry.
@@ -158,9 +171,12 @@ pub struct PrefabEntry {
     pub own_row: bool,
     /// The point spawners that spawn the slice with the row.
     pub spawners: u32,
-    /// It stands and has no damage receiver, an object.
+    /// It is an object: it stands, and it has no damage receiver or retail never hurt it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub object: bool,
+    /// It is the slice that retail showed most for its row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub measured_look: bool,
     /// How long its body stands after its death, s.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_s: Option<f32>,
@@ -171,6 +187,7 @@ pub struct PrefabEntry {
 
 /// A creature slice of the paks.
 struct CreatureSlice<'a> {
+    path: String,
     asset: AssetId,
     sub_id: u32,
     slice: PrefabSlice<'a>,
@@ -190,6 +207,7 @@ fn creature_slice<'a>(
     timelines.read(&script)?;
     let events = EventSlice::new(root, &script, &timelines.layers);
     Ok(CreatureSlice {
+        path: path.to_owned(),
         asset,
         sub_id,
         slice,
@@ -207,12 +225,15 @@ struct Rules {
     stamina_effects: HashMap<String, f64>,
     /// The first vitals of an object of each vitals row, by lowercase id.
     object_vitals: HashMap<String, VitalsState>,
+    /// The rows of the variation tables.
+    variants: VariationRows,
 }
 
 impl Rules {
     fn of(tables: &Tables) -> Result<Self, ToolError> {
         Ok(Self {
-            object_vitals: object_vitals(tables)?,
+            object_vitals: object_vitals(tables, None)?,
+            variants: VariationRows::from_tables(tables),
             kits: StarterKits::from_tables(tables),
             stamina: full_stamina(tables),
             stamina_effects: tables
@@ -298,26 +319,34 @@ fn member(component: u8, state: &MemberState) -> Result<MemberEntry, MobPrefabsE
     })
 }
 
-/// The first state of `component` of the prefab `slice` of a mob with `segments` stamina
-/// segments (module doc); `None` for a class whose first state is the sim's.
+/// The first state of `component` of the prefab `creature` of a mob of vitals row `vitals_name`
+/// with `segments` stamina segments (module doc); `None` for a class whose first state is the
+/// sim's.
 fn first_state(
-    slice: &PrefabSlice<'_>,
+    creature: &CreatureSlice<'_>,
+    vitals_name: &str,
     component: &ReplicatedComponent<'_>,
     segments: u8,
-    kits: &StarterKits,
+    rules: &Rules,
 ) -> Option<MemberState> {
+    let slice = &creature.slice;
     match component.class {
         ALC if slice.place == SlicePlace::Alc(component.index) => {
             Some(MemberState::Alc(AlcState::mob_at_rest(segments)))
         }
         PAPERDOLL => Some(MemberState::Paperdoll(Box::new(paperdoll_first(
-            &visible_items(slice, kits).0,
+            &visible_items(slice, &rules.kits).0,
         )))),
         BOSS_PHASE => Some(MemberState::Recorded {
             class: BOSS_PHASE_TYPE_INDEX,
             body: FIRST_BOSS_PHASE.to_vec(),
         }),
-        TEMPORARY_AFFILIATION => affiliations(component),
+        TEMPORARY_AFFILIATION => affiliations(component).or_else(|| {
+            let side = measured_side(&creature.path, vitals_name)?;
+            Some(temporary_affiliations(side.affiliations()))
+        }),
+        MARKER => measured_marker(&creature.path).map(marker),
+        VARIATION_DATA_TYPE if slice.stands() => variation(component, &rules.variants),
         // The interact on an entity that starts inactive sends none (Observed: the `GatherBound`
         // entity of a boar has `IsRuntimeActive` 0, and no retail animal card has the state).
         INTERACT if !component.active => None,
@@ -328,29 +357,20 @@ fn first_state(
 
 /// The affiliations that `component` gives its entity; `None` for none.
 fn affiliations(component: &ReplicatedComponent<'_>) -> Option<MemberState> {
-    let elements: Vec<Affiliation> = component
+    let groups: Vec<(u32, u32)> = component
         .field(AFFILIATIONS_FIELD)?
         .children
         .iter()
         .filter_map(|pair| {
             let group = pair.child(lowercase_crc32(GROUP_NAME_FIELD))?;
-            Some(Affiliation {
-                id: lowercase_crc32(group.as_string().ok()?),
-                kind: pair
-                    .child(lowercase_crc32(GROUP_KIND_FIELD))?
-                    .as_u32()
-                    .ok()?,
-            })
+            let kind = pair.child(lowercase_crc32(GROUP_KIND_FIELD))?;
+            Some((
+                lowercase_crc32(group.as_string().ok()?),
+                kind.as_u32().ok()?,
+            ))
         })
         .collect();
-    (!elements.is_empty()).then_some(MemberState::TemporaryAffiliation(
-        TemporaryAffiliationState {
-            affiliations: Some(ReplicatedList::Full(FullList {
-                version: Some(FIRST_LIST_VERSION),
-                elements,
-            })),
-        },
-    ))
+    (!groups.is_empty()).then(|| temporary_affiliations(groups))
 }
 
 /// The death members of `slice`: each delayed event of its [`ON_DEATH_ENTITY`] starts with its
@@ -514,7 +534,8 @@ fn slice_entry(
         SlicePlace::Position(index) => (None, Some(u64::from(index))),
     };
     let segments = rules.segments(vitals_id, slice.stamina.as_ref());
-    let object = slice.stands() && !slice.has_damage_receiver();
+    let object =
+        slice.stands() && (!slice.has_damage_receiver() || is_measured_object(&creature.path));
     let first_members = slice
         .components
         .iter()
@@ -526,7 +547,7 @@ fn slice_entry(
                     .cloned()
                     .map(MemberState::Vitals),
                 VITALS => None,
-                _ => first_state(slice, component, segments, &rules.kits),
+                _ => first_state(creature, vitals_name, component, segments, rules),
             }?;
             Some(member(component.index, &state))
         })
@@ -546,6 +567,7 @@ fn slice_entry(
         own_row: row.own,
         spawners: row.spawners,
         object,
+        measured_look: is_measured_look(vitals_name, &creature.path),
         body_s: creature.body.after_death_s(object),
         skinned_body_s: creature.body.skinned_s,
     })
@@ -658,6 +680,89 @@ fn minion_entries(
     Ok(minions)
 }
 
+/// Checks that `entries` hold each measured fact of [`nw_content::measured::prefabs`]; `assets`
+/// names the asset of each slice path.
+///
+/// # Errors
+///
+/// Returns [`MobPrefabsError::Measured`] with the facts whose slice is not in the paks or has no
+/// prefab, whose prefab lacks the measured state, or whose look is an object.
+fn check_facts(
+    entries: &[PrefabEntry],
+    assets: &HashMap<String, (AssetId, u32)>,
+) -> Result<(), MobPrefabsError> {
+    let mut by_asset: HashMap<&str, Vec<&PrefabEntry>> = HashMap::new();
+    for entry in entries {
+        by_asset.entry(&entry.asset).or_default().push(entry);
+    }
+    let of_slice = |slice: &str| -> &[&PrefabEntry] {
+        assets
+            .get(slice)
+            .and_then(|(asset, _)| by_asset.get(hex::encode(asset).as_str()))
+            .map_or(&[], Vec::as_slice)
+    };
+    let of_row = |slice: &str, row: &str| {
+        let vitals_id = lowercase_crc32(row);
+        of_slice(slice)
+            .iter()
+            .copied()
+            .find(|entry| entry.vitals_id == vitals_id)
+    };
+    let sends = |entry: &PrefabEntry, class: u64| {
+        entry
+            .first_members
+            .iter()
+            .any(|member| member.class == class)
+    };
+    let mut unmet: Vec<String> = Vec::new();
+    unmet.extend(
+        TREE_SUMMONS
+            .iter()
+            .flat_map(|(caster, summoned)| [*caster, *summoned])
+            .filter(|slice| of_slice(slice).is_empty())
+            .map(str::to_owned),
+    );
+    unmet.extend(
+        MEASURED_OBJECTS
+            .iter()
+            .filter(|slice| !of_slice(slice).iter().any(|entry| entry.object))
+            .map(|slice| (*slice).to_owned()),
+    );
+    unmet.extend(
+        MEASURED_SIDES
+            .iter()
+            .filter(|side| {
+                let entry = match side.vitals {
+                    Some(row) => of_row(side.slice, row),
+                    None => of_slice(side.slice).first().copied(),
+                };
+                !entry.is_some_and(|entry| sends(entry, TEMPORARY_AFFILIATION_TYPE_INDEX))
+            })
+            .map(|side| side.slice.to_owned()),
+    );
+    unmet.extend(
+        MEASURED_MARKERS
+            .iter()
+            .filter(|(slice, _)| {
+                !of_slice(slice)
+                    .iter()
+                    .any(|entry| sends(entry, MARKER_TYPE_INDEX))
+            })
+            .map(|(slice, _)| (*slice).to_owned()),
+    );
+    unmet.extend(
+        MEASURED_LOOKS
+            .iter()
+            .filter(|(row, slice)| of_row(slice, row).is_none_or(|entry| entry.object))
+            .map(|(row, slice)| format!("{row} as {slice}")),
+    );
+    if unmet.is_empty() {
+        Ok(())
+    } else {
+        Err(MobPrefabsError::Measured(unmet))
+    }
+}
+
 /// The prefabs of the creature slices of `source`, by vitals id and asset, and what was read.
 /// `tables` gives the item indexes and the stamina.
 ///
@@ -707,11 +812,18 @@ fn mob_prefabs(
             Ok(())
         },
     )?;
-    let minions = minion_entries(source, tables, &assets, &rules, &mut timelines, &entries)?;
-    report.minions = minions.len();
-    entries.extend(minions);
+    // A minion can summon minions of its own: the briar reindeer its turrets, a turret its tangle.
+    loop {
+        let minions = minion_entries(source, tables, &assets, &rules, &mut timelines, &entries)?;
+        if minions.is_empty() {
+            break;
+        }
+        report.minions += minions.len();
+        entries.extend(minions);
+    }
     entries.sort_by_cached_key(key_of);
     entries.dedup_by_key(|entry| key_of(entry));
+    check_facts(&entries, &assets)?;
     report.entries = entries.len();
     report.vitals_ids = entries
         .iter()
@@ -762,6 +874,7 @@ mod tests {
     const ROW: &str = "Boar_20";
     const ROW_OF_SPAWNERS: &str = "Boar_21";
     const ASSET: AssetId = [7; 16];
+    const SLICE: &str = "slices/characters/test_boar.dynamicslice";
 
     fn encoded(state: PaperdollState) -> String {
         hex::encode(
@@ -863,7 +976,13 @@ mod tests {
     const OBJECT_HEALTH: u32 = 77;
 
     fn entry(root: &Element, row: RowUse) -> PrefabEntry {
+        entry_at(SLICE, root, row)
+    }
+
+    /// The prefab of the slice at `path` as [`ROW`].
+    fn entry_at(path: &str, root: &Element, row: RowUse) -> PrefabEntry {
         let creature = CreatureSlice {
+            path: path.to_owned(),
             asset: ASSET,
             sub_id: nw_formats::asset_catalog::SLICE_SUB_ID,
             slice: PrefabSlice::of(root).expect("a creature"),
@@ -878,6 +997,7 @@ mod tests {
                 ROW.to_lowercase(),
                 VitalsState::creature_health(OBJECT_HEALTH),
             )]),
+            variants: VariationRows::from_tables(&Tables::default()),
             kits: StarterKits::default(),
             stamina: HashMap::from([(lowercase_crc32(ROW), 100.0)]),
             stamina_effects: HashMap::from([("tired".to_owned(), -50.0)]),
@@ -959,9 +1079,124 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_object_is_one_though_it_has_a_damage_receiver() {
+        let trap = creature(POSITION, vec![component(DAMAGE_RECEIVER, 4, Vec::new())]);
+        let object = entry_at(MEASURED_OBJECTS[0], &trap, RowUse::default());
+        assert!(object.object);
+        assert!(body(&object.first_members, nw_messages::VITALS_TYPE_INDEX).is_some());
+        let moves = creature(ALC, vec![component(DAMAGE_RECEIVER, 4, Vec::new())]);
+        assert!(!entry_at(MEASURED_OBJECTS[0], &moves, RowUse::default()).object);
+    }
+
+    #[test]
+    fn a_boss_has_the_side_of_its_area_and_its_marker() {
+        let boss = creature(
+            ALC,
+            vec![
+                component(TEMPORARY_AFFILIATION, 6, Vec::new()),
+                component(MARKER, 7, Vec::new()),
+            ],
+        );
+        let side = MEASURED_SIDES
+            .iter()
+            .find(|side| side.vitals.is_none())
+            .expect("a side of every row");
+        let of_side = entry_at(side.slice, &boss, RowUse::default());
+        assert_eq!(
+            body(&of_side.first_members, TEMPORARY_AFFILIATION_TYPE_INDEX),
+            Some("0101000102026683099a0000000392ff64ed00000004")
+        );
+        for (slice, shows) in MEASURED_MARKERS {
+            let marked = entry_at(slice, &boss, RowUse::default());
+            assert_eq!(
+                body(&marked.first_members, MARKER_TYPE_INDEX),
+                Some(if *shows { "010101" } else { "010100" })
+            );
+        }
+        let plain = entry(&boss, RowUse::default());
+        assert_eq!(
+            (
+                body(&plain.first_members, TEMPORARY_AFFILIATION_TYPE_INDEX),
+                body(&plain.first_members, MARKER_TYPE_INDEX)
+            ),
+            (None, None),
+            "a slice not measured sends neither"
+        );
+    }
+
+    /// Prefabs that bear out every measured fact, and the asset of each of their slices.
+    fn measured_entries() -> (Vec<PrefabEntry>, HashMap<String, (AssetId, u32)>) {
+        let boss = creature(
+            ALC,
+            vec![
+                component(TEMPORARY_AFFILIATION, 6, Vec::new()),
+                component(MARKER, 7, Vec::new()),
+            ],
+        );
+        let trap = creature(POSITION, Vec::new());
+        let rows = TREE_SUMMONS
+            .iter()
+            .flat_map(|(caster, summoned)| [(*caster, ROW), (*summoned, ROW)])
+            .chain(MEASURED_OBJECTS.iter().map(|slice| (*slice, ROW)))
+            .chain(
+                MEASURED_SIDES
+                    .iter()
+                    .map(|side| (side.slice, side.vitals.unwrap_or(ROW))),
+            )
+            .chain(MEASURED_MARKERS.iter().map(|(slice, _)| (*slice, ROW)))
+            .chain(MEASURED_LOOKS.iter().map(|(row, slice)| (*slice, *row)));
+        let mut assets: HashMap<String, (AssetId, u32)> = HashMap::new();
+        let entries = rows
+            .map(|(path, row)| {
+                let number = u128::try_from(assets.len()).expect("a few slices");
+                let (asset, sub_id) = *assets.entry(path.to_owned()).or_insert((
+                    number.to_be_bytes(),
+                    nw_formats::asset_catalog::SLICE_SUB_ID,
+                ));
+                let root = if is_measured_object(path) {
+                    &trap
+                } else {
+                    &boss
+                };
+                let creature = CreatureSlice {
+                    path: path.to_owned(),
+                    asset,
+                    sub_id,
+                    slice: PrefabSlice::of(root).expect("a creature"),
+                    body: BodyTimes::default(),
+                };
+                slice_entry(&creature, row, RowUse::default(), &rules()).expect("entry")
+            })
+            .collect();
+        (entries, assets)
+    }
+
+    #[test]
+    fn every_measured_fact_needs_its_prefab() {
+        let (entries, assets) = measured_entries();
+        check_facts(&entries, &assets).expect("every fact has its prefab");
+        let slices = TREE_SUMMONS
+            .iter()
+            .flat_map(|(caster, summoned)| [*caster, *summoned])
+            .chain(MEASURED_OBJECTS.iter().copied())
+            .chain(MEASURED_SIDES.iter().map(|side| side.slice))
+            .chain(MEASURED_MARKERS.iter().map(|(slice, _)| *slice))
+            .chain(MEASURED_LOOKS.iter().map(|(_, slice)| *slice));
+        for slice in slices {
+            let mut without = assets.clone();
+            without.remove(slice);
+            let Err(MobPrefabsError::Measured(unmet)) = check_facts(&entries, &without) else {
+                panic!("{slice} is not in the paks");
+            };
+            assert!(unmet.iter().any(|fact| fact.contains(slice)), "{unmet:?}");
+        }
+    }
+
+    #[test]
     fn a_slice_shows_its_own_row_and_each_row_its_spawners_name() {
         let root = creature(ALC, Vec::new());
         let creature = CreatureSlice {
+            path: SLICE.to_owned(),
             asset: ASSET,
             sub_id: nw_formats::asset_catalog::SLICE_SUB_ID,
             slice: PrefabSlice::of(&root).expect("a creature"),

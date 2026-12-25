@@ -180,6 +180,9 @@ pub enum ToolError {
         /// Why.
         source: nw_world::level_script::LevelScriptError,
     },
+    /// Spell slices with a measured side that are not in the paks or lack its component.
+    #[error("measured sides without their spell slice: {}", .0.join(", "))]
+    MeasuredSpellSides(Vec<String>),
     /// The interaction animation file cannot be written.
     #[error(transparent)]
     InteractionAnimations(#[from] nw_world::interaction_animations::InteractionAnimationsError),

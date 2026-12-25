@@ -823,9 +823,9 @@ fn encounter_points(
 /// Inferred: the match by name words (no retail capture shows these assets).
 ///
 /// A creature slice with a vitals row of its own that no point of the place names takes a free
-/// point too, when the point's row name holds every word of its own row's: a variant of that row.
-/// Observed: a Reekwater encounter spawns the slice of the row `Skeleton_Archer`, and the level
-/// lists `Skeleton_Archer_DG_Reekwater_00` at its place.
+/// point too, when the mob prefab file holds that slice with the point's row. Observed: a
+/// Reekwater encounter spawns the slice of the row `Skeleton_Archer`, and the level lists
+/// `Skeleton_Archer_DG_Reekwater_00` at its place.
 ///
 /// Only a slice that can make a creature takes a point: a slice with neither a creature vitals
 /// component nor a spawner is a place marker (`stag_spawn_loc`, `staff_barrier_spawn_loc`,
@@ -871,7 +871,7 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
         .flat_map(|target| &mut target.slices)
         .filter(|slice| {
             let open = slice.mob.as_ref().is_none_or(|mob| {
-                bodies.own_rows.contains(&slice.path)
+                bodies.own_rows.contains_key(&slice.path)
                     && !near.contains(&mob.vitals_id.to_lowercase())
             });
             open && is_creature(&slice.path) && bodies.can_spawn.contains(&slice.path)
@@ -886,13 +886,12 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
             .and_then(|name| name.strip_suffix(DYNAMIC_SLICE_SUFFIX))
             .unwrap_or_default();
         let words = name_words(stem);
-        let own_words = slice
+        let own_rows = slice
             .mob
             .as_ref()
-            .map(|mob| name_words(&mob.vitals_id))
-            .unwrap_or_default();
-        for (point_index, (_, point_words)) in free.iter().enumerate() {
-            if !own_words.iter().all(|word| point_words.contains(word)) {
+            .and_then(|_| bodies.own_rows.get(&slice.path));
+        for (point_index, (point, point_words)) in free.iter().enumerate() {
+            if own_rows.is_some_and(|rows| !rows.contains(&lowercase_crc32(&point.vitals_id))) {
                 continue;
             }
             let shared: f64 = point_words
@@ -1136,6 +1135,9 @@ pub fn build_dungeon_scripts(
     Ok(report)
 }
 
+/// The vitals ids that each creature slice asset shows.
+pub type CreatureRows = HashMap<[u8; ASSET_ID_LEN], HashSet<u32>>;
+
 /// The tables a [`MobSources`] borrows ([`mob_tables`]).
 #[derive(Debug, Clone, Default)]
 pub struct MobTables {
@@ -1143,9 +1145,9 @@ pub struct MobTables {
     pub levels: HashMap<String, u32>,
     /// The family of each vitals row ([`vitals_families`]).
     pub families: HashMap<String, String>,
-    /// The asset of each creature slice of the mob prefab file, objects left out
+    /// The creature slices of the mob prefab file, objects left out
     /// ([`nw_content::mob_prefabs::MobPrefab::object`]).
-    pub creatures: HashSet<[u8; ASSET_ID_LEN]>,
+    pub creatures: CreatureRows,
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`crate::plant_gatherables::variation_gatherables`]): a slice's selected variant names
     /// its gatherable before its own controller does.
@@ -1168,14 +1170,16 @@ impl MobTables {
 /// file).
 pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
     let table = MobPrefabs::load(layout).unwrap_or_default();
+    let mut creatures = CreatureRows::new();
+    for ((vitals_id, asset), prefab) in table.iter() {
+        if !prefab.object {
+            creatures.entry(asset).or_default().insert(vitals_id);
+        }
+    }
     MobTables {
         levels: vitals_levels(tables),
         families: vitals_families(tables),
-        creatures: table
-            .iter()
-            .filter(|(_, prefab)| !prefab.object)
-            .map(|((_, asset), _)| asset)
-            .collect(),
+        creatures,
         variants: crate::plant_gatherables::variation_gatherables(tables)
             .map(|(table, variant, entry)| {
                 (
@@ -1475,8 +1479,8 @@ struct SliceBodies {
     /// The paths of the target slices that can make a creature: a creature vitals component
     /// ([`SliceScript::has_vitals`]) or a spawner.
     can_spawn: HashSet<String>,
-    /// The paths of the creature slices with a vitals row of their own.
-    own_rows: HashSet<String>,
+    /// The vitals ids that each creature slice with a vitals row of its own shows, by path.
+    own_rows: HashMap<String, HashSet<u32>>,
 }
 
 impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
@@ -2322,9 +2326,9 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         };
         let creature_row = script
             .creature_vitals()
-            .filter(|_| self.mobs.creatures.contains(&slice.guid));
-        if let Some(vitals_id) = creature_row {
-            self.bodies.own_rows.insert(path.clone());
+            .zip(self.mobs.creatures.get(&slice.guid));
+        if let Some((vitals_id, rows)) = creature_row {
+            self.bodies.own_rows.insert(path.clone(), rows.clone());
             return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if let Some(variant) = script.variant() {
@@ -2687,9 +2691,9 @@ pub struct MobSources<'a> {
     pub levels: &'a HashMap<String, u32>,
     /// The `Family` of each vitals row, by lower-case id ([`vitals_families`]).
     pub families: &'a HashMap<String, String>,
-    /// The asset of each creature slice that is a mob ([`MobTables::creatures`]): it spawns with
-    /// its own creature row ([`EncounterBuilder::mob_of`]).
-    pub creatures: &'a HashSet<[u8; ASSET_ID_LEN]>,
+    /// The creature slices that are mobs ([`MobTables::creatures`]): one spawns with its own
+    /// creature row ([`EncounterBuilder::mob_of`]).
+    pub creatures: &'a CreatureRows,
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`MobTables::variants`]).
     pub variants: &'a HashMap<(String, String), String>,
@@ -3256,7 +3260,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                creatures: &HashSet::new(),
+                creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
             },
             &points,
@@ -3366,7 +3370,7 @@ mod tests {
             MobSources {
                 levels: &HashMap::new(),
                 families: &HashMap::new(),
-                creatures: &HashSet::new(),
+                creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3405,7 +3409,7 @@ mod tests {
             MobSources {
                 levels: &HashMap::new(),
                 families: &HashMap::new(),
-                creatures: &HashSet::new(),
+                creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3464,7 +3468,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                creatures: &HashSet::new(),
+                creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3490,7 +3494,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                creatures: &HashSet::new(),
+                creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3587,7 +3591,7 @@ mod tests {
         }
         let mut source = Slices(slices);
         let levels = HashMap::from(KINDS.map(|(_, vitals, _)| (vitals.to_lowercase(), 75)));
-        let creatures = HashSet::from([[ALIAS_ENTRY_GUID; ASSET_ID_LEN]]);
+        let creatures = CreatureRows::from([([ALIAS_ENTRY_GUID; ASSET_ID_LEN], HashSet::new())]);
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -3628,7 +3632,7 @@ mod tests {
         assert_eq!(tiered.difficulty_mobs.len(), TIERS.len());
         // The slices are no mobs: a mixed alias still gives each
         // creature's own row, and an alias by difficulty gives none.
-        let no_creatures = HashSet::new();
+        let no_creatures = CreatureRows::new();
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -3718,7 +3722,7 @@ mod tests {
                 ]),
             ),
         ]));
-        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -3843,7 +3847,7 @@ mod tests {
             CORE_GATHERABLE.to_owned(),
         )]);
         let mut report = DungeonScriptsReport::default();
-        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
@@ -3920,9 +3924,9 @@ mod tests {
             (SPEAR.to_owned(), spear),
         ]));
         let levels = HashMap::new();
-        let creatures = HashSet::from([[BOSS_GUID; ASSET_ID_LEN]]);
-        let no_creatures = HashSet::new();
-        let mob = |source: &mut Slices, creatures: &HashSet<[u8; ASSET_ID_LEN]>, path, guid| {
+        let creatures = CreatureRows::from([([BOSS_GUID; ASSET_ID_LEN], HashSet::new())]);
+        let no_creatures = CreatureRows::new();
+        let mob = |source: &mut Slices, creatures: &CreatureRows, path, guid| {
             let mut report = DungeonScriptsReport::default();
             let families = HashMap::new();
             let mut builder = EncounterBuilder::new(
@@ -4016,7 +4020,7 @@ mod tests {
         ]));
         let levels = HashMap::new();
         let families = HashMap::new();
-        let creatures = HashSet::new();
+        let creatures = CreatureRows::new();
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -4075,7 +4079,7 @@ mod tests {
         };
         let flight = creature_with_row(FLIGHT_ROW);
         let levels = HashMap::new();
-        let creatures = HashSet::from([[FLIGHT_GUID; ASSET_ID_LEN]]);
+        let creatures = CreatureRows::from([([FLIGHT_GUID; ASSET_ID_LEN], HashSet::new())]);
         for (on_initialize, spawns) in [(0, false), (1, true)] {
             let mut source = Slices(HashMap::from([
                 (FLIGHTS.to_owned(), spawner(on_initialize)),
@@ -4234,7 +4238,7 @@ mod tests {
             (SPAWNER_SLICE.to_owned(), spawner_slice),
             (DEBRIS.to_owned(), debris),
         ]));
-        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -4354,7 +4358,10 @@ mod tests {
         let families = HashMap::from([(TORNADO_ROW.to_lowercase(), "AngryEarth".to_owned())]);
         // The tornado as the hazard names it and as the point spawner names it (`spawner`'s
         // asset 1).
-        let creatures = HashSet::from([[TORNADO_GUID; ASSET_ID_LEN], [1; ASSET_ID_LEN]]);
+        let creatures = CreatureRows::from([
+            ([TORNADO_GUID; ASSET_ID_LEN], HashSet::new()),
+            ([1; ASSET_ID_LEN], HashSet::new()),
+        ]);
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -4432,7 +4439,7 @@ mod tests {
                 .iter()
                 .map(|slice| slice.path.clone())
                 .collect(),
-            own_rows: HashSet::new(),
+            own_rows: HashMap::new(),
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<Option<&str>> = encounter.targets[0]
@@ -4479,7 +4486,7 @@ mod tests {
         let points = [point("Elk_Motherwell_Stag"), point("MegaTurkey")];
         let bodies = SliceBodies {
             can_spawn: HashSet::from([stag.path.clone(), turkey.path.clone()]),
-            own_rows: HashSet::new(),
+            own_rows: HashMap::new(),
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<Option<&str>> = encounter.targets[0]
@@ -4494,10 +4501,10 @@ mod tests {
         );
     }
 
-    /// A creature slice with a row of its own takes the level's variant of that row, and keeps
-    /// its own when the level lists it or lists no variant.
+    /// A creature slice with a row of its own takes the level's row that it shows too, and keeps
+    /// its own when the level lists it or lists no row that the slice shows.
     #[test]
-    fn a_creature_slice_takes_the_level_s_variant_of_its_own_row() {
+    fn a_creature_slice_takes_the_level_s_row_that_it_shows() {
         let creature = |row: &str| TargetSlice {
             path: format!("{CREATURE_DIR}{}.dynamicslice", row.to_lowercase()),
             mob: Some(TargetMob {
@@ -4528,9 +4535,14 @@ mod tests {
             level: LEVEL,
             position: PLACE,
         });
+        let shown = ["Test_Baroness_Deep", "Test_Wolf_Deep", "Test_Bear"];
         let bodies = SliceBodies {
-            can_spawn: paths.clone(),
-            own_rows: paths,
+            own_rows: slices
+                .iter()
+                .zip(shown)
+                .map(|(slice, row)| (slice.path.clone(), HashSet::from([lowercase_crc32(row)])))
+                .collect(),
+            can_spawn: paths,
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<&str> = encounter.targets[0]
@@ -4549,7 +4561,7 @@ mod tests {
             catalog: HashMap::from([([4; ASSET_ID_LEN], CREATURE.to_owned())]),
         };
         let levels = HashMap::new();
-        let creatures = HashSet::new();
+        let creatures = CreatureRows::new();
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -4591,7 +4603,7 @@ mod tests {
         let mobs = MobSources {
             levels: &levels,
             families: &HashMap::new(),
-            creatures: &HashSet::new(),
+            creatures: &CreatureRows::new(),
             variants: &NO_VARIANTS,
         };
         let mut report = DungeonScriptsReport::default();
@@ -4972,7 +4984,7 @@ mod tests {
             (TIMELINE.to_owned(), timeline_root),
             (ELEMENTAL.to_owned(), elemental),
         ]));
-        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -5065,7 +5077,7 @@ mod tests {
             entity(2, "InstancedLoot", vec![loot]),
         ]);
         let mut source = Slices(HashMap::from([(NURSE.to_owned(), nurse)]));
-        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
@@ -5105,7 +5117,7 @@ mod tests {
             slice(vec![entity(1, "Gatherable", Vec::new())]),
         )]));
         let levels = HashMap::new();
-        let creatures = HashSet::new();
+        let creatures = CreatureRows::new();
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
