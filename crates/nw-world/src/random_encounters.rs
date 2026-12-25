@@ -150,6 +150,28 @@ pub struct HeldSpawner {
     pub name: String,
     /// The mobs of every slice it may spawn, at each of its locations.
     pub mobs: Vec<SceneMob>,
+    /// The object whose destruction starts it; `None` for a spawner of the capital itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<HoldingObject>,
+}
+
+/// An object that holds a spawner until a player destroys it.
+///
+/// Observed (data, build 25810808): the death event of `spidergimmick_cocoon_damageable_small`
+/// and `_large` triggers `DestroyDelay`, which triggers `Spawn` 0.1 s later; `Spawn` picks a rat
+/// (a wolf for the large one) or a loot container, 50 each.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoldingObject {
+    /// Its slice.
+    pub slice: String,
+    /// Its world place.
+    pub position: Position,
+    /// Its turn, a quaternion x, y, z, w.
+    pub turn: [f32; 4],
+    /// The turn of what its spawner spawns.
+    pub content_turn: [f32; 4],
+    /// The time from its end to its next one, seconds.
+    pub respawn_s: f32,
 }
 
 /// The random encounter masters of one level.
@@ -617,6 +639,7 @@ mod tests {
                 capital: SECOND,
                 name: "WorldEvent_RandomEncounter_LuckyRabbit_Spawner".to_owned(),
                 mobs: vec![mob(SHAMAN, SECOND)],
+                object: None,
             }],
         }
     }

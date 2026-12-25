@@ -40,6 +40,7 @@
 
 use nw_messages::timeline_state::TimelineState;
 use nw_messages::{BundleMember, DelayedEventState, MemberState};
+use nw_world::cocoons::{LARGE_CONTAINER, SMALL_CONTAINER};
 
 use super::DELAY_DONE;
 use super::timeline_member;
@@ -101,6 +102,11 @@ const DOOR_TIMER_VERSION: u64 = 3;
 const DOOR_MOVE_VERSION: u64 = 4;
 const DOOR_TIMER_END_VERSION: u64 = 5;
 const DOOR_MOVE_END_VERSION: u64 = 6;
+
+/// When the delayed events of a cocoon's loot container end, ms after its card: it comes with
+/// them running, 590 s and 600 s ([`super::cocoons`]).
+const CONTAINER_FIRST_ENDS_MS: u64 = 590_000;
+const CONTAINER_LAST_ENDS_MS: u64 = 600_000;
 
 /// The powder keg of `WorldEvent_SpawnGroup_Enc_PowderkegA_00` and `PowderkegB_00`.
 pub(super) const POWDER_KEG: &str = "slices/worldevents/reekwater/interact/powderkega/worldevent_object_0511_powderkeg_00.dynamicslice";
@@ -206,7 +212,7 @@ impl ObjectScript {
 }
 
 /// The scripted start objects.
-const OBJECT_SCRIPTS: [ObjectScript; 3] = [
+const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     ObjectScript {
         slice: CHAPLAIN_PORTAL,
         goes_at_end: true,
@@ -312,6 +318,40 @@ const OBJECT_SCRIPTS: [ObjectScript; 3] = [
                     version: DOOR_MOVE_END_VERSION,
                     length_s: DOOR_MOVE_S,
                 }],
+            },
+        ],
+    },
+    ObjectScript {
+        slice: SMALL_CONTAINER,
+        goes_at_end: true,
+        steps: &[
+            ScriptStep {
+                at_ms: CONTAINER_FIRST_ENDS_MS,
+                changes: &[
+                    ScriptChange::EventDone { component: 3 },
+                    ScriptChange::EventDone { component: 5 },
+                ],
+            },
+            ScriptStep {
+                at_ms: CONTAINER_LAST_ENDS_MS,
+                changes: &[ScriptChange::EventDone { component: 4 }],
+            },
+        ],
+    },
+    ObjectScript {
+        slice: LARGE_CONTAINER,
+        goes_at_end: true,
+        steps: &[
+            ScriptStep {
+                at_ms: CONTAINER_FIRST_ENDS_MS,
+                changes: &[
+                    ScriptChange::EventDone { component: 4 },
+                    ScriptChange::EventDone { component: 6 },
+                ],
+            },
+            ScriptStep {
+                at_ms: CONTAINER_LAST_ENDS_MS,
+                changes: &[ScriptChange::EventDone { component: 5 }],
             },
         ],
     },

@@ -1270,6 +1270,8 @@ pub struct PlayerContent {
     /// The start objects of the open world's encounters, in the town props table form; empty
     /// until the sim loads their file.
     pub encounter_objects: nw_content::town_props::TownProps,
+    /// The spider cocoons of the sim's level; empty until the sim loads the held spawners.
+    pub cocoons: Vec<nw_world::cocoons::Cocoon>,
     /// The dungeon entrances of the level that are network entities ([`entrance_entities`]);
     /// empty until the sim loads the entrance table.
     pub entrance_entities: Vec<EntranceEntity>,
@@ -2238,6 +2240,7 @@ impl PlayerContent {
             slice_solids: SliceSolids::default(),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
+            cocoons: Vec::new(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
             level_door_frames: nw_world::door_frames::DoorFrames::default(),

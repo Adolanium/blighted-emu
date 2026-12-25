@@ -3868,6 +3868,7 @@ impl SimWorld {
         self.tick_town_stations();
         self.tick_object_solids(now_ms);
         self.tick_seasonal_spawns(now_ms);
+        self.tick_cocoons(now_ms);
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));
         self.tick_queue();

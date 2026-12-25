@@ -14,7 +14,8 @@ use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RANDOM_ENCOUNTERS};
 use nw_world::area_levels::{AreaLevels, AreaPostfixes, areas_near};
 use nw_world::level_script::{ScriptEntity, SliceScript, Spawner, Transform, slice_script};
 use nw_world::random_encounters::{
-    EncounterChoice, HeldSpawner, RandomEncounter, RandomEncounters, SceneMob, is_master_slice,
+    EncounterChoice, HeldSpawner, HoldingObject, RandomEncounter, RandomEncounters, SceneMob,
+    is_master_slice,
 };
 use nw_world::records::{VitalsSpawn, WorldFile};
 use nw_world::refresh_zones::{ZoneUse, zone_uses};
@@ -53,6 +54,17 @@ const REACH_DEPTH: usize = 3;
 /// (retail captures, 1,221 ledgers): no card of that row at any of the 22 shrines a retail
 /// player stood within 20 m of.
 const RANDOM_ENCOUNTER_DIR: &str = "/randomencounter/scenes/";
+
+/// The start of the slices (lower case) of the spider cocoons that a player can destroy: their
+/// mob comes out then ([`HoldingObject`]). Observed (retail captures, 23 cards on their places): a
+/// rat or a wolf came up to 60 s after the player was within 40 m, not with the place.
+const COCOON_PREFIX: &str = "slices/dunwood/gimmicks/spider_cocoon/spidergimmick_cocoon_damageable";
+
+/// A quaternion that turns nothing.
+const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// The whole of a chance.
+const CERTAIN_PERCENT: f32 = 100.0;
 
 /// The capital slices read at once: their scripts stay in memory until the walk below them is
 /// done.
@@ -363,7 +375,8 @@ fn slice_reach(
 
 /// The spawners of `script` placed at `capital` that hold their spawns back as the level loads
 /// ([`held_by_entity`], or a spawner of a random encounter scene outside a master), each with the
-/// mobs it may spawn ([`spawner_reach`]); a spawner of no mob is left out.
+/// mobs it may spawn ([`spawner_reach`]), and the spawners of the cocoons it places
+/// ([`held_by_cocoon`]); a spawner of no mob is left out.
 fn held_of(
     source: &mut impl ScriptSource,
     script: &SliceScript,
@@ -374,12 +387,17 @@ fn held_of(
         let Some(spawner) = &entity.spawner else {
             continue;
         };
+        let named = source.named(spawner)?;
         let held_back = held_by_entity(script, entity)
-            || source
-                .named(spawner)?
+            || named
                 .iter()
                 .any(|(slice, _)| is_random_encounter_scene(slice));
         if !held_back {
+            let frame = capital.then(&script.placement_of(entity.id));
+            let respawn_s = entity.rules.map_or(0.0, |rules| rules.respawn_s[0]);
+            for (slice, _) in named.iter().filter(|(slice, _)| is_cocoon(slice)) {
+                held.extend(held_by_cocoon(source, slice, (&frame, respawn_s), capital)?);
+            }
             continue;
         }
         let mut mobs = Vec::new();
@@ -396,10 +414,93 @@ fn held_of(
                 capital: position_of(capital),
                 name: entity.name.clone(),
                 mobs,
+                object: None,
             });
         }
     }
     Ok(held)
+}
+
+/// Whether the slice at `path` is a cocoon that a player can destroy ([`COCOON_PREFIX`]).
+fn is_cocoon(path: &str) -> bool {
+    path.to_lowercase().starts_with(COCOON_PREFIX)
+}
+
+/// The spawners of the cocoon slice at `path`, placed in `frame` by a spawner of `capital` that
+/// spawns it again after `respawn_s`, that wait for a trigger ([`ScriptEntity::waits_for_trigger`]), each with the mobs it may spawn and their
+/// chance; a spawner of no mob is left out.
+fn held_by_cocoon(
+    source: &mut impl ScriptSource,
+    path: &str,
+    (frame, respawn_s): (&Transform, f32),
+    capital: &Transform,
+) -> Result<Vec<HeldSpawner>, ToolError> {
+    let Some(script) = source.script(path)? else {
+        return Ok(Vec::new());
+    };
+    let mut held = Vec::new();
+    for entity in script
+        .entities
+        .iter()
+        .filter(|entity| entity.waits_for_trigger())
+    {
+        let Some(spawner) = &entity.spawner else {
+            continue;
+        };
+        let named = source.named(spawner)?;
+        let whole: u32 = named.iter().map(|(_, weight)| weight).sum();
+        let at = frame.then(&script.placement_of(entity.id));
+        let mut mobs = Vec::new();
+        for (slice, weight) in &named {
+            let mut own = Vec::new();
+            slice_reach(source, slice, &at, REACH_DEPTH, &mut own)?;
+            let chance = percent_of(*weight, whole);
+            mobs.extend(own.into_iter().map(|mob| SceneMob {
+                luck_percent: Some(chance),
+                ..mob
+            }));
+        }
+        if !mobs.is_empty() {
+            held.push(HeldSpawner {
+                capital: position_of(capital),
+                name: entity.name.clone(),
+                mobs,
+                object: Some(HoldingObject {
+                    slice: path.to_owned(),
+                    position: position_of(frame),
+                    turn: turn_of(frame),
+                    content_turn: turn_of(&at),
+                    respawn_s,
+                }),
+            });
+        }
+    }
+    Ok(held)
+}
+
+/// The turn of `place` as a quaternion x, y, z, w; none for a place without a size.
+fn turn_of(place: &Transform) -> [f32; 4] {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the parts of a unit quaternion"
+    )]
+    let turn = place
+        .quaternion()
+        .map_or(NO_TURN, |turn| turn.map(|part| part as f32));
+    turn
+}
+
+/// The share of `weight` in `whole`, percent; all of it when nothing has a weight.
+fn percent_of(weight: u32, whole: u32) -> f32 {
+    if whole == 0 {
+        return CERTAIN_PERCENT;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a share of 100, where an f32 is close enough"
+    )]
+    let percent = (f64::from(weight) * f64::from(CERTAIN_PERCENT) / f64::from(whole)) as f32;
+    percent
 }
 
 /// Gives each choice's mob that takes the level or the category postfix of its area those: the area
@@ -820,6 +921,70 @@ mod tests {
             held.iter()
                 .all(|spawner| spawner.capital == [100.0, 200.0, 30.0])
         );
+    }
+
+    /// The content of a cocoon waits until a player destroys it: the spawner `Spawn` of
+    /// `spidergimmick_cocoon_damageable_small` only spawns on its trigger (build 25810808).
+    #[test]
+    fn a_cocoon_holds_the_mob_of_its_triggered_spawner_and_names_itself() {
+        const RAT: &str =
+            "slices/dunwood/gimmicks/spider_cocoon/spidergimmick_cocoon_rat_wander.dynamicslice";
+        const COCOON_RESPAWN_S: f32 = 60.0;
+        let cocoon = format!("{COCOON_PREFIX}_small.dynamicslice");
+        let mut waiting = spawner(SPAWNER_ID, RAT);
+        waiting.name = "Spawn".to_owned();
+        if let Some(rules) = &mut waiting.spawner {
+            rules.on_trigger = true;
+        }
+        let mut standing = spawner(WAYPOINT_ID, RAT);
+        if let Some(rules) = &mut standing.spawner {
+            rules.on_initialize = true;
+        }
+        let mut scripts = Scripts(HashMap::from([
+            (RAT.to_owned(), rabbit_scene()),
+            (
+                cocoon.clone(),
+                SliceScript {
+                    entities: vec![root(), waiting, standing],
+                },
+            ),
+        ]));
+        let mut place = spawner(AMBIENT_ID, &cocoon);
+        place.local = at(LOCATION);
+        place.rules = Some(nw_world::level_script::SpawnerRules {
+            kind: nw_world::level_script::SpawnerKind::Point,
+            live_count: 0,
+            respawn_s: [COCOON_RESPAWN_S, COCOON_RESPAWN_S],
+            spawn_on_enable: true,
+            respawn_after_death: true,
+            maintain_population: false,
+        });
+        let capital_script = SliceScript {
+            entities: vec![root(), place],
+        };
+
+        let held = held_of(&mut scripts, &capital_script, &at(CAPITAL)).expect("walk");
+
+        let [held] = held.as_slice() else {
+            panic!("one held spawner: {held:?}");
+        };
+        assert_eq!(held.name, "Spawn");
+        let object = held.object.as_ref().expect("the cocoon");
+        assert_eq!(object.slice, cocoon);
+        assert_eq!([object.turn, object.content_turn], [NO_TURN; 2]);
+        assert_eq!(object.respawn_s.to_bits(), COCOON_RESPAWN_S.to_bits());
+        let [mob] = held.mobs.as_slice() else {
+            panic!("one mob: {held:?}");
+        };
+        assert_eq!(mob.position, object.position);
+        assert_eq!(mob.luck_percent, Some(CERTAIN_PERCENT));
+    }
+
+    #[test]
+    fn a_share_of_a_whole_is_its_percent() {
+        assert_eq!(percent_of(50, 100).to_bits(), 50.0_f32.to_bits());
+        assert_eq!(percent_of(1, 4).to_bits(), 25.0_f32.to_bits());
+        assert_eq!(percent_of(0, 0).to_bits(), CERTAIN_PERCENT.to_bits());
     }
 
     /// A master's choices stand at its locations; the level lists the same scenes' mobs at its
