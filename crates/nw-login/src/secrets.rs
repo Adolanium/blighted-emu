@@ -22,7 +22,6 @@ pub const MIN_SIGNING_KEY_BYTES: usize = 32;
 #[derive(Clone)]
 pub struct SigningKey {
     mac: Hmac<Sha256>,
-    length: usize,
 }
 
 impl std::fmt::Debug for SigningKey {
@@ -50,15 +49,7 @@ impl SigningKey {
                 length: bytes.len(),
             }
         })?;
-        Ok(Self {
-            mac,
-            length: bytes.len(),
-        })
-    }
-
-    /// Key length in bytes.
-    pub fn byte_len(&self) -> usize {
-        self.length
+        Ok(Self { mac })
     }
 
     /// A fresh HMAC state with this key.
@@ -176,7 +167,6 @@ mod tests {
     fn password_mode_needs_key_and_database_passwords() {
         let vars = full_env();
         let secrets = load_secrets(&valid(), |name| vars.get(name).cloned()).expect("secrets");
-        assert_eq!(secrets.signing_key.byte_len(), MIN_SIGNING_KEY_BYTES);
         assert_eq!(secrets.database_passwords.global, "global-pw");
         assert_eq!(secrets.database_passwords.worlds, ["world-pw"]);
         assert!(secrets.discord_client_secret.is_none());

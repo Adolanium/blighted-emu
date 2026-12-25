@@ -16,7 +16,7 @@ use nw_carrier::{
 };
 use nw_dtls::{DtlsError, DtlsSession};
 use nw_reflect::{
-    Envelope, EnvelopeError, FramingError, PING_MSG_TYPE_INDEX,
+    Envelope, EnvelopeError, EnvelopeView, FramingError, PING_MSG_TYPE_INDEX,
     REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX, REGISTRATION_RESPONSE_MSG_TYPE_INDEX,
     REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED, RegistrationError,
     RegistrationRequestV3Msg, TypeId, decode_client_message, encode_server_messages,
@@ -200,7 +200,8 @@ impl Peer {
 
     /// Whether the connection still writes its ledger (a write error stops it; the connection
     /// goes on).
-    pub fn records_ledger(&self) -> bool {
+    #[cfg(test)]
+    fn records_ledger(&self) -> bool {
         self.ledger.is_some()
     }
 
@@ -304,17 +305,17 @@ impl Peer {
 
     fn message(&mut self, now_ms: u64, message: &Message) -> Result<Option<PeerEvent>, PeerError> {
         let client = decode_client_message(&message.payload)?;
-        let envelope = Envelope::decode(client.envelope)?;
-        match (self.phase, envelope.type_index()) {
+        let envelope = EnvelopeView::read(client.envelope)?;
+        match (self.phase, envelope.type_id.file_slot()) {
             (Phase::AwaitingRegistration, Some(REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX)) => {
-                let request = RegistrationRequestV3Msg::decode(&envelope.body)?;
+                let request = RegistrationRequestV3Msg::decode(envelope.body)?;
                 self.phase = Phase::Checking;
                 Ok(Some(PeerEvent::RegistrationRequested(
                     TicketClaims::from_token(&request.login_token()),
                 )))
             }
             (Phase::Registered, Some(PING_MSG_TYPE_INDEX)) => {
-                Ok(self.ping_echo(now_ms, &envelope.body))
+                Ok(self.ping_echo(now_ms, envelope.body))
             }
             (Phase::Registered, Some(index)) if index != REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX => {
                 Ok(Some(PeerEvent::ClientMessage {

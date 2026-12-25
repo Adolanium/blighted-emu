@@ -48,6 +48,7 @@ use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::buff_buckets::{AppliedEffect, BuffBuckets, DEFAULT_POTENCY, potency};
+use crate::drop_rolls::gear_score_range;
 use crate::generated::MutationDifficultyStaticData;
 
 /// Seconds in a week: the mutation cadence.
@@ -65,8 +66,6 @@ const WILDCARD: &str = "Wildcard";
 const TRUE_CELL: &str = "true";
 /// The separator of a list cell (`MutDiff,MutDiff1`).
 const LIST_SEPARATOR: char = ',';
-/// The separator of a gear score range (`725-730`).
-const RANGE_SEPARATOR: char = '-';
 /// The factor of a mob stat without a mutation.
 const UNCHANGED: f64 = 1.0;
 /// Milliseconds in a second.
@@ -756,11 +755,6 @@ fn tier(value: i64) -> Option<u8> {
 fn non_empty(cell: &str) -> Option<String> {
     let cell = cell.trim();
     (!cell.is_empty()).then(|| cell.to_owned())
-}
-
-fn gear_score_range(cell: &str) -> Option<(u32, u32)> {
-    let (low, high) = cell.split_once(RANGE_SEPARATOR)?;
-    Some((low.trim().parse().ok()?, high.trim().parse().ok()?))
 }
 
 fn difficulty(row: &MutationDifficultyStaticData) -> Option<Difficulty> {

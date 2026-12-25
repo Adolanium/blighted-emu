@@ -1009,6 +1009,7 @@ const SHEATHE_KEY: (usize, u32) = (6, 44);
 /// The slot value and bit of the summon mount key (the packet catalog input 26, `summon mount`).
 /// Retail, 20 mount ledgers: each press got its 5747, 5937 or 5752 within 40 ms (Mount-quest
 /// capture: 13 summons, 13 dismounts, 1 refusal); one record per press.
+#[cfg(test)]
 const SUMMON_MOUNT_KEY: (usize, u32) = (0, 26);
 /// The slot values and bits of the movement keys (`playeractions_nav.actionlist` /
 /// `playeractions_sprint.actionlist`: `ForwardNav`, `moveback`, `moveleft`, `moveright`;
@@ -1135,16 +1136,6 @@ impl InputRecord {
             .position(|number| self.input_on(*number))
     }
 
-    /// The ability key (0, 1 or 2) down in this record: pressed in it, or held from a press
-    /// before it ([`crate::ABILITY_HOLD_KEYS`]).
-    pub fn ability_key_down(&self) -> Option<usize> {
-        self.ability_key().or_else(|| {
-            crate::ABILITY_HOLD_KEYS
-                .iter()
-                .position(|number| self.input_on(*number))
-        })
-    }
-
     /// Whether the player pressed the attack key in this record: its `attack_primary`, which
     /// the press of each device sets in one record ([`crate::client_keys::ATTACK_PRESS_INPUT`]).
     pub fn attack_pressed(&self) -> bool {
@@ -1232,18 +1223,6 @@ impl InputRecord {
         }
     }
 
-    /// Whether the autorun is on in this record: the forward navigation input is set with no
-    /// forward key. The client's `ForwardNav` is `moveforward` or the tag `AutoRun` (the virtual
-    /// input of `playeractions_nav.actionlist`), so its bit without the key is the client's
-    /// `AutoRun` tag (retail autorun capture `brim_runtoggle_spam`: from record 188 on the
-    /// records carry the forward navigation bit alone). A record with the left stick moved is
-    /// no autorun: no retail pad record shows the bit, so the stick's move stays as it was.
-    pub fn autorun_on(&self) -> bool {
-        self.slot_bit(FORWARD_NAV_KEY.0, FORWARD_NAV_KEY.1)
-            && !self.slot_bit(FORWARD_KEY.0, FORWARD_KEY.1)
-            && self.left_stick().is_none()
-    }
-
     /// Whether the player presses the walk toggle in this record.
     pub fn walk_toggle_pressed(&self) -> bool {
         self.slot_bit(WALK_TOGGLE_KEY.0, WALK_TOGGLE_KEY.1)
@@ -1271,7 +1250,8 @@ impl InputRecord {
 
     /// Whether the player presses the summon mount key in this record: a summon, or a
     /// dismount while riding.
-    pub fn summon_mount_pressed(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn summon_mount_pressed(&self) -> bool {
         self.slot_bit(SUMMON_MOUNT_KEY.0, SUMMON_MOUNT_KEY.1)
     }
 }
@@ -1285,34 +1265,6 @@ pub struct AttackKeyBits {
     pub held: bool,
     /// The key's release.
     pub released: bool,
-}
-
-impl AttackKeyBits {
-    /// Whether the key goes down in this record, `down` before it: its press, or the first
-    /// record that holds it since its last release (a press record the server did not read).
-    /// Live 2026-11-17: the press reader then read `musicnote_chord_1` (168), which a
-    /// controller's trigger press does not set (94 releases and 5 presses of one controller
-    /// player, no attack started); this hold rule read such a press one record late. The press
-    /// reader now reads the input both devices set ([`InputRecord::attack_pressed`]).
-    pub const fn goes_down(self, down: bool) -> bool {
-        self.pressed || (self.held && !down)
-    }
-
-    /// Whether the key is down after this record, `down` before it: up after its release, down
-    /// after its press or hold.
-    pub const fn down_after(self, down: bool) -> bool {
-        !self.released && (self.pressed || self.held || down)
-    }
-
-    /// Whether this record holds the key as the client's action lists test it: its
-    /// `attack_primary` (the press) or its `attack_primary_hold` input is on
-    /// (`Attack_Heavy_NotHeld` and `CanAttack_Light_LifeStaff` are both off). The hold input
-    /// can go off while the button stays down (Observed, live 2026-12-03 00:23:47 UTC, a life
-    /// staff: `fishing_primary_hold` was on in every record of a 39-record hold,
-    /// `attack_primary_hold` in one of them).
-    pub const fn held_now(self) -> bool {
-        self.pressed || self.held
-    }
 }
 
 /// The movement keys of one input record.
@@ -1633,19 +1585,6 @@ impl ClientInputMsg {
     /// the later records repeat older inputs.
     pub fn newest_position(&self) -> Option<InputPosition> {
         self.records.iter().find_map(|record| record.bit_7)
-    }
-
-    /// The newest position, the two view values (bit 6) and the counter (`u16` after the mask,
-    /// the client's own clock: one record per frame step, input note: 34 ms apart, median) of the
-    /// same record: the client's camera point, its yaw and pitch, and when it was. The counter is
-    /// that record's, not the newest record's: 3% of retail inputs (762 of 23,932, newchar
-    /// capture) have a newest record without a position, and timing their older position by the
-    /// newer counter made the camera look still, then too fast (live 2026-09-18: the body
-    /// estimate flipped by 1.87 m between two inputs and moves were refused).
-    pub fn newest_view(&self) -> Option<(InputPosition, Option<[f32; 2]>, u16)> {
-        self.records
-            .iter()
-            .find_map(|record| Some((record.bit_7?, record.bit_6, record.u16_after_mask)))
     }
 
     /// The interaction of the first record that carries one.
@@ -2371,24 +2310,10 @@ mod tests {
         let mut values = [0_u64; 10];
         values[6] = 1 << 18;
         assert_eq!(with_slots(values).ability_key(), Some(0));
-        assert_eq!(with_slots(values).ability_key_down(), Some(0));
         let mut values = [0_u64; 10];
         values[2] = 1 << 11;
         assert_eq!(with_slots(values).ability_key(), Some(2));
         assert_eq!(with_slots([0; 10]).ability_key(), None);
-        assert_eq!(with_slots([0; 10]).ability_key_down(), None);
-    }
-
-    #[test]
-    fn a_held_ability_key_is_down_and_not_pressed() {
-        // Input 332 (key 2 held) is value 5 bit 12; 39 (key 1 held) is value 0 bit 39.
-        let mut values = [0_u64; 10];
-        values[5] = 1 << 12;
-        assert_eq!(with_slots(values).ability_key(), None);
-        assert_eq!(with_slots(values).ability_key_down(), Some(1));
-        let mut values = [0_u64; 10];
-        values[0] = 1 << 39;
-        assert_eq!(with_slots(values).ability_key_down(), Some(0));
     }
 
     /// A record with the retail slot values `values`.
@@ -2544,26 +2469,6 @@ mod tests {
                 ..MoveKeys::default()
             }
         );
-        assert!(running.autorun_on());
-        assert!(!standing_with(PRESS).autorun_on());
-    }
-
-    #[test]
-    fn the_forward_key_is_no_autorun() {
-        // Newchar capture: every record with the forward key carries the forward navigation bit.
-        const FORWARD_HELD: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0x1_0000_0000, 0, 0, 0];
-        let held = standing_with(FORWARD_HELD);
-        assert!(held.move_keys().forward);
-        assert!(!held.autorun_on());
-    }
-
-    #[test]
-    fn a_moved_left_stick_is_no_autorun() {
-        const FULL_FORWARD: u8 = 255;
-        let mut stick = standing_with(AUTORUN);
-        stick.slots.bytes[LEFT_STICK_BYTES[1]] = FULL_FORWARD;
-        assert!(stick.left_stick().is_some());
-        assert!(!stick.autorun_on());
     }
 
     #[test]
@@ -2848,31 +2753,6 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_view_carries_the_counter_of_its_own_record() {
-        const NEWEST: u16 = 41;
-        const WITH_POSITION: u16 = 40;
-        let input = ClientInputMsg {
-            records: vec![
-                InputRecord {
-                    u16_after_mask: NEWEST,
-                    ..InputRecord::default()
-                },
-                InputRecord {
-                    u16_after_mask: WITH_POSITION,
-                    bit_7: Some(position()),
-                    bit_6: Some([1.0, 0.5]),
-                    ..InputRecord::default()
-                },
-            ],
-            ..ClientInputMsg::default()
-        };
-        assert_eq!(
-            input.newest_view(),
-            Some((position(), Some([1.0, 0.5]), WITH_POSITION))
-        );
-    }
-
-    #[test]
     fn the_newest_position_is_that_of_the_first_record() {
         let older = InputPosition::from_metres(1.0, 2.0, 3.0).expect("finite");
         let input = ClientInputMsg {
@@ -3074,10 +2954,6 @@ mod tests {
                 .records
                 .iter()
                 .all(|record| record.bit_6 == Some(VIEW))
-        );
-        assert_eq!(
-            decoded.newest_view().and_then(|(_, view, _)| view),
-            Some(VIEW)
         );
     }
 
@@ -3587,38 +3463,6 @@ mod tests {
 
     /// Live 2026-11-17: a pad player's body did not walk on the server; the client sends a
     /// pad's move as the left stick's scaled bytes, which the keys' default leaves at rest.
-    #[test]
-    fn the_attack_key_goes_down_at_its_press_or_its_first_hold() {
-        const PRESS: AttackKeyBits = AttackKeyBits {
-            pressed: true,
-            held: false,
-            released: false,
-        };
-        const HOLD: AttackKeyBits = AttackKeyBits {
-            pressed: false,
-            held: true,
-            released: false,
-        };
-        const RELEASE: AttackKeyBits = AttackKeyBits {
-            pressed: false,
-            held: false,
-            released: true,
-        };
-        assert!(PRESS.goes_down(false) && PRESS.goes_down(true));
-        assert!(HOLD.goes_down(false), "a controller's trigger");
-        assert!(!HOLD.goes_down(true), "a key held since its press");
-        assert!(PRESS.down_after(false) && HOLD.down_after(false));
-        assert!(!RELEASE.down_after(true));
-        assert!(AttackKeyBits::default().down_after(true));
-        assert!(!AttackKeyBits::default().down_after(false));
-        assert!(PRESS.held_now() && HOLD.held_now());
-        assert!(
-            !AttackKeyBits::default().held_now(),
-            "a record of a held key without its hold input"
-        );
-        assert!(!RELEASE.held_now());
-    }
-
     #[test]
     fn the_left_stick_reads_its_scaled_bytes_and_rest_is_none() {
         const FULL_FORWARD: u8 = 255;

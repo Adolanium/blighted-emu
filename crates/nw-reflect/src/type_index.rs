@@ -95,6 +95,11 @@ const THREE_BYTE_EXTRA: usize = 2;
 const FOUR_BYTE_EXTRA: usize = 3;
 const FIVE_BYTE_EXTRA: usize = 4;
 
+/// Bytes of the longest prefix.
+pub(crate) const MAX_PREFIX_LEN: usize = ONE_BYTE_LEN + FIVE_BYTE_EXTRA;
+/// Bytes of the longest type id: index 0 and its UUID.
+pub(crate) const MAX_TYPE_ID_LEN: usize = ONE_BYTE_LEN + INLINE_UUID_LEN;
+
 const fn low_mask(shift: u32) -> u8 {
     (1_u8 << shift) - 1
 }
@@ -190,6 +195,16 @@ pub enum TypeId {
     FileSlot(u64),
 }
 
+impl TypeId {
+    /// The file slot, or `None` for an inline UUID.
+    pub const fn file_slot(&self) -> Option<u64> {
+        match self {
+            Self::FileSlot(index) => Some(*index),
+            Self::InlineUuid(_) => None,
+        }
+    }
+}
+
 /// Decodes one type-index prefix from the front of `input`.
 ///
 /// # Errors
@@ -218,9 +233,21 @@ pub fn decode_type_index_prefix(input: &[u8]) -> Result<TypeIndexPrefix, TypeInd
 ///
 /// Returns [`TypeIndexError::IndexOutOfRange`] when `index` does not fit in five bytes.
 pub fn encode_type_index_prefix(index: u64) -> Result<Vec<u8>, TypeIndexError> {
+    let mut out = Vec::new();
+    write_type_index_prefix(index, &mut out)?;
+    Ok(out)
+}
+
+/// Adds `index` in the shortest prefix form to `out`, which stays as it was on an error.
+///
+/// # Errors
+///
+/// Returns [`TypeIndexError::IndexOutOfRange`] when `index` does not fit in five bytes.
+pub fn write_type_index_prefix(index: u64, out: &mut Vec<u8>) -> Result<(), TypeIndexError> {
     if index <= u64::from(ONE_BYTE_MAX) {
         // The index is at most ONE_BYTE_MAX here, so it fits in one byte.
-        return Ok(vec![index as u8]);
+        out.push(index as u8);
+        return Ok(());
     }
     let form = MULTI_BYTE_FORMS
         .iter()
@@ -229,7 +256,8 @@ pub fn encode_type_index_prefix(index: u64) -> Result<Vec<u8>, TypeIndexError> {
             index,
             max: FIVE_BYTE_MAX,
         })?;
-    Ok(write_form(index, form))
+    write_form(index, form, out);
+    Ok(())
 }
 
 /// Decodes a type id: an inline UUID when the index is 0, otherwise a file slot.
@@ -261,16 +289,29 @@ pub fn decode_type_id(input: &[u8]) -> Result<(TypeId, usize), TypeIndexError> {
 /// Returns [`TypeIndexError::IndexZeroIsInlineUuid`] for [`TypeId::FileSlot`]`(0)`.
 /// Returns [`TypeIndexError::IndexOutOfRange`] when a file slot does not fit in the prefix.
 pub fn encode_type_id(type_id: &TypeId) -> Result<Vec<u8>, TypeIndexError> {
+    let mut out = Vec::new();
+    write_type_id(type_id, &mut out)?;
+    Ok(out)
+}
+
+/// Adds a type id to `out`, which stays as it was on an error. A file slot of 0 is rejected
+/// because that index is the inline UUID.
+///
+/// # Errors
+///
+/// Returns [`TypeIndexError::IndexZeroIsInlineUuid`] for [`TypeId::FileSlot`]`(0)`.
+/// Returns [`TypeIndexError::IndexOutOfRange`] when a file slot does not fit in the prefix.
+pub fn write_type_id(type_id: &TypeId, out: &mut Vec<u8>) -> Result<(), TypeIndexError> {
     match type_id {
         TypeId::InlineUuid(uuid) => {
-            let mut out = encode_type_index_prefix(INLINE_UUID_INDEX)?;
-            out.extend(uuid);
-            Ok(out)
+            write_type_index_prefix(INLINE_UUID_INDEX, out)?;
+            out.extend_from_slice(uuid);
+            Ok(())
         }
         TypeId::FileSlot(index) if *index == INLINE_UUID_INDEX => {
             Err(TypeIndexError::IndexZeroIsInlineUuid)
         }
-        TypeId::FileSlot(index) => encode_type_index_prefix(*index),
+        TypeId::FileSlot(index) => write_type_index_prefix(*index, out),
     }
 }
 
@@ -304,10 +345,9 @@ fn read_form(input: &[u8], form: &PrefixForm) -> Result<TypeIndexPrefix, TypeInd
     Ok(TypeIndexPrefix { index, len: needed })
 }
 
-fn write_form(index: u64, form: &PrefixForm) -> Vec<u8> {
+fn write_form(index: u64, form: &PrefixForm, out: &mut Vec<u8>) {
     // The mask keeps fewer than 8 bits.
     let low = (index & u64::from(low_mask(form.shift))) as u8;
-    let mut out = Vec::with_capacity(ONE_BYTE_LEN + form.extra_len);
     out.push(form.first | low);
     let mut rest = index >> form.shift;
     for _ in 0..form.extra_len {
@@ -315,7 +355,6 @@ fn write_form(index: u64, form: &PrefixForm) -> Vec<u8> {
         out.push((rest & BYTE_MASK) as u8);
         rest >>= EXTRA_BYTE_BITS;
     }
-    out
 }
 
 #[cfg(test)]
@@ -593,6 +632,23 @@ mod tests {
                 max: FIVE_BYTE_MAX,
             }
         );
+    }
+
+    #[test]
+    fn a_write_adds_to_the_buffer_and_an_error_leaves_it() {
+        const BEFORE: [u8; 2] = [0xAA, 0xBB];
+        let mut out = BEFORE.to_vec();
+        for refused in [INLINE_UUID_INDEX, FIVE_BYTE_MAX + 1] {
+            write_type_id(&TypeId::FileSlot(refused), &mut out).expect_err("refused");
+            assert_eq!(out, BEFORE);
+        }
+        write_type_id(&TypeId::FileSlot(PING_MSG_TYPE_INDEX), &mut out).expect("slot");
+        write_type_id(&TypeId::InlineUuid(SAMPLE_UUID), &mut out).expect("uuid");
+        let mut expected = BEFORE.to_vec();
+        expected.extend(encode_type_index_prefix(PING_MSG_TYPE_INDEX).expect("ping"));
+        expected.push(0);
+        expected.extend(SAMPLE_UUID);
+        assert_eq!(out, expected);
     }
 
     /// Longest input the decoder can look at: one first byte and four extra bytes.

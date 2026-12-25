@@ -14,6 +14,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use serde::{Deserialize, Serialize};
 
 use crate::records::Position;
+use crate::travel_slices::{UUID_LEN, descendants, find, uuid};
 
 /// `Javelin::BuildableController`: `m_initialState`, `m_structureName`.
 pub(crate) const BUILDABLE_CONTROLLER: [u8; UUID_LEN] =
@@ -38,11 +39,6 @@ pub const DELAYED_EVENT: [u8; UUID_LEN] = uuid(0xd353_f7e8_4266_f749_19a1_aa2c_3
 const COMPLETION_OBSTRUCTION_FILTER: &str = "CompletionObstructionCast";
 /// The four sides of a grid height entry, in data order.
 pub const GRID_SIDES: [&str; 4] = ["m_frontSide", "m_backSide", "m_rightSide", "m_leftSide"];
-const UUID_LEN: usize = 16;
-
-const fn uuid(value: u128) -> [u8; UUID_LEN] {
-    value.to_be_bytes()
-}
 
 /// One side of a station's grid: its `m_side`, its grid point count, and whether a point is
 /// active.
@@ -128,24 +124,6 @@ impl Names {
             active: lowercase_crc32("m_active"),
         }
     }
-}
-
-/// Every element under `root` (itself first), depth first.
-fn descendants(root: &Element) -> Vec<&Element> {
-    let mut found = Vec::new();
-    let mut stack = vec![root];
-    while let Some(element) = stack.pop() {
-        found.push(element);
-        stack.extend(element.children.iter().rev());
-    }
-    found
-}
-
-/// The first element named `name` under `root`.
-pub(crate) fn find(root: &Element, name: u32) -> Option<&Element> {
-    descendants(root)
-        .into_iter()
-        .find(|element| element.name_crc == Some(name))
 }
 
 pub(crate) fn text(element: Option<&Element>) -> String {

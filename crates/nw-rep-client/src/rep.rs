@@ -161,7 +161,8 @@ impl RepClient {
     }
 
     /// Whether the client still writes its ledger (a write error stops it; the run goes on).
-    pub fn records_ledger(&self) -> bool {
+    #[cfg(test)]
+    fn records_ledger(&self) -> bool {
         self.ledger.is_some()
     }
 

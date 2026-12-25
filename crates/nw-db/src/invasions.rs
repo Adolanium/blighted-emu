@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
-use crate::social_graph::narrow;
 
 const TERRITORY_FIELD: &str = "invasion territory id";
 const LEVEL_FIELD: &str = "darkness level";
@@ -101,8 +100,8 @@ type DarknessRowColumns = (i16, f32, Option<i16>, Option<i64>);
 
 fn darkness_of(territory: i16, level: i16, cycle_end: i64) -> Result<TerritoryDarkness, DbError> {
     Ok(TerritoryDarkness {
-        territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
-        level: narrow(i64::from(level), LEVEL_FIELD)?,
+        territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
+        level: from_column(i64::from(level), LEVEL_FIELD)?,
         cycle_end_ms: from_column(cycle_end, TIME_FIELD)?,
     })
 }
@@ -129,7 +128,7 @@ pub async fn darkness_rows(world: &PgPool) -> Result<Vec<DarknessRow>, DbError> 
                 _ => None,
             };
             Ok(DarknessRow {
-                territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
+                territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
                 siege_hour,
                 darkness,
             })
@@ -163,7 +162,7 @@ async fn write_darkness(
          ON CONFLICT (territory_id) DO UPDATE SET level = excluded.level, \
          cycle_end_ms = excluded.cycle_end_ms",
     )
-    .bind(narrow::<i16>(
+    .bind(from_column::<i16>(
         i64::from(darkness.territory),
         TERRITORY_FIELD,
     )?)
@@ -180,7 +179,7 @@ async fn insert_invasion(
     territory: u16,
     starts_ms: u64,
 ) -> Result<InvasionScheduled, DbError> {
-    let territory = narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?;
+    let territory = from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?;
     let owner: Option<Uuid> =
         sqlx::query_scalar("SELECT company_id FROM territory_owner WHERE territory_id = $1")
             .bind(territory)
@@ -279,8 +278,8 @@ pub async fn fill_invasion_roster(world: &PgPool, war: Uuid) -> Result<u64, DbEr
         .into_iter()
         .map(|(group, slot)| {
             Ok((
-                narrow(i64::from(group), PLACE_FIELD)?,
-                narrow(i64::from(slot), PLACE_FIELD)?,
+                from_column(i64::from(group), PLACE_FIELD)?,
+                from_column(i64::from(slot), PLACE_FIELD)?,
             ))
         })
         .collect::<Result<Vec<(u8, u8)>, DbError>>()?;
@@ -327,9 +326,9 @@ pub async fn territory_upgrades(world: &PgPool) -> Result<Vec<TerritoryUpgrade>,
     rows.into_iter()
         .map(|(territory, upgrade, tier)| {
             Ok(TerritoryUpgrade {
-                territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
-                upgrade: narrow(i64::from(upgrade), UPGRADE_FIELD)?,
-                tier: narrow(i64::from(tier), UPGRADE_FIELD)?,
+                territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
+                upgrade: from_column(i64::from(upgrade), UPGRADE_FIELD)?,
+                tier: from_column(i64::from(tier), UPGRADE_FIELD)?,
             })
         })
         .collect()
@@ -349,7 +348,7 @@ pub async fn set_territory_upgrade(
         "INSERT INTO territory_upgrade (territory_id, upgrade_id, tier) VALUES ($1, $2, $3) \
          ON CONFLICT (territory_id, upgrade_id) DO UPDATE SET tier = excluded.tier",
     )
-    .bind(narrow::<i16>(
+    .bind(from_column::<i16>(
         i64::from(upgrade.territory),
         TERRITORY_FIELD,
     )?)

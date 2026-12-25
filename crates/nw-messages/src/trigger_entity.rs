@@ -35,7 +35,8 @@ pub struct TriggerAddress {
 impl TriggerAddress {
     /// The address of component `component` of slice entity `owner`, in a slice whose main
     /// (first) entity is `main`.
-    pub const fn in_slice(main: u64, owner: u64, component: u64) -> Self {
+    #[cfg(test)]
+    const fn in_slice(main: u64, owner: u64, component: u64) -> Self {
         Self {
             child: main ^ owner,
             component,

@@ -423,19 +423,6 @@ pub struct OnHealedMsg {
     pub amount: f32,
 }
 
-impl OnHealedMsg {
-    /// Player `seer` is told that player `healed` gained `amount` health.
-    pub fn of(seer: u64, healed: u64, amount: f32) -> Self {
-        let header = FacetHeader::of_child(component::VITALS, component::STATS_CHILD, seer);
-        Self {
-            head_a: header.target,
-            head_b: header.entity,
-            healed: facet_entity(healed),
-            amount,
-        }
-    }
-}
-
 impl BodyCodec for OnHealedMsg {
     const TYPE_INDEX: u64 = ON_HEALED_TYPE_INDEX;
 

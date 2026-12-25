@@ -967,7 +967,6 @@ impl AiData {
         self.names.get(id as usize).map_or("", String::as_str)
     }
 
-    /// The id of string `text`, when the data has it.
     /// The id of name `text`; the data takes the name when it does not hold it.
     ///
     /// # Panics
@@ -1012,10 +1011,9 @@ impl AiData {
 
     /// The key named `text`, when the data has it.
     pub fn key(&self, text: &str) -> Option<KeyId> {
-        let name = self.name_id(text)?;
         self.keys
             .iter()
-            .position(|known| *known == name)
+            .position(|known| self.name(*known) == text)
             .and_then(|index| KeyId::try_from(index).ok())
     }
 

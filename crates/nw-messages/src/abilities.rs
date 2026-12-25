@@ -74,17 +74,6 @@ pub struct PersistentAbilities {
 }
 
 impl PersistentAbilities {
-    /// The abilities mapped to ability key `key` (0, 1 or 2: the slot key [`ABILITY_KEYS`]`[key]`)
-    /// over every table, in table order; empty slots left out.
-    pub fn mapped_to(&self, key: usize) -> impl Iterator<Item = u32> + '_ {
-        let slot_key = ABILITY_KEYS.get(key).copied();
-        self.tables
-            .iter()
-            .flat_map(|table| &table.slots)
-            .filter(move |slot| Some(slot.key) == slot_key && slot.ability != 0)
-            .map(|slot| slot.ability)
-    }
-
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut tables = Vec::new();
         for _ in 0..reader.wide_prefixed()? {
@@ -309,26 +298,6 @@ mod tests {
             }],
             pool_versions: vec![(table, 1)],
         }
-    }
-
-    #[test]
-    fn each_key_gives_the_abilities_mapped_to_it_over_every_table() {
-        let mut mapping = greatsword();
-        let hatchet_combo = lowercase_crc32("Ability_Hatchet_Combo");
-        mapping.tables.push(MappedTable {
-            table: lowercase_crc32("HatchetAbilityTable"),
-            slots: vec![MappedSlot {
-                ability: hatchet_combo,
-                key: RETAIL_KEYS[0],
-            }],
-        });
-        let first: Vec<u32> = mapping.mapped_to(0).collect();
-        assert_eq!(
-            first,
-            [lowercase_crc32("Ability_Greatsword_Combo"), hatchet_combo]
-        );
-        assert_eq!(mapping.mapped_to(1).count(), 0, "empty slots are left out");
-        assert_eq!(mapping.mapped_to(MAX_MAPPED_SLOTS).count(), 0);
     }
 
     #[test]

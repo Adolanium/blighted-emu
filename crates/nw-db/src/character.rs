@@ -7,7 +7,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{DbError, is_unique_violation};
-use crate::social_graph::{LEVEL_FIELD, narrow};
+use crate::progression::from_column;
+use crate::social_graph::LEVEL_FIELD;
 use crate::{Character, NewCharacter};
 
 const CHARACTER_NAME_PKEY: &str = "character_name_pkey";
@@ -42,7 +43,7 @@ fn character_from_row(
         name,
         appearance,
         created_at_unix,
-        level: narrow(level, LEVEL_FIELD)?,
+        level: from_column(level, LEVEL_FIELD)?,
         published_look: published_look.map(|look| look.into_iter().map(crc_of_column).collect()),
         last_played_unix,
     })

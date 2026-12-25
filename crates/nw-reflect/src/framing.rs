@@ -8,7 +8,9 @@
 
 use thiserror::Error;
 
-use crate::type_index::{TypeIndexError, decode_type_index_prefix, encode_type_index_prefix};
+use crate::type_index::{
+    MAX_PREFIX_LEN, TypeIndexError, decode_type_index_prefix, write_type_index_prefix,
+};
 
 /// Bytes of the CRC field.
 const CHECK_LEN: usize = 4;
@@ -81,13 +83,14 @@ pub fn encode_client_message(
     let length = u32::try_from(covered_len).map_err(|_| FramingError::TooLong {
         length: covered_len,
     })?;
-    let mut covered = Vec::with_capacity(covered_len);
-    covered.extend_from_slice(session);
-    covered.extend_from_slice(envelope);
     let mut out = Vec::with_capacity(CLIENT_PREFIX_LEN + covered_len);
-    out.extend_from_slice(&crc32fast::hash(&covered).to_be_bytes());
+    // The CRC goes in once the bytes that it covers are in place.
+    out.extend_from_slice(&[0; CHECK_LEN]);
     out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(&covered);
+    out.extend_from_slice(session);
+    out.extend_from_slice(envelope);
+    let check = crc32fast::hash(&out[CLIENT_PREFIX_LEN..]);
+    out[..CHECK_LEN].copy_from_slice(&check.to_be_bytes());
     Ok(out)
 }
 
@@ -138,9 +141,13 @@ pub fn decode_client_message(payload: &[u8]) -> Result<ClientMessage<'_>, Framin
 ///
 /// Returns [`FramingError::Prefix`] when a length does not fit the prefix code.
 pub fn encode_server_messages(envelopes: &[&[u8]]) -> Result<Vec<u8>, FramingError> {
-    let mut out = Vec::new();
+    let most_bytes = envelopes
+        .iter()
+        .map(|envelope| MAX_PREFIX_LEN + envelope.len())
+        .sum();
+    let mut out = Vec::with_capacity(most_bytes);
     for envelope in envelopes {
-        out.extend(encode_type_index_prefix(envelope.len() as u64)?);
+        write_type_index_prefix(envelope.len() as u64, &mut out)?;
         out.extend_from_slice(envelope);
     }
     Ok(out)

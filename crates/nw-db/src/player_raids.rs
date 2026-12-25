@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::DbError;
-use crate::social_graph::narrow;
+use crate::progression::from_column;
 
 /// The client's `eRaidPermission` of a member that is neither leader nor assistant.
 const PERMISSION_NORMAL: i16 = 0;
@@ -142,7 +142,7 @@ pub async fn load_player_raids(world: &PgPool) -> Result<Vec<PlayerRaidRecord>, 
     .map(|(entity, raid, groups, voice_channel)| {
         Ok(PlayerRaidRecord {
             entity,
-            raid: narrow(raid, RAID_FIELD)?,
+            raid: from_column(raid, RAID_FIELD)?,
             groups,
             voice_channel,
             seats: Vec::new(),
@@ -163,7 +163,7 @@ pub async fn load_player_raids(world: &PgPool) -> Result<Vec<PlayerRaidRecord>, 
             continue;
         };
         raid.seats
-            .push((character, narrow(i64::from(group), GROUP_FIELD)?));
+            .push((character, from_column(i64::from(group), GROUP_FIELD)?));
         if permission == PERMISSION_LEADER {
             raid.leader = Some(character);
         }

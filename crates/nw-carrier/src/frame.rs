@@ -73,7 +73,11 @@ impl Frame {
 /// Returns [`CarrierError::FrameTooLong`] when a payload does not fit the 16-bit length field,
 /// and [`CarrierError::BadChannel`] for a channel above 3.
 pub fn encode_frames(frames: &[Frame]) -> Result<Vec<u8>, CarrierError> {
-    let mut out = Vec::new();
+    let most_bytes = frames
+        .iter()
+        .map(|frame| MAX_FRAME_HEADER_LEN + frame.payload.len())
+        .sum();
+    let mut out = Vec::with_capacity(most_bytes);
     let mut previous: Option<&Frame> = None;
     for frame in frames {
         if usize::from(frame.channel) >= CHANNEL_COUNT {
