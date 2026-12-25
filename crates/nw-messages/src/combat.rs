@@ -484,23 +484,18 @@ pub struct OnDamageMsg {
 /// A creature's melee hit on a player, as retail sends it in its 3601 (swing note, retail
 /// tutorial 262336: `… f124cd79ce631910 0200 3cb103b6 441b5771 43d1fa3d 41a2fb39 01 05 4195a15e
 /// 3f0fa8d4`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeleeDamage {
     /// The entity number of the creature.
     pub attacker: u64,
-    /// The damage.
-    pub amount: f32,
     /// The player's max health.
     pub max_health: f32,
     /// Where the creature stood, x, y and z in metres.
     pub attacker_at: [f32; 3],
-    /// The damage type ([`DamageItem::tag`]): sailor 6, signifier 5, risen 6, swarmer 4, Thorpe 4.
-    pub tag: u8,
-    /// The item scale: the share of the raw damage the player's armor let through (retail 0.6006
-    /// for sailors, 0.5612 for the others).
-    pub scale: f32,
-    /// A second, fire part: its item tag and amount (retail Thorpe in his second phase: tag 9).
-    pub fire: Option<(u8, f32)>,
+    /// Its parts, one per damage type (sailor 6, signifier 5, risen 6, swarmer 4; retail Thorpe in
+    /// his second phase 4 and 9), each with the share its own armor let through (retail 0.6006 for
+    /// sailors, 0.5612 for the others; the elemental part of most hits has another share).
+    pub items: Vec<DamageItem>,
 }
 
 impl OnDamageMsg {
@@ -509,15 +504,7 @@ impl OnDamageMsg {
     /// all parts, the creature's position and one item per part.
     pub fn melee(target: u64, damage: &MeleeDamage) -> Self {
         let header = FacetHeader::of_child(component::VITALS, component::STATS_CHILD, target);
-        let items: Vec<DamageItem> = std::iter::once((damage.tag, damage.amount))
-            .chain(damage.fire)
-            .map(|(tag, amount)| DamageItem {
-                tag,
-                amount,
-                scale: damage.scale,
-            })
-            .collect();
-        let total: f32 = items.iter().map(|item| item.amount).sum();
+        let total: f32 = damage.items.iter().map(|item| item.amount).sum();
         Self {
             head_a: header.target,
             head_b: header.entity,
@@ -525,7 +512,7 @@ impl OnDamageMsg {
             raw_2: MELEE_HIT_FLAGS.to_le_bytes(),
             u32_d: (total / damage.max_health).to_bits(),
             triple: damage.attacker_at.map(f32::to_bits),
-            items,
+            items: damage.items.clone(),
         }
     }
 }
@@ -1181,13 +1168,14 @@ mod tests {
         ];
         let damage = MeleeDamage {
             attacker: crate::entity_ids::number_of_facet(SIGNIFIER_FACET),
-            amount: f32::from_bits(0x4195_a15e),
             // The retail player's max health, 865.587.
             max_health: f32::from_bits(0x4458_6593),
             attacker_at: [0x441b_5771, 0x43d1_fa3d, 0x41a2_fb39].map(f32::from_bits),
-            tag: 5,
-            scale: f32::from_bits(0x3f0f_a8d4),
-            fire: None,
+            items: vec![DamageItem {
+                tag: 5,
+                amount: f32::from_bits(0x4195_a15e),
+                scale: f32::from_bits(0x3f0f_a8d4),
+            }],
         };
         let body = OnDamageMsg::melee(TARGET, &damage)
             .encode()
@@ -1206,12 +1194,15 @@ mod tests {
         ];
         let damage = MeleeDamage {
             attacker: crate::entity_ids::number_of_facet(0x096a_42da_e6b1_8c60_u64),
-            amount: f32::from_bits(0x41a9_09af),
             max_health: f32::from_bits(0x4458_6593),
             attacker_at: [0x43f0_1c25, 0x436a_2e5c, 0x41ba_1401].map(f32::from_bits),
-            tag: 4,
-            scale: f32::from_bits(0x3f0f_a8d4),
-            fire: Some((9, f32::from_bits(0x40e1_623f))),
+            items: [(4, 0x41a9_09af), (9, 0x40e1_623f)]
+                .map(|(tag, amount)| DamageItem {
+                    tag,
+                    amount: f32::from_bits(amount),
+                    scale: f32::from_bits(0x3f0f_a8d4),
+                })
+                .to_vec(),
         };
         let body = OnDamageMsg::melee(TARGET, &damage)
             .encode()

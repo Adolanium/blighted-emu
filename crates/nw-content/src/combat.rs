@@ -32,6 +32,21 @@ const PLAIN_MOD: f64 = 1.0;
 /// such rows (`Attack_Rampage`, `Vomit_Ball`) raised the count by 1.
 const EMPTY_BREAKOUT: f64 = 1.0;
 
+/// the rows of a thing a creature's spell or shot leaves in the world, which hits without the
+/// parts of the effects the creature holds. Observed (retail 3601): each hit of them by a
+/// creature that shows a damage buff is whole (13 of falling rocks, 4 of the acolyte's mine, 6
+/// of the summoner's swords, 7 of the shard's explosion, 2 of a commander's grenades), while the
+/// shards and claws of the same creatures are split. the first two spells are the `Meteor` ones
+/// (`CastingTypes`)
+const PLAIN_OBJECT_ROWS: [&str; 7] = [
+    "Rock_Fall_Player",
+    "Rock_Fall_Phase3",
+    "Acolyte_Mine_AOE",
+    "Dynasty_Summoner_Execution_Sword",
+    "Dynasty_Summoner_Phantom_Blade",
+    "ShardSpikeExplosion",
+    "grenade_explosion",
+];
 
 /// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
 /// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
@@ -654,14 +669,51 @@ pub struct ConsumableRow {
     pub use_tag: String,
 }
 
-/// The extra damage of an attack's affix (`AffixStatData`): its share of the hit and the
-/// `DamageTypeData` `IntID` of its type.
+/// The extra damage of an affix (`AffixStatData`) of an attack or of an effect its attacker
+/// holds: its share of the hit and its type.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AffixDamage {
     /// `DamagePercentage`, 0 to 1.
     pub share: f64,
-    /// The `IntID` of its `DamageType`.
+    /// The `IntID` of its `DamageType` in `DamageTypeData`.
     pub damage_type: u8,
+    /// The category of its `DamageType`.
+    pub category: DamageCategory,
+    /// `IsAdditiveDamage`: it comes on top of the hit, else it takes its share from it.
+    pub additive: bool,
+}
+
+/// The affix rows with damage (`AffixStatData`) by lower-case `StatusID`: a damage row names one
+/// in another case (`AI_LIghtningDMG_75`), and retail applies it.
+fn affix_damages(
+    tables: &Tables,
+    damage_types: &HashMap<&str, u8>,
+    categories: &HashMap<&str, DamageCategory>,
+) -> HashMap<String, AffixDamage> {
+    tables
+        .affix_stat_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let damage_type = row.damage_type.as_deref()?;
+            Some((
+                row.status_id.to_lowercase(),
+                AffixDamage {
+                    share: row.damage_percentage?,
+                    damage_type: *damage_types.get(damage_type)?,
+                    category: categories.get(damage_type).copied().unwrap_or_default(),
+                    additive: row.is_additive_damage == Some(true),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The first affix with damage that the list cell `cell` names.
+fn affix_of(affixes: &HashMap<String, AffixDamage>, cell: Option<&str>) -> Option<AffixDamage> {
+    cell?
+        .split(AFFIX_SEPARATOR)
+        .find_map(|affix| affixes.get(&affix.trim().to_lowercase()).copied())
 }
 
 /// The `Category` of a `DamageTypeData` row: which armor takes a hit of the type off.
@@ -1078,6 +1130,14 @@ impl AttackRow {
     pub fn stagger(&self, weapon: &WeaponRow) -> f64 {
         weapon.stagger_damage * self.stagger_mod
     }
+
+    /// whether the effects its attacker holds add their parts to its hit
+    /// (every row but [`PLAIN_OBJECT_ROWS`])
+    pub fn takes_held_affixes(&self) -> bool {
+        !PLAIN_OBJECT_ROWS
+            .iter()
+            .any(|row| row.eq_ignore_ascii_case(&self.damage_id))
+    }
 }
 
 /// A spell a creature casts: the `SpellData` row a `CAGE-CastSpell` clip names by `SpellName`
@@ -1138,6 +1198,9 @@ pub struct CombatSource {
     pub ammo_types: Vec<(String, String)>,
     /// `AmmoItemDefinitions`: (id, `DamageModifier`) of every ammo item.
     pub ammo_damage: Vec<(String, f64)>,
+    /// `StatusEffectData`: (`StatusID`, its `OnHitAffixes` damage) of the effects that add some
+    /// to the hits of their holder.
+    pub effect_affixes: Vec<(String, AffixDamage)>,
     /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
     pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
@@ -1181,20 +1244,7 @@ impl CombatSource {
             .filter_map(|row| Some((row.type_id.as_str(), u8::try_from(row.int_id).ok()?)))
             .collect();
         let categories = DamageCategory::by_type(tables);
-        let affixes: HashMap<&str, AffixDamage> = tables
-            .affix_stat_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter_map(|row| {
-                Some((
-                    row.status_id.as_str(),
-                    AffixDamage {
-                        share: row.damage_percentage?,
-                        damage_type: *damage_types.get(row.damage_type.as_deref()?)?,
-                    },
-                ))
-            })
-            .collect();
+        let affixes = affix_damages(tables, &damage_types, &categories);
         let ammo_damage: Vec<(String, f64)> = tables
             .ammo_item_definitions
             .iter()
@@ -1357,6 +1407,15 @@ impl CombatSource {
                 .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
                 .collect(),
             ammo_damage,
+            effect_affixes: tables
+                .status_effect_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let affix = affix_of(&affixes, row.on_hit_affixes.as_deref())?;
+                    Some((row.status_id.clone(), affix))
+                })
+                .collect(),
             combo_rules: tables
                 .weapon_item_definitions
                 .iter()
@@ -1478,10 +1537,7 @@ impl CombatSource {
                         .as_deref()
                         .and_then(|name| categories.get(name).copied())
                         .unwrap_or_default(),
-                    affix: row.affixes.as_deref().and_then(|cell| {
-                        cell.split(AFFIX_SEPARATOR)
-                            .find_map(|affix| affixes.get(affix.trim()).copied())
-                    }),
+                    affix: affix_of(&affixes, row.affixes.as_deref()),
                     backstab: row.no_backstab != Some(true),
                     headshot: row.no_headshot != Some(true),
                     rune_charge: RuneChargeRow {
@@ -1618,6 +1674,9 @@ pub struct CombatData {
     item_ranged_profiles: HashMap<String, String>,
     /// The damage factor of each ammo item, by lower-case item id.
     ammo_damage: HashMap<String, f64>,
+    /// The affix of each status effect that adds damage to its holder's hits, by the CRC-32 of
+    /// its lower-case id.
+    effect_affixes: Vec<(u32, AffixDamage)>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1812,6 +1871,11 @@ impl CombatData {
             .iter()
             .map(|(id, factor)| (id.to_lowercase(), *factor))
             .collect();
+        let effect_affixes = source
+            .effect_affixes
+            .iter()
+            .map(|(id, affix)| (lowercase_crc32(id), *affix))
+            .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
             .iter()
@@ -1903,6 +1967,7 @@ impl CombatData {
             item_armors,
             item_ranged_profiles,
             ammo_damage,
+            effect_affixes,
             item_heals,
             item_pvp_damage,
             table_attacks,
@@ -1994,6 +2059,13 @@ impl CombatData {
             .get(&ammo_id.to_lowercase())
             .copied()
             .unwrap_or(PLAIN_MOD)
+    }
+
+    /// The status effects that add damage to their holder's hits (`OnHitAffixes`): the CRC-32
+    /// of each lower-case `StatusID` and its affix. Observed (retail captures of build
+    /// 25810808): the hits of a musketeer with `AI_FireDamage_Buff` are half `Fire`.
+    pub fn effect_affixes(&self) -> &[(u32, AffixDamage)] {
+        &self.effect_affixes
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -2267,7 +2339,7 @@ mod tests {
                     "1H_Sword_Attack2",
                     "Thrust",
                     "0.28000000000000003",
-                    "AI_FireDMG_25",
+                    "AI_FIreDMG_25",
                 ],
                 &["Unknown_Type", "Mystery", "", "No_Such_Affix"],
                 &["No_Type", "", "x", ""],
@@ -2310,8 +2382,11 @@ mod tests {
             stab.affix,
             Some(AffixDamage {
                 share: 0.25,
-                damage_type: 5
-            })
+                damage_type: 5,
+                category: DamageCategory::Physical,
+                additive: false,
+            }),
+            "the row writes the affix in another case, as `Attack_Swipe_Water` of build 25810808"
         );
         assert_eq!(source.attacks[0].affix, None);
         assert_eq!(source.attacks[2].affix, None, "an affix without a row");
@@ -2347,6 +2422,24 @@ mod tests {
             (0.5, 0.8),
             "an empty cell takes the base one"
         );
+    }
+
+    /// Retail 3601 (build 25810808): the sand elemental's shard under a fire and an arcane buff
+    /// hit in three parts and its explosion, in the same tick, in one.
+    #[test]
+    fn an_object_a_creature_leaves_hits_without_the_parts_of_its_effects() {
+        let takes = |damage_id: &str| {
+            AttackRow {
+                damage_id: damage_id.to_owned(),
+                ..source().attacks[0].clone()
+            }
+            .takes_held_affixes()
+        };
+        assert!(takes("ShardSpike"));
+        assert!(!takes("ShardSpikeExplosion"));
+        assert!(!takes("rock_fall_player"));
+        // retail 3601: both grenade hits of a commander under a fire buff have one part
+        assert!(!takes("grenade_explosion"));
     }
 
     #[test]
@@ -2912,6 +3005,7 @@ mod tests {
             gathering_types: Vec::new(),
             ammo_types: Vec::new(),
             ammo_damage: vec![(SHOT_AMMO.to_owned(), SHOT_AMMO_DAMAGE)],
+            effect_affixes: Vec::new(),
             combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
@@ -3398,6 +3492,54 @@ mod tests {
         );
         assert_eq!(data.ranged_profile_of_item("1hSwordT1"), None, "no profile");
         assert_eq!(data.ranged_profile_of_item("NoSuchItem"), None);
+    }
+
+    /// `Legion_Inspire_Buff` and its affix as build 25810808 has them.
+    #[test]
+    fn an_effect_with_on_hit_damage_has_its_affix() {
+        use ColumnKind::{Boolean, Number, String as Text};
+        const EFFECT: &str = "Legion_Inspire_Buff";
+        let affixes = sheet(
+            "AffixStatData",
+            &[
+                ("StatusID", Text),
+                ("DamagePercentage", Number),
+                ("DamageType", Text),
+                ("IsAdditiveDamage", Boolean),
+            ],
+            &[&["AI_CorruptionDMG_10_Additive", "0.1", "Slash", "1"]],
+        );
+        let effects = serde_json::json!([
+            { "status_id": EFFECT, "on_hit_affixes": "AI_CorruptionDMG_10_Additive" },
+            { "status_id": "No_Affix" },
+        ]);
+        let tables = Tables {
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            affix_stat_data: vec![Table::fill("affixes", &affixes).expect("affixes")],
+            status_effect_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: serde_json::from_value(effects).expect("rows"),
+            }],
+            ..Tables::default()
+        };
+        let affix = AffixDamage {
+            share: 0.1,
+            damage_type: 4,
+            category: DamageCategory::Physical,
+            additive: true,
+        };
+        let effect_affixes = CombatSource::from_tables(&tables).effect_affixes;
+        assert_eq!(effect_affixes, [(EFFECT.to_owned(), affix)]);
+        let data = CombatData::build(
+            CombatSource {
+                effect_affixes,
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data");
+        assert_eq!(data.effect_affixes(), [(lowercase_crc32(EFFECT), affix)]);
     }
 
     #[test]

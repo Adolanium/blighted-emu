@@ -2082,15 +2082,15 @@ impl SimWorld {
         }
     }
 
-    /// The `amount` of a hit of damage type `tag` on player `entity` that its effects let
-    /// through.
-    pub(super) fn player_absorbs(&self, entity: Entity, tag: u8, amount: u32) -> u32 {
-        let rules = &self.content.status_effects;
-        self.world.get::<Player>(entity).map_or(amount, |player| {
-            let through = player.status_effects.taken_share(rules, tag);
-            // A hit of a few thousand points.
-            (f64::from(amount) * through).round() as u32
-        })
+    /// The share of a hit of damage type `tag` on player `entity` that its effects let through.
+    pub(super) fn player_taken_share(&self, entity: Entity, tag: u8) -> f64 {
+        self.world
+            .get::<Player>(entity)
+            .map_or(PLAIN_POTENCY, |player| {
+                player
+                    .status_effects
+                    .taken_share(&self.content.status_effects, tag)
+            })
     }
 
     /// The multiple the effects of player `entity` give its hits of damage type `tag`, times the

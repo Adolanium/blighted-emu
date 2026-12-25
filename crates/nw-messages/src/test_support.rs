@@ -3,7 +3,7 @@
 
 use crate::bundle::{LOCAL_PLAYER_INTEREST, ReplicatedStateBundle};
 use crate::client_add_entry::ClientAddEntryMsg;
-use crate::combat::{MeleeDamage, OnDamageMsg};
+use crate::combat::{DamageItem, MeleeDamage, OnDamageMsg};
 use crate::connected::{
     Block1415acc30, CalendarConnectedMsg, ConnectedBody, TimingConfigurationConnectedMsg,
 };
@@ -42,12 +42,13 @@ pub fn melee_sample(target: u64, attacker: u64, amount: f32) -> OnDamageMsg {
         target,
         &MeleeDamage {
             attacker,
-            amount,
             max_health: SAMPLE_MAX_HEALTH,
             attacker_at: [0.0; 3],
-            tag: SAMPLE_HIT_TAG,
-            scale: 1.0,
-            fire: None,
+            items: vec![DamageItem {
+                tag: SAMPLE_HIT_TAG,
+                amount,
+                scale: 1.0,
+            }],
         },
     )
 }
