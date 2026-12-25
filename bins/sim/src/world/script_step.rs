@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
-use nw_bus::{CarriedScript, ConnectionRef};
+use nw_bus::{CarriedLevelPass, CarriedScript, ConnectionRef};
 use nw_formats::mannequin::AmmoLoad;
 use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
@@ -265,6 +265,52 @@ impl ScriptTags {
 /// ticks (measured: 80 to 105 ms), so a script that stops at once must not make one each record.
 const RUNNER_GAP_MS: u64 = 1_000;
 
+/// The way through the level of a body whose script ignores the terrain, as in a climb. It is
+/// open for the records of the climb only: a body the server puts elsewhere (a teleport, a refused
+/// move) meets the level again at once, also when the script still plays the climb.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum LevelPass {
+    /// The script does not ignore the terrain.
+    #[default]
+    Shut,
+    /// The climb left the body here.
+    Open(Position),
+    /// The server put the body elsewhere in this climb.
+    Lost,
+}
+
+impl LevelPass {
+    /// Whether a body at `from` goes through the level in the record that starts now; `ignores` is
+    /// whether the script ignores the terrain in it.
+    fn opens(&mut self, ignores: bool, from: Position) -> bool {
+        *self = match *self {
+            _ if !ignores => Self::Shut,
+            Self::Shut => Self::Open(from),
+            Self::Open(at) if at == from => Self::Open(at),
+            Self::Open(_) | Self::Lost => Self::Lost,
+        };
+        matches!(self, Self::Open(_))
+    }
+
+    /// It for the next sim, with the body at `at`.
+    fn carried(self, at: Position) -> CarriedLevelPass {
+        match self {
+            Self::Shut => CarriedLevelPass::Shut,
+            Self::Open(left) if left == at => CarriedLevelPass::Open,
+            Self::Open(_) | Self::Lost => CarriedLevelPass::Lost,
+        }
+    }
+
+    /// The way that the sim before gave with the body at `at`.
+    const fn from_carried(carried: CarriedLevelPass, at: Position) -> Self {
+        match carried {
+            CarriedLevelPass::Shut => Self::Shut,
+            CarriedLevelPass::Open => Self::Open(at),
+            CarriedLevelPass::Lost => Self::Lost,
+        }
+    }
+}
+
 /// A player's script and what the server keeps for it from record to record.
 #[derive(Default)]
 pub(super) struct PlayerScript {
@@ -300,6 +346,8 @@ pub(super) struct PlayerScript {
     pub(super) quick_slot: Option<u32>,
     /// The homing that runs.
     homing: Option<HomingRun>,
+    /// The way through the level in a climb.
+    level_pass: LevelPass,
     /// The place of its spell, as its client is told it.
     pub(super) spell_place: ToldSpellPlace,
     /// The name CRCs of what the things it placed told it since the last record.
@@ -389,13 +437,19 @@ impl PlayerScript {
         self.block_disabled = false;
         self.no_reaction = false;
         self.homing = None;
+        self.level_pass = LevelPass::Shut;
         self.spell_place.reset();
         self.conditions.clear();
     }
 
-    /// The script of player `number` for the next sim; `None` when it has no runner, or one that
-    /// cannot travel: the next sim then starts a new one.
-    pub(super) fn carried(&self, scripts: &PlayerScripts, number: u64) -> Option<CarriedScript> {
+    /// The script of player `number`, whose body is at `at`, for the next sim; `None` when it has
+    /// no runner, or one that cannot travel: the next sim then starts a new one.
+    pub(super) fn carried(
+        &self,
+        scripts: &PlayerScripts,
+        number: u64,
+        at: Position,
+    ) -> Option<CarriedScript> {
         let runner = self.runner.as_ref()?;
         let packed = scripts
             .template()
@@ -421,16 +475,18 @@ impl PlayerScript {
             guards: self.guards,
             quick_slot: self.quick_slot,
             hits_told: self.hits_told,
+            level_pass: self.level_pass.carried(at),
         })
     }
 
-    /// The script of player `number` goes on as `carried` left it at the sim before. No spell
-    /// place travels: the script hears that it has none.
+    /// The script of player `number`, whose body goes on at `at`, goes on as `carried` left it at
+    /// the sim before. No spell place travels: the script hears that it has none.
     pub(super) fn go_on_from(
         &mut self,
         carried: &CarriedScript,
         scripts: &PlayerScripts,
         number: u64,
+        at: Position,
     ) {
         let unpacked = scripts
             .template()
@@ -461,6 +517,7 @@ impl PlayerScript {
         self.guards = carried.guards;
         self.quick_slot = carried.quick_slot;
         self.hits_told = carried.hits_told;
+        self.level_pass = LevelPass::from_carried(carried.level_pass, at);
     }
 
     /// Another thread makes the first runner.
@@ -597,6 +654,8 @@ pub(super) struct RecordRun {
     pub(super) motion: ScriptMotion,
     /// What the clip it plays does with the body.
     pub(super) clip_step: ClipStep,
+    /// How long the record is for the body, s.
+    pub(super) body_s: f32,
     /// What it asks of the world: its hits, shots, casts and uses, in order.
     pub(super) events: Vec<StepEvent>,
     /// What the record did to the hands.
@@ -985,6 +1044,7 @@ pub(super) fn run_record(
         hands,
         ignores,
         clip_step,
+        body_s,
         shape: _,
     } = step;
     player.gather_impacts.note(gather_impact, now_ms);
@@ -1037,6 +1097,7 @@ pub(super) fn run_record(
         tags,
         motion,
         clip_step,
+        body_s,
         events,
         hand_move,
         ignores,
@@ -1223,7 +1284,8 @@ pub(super) fn run_body(
         rotation,
         step: asked,
         own_mps,
-    } = run.motion.body_step(run.clip_step, frame_s);
+    } = run.motion.body_step(run.clip_step, run.body_s);
+    input.dt_s = run.body_s;
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
         input_way_rad: input_way(input)
@@ -1259,14 +1321,30 @@ pub(super) fn run_body(
     } else {
         ground
     };
-    let normal = player
-        .tracked
-        .follows_floor(ground.ground)
-        .then(|| ground_normal(ground.ground, from, player.tracked.is_mounted()));
-    let tracked = player
-        .tracked
-        .record_scripted(input, step, ground, facts.sea_level_m);
-    let per_s = if frame_s > 0.0 { 1.0 / frame_s } else { 0.0 };
+    // one that ignores the terrain, as in a climb, goes through the level
+    let through_level = player
+        .script
+        .level_pass
+        .opens(run.ignores.terrain > 0, from);
+    let (normal, gravity, tracked) = if through_level {
+        let tracked = player.tracked.record_through_level(step, input.dt_s);
+        player.script.level_pass = LevelPass::Open(tracked.position);
+        (None, 0.0, tracked)
+    } else {
+        let normal = player
+            .tracked
+            .follows_floor(ground.ground)
+            .then(|| ground_normal(ground.ground, from, player.tracked.is_mounted()));
+        let tracked = player
+            .tracked
+            .record_scripted(input, step, ground, facts.sea_level_m);
+        (normal, step.gravity, tracked)
+    };
+    let per_s = if run.body_s > 0.0 {
+        1.0 / run.body_s
+    } else {
+        0.0
+    };
     let asked_mps = step.move_m.map(|part| part * per_s);
     let went_mps = [
         (tracked.position.x - from.x) * per_s,
@@ -1274,7 +1352,7 @@ pub(super) fn run_body(
         (tracked.position.z - from.z) * per_s,
     ];
     player.script.last = LastStep {
-        output_mps: output_velocity(asked_mps, (normal, step.gravity), went_mps[2]),
+        output_mps: output_velocity(asked_mps, (normal, gravity), went_mps[2]),
         went_mps,
         own_mps,
         facing: Some((asked.yaw, rotation)),
@@ -1773,8 +1851,12 @@ mod tests {
 mod local_data_tests {
     use std::sync::Arc;
 
-    use nw_messages::client_keys::{ClientControls, InputDevice};
+    use nw_messages::client_input::{AFTER_POSITION_LEN, InputPosition};
+    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+    use nw_sim_core::Intent;
+    use nw_sim_core::character::PLAYER_RADIUS_M;
     use nw_sim_core::slayer_script::components::ComponentTables;
+    use nw_sim_core::{LevelGround, test_support::FlatGround};
 
     use super::super::tests::{NOW, connection, join, runner_world};
     use super::*;
@@ -1782,6 +1864,17 @@ mod local_data_tests {
 
     const FRAME_S: f32 = 1.0 / 30.0;
     const SEA_M: f32 = -100.0;
+    /// Where the west face of the wall of [`climbed`] stands, m east.
+    const FACE_X: f32 = 1.0;
+    /// A place 0.5 m before that wall.
+    const BEFORE_WALL: Position = Position {
+        x: FACE_X - 0.5,
+        y: 0.0,
+        z: 0.0,
+    };
+    /// The record a climb starts in, and how many records later something meets it.
+    const CLIMB_AT: u16 = 5;
+    const MEETS_AT: u16 = 10;
 
     /// A player of the world that presses no key runs its records on the installed script: its
     /// body layer goes on in one run of its idle, and it asks nothing of the hands.
@@ -1832,6 +1925,188 @@ mod local_data_tests {
             assert_eq!(run.layers[0].sequence, first.sequence);
             assert_eq!(run.layers[0].run, first.run);
             assert_eq!(run.hand_move, HandMove::Kept);
+        }
+    }
+
+    /// What ends or meets a climb in the tests after this.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum InClimb {
+        Nothing,
+        ForwardKey,
+        Hit,
+        Death,
+        Teleport,
+        NextSim,
+        /// The server moves the body, then the next sim takes the player.
+        TeleportToNextSim,
+        /// The next sim takes the player, then moves the body.
+        NextSimThenTeleport,
+    }
+
+    /// The script of `player` goes on at the next sim, the body where it is.
+    fn hand_over(player: &mut Player, scripts: &PlayerScripts) {
+        let at = player.tracked.position();
+        let carried = player.script.carried(scripts, 1, at).expect("the script");
+        player.script = PlayerScript::default();
+        player.script.go_on_from(&carried, scripts, 1, at);
+    }
+
+    /// Where a player that mantles a wall 1.5 m high from the ground is after each record, and
+    /// whether the climb took it through the level there; `meets` comes [`MEETS_AT`] records after
+    /// the climb starts.
+    fn climbed(meets: InClimb) -> Vec<(Position, bool)> {
+        use nw_world::collision::{Body, Geometry, LevelCollision};
+        use nw_world::collision_index::CollisionIndex;
+        const WALL_M: f32 = 1.5;
+        const HALF_WALL_M: f32 = 20.0;
+        const RECORDS: u16 = 90;
+        const MANTLE: u8 = 2;
+        const MANTLE_LOW: u8 = 7;
+        /// The record flag that says the client may mantle (`FUN_14415c800`).
+        const MAY_MANTLE: u64 = 1 << 6;
+        const EAST_RAD: f32 = -std::f32::consts::FRAC_PI_2;
+        let wall = LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [HALF_WALL_M, HALF_WALL_M, WALL_M / 2.0],
+            }],
+            bodies: vec![Body {
+                geometry: 0,
+                place: [
+                    [1.0, 0.0, 0.0, FACE_X + HALF_WALL_M],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, WALL_M / 2.0],
+                ],
+            }],
+            ..LevelCollision::default()
+        };
+        let ground = LevelGround::new(FlatGround(0.0), Arc::new(CollisionIndex::new(wall)));
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        let around = world.script_world(entity).expect("the player");
+        let mut vitals = *world.world.get::<Vitals>(entity).expect("its vitals");
+        let (data, content) = (Arc::clone(&world.combat.data), Arc::clone(&world.content));
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        player.tracked.stand_at(BEFORE_WALL);
+        player.tracked.face(EAST_RAD);
+        let among = AmongCharacters {
+            ground: &ground as &dyn Ground,
+            characters: &[],
+            player_height_m: player.tracked.capsule_shape().height_m(),
+        };
+        let scripts = test_scripts();
+        let rest = ClientControls::new(InputDevice::Keys);
+        let forward = rest.clone().with_keys(&[ClientKey::Forward]);
+        let jump = forward.clone().with_keys(&[ClientKey::Jump]);
+        let camera = InputPosition::from_metres(0.0, 0.0, 0.0).expect("the camera");
+        (1..=RECORDS)
+            .map(|counter| {
+                if counter == CLIMB_AT + MEETS_AT {
+                    match meets {
+                        InClimb::Nothing | InClimb::ForwardKey => {}
+                        InClimb::Hit => player.script.pulled(),
+                        InClimb::Death => vitals.dead_since_ms = Some(NOW),
+                        InClimb::Teleport => player.tracked.stand_at(BEFORE_WALL),
+                        InClimb::NextSim => hand_over(&mut player, &scripts),
+                        InClimb::TeleportToNextSim => {
+                            player.tracked.stand_at(BEFORE_WALL);
+                            hand_over(&mut player, &scripts);
+                        }
+                        InClimb::NextSimThenTeleport => {
+                            hand_over(&mut player, &scripts);
+                            player.tracked.stand_at(BEFORE_WALL);
+                        }
+                    }
+                }
+                let climbs = counter == CLIMB_AT;
+                let (controls, before) = if climbs {
+                    (&jump, &rest)
+                } else if meets == InClimb::ForwardKey && counter > CLIMB_AT {
+                    (&forward, &forward)
+                } else {
+                    (&rest, &rest)
+                };
+                let view = [EAST_RAD, 0.0];
+                let mut record =
+                    InputRecord::frame(counter, FRAME_S, view, camera, controls, before);
+                if climbs {
+                    let mut climb = [0; AFTER_POSITION_LEN];
+                    climb[0] = MANTLE_LOW;
+                    record.after_position = Some((MANTLE, climb));
+                    record.bit_0 = record.bit_0.map(|flags| flags | MAY_MANTLE);
+                }
+                let input = CharacterInput {
+                    intent: Intent::default(),
+                    yaw: EAST_RAD,
+                    dt_s: FRAME_S,
+                };
+                let facts = RecordFacts {
+                    record: &record,
+                    counter,
+                    frame_s: FRAME_S,
+                    clock_ms: (NOW, NOW),
+                    at_ms: (NOW, NOW),
+                    vitals: &vitals,
+                    world: &around,
+                    sea_level_m: SEA_M,
+                };
+                let ran = run_body(
+                    (&scripts, &data, &content),
+                    (entity, &mut player),
+                    &among,
+                    facts,
+                    (input, &[]),
+                );
+                let through = matches!(player.script.level_pass, LevelPass::Open(_));
+                (ran.tracked.position, through)
+            })
+            .collect()
+    }
+
+    /// a climb goes through the level by its clip alone: the keys take the body no further, and the
+    /// next sim goes on with it. at its end the level holds the body again
+    #[test]
+    fn a_climb_goes_through_the_level_by_its_clip_to_its_end() {
+        let climb = climbed(InClimb::Nothing);
+        let climbs = climb.iter().skip_while(|(_, through)| !through);
+        let records = climbs.take_while(|(_, through)| *through).count();
+        let end = usize::from(CLIMB_AT) - 1 + records;
+        assert!(records > usize::from(MEETS_AT), "{climb:?}");
+        assert!(climb[end..].iter().all(|(_, through)| !through));
+        assert!(climb[end].0.x > FACE_X, "{:?}", climb[end]);
+        assert_eq!(climbed(InClimb::ForwardKey)[..end], climb[..end]);
+        assert_eq!(climbed(InClimb::NextSim), climb);
+    }
+
+    /// a move by the server shuts the level also when the next sim takes the player before or after
+    /// it: the body goes as with no handoff
+    #[test]
+    fn a_climb_that_the_server_moved_stays_shut_at_the_next_sim() {
+        let moved = climbed(InClimb::Teleport);
+        for meets in [InClimb::TeleportToNextSim, InClimb::NextSimThenTeleport] {
+            assert_eq!(climbed(meets), moved, "{meets:?}");
+        }
+    }
+
+    /// a hit, a death and a move by the server shut the level for the body in the same record. the
+    /// body that the hit or the death leaves in the wall's edge does not stay in it
+    #[test]
+    fn a_broken_climb_meets_the_level_at_once() {
+        const LEAST_IN_WALL_M: f32 = 0.05;
+        const CLOSE_M: f32 = 0.003;
+        let met = usize::from(CLIMB_AT + MEETS_AT) - 1;
+        for meets in [InClimb::Hit, InClimb::Death, InClimb::Teleport] {
+            let climb = climbed(meets);
+            assert!(climb[met - 1].1, "{meets:?}: {:?}", climb[met - 1]);
+            for (at, through) in &climb[met..] {
+                assert!(!through && at.x < FACE_X, "{meets:?}: {at:?}, {through}");
+            }
+            if meets != InClimb::Teleport {
+                let deep_m = |(at, _): &(Position, bool)| at.x + PLAYER_RADIUS_M - FACE_X;
+                let deep = climb[met - 1..].iter().map(deep_m).collect::<Vec<_>>();
+                assert!(deep[0] > LEAST_IN_WALL_M, "{meets:?}: {deep:?}");
+                assert!(deep[deep.len() - 1] < CLOSE_M, "{meets:?}: {deep:?}");
+            }
         }
     }
 

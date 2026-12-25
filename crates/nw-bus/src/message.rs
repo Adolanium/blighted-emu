@@ -751,6 +751,19 @@ pub struct CarriedScript {
     pub quick_slot: Option<u32>,
     /// How many hits its client was told of.
     pub hits_told: u8,
+    /// Its way through the level.
+    pub level_pass: CarriedLevelPass,
+}
+
+/// The way through the level of a player's body at a handoff ([`CarriedScript::level_pass`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CarriedLevelPass {
+    /// Its script does not ignore the terrain.
+    Shut,
+    /// A climb takes the body through the level at the place of the handoff.
+    Open,
+    /// The server moved the body in the climb that its script still plays.
+    Lost,
 }
 
 /// The own ALC states of a player at a handoff: the taker's states go on from them, so the client
@@ -3019,6 +3032,7 @@ mod tests {
                     guards: true,
                     quick_slot: Some(4),
                     hits_told: 9,
+                    level_pass: CarriedLevelPass::Lost,
                 }),
                 mount: MountMotion {
                     stamina: 80.0,

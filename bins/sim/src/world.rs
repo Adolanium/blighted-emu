@@ -2612,7 +2612,7 @@ impl SimWorld {
             if let Some(script) = &motion.script {
                 player
                     .script
-                    .go_on_from(script, &self.combat.scripts, number);
+                    .go_on_from(script, &self.combat.scripts, number, at);
             }
             player.mount.go_on_from(motion.mount);
             if let Some(own) = motion.own {
@@ -5801,7 +5801,10 @@ impl SimWorld {
             let carried = quests_of(quests, now_ms, &player);
             let mut offer = handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode);
             if let Some(motion) = &mut offer.motion {
-                motion.script = player.script.carried(&self.combat.scripts, player.number);
+                motion.script =
+                    player
+                        .script
+                        .carried(&self.combat.scripts, player.number, position);
             }
             starts.push(HandoffStart {
                 target: target.clone(),

@@ -820,6 +820,12 @@ const RECORD_CONTROL: i64 = 0x8;
 ///   `FUN_142a23f30` tests (bit `n % 32` of word `n / 32`).
 const RECORD_WORDS_START: i64 = 0x30;
 const RECORD_WORDS_END: i64 = 0x38;
+/// The record's flags, and the one of a body that slows with its layer: the client's builder
+/// `FUN_142a24660` takes it from the body state that the record before left (`+0x612`), and its
+/// frame step `FUN_144838490` and its script (`FUN_144893e70`) then take the time of the record by
+/// the speed of the layer.
+const RECORD_FLAGS: i64 = 0;
+const FLAG_BODY_SLOWS: u128 = 1;
 const WORD_BYTES: i64 = 4;
 const WORD_BITS: u32 = u32::BITS;
 /// The control byte of a player that no status effect holds back: bits 0 to 3 set (sprint,
@@ -2515,6 +2521,23 @@ pub fn set_input(
     record_history(machine, objects, &words)
 }
 
+/// Says in the player's record whether its body slows with the layer that runs. The client says it
+/// in its input too, but only the answer of the script here counts.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the record cannot be reached.
+pub(super) fn set_body_slows(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    slows: bool,
+) -> Result<(), MachineError> {
+    let flags = objects.record.at(RECORD_FLAGS);
+    let others = machine.read(flags, QWORD)?.bits()? & !FLAG_BODY_SLOWS;
+    let slows = if slows { FLAG_BODY_SLOWS } else { 0 };
+    machine.write(flags, QWORD, Value::Bits(others | slows))
+}
+
 /// Sets the control byte of the input record of `objects` to `control` ([`set_input`]).
 fn set_control(
     machine: &mut Machine<'_, PlayerHost>,
@@ -2845,7 +2868,6 @@ pub(super) mod local_data_tests {
     /// the negated pitch about x, none without a view), the sticks (the slots reader
     /// `FUN_142a2f9c0`: the left stick's right and forward axes, then the right stick's) and the
     /// emote id (row 15).
-    const RECORD_FLAGS: i64 = 0;
     const RECORD_COUNTER: i64 = 0xa;
     const RECORD_FRAME_TIME: i64 = 0xc0;
     const RECORD_VIEW_ROTATION: i64 = 0xd0;
@@ -3185,7 +3207,7 @@ pub(super) mod local_data_tests {
         motion::make(&mut machine.host, &objects).unwrap();
         motion::reset(&mut machine.host, &objects, motion::rotation_of(BODY.yaw)).unwrap();
         asks(&mut machine, &objects);
-        let motion = motion::take_motion(&mut machine, &objects, STEP_S).unwrap();
+        let motion = motion::take_motion(&mut machine, &objects, false, STEP_S).unwrap();
         motion.body_step(ClipStep::default(), STEP_S)
     }
 

@@ -26,16 +26,16 @@ use super::components::{
     set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
 use super::facets;
-use super::layers::{Layer, layers, update};
+use super::layers::{Layer, layers, running_speed, update};
 use super::machine::Machine;
 use super::motion::{self, ClipStep, ScriptMotion, take_motion};
 use super::player::{
     CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
     PlayerObjects, StatusEffectEnd, collision_ignores, condition, hand_maps, make_player, marker,
-    set_body, set_builder, set_gear, set_input, tag,
+    set_body, set_body_slows, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
-use super::steps::{StepEvent, take_steps};
+use super::steps::{StepEvent, body_slows, take_steps};
 use super::template::{build_template, make_sequence_times};
 use super::value::Address;
 use crate::character::CapsuleShape;
@@ -151,6 +151,8 @@ pub struct RunnerStep {
     pub motion: ScriptMotion,
     /// What the clip of [`ScriptMotion::clip`]'s layer did with the body.
     pub clip_step: ClipStep,
+    /// How long the record is for the body, s: shorter while its attack waits for the round trip.
+    pub body_s: f32,
     /// What the script asked of the server, in order.
     pub events: Vec<StepEvent>,
     /// The CRC-32 of the id of each status effect the script put on, in order.
@@ -190,6 +192,7 @@ impl PlayerRunner {
         let Self {
             machine, objects, ..
         } = self;
+        let slows = body_slows(machine, objects.instance)?;
         set_body(&mut machine.host, objects, &facts.body)?;
         let rotation = facts
             .body
@@ -210,9 +213,15 @@ impl PlayerRunner {
         machine.host.round_trip = facts.round_trip;
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
+        set_body_slows(machine, objects, slows)?;
         facets::place_climb(machine, objects)?;
         update(machine, objects.instance, frame_s)?;
-        let motion = take_motion(machine, objects, frame_s)?;
+        let body_s = if slows {
+            frame_s * running_speed(machine, objects.instance)?
+        } else {
+            frame_s
+        };
+        let motion = take_motion(machine, objects, slows, frame_s)?;
         let clip_step = match motion.clip {
             Some(clip) => clip_step(machine, objects.instance, clip.layer)?,
             None => ClipStep::default(),
@@ -221,6 +230,7 @@ impl PlayerRunner {
             layers: layers(machine, objects.instance, objects.ctx)?,
             motion,
             clip_step,
+            body_s,
             events: take_steps(&mut machine.host),
             status_effects: machine.host.take_status_effects(),
             status_effect_ends: machine.host.take_status_effect_ends(),
@@ -340,22 +350,27 @@ mod local_data_tests {
     /// The body of a player over flat ground at height 0 after `step`, as the server moves it:
     /// the clip's root with its own lift, the keys, and gravity off the floor.
     fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
-        let motion = &step.motion;
+        let RunnerStep {
+            motion,
+            body_s: frame_s,
+            ..
+        } = step;
+        let frame_s = *frame_s;
         let BodyStep {
             rotation,
             step: along,
             own_mps,
-        } = motion.body_step(step.clip_step, FRAME_S);
+        } = motion.body_step(step.clip_step, frame_s);
         let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
-            fall_mps + along.gravity * FALL_GRAVITY_MPS2 * FRAME_S
+            fall_mps + along.gravity * FALL_GRAVITY_MPS2 * frame_s
         } else {
             0.0
         };
-        let height = (body.place[2] + along.lift_m - fall_mps * FRAME_S).max(0.0);
+        let height = (body.place[2] + along.lift_m - fall_mps * frame_s).max(0.0);
         let went = [
-            along.move_m[0] / FRAME_S,
-            along.move_m[1] / FRAME_S,
-            (height - body.place[2]) / FRAME_S,
+            along.move_m[0] / frame_s,
+            along.move_m[1] / frame_s,
+            (height - body.place[2]) / frame_s,
         ];
         let body = PlayerBody {
             place: [
@@ -1751,16 +1766,15 @@ mod local_data_tests {
         }
 
         /// How far the body goes in each of `records` records from the first of `sequence`, m,
-        /// when a player who learned the whole tree holds the key of `ability` for `held` records
-        /// at a round trip of `round_trip`.
+        /// when a player who learned the whole tree and has `ability` on the first ability key
+        /// holds `keys` after a rest, else as in `scene`.
         fn cast_moves(
             &'static self,
-            (ability, held): (&str, u16),
-            round_trip: Duration,
+            (ability, keys): NamedKeys,
+            scene: Scene,
             sequence: u32,
             records: usize,
         ) -> Vec<f32> {
-            const CAST: u16 = 60;
             let holds =
                 |weapon: &&WeaponMastery| weapon.nodes.iter().any(|node| node.id == ability);
             let weapon = self.builds.weapons.iter().find(holds).unwrap();
@@ -1770,16 +1784,14 @@ mod local_data_tests {
                 gear: self.gear(weapon),
                 effects: Some(&self.effects),
                 abilities: on_the_first_key(lowercase_crc32(ability), learned),
-                round_trip,
-                ..Scene::default()
+                ..scene
             };
-            let keys: [(u16, &[ClientKey]); 3] =
-                [REST, (held, &[ClientKey::Ability1]), (CAST, &[])];
+            let keys = [&[REST], keys].concat();
             let played = play_scene(&self.template, &scene, &keys).unwrap();
             let first = played
                 .iter()
                 .position(|record| record.step.layers[0].sequence == Some(sequence))
-                .unwrap();
+                .unwrap_or_else(|| panic!("{:?}", base(&played)));
             played[first - 1..]
                 .windows(2)
                 .take(records)
@@ -1791,6 +1803,12 @@ mod local_data_tests {
                 .collect()
         }
     }
+
+    /// A name, and the keys held one after another with their count of records.
+    type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
+
+    /// The time of a cast with no key held.
+    const CAST: (u16, &[ClientKey]) = (60, &[]);
 
     /// The abilities of a player who `learned` these and has `ability` on its first ability key.
     fn on_the_first_key(ability: u32, learned: Vec<u32>) -> AbilitiesOfPlayer {
@@ -1822,11 +1840,15 @@ mod local_data_tests {
     /// clip time, also in the loop and in the stop after it.
     #[test]
     fn a_lunge_s_clips_start_as_the_client_s() {
-        const LUNGE: (&str, u16) = ("Ability_Rapier_Aerial_Lunge_Intro", 10);
+        const LUNGE: NamedKeys = (
+            "Ability_Rapier_Aerial_Lunge_Intro",
+            &[(10, &[ClientKey::Ability1]), CAST],
+        );
         const LOOP: u32 = 25;
         const STOP: u32 = 946;
         let arsenal = arsenal();
-        let went = |sequence, records| arsenal.cast_moves(LUNGE, Duration::ZERO, sequence, records);
+        let went =
+            |sequence, records| arsenal.cast_moves(LUNGE, Scene::default(), sequence, records);
         assert_went_as_the_client(&went(LOOP, 1), &[0.299]);
         assert_went_as_the_client(&went(STOP, 3), &[0.309, 0.250, 0.197]);
     }
@@ -1836,10 +1858,13 @@ mod local_data_tests {
     /// own beginning, and the time of the first clip does not move it.
     #[test]
     fn a_net_shot_s_second_clip_starts_as_the_client_s() {
-        const NET_SHOT: (&str, u16) = ("Ability_Blunderbuss_NetShot", 6);
+        const NET_SHOT: NamedKeys = (
+            "Ability_Blunderbuss_NetShot",
+            &[(6, &[ClientKey::Ability1]), CAST],
+        );
         const SHOT: u32 = 4465;
         assert_went_as_the_client(
-            &arsenal().cast_moves(NET_SHOT, Duration::ZERO, SHOT, 7),
+            &arsenal().cast_moves(NET_SHOT, Scene::default(), SHOT, 7),
             &[0.0, 0.0, 0.0, 0.0, 0.0, 0.077, 0.012],
         );
     }
@@ -1849,18 +1874,74 @@ mod local_data_tests {
     /// 2026-12-23, records 12141 to 12147 of the use at 12133, at a round trip of 44 ms.
     #[test]
     fn a_whirling_blade_waits_for_the_camera_as_the_client_s() {
-        const WHIRLING_BLADE: (&str, u16) = ("Ability_Sword_WhirlingBlade", 6);
+        const WHIRLING_BLADE: NamedKeys = (
+            "Ability_Sword_WhirlingBlade",
+            &[(6, &[ClientKey::Ability1]), CAST],
+        );
         const SPIN: u32 = 4957;
         const ROUND_TRIP: Duration = Duration::from_millis(44);
         const STANDS: usize = 8;
         let client_m = [0.065, 0.230, 0.348, 0.414, 0.439, 0.430, 0.386];
         let records = STANDS + client_m.len();
-        let went = arsenal().cast_moves(WHIRLING_BLADE, ROUND_TRIP, SPIN, records);
+        let scene = Scene {
+            round_trip: ROUND_TRIP,
+            ..Scene::default()
+        };
+        let went = arsenal().cast_moves(WHIRLING_BLADE, scene, SPIN, records);
         assert_went_as_the_client(&went[STANDS..], &client_m);
     }
 
-    /// A name, and the keys held one after another with their count of records.
-    type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
+    /// the great axe's whirlwind moves by the keys while its clip is scaled to nothing: it goes as
+    /// the client's own body did in the owner's client trace of 2026-12-24, records 9516 to 9525
+    /// with the way forward held, at a round trip of 67 ms
+    #[test]
+    fn a_whirlwind_goes_by_the_keys_as_the_client_s() {
+        const FORWARD: &[ClientKey] = &[ClientKey::Forward];
+        const WHIRLWIND: NamedKeys = (
+            "Ability_Greataxe_Whirlwind",
+            &[
+                (3, &[ClientKey::Ability1, ClientKey::Forward]),
+                (60, FORWARD),
+            ],
+        );
+        const SPIN: u32 = 4899;
+        const ROUND_TRIP: Duration = Duration::from_millis(67);
+        let client_m = [
+            0.034, 0.065, 0.093, 0.124, 0.154, 0.184, 0.215, 0.234, 0.235, 0.234,
+        ];
+        let scene = Scene {
+            round_trip: ROUND_TRIP,
+            ..Scene::default()
+        };
+        let went = arsenal().cast_moves(WHIRLWIND, scene, SPIN, client_m.len());
+        assert_went_as_the_client(&went, &client_m);
+    }
+
+    /// the fire staff's heavy aim moves by the keys: it goes as the client's own velocity did in
+    /// the owner's client trace of 2026-12-24, records 6882 to 6890, from a stand
+    #[test]
+    fn a_heavy_aim_goes_by_the_keys_as_the_client_s() {
+        const FLAME_AIM: NamedKeys = (
+            "Ability_Firestaff_FlameThrower",
+            &[
+                (6, &[ClientKey::Ability1]),
+                (40, &[]),
+                (30, &[ClientKey::Forward]),
+            ],
+        );
+        const AIM_STRAFE: u32 = 2278;
+        /// the fire staff's passive the player held in these records
+        const HASTE: &str = "Status_Passive_Firestaff_Pyro_Haste";
+        let client_m = [
+            0.0143, 0.0286, 0.0429, 0.0572, 0.0715, 0.0858, 0.0979, 0.0978, 0.0978,
+        ];
+        let arsenal = arsenal();
+        let haste = arsenal.effects.by_id(HASTE).unwrap().move_speed_mod as f32;
+        let mut scene = Scene::default();
+        scene.state.multipliers.move_speed += haste;
+        let went = arsenal.cast_moves(FLAME_AIM, scene, AIM_STRAFE, client_m.len());
+        assert_went_as_the_client(&went, &client_m);
+    }
 
     /// Every weapon of the mastery trees plays its attacks, its aim or block, its moves and
     /// each of its active abilities with no error, and every ability starts.
