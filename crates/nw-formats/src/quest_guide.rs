@@ -71,6 +71,10 @@ pub struct QuestGuide {
     /// empty for the open world.
     #[serde(default)]
     pub enemies: Vec<[f32; 2]>,
+    /// Where the enemies that a task or a source names spawn, east and north, m, by the lowercase
+    /// kill type (`KillEnemyType`).
+    #[serde(default)]
+    pub spawns: BTreeMap<String, Vec<[f32; 2]>>,
     /// The gates of each level script that a capital of the level places.
     #[serde(default)]
     pub gates: Vec<GuideGates>,
@@ -287,6 +291,26 @@ impl QuestGuide {
     /// The bit of achievement `id` (any case) in the player's achievement bitset.
     pub fn achievement(&self, id: &str) -> Option<u32> {
         self.achievements.get(&id.to_lowercase()).copied()
+    }
+
+    /// Where the enemies of kill type `enemy` (any case) spawn, east and north, m.
+    pub fn spawns_of(&self, enemy: &str) -> &[[f32; 2]] {
+        self.spawns
+            .get(&enemy.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The places of `task`, and for a kill that counts everywhere the spawn places of its enemy
+    /// after them.
+    pub fn places_of<'a>(&'a self, task: &'a GuideTask) -> impl Iterator<Item = [f32; 2]> + 'a {
+        let spawns = match &task.kind {
+            TaskKind::Kill {
+                enemy,
+                bound: false,
+            } => self.spawns_of(enemy),
+            _ => &[],
+        };
+        task.places.iter().chain(spawns).copied()
     }
 
     /// The objective whose lowercase id has the CRC-32 `crc`.
@@ -506,8 +530,6 @@ pub enum GuideSource {
     Kill {
         /// The kill type.
         enemy: String,
-        /// Where they spawn, east and north, m (at most 20).
-        places: Vec<[f32; 2]>,
     },
     /// Skin the remains of enemies of `enemy`, whose gatherable is `gatherable`.
     Skin {
@@ -515,8 +537,6 @@ pub enum GuideSource {
         enemy: String,
         /// The `GatherableID` of the remains.
         gatherable: String,
-        /// Where they spawn, east and north, m (at most 20).
-        places: Vec<[f32; 2]>,
     },
     /// Gather an object of `gatherable` ([`QuestGuide::gatherable`]); when `tag` is set, one
     /// that carries that interact tag, if any of its objects does.
@@ -841,6 +861,10 @@ pub enum TaskKind {
     Kill {
         /// `KillEnemyType`.
         enemy: String,
+        /// Whether only kills at the places of the task count (`EnforceLocationRequirement`); else
+        /// every spawn place of the enemy does ([`QuestGuide::places_of`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bound: bool,
     },
     /// Talk with the NPC `npc` (`NPCId`), about the conversation topic `topic` when the talk
     /// has one.
@@ -1069,6 +1093,7 @@ mod tests {
                         id: "01_Intro_Kill".to_owned(),
                         kind: TaskKind::Kill {
                             enemy: "Undead_Grunt".to_owned(),
+                            bound: false,
                         },
                         count: 3,
                         places: vec![[10.0, 20.0]],

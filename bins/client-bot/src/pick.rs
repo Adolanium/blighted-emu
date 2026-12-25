@@ -108,7 +108,7 @@ pub fn hunting_place(guide: &QuestGuide, world: &World, here: [f32; 2]) -> Optio
         })
         .flat_map(|objective| &objective.tasks)
         .filter(|task| matches!(task.kind, TaskKind::Kill { .. }))
-        .flat_map(|task| task.places.iter().copied())
+        .flat_map(|task| guide.places_of(task))
         .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
 }
 
@@ -296,6 +296,7 @@ mod tests {
             tasks: vec![GuideTask {
                 kind: TaskKind::Kill {
                     enemy: String::new(),
+                    bound: false,
                 },
                 places: vec![[east, 0.0]],
                 ..GuideTask::default()

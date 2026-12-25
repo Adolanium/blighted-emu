@@ -737,16 +737,17 @@ impl Errands {
     }
 
     /// The fight with the enemies of kill type `enemy`, which spawn at `places`.
-    fn kill(
-        &mut self,
-        scene: &Scene<'_>,
-        enemy: &str,
-        places: &[[f32; 2]],
-    ) -> Result<QuestNext, String> {
+    fn kill(&mut self, scene: &Scene<'_>, enemy: &str) -> Result<QuestNext, String> {
+        let guide = Arc::clone(&self.guide);
         self.rounds
             .entry(enemy.to_lowercase())
             .or_default()
-            .next(places, KILL_ROUNDS, scene.here, scene.now_ms)
+            .next(
+                guide.spawns_of(enemy),
+                KILL_ROUNDS,
+                scene.here,
+                scene.now_ms,
+            )
             .map(|at| QuestNext::Fight { at })
             .ok_or_else(|| format!("{enemy} has no spawn place in the data"))
     }
@@ -1135,12 +1136,8 @@ impl Errands {
         depth: usize,
     ) -> Result<QuestNext, String> {
         match source {
-            GuideSource::Kill { enemy, places } => self.kill(scene, enemy, places),
-            GuideSource::Skin {
-                enemy,
-                gatherable,
-                places,
-            } => {
+            GuideSource::Kill { enemy } => self.kill(scene, enemy),
+            GuideSource::Skin { enemy, gatherable } => {
                 let guide = Arc::clone(&self.guide);
                 let remains = guide
                     .gatherable(gatherable)
@@ -1167,7 +1164,7 @@ impl Errands {
                     .collect();
                 match self.pick(scene, &bodies) {
                     Some(body) => self.use_object(scene, body, gather_use(remains), Vec::new()),
-                    None => self.kill(scene, enemy, places),
+                    None => self.kill(scene, enemy),
                 }
             }
             GuideSource::Gather { gatherable, tag } => {

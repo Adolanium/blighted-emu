@@ -900,7 +900,7 @@ impl Quester {
             && let Some(over) = known
                 .iter()
                 .map(|(task, _)| *task)
-                .find(|task| ended_unkilled(world, task))
+                .find(|task| ended_unkilled(&self.guide, world, task))
         {
             let listed: Vec<u32> = mine
                 .iter()
@@ -1106,7 +1106,7 @@ impl Quester {
             {
                 self.hand_in_mission(&scene, record)
             }
-            TaskKind::Kill { enemy } if enemy == PLAYER_ENEMY => Err(match &task.mode {
+            TaskKind::Kill { enemy, .. } if enemy == PLAYER_ENEMY => Err(match &task.mode {
                 Some(mode) => format!("task {} needs kills of players in {mode}", task.id),
                 None => format!("task {} needs kills of players", task.id),
             }),
@@ -1115,11 +1115,15 @@ impl Quester {
                 let mode = task.mode.as_deref().unwrap_or_default();
                 self.errands.enter(&scene, mode)
             }
-            TaskKind::Kill { .. } | TaskKind::ControlPoint if !task.places.is_empty() => self
-                .rounds
-                .next(&task.places, KILL_ROUNDS, here, now_ms)
-                .map(|at| QuestNext::Fight { at })
-                .ok_or_else(|| format!("task {} has no place", task.id)),
+            TaskKind::Kill { .. } | TaskKind::ControlPoint
+                if guide.places_of(task).next().is_some() =>
+            {
+                let places: Vec<[f32; 2]> = guide.places_of(task).collect();
+                self.rounds
+                    .next(&places, KILL_ROUNDS, here, now_ms)
+                    .map(|at| QuestNext::Fight { at })
+                    .ok_or_else(|| format!("task {} has no place", task.id))
+            }
             TaskKind::Kill { .. } | TaskKind::Interact { .. } | TaskKind::Cyclic { .. } => self
                 .errands
                 .work_any(&scene, &task.id, progress, &task.sources, missing),
@@ -1667,13 +1671,12 @@ fn next_tasks<'t>(tasks: &'t [GuideTask], listed: &[u32]) -> Vec<&'t GuideTask> 
 /// Whether the enemy of the kill task `task`, one branch of a choice, lies dead and did not count:
 /// the tutorial's captain ends by himself, and the client goes on with the cutscene of the other
 /// branch (`newchar-retail-2026-09-18`).
-fn ended_unkilled(world: &World, task: &GuideTask) -> bool {
+fn ended_unkilled(guide: &QuestGuide, world: &World, task: &GuideTask) -> bool {
     matches!(task.kind, TaskKind::Kill { .. })
         && !task.choices.is_empty()
-        && task
-            .places
-            .iter()
-            .any(|place| world.has_dead_mob(*place, FIGHT_PLACE_M))
+        && guide
+            .places_of(task)
+            .any(|place| world.has_dead_mob(place, FIGHT_PLACE_M))
 }
 
 /// The open tasks of an artifact's tree `tasks` (wear it, three perks, its upgrade) and what
@@ -1805,6 +1808,7 @@ mod tests {
                 id: KILL.to_owned(),
                 kind: TaskKind::Kill {
                     enemy: "Grunt".to_owned(),
+                    bound: false,
                 },
                 count: 2,
                 places: vec![KILL_PLACE],
@@ -2113,20 +2117,27 @@ mod tests {
         let kill = GuideTask {
             kind: TaskKind::Kill {
                 enemy: "Damned_Commander_FTUE".to_owned(),
+                bound: false,
             },
             places: vec![PLACE],
             choices: vec![(1, 0)],
             ..GuideTask::default()
         };
         let mut world = World::with_creature([1; RAW_ID_LEN], [2; RAW_ID_LEN], BODY);
-        assert!(!ended_unkilled(&world, &kill), "he fights");
+        assert!(
+            !ended_unkilled(&QuestGuide::default(), &world, &kill),
+            "he fights"
+        );
         world.kill_all();
-        assert!(ended_unkilled(&world, &kill));
+        assert!(ended_unkilled(&QuestGuide::default(), &world, &kill));
         let sailor = GuideTask {
             choices: Vec::new(),
             ..kill
         };
-        assert!(!ended_unkilled(&world, &sailor), "his kill counts");
+        assert!(
+            !ended_unkilled(&QuestGuide::default(), &world, &sailor),
+            "his kill counts"
+        );
     }
 
     #[test]
@@ -2170,6 +2181,7 @@ mod tests {
         let far = [FIGHT[0] - WALK_ON_M - 1.0, FIGHT[1]];
         let kill = TaskKind::Kill {
             enemy: "Corrupted".to_owned(),
+            bound: false,
         };
         let tasks = [
             task("door", TaskKind::Go, &[DOOR]),
@@ -2341,6 +2353,7 @@ mod tests {
         };
         let kill = |enemy: &str| TaskKind::Kill {
             enemy: enemy.to_owned(),
+            bound: false,
         };
         let guide = Arc::new(QuestGuide {
             objectives: vec![GuideObjective {

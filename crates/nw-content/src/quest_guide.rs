@@ -13,11 +13,11 @@
 //!   own parents, is left out; a task with no sub-task left is a leaf.
 //! - Each task's places, east and north, in this order: its `OverrideLocation`, its map marker,
 //!   the centres of the level's quest volumes of its `TP_TargetTag` or `POITag`, a spot of each
-//!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and the
-//!   vitals spawns of the mobs that count as the `KillEnemyType` of a kill
-//!   ([`KillTypes::spawn_counts`], the sim's rule; with `EnforceLocationRequirement`, only the
-//!   spawns in the territories of its `POITag`). At most
-//!   [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
+//!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and for a
+//!   kill with `EnforceLocationRequirement` the spawns of its enemy in the territories of its
+//!   `POITag`. At most [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
+//! - Every vitals spawn of the mobs that count as the `KillEnemyType` of any other kill, by that
+//!   type ([`KillTypes::spawn_counts`], the sim's rule).
 //! - Each NPC that gives, takes or talks in an objective and has a place in the level: its
 //!   `NPCData.GenericName` and the place of its first NPC record (else of a capital whose variant
 //!   is a `VariationData` row of that `NPCId`).
@@ -658,7 +658,9 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         .iter()
         .flat_map(|table| &table.rows)
         .map(|row| objective(row, None, &index, &places, &sources))
-        .filter(|objective| level.level == OPEN_WORLD_LEVEL || plays_in(objective, &places))
+        .filter(|objective| {
+            level.level == OPEN_WORLD_LEVEL || plays_in(objective, &places, &sources)
+        })
         .collect();
     let npcs = named_npcs(&objectives, &index, &places);
     let missions = if level.level == OPEN_WORLD_LEVEL {
@@ -722,6 +724,26 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
                     .map(|sheet| sheet.instrument.item.as_str()),
             ),
     );
+    let hunted = tasks()
+        .filter_map(|task| match &task.kind {
+            TaskKind::Kill {
+                enemy,
+                bound: false,
+            } => Some(enemy.as_str()),
+            _ => None,
+        })
+        .chain(
+            tasks()
+                .flat_map(|task| &task.sources)
+                .chain(items.iter().flat_map(|item| &item.sources))
+                .filter_map(|source| match source {
+                    GuideSource::Kill { enemy } | GuideSource::Skin { enemy, .. } => {
+                        Some(enemy.as_str())
+                    }
+                    _ => None,
+                }),
+        );
+    let spawns = sources.spawn_places(hunted);
     let chest_places: Vec<[f32; 2]> = tasks()
         .filter(|task| task.sources.contains(&GuideSource::Chest))
         .flat_map(|task| task.places.iter().copied())
@@ -753,6 +775,7 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         houses: houses(tables, &level.plots),
         missions,
         enemies: enemy_places(level),
+        spawns,
         landmarks: landmarks(tables, level),
         gates: level.gates.clone(),
         events: level.events.clone(),
@@ -836,16 +859,24 @@ fn songs<'a>(
 
 /// Whether a player does a part of `objective` in the level of `places`: a task has a place there,
 /// an NPC of it stands there, or it asks for a game mode.
-fn plays_in(objective: &GuideObjective, places: &LevelIndex<'_>) -> bool {
+fn plays_in(
+    objective: &GuideObjective,
+    places: &LevelIndex<'_>,
+    sources: &SourceIndex<'_>,
+) -> bool {
     objective
         .givers
         .iter()
         .chain(&objective.turn_in)
         .any(|npc| places.npc(npc).is_some())
-        || objective
-            .tasks
-            .iter()
-            .any(|task| !task.places.is_empty() || matches!(task.kind, TaskKind::Play))
+        || objective.tasks.iter().any(|task| match &task.kind {
+            TaskKind::Play => true,
+            TaskKind::Kill {
+                enemy,
+                bound: false,
+            } if sources.spawns(enemy) => true,
+            _ => !task.places.is_empty(),
+        })
 }
 
 /// The landmarks of `level` whose territory has an achievement for its discovery: the smallest
@@ -1136,7 +1167,7 @@ fn guide_task(
     places: &LevelIndex<'_>,
     joins: &SourceIndex<'_>,
 ) -> GuideTask {
-    let kind = task_kind(row, index, places, joins);
+    let mut kind = task_kind(row, index, places, joins);
     let mut found = Vec::new();
     if let Some(location) = filled(row.override_location.as_ref()).and_then(location_of) {
         found.push(flat(location));
@@ -1176,6 +1207,9 @@ fn guide_task(
         .unwrap_or_default()
         .then_some(tag_territories.as_slice())
         .filter(|territories| !territories.is_empty());
+    if let TaskKind::Kill { bound, .. } = &mut kind {
+        *bound = kill_territories.is_some();
+    }
     let territories = tag_territories.iter().copied().chain(territory_of(row));
     found.extend(
         territories
@@ -1183,7 +1217,7 @@ fn guide_task(
     );
     match &kind {
         TaskKind::Talk { npc, .. } => found.extend(places.npc(npc).map(flat)),
-        TaskKind::Kill { enemy } => found.extend(
+        TaskKind::Kill { enemy, .. } if let Some(wanted) = kill_territories => found.extend(
             places
                 .spawns
                 .iter()
@@ -1192,12 +1226,10 @@ fn guide_task(
                 })
                 .flat_map(|(_, spawns)| spawns.iter())
                 .filter(|spawn| {
-                    kill_territories.is_none_or(|wanted| {
-                        spawn
-                            .territories
-                            .iter()
-                            .any(|territory| wanted.contains(&u32::from(*territory)))
-                    })
+                    spawn
+                        .territories
+                        .iter()
+                        .any(|territory| wanted.contains(&u32::from(*territory)))
                 })
                 .map(|spawn| flat(spawn.place)),
         ),
@@ -1242,7 +1274,9 @@ fn task_sources(
                 .chest_drop_probability
                 .is_some_and(|percent| percent > 0),
         }),
-        TaskKind::Kill { enemy } if unplaced => joins.modes_with(enemy),
+        TaskKind::Kill { enemy, bound } if unplaced && (*bound || !joins.spawns(enemy)) => {
+            joins.modes_with(enemy)
+        }
         TaskKind::Event { event } => joins.of_event(event),
         TaskKind::Achievement { expression } => joins.of_achievement(expression),
         TaskKind::Cyclic { cyclic, .. } => joins.of_cyclic(cyclic),
@@ -1272,6 +1306,7 @@ fn task_kind(
     if let Some(enemy) = filled(row.kill_enemy_type.as_ref()).filter(|_| is(&KILL_TYPES)) {
         return TaskKind::Kill {
             enemy: enemy.to_owned(),
+            bound: false,
         };
     }
     if is(&TOPIC_TYPES) {
@@ -1847,7 +1882,8 @@ mod tests {
             kinds,
             [
                 &TaskKind::Kill {
-                    enemy: ENEMY.to_owned()
+                    enemy: ENEMY.to_owned(),
+                    bound: false,
                 },
                 &TaskKind::Talk {
                     npc: TALKER.to_owned(),
@@ -1903,22 +1939,21 @@ mod tests {
     fn each_task_has_the_places_its_data_gives_and_no_other() {
         let guide = guide();
         let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
-        let kill = &tasks[0].places;
-        assert_eq!(kill.len(), MAX_TASK_PLACES);
         assert_eq!(
-            kill[0],
-            [SHRINE_SPOT[0], SHRINE_SPOT[1]],
+            tasks[0].places,
+            [[SHRINE_SPOT[0], SHRINE_SPOT[1]]],
             "the first record of the territory"
         );
-        assert_eq!(
-            kill[1],
-            [SPAWNER_PLACE[0], SPAWNER_PLACE[1]],
-            "then a mob from a spawner of the enemy's category"
+        let kill: Vec<[f32; 2]> = guide.places_of(&tasks[0]).skip(1).collect();
+        assert_eq!(kill, guide.spawns_of(ENEMY));
+        assert!(kill.len() > MAX_TASK_PLACES, "every spawn of the enemy");
+        assert!(
+            kill.contains(&[SPAWNER_PLACE[0], SPAWNER_PLACE[1]]),
+            "with a mob from a spawner of the enemy's category"
         );
-        assert_eq!(
-            kill[2],
-            [0.0, 0.0],
-            "then the enemy's own spawns, in any case"
+        assert!(
+            kill.contains(&[0.0, 0.0]),
+            "with the enemy's own spawns, in any case"
         );
         assert_eq!(tasks[1].places, [[TALKER_PLACE[0], TALKER_PLACE[1]]]);
         assert_eq!(

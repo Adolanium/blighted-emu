@@ -28,7 +28,7 @@ use crate::interact_tags::{damageable_quest_tags, gatherable_tags};
 use crate::kill_types::{KillTypes, categories_of};
 use crate::loot::{LootContext, LootTables, MobLoot};
 use crate::quest_guide::{
-    GatherPoint, LevelObject, LevelRecords, MAX_TASK_PLACES, STORAGE_TAG, place_cell,
+    GatherPoint, LevelObject, LevelRecords, LevelSpawn, STORAGE_TAG, place_cell,
 };
 use crate::rewards::{EventGrants, Rewards};
 use crate::shop::ShopCatalog;
@@ -203,24 +203,38 @@ impl<'a> SourceIndex<'a> {
             .flatten()
     }
 
-    /// Where the enemies of kill type `enemy` spawn, each place once, at most
-    /// [`MAX_TASK_PLACES`].
-    fn spawn_places(&self, enemy: &str) -> Vec<[f32; 2]> {
-        let mut places: Vec<[f32; 2]> = Vec::new();
-        for spawn in &self.level.spawns {
-            if places.len() == MAX_TASK_PLACES {
-                break;
-            }
-            let place = [spawn.place[0], spawn.place[1]];
-            if !places.contains(&place)
-                && self
-                    .kill_types
-                    .spawn_counts(enemy, spawn.vitals, spawn.category)
-            {
-                places.push(place);
-            }
-        }
-        places
+    /// The spawns of the enemies of kill type `enemy`.
+    fn spawns_of(&self, enemy: &str) -> impl Iterator<Item = &LevelSpawn> {
+        self.level.spawns.iter().filter(move |spawn| {
+            self.kill_types
+                .spawn_counts(enemy, spawn.vitals, spawn.category)
+        })
+    }
+
+    /// Whether the level spawns an enemy of kill type `enemy`.
+    pub(crate) fn spawns(&self, enemy: &str) -> bool {
+        self.spawns_of(enemy).next().is_some()
+    }
+
+    /// Where the enemies of each of the kill types `enemies` spawn, each place once, by the
+    /// lowercase type.
+    pub(crate) fn spawn_places<'e>(
+        &self,
+        enemies: impl Iterator<Item = &'e str>,
+    ) -> BTreeMap<String, Vec<[f32; 2]>> {
+        let enemies: BTreeSet<String> = enemies.map(str::to_lowercase).collect();
+        enemies
+            .into_iter()
+            .filter_map(|enemy| {
+                let mut places: Vec<[f32; 2]> = self
+                    .spawns_of(&enemy)
+                    .map(|spawn| [spawn.place[0], spawn.place[1]])
+                    .collect();
+                places.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+                places.dedup();
+                (!places.is_empty()).then_some((enemy, places))
+            })
+            .collect()
     }
 
     /// The game modes whose levels spawn an enemy of kill type `enemy`, by id.
@@ -245,10 +259,8 @@ impl<'a> SourceIndex<'a> {
 
     /// The kill of `enemy`, when the level spawns one.
     fn kill_of(&self, enemy: &str) -> Option<GuideSource> {
-        let places = self.spawn_places(enemy);
-        (!places.is_empty()).then(|| GuideSource::Kill {
+        self.spawns(enemy).then(|| GuideSource::Kill {
             enemy: enemy.to_owned(),
-            places,
         })
     }
 
@@ -535,13 +547,10 @@ impl<'a> SourceIndex<'a> {
         sources.extend(
             remains
                 .into_iter()
-                .filter_map(|(_, gatherable)| {
-                    let places = self.spawn_places(&gatherable.id);
-                    (!places.is_empty()).then(|| GuideSource::Skin {
-                        enemy: gatherable.id.clone(),
-                        gatherable: gatherable.id.clone(),
-                        places,
-                    })
+                .filter(|(_, gatherable)| self.spawns(&gatherable.id))
+                .map(|(_, gatherable)| GuideSource::Skin {
+                    enemy: gatherable.id.clone(),
+                    gatherable: gatherable.id.clone(),
                 })
                 .take(MAX_SOURCES_OF_KIND),
         );
