@@ -203,6 +203,17 @@ impl<'a> SourceIndex<'a> {
             .flatten()
     }
 
+    /// The skinning of the enemies whose remains are `gatherable`, when it is one of skinning and
+    /// the level spawns them.
+    fn skin_of(&self, gatherable: &Gatherable) -> Option<GuideSource> {
+        (gatherable.tradeskill.as_deref() == Some(SKINNING) && self.spawns(&gatherable.id)).then(
+            || GuideSource::Skin {
+                enemy: gatherable.id.clone(),
+                gatherable: gatherable.id.clone(),
+            },
+        )
+    }
+
     /// The spawns of the enemies of kill type `enemy`.
     fn spawns_of(&self, enemy: &str) -> impl Iterator<Item = &LevelSpawn> {
         self.level.spawns.iter().filter(move |spawn| {
@@ -322,6 +333,8 @@ impl<'a> SourceIndex<'a> {
         let named = categories_of(cells.sources.unwrap_or_default());
         let mut sources: Vec<GuideSource> = Vec::new();
         for name in &named {
+            let remains = self.gatherables.get(lowercase_crc32(name));
+            sources.extend(remains.and_then(|remains| self.skin_of(remains)));
             if let Some(kill) = self.kill_of(name) {
                 sources.push(kill);
             }
@@ -547,11 +560,7 @@ impl<'a> SourceIndex<'a> {
         sources.extend(
             remains
                 .into_iter()
-                .filter(|(_, gatherable)| self.spawns(&gatherable.id))
-                .map(|(_, gatherable)| GuideSource::Skin {
-                    enemy: gatherable.id.clone(),
-                    gatherable: gatherable.id.clone(),
-                })
+                .filter_map(|(_, gatherable)| self.skin_of(gatherable))
                 .take(MAX_SOURCES_OF_KIND),
         );
         let recipe = self

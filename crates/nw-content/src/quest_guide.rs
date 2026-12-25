@@ -1844,6 +1844,44 @@ mod tests {
     }
 
     #[test]
+    fn an_item_of_remains_comes_from_skinning_before_the_kill() {
+        const HUNT: &str = "03_Hunt";
+        const HIDE: &str = "Hide";
+        let mut tables = tables();
+        tables.objectives.push(Table {
+            rows: vec![row(
+                json!({ "objective_id": HUNT, "task": HUNT, "type": "Side" }),
+            )],
+            ..tables.objectives[0].clone()
+        });
+        tables.objective_tasks.push(Table {
+            rows: vec![task(
+                HUNT,
+                "TaskGatherItems",
+                json!({ "item_name": HIDE, "item_drop_vc": ENEMY }),
+            )],
+            ..tables.objective_tasks[0].clone()
+        });
+        tables.gatherable_data = table(vec![row(
+            json!({ "gatherable_id": ENEMY, "tradeskill": "Skinning", "base_gather_time": 0.0,
+                    "max_respawn_rate": 0.0, "min_respawn_rate": 0.0 }),
+        )]);
+        let guide = from_tables(&tables, &level());
+        assert_eq!(
+            guide.objective(HUNT).expect("the hunt").tasks[0].sources,
+            [
+                GuideSource::Skin {
+                    enemy: ENEMY.to_owned(),
+                    gatherable: ENEMY.to_owned(),
+                },
+                GuideSource::Kill {
+                    enemy: ENEMY.to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn an_objective_has_its_cells_its_givers_and_its_leaf_tasks_in_tree_order() {
         let guide = guide();
         assert_eq!(guide.level, LEVEL);
