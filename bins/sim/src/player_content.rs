@@ -61,6 +61,7 @@ use nw_sim_core::{EquipLoad, Position};
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::camps::CampSlices;
 use nw_world::claim_plots::PlacedClaimPlot;
+use nw_world::cocoons::Cocoon;
 use nw_world::collision::QuestVolume;
 use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::dungeon_scripts::DungeonScripts;
@@ -84,6 +85,7 @@ use nw_messages::{AlcState, AssetId, BundleMember, MemberState, VitalsState};
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::charting::ChartRules;
 use crate::invite_rules::InviteRules;
+use crate::mob_ai::SpawnAi;
 use crate::objectives::{
     KillTypes, ObjectiveTree, TaskBook, TaskRow, counted_game_events, quest_drop_sources, task_rows,
 };
@@ -1132,6 +1134,15 @@ impl LoreNotes {
     }
 }
 
+/// A spider cocoon of the sim's level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LevelCocoon {
+    /// The cocoon and the listed spawn of its mob.
+    pub cocoon: Cocoon,
+    /// The design overrides of its mob, resolved.
+    pub mob_ai: Option<SpawnAi>,
+}
+
 /// The player content of one content bundle and mob prefab table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerContent {
@@ -1271,7 +1282,7 @@ pub struct PlayerContent {
     /// until the sim loads their file.
     pub encounter_objects: nw_content::town_props::TownProps,
     /// The spider cocoons of the sim's level; empty until the sim loads the held spawners.
-    pub cocoons: Vec<nw_world::cocoons::Cocoon>,
+    pub cocoons: Vec<LevelCocoon>,
     /// The dungeon entrances of the level that are network entities ([`entrance_entities`]);
     /// empty until the sim loads the entrance table.
     pub entrance_entities: Vec<EntranceEntity>,

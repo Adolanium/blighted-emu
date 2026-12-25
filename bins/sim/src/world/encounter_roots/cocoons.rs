@@ -25,11 +25,12 @@ use std::sync::Arc;
 use nw_content::gathering::InstancedObject;
 use nw_messages::RAW_ID_LEN;
 use nw_sim_core::Position;
-use nw_world::cocoons::{Cocoon, container_of, is_container};
+use nw_world::cocoons::{container_of, is_container};
 
 use super::super::SimWorld;
 use super::super::gates::seconds_ms;
 use super::{EncounterObjects, StartObject};
+use crate::player_content::LevelCocoon;
 
 /// What a container leaves in its looter's loot tracker: every player has loot of its own.
 const CONTAINER_LOOT: InstancedObject = InstancedObject {
@@ -100,13 +101,14 @@ impl SimWorld {
         }
         let mut runs = std::mem::take(&mut self.encounter_objects.cocoons);
         runs.resize(content.cocoons.len(), CocoonRun::default());
-        for (cocoon, run) in content.cocoons.iter().zip(&mut runs) {
-            self.tick_cocoon(cocoon, run, now_ms);
+        for (placed, run) in content.cocoons.iter().zip(&mut runs) {
+            self.tick_cocoon(placed, run, now_ms);
         }
         self.encounter_objects.cocoons = runs;
     }
 
-    fn tick_cocoon(&mut self, cocoon: &Cocoon, run: &mut CocoonRun, now_ms: u64) {
+    fn tick_cocoon(&mut self, placed: &LevelCocoon, run: &mut CocoonRun, now_ms: u64) {
+        let cocoon = &placed.cocoon;
         let [x, y, z] = cocoon.position;
         if !self.owns_position(Position { x, y, z }) {
             self.drop_cocoon(run);
@@ -126,7 +128,7 @@ impl SimWorld {
                     .is_some_and(|(_, broken_ms)| now_ms >= broken_ms.saturating_add(OPENS_MS));
                 if opens && !run.opened {
                     run.opened = true;
-                    run.content = self.open_cocoon(cocoon, now_ms);
+                    run.content = self.open_cocoon(placed, now_ms);
                 }
             }
             Some(_) => {
@@ -145,14 +147,15 @@ impl SimWorld {
         }
     }
 
-    /// The content of broken cocoon `cocoon` comes out at `now_ms`; `None` without its rows.
-    fn open_cocoon(&mut self, cocoon: &Cocoon, now_ms: u64) -> Option<Content> {
+    /// The content of broken cocoon `placed` comes out at `now_ms`; `None` without its rows.
+    fn open_cocoon(&mut self, placed: &LevelCocoon, now_ms: u64) -> Option<Content> {
+        let cocoon = &placed.cocoon;
         let content = if self
             .dice
             .chance(f64::from(cocoon.mob_percent) / CERTAIN_PERCENT)
         {
             self.mobs
-                .spawn_gm(cocoon.mob.clone(), Some(cocoon.ai.clone()), None)
+                .spawn_gm(cocoon.mob.clone(), placed.mob_ai.clone(), None)
                 .map(|entity| Content::Mob {
                     entity,
                     goes_ms: now_ms.saturating_add(MOB_STAYS_MS),
@@ -196,9 +199,9 @@ mod tests {
 
     use nw_content::town_props::TownProps;
     use nw_messages::{BundleMember, MemberState};
-    use nw_world::cocoons::{SMALL_COCOON, SMALL_CONTAINER};
+    use nw_world::cocoons::{Cocoon, SMALL_COCOON, SMALL_CONTAINER};
     use nw_world::level_script::SpawnerKind;
-    use nw_world::records::{SpawnAi, SpawnerRespawn};
+    use nw_world::records::SpawnerRespawn;
     use nw_world::refresh_zones::ZoneUse;
 
     use super::super::super::slots::Slot;
@@ -278,15 +281,18 @@ mod tests {
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         world.encounter_objects = EncounterObjects::build(&object_table());
         let mut content = (*world.content).clone();
-        content.cocoons = vec![Cocoon {
-            slice: SMALL_COCOON.to_owned(),
-            position: AT,
-            turn: TURN,
-            content_turn: CONTENT_TURN,
-            respawn_s: RESPAWN_S,
-            mob: test_spawn(AT[0]),
-            ai: SpawnAi::default(),
-            mob_percent,
+        content.cocoons = vec![LevelCocoon {
+            cocoon: Cocoon {
+                slice: SMALL_COCOON.to_owned(),
+                position: AT,
+                turn: TURN,
+                content_turn: CONTENT_TURN,
+                respawn_s: RESPAWN_S,
+                mob: test_spawn(AT[0]),
+                mob_percent,
+                ..Cocoon::default()
+            },
+            mob_ai: None,
         }];
         world.content = Arc::new(content);
         tick(&mut world, NOW);
@@ -415,7 +421,7 @@ mod tests {
         const MOB_RESPAWN_MS: u64 = 360_000;
         let mut world = cocoon_world(ALWAYS);
         let mut player_content = (*world.content).clone();
-        player_content.cocoons[0].mob.respawn = Some(SpawnerRespawn {
+        player_content.cocoons[0].cocoon.mob.respawn = Some(SpawnerRespawn {
             kind: SpawnerKind::Point,
             range_s: [MOB_RESPAWN_S; 2],
             zone_use: ZoneUse::Refresh,

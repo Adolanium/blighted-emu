@@ -944,65 +944,71 @@ pub struct SpawnAi {
 /// radius is the sim's, the wander pause and the attack bands are node literals (the boar's
 /// `LimitFidgetAndWander` 2-7 s, its 3 m and 7 m bands). They are left out with a warning.
 pub fn resolve_ai(world: &WorldFile, ai: &MobAi) -> Arc<[Option<SpawnAi>]> {
-    let names = &ai.names;
     world
         .vitals_ai
         .iter()
-        .map(|spawn| {
-            if spawn.profile.is_none() && spawn.path.is_none() {
-                return None;
-            }
-            let id = spawn.profile.as_deref().unwrap_or_default();
-            let profile = spawn
-                .profile
-                .as_ref()
-                .and_then(|id| world.ai_profiles.get(id))
-                .cloned()
-                .unwrap_or_default();
-            warn_unmapped(id, &profile);
-            let route = spawn
-                .path
-                .as_ref()
-                .and_then(|id| world.paths.get(id))
-                .map(|path| Arc::new(route_of(path, ai)));
-            let mut facts = Vec::new();
-            let mut set = |key: Option<KeyId>, value: Value| {
-                if let Some(key) = key {
-                    facts.push((key, value));
-                }
-            };
-            match profile.behaviour {
-                AiBehaviour::Wander | AiBehaviour::Patrol => {}
-                AiBehaviour::Guard => set(names.enable_wander, Value::Bool(false)),
-                AiBehaviour::Idle => {
-                    set(names.enable_wander, Value::Bool(false));
-                    set(names.is_passive, Value::Bool(true));
-                }
-            }
-            if let Some(leash) = profile.leash_radius_m {
-                set(names.ambient_leash, Value::Float(leash));
-                set(names.combat_leash, Value::Float(leash));
-            }
-            if let Some(wander) = profile.wander_radius_m {
-                set(names.wander_max, Value::Float(wander));
-            }
-            Some(SpawnAi {
-                facts,
-                // A cooldown of seconds.
-                #[allow(clippy::cast_precision_loss, reason = "a cooldown of seconds")]
-                attack_cooldown_s: profile
-                    .attack_interval_ms
-                    .map(|ms| ms as f64 / MS_PER_S_F64),
-                run_speed_mps: profile.speed_mps,
-                sight_m: profile.sight_m,
-                route: route.filter(|_| {
-                    matches!(profile.behaviour, AiBehaviour::Patrol | AiBehaviour::Wander)
-                }),
-                respawn_ms: profile.respawn_ms,
-                guard_objective: None,
-            })
-        })
+        .map(|spawn| resolve_spawn_ai(world, spawn, ai))
         .collect()
+}
+
+/// The overrides of one spawn of `world` with the design AI `spawn` ([`resolve_ai`]).
+pub fn resolve_spawn_ai(
+    world: &WorldFile,
+    spawn: &nw_world::records::SpawnAi,
+    ai: &MobAi,
+) -> Option<SpawnAi> {
+    let names = &ai.names;
+    if spawn.profile.is_none() && spawn.path.is_none() {
+        return None;
+    }
+    let id = spawn.profile.as_deref().unwrap_or_default();
+    let profile = spawn
+        .profile
+        .as_ref()
+        .and_then(|id| world.ai_profiles.get(id))
+        .cloned()
+        .unwrap_or_default();
+    warn_unmapped(id, &profile);
+    let route = spawn
+        .path
+        .as_ref()
+        .and_then(|id| world.paths.get(id))
+        .map(|path| Arc::new(route_of(path, ai)));
+    let mut facts = Vec::new();
+    let mut set = |key: Option<KeyId>, value: Value| {
+        if let Some(key) = key {
+            facts.push((key, value));
+        }
+    };
+    match profile.behaviour {
+        AiBehaviour::Wander | AiBehaviour::Patrol => {}
+        AiBehaviour::Guard => set(names.enable_wander, Value::Bool(false)),
+        AiBehaviour::Idle => {
+            set(names.enable_wander, Value::Bool(false));
+            set(names.is_passive, Value::Bool(true));
+        }
+    }
+    if let Some(leash) = profile.leash_radius_m {
+        set(names.ambient_leash, Value::Float(leash));
+        set(names.combat_leash, Value::Float(leash));
+    }
+    if let Some(wander) = profile.wander_radius_m {
+        set(names.wander_max, Value::Float(wander));
+    }
+    Some(SpawnAi {
+        facts,
+        // A cooldown of seconds.
+        #[allow(clippy::cast_precision_loss, reason = "a cooldown of seconds")]
+        attack_cooldown_s: profile
+            .attack_interval_ms
+            .map(|ms| ms as f64 / MS_PER_S_F64),
+        run_speed_mps: profile.speed_mps,
+        sight_m: profile.sight_m,
+        route: route
+            .filter(|_| matches!(profile.behaviour, AiBehaviour::Patrol | AiBehaviour::Wander)),
+        respawn_ms: profile.respawn_ms,
+        guard_objective: None,
+    })
 }
 
 fn warn_unmapped(id: &str, profile: &AiProfile) {

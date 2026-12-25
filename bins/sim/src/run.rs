@@ -57,9 +57,9 @@ use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::combat::{CombatSettings, ScriptSpawn};
 use crate::config::{SimConfig, SimConfigError, SimRole, load_sim_config};
 use crate::gameplay::{GameplayError, load_key_stack, load_shop};
-use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
+use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai, resolve_spawn_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
-use crate::player_content::{MobLooks, PlayerContent};
+use crate::player_content::{LevelCocoon, MobLooks, PlayerContent};
 use crate::player_scripts::{PlayerScripts, ScriptSource};
 use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
@@ -558,14 +558,21 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         &content.mob_looks,
     );
     if let Some(encounters) = &random_encounters {
-        content.cocoons = cocoons_of(encounters, &world_file);
-        let dropped = cocoon_spawns(&content.cocoons, &world_file.vitals);
+        let cocoons = cocoons_of(encounters, &world_file);
+        let dropped = cocoon_spawns(&cocoons, &world_file.vitals);
         tracing::info!(
-            cocoons = content.cocoons.len(),
+            cocoons = cocoons.len(),
             dropped_spawns = dropped.len(),
             "spider cocoons: objects that players break, not mobs"
         );
         spawn_looks.drop_spawns(dropped);
+        content.cocoons = cocoons
+            .into_iter()
+            .map(|cocoon| LevelCocoon {
+                mob_ai: resolve_spawn_ai(&world_file, &cocoon.ai, &mob_ai),
+                cocoon,
+            })
+            .collect();
     }
     content.spawn_looks = Arc::new(spawn_looks);
     content.spawn_buckets = Arc::new(level_spawn_buckets(&layout, &world_file));

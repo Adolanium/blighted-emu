@@ -67,7 +67,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
-use crate::records::{Capital, Position, SpawnAi, SpawnerRespawn, VitalsSpawn, WorldFile};
+use crate::records::{Position, SpawnAi, SpawnerRespawn, VitalsSpawn, WorldFile};
 use crate::refresh_zones::set_refresh_zones;
 use crate::time_of_day::{TimeOfDay, TimedPoint};
 
@@ -468,7 +468,7 @@ impl EncounterSpawns {
 
     /// The indexes of the vitals spawns that go when only the spawns `kept` stand: all held ones
     /// but those.
-    pub fn dropped_but(&self, kept: &HashSet<usize>) -> impl Iterator<Item = usize> {
+    pub fn dropped_but<'a>(&'a self, kept: &'a HashSet<usize>) -> impl Iterator<Item = usize> {
         self.held.difference(kept).copied()
     }
 }
@@ -573,6 +573,7 @@ pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> Ha
 mod tests {
     use super::*;
     use crate::level_script::SpawnerKind;
+    use crate::records::Capital;
     use crate::refresh_zones::{RefreshZone, ZoneShape, ZoneUse};
 
     const LEVEL: &str = "newworld_vitaeeterna";
@@ -633,6 +634,7 @@ mod tests {
                         mobs: vec![mob(SHAMAN, FIRST)],
                     },
                 ],
+                live_count: 1,
                 listed: Vec::new(),
             }],
             held: vec![HeldSpawner {
