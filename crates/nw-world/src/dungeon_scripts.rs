@@ -564,6 +564,32 @@ impl LevelDifficulty {
     }
 }
 
+/// One choice of an area spawner: an encounter of its alias at one of its locations. The spawner
+/// ([`Encounter::spawner`]) keeps `m_liveCount` of its choices, each at a location of its own, and
+/// a choice stands only while a player is near its location.
+///
+/// Observed (data, build 25810808): the two Weaver's Fen groups
+/// (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen`, live counts 4 and 1) and the 14 hunts of
+/// First Light (`alias_randomencounter_darknesshunt_09fl`, `alias_randomencounter_09fl_hunt_the_hunter`,
+/// live count 1). Observed (retail captures): each of their encounters stood on a location to the
+/// centimetre, 5.0 s before the end of its 5 s `Wave_00 - Setup` (`20261202-153729-574`, the
+/// lightning mammoth at 9408.82 1646.36, 1369.494 s and 1374.478 s): it starts as it comes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AreaChoice {
+    /// The area spawner (`<master slice path>#<entity id>`).
+    pub spawner: String,
+    /// The index of its location in `m_locations`.
+    pub location: usize,
+    /// The share of the location in the pick ([`crate::level_script::POINT_LOCATION_TYPE`]).
+    pub location_share: f32,
+    /// The weight of the encounter in the alias (`Percent`).
+    pub percent: u32,
+    /// How near a player must be to the location, metres.
+    pub radius_m: f32,
+    /// The seconds it stays with no player that near.
+    pub empty_s: u32,
+}
+
 /// One encounter of a level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Encounter {
@@ -605,6 +631,10 @@ pub struct Encounter {
     /// four breach slices at one of seven points, `m_liveCount` 1).
     #[serde(default)]
     pub spawn_group: Option<String>,
+    /// Its part of an area spawner that stands encounters only near players; `None` for another
+    /// encounter, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_choice: Option<AreaChoice>,
     /// Its difficulty (from 1): its spawns of a slice per difficulty spawn that difficulty's
     /// slice, and its success fires that difficulty's reward; `None` for an encounter of one
     /// difficulty.
@@ -636,6 +666,12 @@ pub struct Encounter {
     /// schedule (`WorldBoss_SpawnGroup_BRIGHTWOOD_Admiral2` `Admiral2`).
     #[serde(default)]
     pub schedule: Option<crate::level_script::ScheduleConstraint>,
+    /// The time of day its spawner spawns in (the spawner's time of day constraint); `None` when
+    /// it spawns at any time, or in an older table. Observed (data, build 25810808):
+    /// `WorldEvent_Stinky_Spawner` and `WorldEvent_Stinky_Spawner_Night` spawn one slice, the one
+    /// by day and the other by night.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<crate::time_of_day::TimeOfDay>,
     /// Its key arena part; `None` for another encounter, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arena: Option<Arena>,

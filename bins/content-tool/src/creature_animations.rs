@@ -28,6 +28,7 @@ use nw_formats::skeleton::Skeleton;
 
 use crate::ai_data::{ClipLengths, base_clip_names, fragment_length};
 use crate::collision::types::{QUERY_SHAPE_CAPSULE, QUERY_SHAPE_SPHERE};
+use crate::creature_reactions::ReactionTables;
 use crate::error::ToolError;
 use crate::source::GameSource;
 use nw_formats::azcs::{decode_azcs, is_azcs};
@@ -122,6 +123,18 @@ const SCOPE_TICKS_PER_SECOND: f64 = 30.0;
 const HIT_STUN_CLIP: &str = "HitStun";
 /// Microseconds per second.
 const US_PER_SECOND: f64 = 1_000_000.0;
+/// Microseconds per millisecond.
+const US_PER_MS: u32 = 1_000;
+/// The procedural clip that turns a creature's grit on, its parameter and the value that does.
+const GRIT_CLIP: &str = "ActivateGrit";
+const GRIT_ON_ENTER: &str = "OptionOnEnter";
+const GRIT_ACTIVATE: &str = "ActivateGritOptions::Activate";
+/// The `GritComponent` field (client reflection `FUN_1468e90f0`) that makes its grit value its
+/// stamina.
+const GRIT_USES_STAMINA: &str = "m_useStaminaAsValue";
+/// The `ReactionTrackingComponent` field that says how long after a reaction its count falls to 0
+/// (Observed: 2.0 s in 467 of 1,011 character slices with it, 1.0 in 191, 3.0 in 189, 10.0 in 129).
+const EXIT_REACTION_DELAY: &str = "m_exitReactionDelaySeconds";
 
 /// A failure of the creature animation build.
 #[derive(Debug, thiserror::Error)]
@@ -355,6 +368,10 @@ pub struct SliceMannequin {
     pub character: Option<String>,
     /// Its hit volume components ([`slice_hit_volumes`]).
     pub hit_volumes: Vec<SliceHitVolume>,
+    /// Its grit value is its stamina ([`GRIT_USES_STAMINA`]).
+    pub grit_uses_stamina: bool,
+    /// Its [`EXIT_REACTION_DELAY`], ms; `None` without a `ReactionTrackingComponent`.
+    pub exit_reaction_delay_ms: Option<u32>,
 }
 
 /// One hit volume component of a creature slice: a capsule (a sphere has no core) on a bone.
@@ -441,6 +458,14 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         skin_gatherable: skin_gatherable(&all),
         character: shown_character(&all),
         hit_volumes: slice_hit_volumes(&all, HIT_VOLUME_FILTER),
+        grit_uses_stamina: all
+            .iter()
+            .find(|element| element.name_crc == Some(lowercase_crc32(GRIT_USES_STAMINA)))
+            .is_some_and(|element| element.as_bool().unwrap_or_default()),
+        exit_reaction_delay_ms: all
+            .iter()
+            .find(|element| element.name_crc == Some(lowercase_crc32(EXIT_REACTION_DELAY)))
+            .and_then(|element| Some(micros(f64::from(element.as_f32().ok()?))? / US_PER_MS)),
     })
 }
 
@@ -787,6 +812,24 @@ fn reaction_paces(
             length_us: micros(f64::from(length_s))?,
             hit_stun_us: micros(clip.start_s)?,
         })
+    })
+}
+
+/// When the grit is on in each option of each fragment of `fragments` in `database` for `tags`,
+/// ms after the option starts ([`CreatureRow::grit_windows`]): its first [`GRIT_CLIP`] that turns
+/// it on, to that clip's end; a fragment without such an option is left out.
+fn grit_windows(
+    database: &AnimDatabase,
+    fragments: &[String],
+    tags: &[String],
+) -> BTreeMap<String, Vec<Option<[u32; 2]>>> {
+    let millis = |seconds: f64| Some(micros(seconds)? / US_PER_MS);
+    option_values(database, fragments, tags, |option| {
+        let clip = option.clips.iter().find(|clip| {
+            clip.kind == GRIT_CLIP && clip.param(GRIT_ON_ENTER) == Some(GRIT_ACTIVATE)
+        })?;
+        let until_ms = clip.end_s.map_or(Some(u32::MAX), millis)?;
+        Some([millis(clip.start_s)?, until_ms])
     })
 }
 
@@ -1181,6 +1224,7 @@ pub fn build_rows(
     let clip_names = base_clip_names(files.databases.values());
     let lengths = ClipLengths::read(source, game_dir, &clip_names)?;
     let skeletons = character_skeletons(source, files.mannequins.values())?;
+    let reaction_tables = ReactionTables::read(source, &files.action_lists)?;
     let spawned = SpawnerSlices::read(source)?.by_vitals();
     let mut rows = Vec::new();
     for asset in &assets {
@@ -1228,6 +1272,16 @@ pub fn build_rows(
                 reaction_paces(database, &controller.fragments, &default_tags, &lengths)
             })
             .unwrap_or_default();
+        // Retail: 25 of 36 hits in the grit clip of a creature whose grit is its stamina reeled it.
+        let grit_windows = database
+            .filter(|_| !mannequin.grit_uses_stamina)
+            .map(|database| grit_windows(database, &controller.fragments, &default_tags))
+            .unwrap_or_default();
+        let reactions = reaction_tables.of_lists(
+            files.lists(mannequin),
+            &default_tags,
+            mannequin.exit_reaction_delay_ms,
+        );
         rows.push(CreatureRow {
             asset: name,
             slice: slice.clone(),
@@ -1241,6 +1295,8 @@ pub fn build_rows(
             default_tags,
             fragment_ticks,
             reaction_paces,
+            grit_windows,
+            reactions,
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,
@@ -1449,6 +1505,11 @@ mod tests {
                 item,
                 collider("HitVolume", 0.1, HIT_VOLUME_AHEAD_M),
                 collider("AICharacterCollider_Predator", 0.6, BODY_AHEAD_M),
+                Element::with_value(lowercase_crc32(GRIT_USES_STAMINA), vec![1]),
+                Element::with_value(
+                    lowercase_crc32(EXIT_REACTION_DELAY),
+                    2.0_f32.to_be_bytes().to_vec(),
+                ),
                 asset_reference(lowercase_crc32(ASSET_PATH_FIELD), BOAR_CHARACTER),
                 text(ENTITY_NAME_FIELD, GATHERABLE_STATES_ENTITY),
                 gatherable_remains(),
@@ -1847,6 +1908,8 @@ mod tests {
             Some([0, 300]),
             "the body's own offset"
         );
+        assert!(mannequin.grit_uses_stamina);
+        assert_eq!(mannequin.exit_reaction_delay_ms, Some(2_000));
         assert_eq!(
             mannequin.animation_database.as_deref(),
             Some("animations/mannequin/adb/npc_boar_anims.adb")
@@ -1935,6 +1998,32 @@ mod tests {
         assert_eq!(
             paces,
             BTreeMap::from([("r_R2_F".to_owned(), vec![Some(pace)])])
+        );
+    }
+
+    /// `npc_broken_anims.adb` (build 25810808), cut: an `ActivateGrit` clip from 0 to 1 s, and one
+    /// that never ends (the layer's last clip).
+    #[test]
+    fn a_grit_clip_gives_the_window_of_its_option() {
+        let parsed = parsed_database(
+            r#"<AnimDB><FragmentList>
+ <Attack_Pound><Fragment Tags=""><ProcLayer><Blend ExitTime="0"/>
+  <Procedural type="ActivateGrit"><ProceduralParams><OptionOnEnter value="ActivateGritOptions::Activate"/></ProceduralParams></Procedural>
+  <Blend ExitTime="1"/><Procedural type=""/></ProcLayer></Fragment></Attack_Pound>
+ <Attack_Charge><Fragment Tags=""><ProcLayer><Blend ExitTime="0.5"/>
+  <Procedural type="ActivateGrit"><ProceduralParams><OptionOnEnter value="ActivateGritOptions::Activate"/></ProceduralParams></Procedural></ProcLayer></Fragment></Attack_Charge>
+ <Attack_Quick><Fragment Tags=""><ProcLayer><Blend ExitTime="0"/>
+  <Procedural type="ActivateGrit"><ProceduralParams><OptionOnEnter value="ActivateGritOptions::NoEffect"/></ProceduralParams></Procedural></ProcLayer></Fragment></Attack_Quick>
+</FragmentList></AnimDB>"#,
+        )
+        .expect("database");
+        let fragments = ["Attack_Pound", "Attack_Charge", "Attack_Quick"].map(str::to_owned);
+        assert_eq!(
+            grit_windows(&parsed, &fragments, &[]),
+            BTreeMap::from([
+                ("Attack_Pound".to_owned(), vec![Some([0, 1_000])]),
+                ("Attack_Charge".to_owned(), vec![Some([500, u32::MAX])]),
+            ])
         );
     }
 

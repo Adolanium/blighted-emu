@@ -833,11 +833,13 @@ impl SimWorld {
             .flatten();
         let started: Result<u8, ()> = match (mob, point) {
             (None, _) if let Some(object) = object => {
-                // One player gathers a start object at a time.
-                if self
-                    .open_gathers
-                    .iter()
-                    .any(|open| open.object == Some(object))
+                // One player gathers a start object at a time, but one with loot of its own for
+                // every player.
+                if self.encounter_objects.instanced_place(object).is_none()
+                    && self
+                        .open_gathers
+                        .iter()
+                        .any(|open| open.object == Some(object))
                 {
                     tracing::debug!(player = number, object, "start object gathered by another");
                     Err(())
@@ -1862,13 +1864,16 @@ impl SimWorld {
 
     /// The lock that `gather` leaves on its instanced object for its gatherer
     /// ([`Self::instanced_lock`], at the node's point: Inferred, retail's entry lies within 2 m
-    /// of the well's capital); `None` for a gather of a shared object, a corpse, water or an
-    /// encounter's object.
+    /// of the well's capital); `None` for a gather of a shared object, a corpse, water or a start
+    /// object that is not instanced.
     fn lock_of(&mut self, gather: &OpenGather) -> Option<GatherLock> {
-        if !gather.instanced || gather.mob.is_some() || gather.water || gather.object.is_some() {
+        if !gather.instanced || gather.mob.is_some() || gather.water {
             return None;
         }
-        let at = self.nodes.position_of(&gather.request.target)?;
+        let at = match gather.object {
+            Some(object) => self.encounter_objects.instanced_place(object),
+            None => self.nodes.position_of(&gather.request.target),
+        }?;
         let object = self
             .instanced_object(&gather.request, Some(at))
             .or_else(|| {
@@ -1896,14 +1901,17 @@ impl SimWorld {
         node_at: Option<Position>,
     ) -> Option<nw_content::gathering::InstancedObject> {
         let gathers = &self.content.instanced_gathers;
-        gathers.of(request.target_entity).or_else(|| {
-            node_at.and_then(|at| {
-                gathers.at(
-                    [at.x, at.y, at.z],
-                    crate::player_content::CAPITAL_ON_POINT_M,
-                )
+        gathers
+            .of(request.target_entity)
+            .or_else(|| self.encounter_objects.instanced_loot(&request.target))
+            .or_else(|| {
+                node_at.and_then(|at| {
+                    gathers.at(
+                        [at.x, at.y, at.z],
+                        crate::player_content::CAPITAL_ON_POINT_M,
+                    )
+                })
             })
-        })
     }
 
     /// The lock that a gather of instanced object `object` (its slice's values) of gatherable

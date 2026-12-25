@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 
-use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations, ReactionPace};
+use nw_content::creature_animations::{
+    CreatureAnimation, CreatureAnimations, REACTION_POWER_LEVELS, ReactionGate, ReactionPace,
+};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::{
     AlcStamp, FRAG_TAGS_LEN, InputPosition, LayerEntry, MobAnimation, MobStep, OWN_SPEED,
@@ -27,6 +29,7 @@ use nw_messages::{
 pub(super) use nw_sim_core::yaw_toward;
 use nw_sim_core::{Position, yaw_gap};
 
+use super::mob_reaction::{KNOCKDOWN_LEVEL, MobHit, ReactionPush};
 use crate::mobs::MoveFragment;
 
 /// The number a fresh mob's spawn card carries: none (retail: all 119 fresh spawn cards of
@@ -75,37 +78,11 @@ const US_PER_MS_F64: f64 = 1_000.0;
 /// `r_R1` entries that no stun of the player table explains; Inferred to be the cap for a stun
 /// that ends before or just after the `HitStun` clip.
 const MAX_REACTION_SPEED: f64 = 3.0;
-/// After the reaction that starts the limiter ([`limiter_chain_count`]), hits do not make a mob
-/// reel until this long after the last hit (retail `ReactionLimiter_Active`, off 2.0-2.08 s
-/// after the last hit; section 0.4; `AI_Reaction_Limiter` `BaseDuration` 2,
-/// `RefreshDuration` 1 in `javelindata_statuseffects_ai`).
+/// How long the reaction limiter lasts after the end of the reaction that started it, and after
+/// each later hit that starts no reaction (`AI_Reaction_Limiter`: `BaseDuration` 2,
+/// `RefreshDuration` 1 in `javelindata_statuseffects_ai`; the `Reaction` action gives it as the
+/// action ends).
 const REACTION_LIMIT_MS: u64 = 2_000;
-/// The `CreatureType`s whose reaction with `Chained_Reaction_Count` of
-/// [`SOLO_LIMITER_CHAIN_COUNT`] or more starts the limiter for any hit (the `Reaction` action of
-/// the creature reaction action lists, such as `predator/cage/boar/boar_reaction.actionlist`).
-const SOLO_CREATURE_TYPES: [&str; 4] = ["Solo", "Solo-", "Solo_StarterBeach", "Solo-_StarterBeach"];
-/// Observed (the same action lists): a reaction of a solo creature starts the limiter once
-/// three reactions came before it in the chain. Retail plain boars (`Boar` and its level rows
-/// are `Solo` or `Solo-`): 32 hit chains in the open world ledgers reeled 1, 2, 3, 4, 5 and 6
-/// times before the first hit that made them reel no more (and found them not swinging): 1, 3,
-/// 9, 4, 14 and 1 chains, median 4.
-const SOLO_LIMITER_CHAIN_COUNT: u8 = 3;
-/// The limiter count of the other creatures: their second reaction starts it (the action lists'
-/// count of 1 for `DungeonMiniBoss`, `Dungeon+`, `Elite+`, `EliteMiniBoss` and
-/// `CatacombsMiniBoss`; for the others, such as `Solo+` and named mobs, the lists start it at a
-/// count of 3 for heavy attacks only, and light attacks start no full reaction: Unknown here,
-/// they keep this count).
-const OTHER_LIMITER_CHAIN_COUNT: u8 = 1;
-
-/// The `Chained_Reaction_Count` at which a reaction of a mob of vitals `CreatureType`
-/// `creature_type` starts the reaction limiter.
-pub(super) fn limiter_chain_count(creature_type: Option<&str>) -> u8 {
-    if creature_type.is_some_and(|kind| SOLO_CREATURE_TYPES.contains(&kind)) {
-        SOLO_LIMITER_CHAIN_COUNT
-    } else {
-        OTHER_LIMITER_CHAIN_COUNT
-    }
-}
 /// A mob that moved within this many ms is moving: the brain does not move a mob every tick.
 const MOVE_HOLD_MS: u64 = IDLE_STATE_MS;
 /// A smaller move is no move.
@@ -139,6 +116,24 @@ const SIDE_ENDS: [(HitSide, &str); 3] = [
     (HitSide::Left, "_L"),
     (HitSide::Right, "_R"),
 ];
+/// The action of a full-body reaction, the fragment of each power level by the base table
+/// (`baseai_reactiontableharness.actionlist`), and the one every creature that reels has but the
+/// shade. A content table with the creature's own reaction table goes before them.
+const REACTION_ACTION: &str = "Reaction";
+const REACTION_LEVELS: usize = REACTION_POWER_LEVELS as usize;
+const LEVEL_FRAGMENTS: [&str; REACTION_LEVELS] = [
+    "r_R1_F",
+    "r_R1_F",
+    "r_R2_F",
+    "r_R3_F",
+    "r_R4_F",
+    "r_R4_F_Overhead",
+];
+const PLAIN_REACTION_FRAGMENT: &str = "r_R2_F";
+/// The names of the heavy reactions and of the ones that lay a mob on the ground.
+const HEAVY_FRAGMENT: &str = "r_R3";
+const KNOCKDOWN_FRAGMENT: &str = "r_R4";
+const PERMILLE: f32 = 1_000.0;
 /// The sides a hit comes from.
 const HIT_SIDES: usize = 4;
 const SIDES: [HitSide; HIT_SIDES] = [HitSide::Front, HitSide::Back, HitSide::Left, HitSide::Right];
@@ -183,12 +178,14 @@ struct SideReactions {
     /// The pace of each side's fragment, front, back, left and right
     /// ([`CreatureAnimation::reaction_pace`]).
     paces: [Option<ReactionPace>; HIT_SIDES],
+    /// How long each plays when it does not follow the hit's stun, in the same order.
+    lengths_ms: [u64; HIT_SIDES],
 }
 
 impl SideReactions {
     /// The reactions of `front` in `creature`: the fragments of its name with the other side
-    /// ends, played by its action.
-    fn of(front: FragmentEntry, creature: &CreatureAnimation) -> Self {
+    /// ends, played by its action; `reaction_ms` as [`RetailCreature::reaction_ms`].
+    fn of(front: FragmentEntry, creature: &CreatureAnimation, reaction_ms: (u64, u64)) -> Self {
         let name = usize::from(front.fragment)
             .checked_sub(1)
             .and_then(|index| creature.fragments().get(index))
@@ -204,14 +201,28 @@ impl SideReactions {
             left: side(HitSide::Left).unwrap_or(front),
             right: side(HitSide::Right).unwrap_or(front),
             paces: [None; HIT_SIDES],
+            lengths_ms: [reaction_ms.0; HIT_SIDES],
         };
-        let pace = |entry: FragmentEntry| {
-            let name = creature
-                .fragments()
-                .get(usize::from(entry.fragment).checked_sub(1)?)?;
-            creature.reaction_pace(name, entry.tail)
+        let name = |entry: FragmentEntry| {
+            let index = usize::from(entry.fragment).checked_sub(1)?;
+            creature.fragments().get(index)
         };
-        reactions.paces = SIDES.map(|side| pace(reactions.of_side(side)));
+        let sides = SIDES.map(|side| reactions.of_side(side));
+        reactions.paces = sides.map(|entry| creature.reaction_pace(name(entry)?, entry.tail));
+        reactions.lengths_ms = sides.map(|entry| {
+            let name = name(entry).map_or("", String::as_str);
+            if name.starts_with(KNOCKDOWN_FRAGMENT) {
+                creature
+                    .fragment_ticks(name, entry.tail)
+                    .map_or(reaction_ms.1, |ticks| {
+                        u64::from(ticks) * MS_PER_SECOND / TICKS_PER_SECOND
+                    })
+            } else if name.starts_with(HEAVY_FRAGMENT) {
+                reaction_ms.1
+            } else {
+                reaction_ms.0
+            }
+        });
         reactions
     }
 
@@ -224,9 +235,123 @@ impl SideReactions {
         }
     }
 
-    fn pace_of_side(&self, side: HitSide) -> Option<ReactionPace> {
-        let index = SIDES.iter().position(|known| *known == side)?;
-        self.paces[index]
+    /// The pace and the own length of the fragment of `side`.
+    fn timing_of_side(&self, side: HitSide) -> (Option<ReactionPace>, u64) {
+        SIDES
+            .iter()
+            .zip(self.paces.iter().zip(&self.lengths_ms))
+            .find(|(known, _)| **known == side)
+            .map_or((None, self.lengths_ms[0]), |(_, (pace, length_ms))| {
+                (*pace, *length_ms)
+            })
+    }
+}
+
+/// One full-body reaction of a mob: the power level of the hit (at most
+/// [`REACTION_POWER_LEVELS`] - 1), its side, and whether a block met it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reaction {
+    power_level: u8,
+    side: HitSide,
+    blocked: bool,
+}
+
+/// The full-body reactions of one creature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CreatureReels {
+    gate: ReactionGate,
+    /// How long after a reaction ends its chain ends (`m_exitReactionDelaySeconds`).
+    chain_ms: u64,
+    /// The share of a hit's push its body takes, thousandths, for each power level; the second
+    /// for a promoted elite.
+    push_permille: [u32; REACTION_LEVELS],
+    elite_push_permille: [u32; REACTION_LEVELS],
+    /// The reactions of each power level to a plain and to a blocked hit; `None` for a level
+    /// without one.
+    plain: [Option<SideReactions>; REACTION_LEVELS],
+    blocked: [Option<SideReactions>; REACTION_LEVELS],
+}
+
+/// The value of each power level in `values`; 0 for a level without one.
+fn levels_of(values: Option<&[u32]>) -> [u32; REACTION_LEVELS] {
+    std::array::from_fn(|level| {
+        values
+            .and_then(|values| values.get(level))
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+impl CreatureReels {
+    /// The reactions of `creature`, their entries with the last bytes of `tails`; `None` without
+    /// the action or a fragment for it.
+    fn of(
+        creature: &CreatureAnimation,
+        tails: &[(&str, u8)],
+        reaction_ms: (u64, u64),
+    ) -> Option<Self> {
+        let action = creature.action(REACTION_ACTION)?;
+        let table = creature.reactions();
+        let side_reactions = |name: &str| {
+            let tail = tails
+                .iter()
+                .find(|(tailed, _)| *tailed == name)
+                .map_or(DEFAULT_ENTRY_TAIL, |(_, tail)| *tail);
+            let front = entry(creature.fragment(name)?, action, tail);
+            Some(SideReactions::of(front, creature, reaction_ms))
+        };
+        let of_level = |level: usize, blocked: bool| {
+            table
+                .and_then(|table| table.fragment(level, blocked))
+                .and_then(side_reactions)
+        };
+        let plain: [Option<SideReactions>; REACTION_LEVELS] = std::array::from_fn(|level| {
+            of_level(level, false)
+                .or_else(|| side_reactions(LEVEL_FRAGMENTS[level]))
+                .or_else(|| side_reactions(PLAIN_REACTION_FRAGMENT))
+        });
+        plain.iter().any(Option::is_some).then(|| Self {
+            gate: table.map(|table| table.gate).unwrap_or_default(),
+            chain_ms: table.map_or(0, |table| u64::from(table.chain_ms)),
+            push_permille: levels_of(table.map(|table| table.push_permille.as_slice())),
+            elite_push_permille: levels_of(table.map(|table| table.elite_push_permille.as_slice())),
+            plain,
+            blocked: std::array::from_fn(|level| of_level(level, true).or(plain[level])),
+        })
+    }
+
+    /// The reactions of the power level of `reaction`.
+    fn of_reaction(&self, reaction: Reaction) -> Option<&SideReactions> {
+        let levels = if reaction.blocked {
+            &self.blocked
+        } else {
+            &self.plain
+        };
+        levels.get(usize::from(reaction.power_level))?.as_ref()
+    }
+
+    /// The reaction to a hit of `power_level` from `side`; `None` without a fragment for it.
+    fn reaction_to(&self, power_level: u32, side: HitSide, blocked: bool) -> Option<Reaction> {
+        let most = REACTION_POWER_LEVELS - 1;
+        let reaction = Reaction {
+            power_level: u8::try_from(power_level.min(most)).ok()?,
+            side,
+            blocked,
+        };
+        self.of_reaction(reaction).map(|_| reaction)
+    }
+
+    /// The share of the push of `hit` its body takes.
+    fn push_share(&self, hit: &MobHit) -> f32 {
+        let shares = if hit.promoted_elite {
+            &self.elite_push_permille
+        } else {
+            &self.push_permille
+        };
+        // A few thousand at most.
+        #[allow(clippy::cast_precision_loss)]
+        let permille = shares[hit.level_index()] as f32;
+        permille / PERMILLE
     }
 }
 
@@ -267,10 +392,8 @@ pub(super) enum Fragment {
     Alert,
     /// It swings.
     Attack,
-    /// It reels from a first hit, from that side.
-    ReactLight(HitSide),
-    /// It reels from a second hit, from that side.
-    ReactHeavy(HitSide),
+    /// It reels from a hit.
+    React(Reaction),
     /// It dies.
     Death,
     /// It plays a move of its pace (an attack of a boss).
@@ -321,7 +444,7 @@ const fn entry(fragment: u16, action: u16, tail: u8) -> FragmentEntry {
 }
 
 /// The fragments and tags of one creature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Animations {
     spawn: FragmentEntry,
     idle: FragmentEntry,
@@ -334,8 +457,11 @@ pub(super) struct Animations {
     /// tree and without a retail attack never swings: it stands, `Mind::Still`).
     attack: FragmentEntry,
     death: FragmentEntry,
-    /// The full-body reactions to a first and a second hit; `None` when it has none.
-    reactions: Option<(SideReactions, SideReactions)>,
+    /// The full-body reactions; `None` when it has none.
+    reactions: Option<CreatureReels>,
+    /// When its grit is on in each fragment, ms after the fragment starts (from, until), by
+    /// fragment number ([`CreatureAnimation::grit_window`]).
+    grit_windows: HashMap<u16, [u32; 2]>,
     /// The alert when it first sees its target; `None` for a creature that has none.
     alert: Option<FragmentEntry>,
     /// The look pose that plays while it fights (its scope bit and entry); `None` for a
@@ -352,9 +478,6 @@ pub(super) struct Animations {
     alert_after_hurt: bool,
     /// Its fighting tags in a boss's second phase (retail Thorpe from 503682: `08 81 13`).
     phase_two_tags: Option<[u8; FRAG_TAGS_LEN]>,
-    /// How long its light and heavy reactions play when they do not follow the hit's stun
-    /// ([`Self::reaction_timing`]).
-    reaction_ms: (u64, u64),
     /// The last scope tick of its death fragment: the length of the option its entry's tail
     /// picks, in whole ticks (`CreatureAnimation::fragment_ticks`). Its dead states carry the
     /// ticks until then; `None` when the length is Unknown (the table has none): they carry
@@ -373,8 +496,11 @@ impl Animations {
             Fragment::Alert => self.alert?,
             Fragment::Attack => self.attack,
             Fragment::Death => self.death,
-            Fragment::ReactLight(side) => self.reactions?.0.of_side(side),
-            Fragment::ReactHeavy(side) => self.reactions?.1.of_side(side),
+            Fragment::React(reaction) => self
+                .reactions
+                .as_ref()?
+                .of_reaction(reaction)?
+                .of_side(reaction.side),
             Fragment::Play(played) => entry(played.fragment, played.action, played.tail),
             Fragment::Tree(played) => entry(
                 played.fragment,
@@ -384,7 +510,7 @@ impl Animations {
         })
     }
 
-    /// How reaction `fragment` (light or heavy, `heavy`) to a hit that stuns a creature
+    /// How `reaction` to a hit that stuns a creature
     /// `hit_stun` frames (`AttackRow::creature_hit_stun`) plays. Observed (retail ALC states of
     /// the plain boar, the damned axeman, the risen, the grey wolf, the spider, the zone-3
     /// sailor and the tutorial legionnaire and signifier: 350 of 415 speed switches fit a stun of
@@ -396,16 +522,19 @@ impl Animations {
     /// fragment without a `HitStun` clip keeps its own speed and length (Thorpe's fragments
     /// have none: all 8 of his reactions in the newchar capture; nor the spider's `r_R1_F`:
     /// none of its 93), as does a hit without a stun.
-    fn reaction_timing(&self, fragment: Fragment, heavy: bool, hit_stun: u32) -> ReactionTiming {
+    fn reaction_timing(&self, reaction: Reaction, hit_stun: u32) -> ReactionTiming {
+        let (pace, length_ms) = self
+            .reactions
+            .as_ref()
+            .and_then(|reactions| reactions.of_reaction(reaction))
+            .map_or((None, CREATURE_REACTION_MS.0), |sides| {
+                sides.timing_of_side(reaction.side)
+            });
         let own = ReactionTiming {
-            length_ms: if heavy {
-                self.reaction_ms.1
-            } else {
-                self.reaction_ms.0
-            },
+            length_ms,
             switch: None,
         };
-        let Some(pace) = self.reaction_pace(fragment).filter(|_| hit_stun > 0) else {
+        let Some(pace) = pace.filter(|_| hit_stun > 0) else {
             return own;
         };
         let stun_us = u64::from(hit_stun) * US_PER_MS * MS_PER_SECOND / STUN_FRAMES_PER_SECOND;
@@ -432,16 +561,6 @@ impl Animations {
         ReactionTiming {
             length_ms: ms(start + rest / speed),
             switch: Some((ms(start), switch_speed)),
-        }
-    }
-
-    /// The pace of reaction `fragment` ([`SideReactions::pace_of_side`]).
-    fn reaction_pace(&self, fragment: Fragment) -> Option<ReactionPace> {
-        let (light, heavy) = self.reactions?;
-        match fragment {
-            Fragment::ReactLight(side) => light.pace_of_side(side),
-            Fragment::ReactHeavy(side) => heavy.pace_of_side(side),
-            _ => None,
         }
     }
 
@@ -489,14 +608,11 @@ impl Animations {
         let combat_idle = pick(Role::CombatIdle).unwrap_or(idle);
         let walk = pick(Role::Walk);
         let chase = pick(Role::Chase);
-        let light = pick(Role::ReactLight);
-        let reactions = light.map(|light| {
-            let heavy = pick(Role::ReactHeavy).unwrap_or(light);
-            (
-                SideReactions::of(light, creature),
-                SideReactions::of(heavy, creature),
-            )
-        });
+        let reactions = CreatureReels::of(
+            creature,
+            retail.map_or(&[][..], |retail| retail.reaction_tails),
+            retail.map_or(CREATURE_REACTION_MS, |retail| retail.reaction_ms),
+        );
         let death = pick(Role::Death).unwrap_or(idle);
         let fights_quietly = retail.is_some_and(|retail| retail.fights_quietly);
         let look_pose = pick(Role::LookPose)
@@ -512,6 +628,14 @@ impl Animations {
             attack: pick(Role::Attack).unwrap_or(combat_idle),
             death,
             reactions,
+            grit_windows: creature
+                .fragments()
+                .iter()
+                .filter_map(|name| {
+                    let window = creature.grit_window(name, DEFAULT_ENTRY_TAIL)?;
+                    Some((creature.fragment(name)?, window))
+                })
+                .collect(),
             alert: pick(Role::Alert).filter(|_| !fights_quietly),
             look_pose,
             calm_tags: creature.tag_state(&[], &[]),
@@ -520,7 +644,6 @@ impl Animations {
             phase_two_tags: creature
                 .has_tag(PHASE_TWO_TAG)
                 .then(|| creature.tag_state(&[PHASE_ONE_TAG], &[PHASE_TWO_TAG, ALERTED_TAG])),
-            reaction_ms: retail.map_or(CREATURE_REACTION_MS, |retail| retail.reaction_ms),
             death_ticks: usize::from(death.fragment)
                 .checked_sub(1)
                 .and_then(|index| creature.fragments().get(index))
@@ -553,8 +676,6 @@ enum Role {
     Chase,
     Attack,
     Death,
-    ReactLight,
-    ReactHeavy,
     Alert,
     LookPose,
 }
@@ -574,8 +695,6 @@ impl Role {
                 &["r_Death", "r_Death_F", "r_Death_R4_F"],
                 &["Death", "Death_FB"],
             ),
-            Self::ReactLight => (&["r_R2_F"], &["Reaction"]),
-            Self::ReactHeavy => (&["r_R3_F"], &["Reaction"]),
             Self::Alert => (&["Alert_Turn", "Alert"], &["Alert_Turn", "Alert"]),
             Self::LookPose => (&[LOOK_POSE], &[LOOK_POSE]),
             // A mob with a tree plays the CAGE action its tree picks ([`Fragment::Tree`]); the
@@ -603,6 +722,8 @@ struct RetailCreature {
     choices: &'static [(Role, &'static str, &'static str)],
     /// The last byte of its retail entries.
     tails: &'static [(Role, u8)],
+    /// The last byte of its retail reaction entries, by fragment.
+    reaction_tails: &'static [(&'static str, u8)],
     /// How long its light and heavy reactions play when they do not follow the hit's stun.
     reaction_ms: (u64, u64),
     /// See [`Animations::alert_after_hurt`].
@@ -626,7 +747,6 @@ const FTUE_SAILOR: RetailCreature = RetailCreature {
             "Attack_Close_1H_Sword_01",
         ),
         (Role::Death, "r_Death_F", "Death"),
-        (Role::ReactHeavy, "r_R1_F", "Reaction"),
         (Role::Alert, "Alert", "Alert"),
     ],
     tails: &[
@@ -636,11 +756,10 @@ const FTUE_SAILOR: RetailCreature = RetailCreature {
         (Role::Chase, 0xeb),
         (Role::Attack, 0x85),
         (Role::Death, 0xa5),
-        (Role::ReactLight, 0x6a),
-        (Role::ReactHeavy, 0xab),
         (Role::Alert, 0x85),
         (Role::LookPose, 0x7b),
     ],
+    reaction_tails: &[("r_R2_F", 0x6a), ("r_R1_F", 0xab)],
     reaction_ms: CREATURE_REACTION_MS,
     alert_after_hurt: false,
     fights_quietly: false,
@@ -662,8 +781,6 @@ const LEGION_TAILS: &[(Role, u8)] = &[
     (Role::Chase, 0x27),
     (Role::Attack, 0x3e),
     (Role::Death, 0x40),
-    (Role::ReactLight, 0x96),
-    (Role::ReactHeavy, 0x0d),
     (Role::Alert, 0x53),
     (Role::LookPose, 0xe9),
 ];
@@ -674,6 +791,7 @@ const FTUE_LEGIONNAIRE: RetailCreature = RetailCreature {
     ],
     choices: LEGION_CHOICES,
     tails: LEGION_TAILS,
+    reaction_tails: &[("r_R2_F", 0x96), ("r_R3_F", 0x0d)],
     reaction_ms: CREATURE_REACTION_MS,
     alert_after_hurt: false,
     fights_quietly: false,
@@ -711,6 +829,7 @@ const FTUE_SWARMER: RetailCreature = RetailCreature {
         (Role::Alert, 0x0f),
         (Role::LookPose, 0xda),
     ],
+    reaction_tails: &[],
     reaction_ms: CREATURE_REACTION_MS,
     alert_after_hurt: false,
     fights_quietly: false,
@@ -737,11 +856,10 @@ const FTUE_RISEN: RetailCreature = RetailCreature {
         (Role::Chase, 0xd4),
         (Role::Attack, 0x78),
         (Role::Death, 0x8f),
-        (Role::ReactLight, 0xc9),
-        (Role::ReactHeavy, 0x5b),
         (Role::Alert, 0xa4),
         (Role::LookPose, 0xde),
     ],
+    reaction_tails: &[("r_R2_F", 0xc9), ("r_R3_F", 0x5b)],
     reaction_ms: CREATURE_REACTION_MS,
     alert_after_hurt: false,
     fights_quietly: false,
@@ -765,9 +883,8 @@ const FTUE_THORPE: RetailCreature = RetailCreature {
         (Role::Chase, 0xa1),
         (Role::Attack, 0xa5),
         (Role::Death, 0x14),
-        (Role::ReactLight, 0x47),
-        (Role::ReactHeavy, 0x43),
     ],
+    reaction_tails: &[("r_R2_F", 0x47), ("r_R3_F", 0x43)],
     reaction_ms: THORPE_REACTION_MS,
     alert_after_hurt: true,
     fights_quietly: true,
@@ -786,6 +903,7 @@ const BOAR: RetailCreature = RetailCreature {
         (Role::Walk, 0x29),
         (Role::Death, 0xe9),
     ],
+    reaction_tails: &[],
     reaction_ms: CREATURE_REACTION_MS,
     alert_after_hurt: false,
     fights_quietly: false,
@@ -888,12 +1006,12 @@ struct MobTimeline {
     /// A reaction started since its last state: its next state starts a new entry, also when
     /// the reaction before it had the same fragment (retail: a new start id per reaction).
     new_reaction: bool,
-    /// Full reactions since the chain started.
-    reactions_in_chain: u8,
-    /// When the last hit came.
-    last_hurt_ms: u64,
-    /// Until when hits make it reel no more.
-    reaction_limit_until_ms: u64,
+    /// Its `Chained_Reaction_Count` (the sum of [`MobHit::breakout`] over the full reactions of
+    /// the chain), and until when the next reaction belongs to the chain.
+    reaction_count: f32,
+    chain_until_ms: u64,
+    /// Until when its reaction limiter keeps it from reeling, once one started.
+    limited_until_ms: Option<u64>,
     alert: bool,
     /// Its facing in its newest state; `None` until it first turns (its first state keeps the
     /// prefab's).
@@ -937,9 +1055,9 @@ impl MobTimeline {
             reaction: None,
             speed_switch: None,
             new_reaction: false,
-            reactions_in_chain: 0,
-            last_hurt_ms: now_ms,
-            reaction_limit_until_ms: now_ms,
+            reaction_count: 0.0,
+            chain_until_ms: now_ms,
+            limited_until_ms: None,
             alert: false,
             yaw: None,
             alerted: false,
@@ -1092,43 +1210,69 @@ impl MobTimeline {
         }
     }
 
-    /// A hit at `now_ms` on a creature that can reel: the first hit of a chain plays the light
-    /// reaction, the later ones the heavy one (Inferred), and the reaction with
-    /// `limiter_count` reactions before it in the chain starts the limit
-    /// ([`limiter_chain_count`]); while the limit runs, a hit only makes it longer (retail
-    /// plays an additive reaction then; not sent here). The reaction of `animations` plays as a
-    /// hit of `hit_stun` frames makes it ([`Animations::reaction_timing`]). How long the reaction
-    /// plays, when one plays.
+    /// The fragment it plays has its grit on at `now_ms` ([`Animations::grit_windows`]).
+    fn in_grit_window(&self, animations: &Animations, now_ms: u64) -> bool {
+        let played_ms = now_ms.saturating_sub(self.entry_start_ms);
+        animations
+            .entry(self.fragment)
+            .and_then(|entry| animations.grit_windows.get(&entry.fragment))
+            .is_some_and(|&[from_ms, until_ms]| {
+                (u64::from(from_ms)..u64::from(until_ms)).contains(&played_ms)
+            })
+    }
+
+    /// The player hit `hit` from `side` lands at `now_ms` on a creature of `animations`. A hit
+    /// that makes it reel ([`MobHit::reels`]; retail plays an additive reaction else, not sent
+    /// here) plays the fragment of its power level, at the pace its stun gives
+    /// ([`Animations::reaction_timing`]), and may start the reaction limiter; another hit makes a
+    /// running limiter longer ([`REACTION_LIMIT_MS`]), and on a mob with its grit on it ends the
+    /// chain (`ResetReactionCount` of the additive action). How long the reaction plays, when one
+    /// plays.
     fn hurt(
         &mut self,
         now_ms: u64,
         animations: &Animations,
-        (side, hit_stun): (HitSide, u32),
-        limiter_count: u8,
+        side: HitSide,
+        hit: &MobHit,
     ) -> Option<u64> {
-        if now_ms.saturating_sub(self.last_hurt_ms) >= REACTION_LIMIT_MS {
-            self.reactions_in_chain = 0;
+        let reels = animations.reactions.as_ref()?;
+        let limiter_ended = self
+            .limited_until_ms
+            .take_if(|until_ms| now_ms >= *until_ms)
+            .is_some();
+        let limited = self.limited_until_ms.is_some();
+        if limiter_ended || (!limited && now_ms > self.chain_until_ms) {
+            self.reaction_count = 0.0;
         }
-        self.last_hurt_ms = now_ms;
-        if now_ms < self.reaction_limit_until_ms {
-            self.reaction_limit_until_ms = now_ms + REACTION_LIMIT_MS;
+        let gritty = self.in_grit_window(animations, now_ms);
+        let knocked_down = matches!(
+            self.reaction,
+            Some((Fragment::React(playing), until_ms))
+                if u32::from(playing.power_level) >= KNOCKDOWN_LEVEL && now_ms < until_ms
+        );
+        if !hit.reels(reels.gate, limited, knocked_down, gritty) {
+            if !limited && (gritty || hit.staggers) {
+                self.reaction_count = 0.0;
+            }
+            if let Some(until_ms) = self
+                .limited_until_ms
+                .as_mut()
+                .filter(|_| hit.refreshes_limiter())
+            {
+                *until_ms = (*until_ms).max(now_ms + REACTION_LIMIT_MS);
+            }
             return None;
         }
-        let chained = self.reactions_in_chain;
-        self.reactions_in_chain = chained.saturating_add(1);
+        let reaction = reels.reaction_to(hit.power_level, side, hit.blocked)?;
+        self.reaction_count += hit.breakout;
         self.reacted = true;
-        let heavy = chained > 0;
-        let fragment = if heavy {
-            Fragment::ReactHeavy(side)
-        } else {
-            Fragment::ReactLight(side)
-        };
-        if chained >= limiter_count {
-            self.reactions_in_chain = 0;
-            self.reaction_limit_until_ms = now_ms + REACTION_LIMIT_MS;
+        let timing = animations.reaction_timing(reaction, hit.hit_stun);
+        let end_ms = now_ms + timing.length_ms;
+        self.chain_until_ms = end_ms + reels.chain_ms;
+        if limited || hit.starts_limiter(self.reaction_count) {
+            self.limited_until_ms = Some(end_ms + REACTION_LIMIT_MS);
         }
-        let timing = animations.reaction_timing(fragment, heavy, hit_stun);
-        self.reaction = Some((fragment, now_ms + timing.length_ms));
+        self.reaction = Some((Fragment::React(reaction), end_ms));
         self.speed_switch = timing.switch.map(|(after_ms, speed)| SpeedSwitch {
             at_ms: now_ms + after_ms,
             speed,
@@ -1366,15 +1510,16 @@ pub(super) struct MobTrack {
     timeline: Option<MobTimeline>,
     /// It swung since the last frame.
     attacked: bool,
-    /// A player hit it since the last frame: where the player stood, the mob's limiter count
-    /// ([`limiter_chain_count`]) and the hit's stun in frames ([`Animations::reaction_timing`]).
-    hurt: Option<(Position, u8, u32)>,
+    /// A player hit it since the last frame.
+    hurt: Option<MobHit>,
     /// It started a move since the last frame: its fragment and length.
     played: Option<(MoveFragment, u64)>,
     /// When it last started a reaction (server ms).
     reeled_ms: Option<u64>,
     /// The length of the reaction that started in the last frame, until taken.
     reaction: Option<u64>,
+    /// The push of the reaction it plays.
+    push: Option<ReactionPush>,
 }
 
 impl MobTrack {
@@ -1388,11 +1533,15 @@ impl MobTrack {
         self.played = Some((fragment, length_ms));
     }
 
-    /// A player at `from` hit the mob, whose reaction limiter starts at `limiter_count`
-    /// ([`limiter_chain_count`]), with a hit that stuns a creature `hit_stun` frames
-    /// ([`Animations::reaction_timing`]).
-    pub(super) const fn hurt(&mut self, from: Position, limiter_count: u8, hit_stun: u32) {
-        self.hurt = Some((from, limiter_count, hit_stun));
+    /// A player's hit landed on the mob.
+    pub(super) const fn hurt(&mut self, hit: MobHit) {
+        self.hurt = Some(hit);
+    }
+
+    /// The hit that its next frame answers.
+    #[cfg(test)]
+    pub(super) const fn landed_hit(&self) -> Option<MobHit> {
+        self.hurt
     }
 
     /// The frame of the mob in `pose` at server time `now_ms` (ms since 2000-01-01); its first
@@ -1413,18 +1562,24 @@ impl MobTrack {
             timeline.play = Some((fragment, now_ms + length_ms));
         }
         let facing = pose.tree.and_then(|tree| tree.facing).or(timeline.yaw);
-        if let Some((from, limiter_count, hit_stun)) = self.hurt.take()
-            && let Some(reeling) = animations.filter(|animations| animations.reactions.is_some())
+        if pose.dead {
+            self.push = None;
+        }
+        if let Some(hit) = self.hurt.take()
+            && let Some(animations) = animations
             && !pose.dead
             && let Some(length_ms) = timeline.hurt(
                 now_ms,
-                reeling,
-                (HitSide::of(timeline.position, facing, from), hit_stun),
-                limiter_count,
+                animations,
+                HitSide::of(timeline.position, facing, hit.from),
+                &hit,
             )
         {
             self.reeled_ms = Some(now_ms);
             self.reaction = Some(length_ms);
+            self.push = animations.reactions.as_ref().and_then(|reels| {
+                ReactionPush::of(&hit, reels.push_share(&hit), (now_ms, now_ms + length_ms))
+            });
         }
         timeline.advance(now_ms, pose, animations)
     }
@@ -1433,6 +1588,16 @@ impl MobTrack {
     /// tree mob's tree learns of it).
     pub(super) const fn take_reaction(&mut self) -> Option<u64> {
         self.reaction.take()
+    }
+
+    /// The place its reaction pushes the mob away from and the metres to go at `now_ms` (server
+    /// ms); `None` while no reaction pushes it.
+    pub(super) fn push_step(&mut self, now_ms: u64) -> Option<(Position, f32)> {
+        let step = self.push.as_mut()?.step(now_ms);
+        if step.is_none() {
+            self.push = None;
+        }
+        step
     }
 
     /// Whether the mob started a reaction at or after `since_ms` (server ms): retail dropped a
@@ -1444,9 +1609,15 @@ impl MobTrack {
 }
 
 #[cfg(test)]
+mod reaction_replay;
+
+#[cfg(test)]
 mod tests {
     use std::f32::consts::FRAC_PI_2;
 
+    use nw_content::combat::HitKind;
+
+    use super::super::mob_reaction::{CreatureClass, test_support::light_hit};
     use super::*;
 
     /// A server time (ms since 2000-01-01).
@@ -1461,6 +1632,12 @@ mod tests {
     const BOAR_DEATH_TICKS: u32 = 0x58;
     /// A hit without a stun: the creature's own reaction lengths.
     const NO_STUN: u32 = 0;
+    /// A reaction of power level 2 from the front.
+    const PLAIN_REACTION: Reaction = Reaction {
+        power_level: 2,
+        side: HitSide::Front,
+        blocked: false,
+    };
 
     fn at(x: f32) -> Position {
         Position {
@@ -1506,6 +1683,14 @@ mod tests {
         Animations::of(&retail.asset, row).expect("animations")
     }
 
+    /// The fragment of [`PLAIN_REACTION`] of `animations`.
+    fn plain_reaction(animations: &Animations) -> u16 {
+        animations
+            .entry(Fragment::React(PLAIN_REACTION))
+            .expect("a reaction")
+            .fragment
+    }
+
     fn sailor() -> Animations {
         creature(&FTUE_SAILOR)
     }
@@ -1546,6 +1731,8 @@ mod tests {
             default_tags: Vec::new(),
             fragment_ticks: std::collections::BTreeMap::new(),
             reaction_paces: std::collections::BTreeMap::new(),
+            grit_windows: std::collections::BTreeMap::new(),
+            reactions: None,
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,
@@ -1586,11 +1773,14 @@ mod tests {
         let row = table.get(&FTUE_SAILOR.asset).expect("a row");
         let sailor = sailor();
         let back = sailor
-            .entry(Fragment::ReactLight(HitSide::Back))
+            .entry(Fragment::React(Reaction {
+                side: HitSide::Back,
+                ..PLAIN_REACTION
+            }))
             .expect("back");
         assert_eq!(Some(back.fragment), row.fragment("r_R2_B"));
         let front = sailor
-            .entry(Fragment::ReactLight(HitSide::Front))
+            .entry(Fragment::React(PLAIN_REACTION))
             .expect("front");
         assert_eq!(Some(front.fragment), row.fragment("r_R2_F"));
         assert_eq!(back.action, front.action, "one reaction action");
@@ -1598,6 +1788,15 @@ mod tests {
 
     #[test]
     fn the_files_give_the_retail_tutorial_entries_and_tags() {
+        // the power levels that play `r_R1`, `r_R2` and `r_R3`
+        const WEAK_LEVEL: usize = 1;
+        const LIGHT_LEVEL: usize = 2;
+        const HEAVY_LEVEL: usize = 3;
+        let fronts = |creature: &Animations, levels: [usize; 2]| {
+            let reels = creature.reactions?;
+            let [first, second] = levels.map(|level| reels.plain[level].map(|own| own.front));
+            Some((first?, second?))
+        };
         // The retail values (mob-animation note, sections 3.4 and 4; creature-animation note,
         // sections 1 to 5).
         let sailor = sailor();
@@ -1608,9 +1807,7 @@ mod tests {
         assert_eq!(sailor.attack, entry(109, 71, 0x85));
         assert_eq!(sailor.death, entry(99, 46, 0xa5));
         assert_eq!(
-            sailor
-                .reactions
-                .map(|(light, heavy)| (light.front, heavy.front)),
+            fronts(&sailor, [LIGHT_LEVEL, WEAK_LEVEL]),
             Some((entry(16, 39, 0x6a), entry(12, 39, 0xab)))
         );
         assert_eq!(sailor.alert, Some(entry(2, 2, 0x85)));
@@ -1631,9 +1828,7 @@ mod tests {
             assert_eq!(legion.attack, entry(39, 2, 0x3e));
             assert_eq!(legion.death, entry(151, 50, 0x40));
             assert_eq!(
-                legion
-                    .reactions
-                    .map(|(light, heavy)| (light.front, heavy.front)),
+                fronts(&legion, [LIGHT_LEVEL, HEAVY_LEVEL]),
                 Some((entry(110, 32, 0x96), entry(114, 32, 0x0d)))
             );
             assert_eq!(legion.alert, Some(entry(7, 12, 0x53)));
@@ -1659,9 +1854,7 @@ mod tests {
         assert_eq!(risen.attack, entry(67, 11, 0x78));
         assert_eq!(risen.death, entry(4, 22, 0x8f));
         assert_eq!(
-            risen
-                .reactions
-                .map(|(light, heavy)| (light.front, heavy.front)),
+            fronts(&risen, [LIGHT_LEVEL, HEAVY_LEVEL]),
             Some((entry(13, 20, 0xc9), entry(42, 20, 0x5b)))
         );
         assert_eq!(risen.alert, Some(entry(37, 2, 0xa4)));
@@ -1676,9 +1869,7 @@ mod tests {
         assert_eq!(thorpe.attack, entry(58, 28, 0xa5));
         assert_eq!(thorpe.death, entry(5, 63, 0x14));
         assert_eq!(
-            thorpe
-                .reactions
-                .map(|(light, heavy)| (light.front, heavy.front)),
+            fronts(&thorpe, [LIGHT_LEVEL, HEAVY_LEVEL]),
             Some((entry(27, 45, 0x47), entry(31, 45, 0x43)))
         );
         assert_eq!((thorpe.alert, thorpe.look_pose), (None, None));
@@ -1686,7 +1877,13 @@ mod tests {
         assert_eq!(thorpe.alert_tags, tags(&[0x08, 0x81, 0x0b]));
         assert_eq!(thorpe.phase_two_tags, Some(tags(&[0x08, 0x81, 0x13])));
         assert!(thorpe.alert_after_hurt);
-        assert_eq!(thorpe.reaction_ms, THORPE_REACTION_MS);
+        let lengths_ms = thorpe.reactions.map(|reels| {
+            [LIGHT_LEVEL, HEAVY_LEVEL].map(|level| reels.plain[level].map(|own| own.lengths_ms[0]))
+        });
+        assert_eq!(
+            lengths_ms,
+            Some([Some(THORPE_REACTION_MS.0), Some(THORPE_REACTION_MS.1)])
+        );
         assert_eq!(sailor.phase_two_tags, None, "no phase tags");
     }
 
@@ -1817,7 +2014,7 @@ mod tests {
         assert_eq!(stab.entry.fragment, STAB.fragment);
         assert_eq!(stab.tags, thorpe.calm_tags, "no reaction yet");
         now += STAB_MS;
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        track.hurt(light_hit(at(0.0)));
         let reaction = changed(&mut track, now, &fighting);
         assert_eq!(reaction.tags, thorpe.alert_tags);
         now += THORPE_REACTION_MS.0;
@@ -2153,7 +2350,7 @@ mod tests {
         track.advance(START, &fighting, Some(&sailor));
         let swing_started = START + SPAWN_MS;
         assert!(!track.reeled_since(swing_started));
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        track.hurt(light_hit(at(0.0)));
         let reeled = swing_started + TICK_MS;
         track.advance(reeled, &fighting, Some(&sailor));
         assert!(track.reeled_since(swing_started));
@@ -2163,63 +2360,49 @@ mod tests {
         );
     }
 
+    /// Retail: a sword's light hit (power level 1) plays `r_R1`, a hatchet's (2) `r_R2`, a bow's
+    /// (3) `r_R3` and a warhammer's knockdown (4) `r_R4` (1,023 ledgers).
     #[test]
-    fn hits_play_a_light_then_a_heavy_reaction_then_the_limit_holds() {
+    fn the_power_level_picks_the_reaction() {
         let sailor = sailor();
-        let mut track = MobTrack::default();
+        let table = table();
+        let row = table.get(&FTUE_SAILOR.asset).expect("a row");
         let fighting = pose(1.0, true);
-        track.advance(START, &fighting, Some(&sailor));
-        let fragment_of = |step: Option<MobStep>| match step.and_then(|step| step.scope) {
-            Some(StepScope::Changed(animation)) => Some(animation.entry.fragment),
-            _ => None,
-        };
-        let mut now = START + SPAWN_MS;
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let light = track.advance(now, &fighting, Some(&sailor)).step;
-        assert_eq!(
-            fragment_of(light),
-            Some(sailor.reactions.expect("known").0.front.fragment)
-        );
-        now += TICK_MS;
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let heavy = track.advance(now, &fighting, Some(&sailor)).step;
-        assert_eq!(
-            fragment_of(heavy),
-            Some(sailor.reactions.expect("known").1.front.fragment)
-        );
-        // While the limit runs, a hit does not start another reaction.
-        now += CREATURE_REACTION_MS.1;
-        track.advance(now, &fighting, Some(&sailor));
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        now += TICK_MS;
-        let limited = track.advance(now, &fighting, Some(&sailor)).step;
-        assert_ne!(
-            fragment_of(limited),
-            Some(sailor.reactions.expect("known").0.front.fragment)
-        );
-        // A creature without reactions does not reel.
+        for (power_level, name) in [(1, "r_R1_F"), (2, "r_R2_F"), (3, "r_R3_F"), (4, "r_R4_F")] {
+            let mut track = MobTrack::default();
+            track.advance(START, &fighting, Some(&sailor));
+            track.hurt(MobHit {
+                power_level,
+                ..light_hit(at(0.0))
+            });
+            let frame = track.advance(START + SPAWN_MS, &fighting, Some(&sailor));
+            let entry = frame.step.as_ref().and_then(scope_entry).expect(name);
+            assert_eq!(Some(entry.fragment), row.fragment(name));
+        }
+        // a creature without reactions does not reel
         let plain = without_reactions();
-        let mut plain_track = MobTrack::default();
-        plain_track.advance(START, &fighting, Some(&plain));
-        plain_track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let step = plain_track
-            .advance(START + SPAWN_MS, &fighting, Some(&plain))
-            .step;
-        assert_eq!(fragment_of(step), Some(plain.combat_idle.fragment));
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&plain));
+        track.hurt(light_hit(at(0.0)));
+        track.advance(START + SPAWN_MS, &fighting, Some(&plain));
+        assert_eq!(track.take_reaction(), None);
     }
 
-    /// The reactions that a chain of `hits` hits `gap_ms` apart starts on a mob of creature
-    /// type `creature_type`, as true (it reeled) or false, per hit.
-    fn reels(creature_type: Option<&str>, hits: usize, gap_ms: u64) -> Vec<bool> {
-        let sailor = sailor();
+    /// `m_exitReactionDelaySeconds` of most creature slices.
+    const CHAIN_MS: u64 = 2_000;
+
+    /// The reactions that a chain of `hits` hits like `hit`, `gap_ms` apart, starts on a sailor
+    /// whose chain ends after [`CHAIN_MS`], as true (it reeled) or false, per hit.
+    fn reels(hit: MobHit, hits: usize, gap_ms: u64) -> Vec<bool> {
+        let mut sailor = sailor();
+        sailor.reactions.as_mut().expect("reactions").chain_ms = CHAIN_MS;
         let mut track = MobTrack::default();
         let fighting = pose(1.0, true);
         track.advance(START, &fighting, Some(&sailor));
-        let limiter_count = limiter_chain_count(creature_type);
         let mut now = START + SPAWN_MS;
         (0..hits)
             .map(|_| {
-                track.hurt(at(0.0), limiter_count, NO_STUN);
+                track.hurt(hit);
                 track.advance(now, &fighting, Some(&sailor));
                 now += gap_ms;
                 track.take_reaction().is_some()
@@ -2227,25 +2410,118 @@ mod tests {
             .collect()
     }
 
-    /// Retail (creature reaction action lists; 32 retail plain boar hit chains, median 4
-    /// reactions): a solo creature reels from four hits of a chain, then the limiter holds; an
-    /// elite or a mini boss reels from two.
+    /// `StunBreakoutIncrement_AI` and the counts of `boar_reaction.actionlist` (3, a mini boss 1).
+    /// Retail (chains of one weapon on solo mobs): a hatchet (0.75) reels a fourth time in 74 of
+    /// 74 chains and a fifth in 3 of 42, a great sword's heavy attack (1.0) a fourth in 6 of 72,
+    /// a great axe (1.5) a third in 0 of 6.
     #[test]
-    fn the_creature_type_sets_how_many_hits_of_a_chain_make_a_mob_reel() {
+    fn the_weapon_sets_how_many_hits_of_a_chain_make_a_mob_reel() {
         const HITS: usize = 6;
-        // A spear's light attacks, about 0.6 s apart (live 2026-11-18).
-        const GAP_MS: u64 = 600;
-        let four = vec![true, true, true, true, false, false];
-        assert_eq!(reels(Some("Solo-"), HITS, GAP_MS), four, "a plain boar");
-        assert_eq!(reels(Some("Solo"), HITS, GAP_MS), four);
-        assert_eq!(reels(Some("Solo-_StarterBeach"), HITS, GAP_MS), four);
-        let two = vec![true, true, false, false, false, false];
-        assert_eq!(reels(Some("Elite+"), HITS, GAP_MS), two);
-        assert_eq!(reels(Some("DungeonMiniBoss"), HITS, GAP_MS), two);
-        assert_eq!(reels(None, HITS, GAP_MS), two, "an unknown type keeps two");
-        // The limiter ends 2 s after the last hit: the next chain reels again.
-        let rested = reels(Some("Solo-"), HITS, REACTION_LIMIT_MS);
-        assert_eq!(rested, vec![true; HITS], "hits 2 s apart start a new chain");
+        const GAP_MS: u64 = 500;
+        let hit = |creature_type: &str, kind| MobHit {
+            class: CreatureClass::of(Some(creature_type)),
+            kind,
+            ..light_hit(at(0.0))
+        };
+        let first = |reeling: usize| (0..HITS).map(|hit| hit < reeling).collect::<Vec<_>>();
+        let solo = hit("Solo-", HitKind::Light);
+        for (weapon, breakout, reeling) in
+            [("hatchet", 0.75, 4), ("sword", 1.0, 3), ("axe", 1.5, 2)]
+        {
+            let hit = MobHit { breakout, ..solo };
+            assert_eq!(reels(hit, HITS, GAP_MS), first(reeling), "{weapon}");
+        }
+        let elite = hit("Elite+", HitKind::Ability);
+        assert_eq!(reels(elite, HITS, GAP_MS), first(1));
+        let light = hit("Elite+", HitKind::Light);
+        assert_eq!(reels(light, HITS, GAP_MS), first(0));
+        let rested = reels(solo, HITS, CHAIN_MS + 2 * CREATURE_REACTION_MS.1);
+        assert_eq!(rested, vec![true; HITS], "each hit starts a new chain");
+    }
+
+    /// `npc_broken_anims.adb`: `Attack_1H_Ground_Pound` has its `ActivateGrit` clip from 0 to
+    /// 1.7 s. Retail: 49 of 1,758 hits in such a clip started a reaction.
+    #[test]
+    fn the_grit_of_the_playing_clip_keeps_a_mob_steady() {
+        const GRIT_MS: [u32; 2] = [0, 1_700];
+        let mut sailor = sailor();
+        let swinging = sailor.combat_idle.fragment;
+        sailor.grit_windows.insert(swinging, GRIT_MS);
+        let fighting = pose(1.0, true);
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&sailor));
+        let swung = START + SPAWN_MS;
+        track.advance(swung, &fighting, Some(&sailor));
+        let mut reels = |after_ms: u32, hit: MobHit| {
+            track.hurt(hit);
+            track.advance(swung + u64::from(after_ms), &fighting, Some(&sailor));
+            track.take_reaction().is_some()
+        };
+        let hit = light_hit(at(0.0));
+        assert!(!reels(GRIT_MS[1] - 1, hit), "in its grit");
+        assert!(reels(GRIT_MS[1], hit), "its grit is over");
+    }
+
+    /// `boar_reaction.actionlist`: `ReactionMotion` 1.0, for a `PromotedElite` 0.15.
+    #[test]
+    fn a_promoted_elite_takes_its_own_share_of_the_push() {
+        let mut boar = creature(&BOAR);
+        let reactions = boar.reactions.as_mut().expect("reactions");
+        reactions.push_permille = [1_000; REACTION_LEVELS];
+        reactions.elite_push_permille = [150; REACTION_LEVELS];
+        let hit = light_hit(at(0.0));
+        assert!((reactions.push_share(&hit) - 1.0).abs() < f32::EPSILON);
+        let promoted = MobHit {
+            promoted_elite: true,
+            ..hit
+        };
+        assert!((reactions.push_share(&promoted) - 0.15).abs() < f32::EPSILON);
+    }
+
+    /// Retail: 194 of 206 hits below level 4 on a mob in its `r_R4` started no reaction.
+    #[test]
+    fn a_mob_on_the_ground_does_not_reel_again() {
+        const LATER_MS: u64 = 1_000;
+        let sailor = sailor();
+        let fighting = pose(1.0, true);
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&sailor));
+        let down = START + SPAWN_MS;
+        track.hurt(MobHit {
+            power_level: KNOCKDOWN_LEVEL,
+            ..light_hit(at(0.0))
+        });
+        track.advance(down, &fighting, Some(&sailor));
+        let length_ms = track.take_reaction().expect("it falls");
+        assert!(length_ms > LATER_MS, "{length_ms}");
+        track.hurt(light_hit(at(0.0)));
+        track.advance(down + LATER_MS, &fighting, Some(&sailor));
+        assert_eq!(track.take_reaction(), None);
+    }
+
+    #[test]
+    fn a_reaction_gives_its_push_until_it_ends_or_the_mob_dies() {
+        let mut boar = creature(&BOAR);
+        boar.reactions.as_mut().expect("reactions").push_permille = [1_000; REACTION_LEVELS];
+        let fighting = pose(1.0, true);
+        let hit = MobHit {
+            push_m: 0.5,
+            push_decay: 0.8,
+            ..light_hit(at(0.0))
+        };
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&boar));
+        let now = START + SPAWN_MS;
+        track.hurt(hit);
+        track.advance(now, &fighting, Some(&boar));
+        let (from, metres) = track.push_step(now + TICK_MS).expect("a push");
+        assert!(from == at(0.0) && metres > 0.0);
+        let dead = MobPose {
+            dead: true,
+            ..fighting
+        };
+        track.advance(now + 2 * TICK_MS, &dead, Some(&boar));
+        assert_eq!(track.push_step(now + 2 * TICK_MS), None);
     }
 
     #[test]
@@ -2470,17 +2746,14 @@ mod tests {
         let mut track = MobTrack::default();
         track.advance(START, &tree_pose(None, calm, None), Some(&risen));
         let now = START + SPAWN_MS;
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        track.hurt(light_hit(at(0.0)));
         let frame = track.advance(now, &tree_pose(None, calm, None), Some(&risen));
         let entry = frame
             .step
             .as_ref()
             .and_then(scope_entry)
             .expect("a reaction");
-        assert_eq!(
-            entry.fragment,
-            risen.reactions.expect("reactions").0.front.fragment
-        );
+        assert_eq!(entry.fragment, plain_reaction(&risen));
         assert_eq!(
             track.take_reaction(),
             Some(CREATURE_REACTION_MS.0),
@@ -2508,7 +2781,10 @@ mod tests {
         let mut track = MobTrack::default();
         track.advance(START, &fighting, Some(&boar));
         let hit = START + SPAWN_MS;
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, stun);
+        track.hurt(MobHit {
+            hit_stun: stun,
+            ..light_hit(at(0.0))
+        });
         let mut entries = Vec::new();
         let mut length_ms = None;
         for after in 0..=CREATURE_REACTION_MS.1 {
@@ -2538,7 +2814,7 @@ mod tests {
         const SWITCH_MS: u64 = 187;
         let boar = creature(&BOAR);
         for (stun, speed) in RETAIL {
-            let timing = boar.reaction_timing(Fragment::ReactLight(HitSide::Front), false, stun);
+            let timing = boar.reaction_timing(PLAIN_REACTION, stun);
             let (switch_ms, switch_speed) = timing.switch.expect("a switch");
             assert_eq!(switch_ms, SWITCH_MS, "{stun} frames");
             assert_eq!(
@@ -2567,7 +2843,7 @@ mod tests {
         const SPEAR_STUN: u32 = 18;
         const STUN_MS: u64 = 600;
         let boar = creature(&BOAR);
-        let reaction = boar.reactions.expect("reactions").0.front.fragment;
+        let reaction = plain_reaction(&boar);
         let (length_ms, entries) = boar_reaction(SPEAR_STUN);
         assert_eq!(length_ms, Some(STUN_MS), "its tree learns the stun");
         let sent: Vec<(u64, u16, u16)> = entries
@@ -2599,7 +2875,10 @@ mod tests {
         let mut track = MobTrack::default();
         track.advance(START, &fighting, Some(&boar));
         let hit = START + SPAWN_MS;
-        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, SPEAR_STUN);
+        track.hurt(MobHit {
+            hit_stun: SPEAR_STUN,
+            ..light_hit(at(0.0))
+        });
         track.advance(hit, &fighting, Some(&boar));
         let timeline = &track.timeline.expect("its timeline");
         let later = hit + SWITCH_MS + AFTER_SWITCH_MS;
@@ -2616,13 +2895,12 @@ mod tests {
     #[test]
     fn a_reaction_without_a_hit_stun_clip_keeps_its_own_pace() {
         const STUN: u32 = 18;
-        let light = Fragment::ReactLight(HitSide::Front);
-        let thorpe = thorpe().reaction_timing(light, false, STUN);
+        let thorpe = thorpe().reaction_timing(PLAIN_REACTION, STUN);
         assert_eq!(
             (thorpe.length_ms, thorpe.switch),
             (THORPE_REACTION_MS.0, None)
         );
-        let boar = creature(&BOAR).reaction_timing(light, false, NO_STUN);
+        let boar = creature(&BOAR).reaction_timing(PLAIN_REACTION, NO_STUN);
         assert_eq!(
             (boar.length_ms, boar.switch),
             (CREATURE_REACTION_MS.0, None)
@@ -2639,7 +2917,7 @@ mod tests {
         let mut now = START + SPAWN_MS;
         let starts: Vec<Option<u16>> = (0..3)
             .map(|_| {
-                track.hurt(at(0.0), SOLO_LIMITER_CHAIN_COUNT, NO_STUN);
+                track.hurt(light_hit(at(0.0)));
                 let frame = track.advance(now, &fighting, Some(&sailor));
                 now += TICK_MS;
                 frame
@@ -2650,6 +2928,9 @@ mod tests {
             })
             .collect();
         assert!(starts.iter().all(Option::is_some), "{starts:?}");
-        assert!(starts[1] != starts[2], "two heavy reactions: two entries");
+        assert!(
+            starts[1] != starts[2],
+            "two reactions of one fragment: two entries"
+        );
     }
 }

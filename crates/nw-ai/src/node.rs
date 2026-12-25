@@ -295,6 +295,8 @@ pub struct Motion {
     pub nav_config: Option<NameId>,
     /// `MaxSpeed`.
     pub max_speed: Param,
+    /// Whether the tree sets `MaxSpeed` on this node (its `IsDefaultValue` is 0).
+    pub sets_max_speed: bool,
     /// `MinSpeed`.
     pub min_speed: Param,
     /// `LinearAcceleration`.

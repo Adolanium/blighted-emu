@@ -275,6 +275,16 @@ enum Primitive {
     Text(String),
 }
 
+/// Whether the tree sets the `BehaviorParameter` `element` itself: its `IsDefaultValue` is 0. The
+/// value does not tell: the heavy sand elemental's run node sets 5.0, which is the default too.
+fn is_set(element: &Element) -> Result<bool, DecodeError> {
+    const IS_DEFAULT: &str = "IsDefaultValue";
+    match Fields::of(Class::BehaviorParameter, element).take(IS_DEFAULT) {
+        Some(flag) => Ok(fixed::<1>(IS_DEFAULT, flag)?[0] == 0),
+        None => Ok(false),
+    }
+}
+
 fn primitive(field: &'static str, element: &Element) -> Result<Primitive, DecodeError> {
     Ok(match class(element)? {
         Class::Bool => Primitive::Bool(fixed::<1>(field, element)?[0] != 0),
@@ -908,8 +918,12 @@ impl TreeDecoder {
 
     /// The motion fields that navigation and strafe actions share.
     fn motion(&mut self, fields: &mut Fields<'_>) -> Result<Motion, DecodeError> {
+        const MAX_SPEED: &str = "MaxSpeed";
         let nav_config = self.optional_text(fields, "NavConfigType")?;
-        let max_speed = self.param(fields, "MaxSpeed")?;
+        let (max_speed, sets_max_speed) = match fields.take(MAX_SPEED) {
+            Some(element) => (self.param_of(MAX_SPEED, element)?, is_set(element)?),
+            None => (Param::UNSET, false),
+        };
         let min_speed = self.param(fields, "MinSpeed")?;
         let linear_acceleration = self.param(fields, "LinearAcceleration")?;
         let linear_deceleration = self.param(fields, "LinearDeceleration")?;
@@ -923,6 +937,7 @@ impl TreeDecoder {
         Ok(Motion {
             nav_config,
             max_speed,
+            sets_max_speed,
             min_speed,
             linear_acceleration,
             linear_deceleration,
@@ -1775,6 +1790,19 @@ mod tests {
             param.key.expect("key"),
             "no case"
         );
+    }
+
+    /// Retail bytes (`blightfiend_combatbehavior`): the run node holds `IsDefaultValue` 0 with
+    /// 4.5, its other nodes hold 1 with the default 5.0.
+    #[test]
+    fn a_parameter_is_set_when_its_default_flag_is_0() {
+        const FLAG: usize = 3;
+        let mut param = key_param("MaxSpeed", "", Some(4.5));
+        assert!(is_set(&param).expect("a flag"));
+        param.children[FLAG] = flag("IsDefaultValue", true);
+        assert!(!is_set(&param).expect("a flag"));
+        param.children.remove(FLAG);
+        assert!(!is_set(&param).expect("no flag"));
     }
 
     #[test]

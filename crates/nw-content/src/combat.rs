@@ -16,7 +16,8 @@ use thiserror::Error;
 use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
-use crate::generated::{DamageData, SpellData, VitalsBaseData};
+use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
+use crate::perk_effects::GearScoreScale;
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_items::{ComboRule, PlayerItems};
@@ -28,6 +29,25 @@ use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 const EFFECT_SEPARATOR: char = '+';
 /// Health and damage mod of a type without them.
 const PLAIN_MOD: f64 = 1.0;
+/// What an empty `StunBreakoutIncrement` cell adds. Observed (retail, class 1927): 93 of 93 hits of
+/// such rows (`Attack_Rampage`, `Vomit_Ball`) raised the count by 1.
+const EMPTY_BREAKOUT: f64 = 1.0;
+
+/// the rows of a thing a creature's spell or shot leaves in the world, which hits without the
+/// parts of the effects the creature holds. Observed (retail 3601): each hit of them by a
+/// creature that shows a damage buff is whole (13 of falling rocks, 4 of the acolyte's mine, 6
+/// of the summoner's swords, 7 of the shard's explosion, 2 of a commander's grenades), while the
+/// shards and claws of the same creatures are split. the first two spells are the `Meteor` ones
+/// (`CastingTypes`)
+const PLAIN_OBJECT_ROWS: [&str; 7] = [
+    "Rock_Fall_Player",
+    "Rock_Fall_Phase3",
+    "Acolyte_Mine_AOE",
+    "Dynasty_Summoner_Execution_Sword",
+    "Dynasty_Summoner_Phantom_Blade",
+    "ShardSpikeExplosion",
+    "grenade_explosion",
+];
 
 /// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
 /// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
@@ -650,14 +670,117 @@ pub struct ConsumableRow {
     pub use_tag: String,
 }
 
-/// The extra damage of an attack's affix (`AffixStatData`): its share of the hit and the
-/// `DamageTypeData` `IntID` of its type.
+/// The extra damage of an affix (`AffixStatData`) of an attack or of an effect its attacker
+/// holds: its share of the hit and its type.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AffixDamage {
     /// `DamagePercentage`, 0 to 1.
     pub share: f64,
-    /// The `IntID` of its `DamageType`.
+    /// The `IntID` of its `DamageType` in `DamageTypeData`.
     pub damage_type: u8,
+    /// The category of its `DamageType`.
+    pub category: DamageCategory,
+    /// `IsAdditiveDamage`: it comes on top of the hit, else it takes its share from it.
+    pub additive: bool,
+}
+
+/// The affix rows with damage (`AffixStatData`) by lower-case `StatusID`: a damage row names one
+/// in another case (`AI_LIghtningDMG_75`), and retail applies it.
+fn affix_damages(
+    tables: &Tables,
+    damage_types: &HashMap<&str, u8>,
+    categories: &HashMap<&str, DamageCategory>,
+) -> HashMap<String, AffixDamage> {
+    tables
+        .affix_stat_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let damage_type = row.damage_type.as_deref()?;
+            Some((
+                row.status_id.to_lowercase(),
+                AffixDamage {
+                    share: row.damage_percentage?,
+                    damage_type: *damage_types.get(damage_type)?,
+                    category: categories.get(damage_type).copied().unwrap_or_default(),
+                    additive: row.is_additive_damage == Some(true),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// what a perk takes off the hits on its wearer (`ABS*` of its affix: the ward gems)
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerkWard {
+    /// `PerkID`
+    pub perk: String,
+    /// `ScalingPerGearScore`
+    pub scale: GearScoreScale,
+    /// (damage type `IntID`, share taken off)
+    pub absorbed: Vec<(u8, f64)>,
+    /// `OnlyInOpenWorld`: it gives nothing in an instance
+    pub only_in_open_world: bool,
+}
+
+/// the perks of `tables` whose affix has `ABS*` cells
+fn perk_wards(tables: &Tables, damage_types: &HashMap<&str, u8>) -> Vec<PerkWard> {
+    let absorbed: HashMap<String, Vec<(u8, f64)>> = tables
+        .affix_stat_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| {
+            (
+                row.status_id.to_lowercase(),
+                absorbed_by_type(row, damage_types),
+            )
+        })
+        .filter(|(_, absorbed)| !absorbed.is_empty())
+        .collect();
+    tables
+        .perk_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let affix = row.affix.as_deref()?.trim().to_lowercase();
+            Some(PerkWard {
+                perk: row.perk_id.clone(),
+                scale: GearScoreScale::of_cell(row.scaling_per_gear_score.as_deref()),
+                absorbed: absorbed.get(&affix)?.clone(),
+                only_in_open_world: row.only_in_open_world.unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// the (damage type `IntID`, `ABS*`) of the filled cells of `row`
+fn absorbed_by_type(row: &AffixStatData, damage_types: &HashMap<&str, u8>) -> Vec<(u8, f64)> {
+    let cells = [
+        row.abs_acid,
+        row.abs_arcane,
+        row.abs_corruption,
+        row.abs_fire,
+        row.abs_ice,
+        row.abs_lightning,
+        row.abs_nature,
+        row.abs_siege,
+        row.abs_slash,
+        row.abs_standard,
+        row.abs_strike,
+        row.abs_thrust,
+    ];
+    DAMAGE_TYPE_COLUMNS
+        .iter()
+        .zip(cells)
+        .filter_map(|(name, cell)| Some((*damage_types.get(name)?, cell.filter(|it| *it != 0.0)?)))
+        .collect()
+}
+
+/// The first affix with damage that the list cell `cell` names.
+fn affix_of(affixes: &HashMap<String, AffixDamage>, cell: Option<&str>) -> Option<AffixDamage> {
+    cell?
+        .split(AFFIX_SEPARATOR)
+        .find_map(|affix| affixes.get(&affix.trim().to_lowercase()).copied())
 }
 
 /// The `Category` of a `DamageTypeData` row: which armor takes a hit of the type off.
@@ -745,6 +868,8 @@ pub struct AttackRow {
     /// table; the same attacker sequence (own ALC child 15) gave the same length in every
     /// ledger.
     pub creature_hit_stun: u32,
+    /// What its hit does to a creature.
+    pub creature: CreatureHit,
     /// `StaggerDmgModifier`: multiplies the attacker weapon's `BaseStaggerDamage` when it hits a
     /// target whose grit is on; 0 without a number (Observed cells: `0` to `40`, one bad
     /// `0.0.5`).
@@ -790,6 +915,115 @@ impl TauntRow {
                 .unwrap_or_default(),
             boost: row.taunt_threat_boost_percentage.unwrap_or_default(),
         })
+    }
+}
+
+/// How a damage row's attack counts for a creature's reaction (`AttackType`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HitKind {
+    /// `Light`.
+    Light,
+    /// `Heavy`.
+    Heavy,
+    /// `Ability`.
+    Ability,
+    /// Every other cell (`Magic`, `Heartgem`) and an empty one.
+    #[default]
+    Other,
+}
+
+impl HitKind {
+    /// The kind of the `AttackType` cell `cell`.
+    fn of(cell: Option<&str>) -> Self {
+        match cell {
+            Some("Light") => Self::Light,
+            Some("Heavy") => Self::Heavy,
+            Some("Ability") => Self::Ability,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a damage row does to a creature: each cell is the `_AI` one, else the base one (the pair
+/// rule of [`AttackRow::power_level`]).
+///
+/// Observed (retail, a reeling mob's way along the hit in 0.8 s, median, single hits of one known
+/// row): cell 1.5 1.17 m (2,830 hits), 1.25 1.12 m (44), 1.0 0.82 m (108), 0.5 0.41 m (99), 0
+/// 0.00 m (92); 5,656 hits without a reaction 0.00 m.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CreatureHit {
+    /// Its kind.
+    pub kind: HitKind,
+    /// `PowerLevel_AI` and `BlockPowerLevel_AI` ([`Self::power_level`]).
+    power_level: u32,
+    blocked_power_level: u32,
+    /// `NoReaction`: it starts no full-body reaction.
+    pub no_reaction: bool,
+    /// `StunBreakoutIncrement_AI`: what a reaction to it adds to the creature's
+    /// `Chained_Reaction_Count`. Observed (retail, chains of one weapon on solo creatures, whose
+    /// limiter starts at 3): a hatchet's light attacks (0.75) reeled a fourth time in 74 of 74
+    /// chains and a fifth in 3 of 42, a great sword's heavy ones (1.0) a fourth in 6 of 72, a
+    /// great axe's (1.5) a third in 0 of 6.
+    pub breakout: f64,
+    /// `ImpactDistanceY_AI`, `BlockImpactDistanceY_AI` and `CritImpactDistanceY_AI`: the push
+    /// along the hit's way, m.
+    push_m: f64,
+    blocked_push_m: f64,
+    crit_push_m: f64,
+    /// `ImpactDecayRate`, `BlockImpactDecayRate` and `CritImpactDecayRate` (every `_AI` decay
+    /// cell of build 25810808 is empty).
+    decay: f64,
+    blocked_decay: f64,
+    crit_decay: f64,
+}
+
+impl CreatureHit {
+    /// The cells of `row`.
+    pub fn of_row(row: &DamageData) -> Self {
+        let either = |ai: Option<f64>, base: Option<f64>| ai.or(base).unwrap_or_default();
+        let level = |ai: Option<i64>, base: Option<i64>| {
+            ai.or(base)
+                .and_then(|level| u32::try_from(level).ok())
+                .unwrap_or_default()
+        };
+        Self {
+            kind: HitKind::of(row.attack_type.as_deref()),
+            power_level: level(row.power_level_ai, row.power_level),
+            blocked_power_level: level(row.block_power_level_ai, row.block_power_level),
+            no_reaction: row.no_reaction == Some(true),
+            breakout: row
+                .stun_breakout_increment_ai
+                .or(row.stun_breakout_increment)
+                .unwrap_or(EMPTY_BREAKOUT),
+            push_m: either(row.impact_distance_y_ai, row.impact_distance_y),
+            blocked_push_m: either(row.block_impact_distance_y_ai, row.block_impact_distance_y),
+            crit_push_m: either(row.crit_impact_distance_y_ai, row.crit_impact_distance_y),
+            decay: row.impact_decay_rate.unwrap_or_default(),
+            blocked_decay: row.block_impact_decay_rate.unwrap_or_default(),
+            crit_decay: row.crit_impact_decay_rate.unwrap_or_default(),
+        }
+    }
+
+    /// The power level of a hit that was `blocked` or not (Observed: 11 of 11 blocked shield bashes
+    /// and rushes, level 3 and blocked 2, played the creature's `r_B2`).
+    pub const fn power_level(&self, blocked: bool) -> u32 {
+        if blocked {
+            self.blocked_power_level
+        } else {
+            self.power_level
+        }
+    }
+
+    /// The push, m, and its decay of a hit that was `blocked` or a `crit`
+    /// ([`ImpactRow::of_hit`]).
+    pub const fn push(&self, blocked: bool, crit: bool) -> (f64, f64) {
+        if crit {
+            (self.crit_push_m, self.crit_decay)
+        } else if blocked {
+            (self.blocked_push_m, self.blocked_decay)
+        } else {
+            (self.push_m, self.decay)
+        }
     }
 }
 
@@ -963,6 +1197,14 @@ impl AttackRow {
     pub fn stagger(&self, weapon: &WeaponRow) -> f64 {
         weapon.stagger_damage * self.stagger_mod
     }
+
+    /// whether the effects its attacker holds add their parts to its hit
+    /// (every row but [`PLAIN_OBJECT_ROWS`])
+    pub fn takes_held_affixes(&self) -> bool {
+        !PLAIN_OBJECT_ROWS
+            .iter()
+            .any(|row| row.eq_ignore_ascii_case(&self.damage_id))
+    }
 }
 
 /// A spell a creature casts: the `SpellData` row a `CAGE-CastSpell` clip names by `SpellName`
@@ -1023,6 +1265,11 @@ pub struct CombatSource {
     pub ammo_types: Vec<(String, String)>,
     /// `AmmoItemDefinitions`: (id, `DamageModifier`) of every ammo item.
     pub ammo_damage: Vec<(String, f64)>,
+    /// `StatusEffectData`: (`StatusID`, its `OnHitAffixes` damage) of the effects that add some
+    /// to the hits of their holder.
+    pub effect_affixes: Vec<(String, AffixDamage)>,
+    /// `PerkData`: the perks that take a share off the hits on their wearer
+    pub perk_wards: Vec<PerkWard>,
     /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
     pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
@@ -1066,20 +1313,7 @@ impl CombatSource {
             .filter_map(|row| Some((row.type_id.as_str(), u8::try_from(row.int_id).ok()?)))
             .collect();
         let categories = DamageCategory::by_type(tables);
-        let affixes: HashMap<&str, AffixDamage> = tables
-            .affix_stat_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter_map(|row| {
-                Some((
-                    row.status_id.as_str(),
-                    AffixDamage {
-                        share: row.damage_percentage?,
-                        damage_type: *damage_types.get(row.damage_type.as_deref()?)?,
-                    },
-                ))
-            })
-            .collect();
+        let affixes = affix_damages(tables, &damage_types, &categories);
         let ammo_damage: Vec<(String, f64)> = tables
             .ammo_item_definitions
             .iter()
@@ -1242,6 +1476,16 @@ impl CombatSource {
                 .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
                 .collect(),
             ammo_damage,
+            effect_affixes: tables
+                .status_effect_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let affix = affix_of(&affixes, row.on_hit_affixes.as_deref())?;
+                    Some((row.status_id.clone(), affix))
+                })
+                .collect(),
+            perk_wards: perk_wards(tables, &damage_types),
             combo_rules: tables
                 .weapon_item_definitions
                 .iter()
@@ -1363,10 +1607,7 @@ impl CombatSource {
                         .as_deref()
                         .and_then(|name| categories.get(name).copied())
                         .unwrap_or_default(),
-                    affix: row.affixes.as_deref().and_then(|cell| {
-                        cell.split(AFFIX_SEPARATOR)
-                            .find_map(|affix| affixes.get(affix.trim()).copied())
-                    }),
+                    affix: affix_of(&affixes, row.affixes.as_deref()),
                     backstab: row.no_backstab != Some(true),
                     headshot: row.no_headshot != Some(true),
                     rune_charge: RuneChargeRow {
@@ -1384,6 +1625,7 @@ impl CombatSource {
                         .and_then(|frames| u32::try_from(frames).ok())
                         .unwrap_or(0),
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
+                    creature: CreatureHit::of_row(row),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
                     impact: ImpactRow::of_row(index, row),
@@ -1502,6 +1744,11 @@ pub struct CombatData {
     item_ranged_profiles: HashMap<String, String>,
     /// The damage factor of each ammo item, by lower-case item id.
     ammo_damage: HashMap<String, f64>,
+    /// The affix of each status effect that adds damage to its holder's hits, by the CRC-32 of
+    /// its lower-case id.
+    effect_affixes: Vec<(u32, AffixDamage)>,
+    /// the ward of each perk that has one, by lower-case perk id
+    perk_wards: HashMap<String, PerkWard>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1696,6 +1943,16 @@ impl CombatData {
             .iter()
             .map(|(id, factor)| (id.to_lowercase(), *factor))
             .collect();
+        let effect_affixes = source
+            .effect_affixes
+            .iter()
+            .map(|(id, affix)| (lowercase_crc32(id), *affix))
+            .collect();
+        let perk_wards = source
+            .perk_wards
+            .into_iter()
+            .map(|ward| (ward.perk.to_lowercase(), ward))
+            .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
             .iter()
@@ -1787,6 +2044,8 @@ impl CombatData {
             item_armors,
             item_ranged_profiles,
             ammo_damage,
+            effect_affixes,
+            perk_wards,
             item_heals,
             item_pvp_damage,
             table_attacks,
@@ -1878,6 +2137,37 @@ impl CombatData {
             .get(&ammo_id.to_lowercase())
             .copied()
             .unwrap_or(PLAIN_MOD)
+    }
+
+    /// The status effects that add damage to their holder's hits (`OnHitAffixes`): the CRC-32
+    /// of each lower-case `StatusID` and its affix. Observed (retail captures of build
+    /// 25810808): the hits of a musketeer with `AI_FireDamage_Buff` are half `Fire`.
+    pub fn effect_affixes(&self) -> &[(u32, AffixDamage)] {
+        &self.effect_affixes
+    }
+
+    /// the share that the worn `perks` (each with its item's gear score) take off a hit of
+    /// damage type `tag`: the sum of all copies. Observed (retail 3601, build 25810808): the
+    /// scales of two element parts of one hit are apart by the sum of the ward gems, 12 of 19
+    /// hits exactly, the other 7 nearer than without gems. outside the open world
+    /// (`in_open_world` false) the perks that work only there take nothing off
+    pub fn worn_ward(&self, perks: &[(&str, u32)], tag: u8, in_open_world: bool) -> f64 {
+        perks
+            .iter()
+            .filter_map(|(perk, gear_score)| {
+                let ward = self
+                    .perk_wards
+                    .get(&perk.to_lowercase())
+                    .filter(|ward| in_open_world || !ward.only_in_open_world)?;
+                let share: f64 = ward
+                    .absorbed
+                    .iter()
+                    .filter(|(damage_type, _)| *damage_type == tag)
+                    .map(|(_, share)| share)
+                    .sum();
+                Some(share * ward.scale.potency(*gear_score))
+            })
+            .sum()
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -2151,7 +2441,7 @@ mod tests {
                     "1H_Sword_Attack2",
                     "Thrust",
                     "0.28000000000000003",
-                    "AI_FireDMG_25",
+                    "AI_FIreDMG_25",
                 ],
                 &["Unknown_Type", "Mystery", "", "No_Such_Affix"],
                 &["No_Type", "", "x", ""],
@@ -2194,12 +2484,64 @@ mod tests {
             stab.affix,
             Some(AffixDamage {
                 share: 0.25,
-                damage_type: 5
-            })
+                damage_type: 5,
+                category: DamageCategory::Physical,
+                additive: false,
+            }),
+            "the row writes the affix in another case, as `Attack_Swipe_Water` of build 25810808"
         );
         assert_eq!(source.attacks[0].affix, None);
         assert_eq!(source.attacks[2].affix, None, "an affix without a row");
         assert_eq!(source.attacks[3].block_stamina_mod, 0.0, "not a number");
+    }
+
+    /// `1H_Sword_Attack2` (build 25810808): base push 0.5 m, against a creature 1.25 m.
+    #[test]
+    fn a_creature_takes_the_ai_cells_of_a_hit() {
+        let hit = |push_ai: Option<f64>| {
+            let row: DamageData = serde_json::from_value(serde_json::json!({
+                "damage_id": "1H_Sword_Attack2",
+                "attack_type": "Light",
+                "power_level": 1,
+                "power_level_ai": 2,
+                "block_power_level": 1,
+                "impact_distance_y": 0.5,
+                "impact_distance_y_ai": push_ai,
+                "impact_decay_rate": 0.8,
+            }))
+            .expect("a row");
+            CreatureHit::of_row(&row)
+        };
+        let creature = hit(Some(1.25));
+        assert_eq!(creature.kind, HitKind::Light);
+        assert_eq!(
+            (creature.power_level(false), creature.power_level(true)),
+            (2, 1)
+        );
+        assert_eq!(creature.push(false, false), (1.25, 0.8));
+        assert_eq!(
+            hit(None).push(false, false),
+            (0.5, 0.8),
+            "an empty cell takes the base one"
+        );
+    }
+
+    /// Retail 3601 (build 25810808): the sand elemental's shard under a fire and an arcane buff
+    /// hit in three parts and its explosion, in the same tick, in one.
+    #[test]
+    fn an_object_a_creature_leaves_hits_without_the_parts_of_its_effects() {
+        let takes = |damage_id: &str| {
+            AttackRow {
+                damage_id: damage_id.to_owned(),
+                ..source().attacks[0].clone()
+            }
+            .takes_held_affixes()
+        };
+        assert!(takes("ShardSpike"));
+        assert!(!takes("ShardSpikeExplosion"));
+        assert!(!takes("rock_fall_player"));
+        // retail 3601: both grenade hits of a commander under a fire buff have one part
+        assert!(!takes("grenade_explosion"));
     }
 
     #[test]
@@ -2765,6 +3107,8 @@ mod tests {
             gathering_types: Vec::new(),
             ammo_types: Vec::new(),
             ammo_damage: vec![(SHOT_AMMO.to_owned(), SHOT_AMMO_DAMAGE)],
+            effect_affixes: Vec::new(),
+            perk_wards: Vec::new(),
             combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
@@ -2819,6 +3163,7 @@ mod tests {
                     power_level: 0,
                     hit_stun: 0,
                     creature_hit_stun: 0,
+                    creature: CreatureHit::default(),
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
                     forced: false,
@@ -3250,6 +3595,106 @@ mod tests {
         );
         assert_eq!(data.ranged_profile_of_item("1hSwordT1"), None, "no profile");
         assert_eq!(data.ranged_profile_of_item("NoSuchItem"), None);
+    }
+
+    /// `Legion_Inspire_Buff` and its affix as build 25810808 has them.
+    #[test]
+    fn an_effect_with_on_hit_damage_has_its_affix() {
+        use ColumnKind::{Boolean, Number, String as Text};
+        const EFFECT: &str = "Legion_Inspire_Buff";
+        let affixes = sheet(
+            "AffixStatData",
+            &[
+                ("StatusID", Text),
+                ("DamagePercentage", Number),
+                ("DamageType", Text),
+                ("IsAdditiveDamage", Boolean),
+            ],
+            &[&["AI_CorruptionDMG_10_Additive", "0.1", "Slash", "1"]],
+        );
+        let effects = serde_json::json!([
+            { "status_id": EFFECT, "on_hit_affixes": "AI_CorruptionDMG_10_Additive" },
+            { "status_id": "No_Affix" },
+        ]);
+        let tables = Tables {
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            affix_stat_data: vec![Table::fill("affixes", &affixes).expect("affixes")],
+            status_effect_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: serde_json::from_value(effects).expect("rows"),
+            }],
+            ..Tables::default()
+        };
+        let affix = AffixDamage {
+            share: 0.1,
+            damage_type: 4,
+            category: DamageCategory::Physical,
+            additive: true,
+        };
+        let effect_affixes = CombatSource::from_tables(&tables).effect_affixes;
+        assert_eq!(effect_affixes, [(EFFECT.to_owned(), affix)]);
+        let data = CombatData::build(
+            CombatSource {
+                effect_affixes,
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data");
+        assert_eq!(data.effect_affixes(), [(lowercase_crc32(EFFECT), affix)]);
+    }
+
+    /// the shape of `PerkID_Gem_IceWard4` (build 25810808: `ABSIce` 0.04, no scale by gear
+    /// score); retail 3601: each worn copy adds
+    #[test]
+    fn worn_ward_gems_add_by_damage_type() {
+        use ColumnKind::{Number, String as Text};
+        const GEM: &str = "PerkID_Gem_Test";
+        const OPEN_WORLD_WARD: &str = "PerkID_Open_World_Ward";
+        const GEAR_SCORE: u32 = 800;
+        const SLASH: u8 = 4;
+        const THRUST: u8 = 5;
+        let affixes = sheet(
+            "AffixStatData",
+            &[("StatusID", Text), ("ABSSlash", Number)],
+            &[&["Test_Ward", "0.04"], &["No_Ward", ""]],
+        );
+        let perks = serde_json::json!([
+            { "perk_id": GEM, "affix": "test_ward", "channel": 0, "condition_event": "", "perk_type": "Gem" },
+            { "perk_id": "PerkID_Other", "affix": "No_Ward", "channel": 0, "condition_event": "", "perk_type": "Gem" },
+            { "perk_id": OPEN_WORLD_WARD, "affix": "Test_Ward", "channel": 0, "condition_event": "", "perk_type": "Generated", "only_in_open_world": true },
+        ]);
+        let tables = Tables {
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            affix_stat_data: vec![Table::fill("affixes", &affixes).expect("affixes")],
+            perk_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: serde_json::from_value(perks).expect("rows"),
+            }],
+            ..Tables::default()
+        };
+        let perk_wards = CombatSource::from_tables(&tables).perk_wards;
+        assert_eq!(perk_wards.len(), 2);
+        let data = CombatData::build(
+            CombatSource {
+                perk_wards,
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data");
+        let worn = [(GEM, GEAR_SCORE), (GEM, GEAR_SCORE), ("PerkID_Other", 1)];
+        for in_open_world in [true, false] {
+            let ward = data.worn_ward(&worn, SLASH, in_open_world);
+            assert!((ward - 0.08).abs() < 1e-9, "a gem works in every place");
+        }
+        assert_eq!(data.worn_ward(&worn, THRUST, true), 0.0);
+        assert_eq!(data.worn_ward(&[], SLASH, true), 0.0);
+        let open_world_only = [(OPEN_WORLD_WARD, GEAR_SCORE)];
+        assert!((data.worn_ward(&open_world_only, SLASH, true) - 0.04).abs() < 1e-9);
+        assert_eq!(data.worn_ward(&open_world_only, SLASH, false), 0.0);
     }
 
     #[test]

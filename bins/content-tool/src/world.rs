@@ -18,7 +18,7 @@ use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
-use nw_world::area_levels::AreaLevels;
+use nw_world::area_levels::{AreaLevels, AreaPostfixes};
 use nw_world::capitals::{capital_asset, parse_capitals_and_cookies};
 use nw_world::child_slices::{
     PlacedChild, PlacedGroup, SliceChildren, capital_placement, flat_copy_source_file, mob_groups,
@@ -35,6 +35,7 @@ use nw_world::records::{
     Capital, ChildSlice, HeightGrid, LevelInfo, PatrolPath, RecordCounts, Region, SpawnAi,
     WorldFile,
 };
+use nw_world::refresh_zones::set_refresh_zones;
 use nw_world::slice_data::{
     GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice, distribution_gde_id,
 };
@@ -60,6 +61,7 @@ use crate::error::ToolError;
 use crate::plant_gatherables::{
     PlantGatherables, PlantSlice, plant_points, plant_slice_keys, variation_gatherables,
 };
+use crate::refresh_zones::ZoneSlices;
 use crate::slice_meta::{slice_key, slice_pak_path};
 use crate::source::GameSource;
 
@@ -671,8 +673,11 @@ pub fn run_world(
         .collect::<Result<Vec<_>, _>>()?;
     let timed_assets = timed_by_asset(catalog.as_deref(), &built, &chunks, &timed)?;
     let placed = PlacedSlices::read(source, &built, catalog.as_deref())?;
+    let zone_slices = ZoneSlices::read(source)?;
     for ((world, _), chunks) in built.iter_mut().zip(&chunks) {
         placed.take_spawner_rules(world, &levels_of_areas);
+        world.refresh_zones = zone_slices.placed(placed.placed_capitals(world));
+        set_refresh_zones(&mut world.vitals, &world.refresh_zones);
         if world.level.name == OPEN_WORLD_LEVEL {
             let groups = placed.groups_of(world);
             stand_groups(world, &groups);
@@ -709,6 +714,25 @@ pub(crate) fn area_levels(tables: &Tables) -> AreaLevels {
             .iter()
             .flat_map(|table| &table.rows)
             .map(|row| (row.territory_id, row.ai_variant_level_override)),
+    )
+}
+
+/// The category postfix of each area of `tables` that has one.
+pub(crate) fn area_postfixes(tables: &Tables) -> AreaPostfixes {
+    AreaPostfixes::of(
+        tables
+            .territory_definition
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| {
+                let postfix = row.ai_variant_vitals_category_postfix_override.as_deref();
+                (row.territory_id, postfix)
+            }),
+        tables
+            .vitals_category_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| row.vitals_category_id.as_str()),
     )
 }
 
@@ -1002,7 +1026,7 @@ fn slice_children(
                 children.aliases.insert(path, entries);
             } else {
                 let script = slice_script(&root).map_err(read)?;
-                let mobs = spawner_mobs(&script);
+                let mobs = spawner_mobs(&script, &root);
                 if !mobs.is_empty() {
                     children.spawner_mobs.insert(path.clone(), mobs);
                 }

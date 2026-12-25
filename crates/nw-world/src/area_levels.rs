@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The level of a mob whose spawner takes it from the area (`m_useTerritoryLevelOverride`):
-//! `AIVariantLevelOverride` of the spawn's area, not the level that the level file lists.
+//! What a mob whose spawner says so takes from the area it stands in.
+//!
+//! Its level (`m_useTerritoryLevelOverride`): `AIVariantLevelOverride` of the spawn's area, not
+//! the level that the level file lists.
 //!
 //! Observed (retail captures, build 25810808): 454 of the 455 covered spawns with the switch had
 //! the level of their area; the other stands in no area with a level and had its own. None of the
 //! 19,607 covered spawns without the switch had the level of the area instead of its own.
 //! 483 of 483 covered camp mobs had the level of the area of the nearest listed spawn.
+//!
+//! Its vitals category (`m_useTerritoryPostfixOverride`): the category with
+//! `AIVariantVitalsCategoryPostfixOverride` of the area behind it (`Desert_Coyote_16BS04`), where
+//! the category table has that row. Observed (retail captures): with the areas of the nearest
+//! listed spawn, 485 of 487 such spawn cards, in the 12 areas of Brimstone Sands and 2 of First
+//! Light, had that category (32 without the postfix, 30 of them of a category with no such row:
+//! `FL_Beetle_09FL09`); the other 2 stood by the border of two areas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::records::{Position, VitalsSpawn};
+use crate::territory_areas::TerritoryArea;
 
 /// The mob level of each area that has one, by territory id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,16 +46,63 @@ impl AreaLevels {
         levels.all(|level| level == first).then_some(first)
     }
 
-    /// The level of the areas of the spawn of `vitals` nearest to `place` on the ground.
-    pub fn level_near(&self, vitals: &[VitalsSpawn], place: &Position) -> Option<u32> {
-        let ground_gap = |spawn: &VitalsSpawn| {
-            (spawn.position[0] - place[0]).hypot(spawn.position[1] - place[1])
-        };
-        let nearest = vitals
+    /// The level of those of `areas` that hold the ground point (`x`, `y`).
+    pub fn level_at(&self, areas: &[TerritoryArea], x: f32, y: f32) -> Option<u32> {
+        let around: Vec<u16> = areas
             .iter()
-            .min_by(|a, b| ground_gap(a).total_cmp(&ground_gap(b)))?;
-        self.level(&nearest.territory_ids)
+            .filter(|area| area.holds(x, y))
+            .map(|area| area.territory)
+            .collect();
+        self.level(&around)
     }
+}
+
+/// The category postfix of each area that has one, and the vitals categories that there are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AreaPostfixes {
+    by_area: HashMap<u16, String>,
+    /// The rows of the vitals category table, in lower case.
+    categories: HashSet<String>,
+}
+
+impl AreaPostfixes {
+    /// The areas of `rows` (`TerritoryID`, `AIVariantVitalsCategoryPostfixOverride`) with a
+    /// postfix, for the vitals categories `categories`.
+    pub fn of<'a>(
+        rows: impl IntoIterator<Item = (i64, Option<&'a str>)>,
+        categories: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            by_area: rows
+                .into_iter()
+                .filter_map(|(area, postfix)| {
+                    let postfix = postfix.filter(|postfix| !postfix.is_empty())?;
+                    Some((u16::try_from(area).ok()?, postfix.to_owned()))
+                })
+                .collect(),
+            categories: categories.into_iter().map(str::to_lowercase).collect(),
+        }
+    }
+
+    /// The category that `category` becomes in the first of `areas` whose postfix makes a category
+    /// there is; `None` when it stays.
+    pub fn category(&self, areas: &[u16], category: &str) -> Option<String> {
+        areas
+            .iter()
+            .filter_map(|area| self.by_area.get(area))
+            .map(|postfix| format!("{category}{postfix}"))
+            .find(|full| self.categories.contains(&full.to_lowercase()))
+    }
+}
+
+/// The areas of the spawn of `vitals` nearest to `place` on the ground.
+pub fn areas_near<'a>(vitals: &'a [VitalsSpawn], place: &Position) -> &'a [u16] {
+    let ground_gap =
+        |spawn: &VitalsSpawn| (spawn.position[0] - place[0]).hypot(spawn.position[1] - place[1]);
+    vitals
+        .iter()
+        .min_by(|a, b| ground_gap(a).total_cmp(&ground_gap(b)))
+        .map_or(&[], |nearest| nearest.territory_ids.as_slice())
 }
 
 #[cfg(test)]
@@ -86,13 +143,57 @@ mod tests {
     }
 
     #[test]
-    fn a_place_takes_the_level_of_the_nearest_spawns_area() {
+    fn a_place_takes_the_areas_of_the_nearest_spawn() {
         let vitals = [
             spawn(ROW, [PLACE[0] + 50.0, PLACE[1], 0.0], &[OTHER_AREA]),
             spawn(ROW, [PLACE[0] - 40.0, PLACE[1], 300.0], &[TERRITORY, AREA]),
         ];
 
-        assert_eq!(levels().level_near(&vitals, &PLACE), Some(AREA_LEVEL));
-        assert_eq!(levels().level_near(&[], &PLACE), None);
+        assert_eq!(areas_near(&vitals, &PLACE), [TERRITORY, AREA]);
+        assert!(areas_near(&[], &PLACE).is_empty());
+    }
+
+    /// Retail cards in Brimstone Sands (`Desert_Coyote_16BS08`) and on First Light
+    /// (`FL_Beetle_09FL09`, with no row of its own for the postfix).
+    #[test]
+    fn a_category_takes_the_postfix_of_its_area_where_the_table_has_that_row() {
+        const POSTFIX: &str = "_16BS08";
+        let postfixes = AreaPostfixes::of(
+            [(TERRITORY.into(), None), (AREA.into(), Some(POSTFIX))],
+            ["Desert_Coyote", "Desert_Coyote_16BS08", "FL_Beetle_09FL09"],
+        );
+        let areas = [TERRITORY, AREA];
+
+        assert_eq!(
+            postfixes.category(&areas, "Desert_Coyote").as_deref(),
+            Some("Desert_Coyote_16BS08")
+        );
+        assert_eq!(postfixes.category(&areas, "FL_Beetle_09FL09"), None);
+        assert_eq!(postfixes.category(&[TERRITORY], "Desert_Coyote"), None);
+    }
+
+    #[test]
+    fn a_ground_point_takes_the_level_of_the_area_around_it() {
+        const HALF_SIDE_M: f32 = 10.0;
+        let [x, y, _] = PLACE;
+        let square = |territory, middle: f32| TerritoryArea {
+            territory,
+            name: String::new(),
+            corners: vec![
+                [middle - HALF_SIDE_M, y - HALF_SIDE_M],
+                [middle + HALF_SIDE_M, y - HALF_SIDE_M],
+                [middle + HALF_SIDE_M, y + HALF_SIDE_M],
+                [middle - HALF_SIDE_M, y + HALF_SIDE_M],
+            ],
+            centre: PLACE,
+        };
+        let areas = [
+            square(TERRITORY, x),
+            square(AREA, x),
+            square(OTHER_AREA, x + 3.0 * HALF_SIDE_M),
+        ];
+
+        assert_eq!(levels().level_at(&areas, x, y), Some(AREA_LEVEL));
+        assert_eq!(levels().level_at(&areas, x - 2.0 * HALF_SIDE_M, y), None);
     }
 }

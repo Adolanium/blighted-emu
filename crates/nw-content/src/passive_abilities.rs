@@ -87,6 +87,24 @@ const BLOCKING_ROWS: [&str; 2] = [
 const RANGED_CELL: &str = "1";
 /// The `DamageData.AttackType` of an ability's hit.
 const ABILITY_ATTACK: &str = "Ability";
+/// the ability rows that a weapon shoots with its own ammo, not a spell's projectile.
+/// rapid shot Observed (retail level 26 to 34, one bow, 75 shots of the ranged attack
+/// `TripleShot` under 30 m): a bonus step of 5 % moves its hit by 0.06, the arrow's 1.2 x 0.05,
+/// and its last one's by 0.075; `ExplosionShot`'s 0.5 row by 0.025.
+/// musket Observed: stopping power hits for 0.9000 of a normal shot (level 17, 2 hits), powder
+/// burn for 1.1 of one (level 67, 9 of 11 hits) and power shot for 1.6 (5 of 7), all with the
+/// ammo on both. `Musket_Damage_PowderBurn_Upg` and `Musket_Damage_StoppingPower_Hipfire` are
+/// Inferred: same ability, same coefficient, and no hit tells the two rows apart. Unknown for the
+/// bow's other ability shots and the blunderbuss's
+const AMMO_ABILITY_ROWS: [&str; 7] = [
+    "Bow_RapidAttack_Standard",
+    "Bow_RapidAttack_KnockBack",
+    "MusketAttack_ChargedShot",
+    "Musket_Damage_PowderBurn",
+    "Musket_Damage_PowderBurn_Upg",
+    "Musket_Damage_StoppingPower",
+    "Musket_Damage_StoppingPower_Hipfire",
+];
 /// The `CDRImmediatelyOptions` that shortens every ability of the held weapon.
 const ACTIVE_WEAPON_SCOPE: &str = "ActiveWeapon";
 /// The `CDRImmediatelyOptions` that shortens every ability but the named one.
@@ -2060,14 +2078,17 @@ pub struct HitTraits {
     pub damage_type: Option<String>,
     /// The `Category` of that type.
     pub category: DamageCategory,
+    /// It is an ability's row that the weapon shoots with its own ammo ([`AMMO_ABILITY_ROWS`]).
+    pub ammo_ability: bool,
 }
 
 impl HitTraits {
-    /// whether it is a normal shot, which hits by its ammo's factor. an ability's does not
-    /// (Observed, retail level 26 to 32: 14 hits of the bow's `Bow_ExplosionShot_Projectile`
-    /// fit its 0.5 alone, none 0.5 x 1.2, with normal shots of 1.0 x 1.2 in the same play)
+    /// whether it hits by its ammo's factor: a normal shot, or an ability's that the weapon
+    /// shoots with its own ammo. a spell's projectile does not (Observed, retail level 26 to 32:
+    /// 14 hits of the bow's `Bow_ExplosionShot_Projectile` fit its 0.5 alone, none 0.5 x 1.2, and
+    /// its crit adds 0.5 x 0.3, with normal shots of 1.0 x 1.2 in the same play)
     pub fn takes_ammo(&self) -> bool {
-        self.ranged && self.attack_type.as_deref() != Some(ABILITY_ATTACK)
+        self.ranged && (self.ammo_ability || self.attack_type.as_deref() != Some(ABILITY_ATTACK))
     }
 }
 
@@ -2102,6 +2123,9 @@ impl PassiveAbilities {
                         category: filled(row.damage_type.as_deref())
                             .and_then(|name| categories.get(name).copied())
                             .unwrap_or_default(),
+                        ammo_ability: AMMO_ABILITY_ROWS
+                            .iter()
+                            .any(|shot| shot.eq_ignore_ascii_case(&row.damage_id)),
                     },
                 )
             })
@@ -2865,6 +2889,7 @@ mod tests {
                     ranged: false,
                     damage_type: Some("Strike".to_owned()),
                     category: DamageCategory::Physical,
+                    ammo_ability: false,
                 },
             )],
         );
@@ -2894,10 +2919,72 @@ mod tests {
             ranged,
             damage_type: None,
             category: DamageCategory::Physical,
+            ammo_ability: false,
         };
         assert!(hit("Light", true).takes_ammo());
         assert!(hit("Heavy", true).takes_ammo());
         assert!(!hit(ABILITY_ATTACK, true).takes_ammo());
         assert!(!hit("Light", false).takes_ammo());
+    }
+
+    /// The abilities of a `DamageTable` with the ranged ability rows `ids`.
+    fn ranged_abilities(ids: &[&str]) -> PassiveAbilities {
+        let rows: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "damage_id": id, "attack_type": ABILITY_ATTACK, "is_ranged": RANGED_CELL,
+                })
+            })
+            .collect();
+        PassiveAbilities::from_tables(&Tables {
+            damage_data: vec![crate::table::Table {
+                source_path: String::new(),
+                unique_id: "DamageTable".to_owned(),
+                rows: serde_json::from_value(rows.into()).expect("rows"),
+            }],
+            ..Tables::default()
+        })
+    }
+
+    fn takes_ammo(book: &PassiveAbilities, row: &str) -> bool {
+        book.hit(RowKey::of("DamageTable", row))
+            .expect("the row")
+            .takes_ammo()
+    }
+
+    /// The bow rows of build 25810808. Retail (level 27, one fight): rapid shot's 1.0 row hits
+    /// for 1.284 = 1.2 x 1.07 and its crit adds 0.36; the explosive arrow's 0.5 row hits for
+    /// 0.535 = 0.5 x 1.07 and its crit adds 0.15.
+    #[test]
+    fn the_bow_s_own_ability_shots_take_the_ammo_and_its_spells_do_not() {
+        let book = ranged_abilities(&[
+            "Bow_RapidAttack_Standard",
+            "Bow_RapidAttack_KnockBack",
+            "Bow_ExplosionShot_Projectile",
+        ]);
+        assert!(takes_ammo(&book, "Bow_RapidAttack_Standard"));
+        assert!(takes_ammo(&book, "Bow_RapidAttack_KnockBack"));
+        assert!(!takes_ammo(&book, "Bow_ExplosionShot_Projectile"));
+    }
+
+    /// The musket rows of build 25810808. Retail (level 17, one fight): the normal shot hits for
+    /// 437.539 and stopping power's 0.9 row for 393.785, the same 0.9 with the ammo on both.
+    #[test]
+    fn the_musket_s_ability_shots_take_the_ammo_and_its_bomb_does_not() {
+        let book = ranged_abilities(&[
+            "MusketAttack_ChargedShot",
+            "Musket_Damage_PowderBurn",
+            "Musket_Damage_PowderBurn_Upg",
+            "Musket_Damage_StoppingPower",
+            "Musket_Damage_StoppingPower_Hipfire",
+            "Musket_StickyBomb_Explosion",
+        ]);
+        assert!(takes_ammo(&book, "MusketAttack_ChargedShot"));
+        assert!(takes_ammo(&book, "Musket_Damage_PowderBurn"));
+        assert!(takes_ammo(&book, "Musket_Damage_PowderBurn_Upg"));
+        assert!(takes_ammo(&book, "Musket_Damage_StoppingPower"));
+        assert!(takes_ammo(&book, "Musket_Damage_StoppingPower_Hipfire"));
+        assert!(!takes_ammo(&book, "Musket_StickyBomb_Explosion"));
     }
 }

@@ -1089,7 +1089,7 @@ pub(crate) mod tests {
     use nw_capture::test_support::{envelope, record_at, server_datagram_at};
     use nw_messages::raw_id_of_entity;
     use nw_messages::{
-        AlcStamp, AssetId, BundleGroup, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT,
+        AlcStamp, AssetId, BundleGroup, DamageItem, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT,
         GatherableControllerState, HEALTHY_GATHERABLE, MeleeDamage, MobAnimation, MobStep,
         OWN_SPEED, StepPlace, StepScope, VitalsState,
     };
@@ -1166,6 +1166,8 @@ pub(crate) mod tests {
             default_tags: Vec::new(),
             fragment_ticks: BTreeMap::new(),
             reaction_paces: BTreeMap::new(),
+            reactions: None,
+            grit_windows: BTreeMap::new(),
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,
@@ -1364,12 +1366,13 @@ pub(crate) mod tests {
             PLAYER_NUMBER,
             &MeleeDamage {
                 attacker: MOB_NUMBER,
-                amount: DAMAGE,
                 max_health: PLAYER_MAX_HEALTH,
                 attacker_at: ATTACKER_AT,
-                tag: DAMAGE_TAG,
-                scale: ARMOR_SCALE,
-                fire: None,
+                items: vec![DamageItem {
+                    tag: DAMAGE_TAG,
+                    amount: DAMAGE,
+                    scale: ARMOR_SCALE,
+                }],
             },
         );
         ledger.server(HIT_MS, ON_DAMAGE_TYPE_INDEX, hit.encode().expect("hit"));

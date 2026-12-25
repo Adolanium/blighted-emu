@@ -7424,6 +7424,8 @@ mod tests {
                     default_tags: Vec::new(),
                     fragment_ticks: std::collections::BTreeMap::new(),
                     reaction_paces: std::collections::BTreeMap::new(),
+                    reactions: None,
+                    grit_windows: std::collections::BTreeMap::new(),
                     collider_radius_mm: None,
                     collider_offset_mm: None,
                     collider_line_mm: None,

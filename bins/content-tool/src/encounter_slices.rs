@@ -6,7 +6,8 @@
 //! - **Roots.** One row for each encounter slice of the level scripts and of the catacomb
 //!   tiles. The manager waits and each stage has the history of a waiting stage; the sim writes
 //!   the live states over them.
-//! - **Objects.** One row for each slice that a target, a tile slot or a seasonal group names
+//! - **Objects.** One row for each slice that a target, a tile slot, a seasonal group or a held
+//!   spawner ([`nw_world::random_encounters::HoldingObject`], with its loot container) names
 //!   and for each slice that these spawn, when it has a place component and no ALC (a slice
 //!   with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
 //!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
@@ -41,9 +42,11 @@ use nw_messages::{BundleMember, MemberState, VitalsData, VitalsState};
 use nw_sim_core::combat::{first_vitals, mob_max_health};
 use nw_world::camps::{POSITION, VITALS};
 use nw_world::catacomb_tiles::CatacombTiles;
+use nw_world::cocoons::container_of;
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
 use nw_world::level_script::{SPAWNER_SETTINGS_TYPE, VARIATION_DATA_TYPE};
 use nw_world::prefab_slices::ALC;
+use nw_world::random_encounters::RandomEncounters;
 use nw_world::seasonal_spawns::{ROW_LEVEL, SeasonalSpawns};
 use nw_world::slice_components::{ReplicatedComponent, replicated_components};
 
@@ -134,6 +137,16 @@ impl Named {
                 .filter(|gimmick| gimmick.level != ROW_LEVEL)
                 .map(|gimmick| (gimmick.spawns.slice.clone(), gimmick.level)),
         );
+        for object in RandomEncounters::load(layout)?
+            .held
+            .into_iter()
+            .filter_map(|held| held.object)
+        {
+            named
+                .objects
+                .extend(container_of(&object.slice).map(str::to_owned));
+            named.objects.insert(object.slice);
+        }
         Ok(named)
     }
 }

@@ -37,6 +37,7 @@ use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
 use nw_world::camps::CampSlices;
 use nw_world::catacomb_tiles::{CatacombSolids, CatacombTiles};
 use nw_world::claim_plots::ClaimPlots;
+use nw_world::cocoons::{cocoon_spawns, cocoons_of};
 use nw_world::collision::{LevelCollision, QueryFilter};
 use nw_world::collision_index::{CollisionIndex, NavMarkIndex};
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
@@ -56,9 +57,9 @@ use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::combat::{CombatSettings, ScriptSpawn};
 use crate::config::{SimConfig, SimConfigError, SimRole, load_sim_config};
 use crate::gameplay::{GameplayError, load_key_stack, load_shop};
-use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
+use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai, resolve_spawn_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
-use crate::player_content::{MobLooks, PlayerContent};
+use crate::player_content::{LevelCocoon, MobLooks, PlayerContent};
 use crate::player_scripts::{PlayerScripts, ScriptSource};
 use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
@@ -550,14 +551,32 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         objects = content.interaction_animations.len(),
         "interaction animations: the beds, chairs, rugs and pets a player can use"
     );
-    let spawn_looks = level_spawn_looks(
+    let mut spawn_looks = level_spawn_looks(
         &layout,
         &world_file,
         random_encounters.as_ref(),
         &content.mob_looks,
     );
+    if let Some(encounters) = &random_encounters {
+        let cocoons = cocoons_of(encounters, &world_file);
+        let dropped = cocoon_spawns(&cocoons, &world_file.vitals);
+        tracing::info!(
+            cocoons = cocoons.len(),
+            dropped_spawns = dropped.len(),
+            "spider cocoons: objects that players break, not mobs"
+        );
+        spawn_looks.drop_spawns(dropped);
+        content.cocoons = cocoons
+            .into_iter()
+            .map(|cocoon| LevelCocoon {
+                mob_ai: resolve_spawn_ai(&world_file, &cocoon.ai, &mob_ai),
+                cocoon,
+            })
+            .collect();
+    }
     content.spawn_looks = Arc::new(spawn_looks);
     content.spawn_buckets = Arc::new(level_spawn_buckets(&layout, &world_file));
+    content.refresh_zones = Arc::from(world_file.refresh_zones.as_slice());
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
             tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");

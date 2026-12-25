@@ -52,6 +52,58 @@ pub struct ReactionPace {
     pub hit_stun_us: u32,
 }
 
+/// The power levels a creature's reaction fragments are kept for: 0 to 5
+/// ([`CreatureReactions::fragments`]); a harder hit plays the last.
+pub const REACTION_POWER_LEVELS: u32 = 6;
+
+/// Which hits start a creature's full-body reaction: the test of its `Reaction` action (Observed:
+/// the 92 creature lists of build 25810808 test in one of these four ways).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReactionGate {
+    /// The attack's kind, its power level and the creature's `CreatureType` (the boar's list).
+    #[default]
+    CreatureType,
+    /// Any hit of power level 1 or more (the corvid's).
+    PowerLevel,
+    /// Any hit (the prey critter's).
+    Always,
+    /// No hit (most bosses).
+    Never,
+}
+
+/// The full-body reactions of a creature: its `Reaction` action and the reaction table it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatureReactions {
+    /// Which hits start one.
+    pub gate: ReactionGate,
+    /// How long after a reaction ends the count of its chain falls to 0, ms
+    /// (`ReactionTrackingComponent`: `m_exitReactionDelaySeconds` of the creature's slice).
+    pub chain_ms: u32,
+    /// The front fragment of each power level, 0 first; `None` for a level without one.
+    pub fragments: Vec<Option<String>>,
+    /// The same for a blocked hit.
+    pub blocked_fragments: Vec<Option<String>>,
+    /// The share of a hit's push the body takes, thousandths, for each power level, 0 first
+    /// (`ReactionMotion`: `Scale` times `PushBackScale` of the case that holds; the heavy
+    /// corruption list gives 0 from level 4).
+    pub push_permille: Vec<u32>,
+    /// The same while it holds the grit effect of a promoted elite (the `PromotedElite` case:
+    /// 0.15 in most lists).
+    pub elite_push_permille: Vec<u32>,
+}
+
+impl CreatureReactions {
+    /// The front fragment of `power_level` for a hit that was `blocked` or not.
+    pub fn fragment(&self, power_level: usize, blocked: bool) -> Option<&str> {
+        let fragments = if blocked {
+            &self.blocked_fragments
+        } else {
+            &self.fragments
+        };
+        fragments.get(power_level)?.as_deref()
+    }
+}
+
 /// One hit volume of a creature ([`CreatureRow::hit_volumes`]): a capsule (a sphere when its
 /// ends are one point) in the creature's root space, x right, y forward, z up, mm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +169,15 @@ pub struct CreatureRow {
     /// fragment without such an option is left out; a table from before this field has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
+    /// Its full-body reactions; `None` without a `Reaction` action, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<CreatureReactions>,
+    /// When its grit is on in each option of each fragment (the options of
+    /// [`Self::fragment_ticks`]): from and until, ms after the option starts (its `ActivateGrit`
+    /// clip; Observed: 49 of 1,758 retail hits in such a clip started a reaction). A fragment
+    /// without such a clip is left out, and so is each of a creature whose grit is its stamina.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
     /// The radius of its body's capsule, mm: the query shape of its slice's component whose
     /// filter is an `AICharacterCollider` one (a filter that blocks the player's,
     /// `default.collisionfilters`); `None` when its slice has none, or the table is older.
@@ -174,6 +235,8 @@ pub struct CreatureAnimation {
     default_tags: Vec<String>,
     fragment_ticks: BTreeMap<String, Vec<Option<u32>>>,
     reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
+    reactions: Option<CreatureReactions>,
+    grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
@@ -261,6 +324,17 @@ impl CreatureAnimation {
         option_of(self.reaction_paces.get(name)?, tail)
     }
 
+    /// Its full-body reactions ([`CreatureRow::reactions`]).
+    pub const fn reactions(&self) -> Option<&CreatureReactions> {
+        self.reactions.as_ref()
+    }
+
+    /// When its grit is on in fragment `name` ([`CreatureRow::grit_windows`], from and until, ms)
+    /// in the option that an entry of last byte `tail` plays.
+    pub fn grit_window(&self, name: &str, tail: u8) -> Option<[u32; 2]> {
+        option_of(self.grit_windows.get(name)?, tail)
+    }
+
     /// Whether the creature has tag `name`.
     pub fn has_tag(&self, name: &str) -> bool {
         self.tags.has(name)
@@ -346,6 +420,8 @@ impl CreatureAnimations {
                         default_tags: row.default_tags,
                         fragment_ticks: row.fragment_ticks,
                         reaction_paces: row.reaction_paces,
+                        reactions: row.reactions,
+                        grit_windows: row.grit_windows,
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
@@ -466,6 +542,11 @@ mod tests {
                 ("Alert".to_owned(), vec![Some(56), Some(73), None]),
             ]),
             reaction_paces: BTreeMap::from([("r_R2_F".to_owned(), vec![Some(BOAR_R2_PACE)])]),
+            reactions: None,
+            grit_windows: BTreeMap::from([(
+                "Attack_Gore".to_owned(),
+                vec![Some([0, 1_000]), None],
+            )]),
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
@@ -509,6 +590,13 @@ mod tests {
         assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
         assert_eq!(boar.reaction_pace("r_R2_F", 0x20), Some(BOAR_R2_PACE));
         assert_eq!(boar.reaction_pace("Alert", 0), None, "no stun clip");
+        assert_eq!(boar.grit_window("Attack_Gore", 2), Some([0, 1_000]));
+        assert_eq!(
+            boar.grit_window("Attack_Gore", 1),
+            None,
+            "no grit in this option"
+        );
+        assert_eq!(boar.grit_window("Move", 0), None);
     }
 
     #[test]

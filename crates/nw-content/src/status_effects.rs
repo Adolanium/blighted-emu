@@ -411,6 +411,10 @@ pub struct StatusEffectRule {
     /// less of a hit's stagger (`AI_Staggered_StaggerDamageResist`, the effect after a mob's
     /// stagger, "Reduce stagger damage taken for a period after being staggered": 0.5).
     pub stagger_reduction: f64,
+    /// `BaseDamage` of the ability it equips, when that ability asks for no event and no number
+    /// of foes: the share its holder's hits gain (`AI_Damage_Buff`, `AI_Brutal`: 0.25). a mob's
+    /// only: a player's equipped abilities run as passives
+    pub equipped_damage: f64,
     /// `EquipAbility`: the ability its holder holds while it holds the effect
     /// (`VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`).
     pub equip_ability: Option<String>,
@@ -707,6 +711,8 @@ pub struct EffectSourceRow {
     pub block_stamina_mod: Option<f64>,
     /// `StaggerDamageReduction` of the `AbilityData` row its `EquipAbility` names.
     pub stagger_reduction: Option<f64>,
+    /// `BaseDamage` of the same row, when it asks for no event and no number of foes.
+    pub equipped_damage: Option<f64>,
     /// `EquipAbility`.
     pub equip_ability: Option<String>,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
@@ -894,6 +900,7 @@ impl EffectSourceRow {
             block_stamina_mod: row.stamina_damage_modifier,
             // Its equip ability's: the row alone does not have it ([`StatusEffectSource`]).
             stagger_reduction: None,
+            equipped_damage: None,
             equip_ability: row
                 .equip_ability
                 .as_deref()
@@ -974,18 +981,35 @@ impl StatusEffectSource {
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.ability_id.to_lowercase(), row.stagger_damage_reduction?)))
             .collect();
+        let equipped_damages: HashMap<String, f64> = tables
+            .ability_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter(|row| {
+                row.on_hit != Some(true)
+                    && row.on_hit_taken != Some(true)
+                    && row.num_around_me.is_none()
+            })
+            .filter_map(|row| Some((row.ability_id.to_lowercase(), row.base_damage?)))
+            .collect();
         Self {
             effects: tables
                 .status_effect_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                .map(|row| EffectSourceRow {
-                    stagger_reduction: row
+                .map(|row| {
+                    let ability = row
                         .equip_ability
                         .as_deref()
-                        .and_then(|ability| stagger_reductions.get(&ability.trim().to_lowercase()))
-                        .copied(),
-                    ..EffectSourceRow::of(row)
+                        .map(|ability| ability.trim().to_lowercase());
+                    let of_ability = |cells: &HashMap<String, f64>| {
+                        ability.as_ref().and_then(|id| cells.get(id)).copied()
+                    };
+                    EffectSourceRow {
+                        stagger_reduction: of_ability(&stagger_reductions),
+                        equipped_damage: of_ability(&equipped_damages),
+                        ..EffectSourceRow::of(row)
+                    }
                 })
                 .collect(),
             damage_types: tables
@@ -1208,6 +1232,7 @@ fn rule(
         stamina_rate: row.stamina_rate.unwrap_or(0.0),
         block_stamina_mod: row.block_stamina_mod.unwrap_or(0.0),
         stagger_reduction: row.stagger_reduction.unwrap_or(0.0),
+        equipped_damage: row.equipped_damage.unwrap_or(0.0),
         equip_ability: row.equip_ability.clone(),
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),

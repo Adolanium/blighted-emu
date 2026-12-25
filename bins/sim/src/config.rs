@@ -87,7 +87,8 @@ pub struct CombatConfig {
     pub reach_margin_m: f32,
     /// Shortest time between two attacks of a player.
     pub min_attack_interval_ms: u64,
-    /// How long no player is near its camp before a normal dead mob comes back.
+    /// How long no player is near its camp before a dead mob comes back that has no time from
+    /// its refresh zone or its spawner.
     pub mob_respawn_ms: u64,
     /// Shortest time from a player's death to a respawn on its request.
     pub min_respawn_ms: u64,
