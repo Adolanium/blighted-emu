@@ -1234,12 +1234,12 @@ impl StartObject {
     }
 
     /// The changes of its script that are due by `now_ms` go out as one change. Whether it
-    /// stays: a scripted object goes in the tick after its last change.
+    /// stays: some scripted objects go in the tick after their last change.
     fn plays(&mut self, now_ms: u64) -> bool {
         let Some(run) = &mut self.script else {
             return true;
         };
-        if run.ended() {
+        if run.takes_object() {
             return false;
         }
         let changes = run.due(now_ms);
@@ -1772,7 +1772,7 @@ impl EncounterObjects {
     /// The gathered start objects whose delayed event ended by `now_ms` go, and the broken
     /// defended ones send their completions and go in the tick after the last
     /// ([`StartObject::stays_at`]);
-    /// the scripted ones send their due changes, and go after their last
+    /// the scripted ones send their due changes, and some go after their last
     /// ([`StartObject::plays`]). `server_ms` is the server time of the tick.
     pub(super) fn tick(&mut self, now_ms: u64, server_ms: u64) {
         self.server_ms = server_ms;

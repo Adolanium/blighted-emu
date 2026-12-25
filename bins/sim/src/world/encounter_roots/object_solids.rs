@@ -10,7 +10,8 @@
 //! The solids of a slice are those the open world's collision keeps at its own origin
 //! ([`super::super::town_stations::card_solids`]), by the object's gatherable state. A slice
 //! whose card has a timeline moves its body with it, and the collision does not say where to:
-//! such an object has no solid here.
+//! such an object has a solid here only while its script proves that it still stands closed (the
+//! holdout's door, [`super::object_scripts`]).
 //!
 //! The mobs' ground does not have them: no mob stops at one (Unknown for retail).
 
@@ -25,6 +26,7 @@ use nw_world::collision_index::CollisionIndex;
 
 use super::super::town_stations::card_solids_in;
 use super::super::{Player, SimWorld};
+use super::object_scripts::ScriptRun;
 use super::{EncounterObjects, StartObject};
 use crate::asset_solids::{ShownSolids, SliceSolids};
 
@@ -41,15 +43,21 @@ pub(super) struct ObjectSolids {
 }
 
 impl StartObject {
-    /// The state its solids stand in; `None` once it broke, and for one whose timeline moves
-    /// its body.
+    /// The state its solids stand in; `None` once it broke or its script took them, and for one
+    /// whose timeline moves its body when no script says that they still stand.
     fn solid_state(&self) -> Option<SliceState> {
         let broken = self.defended.is_some_and(|run| run.broken_at_ms.is_some());
-        let moves = self
-            .members
-            .iter()
-            .any(|member| member.state.type_index() == TIMELINE_TYPE_INDEX);
-        (!broken && !moves).then_some(if self.depleted {
+        let stands = self
+            .script
+            .as_ref()
+            .and_then(ScriptRun::solids_stand)
+            .unwrap_or_else(|| {
+                !self
+                    .members
+                    .iter()
+                    .any(|member| member.state.type_index() == TIMELINE_TYPE_INDEX)
+            });
+        (!broken && stands).then_some(if self.depleted {
             SliceState::Depleted
         } else {
             SliceState::Healthy
@@ -146,13 +154,21 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::town_props::TownProps;
     use nw_messages::DYNAMIC_SLICE_SUB_ID;
+    use nw_sim_core::Motion;
     use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
+    use nw_world::dungeon_scripts::{
+        Encounter, LevelScript, ObjectiveSpec, Spawn, Stage, StageObjective, Target, TargetSlice,
+    };
 
+    use super::super::object_scripts::{DOOR_SOLIDS_GO_MS, HOLDOUT_DOOR};
     use super::super::tests::{BARREL_ASSET, BARREL_SLICE, barrel_table};
     use super::*;
     use crate::player_content::PlayerContent;
-    use crate::world::tests::{join, world_with_spawns};
+    use crate::world::Vitals;
+    use crate::world::dungeon_script::{DungeonRun, OpenWorldRules};
+    use crate::world::tests::{join, table, world_with_spawns};
 
     const NOW_MS: u64 = 50_000;
     /// The test barrel: a box this high and half as wide to each side.
@@ -163,13 +179,29 @@ mod tests {
     /// Health no test barrel has: one hit breaks it.
     const HEAVY_HIT: u32 = 1_000_000;
     const PLAYER: u64 = 1;
+    /// The holdout door's asset, and its row of the encounter objects table.
+    const DOOR_ASSET: &str = "6ab34715226a58ceb7e3f58ceb6c4871";
+    const DOOR_MEMBERS: &str = r#"["010d010300000000000000000c3107",
+        "02af19010300010201000001020100000000", "03af19010300010301010001030100000000"]"#;
 
     /// A world with the barrel kind and its solid, and a player at x 0.
     fn world() -> SimWorld {
+        world_of(BARREL_ASSET, &barrel_table(None), false)
+    }
+
+    /// A world with the start objects of `table` and a solid of slice `asset_id`, which a
+    /// timeline moves when `moved`, and a player at x 0.
+    fn world_of(asset_id: &str, table: &TownProps, moved: bool) -> SimWorld {
         let mut asset = [0; 16];
-        hex::decode_to_slice(BARREL_ASSET, &mut asset).expect("asset id");
+        hex::decode_to_slice(asset_id, &mut asset).expect("asset id");
         let mut place = IDENTITY_AFFINE;
         place[2][3] = HALF_HEIGHT_M;
+        let body = Body { geometry: 0, place };
+        let (bodies, healthy) = if moved {
+            (Vec::new(), vec![body])
+        } else {
+            (vec![body], Vec::new())
+        };
         let collision = LevelCollision {
             geometries: vec![Geometry::Box {
                 half_extents: [HALF_WIDTH_M, HALF_WIDTH_M, HALF_HEIGHT_M],
@@ -178,8 +210,8 @@ mod tests {
                 slice: asset,
                 sub_id: DYNAMIC_SLICE_SUB_ID,
                 origin: super::super::super::town_stations::OWN_FRAME_ORIGIN,
-                bodies: vec![Body { geometry: 0, place }],
-                healthy: Vec::new(),
+                bodies,
+                healthy,
                 depleted: Vec::new(),
             }],
             ..LevelCollision::default()
@@ -190,7 +222,7 @@ mod tests {
             slice_solids: SliceSolids::of(&collision, &index),
             ..PlayerContent::default()
         });
-        world.encounter_objects = EncounterObjects::build(&barrel_table(None));
+        world.encounter_objects = EncounterObjects::build(table);
         join(&mut world, PLAYER, 0.0);
         world
     }
@@ -247,6 +279,38 @@ mod tests {
         assert_eq!(floor_over(&mut world, at), Some(on_top));
     }
 
+    /// The holdout's door holds players until its move timeline turns its collision off, and its
+    /// card stays (four retail plays, [`super::super::object_scripts`]).
+    #[test]
+    fn the_holdout_door_is_solid_until_it_opens() {
+        const EAST_M: f32 = 5.0;
+        const TICK_MS: u64 = 50;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{DOOR_ASSET}", "slice": "{HOLDOUT_DOOR}",
+            "members": {DOOR_MEMBERS}}}]}}"#
+        ))
+        .expect("table");
+        let mut world = world_of(DOOR_ASSET, &table, true);
+        let mut at = player_at(&mut world);
+        at.x += EAST_M;
+        world.encounter_objects.tick(NOW_MS, 0);
+        let door = world
+            .encounter_objects
+            .spawn(HOLDOUT_DOOR, [at.x, at.y, at.z], 0.0)
+            .expect("spawned");
+        let mut solid_at = |after_ms: u64| {
+            let now_ms = NOW_MS + after_ms;
+            world.encounter_objects.tick(now_ms, 0);
+            world.tick_object_solids(now_ms);
+            assert!(world.encounter_objects.stands(door), "its card stays");
+            floor_over(&mut world, at).is_some()
+        };
+        assert!(solid_at(0));
+        assert!(solid_at(DOOR_SOLIDS_GO_MS - TICK_MS));
+        assert!(!solid_at(DOOR_SOLIDS_GO_MS));
+        assert!(!solid_at(2 * DOOR_SOLIDS_GO_MS));
+    }
+
     #[test]
     fn another_layer_s_barrel_keeps_its_body() {
         let [mut broken, mut whole] = [world(), world()];
@@ -293,5 +357,224 @@ mod tests {
             .expect("spawned");
         world.tick_object_solids(NOW_MS);
         assert!(Arc::ptr_eq(&before, &world.mob_ground));
+    }
+
+    /// The step of the encounter tests.
+    const STEP_MS: u64 = 500;
+    /// The grace period of the trial's, the expedition's and the holdout's encounters.
+    const GRACE_S: u32 = 10;
+    const GRACE_MS: u64 = 10_000;
+
+    /// A stage that ends by itself after `limit_s`.
+    fn timed_stage(name: &str, limit_s: u32) -> Stage {
+        Stage {
+            name: name.to_owned(),
+            objectives: vec![StageObjective {
+                time_limit_s: limit_s,
+                succeed_on_timeout: true,
+                failure: false,
+                kind: ObjectiveSpec::InvasionWave,
+            }],
+            ..Stage::default()
+        }
+    }
+
+    /// An encounter at `at` that starts by itself and runs `stages` one after the other; its
+    /// target 0 is the object of slice `slice`.
+    fn encounter_at(at: Position, slice: &str, stages: Vec<Stage>) -> Encounter {
+        Encounter {
+            position: [at.x, at.y, at.z],
+            auto_activate: true,
+            grace_period_s: GRACE_S,
+            top_stages: (0..stages.len()).collect(),
+            stages,
+            targets: vec![Target {
+                name: slice.to_owned(),
+                slices: vec![TargetSlice {
+                    path: slice.to_owned(),
+                    ..TargetSlice::default()
+                }],
+            }],
+            ..Encounter::default()
+        }
+    }
+
+    /// The spawn of target 0 at `at`.
+    fn spawn_at(at: Position) -> Vec<Spawn> {
+        vec![Spawn {
+            target: 0,
+            count: 1,
+            locations: vec![[at.x, at.y, at.z]],
+            ..Spawn::default()
+        }]
+    }
+
+    fn script_of_one(encounter: Encounter) -> LevelScript {
+        LevelScript {
+            encounters: vec![encounter],
+            ..LevelScript::default()
+        }
+    }
+
+    /// Ticks the objects, the encounters and the solids of `world` to `to_ms`, in the sim's order.
+    fn play_to(world: &mut SimWorld, to_ms: u64) {
+        while world.last_now_ms < to_ms {
+            let now_ms = world.last_now_ms + STEP_MS;
+            world.last_now_ms = now_ms;
+            world.encounter_objects.tick(now_ms, 0);
+            world.tick_dungeon_script(now_ms);
+            world.tick_object_solids(now_ms);
+        }
+    }
+
+    /// The start object that stands, and whether an object has a body.
+    fn object_and_body(world: &SimWorld, at: Position) -> (Option<u64>, bool) {
+        let objects = &world.encounter_objects;
+        (
+            objects.numbers_near(at, HALF_WIDTH_M).next(),
+            objects.solids().is_some(),
+        )
+    }
+
+    fn vitals(world: &mut SimWorld) -> bevy_ecs::world::Mut<'_, Vitals> {
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Vitals>(entity).expect("vitals")
+    }
+
+    /// The stage times of `WorldEvent_Holdout` and its respawn, build 25810808: no stage has a
+    /// failure objective, and each one from `Wave_02 - Holdout` on ends by its time.
+    const HOLDOUT_SETUP_S: u32 = 3;
+    const HOLDOUT_STAGE_S: u32 = 60;
+    const HOLDOUT_CLEANUP_S: u32 = 3;
+    const HOLDOUT_RESPAWN_MS: u64 = 10_000;
+    /// The door's card comes when the setup ends (the test leaves the glyph's stage out).
+    const DOOR_CARD_MS: u64 = NOW_MS + STEP_MS + 3_000;
+    /// The slot stops 132.9 to 133.1 s after the card: 60 + 60 + 3 + 10 s (four retail plays).
+    const DOOR_GOES_MS: u64 = 133_000;
+    const DOOR_GOES_WITHIN_MS: u64 = 1_000;
+    /// The last step before the door's body goes, ms after its card.
+    const DOOR_LAST_SHUT_MS: u64 = DOOR_SOLIDS_GO_MS - DOOR_SOLIDS_GO_MS % STEP_MS;
+
+    /// A world whose holdout event has just shown its door, and the door's place.
+    fn holdout() -> (SimWorld, Position) {
+        const EAST_M: f32 = 5.0;
+        const NEAR_M: f32 = 120.0;
+        let props = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{DOOR_ASSET}", "slice": "{HOLDOUT_DOOR}",
+            "members": {DOOR_MEMBERS}}}]}}"#
+        ))
+        .expect("table");
+        let mut world = world_of(DOOR_ASSET, &props, true);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let mut at = player_at(&mut world);
+        at.x += EAST_M;
+        let mut hold = timed_stage("Wave_02 - Holdout", HOLDOUT_STAGE_S);
+        hold.spawns = spawn_at(at);
+        let encounter = encounter_at(
+            at,
+            HOLDOUT_DOOR,
+            vec![
+                timed_stage("Wave_00 - Setup", HOLDOUT_SETUP_S),
+                hold,
+                timed_stage("Wave_03 - Get Out", HOLDOUT_STAGE_S),
+                timed_stage("Wave_04 - Cleanup", HOLDOUT_CLEANUP_S),
+            ],
+        );
+        let rules = OpenWorldRules {
+            near_m: NEAR_M,
+            respawn_ms: HOLDOUT_RESPAWN_MS,
+        };
+        world.world_events = Some(DungeonRun::of_open_world(
+            script_of_one(encounter),
+            rules,
+            &|_| true,
+        ));
+        world.last_now_ms = NOW_MS;
+        play_to(&mut world, DOOR_CARD_MS - STEP_MS);
+        assert_eq!(object_and_body(&world, at), (None, false));
+        play_to(&mut world, DOOR_CARD_MS);
+        assert!(matches!(object_and_body(&world, at), (Some(_), true)));
+        (world, at)
+    }
+
+    /// The next door of the event is shut for its whole time again.
+    fn assert_next_door_is_whole(world: &mut SimWorld, at: Position, last: Option<u64>) {
+        let from_ms = world.last_now_ms;
+        while object_and_body(world, at).0.is_none() {
+            let next_ms = world.last_now_ms + STEP_MS;
+            assert!(next_ms <= from_ms + 2 * HOLDOUT_RESPAWN_MS);
+            play_to(world, next_ms);
+        }
+        let card_ms = world.last_now_ms;
+        let (door, body) = object_and_body(world, at);
+        assert!(body);
+        assert_ne!(door, last);
+        play_to(world, card_ms + DOOR_LAST_SHUT_MS);
+        assert_eq!(object_and_body(world, at), (door, true));
+        play_to(world, card_ms + DOOR_LAST_SHUT_MS + STEP_MS);
+        assert_eq!(object_and_body(world, at), (door, false));
+    }
+
+    #[test]
+    fn the_holdout_door_opens_at_its_time_and_goes_with_its_event() {
+        let (mut world, at) = holdout();
+        let (door, _) = object_and_body(&world, at);
+        play_to(&mut world, DOOR_CARD_MS + DOOR_LAST_SHUT_MS);
+        assert_eq!(object_and_body(&world, at), (door, true));
+        play_to(&mut world, DOOR_CARD_MS + DOOR_LAST_SHUT_MS + STEP_MS);
+        assert_eq!(object_and_body(&world, at), (door, false));
+        play_to(&mut world, DOOR_CARD_MS + DOOR_GOES_MS - STEP_MS);
+        assert_eq!(object_and_body(&world, at), (door, false));
+        play_to(
+            &mut world,
+            DOOR_CARD_MS + DOOR_GOES_MS + DOOR_GOES_WITHIN_MS,
+        );
+        assert_eq!(object_and_body(&world, at), (None, false));
+        assert_next_door_is_whole(&mut world, at, door);
+    }
+
+    /// Everybody dies while the door is shut: it stays shut through the event's grace period,
+    /// then the reset takes its body and its card together.
+    #[test]
+    fn the_holdout_door_goes_with_the_reset_of_its_event() {
+        const DEATH_MS: u64 = 30_000;
+        let (mut world, at) = holdout();
+        let (door, _) = object_and_body(&world, at);
+        play_to(&mut world, DOOR_CARD_MS + DEATH_MS);
+        let alive = *vitals(&mut world);
+        vitals(&mut world).health.take(u32::MAX);
+        let wiped_ms = world.last_now_ms + STEP_MS;
+        play_to(&mut world, wiped_ms + GRACE_MS - STEP_MS);
+        assert_eq!(object_and_body(&world, at), (door, true));
+        play_to(&mut world, wiped_ms + GRACE_MS);
+        assert_eq!(object_and_body(&world, at), (None, false));
+        *vitals(&mut world) = alive;
+        assert_next_door_is_whole(&mut world, at, door);
+    }
+
+    /// Everybody leaves while the door is shut: the stages left end by their time, so the event
+    /// goes on and the door opens at its time.
+    #[test]
+    fn the_holdout_door_opens_at_its_time_when_everybody_left() {
+        const LEFT_MS: u64 = 30_000;
+        const AWAY_M: f32 = 500.0;
+        let (mut world, at) = holdout();
+        let (door, _) = object_and_body(&world, at);
+        play_to(&mut world, DOOR_CARD_MS + LEFT_MS);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let away = Position {
+            x: at.x + AWAY_M,
+            ..at
+        };
+        let motion = Motion::new(away, world.last_now_ms, &world.settings.limits);
+        world
+            .world
+            .get_mut::<super::super::super::Body>(entity)
+            .expect("body")
+            .motion = motion;
+        play_to(&mut world, DOOR_CARD_MS + DOOR_LAST_SHUT_MS);
+        assert_eq!(object_and_body(&world, at), (door, true));
+        play_to(&mut world, DOOR_CARD_MS + DOOR_LAST_SHUT_MS + STEP_MS);
+        assert_eq!(object_and_body(&world, at), (door, false));
     }
 }

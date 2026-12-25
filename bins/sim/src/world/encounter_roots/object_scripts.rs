@@ -1,6 +1,6 @@
-//! The start objects that play a script of their own from their card to their end: retail sends
-//! their timelines and delayed events at fixed times after the card, with no player or stage
-//! action between, and the object goes after its last change.
+//! The start objects that play a script of their own from their card on: retail sends their
+//! timelines and delayed events at fixed times after the card, with no player or stage action
+//! between. The object then goes after its last change, or stays until its stage ends it.
 //!
 //! Observed (own capture of the Windsward Demon Storm quests, 2026-11-30, the storm priest
 //! `Damned_Cultist_Named_03`): each of his swarmer portals is the part
@@ -15,6 +15,15 @@
 //! (12,998 ms); events 5 and 6 done (13,998 ms). The first portal's slot was free for another
 //! card 14,267 ms after its card. Inferred: the portal goes in the tick after its last change, as
 //! a broken defended object does.
+//!
+//! The holdout's door ([`HOLDOUT_DOOR`], timelines of components 2 and 3) opens by itself.
+//! Observed (four whole plays of retail captures, ms after the card): timeline 3 plays at 49 to
+//! 108 ms, timeline 2 at 60,914 to 61,047 ms (its head then 33 ms on), timeline 3 stops at
+//! 62.25 s (62,181 to 62,313 ms), timeline 2 stops at 18.023 s (78,914 to 79,045 ms) and the
+//! slot stops with the stages, 132.9 to 133.1 s. Observed in the slice's timelines: a clip of
+//! timeline 3 turns timeline 2 on at 60.95 s, and a clip of timeline 2 turns the entity
+//! `Collision` off at 10.308 s, which is 71.3 s after the card. No player was inside the door
+//! before that; the first came through it 71.4 s after the card in two of the plays.
 
 use nw_messages::timeline_state::TimelineState;
 use nw_messages::{BundleMember, DelayedEventState, MemberState};
@@ -56,6 +65,30 @@ const PORTAL_OPEN_VERSION: u64 = 3;
 const PORTAL_CLOSE_VERSION: u64 = 5;
 const PORTAL_OPEN_END_VERSION: u64 = 6;
 
+/// The holdout's door.
+pub(super) const HOLDOUT_DOOR: &str =
+    "slices/pois/ancient/design/holdout/worldevent_object_holdout_door_anim.dynamicslice";
+/// Its timer timeline and its move timeline.
+const DOOR_TIMER_TIMELINE: u64 = 3;
+const DOOR_MOVE_TIMELINE: u64 = 2;
+/// When its timer plays, ms after the card (Observed 49 to 108 ms).
+const DOOR_TIMER_PLAYS_MS: u64 = 50;
+/// Its timer's length, as retail sends it (`42790002`).
+const DOOR_TIMER_S: f32 = 62.250_008;
+const DOOR_TIMER_ENDS_MS: u64 = DOOR_TIMER_PLAYS_MS + 62_250;
+/// When its move timeline plays: the timer's clip `Move` at 60.95 s.
+const DOOR_MOVE_PLAYS_MS: u64 = DOOR_TIMER_PLAYS_MS + 60_950;
+/// Its move timeline's length, as retail sends it (`41902eed`).
+const DOOR_MOVE_S: f32 = 18.022_913;
+const DOOR_MOVE_ENDS_MS: u64 = DOOR_MOVE_PLAYS_MS + 18_023;
+/// When players can pass it: the move timeline's clip `collision` at 10.308 s.
+pub(super) const DOOR_SOLIDS_GO_MS: u64 = DOOR_MOVE_PLAYS_MS + 10_308;
+/// The timeline versions of its changes (one count for both, as a gate's).
+const DOOR_TIMER_VERSION: u64 = 3;
+const DOOR_MOVE_VERSION: u64 = 4;
+const DOOR_TIMER_END_VERSION: u64 = 5;
+const DOOR_MOVE_END_VERSION: u64 = 6;
+
 /// One change of a scripted object's state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ScriptChange {
@@ -71,10 +104,12 @@ enum ScriptChange {
     EventStarts { component: u64, delay_s: f32 },
     /// Delayed event `component` is done.
     EventDone { component: u64 },
+    /// A clip of its playing timeline or an event turns its solids off; sends nothing.
+    SolidsGo,
 }
 
 impl ScriptChange {
-    /// The member that sends it.
+    /// The member that sends it; `None` for a change the client makes by itself.
     fn member(self) -> Option<BundleMember> {
         let event = |component, state| BundleMember {
             component,
@@ -97,6 +132,7 @@ impl ScriptChange {
                 },
             )),
             Self::EventDone { component } => Some(event(component, DELAY_DONE)),
+            Self::SolidsGo => None,
         }
     }
 }
@@ -112,6 +148,8 @@ struct ScriptStep {
 #[derive(Debug, PartialEq)]
 pub(super) struct ObjectScript {
     slice: &'static str,
+    /// Whether the object goes in the tick after its last change.
+    goes_at_end: bool,
     /// In time order.
     steps: &'static [ScriptStep],
 }
@@ -138,73 +176,116 @@ impl ObjectScript {
 }
 
 /// The scripted start objects.
-const OBJECT_SCRIPTS: [ObjectScript; 1] = [ObjectScript {
-    slice: CHAPLAIN_PORTAL,
-    steps: &[
-        ScriptStep {
-            at_ms: PORTAL_OPENS_MS,
-            changes: &[ScriptChange::TimelinePlays {
-                component: PORTAL_OPEN_TIMELINE,
-                version: PORTAL_OPEN_VERSION,
-            }],
-        },
-        ScriptStep {
-            at_ms: PORTAL_CLOSES_MS,
-            changes: &[
-                ScriptChange::EventStarts {
+const OBJECT_SCRIPTS: [ObjectScript; 2] = [
+    ObjectScript {
+        slice: CHAPLAIN_PORTAL,
+        goes_at_end: true,
+        steps: &[
+            ScriptStep {
+                at_ms: PORTAL_OPENS_MS,
+                changes: &[ScriptChange::TimelinePlays {
+                    component: PORTAL_OPEN_TIMELINE,
+                    version: PORTAL_OPEN_VERSION,
+                }],
+            },
+            ScriptStep {
+                at_ms: PORTAL_CLOSES_MS,
+                changes: &[
+                    ScriptChange::EventStarts {
+                        component: PORTAL_FIRST_END,
+                        delay_s: PORTAL_FIRST_END_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: PORTAL_LAST_ENDS[0],
+                        delay_s: PORTAL_LAST_END_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: PORTAL_LAST_ENDS[1],
+                        delay_s: PORTAL_LAST_END_S,
+                    },
+                    ScriptChange::EventDone {
+                        component: PORTAL_CLOSE_STARTS[0],
+                    },
+                    ScriptChange::EventDone {
+                        component: PORTAL_CLOSE_STARTS[1],
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: PORTAL_CLOSE_PLAYS_MS,
+                changes: &[ScriptChange::TimelinePlays {
+                    component: PORTAL_CLOSE_TIMELINE,
+                    version: PORTAL_CLOSE_VERSION,
+                }],
+            },
+            ScriptStep {
+                at_ms: PORTAL_OPEN_ENDS_MS,
+                changes: &[ScriptChange::TimelineEnds {
+                    component: PORTAL_OPEN_TIMELINE,
+                    version: PORTAL_OPEN_END_VERSION,
+                    length_s: PORTAL_OPEN_S,
+                }],
+            },
+            ScriptStep {
+                at_ms: PORTAL_FIRST_END_DONE_MS,
+                changes: &[ScriptChange::EventDone {
                     component: PORTAL_FIRST_END,
-                    delay_s: PORTAL_FIRST_END_S,
-                },
-                ScriptChange::EventStarts {
-                    component: PORTAL_LAST_ENDS[0],
-                    delay_s: PORTAL_LAST_END_S,
-                },
-                ScriptChange::EventStarts {
-                    component: PORTAL_LAST_ENDS[1],
-                    delay_s: PORTAL_LAST_END_S,
-                },
-                ScriptChange::EventDone {
-                    component: PORTAL_CLOSE_STARTS[0],
-                },
-                ScriptChange::EventDone {
-                    component: PORTAL_CLOSE_STARTS[1],
-                },
-            ],
-        },
-        ScriptStep {
-            at_ms: PORTAL_CLOSE_PLAYS_MS,
-            changes: &[ScriptChange::TimelinePlays {
-                component: PORTAL_CLOSE_TIMELINE,
-                version: PORTAL_CLOSE_VERSION,
-            }],
-        },
-        ScriptStep {
-            at_ms: PORTAL_OPEN_ENDS_MS,
-            changes: &[ScriptChange::TimelineEnds {
-                component: PORTAL_OPEN_TIMELINE,
-                version: PORTAL_OPEN_END_VERSION,
-                length_s: PORTAL_OPEN_S,
-            }],
-        },
-        ScriptStep {
-            at_ms: PORTAL_FIRST_END_DONE_MS,
-            changes: &[ScriptChange::EventDone {
-                component: PORTAL_FIRST_END,
-            }],
-        },
-        ScriptStep {
-            at_ms: PORTAL_LAST_ENDS_DONE_MS,
-            changes: &[
-                ScriptChange::EventDone {
-                    component: PORTAL_LAST_ENDS[0],
-                },
-                ScriptChange::EventDone {
-                    component: PORTAL_LAST_ENDS[1],
-                },
-            ],
-        },
-    ],
-}];
+                }],
+            },
+            ScriptStep {
+                at_ms: PORTAL_LAST_ENDS_DONE_MS,
+                changes: &[
+                    ScriptChange::EventDone {
+                        component: PORTAL_LAST_ENDS[0],
+                    },
+                    ScriptChange::EventDone {
+                        component: PORTAL_LAST_ENDS[1],
+                    },
+                ],
+            },
+        ],
+    },
+    ObjectScript {
+        slice: HOLDOUT_DOOR,
+        goes_at_end: false,
+        steps: &[
+            ScriptStep {
+                at_ms: DOOR_TIMER_PLAYS_MS,
+                changes: &[ScriptChange::TimelinePlays {
+                    component: DOOR_TIMER_TIMELINE,
+                    version: DOOR_TIMER_VERSION,
+                }],
+            },
+            ScriptStep {
+                at_ms: DOOR_MOVE_PLAYS_MS,
+                changes: &[ScriptChange::TimelinePlays {
+                    component: DOOR_MOVE_TIMELINE,
+                    version: DOOR_MOVE_VERSION,
+                }],
+            },
+            ScriptStep {
+                at_ms: DOOR_TIMER_ENDS_MS,
+                changes: &[ScriptChange::TimelineEnds {
+                    component: DOOR_TIMER_TIMELINE,
+                    version: DOOR_TIMER_END_VERSION,
+                    length_s: DOOR_TIMER_S,
+                }],
+            },
+            ScriptStep {
+                at_ms: DOOR_SOLIDS_GO_MS,
+                changes: &[ScriptChange::SolidsGo],
+            },
+            ScriptStep {
+                at_ms: DOOR_MOVE_ENDS_MS,
+                changes: &[ScriptChange::TimelineEnds {
+                    component: DOOR_MOVE_TIMELINE,
+                    version: DOOR_MOVE_END_VERSION,
+                    length_s: DOOR_MOVE_S,
+                }],
+            },
+        ],
+    },
+];
 
 /// The script of the start objects of slice `slice`, when they have one.
 pub(super) fn script_of(slice: &str) -> Option<&'static ObjectScript> {
@@ -248,8 +329,22 @@ impl ScriptRun {
     }
 
     /// Every step of its script went out.
-    pub(super) fn ended(&self) -> bool {
+    fn ended(&self) -> bool {
         self.next >= self.script.steps.len()
+    }
+
+    /// Whether its object goes now: its script ended and takes the object with it.
+    pub(super) fn takes_object(&self) -> bool {
+        self.script.goes_at_end && self.ended()
+    }
+
+    /// Whether the object's solids still stand; `None` when its script does not say when they go.
+    pub(super) fn solids_stand(&self) -> Option<bool> {
+        self.script
+            .steps
+            .iter()
+            .position(|step| step.changes.contains(&ScriptChange::SolidsGo))
+            .map(|goes| goes >= self.next)
     }
 }
 
@@ -307,28 +402,86 @@ mod tests {
     /// A tolerance of two server ticks on the retail times.
     const TICKS_MS: u64 = 70;
 
-    #[test]
-    fn the_chaplain_portal_sends_the_retail_changes_at_the_retail_times() {
+    /// The changes the script of `slice` sends: (ms after the card, component, state), and the
+    /// ms at which its solids stopped standing.
+    fn played(slice: &str) -> (Vec<(u64, u64, MemberState)>, Option<u64>) {
         const START_MS: u64 = 1_000_000;
         const STEP_MS: u64 = 10;
-        let script = script_of(CHAPLAIN_PORTAL).expect("the portal's script");
+        let script = script_of(slice).expect("the object's script");
         let mut run = ScriptRun::new(script, START_MS);
-        let mut sent: Vec<(u64, u64, MemberState)> = Vec::new();
+        let mut sent = Vec::new();
+        let mut solids_went = None;
         let mut now = START_MS;
         while !run.ended() {
             now += STEP_MS;
+            let stood = run.solids_stand();
             for member in run.due(now) {
                 sent.push((now - START_MS, member.component, member.state));
             }
+            if stood == Some(true) && run.solids_stand() == Some(false) {
+                solids_went = Some(now - START_MS);
+            }
         }
-        let retail = retail_changes();
+        (sent, solids_went)
+    }
+
+    /// Checks that `sent` are the changes of `retail`, each within [`TICKS_MS`].
+    fn assert_as_retail(sent: &[(u64, u64, MemberState)], retail: &[(u64, u64, MemberState)]) {
         assert_eq!(sent.len(), retail.len(), "{sent:?}");
         for ((ms, component, state), (retail_ms, retail_component, retail_state)) in
-            sent.iter().zip(&retail)
+            sent.iter().zip(retail)
         {
             assert_eq!((component, state), (retail_component, retail_state));
             assert!(ms.abs_diff(*retail_ms) <= TICKS_MS, "{ms} vs {retail_ms}");
         }
+    }
+
+    #[test]
+    fn the_chaplain_portal_sends_the_retail_changes_at_the_retail_times() {
+        let (sent, solids_went) = played(CHAPLAIN_PORTAL);
+        assert_as_retail(&sent, &retail_changes());
+        assert_eq!(solids_went, None);
+    }
+
+    /// Retail `99a_msq_01b_learnsoulwardens` (card at 245.635 s), with our versions: the
+    /// capture's count also goes up with each play head it sends.
+    #[test]
+    fn the_holdout_door_opens_at_the_retail_times() {
+        /// The first player inside the door, ms after the card (to 0.1 s), in two retail plays.
+        const FIRST_PLAYER_THROUGH_MS: u64 = 71_400;
+        let timeline = |body: [u8; 15]| MemberState::Recorded {
+            class: TIMELINE_TYPE_INDEX,
+            body: body.to_vec(),
+        };
+        let retail = [
+            (
+                68,
+                3,
+                timeline([1, 3, 0, 1, 3, 1, 1, 0, 1, 3, 1, 0, 0, 0, 0]),
+            ),
+            (
+                61_033,
+                2,
+                timeline([1, 3, 0, 1, 4, 1, 1, 0, 1, 4, 1, 0, 0, 0, 0]),
+            ),
+            (
+                62_268,
+                3,
+                timeline([1, 3, 0, 1, 5, 1, 0, 0, 1, 5, 1, 0x42, 0x79, 0x00, 0x02]),
+            ),
+            (
+                79_031,
+                2,
+                timeline([1, 3, 0, 1, 6, 1, 0, 0, 1, 6, 1, 0x41, 0x90, 0x2e, 0xed]),
+            ),
+        ];
+        let (sent, solids_went) = played(HOLDOUT_DOOR);
+        assert_as_retail(&sent, &retail);
+        let went = solids_went.expect("its solids go");
+        assert!(
+            (FIRST_PLAYER_THROUGH_MS - 2 * TICKS_MS..=FIRST_PLAYER_THROUGH_MS).contains(&went),
+            "{went}"
+        );
     }
 
     #[test]
