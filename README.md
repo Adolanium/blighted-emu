@@ -2,6 +2,12 @@
 
 A preservation server emulator for New World: Aeternum. The official servers shut down on 2027-01-31.
 
+> [!WARNING]
+> **This is not ready for a server that people play on.** It is early development work. Many parts of
+> the game are missing or wrong, things that work today can break tomorrow, and characters can be lost.
+> Please do not use it to set up a private server. The code is public so that people can read it, test
+> it and help. [docs/progress.json](docs/progress.json) lists what does not work yet.
+
 - Players use their own legal copy of the final PC client. This project never distributes Amazon game files.
 - The emulator runs on standard dedicated servers, with no AWS dependency.
 - It is non-commercial.
