@@ -3,7 +3,8 @@
 //! from the game paks: every spawn group capital of the open world (the capitals that
 //! `dungeon-scripts` reads as spawn groups), each slice its spawners spawn (their slice asset and
 //! the entries of their alias asset), and in that slice each entity whose rigid body of filter
-//! `DamageableStructure` holds a box ([`nw_world::level_script::DamageBox`]): the box placed at
+//! `DamageableStructure` holds a box ([`nw_world::level_script::DamageBox`]), or a physics mesh (the
+//! box around it, [`structure_mesh_boxes`]): the box placed at
 //! each location of the spawner (the capital's placement after the location's place in the group
 //! slice, then the entity's place in the structure slice), with the structure's vitals row and
 //! its spawner's respawn time.
@@ -21,7 +22,7 @@ use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, STRUCTURE_BOXES};
 use nw_world::level_script::{DamageBox, SliceScript, Transform};
 use nw_world::structure_boxes::{StructureBox, StructureBoxes};
 
-use crate::collision::PakIndex;
+use crate::collision::{PakIndex, structure_mesh_boxes};
 use crate::dungeon_scripts::{
     PakSlices, SliceSource, is_spawn_group, position_of, read_alias, read_script, script_placements,
 };
@@ -46,17 +47,9 @@ pub struct StructureBoxesReport {
     pub missing_slices: Vec<String>,
 }
 
-/// The uniform scale of `place`: the length of its turned x axis.
-fn scale_of(place: &Transform) -> f64 {
-    (0..3)
-        .map(|row| place.basis[row][0] * place.basis[row][0])
-        .sum::<f64>()
-        .sqrt()
-}
-
 /// Whether `place` keeps the up axis up (a turn about z only).
 fn upright(place: &Transform) -> bool {
-    let scale = scale_of(place);
+    let [_, _, scale] = place.scale();
     scale > 0.0 && place.basis[2][2] / scale >= 1.0 - UPRIGHT_SLACK
 }
 
@@ -77,14 +70,14 @@ pub fn placed_box(
         translation: hit.centre.map(f64::from),
         ..Transform::default()
     });
-    let scale = scale_of(place) as f32;
+    let scale = place.scale();
     Some(StructureBox {
         vitals_id: vitals_id.to_owned(),
         slice: slice.to_owned(),
         spawn: position_of(spawn),
         spawn_yaw_deg: spawn.yaw_degrees() as f32,
         centre: position_of(&centre),
-        half_extents: hit.half_extents.map(|half| half * scale),
+        half_extents: std::array::from_fn(|axis| hit.half_extents[axis] * scale[axis] as f32),
         yaw_deg: place.yaw_degrees() as f32,
         respawn_s,
     })
@@ -167,6 +160,15 @@ pub fn build_structure_boxes(
                 else {
                     continue;
                 };
+                let mut structure = SliceScript::clone(&structure);
+                if structure.variant().is_some() || structure.creature_vitals().is_some() {
+                    let meshes = structure_mesh_boxes(index, &slice)?;
+                    for entity in &mut structure.entities {
+                        entity.damage_box = entity
+                            .damage_box
+                            .or_else(|| meshes.get(&entity.id).copied());
+                    }
+                }
                 for place in &places {
                     let (found, leaning) = structure_boxes(&structure, &slice, place, respawn_s);
                     report.leaning += leaning;
@@ -272,6 +274,23 @@ mod tests {
         let (boxes, left_out) = structure_boxes(&veil_slice(), SLICE, &leaning, None);
         assert!(boxes.is_empty());
         assert_eq!(left_out, 1);
+    }
+
+    /// The Mourningdale lighthouse veil: its slice stretches the mesh by 0.29, 3 and 2.01.
+    #[test]
+    fn a_stretched_structure_s_box_stretches_along_each_axis() {
+        let stretched = Transform {
+            basis: [[0.29, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 2.01]],
+            translation: VEIL_PLACE.map(f64::from),
+        };
+        let hit = DamageBox {
+            centre: [0.0, 0.0, 3.411],
+            half_extents: [3.217, 1.739, 3.368],
+        };
+        let veil = placed_box("veil", SLICE, (&stretched, &stretched), hit, None).expect("upright");
+        assert!(near(veil.half_extents, [0.933, 5.217, 6.770]), "{veil:?}");
+        // It stands on the ground, not 6 m over it.
+        assert!((veil.centre[2] - veil.half_extents[2] - VEIL_PLACE[2]).abs() < 0.1);
     }
 
     #[test]

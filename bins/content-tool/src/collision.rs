@@ -85,12 +85,13 @@ use nw_world::capitals::{capital_asset, capital_id, parse_capitals};
 use nw_world::collision::{
     Affine, Body, BodyEntity, BodySource, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision,
     NavMark, NavMarkKind, QuestVolume, SliceState, SolidFor, Stands, StatedBody, compose,
-    hull_planes, invert, place_of,
+    hull_planes, invert, place_of, transform_point,
 };
 use nw_world::collision::{GapTeleport, SolidsTurn, StateTimeline, TimedSolids};
 use nw_world::collision_index::CollisionIndex;
 use nw_world::level_script::{
-    ClipAction, DETECTION_OFFSET_NAME, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, LevelScriptError,
+    ClipAction, DAMAGEABLE_STRUCTURE_FILTER, DETECTION_OFFSET_NAME, DamageBox,
+    LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, LevelScriptError, PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
     TIMELINE_ASSET_NAME, TIMELINE_TYPE, TimelineLayer, asset, timeline_asset_layers,
 };
 use nw_world::records::WorldFile;
@@ -1901,6 +1902,113 @@ fn flatten_shapes(shape: &Shape, parent: &Affine, out: &mut Vec<(Affine, Geometr
         ShapeKind::Unsupported { .. } => return 1,
     }
     0
+}
+
+/// The least and greatest corner of `shapes` along the axes of the space they are placed in;
+/// `None` without a shape.
+fn shape_bounds(shapes: &[(Affine, Geometry)]) -> Option<([f32; AXES], [f32; AXES])> {
+    let mut bounds: Option<([f32; AXES], [f32; AXES])> = None;
+    for (place, geometry) in shapes {
+        let (points, radius) = match geometry {
+            Geometry::Mesh { points, .. } | Geometry::Convex { points, .. } => {
+                (points.clone(), 0.0)
+            }
+            Geometry::Box { half_extents } => (
+                (0..1_u8 << AXES)
+                    .map(|corner| {
+                        std::array::from_fn(|axis| {
+                            if corner >> axis & 1 == 0 {
+                                -half_extents[axis]
+                            } else {
+                                half_extents[axis]
+                            }
+                        })
+                    })
+                    .collect(),
+                0.0,
+            ),
+            Geometry::Sphere { radius } => (vec![[0.0; AXES]], *radius),
+            Geometry::Capsule { from, to, radius } | Geometry::Cylinder { from, to, radius } => {
+                (vec![*from, *to], *radius)
+            }
+        };
+        for point in points {
+            let at = transform_point(place, point);
+            let (least, most) = bounds.get_or_insert((at, at));
+            for axis in 0..AXES {
+                let row = &place[axis];
+                let reach = radius * row[0].hypot(row[1]).hypot(row[2]);
+                least[axis] = least[axis].min(at[axis] - reach);
+                most[axis] = most[axis].max(at[axis] + reach);
+            }
+        }
+    }
+    bounds
+}
+
+/// The boxes around the physics assets of the slice at `path`: for each entity whose rigid body
+/// of filter [`DAMAGEABLE_STRUCTURE_FILTER`] or [`PLAYER_DAMAGEABLE_STRUCTURE_FILTER`] has no
+/// query shape of its own, the box around its physics asset (`m_rnrAsset`, else its mesh's), in
+/// the entity's frame. Observed: the `Collision` entity of
+/// `worldevent_destr_starterbeach_cave_veil_01`, the second Demon Storm veil.
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when the slice, the asset catalog or a physics asset cannot be read.
+pub(crate) fn structure_mesh_boxes(
+    index: &PakIndex,
+    path: &str,
+) -> Result<HashMap<u64, DamageBox>, CollisionError> {
+    let entities = slice_entities(&stream_of(path, &index.read(path)?)?, &Names::new());
+    let mut assets = Vec::new();
+    for entity in &entities {
+        let (Some(id), Some(body)) = (entity.id, &entity.body) else {
+            continue;
+        };
+        let takes_hits = [
+            DAMAGEABLE_STRUCTURE_FILTER,
+            PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
+        ]
+        .contains(&body.filter.as_str());
+        if !takes_hits || (body.rnr.is_none() && body.shape.is_some()) {
+            continue;
+        }
+        if let Some(key) = body.rnr.or(entity.mesh) {
+            assets.push((id, key));
+        }
+    }
+    let mut boxes = HashMap::new();
+    if assets.is_empty() {
+        return Ok(boxes);
+    }
+    let wanted = assets.iter().map(|(_, key)| *key).collect();
+    let paths = paths_of(&index.read(ASSET_CATALOG_ENTRY)?, &wanted)?;
+    for (id, key) in assets {
+        let Some(asset_path) = paths.get(&key).map(|path| mesh_rnr_path(path)) else {
+            continue;
+        };
+        if !index.has(&asset_path) {
+            continue;
+        }
+        let asset = parse_rnr(&index.read(&asset_path)?).map_err(|source| CollisionError::Rnr {
+            path: asset_path.clone(),
+            source,
+        })?;
+        let mut shapes = Vec::new();
+        for shape in &asset.shapes {
+            flatten_shapes(shape, &IDENTITY_AFFINE, &mut shapes);
+        }
+        if let Some((least, most)) = shape_bounds(&shapes) {
+            boxes.insert(
+                id,
+                DamageBox {
+                    centre: std::array::from_fn(|axis| f32::midpoint(least[axis], most[axis])),
+                    half_extents: std::array::from_fn(|axis| (most[axis] - least[axis]) * 0.5),
+                },
+            );
+        }
+    }
+    Ok(boxes)
 }
 
 /// What a level's collision build found.
@@ -3723,6 +3831,21 @@ const fn small_index(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_physics_asset_s_box_is_around_its_placed_shapes() {
+        let mut up = IDENTITY_AFFINE;
+        up[2][3] = 4.0;
+        let box_shape = Geometry::Box {
+            half_extents: [1.0, 2.0, 3.0],
+        };
+        let ball = Geometry::Sphere { radius: 2.0 };
+        assert_eq!(
+            shape_bounds(&[(up, box_shape), (IDENTITY_AFFINE, ball)]),
+            Some(([-2.0, -2.0, -2.0], [2.0, 2.0, 7.0]))
+        );
+        assert_eq!(shape_bounds(&[]), None);
+    }
 
     fn element(name: &str, type_id: [u8; 16], value: Vec<u8>, children: Vec<Element>) -> Element {
         Element {
