@@ -78,6 +78,10 @@ const FIGHT_PLACE_M: f32 = 30.0;
 const WALK_ON_M: f32 = 60.0;
 /// The wait at a go-to place for the task to count before the bot tries the next place, ms.
 pub const GO_WAIT_MS: u64 = 10_000;
+/// How long a go-to task that did not count at its mark goes on before the bot plays the other
+/// branch open beside it, ms (live 2026-12-25 22:19:17 UTC: 10 minutes at a wall that the cannon
+/// of the other branch opens).
+pub const GO_ON_MS: u64 = 30_000;
 /// The `KillEnemyType` of a player.
 const PLAYER_ENEMY: &str = "Player";
 /// The game events of a fight with players that a task counts.
@@ -942,12 +946,25 @@ impl Quester {
         // A task the bot plays comes before one the server ends by itself.
         known.sort_by_key(|(task, _)| waits_on_server(task));
         let mut why = None;
+        let open: Vec<u32> = known
+            .iter()
+            .map(|(task, _)| lowercase_crc32(&task.id))
+            .collect();
         for (task, progress) in known {
             let crc = lowercase_crc32(&task.id);
             if self.stalled.contains(&crc) {
                 continue;
             }
-            if self.stalls(crc, progress, now_ms) {
+            let stalls = self.stalls(crc, progress, now_ms);
+            let gives_way = matches!(task.kind, TaskKind::Go)
+                && self
+                    .rounds
+                    .missed_for(now_ms)
+                    .is_some_and(|missed_ms| missed_ms >= GO_ON_MS)
+                && open
+                    .iter()
+                    .any(|other| *other != crc && !self.stalled.contains(other));
+            if stalls || gives_way {
                 self.stalled.push(crc);
                 why.get_or_insert_with(|| format!("task {} made no progress", task.id));
                 continue;
@@ -1182,10 +1199,12 @@ impl Quester {
                 let item = item
                     .as_deref()
                     .ok_or_else(|| format!("task {} names no item", task.id))?;
-                let next =
-                    self.errands
-                        .obtain(&scene, item, task.count, &task.sources, FIRST_DEPTH)?;
-                Ok(next.unwrap_or(QuestNext::Stand))
+                self.errands.collect(
+                    &scene,
+                    (&task.id, progress),
+                    (item, task.count),
+                    &task.sources,
+                )
             }
             TaskKind::Equip { item } => self.item(&scene, item, ItemAct::Wear),
             TaskKind::UseItem { item } => self.item(&scene, item, ItemAct::Use),
@@ -2301,6 +2320,52 @@ mod tests {
         assert_eq!(
             quester.lines(),
             [format!("{QUEST}: task {KILL} made no progress")]
+        );
+    }
+
+    #[test]
+    fn a_go_to_task_that_does_not_count_gives_way_to_the_other_branch() {
+        const PEAK: &str = "01_Intro_GoToPeak";
+        const PICK: u32 = 1;
+        let mut fork = objective(QUEST, None, None);
+        fork.tasks[0].choices = vec![(PICK, 1)];
+        fork.tasks.insert(
+            0,
+            GuideTask {
+                id: PEAK.to_owned(),
+                kind: TaskKind::Go,
+                count: 1,
+                places: vec![KILL_PLACE, [KILL_PLACE[0] + WALK_ON_M, KILL_PLACE[1]]],
+                choices: vec![(PICK, 0)],
+                ..GuideTask::default()
+            },
+        );
+        let guide = Arc::new(QuestGuide {
+            objectives: vec![fork],
+            ..(*guide()).clone()
+        });
+        let entry = |index, task: &str| TaskEntry {
+            instance: INSTANCE,
+            index,
+            task: lowercase_crc32(task),
+            progress: 0,
+            state: TaskWireState::Active,
+        };
+        let world = World::with_objectives(
+            vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)],
+            vec![entry(1, PEAK), entry(2, KILL)],
+        );
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        let mut step = |now_ms| quester.step(&world, KILL_PLACE, now_ms);
+        assert_eq!(step(0), QuestNext::Stand);
+        step(GO_WAIT_MS);
+        assert!(matches!(
+            step(GO_WAIT_MS + GO_ON_MS - 1),
+            QuestNext::Walk { .. }
+        ));
+        assert_eq!(
+            step(GO_WAIT_MS + GO_ON_MS),
+            QuestNext::Fight { at: KILL_PLACE }
         );
     }
 

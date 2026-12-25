@@ -189,6 +189,8 @@ pub const OBJECT_AGAIN_MS: u64 = 15_000;
 pub const SOURCE_WAIT_MS: u64 = 300_000;
 /// How long a source that gave nothing stays out, ms.
 pub const SOURCE_AGAIN_MS: u64 = 900_000;
+/// How long a held item may take to count for its task before the bot gets it again, ms.
+pub const HELD_COUNT_MS: u64 = 5_000;
 /// An object this near one of the task's places is preferred to one elsewhere, m.
 pub const TASK_AREA_M: f32 = 120.0;
 /// The share of a recipe's fee a station takes: one of this many parts ([`station_fee`]).
@@ -225,6 +227,8 @@ pub struct Rounds {
     tried: Vec<usize>,
     /// Since when the bot stands at the current place, ms.
     arrived_ms: Option<u64>,
+    /// When the first place was tried with no progress, ms.
+    missed_ms: Option<u64>,
 }
 
 /// How [`Rounds`] goes through its places.
@@ -276,8 +280,15 @@ impl Rounds {
         } else if now_ms.saturating_sub(*self.arrived_ms.get_or_insert(now_ms)) >= rule.wait_ms {
             self.tried.push(index);
             self.arrived_ms = None;
+            self.missed_ms.get_or_insert(now_ms);
         }
         Some(place)
+    }
+
+    /// How long ago the first place was tried with no progress, ms; `None` when none was yet.
+    pub fn missed_for(&self, now_ms: u64) -> Option<u64> {
+        self.missed_ms
+            .map(|missed_ms| now_ms.saturating_sub(missed_ms))
     }
 }
 
@@ -403,6 +414,8 @@ pub struct Errands {
     /// What the bot tries for each item, by lowercase id, and for each step, by [`STEP_KEY`] and
     /// its lowercase id.
     attempts: BTreeMap<String, Attempt>,
+    /// The step whose item is in the bag and does not count yet, and since when, ms.
+    held: Option<(String, u64)>,
     /// The sources that gave nothing, by lowercase item id and source index, and until when
     /// each stays out, ms.
     dry: BTreeMap<(String, usize), u64>,
@@ -440,6 +453,7 @@ impl Errands {
             rng: Rng::new(seed),
             used: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            held: None,
             dry: BTreeMap::new(),
             door: None,
             talked: None,
@@ -497,6 +511,7 @@ impl Errands {
         self.guide = guide;
         self.used.clear();
         self.attempts.clear();
+        self.held = None;
         self.dry.clear();
         self.door = None;
         self.talked = None;
@@ -1320,13 +1335,50 @@ impl Errands {
         sources: &[GuideSource],
         count: u32,
     ) -> Result<QuestNext, String> {
+        let guide = Arc::clone(&self.guide);
+        let sources = near_first(&guide, scene.near, sources);
         self.first_working(
             scene,
-            &format!("{STEP_KEY}{}", step.to_lowercase()),
+            &step_key(step),
             progress,
-            sources.iter(),
+            sources.into_iter(),
             count,
-            0,
+            FIRST_DEPTH,
+        )
+    }
+
+    /// The next step of the step `step` that wants `count` of item `item`, of which `progress`
+    /// counted. A gather task counts what the player gets, not what the bag held before it
+    /// (`TaskGatherItems`): the bot gets those again.
+    pub fn collect(
+        &mut self,
+        scene: &Scene<'_>,
+        (step, progress): (&str, u32),
+        (item, count): (&str, u32),
+        own: &[GuideSource],
+    ) -> Result<QuestNext, String> {
+        if let Some(next) = self.obtain(scene, item, count, own, FIRST_DEPTH)? {
+            self.held = None;
+            return Ok(next);
+        }
+        let since_ms = match &self.held {
+            Some((held, since_ms)) if held == step => *since_ms,
+            _ => {
+                self.held = Some((step.to_owned(), scene.now_ms));
+                scene.now_ms
+            }
+        };
+        if scene.now_ms.saturating_sub(since_ms) < HELD_COUNT_MS {
+            return Ok(QuestNext::Stand);
+        }
+        let guide = Arc::clone(&self.guide);
+        self.first_working(
+            scene,
+            &step_key(step),
+            progress,
+            own.iter().chain(guide.item_sources(item)),
+            count.saturating_sub(progress).max(1),
+            FIRST_DEPTH,
         )
     }
 
@@ -1673,6 +1725,38 @@ impl Errands {
     }
 }
 
+/// `sources` in their order, but the gathers with no object near `places` last when another one has
+/// one there (the two cannons of `12A_MSQ_08_DestroyRune`: 5 m and 670 m from its place).
+fn near_first<'s>(
+    guide: &QuestGuide,
+    places: &[[f32; 2]],
+    sources: &'s [GuideSource],
+) -> Vec<&'s GuideSource> {
+    let is_near = |source: &GuideSource| match source {
+        GuideSource::Gather { gatherable, .. } => {
+            guide.gatherable(gatherable).is_some_and(|gatherable| {
+                gatherable.objects.iter().any(|object| {
+                    places
+                        .iter()
+                        .any(|place| distance(*place, flat(object.place)) <= TASK_AREA_M)
+                })
+            })
+        }
+        _ => false,
+    };
+    let mut ordered: Vec<_> = sources.iter().collect();
+    if sources.iter().any(is_near) {
+        ordered
+            .sort_by_key(|source| matches!(source, GuideSource::Gather { .. }) && !is_near(source));
+    }
+    ordered
+}
+
+/// The key of step `step` in [`Errands::attempts`].
+fn step_key(step: &str) -> String {
+    format!("{STEP_KEY}{}", step.to_lowercase())
+}
+
 /// The recipe the step `next` crafts; `None` for a step that crafts nothing.
 fn crafted<'g>(guide: &'g QuestGuide, next: &QuestNext) -> Option<&'g GuideRecipe> {
     let QuestNext::Play { choices, .. } = next else {
@@ -1939,6 +2023,54 @@ mod tests {
 
     fn obtain(errands: &mut Errands, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
         errands.obtain(scene, INGOT, 2, &[], 0)
+    }
+
+    #[test]
+    fn a_gather_near_the_task_comes_before_one_far_away() {
+        const FAR_VEIN: &str = "FarVein";
+        const FAR_PLACE: [f32; 3] = [900.0, 0.0, 5.0];
+        let mut with_far = (*guide()).clone();
+        with_far.gatherables.push(GuideGatherable {
+            id: FAR_VEIN.to_owned(),
+            objects: vec![GuideObject {
+                place: FAR_PLACE,
+                ..GuideObject::default()
+            }],
+            ..GuideGatherable::default()
+        });
+        let gather = |id: &str| GuideSource::Gather {
+            gatherable: id.to_owned(),
+            tag: None,
+        };
+        let sources = [gather(FAR_VEIN), gather("Vein")];
+        let order = |place: [f32; 3]| -> Vec<GuideSource> {
+            near_first(&with_far, &[flat(place)], &sources)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(order(VEIN_PLACE), [gather("Vein"), gather(FAR_VEIN)]);
+        assert_eq!(order(FAR_PLACE), sources);
+        assert_eq!(order([5000.0, 0.0, 0.0]), sources, "none is near");
+    }
+
+    /// Live 2026-12-25 21:34:44 UTC: a bot with the flag of a quest it took again stood 5 minutes.
+    #[test]
+    fn an_item_the_bag_held_before_its_gather_step_is_got_again() {
+        const STEP: &str = "Gather_Ore";
+        let held = world(1);
+        let mut errands = Errands::new(guide(), 1);
+        let mut collect = |now_ms| {
+            errands.collect(
+                &scene(&held, SMELTER_PLACE, now_ms),
+                (STEP, 0),
+                (ORE, 1),
+                &[],
+            )
+        };
+        assert_eq!(collect(0), Ok(QuestNext::Stand));
+        assert_eq!(collect(HELD_COUNT_MS - 1), Ok(QuestNext::Stand));
+        assert_ne!(collect(HELD_COUNT_MS), Ok(QuestNext::Stand));
     }
 
     #[test]
