@@ -234,7 +234,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/station-buildings.json` | install | `content-tool station-buildings` | The settlement stations stand without their buildings |
 | `open-world/interaction-animations.json` | install | `content-tool interaction-animations` (reads the open world file) | The sim does not start: the player script runner needs it |
 | `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner spawns one mob per alias entry on one place (two axe throwers where retail has one), all with the row's most seen look |
-| `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |
+| `open-world/random-encounters.json` | install | `content-tool random-encounters` (reads the merged bundle and the open world file) | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |
 | `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
 | `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
 | `wars/war-forts.json` | install | `content-tool war-forts` (reads the merged bundle and the territory areas): every fort with its war camp, points, gates, sockets and arrivals, and what each siege slice does | No war instance runs on this sim |
@@ -249,6 +249,10 @@ A sim needs only the bundle, the world file and the collision file of its level.
 
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. `cargo run -p content-tool -- --help` lists every subcommand.
 
+An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
+
+### Check and work commands
+
 These commands make no table that a server reads. They check the tables or help with work on the code:
 
 | Command | What it does |
@@ -259,8 +263,6 @@ These commands make no table that a server reads. They check the tables or help 
 | `content-tool player-script-listing <file>` | Writes the player script table as JSON |
 | `content-tool ai-trace <ledger>` | Writes what the mobs of a capture ledger did, as JSON. Run it under a memory limit |
 | `content-tool dungeon-trace <ledger>` | Prints the level entity traffic of a capture ledger, to compare a dungeon run with the server's |
-
-An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
 
 ### Server.pak (mob AI)
 
@@ -391,6 +393,8 @@ The game's store sells the store mounts of the game data. `[shop]` in `config/ed
 Experience is normal by default: 1.0 for every gain, as retail without an event. The `[experience]` section of `config/edge.toml` sets each kind on its own: `character`, `umbral_crystals`, one value per trade skill (`[experience.trade_skills]`), per weapon mastery (`[experience.weapon_masteries]`) and per territory's standing (`[experience.territory_standing]`). A comment above each setting says what it changes. The server sends these values to the game, and the sims use the same values. Restart `edge-http` and the sims after a change.
 
 Fast travel costs azoth by default, as on retail (20 azoth to a settlement or a shrine, 10 within your own territory). Set `free = true` in the `[fast_travel]` section of `config/edge.toml` to make every fast travel free. The server sends this setting to the game (`javelin.playtest-disable-fast-travel-costs`), and the sims use the same value. Restart `edge-http` and the sims after a change.
+
+A dungeon needs a group by default, as on retail (3 players for an expedition, 5 for a raid or a season trial). Set `allowed = true` in the `[solo_dungeons]` section of `config/edge.toml`, or `NW_EDGE_SOLO_DUNGEONS__ALLOWED=true` in the environment file, to let one player enter each of them alone. Level, quest, key item and cooldown rules stay. The server sends this setting to the game (`javelin.enable-easy-dungeon-testing`), and the sims use the same value. Restart `edge-http` and the sims after a change; players start the game again.
 
 For a release build, `setcap` takes `target/release/edge-http`. Run `setcap` again after each build, because a new file loses the right.
 
