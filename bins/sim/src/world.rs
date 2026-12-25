@@ -2934,6 +2934,14 @@ impl SimWorld {
             Some(ground) => ground,
             None => &*level_ground,
         };
+        let with_objects = self
+            .encounter_objects
+            .solids()
+            .map(|solids| LevelGround::new(level, solids));
+        let level: &dyn Ground = match &with_objects {
+            Some(ground) => ground,
+            None => level,
+        };
         // The mobs' capsules stop the body as the client's ([`Self::character_bodies_near`]).
         let ground = AmongCharacters {
             ground: level,
@@ -3269,9 +3277,17 @@ impl SimWorld {
         let player = self.world.get::<Player>(entity)?;
         let ground = player.level_ground(&self.ground);
         let sea_level_m = self.settings.ocean_level_m;
-        Some(match player.solids.clone() {
-            Some(solids) => look(&LevelGround::new(&*ground, solids), at, sea_level_m),
-            None => look(&*ground, at, sea_level_m),
+        let with_solids = player
+            .solids
+            .clone()
+            .map(|solids| LevelGround::new(&*ground, solids));
+        let level: &dyn Ground = match &with_solids {
+            Some(ground) => ground,
+            None => &*ground,
+        };
+        Some(match self.encounter_objects.solids() {
+            Some(solids) => look(&LevelGround::new(level, solids), at, sea_level_m),
+            None => look(level, at, sea_level_m),
         })
     }
 
@@ -3849,6 +3865,7 @@ impl SimWorld {
         self.tick_war_fight();
         self.tick_control_points();
         self.tick_town_stations();
+        self.tick_object_solids(now_ms);
         self.tick_seasonal_spawns(now_ms);
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));

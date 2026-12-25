@@ -38,7 +38,9 @@ use nw_messages::{
     BundleMember, DYNAMIC_SLICE_SUB_ID, MemberState, PositionInTheWorldReplicatedState,
     WorldPosition,
 };
-use nw_world::collision::{Affine, Body, IDENTITY_AFFINE, compose, place_of, transform_vector};
+use nw_world::collision::{
+    Affine, Body, IDENTITY_AFFINE, SliceState, compose, place_of, transform_vector,
+};
 use nw_world::collision_index::CollisionIndex;
 use nw_world::station_buildings::StationBuildings;
 
@@ -271,11 +273,21 @@ pub(super) fn card_solids(
     asset: [u8; 16],
     place: &PositionInTheWorldReplicatedState,
 ) -> Vec<Body> {
+    card_solids_in(solids, asset, place, SliceState::Healthy)
+}
+
+/// [`card_solids`] while the slice's entity is in `state`.
+pub(super) fn card_solids_in(
+    solids: &SliceSolids,
+    asset: [u8; 16],
+    place: &PositionInTheWorldReplicatedState,
+    state: SliceState,
+) -> Vec<Body> {
     let Some(card) = card_place(place) else {
         return Vec::new();
     };
     solids
-        .bodies_of(asset, DYNAMIC_SLICE_SUB_ID, OWN_FRAME_ORIGIN)
+        .bodies_in(asset, DYNAMIC_SLICE_SUB_ID, OWN_FRAME_ORIGIN, state)
         .into_iter()
         .map(|body| Body {
             geometry: body.geometry,

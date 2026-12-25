@@ -64,7 +64,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL, TOWN_PROPS};
+use nw_content::layout::{
+    COLLISION, ContentLayout, ENCOUNTER_OBJECTS, OPEN_WORLD_LEVEL, TOWN_PROPS,
+};
 use nw_content::town_props::{TownProps, TownPropsError};
 use nw_content::town_stations::{TownStations, TownStationsError};
 use nw_formats::asset_catalog::{
@@ -2222,7 +2224,7 @@ fn level_collision(
 /// The slices the sim of `level` spawns itself by a card with a place state ([`card_slices`]),
 /// from the tables of `layout`: each is a deferred slice of the level's collision at the origin
 /// of its own frame, and the sim moves and turns its solids to the place its card sends, as the
-/// client places the slice it shows. Only the open world has settlements.
+/// client places the slice it shows. Only the open world has settlements and world events.
 ///
 /// # Errors
 ///
@@ -2237,29 +2239,34 @@ fn server_placed_slices(
             &props,
             &TownStations::default(),
             &StationBuildings::default(),
+            &TownProps::default(),
         ));
     }
     Ok(card_slices(
         &props,
         &TownStations::load(layout)?,
         &StationBuildings::load(layout)?,
+        &TownProps::load(layout, ENCOUNTER_OBJECTS)?,
     ))
 }
 
 /// The slices of the cards whose solids the sim places at the card's place, once each, in
 /// order: every town prop of `props` (lights, fireplaces, armories, house plots), the trading
 /// post building ([`TRADING_POST_BUILDING`]) when `stations` has a trading post, every
-/// settlement station slice of `stations` (each tier) and every building of `buildings`.
+/// settlement station slice of `stations` (each tier), every building of `buildings` and every
+/// start object of a world event of `objects`.
 ///
 /// Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the client stood on the
 /// trading post building's floors at the place and turn its card sent, not on the level's
 /// `settlement_trading_post_master` slice on that point. A town prop and a station slot come
 /// to the client the same way, as a card of their slice with a place state; the level places
-/// neither slice at their places.
+/// neither slice at their places. So does a start object: the client stood against an explosive
+/// barrel of a pirate camp where the server had no solid (Observed, VM 2026-12-24 03:38:13).
 fn card_slices(
     props: &TownProps,
     stations: &TownStations,
     buildings: &StationBuildings,
+    objects: &TownProps,
 ) -> Vec<AssetKey> {
     let trading_post = stations
         .trading_posts()
@@ -2276,7 +2283,8 @@ fn card_slices(
                 .flat_map(|slot| stations.slices_of(slot.upgrade))
                 .map(|slice| slice.asset),
         )
-        .chain(buildings.buildings.iter().map(|building| building.asset));
+        .chain(buildings.buildings.iter().map(|building| building.asset))
+        .chain(objects.iter().map(|object| object.asset));
     let mut seen = HashSet::new();
     cards
         .filter(|asset| seen.insert(*asset))
@@ -3880,8 +3888,8 @@ mod tests {
     }
 
     /// A level's collision keeps the slice of every card the sim spawns (the trading post
-    /// building, each prop, each station slice of every tier, each station building) once, as a
-    /// deferred slice at the origin of its own frame.
+    /// building, each prop, each station slice of every tier, each station building, each world
+    /// event object) once, as a deferred slice at the origin of its own frame.
     #[test]
     fn a_level_keeps_each_card_slice_once_at_its_own_origin() {
         use nw_world::station_buildings::StationBuilding;
@@ -3900,13 +3908,18 @@ mod tests {
             {"upgrade": 9, "station_type": "Smelting4", "name": "@SmeltingT3_MasterName",
              "alt": false, "asset": "44444444444444444444444444444444", "members": []}
           ], "trading_posts": [{"territory": 6, "place": "00", "building": "00"}]}"#;
+        /// The barrel of a world event.
+        const OBJECTS: &str = r#"{"props": [
+            {"asset": "66666666666666666666666666666666", "members": []}
+        ]}"#;
         let props = TownProps::parse(PROPS).expect("props");
         let stations = TownStations::parse(STATIONS).expect("stations");
         let buildings = StationBuildings::of([StationBuilding {
             asset: [0x55; GUID_LEN],
             ..StationBuilding::default()
         }]);
-        let slices = card_slices(&props, &stations, &buildings);
+        let objects = TownProps::parse(OBJECTS).expect("objects");
+        let slices = card_slices(&props, &stations, &buildings, &objects);
         let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
         assert_eq!(
             slices,
@@ -3917,6 +3930,7 @@ mod tests {
                 ([0x33; GUID_LEN], SLICE_SUB_ID),
                 ([0x44; GUID_LEN], SLICE_SUB_ID),
                 ([0x55; GUID_LEN], SLICE_SUB_ID),
+                ([0x66; GUID_LEN], SLICE_SUB_ID),
             ]
         );
         let pending: Vec<Pending> = at_own_origins(&slices).collect();
@@ -3927,7 +3941,13 @@ mod tests {
         assert_eq!(own_origins(&slices)[2], (building, [0.0; AXES]));
         let none = TownStations::default();
         assert_eq!(
-            card_slices(&props, &none, &StationBuildings::default()).len(),
+            card_slices(
+                &props,
+                &none,
+                &StationBuildings::default(),
+                &TownProps::default()
+            )
+            .len(),
             2,
             "a level without settlements: its props only"
         );
