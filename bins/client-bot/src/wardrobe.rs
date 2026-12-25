@@ -57,6 +57,10 @@ pub(crate) const AZOTH_STAFF_SLOT: u32 = 38;
 /// (`RewardMilestoneData` `RingSlot` and `EarringSlot`).
 const RING_LEVEL: u32 = 20;
 const EARRING_LEVEL: u32 = 40;
+/// The mastery pools of the weapons that fly only with an ability: the table counts them as ranged,
+/// but their attacks strike at hand (live 2026-12-25 19:28:39 UTC: a bot swung its hatchet for 2
+/// minutes at an enemy 12 m away).
+const THROWN_POOLS: [&str; 2] = ["HatchetAbilityTable", "SpearAbilityTable"];
 /// The mastery pool of the blunderbuss, its azoth shrapnel blast and the two upgrades that change
 /// the shot (`rangedattackdatabase.radb` 224, 225 and 226).
 const BLUNDERBUSS_POOL: &str = "BlunderbussAbilityTable";
@@ -156,18 +160,24 @@ impl Wardrobe {
             }),
             hurt: is_hurt(world),
             rune: world.worn(HEART_RUNE_SLOT).is_some() && world.rune_charge() >= FULL_CHARGE,
-            ranged: mastery.is_some_and(|pool| {
-                self.table
-                    .weapons
-                    .iter()
-                    .any(|mastery| mastery.ranged && mastery.pool.eq_ignore_ascii_case(pool))
-            }),
+            ranged: mastery.is_some_and(|pool| self.shoots(pool)),
             second_weapon: WEAPON_SLOTS.iter().all(|slot| world.worn(*slot).is_some()),
             gun: mastery
                 .filter(|pool| pool.eq_ignore_ascii_case(BLUNDERBUSS_POOL))
                 .filter(|_| world.loaded_shots() > 0)
                 .map(|pool| self.gun(world, lowercase_crc32(pool))),
         }
+    }
+
+    /// Whether the attacks of the weapons of the mastery pool `pool` fly.
+    fn shoots(&self, pool: &str) -> bool {
+        let is_pool = |other: &str| other.eq_ignore_ascii_case(pool);
+        !THROWN_POOLS.into_iter().any(is_pool)
+            && self
+                .table
+                .weapons
+                .iter()
+                .any(|mastery| mastery.ranged && is_pool(&mastery.pool))
     }
 
     /// The loaded blunderbuss of the mastery pool `pool`.
@@ -528,6 +538,29 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_bow_shoots_and_a_hatchet_strikes_at_hand() {
+        let table = PlayerBuilds {
+            weapons: ["BowAbilityTable", "HatchetAbilityTable"]
+                .map(|pool| WeaponMastery {
+                    pool: pool.to_owned(),
+                    max_rank: 1,
+                    point_cap: 1,
+                    items: Vec::new(),
+                    takes_shield: false,
+                    ranged: true,
+                    attribute: Attribute::Dexterity,
+                    nodes: Vec::new(),
+                })
+                .into(),
+            ..PlayerBuilds::default()
+        };
+        let wardrobe = Wardrobe::new(Arc::new(table), 1);
+        assert!(wardrobe.shoots("bowabilitytable"));
+        assert!(!wardrobe.shoots("HatchetAbilityTable"));
+        assert!(!wardrobe.shoots("SwordAbilityTable"));
     }
 
     #[test]
