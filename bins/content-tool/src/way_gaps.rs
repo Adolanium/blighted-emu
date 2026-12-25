@@ -23,6 +23,12 @@ const MARGIN: i32 = PARTS / 2;
 const JOINED_CELLS: i32 = 3;
 /// A way through a gap is at most this many times longer than the straight one.
 const MAX_ROUND: f32 = 2.5;
+/// The highest edge in a gap, m: the body goes up a higher one with a step-up alone, and that
+/// needs a run (the client's player script starts it for an edge of 0.4 m and more).
+const MAX_EDGE_M: f32 = 0.4;
+/// The most a gap rises and falls per metre in all (Inferred: a door has a sill or some stairs, as
+/// the inn's 1.3 m on 3 m; live 2026-12-24: a bot got stuck on rubble that rises 1.9 m on 2.8 m).
+const MAX_ROUGH_PER_M: f32 = 0.5;
 /// The parts of a millimetre in the order of the search: whole numbers have a total order.
 const MM_PER_M: f32 = 1_000.0;
 
@@ -146,7 +152,9 @@ fn through(land: &impl Land, map: &WayMap, from: FloorRef, to: FloorRef) -> Opti
                 continue;
             };
             let floor = swim_floor(land, at).map_or(floor, |swim| swim.max(floor));
-            if stands(land, [at[0], at[1], floor]) && walks(land, (place(node), feet), (at, floor))
+            if (floor - feet).abs() <= MAX_EDGE_M
+                && stands(land, [at[0], at[1], floor])
+                && walks(land, (place(node), feet), (at, floor))
             {
                 seen.insert(next, (floor, there, node));
                 open.push((Reverse((there * MM_PER_M) as u32), next));
@@ -162,6 +170,13 @@ fn through(land: &impl Land, map: &WayMap, from: FloorRef, to: FloorRef) -> Opti
         nodes.push(seen[node].2);
     }
     nodes.reverse();
+    let rough: f32 = nodes
+        .windows(2)
+        .map(|pair| (seen[&pair[1]].0 - seen[&pair[0]].0).abs())
+        .sum();
+    if rough > MAX_ROUGH_PER_M * seen[&end].1 {
+        return None;
+    }
     let foot = |node: Node| (place(node), seen[&node].0);
     Some(corners(&nodes, |one, other| walks(land, foot(one), foot(other))).collect())
         .map(|nodes: Vec<Node>| nodes.into_iter().map(place).collect())
@@ -198,11 +213,15 @@ mod tests {
     const CRACK: std::ops::Range<f32> = 31.8..32.2;
 
     /// Flat land with a wall at [`WALL_X`] that has an opening.
-    struct Walled(std::ops::Range<f32>);
+    struct Walled {
+        opening: std::ops::Range<f32>,
+        /// How much the land rises per metre from the wall on.
+        rise: f32,
+    }
 
     impl Land for Walled {
-        fn floor_at(&self, _: f32, _: f32, _: f32) -> Option<f32> {
-            Some(FLOOR_M)
+        fn floor_at(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+            Some(FLOOR_M + (x - WALL_X).max(0.0) * self.rise)
         }
 
         fn walled(&self, from: Vec3, to: Vec3) -> bool {
@@ -210,7 +229,7 @@ mod tests {
                 return false;
             }
             let part = (WALL_X - from[0]) / (to[0] - from[0]);
-            !self.0.contains(&(from[1] + (to[1] - from[1]) * part))
+            !self.opening.contains(&(from[1] + (to[1] - from[1]) * part))
         }
 
         fn solid_between(&self, _: Vec3, _: Vec3) -> bool {
@@ -230,8 +249,8 @@ mod tests {
         }
     }
 
-    fn gaps(opening: std::ops::Range<f32>) -> (WayMap, BTreeMap<FloorRef, Vec<WayGap>>) {
-        let land = Walled(opening);
+    fn gaps(opening: std::ops::Range<f32>, rise: f32) -> (WayMap, BTreeMap<FloorRef, Vec<WayGap>>) {
+        let land = Walled { opening, rise };
         let map = way_map(&land, &[[0.0, 0.0]], REGION_M, CELL_M);
         let gaps = gaps_of(&land, &map);
         (map, gaps)
@@ -239,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_narrow_door_between_two_cells_is_a_gap_from_both_sides() {
-        let (map, gaps) = gaps(NARROW);
+        let (map, gaps) = gaps(NARROW, 0.0);
         for (from, to) in [([19.0, 31.0], [21.0, 31.0]), ([21.0, 33.0], [19.0, 33.0])] {
             let [from, to] = [from, to].map(|at| {
                 map.nearest_floor(map.cell_at(at), FLOOR_M)
@@ -264,11 +283,17 @@ mod tests {
 
     #[test]
     fn a_wall_with_a_crack_or_with_a_wide_door_has_no_gap() {
-        assert!(gaps(CRACK).1.is_empty(), "too narrow for the body");
-        let (map, wide) = gaps(28.0..36.0);
+        assert!(gaps(CRACK, 0.0).1.is_empty(), "too narrow for the body");
+        let (map, wide) = gaps(28.0..36.0, 0.0);
         let through_door = map
             .nearest_floor(map.cell_at([19.0, 31.0]), FLOOR_M)
             .expect("a floor before the door");
         assert!(!wide.contains_key(&through_door), "a step passes it");
+    }
+
+    #[test]
+    fn a_steep_opening_is_no_gap() {
+        assert!(!gaps(NARROW, 0.4).1.is_empty(), "stairs");
+        assert!(gaps(NARROW, 1.2).1.is_empty(), "rubble");
     }
 }
