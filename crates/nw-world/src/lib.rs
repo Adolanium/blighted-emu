@@ -42,6 +42,7 @@ pub mod sign_boards;
 pub mod slice_components;
 pub mod slice_data;
 pub mod spawner_buckets;
+pub mod spawner_mobs;
 pub mod spawner_slices;
 pub mod station_buildings;
 pub mod stations;

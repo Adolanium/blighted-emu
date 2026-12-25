@@ -231,6 +231,7 @@ impl RandomEncounters {
                     position: mob.position,
                     is_encounter: false,
                     territory_ids: territory_ids.clone(),
+                    respawn: None,
                 });
                 world.vitals_ai.push(SpawnAi::default());
             }
@@ -648,6 +649,7 @@ mod tests {
                 position: FIRST,
                 is_encounter: false,
                 territory_ids: vec![TERRITORY],
+                respawn: None,
             }
         );
         let (masters, unmatched) = EncounterSpawns::of(&encounters, LEVEL, &world.vitals);

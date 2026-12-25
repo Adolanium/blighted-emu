@@ -3933,7 +3933,7 @@ pub(super) mod tests {
     use crate::combat::test_support::{TEST_PLAYER_HEALTH, test_data_of};
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
-    use crate::mobs::{VitalsSpawn, mob_entity};
+    use crate::mobs::{RESPAWN_LOOK_MS, VitalsSpawn, mob_entity};
     use crate::travel_rules::tests::respawn_rules;
     use crate::world::duel::tests::{statuses, winner};
     use crate::world::game_mode_entity::PLAYING_STATUS;
@@ -3961,7 +3961,8 @@ pub(super) mod tests {
     const MOB_HEALTH: u32 = 1000;
     const INTERVAL_MS: u64 = crate::config::DEFAULT_MIN_ATTACK_INTERVAL_MS;
     const TICK_MS: u64 = 33;
-    const MOB_RESPAWN_MS: u64 = crate::config::DEFAULT_MOB_RESPAWN_MS;
+    /// retail's longest wait for a normal dead mob
+    const LONGEST_MOB_RESPAWN_MS: u64 = 300_000;
     /// The committed `min_respawn_ms`.
     const MIN_RESPAWN_MS: u64 = 2_000;
     /// Far beyond any wait.
@@ -8083,9 +8084,11 @@ pub(super) mod tests {
             world.attack(&connection(1), mob(), LIGHT, killed_at + INTERVAL_MS),
             Err(AttackRefusal::TargetDead)
         );
-        tick(&mut world, killed_at + MOB_RESPAWN_MS - 1);
+        // the player stays beside it: the longest wait, then the next look at the dead mobs
+        let due_at = killed_at + LONGEST_MOB_RESPAWN_MS;
+        tick(&mut world, due_at - 1);
         assert!(mob_health(&mut world).is_dead());
-        tick(&mut world, killed_at + MOB_RESPAWN_MS);
+        tick(&mut world, due_at.next_multiple_of(RESPAWN_LOOK_MS));
         assert_eq!(mob_health(&mut world).current(), MOB_HEALTH);
     }
 

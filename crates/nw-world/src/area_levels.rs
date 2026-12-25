@@ -9,10 +9,6 @@
 
 use std::collections::HashMap;
 
-use nw_formats::objectstream::lowercase_crc32;
-
-use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
-use crate::level_script::{SliceScript, Transform};
 use crate::records::{Position, VitalsSpawn};
 
 /// The mob level of each area that has one, by territory id.
@@ -50,64 +46,13 @@ impl AreaLevels {
             .min_by(|a, b| ground_gap(a).total_cmp(&ground_gap(b)))?;
         self.level(&nearest.territory_ids)
     }
-
-    /// Gives each spawn of `vitals` on the place of a mob of `mobs` of its row the level of its
-    /// area. Returns the number of levels that changed.
-    pub fn set_on(&self, vitals: &mut [VitalsSpawn], mobs: &[(u32, Position)]) -> usize {
-        let mut by_cell: HashMap<(u32, [i32; 2]), Vec<Position>> = HashMap::new();
-        for (row, place) in mobs {
-            by_cell
-                .entry((*row, cell_of(place)))
-                .or_default()
-                .push(*place);
-        }
-        let mut changed = 0;
-        for spawn in vitals {
-            let [x, y] = cell_of(&spawn.position);
-            let takes_area_level = NEXT_CELLS
-                .iter()
-                .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
-                .filter_map(|cell| by_cell.get(&(spawn.vitals_id, cell)))
-                .flatten()
-                .any(|place| on_place(&spawn.position, place));
-            if !takes_area_level {
-                continue;
-            }
-            if let Some(level) = self.level(&spawn.territory_ids)
-                && level != spawn.level
-            {
-                spawn.level = level;
-                changed += 1;
-            }
-        }
-        changed
-    }
-}
-
-/// The mobs of `script` that take the level of their area: vitals row and place in the slice.
-pub fn area_level_mobs(script: &SliceScript) -> Vec<(u32, Transform)> {
-    script
-        .entities
-        .iter()
-        .filter_map(|entity| {
-            let variant = entity.variant.as_ref()?;
-            variant.takes_area_level.then(|| {
-                (
-                    lowercase_crc32(&variant.vitals_id),
-                    script.placement_of(entity.id),
-                )
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level_script::{ScriptEntity, VitalsVariant};
 
     const ROW: u32 = 7;
-    const OTHER_ROW: u32 = 8;
     const OWN_LEVEL: u32 = 60;
     const AREA: u16 = 9178;
     const AREA_LEVEL: u32 = 63;
@@ -134,21 +79,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_mob_with_the_switch_takes_the_level_of_its_area() {
-        let elsewhere = [PLACE[0] + 1.0, PLACE[1], PLACE[2]];
-        let mut vitals = vec![
-            spawn(ROW, PLACE, &[TERRITORY, AREA]),
-            spawn(OTHER_ROW, PLACE, &[TERRITORY, AREA]),
-            spawn(ROW, elsewhere, &[TERRITORY, AREA]),
-        ];
-
-        assert_eq!(levels().set_on(&mut vitals, &[(ROW, PLACE)]), 1);
-        let found: Vec<u32> = vitals.iter().map(|spawn| spawn.level).collect();
-        assert_eq!(found, [AREA_LEVEL, OWN_LEVEL, OWN_LEVEL]);
-        assert_eq!(levels().set_on(&mut vitals, &[(ROW, PLACE)]), 0);
-    }
-
-    #[test]
     fn areas_without_one_level_give_none() {
         assert_eq!(levels().level(&[TERRITORY]), None);
         assert_eq!(levels().level(&[AREA, OTHER_AREA]), None);
@@ -164,27 +94,5 @@ mod tests {
 
         assert_eq!(levels().level_near(&vitals, &PLACE), Some(AREA_LEVEL));
         assert_eq!(levels().level_near(&[], &PLACE), None);
-    }
-
-    #[test]
-    fn a_slice_names_its_mobs_with_the_switch() {
-        const SWITCHED: &str = "Desert_Coyote_60";
-        let entity = |id, vitals_id: &str, takes_area_level| ScriptEntity {
-            id,
-            variant: Some(VitalsVariant {
-                vitals_id: vitals_id.to_owned(),
-                takes_area_level,
-                ..VitalsVariant::default()
-            }),
-            ..ScriptEntity::default()
-        };
-        let script = SliceScript {
-            entities: vec![entity(1, SWITCHED, true), entity(2, "Sulfur_Dragon", false)],
-        };
-
-        assert_eq!(
-            area_level_mobs(&script),
-            [(lowercase_crc32(SWITCHED), Transform::default())]
-        );
     }
 }

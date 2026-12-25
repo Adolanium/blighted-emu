@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::instanced_loot::InstancedGather;
 use crate::interact_tags::InteractTagged;
+use crate::level_script::SpawnerKind;
 use crate::slice_data::{GUID_LEN, SpawnedSlice};
 use crate::stations::CraftingStation;
 use crate::time_of_day::TimeOfDayPoints;
@@ -223,6 +224,18 @@ pub struct VitalsSpawn {
     pub is_encounter: bool,
     /// Territory ids that contain the point.
     pub territory_ids: Vec<u16>,
+    /// the respawn times of its spawner; `None`: no spawner entity found on its place
+    pub respawn: Option<SpawnerRespawn>,
+}
+
+/// The respawn times of the spawner of a vitals spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpawnerRespawn {
+    /// The kind of its spawner.
+    pub kind: SpawnerKind,
+    /// The least and the most time, seconds ([`crate::level_script::SpawnerRules::respawn_s`]);
+    /// many a point spawner has 360 and 0.
+    pub range_s: [f32; 2],
 }
 
 impl WorldFile {

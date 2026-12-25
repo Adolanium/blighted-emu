@@ -201,10 +201,10 @@ reach_margin_m = 1.0
 # The shortest time between two attacks of a player, in milliseconds. The retail sword, the
 # fastest tutorial weapon, hits every 400 ms.
 min_attack_interval_ms = 400
-# How long a killed mob stays away before it comes back, in milliseconds. 129 s is the middle
-# value of retail (most spawns took 90 s or more; one beach boss took 62 s). The game data says
-# 360 s; the rule that gives each spawn its own time is Unknown.
-mob_respawn_ms = 129000
+# How long no player may be near a killed normal mob, or near its dead camp, before it comes back,
+# in milliseconds. Retail: 120 s. A player who stays waits 2.5 times as long after the kill, 300 s.
+# Named mobs (90 s), elites and mobs with a spawner time of their own do not use this value.
+mob_respawn_ms = 120000
 # The shortest time from a player's death to its respawn request, in milliseconds.
 min_respawn_ms = 2000
 # A fixed seed for the dice (critical hits, loot, crafting and gathering), to replay a test the

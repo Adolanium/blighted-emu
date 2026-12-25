@@ -54,12 +54,9 @@ pub const DEFAULT_REACH_MARGIN_M: f32 = 1.0;
 /// Default shortest time between two attacks of a player: the retail sword's hit spacing, the
 /// fastest of the tutorial weapons (swing note: sword 400, axe 700, hammer 830 ms).
 pub const DEFAULT_MIN_ATTACK_INTERVAL_MS: u64 = 400;
-/// Default mob respawn: the median of retail (Observed, play test note of 2026-11-30: 105 kills
-/// at spawners whose slice says 360 s came back after a median of 128.8 s, 82 of them after 90 s
-/// or more, and one spawn after the same time in each ledger; the beach's first mate came back
-/// after 62.0 s). The rule that gives each spawn its own time is Unknown; one time for every
-/// spawn is the owner's choice until it is known.
-pub const DEFAULT_MOB_RESPAWN_MS: u64 = 129_000;
+/// default time with no player near its camp after which a normal dead mob comes back (Observed on
+/// the retail captures: 120 s; the rule and its counts: `mobs/comeback.rs`)
+pub const DEFAULT_MOB_RESPAWN_MS: u64 = 120_000;
 /// Default shortest time from a death to a respawn request: below the lowest captured gap
 /// (M6-B spec F7).
 pub const DEFAULT_MIN_RESPAWN_MS: u64 = 2_000;
@@ -90,7 +87,7 @@ pub struct CombatConfig {
     pub reach_margin_m: f32,
     /// Shortest time between two attacks of a player.
     pub min_attack_interval_ms: u64,
-    /// Time from a mob's death to its respawn.
+    /// How long no player is near its camp before a normal dead mob comes back.
     pub mob_respawn_ms: u64,
     /// Shortest time from a player's death to a respawn on its request.
     pub min_respawn_ms: u64,

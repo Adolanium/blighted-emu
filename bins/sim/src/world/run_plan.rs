@@ -127,6 +127,7 @@ fn boss_spawn_of(encounter: &Encounter, target: usize) -> Option<VitalsSpawn> {
         position: at,
         is_encounter: true,
         territory_ids: Vec::new(),
+        respawn: None,
     })
 }
 

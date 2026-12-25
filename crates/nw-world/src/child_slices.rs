@@ -29,6 +29,7 @@ use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
 use crate::level_script::{AssetRef, DYNAMIC_SLICE_SUFFIX, SliceScript, SpawnerKind, Transform};
 use crate::records::{Capital, ChildSlice, Position, SpawnAi, VitalsSpawn, WorldFile};
 use crate::slice_data::MAX_SPAWN_DEPTH;
+use crate::spawner_mobs::SpawnerMob;
 
 /// The folder of the flat copies.
 const FLAT_COPY_FOLDER: &str = "coatgen/";
@@ -194,9 +195,8 @@ pub struct SliceChildren {
     pub children: HashMap<String, Vec<PlacedChild>>,
     /// The entry slices of each alias, by pak path.
     pub aliases: HashMap<String, Vec<AssetRef>>,
-    /// The mobs of each slice that take the level of their area ([`crate::area_levels`]): vitals
-    /// row and place in the slice, by pak path.
-    pub area_level_mobs: HashMap<String, Vec<(u32, Transform)>>,
+    /// The mobs that the spawners of each slice name, by pak path.
+    pub spawner_mobs: HashMap<String, Vec<SpawnerMob<Transform>>>,
     /// The mob groups of each slice, by pak path.
     pub mob_groups: HashMap<String, Vec<MobGroup>>,
 }
@@ -234,15 +234,15 @@ impl SliceChildren {
         found
     }
 
-    /// The mobs that take the level of their area in slice `slice` placed at `placed` and in every
-    /// slice under it: vitals row and world place.
-    pub fn area_level_mobs_under(&self, slice: &str, placed: &Transform) -> Vec<(u32, Position)> {
-        let mobs_of = |slice: &str, placed: &Transform| -> Vec<(u32, Position)> {
-            self.area_level_mobs
+    /// The mobs that the spawners of slice `slice` placed at `placed` and of every slice under it
+    /// name, at their world places.
+    pub fn spawner_mobs_under(&self, slice: &str, placed: &Transform) -> Vec<SpawnerMob<Position>> {
+        let mobs_of = |slice: &str, placed: &Transform| -> Vec<SpawnerMob<Position>> {
+            self.spawner_mobs
                 .get(slice)
                 .into_iter()
                 .flatten()
-                .map(|(row, at)| (*row, position_of(&placed.then(at))))
+                .map(|mob| mob.placed_at(position_of(&placed.then(&mob.at))))
                 .collect()
         };
         let mut found = mobs_of(slice, placed);
@@ -370,6 +370,15 @@ mod tests {
         }
     }
 
+    fn mob<P>(at: P) -> SpawnerMob<P> {
+        SpawnerMob {
+            row: ROW,
+            at,
+            takes_area_level: true,
+            respawn: None,
+        }
+    }
+
     fn script(spawner: Spawner) -> SliceScript {
         SliceScript {
             entities: vec![
@@ -458,7 +467,7 @@ mod tests {
                 ),
             ]),
             aliases: HashMap::from([(ALIAS.to_owned(), vec![axe.clone()])]),
-            area_level_mobs: HashMap::from([(AXE.to_owned(), vec![(ROW, moved(RIG_OFFSET))])]),
+            spawner_mobs: HashMap::from([(AXE.to_owned(), vec![mob(moved(RIG_OFFSET))])]),
             ..SliceChildren::default()
         };
         let found = children.under("capital", &moved([100.0, 200.0, 10.0]));
@@ -467,8 +476,8 @@ mod tests {
             vec![(rig, [102.0, 200.0, 10.0]), (axe, [102.0, 203.0, 10.0])]
         );
         assert_eq!(
-            children.area_level_mobs_under("capital", &moved([100.0, 200.0, 10.0])),
-            [(ROW, [104.0, 203.0, 10.0])]
+            children.spawner_mobs_under("capital", &moved([100.0, 200.0, 10.0])),
+            [mob([104.0, 203.0, 10.0])]
         );
     }
 

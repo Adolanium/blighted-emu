@@ -18,7 +18,7 @@ use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
-use nw_world::area_levels::{AreaLevels, area_level_mobs};
+use nw_world::area_levels::AreaLevels;
 use nw_world::capitals::{capital_asset, parse_capitals_and_cookies};
 use nw_world::child_slices::{
     PlacedChild, PlacedGroup, SliceChildren, capital_placement, flat_copy_source_file, mob_groups,
@@ -38,6 +38,7 @@ use nw_world::records::{
 use nw_world::slice_data::{
     GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice, distribution_gde_id,
 };
+use nw_world::spawner_mobs::{set_spawner_rules, spawner_mobs};
 use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::stations::{CraftingStation, StationSlice};
 use nw_world::time_of_day::{
@@ -671,7 +672,7 @@ pub fn run_world(
     let timed_assets = timed_by_asset(catalog.as_deref(), &built, &chunks, &timed)?;
     let placed = PlacedSlices::read(source, &built, catalog.as_deref())?;
     for ((world, _), chunks) in built.iter_mut().zip(&chunks) {
-        placed.take_area_levels(world, &levels_of_areas);
+        placed.take_spawner_rules(world, &levels_of_areas);
         if world.level.name == OPEN_WORLD_LEVEL {
             let groups = placed.groups_of(world);
             stand_groups(world, &groups);
@@ -924,14 +925,13 @@ impl PlacedSlices {
             .collect()
     }
 
-    /// Gives each vitals spawn of `world` whose spawner takes the level of its area that level
-    /// (`levels`).
-    fn take_area_levels(&self, world: &mut WorldFile, levels: &AreaLevels) {
+    /// Gives each vitals spawn of `world` the rules of its spawner ([`set_spawner_rules`]).
+    fn take_spawner_rules(&self, world: &mut WorldFile, levels: &AreaLevels) {
         let mobs: Vec<_> = self
             .placed_capitals(world)
-            .flat_map(|(path, placed)| self.children.area_level_mobs_under(path, &placed))
+            .flat_map(|(path, placed)| self.children.spawner_mobs_under(path, &placed))
             .collect();
-        levels.set_on(&mut world.vitals, &mobs);
+        set_spawner_rules(&mut world.vitals, &mobs, levels);
     }
 }
 
@@ -1002,9 +1002,9 @@ fn slice_children(
                 children.aliases.insert(path, entries);
             } else {
                 let script = slice_script(&root).map_err(read)?;
-                let mobs = area_level_mobs(&script);
+                let mobs = spawner_mobs(&script);
                 if !mobs.is_empty() {
-                    children.area_level_mobs.insert(path.clone(), mobs);
+                    children.spawner_mobs.insert(path.clone(), mobs);
                 }
                 let groups = mob_groups(&script);
                 if !groups.is_empty() {
@@ -1455,6 +1455,7 @@ mod tests {
     use nw_world::height::HEIGHT_UNITS_PER_METRE;
     use nw_world::instanced_loot::POI_LOOT;
     use nw_world::metadata::*;
+    use nw_world::spawner_mobs::SpawnerMob;
 
     use super::*;
 
@@ -2210,9 +2211,14 @@ mod tests {
         let placed = PlacedSlices {
             capital_paths: HashMap::from([(("copy".to_owned(), "a".to_owned()), COPY.to_owned())]),
             children: SliceChildren {
-                area_level_mobs: HashMap::from([(
+                spawner_mobs: HashMap::from([(
                     COPY.to_owned(),
-                    vec![(ROW, Transform::default())],
+                    vec![SpawnerMob {
+                        row: ROW,
+                        at: Transform::default(),
+                        takes_area_level: true,
+                        respawn: None,
+                    }],
                 )]),
                 ..SliceChildren::default()
             },
@@ -2237,7 +2243,7 @@ mod tests {
             ..WorldFile::default()
         };
 
-        placed.take_area_levels(&mut world, &AreaLevels::of([(AREA.into(), Some(63))]));
+        placed.take_spawner_rules(&mut world, &AreaLevels::of([(AREA.into(), Some(63))]));
 
         let levels: Vec<u32> = world.vitals.iter().map(|spawn| spawn.level).collect();
         assert_eq!(levels, [63, 60]);

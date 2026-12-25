@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! the mobs that the spawner entities of slices name, and what their spawners give the vitals
+//! spawns on their places: the level of the area ([`AreaLevels`]) and the respawn times
+
+use std::collections::HashMap;
+
+use nw_formats::objectstream::lowercase_crc32;
+
+use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
+use crate::area_levels::AreaLevels;
+use crate::level_script::{SliceScript, Transform};
+use crate::records::{Position, SpawnerRespawn, VitalsSpawn};
+
+/// a mob that a spawner entity names, at a place in its slice or in the world
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnerMob<P> {
+    /// its vitals row
+    pub row: u32,
+    /// where it stands
+    pub at: P,
+    /// `m_useTerritoryLevelOverride`
+    pub takes_area_level: bool,
+    /// its spawner's respawn times
+    pub respawn: Option<SpawnerRespawn>,
+}
+
+impl<P> SpawnerMob<P> {
+    /// this mob at `at`
+    pub fn placed_at<Q>(&self, at: Q) -> SpawnerMob<Q> {
+        SpawnerMob {
+            row: self.row,
+            at,
+            takes_area_level: self.takes_area_level,
+            respawn: self.respawn,
+        }
+    }
+}
+
+/// the mobs that the spawner entities of `script` name
+pub fn spawner_mobs(script: &SliceScript) -> Vec<SpawnerMob<Transform>> {
+    script
+        .entities
+        .iter()
+        .filter_map(|entity| {
+            let variant = entity.variant.as_ref()?;
+            Some(SpawnerMob {
+                row: lowercase_crc32(&variant.vitals_id),
+                at: script.placement_of(entity.id),
+                takes_area_level: variant.takes_area_level,
+                respawn: entity.rules.map(|rules| SpawnerRespawn {
+                    kind: rules.kind,
+                    range_s: rules.respawn_s,
+                }),
+            })
+        })
+        .collect()
+}
+
+/// gives each spawn of `vitals` what the spawner of a mob of `mobs` of its row on its place says:
+/// the level of its area (`levels`) and the respawn times. two spawners on one place: the one
+/// with the greater most time
+pub fn set_spawner_rules(
+    vitals: &mut [VitalsSpawn],
+    mobs: &[SpawnerMob<Position>],
+    levels: &AreaLevels,
+) {
+    let mut by_cell: HashMap<(u32, [i32; 2]), Vec<&SpawnerMob<Position>>> = HashMap::new();
+    for mob in mobs {
+        by_cell
+            .entry((mob.row, cell_of(&mob.at)))
+            .or_default()
+            .push(mob);
+    }
+    for spawn in vitals {
+        let [x, y] = cell_of(&spawn.position);
+        let on_spawn: Vec<_> = NEXT_CELLS
+            .iter()
+            .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
+            .filter_map(|cell| by_cell.get(&(spawn.vitals_id, cell)))
+            .flatten()
+            .filter(|mob| on_place(&spawn.position, &mob.at))
+            .collect();
+        if on_spawn.iter().any(|mob| mob.takes_area_level)
+            && let Some(level) = levels.level(&spawn.territory_ids)
+        {
+            spawn.level = level;
+        }
+        spawn.respawn = on_spawn
+            .iter()
+            .filter_map(|mob| mob.respawn)
+            .max_by(|a, b| a.range_s[1].total_cmp(&b.range_s[1]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level_script::{ScriptEntity, SpawnerKind, SpawnerRules, VitalsVariant};
+
+    const ROW: u32 = 7;
+    const OTHER_ROW: u32 = 8;
+    const OWN_LEVEL: u32 = 60;
+    const AREA: u16 = 9178;
+    const AREA_LEVEL: u32 = 63;
+    const PLACE: Position = [5510.0, 7707.0, 40.0];
+    const LONG: SpawnerRespawn = SpawnerRespawn {
+        kind: SpawnerKind::Point,
+        range_s: [15.0, 360.0],
+    };
+    const SHORT: SpawnerRespawn = SpawnerRespawn {
+        kind: SpawnerKind::Area,
+        range_s: [9.0, 9.0],
+    };
+
+    fn spawn(row: u32, position: Position) -> VitalsSpawn {
+        VitalsSpawn {
+            vitals_id: row,
+            level: OWN_LEVEL,
+            position,
+            territory_ids: vec![AREA],
+            ..VitalsSpawn::default()
+        }
+    }
+
+    fn mob(takes_area_level: bool, respawn: Option<SpawnerRespawn>) -> SpawnerMob<Position> {
+        SpawnerMob {
+            row: ROW,
+            at: PLACE,
+            takes_area_level,
+            respawn,
+        }
+    }
+
+    #[test]
+    fn only_a_mob_on_its_spawner_takes_the_spawners_rules() {
+        let levels = AreaLevels::of([(AREA.into(), Some(AREA_LEVEL.into()))]);
+        let elsewhere = [PLACE[0] + 1.0, PLACE[1], PLACE[2]];
+        let start = vec![
+            spawn(ROW, PLACE),
+            spawn(OTHER_ROW, PLACE),
+            spawn(ROW, elsewhere),
+        ];
+
+        let mut vitals = start.clone();
+        set_spawner_rules(
+            &mut vitals,
+            &[mob(true, Some(SHORT)), mob(false, Some(LONG))],
+            &levels,
+        );
+        assert_eq!(
+            vitals[0],
+            VitalsSpawn {
+                level: AREA_LEVEL,
+                respawn: Some(LONG),
+                ..start[0].clone()
+            }
+        );
+        assert_eq!(vitals[1..], start[1..]);
+
+        let mut vitals = start.clone();
+        set_spawner_rules(&mut vitals, &[mob(false, None)], &levels);
+        assert_eq!(vitals, start, "a spawner with no switch and no times");
+    }
+
+    #[test]
+    fn a_slice_names_the_mobs_of_its_spawners() {
+        const COYOTE: &str = "Desert_Coyote_60";
+        let script = SliceScript {
+            entities: vec![ScriptEntity {
+                id: 1,
+                variant: Some(VitalsVariant {
+                    vitals_id: COYOTE.to_owned(),
+                    takes_area_level: true,
+                    ..VitalsVariant::default()
+                }),
+                rules: Some(SpawnerRules {
+                    kind: LONG.kind,
+                    live_count: 0,
+                    respawn_s: LONG.range_s,
+                    spawn_on_enable: true,
+                    respawn_after_death: true,
+                    maintain_population: false,
+                }),
+                ..ScriptEntity::default()
+            }],
+        };
+
+        assert_eq!(
+            spawner_mobs(&script),
+            [SpawnerMob {
+                row: lowercase_crc32(COYOTE),
+                at: Transform::default(),
+                takes_area_level: true,
+                respawn: Some(LONG),
+            }]
+        );
+    }
+}

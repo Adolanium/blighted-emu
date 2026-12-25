@@ -9094,7 +9094,8 @@ pub(crate) mod tests {
             if let Some(card) = mob_card(&world, &output.messages, &who, mob) {
                 break card;
             }
-            assert!(now < NOW + 2 * RESPAWN_MS, "the mob respawns with a card");
+            // a player stands near: the longest wait, 2.5 times the quiet time
+            assert!(now < NOW + 3 * RESPAWN_MS, "the mob respawns with a card");
         };
         assert!(world.mobs.health(mob).is_some_and(|health| health > 0));
         let id_after = nw_messages::raw_id_of_entity(mob);
