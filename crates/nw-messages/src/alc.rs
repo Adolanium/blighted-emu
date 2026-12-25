@@ -2178,12 +2178,13 @@ impl AlcState {
     /// [`AlcState::with_footing`]: a body that sends slot 1 stays as it is.
     ///
     /// Observed (own states of `retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`):
-    /// child 4 went in 8,404 own states: in the state of a second-slot start (`4=7f 16=23
-    /// 17=410a 18=962b`), then in every state with a new time while the slot played (`82`, `85`,
-    /// `89`, in step with the first slot's child 2), with a new absolute part about every 2 s
-    /// (`4=7f 5=441a`, `461a`, `480d`), and in the state of the slot's end (`4=7c 16=2d`); none
-    /// after it. Ours sent the byte only with a slot change and its echoes: the client knew a
-    /// cast, a draw or an aim had started but not how far it had played.
+    /// child 4 went in 6,494 of its 61,222 own states: in the state of a second-slot start
+    /// (`4=7f 16=23 17=410a 18=962b`), then in every state with a new time while the slot played
+    /// (`82`, `85`, `89`, in step with the first slot's child 2), with a new absolute part about
+    /// every 2 s (`4=7f 5=441a`, `461a`, `480d`), and in the state of the slot's end
+    /// (`4=7c 16=2d`); none after it. Ours sent the byte only with a slot change and its
+    /// echoes: the client knew a cast, a draw or an aim had started but not how far it had
+    /// played.
     ///
     /// # Errors
     ///

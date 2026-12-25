@@ -104,8 +104,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open world encounter slices (barrels, carts at quest places) have no solid at their spawner place: not done; no live record proves the client shows them solid.",
-              "proof": "none"
+              "check": "The objects of world events (explosive barrels, altars, rubble piles) are solid for a player, with the body of the game's own slice, from their card until they break, and again when they come back (2026-12-25, tests). Before, the client stood on a barrel that our server did not have, and pulled the player back. Not done: an object whose timeline moves its body (the holdout's moving door, the gates and bridges of some instances) has no body from this yet.",
+              "proof": "tests"
             },
             {
               "check": "A harvested gather node of a variant row leaves its stump as a solid (2026-12-21, tests): the game's master tree, mineral and plant slices give the stump its own rigid body. Before, the server dropped every stump, so a player walked through it.",
@@ -2045,8 +2045,16 @@
               "proof": "tests"
             },
             {
-              "check": "A wall or a rock pushes a player's body that is a little in it out, as the client does (not built: a first version made the replays of recorded play a little worse).",
+              "check": "A wall or a rock pushes a player's body that is a little in it out, as the client does (built only for a body that a climb left in it; everywhere else it is not built: a first version made the replays of recorded play a little worse).",
               "proof": "none"
+            },
+            {
+              "check": "In a climb the body goes through the wall and the edge by the climb's own steps, as on the client (2026-12-25, tests). Before, the server's walls held it and the player was pulled by up to 8 cm in a step. A hit, a death or a teleport ends this at once. A body that the climb leaves in a wall is pushed out of it at the client's speed.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player with no key held stands at once when an attack's clip stands, as the client does (2026-12-25, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -2517,6 +2525,10 @@
             },
             {
               "check": "A player's attack lunge goes the way the body looks, and it does not turn to a target that comes near after the start (2026-12-24, tests only), as in the game client.",
+              "proof": "tests"
+            },
+            {
+              "check": "In a great axe whirlwind the player walks by the keys, up to 8 m/s with the speed upgrade, as in the game client (2026-12-25, tests against a record of the client). Before, the server kept the body still and pulled the player back.",
               "proof": "tests"
             }
           ]
@@ -3182,6 +3194,10 @@
             {
               "check": "Not done: a slowed swing can still last one step (1/30 second) longer on the server than in the game, because the game does not send the number it slows its own swing with.",
               "proof": "none"
+            },
+            {
+              "check": "In a heavy aim of the fire staff the player walks by the keys at the speed of the game client, also with the haste of the staff's passive (2026-12-25, tests against a record of the client). Before, the server kept the body still.",
+              "proof": "tests"
             }
           ]
         },
@@ -3505,7 +3521,7 @@
               "proof": "code"
             },
             {
-              "check": "Respawn is now the retail 62 s (the data's 360 s rule is Unknown).",
+              "check": "Mobs come back by the kind of their spawner, not after one fixed time (2026-12-25, tests).",
               "proof": "tests"
             },
             {
@@ -4182,6 +4198,14 @@
               "proof": "tests"
             },
             {
+              "check": "A gun mob's shot hits by the damage factor of the ammo that the mob wears (2026-12-25, tests): 1.2 for the musket, pistol and navigator mobs, 1 for all others. Of 898 such shots in the retail captures 14 fit before and 577 fit now; most of the others were blocked.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's normal shot with a bow, a musket or a blunderbuss takes the factor 1.2 of the game's default ammo, as the retail captures show (2026-12-25, tests). An ability of the weapon does not: 14 hits of the explosive arrow show it. Thrown weapons and magic have no ammo factor. Not known: the same factor on a shot at another player.",
+              "proof": "tests"
+            },
+            {
               "check": "Group aggro does not chain: a mob that got its target from its group does not share it on (play test 2026-11-30: one hit gave 15 beach boars up to 98 m away the player; in 9 retail boar fights no other boar within 20 m joined).",
               "proof": "tests"
             },
@@ -4194,8 +4218,8 @@
               "proof": "none"
             },
             {
-              "check": "Not done: mob respawn time per spawn. Every world spawn comes back after one fixed time (129 s since 2026-11-30, the middle value of retail; 62 s before). Retail: 105 kills at spawners whose data says 360 s came back after 90 s or more in 82 cases (median 129 s), the same spawn always after the same time; the beach's first mate came back after 62 s on retail too. The rule that gives each spawn its time is not known.",
-              "proof": "none"
+              "check": "A dead mob comes back by a rule read from the retail captures (2026-12-25, tests): the mobs of an area spawner (nest rats, scorpion swarms) after their spawner's own time, named mobs after 90 s, elites after 360 s, every other mob when no player was near its camp for 120 s, and at the latest 300 s after its death. Of 422 returns in the captures 206 fit within 2 s; the one fixed time of before fits 13. Not known: why some named mobs stay dead longer than 90 s, and what other players near a camp did to a return in a capture.",
+              "proof": "tests"
             },
             {
               "check": "The Demon Storm veil takes hits on its real hit box (play test 2026-11-30: the veil could not be broken; the server tested hits against a small body at the veil's spawn point, 3.2 m behind its face, and 161 swings at the face touched nothing). The box of a damageable structure comes from its slice, turned and scaled by its placement (`open-world/structure-boxes.json`); melee swings, shots and area hits use it; the veil comes back after its spawner's 10 s (retail: 13 s). Not done: a player breaking the veil and walking through was not played; the second veil of the Monarch's Bluffs cave has a mesh body, not a box, and still uses the small body. Played live on 2026-12-01: a player broke the veil and went through.",
@@ -5308,7 +5332,7 @@
               "proof": "tests"
             },
             {
-              "check": "With the pole out the attack key casts and reels with no weapon swing: the server's action runner starts the fishing action (it now knows the worn pole and reads the real fishing state), and that action keeps the attack actions off (a tester's report of 2026-12-11; tests).",
+              "check": "With the pole out the attack key swings no weapon, held or let go, and the same holds in a musical performance (2026-12-25, tests through the keys).",
               "proof": "tests"
             },
             {
@@ -5318,6 +5342,10 @@
             {
               "check": "The reel, the line tension, the catch, its loot and the fishing quest steps after a hook: not seen live yet.",
               "proof": "none"
+            },
+            {
+              "check": "The server checks the fishing state that the game sends with each step (2026-12-25, tests; the rule is from two retail captures). It counts only when it is a state that the server gave this player and the game can still be in. Any other claim reads as the state of the server.",
+              "proof": "tests"
             }
           ]
         },
