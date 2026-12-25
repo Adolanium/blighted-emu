@@ -8,7 +8,7 @@ use std::ops::Deref;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
 use crate::stations::replication_index;
-use crate::travel_slices::{SliceEntities, UUID_LEN, descendants, uuid};
+use crate::travel_slices::{SliceEntities, UUID_LEN, all_named, descendants, find, uuid};
 
 /// The slice component of a slice's own wrapper entity: it holds the slice's entities, so a
 /// search under it finds their replica numbers.
@@ -59,10 +59,7 @@ impl<'a> Deref for ReplicatedComponent<'a> {
 impl<'a> SlicePart<'a> {
     /// The first field named `name` under the component.
     pub fn field(&self, name: &str) -> Option<&'a Element> {
-        let crc = lowercase_crc32(name);
-        descendants(self.element)
-            .into_iter()
-            .find(|element| element.name_crc == Some(crc))
+        find(self.element, lowercase_crc32(name))
     }
 
     /// The boolean field `name`; false when it is not there.
@@ -92,11 +89,7 @@ impl<'a> SlicePart<'a> {
 
     /// Its own component id: the first one in its stream, its base class's.
     pub fn component_id(&self) -> Option<u64> {
-        let id = lowercase_crc32(ID_FIELD);
-        descendants(self.element)
-            .into_iter()
-            .filter(|element| element.name_crc == Some(id))
-            .find_map(|element| element.as_u64().ok())
+        first_id(self.element)
     }
 
     /// The entity that the reference field `name` names; `None` when it names none.
@@ -105,14 +98,14 @@ impl<'a> SlicePart<'a> {
     }
 }
 
+/// The first id under `element`.
+fn first_id(element: &Element) -> Option<u64> {
+    all_named(element, lowercase_crc32(ID_FIELD)).find_map(|element| element.as_u64().ok())
+}
+
 /// The entity that the reference `element` names; `None` when it names none.
 pub fn entity_ref(element: &Element) -> Option<u64> {
-    let id = lowercase_crc32(ID_FIELD);
-    descendants(element)
-        .into_iter()
-        .filter(|element| element.name_crc == Some(id))
-        .find_map(|element| element.as_u64().ok())
-        .filter(|entity| *entity != NO_ENTITY)
+    first_id(element).filter(|entity| *entity != NO_ENTITY)
 }
 
 /// The replicated components of the slice whose root element is `root`, lowest number first; the

@@ -694,17 +694,6 @@ impl PerkTable {
         perks
     }
 
-    /// The wire slots of `perks` (slot order kept; a perk the client does not know and a perk
-    /// past the fifth are left out).
-    pub fn wire_slots(&self, perks: &[String]) -> [u32; PERK_SLOTS] {
-        let mut slots = [0; PERK_SLOTS];
-        let known = perks.iter().filter_map(|perk_id| self.wire_index(perk_id));
-        for (slot, index) in slots.iter_mut().zip(known) {
-            *slot = index;
-        }
-        slots
-    }
-
     /// The perk ids of wire `slots` in slot order; empty and unknown slots are left out.
     pub fn perk_ids(&self, slots: &[u32; PERK_SLOTS]) -> Vec<String> {
         slots
@@ -909,8 +898,8 @@ mod tests {
             .map(|id| table.wire_index(id).expect("known"))
             .collect();
         assert!(swords.iter().all(|index| (2..=6).contains(index)));
-        let slots = table.wire_slots(&[BASE_DAMAGE.to_owned(), "Unknown".to_owned()]);
-        assert_eq!(slots[1..], [0; PERK_SLOTS - 1]);
+        assert_eq!(table.wire_index("Unknown"), None);
+        let slots = [swords[1], 0, 0, 0, 0];
         assert_eq!(table.perk_ids(&slots), [BASE_DAMAGE]);
     }
 

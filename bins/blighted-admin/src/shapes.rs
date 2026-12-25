@@ -49,7 +49,8 @@ impl LevelShapes {
         }
     }
 
-    /// The same shapes from an index already made (tests).
+    /// The same shapes from an index already made.
+    #[cfg(test)]
     pub fn of_index(index: CollisionIndex) -> Self {
         Self {
             source: None,

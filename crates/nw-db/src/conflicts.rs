@@ -44,7 +44,7 @@ use uuid::Uuid;
 use crate::control_points::{faction_bonus, take_tower_influence, with_bonus};
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
-use crate::social_graph::{TreasuryReason, narrow};
+use crate::social_graph::TreasuryReason;
 
 const TERRITORY_FIELD: &str = "conflict territory id";
 const FACTION_FIELD: &str = "conflict faction";
@@ -234,13 +234,13 @@ pub async fn territory_conflicts(
     rows.into_iter()
         .map(
             |(territory, race, faction, start, lottery, war_dec, siege_hour)| {
-                let conflict_faction = narrow(i64::from(faction), FACTION_FIELD)?;
+                let conflict_faction = from_column(i64::from(faction), FACTION_FIELD)?;
                 let mut influence = [0; 3];
                 for (entry, faction, points, decayed_ms) in &points {
                     if entry != &territory {
                         continue;
                     }
-                    let index = usize::from(narrow::<u8>(i64::from(*faction), FACTION_FIELD)?)
+                    let index = usize::from(from_column::<u8>(i64::from(*faction), FACTION_FIELD)?)
                         .saturating_sub(1)
                         .min(FACTIONS.len() - 1);
                     let points = from_column(*points, POINTS_FIELD)?;
@@ -254,7 +254,7 @@ pub async fn territory_conflicts(
                 }
                 let race_start_ms = from_column(race, TIME_FIELD)?;
                 Ok(TerritoryConflict {
-                    territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
+                    territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
                     influence,
                     race_start_ms,
                     next_slot_ms: siege_hour
@@ -262,7 +262,7 @@ pub async fn territory_conflicts(
                     conflict_faction,
                     conflict_start_ms: from_column(start, TIME_FIELD)?,
                     lottery_end_ms: from_column(lottery, TIME_FIELD)?,
-                    war_dec_faction: narrow(i64::from(war_dec), FACTION_FIELD)?,
+                    war_dec_faction: from_column(i64::from(war_dec), FACTION_FIELD)?,
                 })
             },
         )
@@ -399,7 +399,7 @@ pub async fn add_influence(
     points: u64,
     now_ms: u64,
 ) -> Result<bool, DbError> {
-    let territory = narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?;
+    let territory = from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?;
     let now = to_column(now_ms, TIME_FIELD)?;
     let mut transaction = world.begin().await?;
     let (conflict, _, _) = lock_conflict(&mut transaction, territory, now).await?;
@@ -551,7 +551,7 @@ pub async fn declare_in_lottery(
     request: &WarRequest,
     now_ms: u64,
 ) -> Result<Declaration, DbError> {
-    let territory = narrow::<i16>(i64::from(request.territory), TERRITORY_FIELD)?;
+    let territory = from_column::<i16>(i64::from(request.territory), TERRITORY_FIELD)?;
     let now = to_column(now_ms, TIME_FIELD)?;
     let mut transaction = world.begin().await?;
     let stored: Option<i64> =
@@ -641,7 +641,7 @@ pub async fn declare_in_lottery(
     .bind(request.character)
     .bind(request.defender)
     .bind(cost)
-    .bind(narrow::<i16>(i64::from(request.camp), CAMP_FIELD)?)
+    .bind(from_column::<i16>(i64::from(request.camp), CAMP_FIELD)?)
     .bind(request.from_treasury)
     .bind(to_column(lottery_end_ms, TIME_FIELD)?)
     .bind(to_column(war_start_ms(start_ms), TIME_FIELD)?)
@@ -784,7 +784,7 @@ async fn draw_lottery(
         refunds.push(entry);
     }
     Ok(LotteryDraw {
-        territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
+        territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
         winner,
         refunds,
     })
@@ -846,7 +846,7 @@ pub async fn advance_conflicts(
             continue;
         }
         let points = frozen_points(&mut transaction, territory, now_ms).await?;
-        let owner_faction = narrow::<u8>(i64::from(owner_faction), FACTION_FIELD)?;
+        let owner_faction = from_column::<u8>(i64::from(owner_faction), FACTION_FIELD)?;
         if let Some(leader) = conflict_leader(points, owner_faction) {
             sqlx::query(
                 "UPDATE territory_conflict SET conflict_faction = $2, conflict_start_ms = $3 \
@@ -895,7 +895,7 @@ async fn frozen_points(
             from_column(at, TIME_FIELD)?,
             now_ms,
         );
-        let index = usize::from(narrow::<u8>(i64::from(faction), FACTION_FIELD)?)
+        let index = usize::from(from_column::<u8>(i64::from(faction), FACTION_FIELD)?)
             .saturating_sub(1)
             .min(FACTIONS.len() - 1);
         points[index] = left;

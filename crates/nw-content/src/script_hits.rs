@@ -151,10 +151,10 @@ impl ScriptHits {
                 .filter(|shape| {
                     let own = shape.damage_row.as_ref().unwrap_or(&attack.damage_row);
                     let [opens, closes] = shape.window_ms;
-                    lowercase_crc32(own) == row
-                        && lowercase_crc32(&shape.damage_key) == key
-                        && opens <= to_ms
+                    opens <= to_ms
                         && from_ms <= closes
+                        && lowercase_crc32(own) == row
+                        && lowercase_crc32(&shape.damage_key) == key
                 })
                 .cloned()
                 .collect();
@@ -172,18 +172,21 @@ impl ScriptHits {
             if matches!(attack.hit, AttackHit::Melee { .. }) {
                 return None;
             }
-            let mut shot = attack.clone();
-            if let Some(case) = attack
+            let case = attack
                 .hit_cases
                 .iter()
-                .find(|case| of_row(&case.damage_row))
-            {
+                .find(|case| of_row(&case.damage_row));
+            if case.is_none() && !of_row(&attack.damage_row) {
+                return None;
+            }
+            let mut shot = attack.clone();
+            if let Some(case) = case {
                 shot.damage_row.clone_from(&case.damage_row);
                 shot.hit = case.hit.clone();
                 shot.ranged_attack = case.ranged_attack;
                 shot.spell.clone_from(&case.spell);
             }
-            of_row(&shot.damage_row).then_some(shot)
+            Some(shot)
         })
     }
 

@@ -123,10 +123,25 @@ pub enum ObjectStreamError {
     },
 }
 
+/// The bytes of a text that [`lowercase_crc32`] lowers at a time (our choice: longer than most
+/// names).
+const LOWERCASE_CHUNK_BYTES: usize = 64;
+
 /// crc32 of the lower-case form of `text`. ObjectStream name CRCs and the spawn IDs in world
 /// metadata both use it.
 pub fn lowercase_crc32(text: &str) -> u32 {
-    crc32fast::hash(text.to_lowercase().as_bytes())
+    if !text.is_ascii() {
+        return crc32fast::hash(text.to_lowercase().as_bytes());
+    }
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buffer = [0_u8; LOWERCASE_CHUNK_BYTES];
+    for chunk in text.as_bytes().chunks(LOWERCASE_CHUNK_BYTES) {
+        let lower = &mut buffer[..chunk.len()];
+        lower.copy_from_slice(chunk);
+        lower.make_ascii_lowercase();
+        hasher.update(lower);
+    }
+    hasher.finalize()
 }
 
 impl Element {
@@ -448,6 +463,13 @@ mod tests {
     fn name_crc_is_crc32_of_the_lower_case_name() {
         assert_eq!(lowercase_crc32("element"), NAME_ELEMENT);
         assert_eq!(lowercase_crc32("Chunks"), NAME_CHUNKS);
+        let long = "Slices/Characters/Boar_".repeat(LOWERCASE_CHUNK_BYTES);
+        for text in ["", "\u{c9}l\u{e9}ment \u{130}", long.as_str()] {
+            assert_eq!(
+                lowercase_crc32(text),
+                crc32fast::hash(text.to_lowercase().as_bytes())
+            );
+        }
     }
 
     #[test]

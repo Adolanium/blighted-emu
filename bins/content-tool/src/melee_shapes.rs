@@ -862,7 +862,6 @@ mod tests {
             name: "swing".to_owned(),
             start_s: 0.0,
             anim_start_s: 0.0,
-            blend_s: 0.0,
             speed: 1.0,
             looped: false,
             weight: 1.0,

@@ -202,15 +202,6 @@ button.active, button.active:hover:not(:disabled), button[aria-pressed="true"] {
   color: var(--accent-ink);
 }
 label { display: inline-flex; align-items: center; gap: 6px; }
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 18px;
-  padding: 10px var(--gutter);
-  border-bottom: 1px solid var(--line);
-  background: var(--surface);
-}
 .swatch { display: inline-block; width: 14px; height: 10px; border-radius: 2px; border: 1px solid var(--swatch-edge); }
 .swatch[data-kind="vitals"] { background: var(--signal-red); }
 .swatch[data-kind="gatherables"] { background: var(--signal-green); }

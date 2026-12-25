@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
-use crate::social_graph::narrow;
 
 const TERRITORY_FIELD: &str = "war territory id";
 const NUMBER_FIELD: &str = "war number";
@@ -176,16 +175,16 @@ fn war_of(row: WarRow) -> Result<TerritoryWar, DbError> {
     };
     Ok(TerritoryWar {
         war,
-        territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
+        territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
         attacker: match (attacker, attacker_faction) {
             (Some(attacker), Some(faction)) => {
-                (attacker, narrow(i64::from(faction), FACTION_FIELD)?)
+                (attacker, from_column(i64::from(faction), FACTION_FIELD)?)
             }
             _ => NO_ATTACKER,
         },
         defender: (
             defender,
-            narrow(i64::from(defender_faction), FACTION_FIELD)?,
+            from_column(i64::from(defender_faction), FACTION_FIELD)?,
         ),
         number: from_column(number, NUMBER_FIELD)?,
         starts_ms: from_column(starts, TIME_FIELD)?,
@@ -197,13 +196,13 @@ fn war_of(row: WarRow) -> Result<TerritoryWar, DbError> {
 fn signup_of(row: SignupRow) -> Result<(Uuid, WarSignup), DbError> {
     let (war, character, name, company, rank, side, gear, group, slot, permission, kicked) = row;
     let company = match (company, rank) {
-        (Some(company), Some(rank)) => Some((company, narrow(i64::from(rank), RANK_FIELD)?)),
+        (Some(company), Some(rank)) => Some((company, from_column(i64::from(rank), RANK_FIELD)?)),
         _ => None,
     };
     let place = match (group, slot) {
         (Some(group), Some(slot)) => Some((
-            narrow(i64::from(group), PLACE_FIELD)?,
-            narrow(i64::from(slot), PLACE_FIELD)?,
+            from_column(i64::from(group), PLACE_FIELD)?,
+            from_column(i64::from(slot), PLACE_FIELD)?,
         )),
         _ => None,
     };
@@ -213,11 +212,11 @@ fn signup_of(row: SignupRow) -> Result<(Uuid, WarSignup), DbError> {
             character,
             name,
             company,
-            side: narrow(i64::from(side), SIDE_FIELD)?,
-            gear_score: narrow(i64::from(gear), GEAR_FIELD)?,
+            side: from_column(i64::from(side), SIDE_FIELD)?,
+            gear_score: from_column(i64::from(gear), GEAR_FIELD)?,
             roster: RosterSeat {
                 place,
-                permission: narrow(i64::from(permission), PERMISSION_FIELD)?,
+                permission: from_column(i64::from(permission), PERMISSION_FIELD)?,
             },
             kicked,
         },
@@ -280,7 +279,7 @@ pub async fn declare_war(
     attacker: &str,
     starts_ms: u64,
 ) -> Result<Declared, DbError> {
-    let territory = narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?;
+    let territory = from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?;
     let mut transaction = world.begin().await?;
     let attacker: Option<Uuid> =
         sqlx::query_scalar("SELECT company_id FROM company WHERE lower(name) = lower($1)")
@@ -377,7 +376,7 @@ pub async fn resolve_war(
 pub async fn cancel_war(world: &PgPool, territory: u16) -> Result<bool, DbError> {
     let cancelled =
         sqlx::query("DELETE FROM territory_war WHERE territory_id = $1 AND resolved_ms IS NULL")
-            .bind(narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?)
+            .bind(from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?)
             .execute(world)
             .await?;
     Ok(cancelled.rows_affected() > 0)
@@ -405,7 +404,7 @@ pub async fn sign_up_for_war(
     .bind(war)
     .bind(character)
     .bind(i16::from(side))
-    .bind(narrow::<i16>(i64::from(gear_score), GEAR_FIELD)?)
+    .bind(from_column::<i16>(i64::from(gear_score), GEAR_FIELD)?)
     .execute(world)
     .await?;
     Ok(signed.rows_affected() > 0)

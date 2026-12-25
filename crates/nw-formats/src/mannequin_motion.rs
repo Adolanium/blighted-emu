@@ -639,19 +639,6 @@ impl AnimationMotion {
             decel_mps2: entry.vector("Decel", [DRIVEN_DECEL_DEFAULT_MPS2; VECTOR_PARTS])?,
         })
     }
-
-    /// It reads the clip of another layer than the full body's (`UseLayer`).
-    #[must_use]
-    pub fn reads_other_layer(&self) -> bool {
-        self.layer != FULL_BODY_LAYER
-    }
-
-    /// It turns the body by the root of the clip of another layer than the full body's
-    /// (`UseLayer`, `RotationMultiplier` not 0): the inventory's `Inventory_UpperBody` (layer 4).
-    #[must_use]
-    pub fn turns_by_other_layer(&self) -> bool {
-        self.reads_other_layer() && self.rotation_multiplier != 0.0
-    }
 }
 
 /// One `ReactionMotion` entry (reader `FUN_142b5b5b0`, constructor in `FUN_142b542b0`).
@@ -1104,13 +1091,6 @@ impl KeyMotion {
         self.speed_mps
             .is_some_and(|speed| speed.iter().all(|part| *part == 0.0))
     }
-
-    /// How fast the entry brakes the body, m/s²: the largest part of its `Decel`. Every landing
-    /// entry has three equal parts; which part the client takes is Unknown.
-    #[must_use]
-    pub fn brake_mps2(&self) -> f32 {
-        self.decel_mps2.iter().copied().fold(0.0, f32::max)
-    }
 }
 
 /// The [`BodyMotion`] of one `<Default>` or `<Conditional>` `entry` of an activity `kind` (one
@@ -1163,7 +1143,7 @@ mod tests {
                 panic!("{kind}: key motion");
             };
             assert!(land.holds(), "{kind}: no speed holds the body");
-            assert!((land.brake_mps2() - LAND_DECEL_MPS2[0]).abs() < f32::EPSILON);
+            assert_eq!(land.decel_mps2, LAND_DECEL_MPS2, "{kind}");
             let Some(BodyMotion::Keys(mount)) = body_motion(kind, &mount) else {
                 panic!("{kind}: key motion");
             };

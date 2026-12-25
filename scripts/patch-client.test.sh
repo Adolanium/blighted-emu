@@ -71,7 +71,6 @@ readonly WIDE_PASTE_FILTER_HEX="$(printf '%s' '[^\x00-\x1f\x7f]+' | xxd -p)00000
 # Fake PE layout: image base, .text at RVA 0x1000 / file 0x200 (0xA00 bytes, through 0xC00),
 # .rdata at RVA 0x2000 / file 0xC00 (0x200 bytes, through 0xE00).
 readonly SIG_OFFSET=$((0x200))
-readonly SONIC_OFFSET=$((0x220))
 readonly STEAM_OFFSET=$((0x2a0))
 readonly SLOT_OFFSET=$((0xc10))
 readonly CTOR_OFFSET=$((0x300))

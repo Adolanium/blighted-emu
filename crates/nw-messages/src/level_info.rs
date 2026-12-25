@@ -306,12 +306,6 @@ impl LevelInfoChangedMsg {
         }
     }
 
-    /// The tutorial message: the private instance `phase_id` (also in `reserved`, as in the
-    /// captures).
-    pub fn tutorial(client_context: u8, instance: u64, phase_id: u64) -> Self {
-        Self::private_instance(TUTORIAL_LEVEL, client_context, instance, phase_id)
-    }
-
     /// The message of a private instance of `level` (the tutorial, an expedition, raid or trial):
     /// the instance `phase_id` in `reserved` and in its one phasing entry (Observed in the
     /// tutorial and every captured instance).
@@ -554,7 +548,8 @@ mod tests {
     #[test]
     fn the_tutorial_body_is_the_captured_shape_and_round_trips() {
         const PHASE: u64 = 0x8b2c_bbb8_6aa9_9537;
-        let message = LevelInfoChangedMsg::tutorial(LOGIN_CLIENT_CONTEXT, 7, PHASE);
+        let message =
+            LevelInfoChangedMsg::private_instance(TUTORIAL_LEVEL, LOGIN_CLIENT_CONTEXT, 7, PHASE);
         let body = message.encode().expect("encode");
         assert_eq!(body.len(), TUTORIAL_BODY_LEN);
         assert_eq!(&body[1..8], b"FTUE_V2");

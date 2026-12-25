@@ -9,8 +9,8 @@
 
 use crate::containers::{ContainerState, ItemManagementState, OwnedItem, OwnedItems};
 use crate::items::{
-    DYE_BYTES, FIRST_VERSION, FullList, ITEM_BOUND, ITEM_LOCKED, ItemRecord, PERK_SLOTS,
-    SYNC_LOGIN, SYNC_OWNED, SYNC_UNEQUIPPED,
+    DYE_BYTES, FullList, ITEM_BOUND, ITEM_LOCKED, ItemRecord, PERK_SLOTS, SYNC_LOGIN, SYNC_OWNED,
+    SYNC_UNEQUIPPED,
 };
 use crate::list_delta::ReplicatedList;
 use crate::paperdoll::{
@@ -408,11 +408,12 @@ impl PlayerGear {
     }
 
     /// The first states of a player who wears `equipped` (in that order) and has an empty bag.
-    pub fn first(equipped: &[EquippedItem]) -> Self {
+    #[cfg(test)]
+    pub(crate) fn first(equipped: &[EquippedItem]) -> Self {
         Self::of(
             equipped,
             &[None; STARTER_BAG_SLOTS],
-            FIRST_VERSION,
+            crate::items::FIRST_VERSION,
             Hands::default(),
         )
     }
@@ -590,6 +591,7 @@ impl PlayerGear {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::items::FIRST_VERSION;
 
     #[test]
     fn the_hands_give_the_retail_maps_of_a_drawn_second_weapon() {

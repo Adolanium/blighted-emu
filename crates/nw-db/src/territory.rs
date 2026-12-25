@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
-use crate::social_graph::{CREST_LEN, fixed, narrow};
+use crate::social_graph::{CREST_LEN, fixed};
 
 const TERRITORY_FIELD: &str = "territory id";
 const FACTION_FIELD: &str = "faction";
@@ -59,10 +59,10 @@ type OwnerRow = (i16, Uuid, String, i16, Vec<u8>, i64, i64);
 fn owner_of(row: OwnerRow) -> Result<TerritoryOwner, DbError> {
     let (territory, company, name, faction, crest, since_ms, upkeep_due_ms) = row;
     Ok(TerritoryOwner {
-        territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
+        territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
         company,
         name,
-        faction: narrow(i64::from(faction), FACTION_FIELD)?,
+        faction: from_column(i64::from(faction), FACTION_FIELD)?,
         crest: fixed(crest, CREST_FIELD)?,
         since_ms: from_column(since_ms, SINCE_FIELD)?,
         upkeep_due_ms: from_column(upkeep_due_ms, UPKEEP_DUE_FIELD)?,
@@ -110,7 +110,7 @@ pub async fn set_territory_owner(
          upkeep_due_ms = CASE WHEN territory_owner.company_id = excluded.company_id \
          THEN territory_owner.upkeep_due_ms ELSE excluded.upkeep_due_ms END",
     )
-    .bind(narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?)
+    .bind(from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?)
     .bind(company)
     .bind(to_column(UPKEEP_INTERVAL_MS, UPKEEP_DUE_FIELD)?)
     .execute(world)
@@ -125,7 +125,7 @@ pub async fn set_territory_owner(
 /// Returns [`DbError::Database`] when the query fails.
 pub async fn clear_territory_owner(world: &PgPool, territory: u16) -> Result<bool, DbError> {
     let cleared = sqlx::query("DELETE FROM territory_owner WHERE territory_id = $1")
-        .bind(narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?)
+        .bind(from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?)
         .execute(world)
         .await?;
     Ok(cleared.rows_affected() > 0)
@@ -144,7 +144,7 @@ pub async fn territory_claim_counts(world: &PgPool) -> Result<Vec<(Uuid, u32)>, 
     .fetch_all(world)
     .await?;
     rows.into_iter()
-        .map(|(company, claims)| Ok((company, narrow(claims, CLAIMS_FIELD)?)))
+        .map(|(company, claims)| Ok((company, from_column(claims, CLAIMS_FIELD)?)))
         .collect()
 }
 
@@ -163,7 +163,7 @@ pub(crate) async fn move_upkeep_due(
          WHERE territory_id = $1 AND company_id = $2 AND upkeep_due_ms - $4 <= $5 \
          RETURNING upkeep_due_ms",
     )
-    .bind(narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?)
+    .bind(from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?)
     .bind(company)
     .bind(to_column(UPKEEP_INTERVAL_MS, UPKEEP_DUE_FIELD)?)
     .bind(to_column(UPKEEP_PAYABLE_BEFORE_MS, UPKEEP_DUE_FIELD)?)

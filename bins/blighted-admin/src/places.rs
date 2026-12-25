@@ -128,6 +128,7 @@ impl Territories {
     }
 
     /// A list of `(id, territory)` pairs.
+    #[cfg(test)]
     pub fn from_list(list: impl IntoIterator<Item = (u16, Territory)>) -> Self {
         Self(list.into_iter().collect())
     }

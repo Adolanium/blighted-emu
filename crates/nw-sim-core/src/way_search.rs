@@ -114,61 +114,95 @@ pub fn floor_line(
     to: Position,
     max_slope_deg: Option<f32>,
 ) -> Option<Position> {
-    let length = from.horizontal_distance(to);
-    // A line of tens of metres.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a line of tens of metres"
-    )]
-    let steps = (length / FLOOR_STEP_M).ceil().max(1.0) as u32;
-    let max_rise = max_slope_deg.map(|slope| slope.to_radians().tan());
-    // The line starts where the body stands; a floor more than a step over its feet is not its
-    // floor ([`stand_after_move`]).
-    let mut last = stand_after_move(ground, from);
-    let mut free = !ground.no_stand(last);
-    // The last place of the line where a mob may stand, and the open place beyond the ring
-    // of the walk map that the line is in ([`ring_end`]).
-    let mut open_at = last;
-    let mut beyond_ring = None;
-    for step in 1..=steps {
-        // A few hundred steps.
-        #[allow(clippy::cast_precision_loss, reason = "a few hundred steps")]
-        let share = step as f32 / steps as f32;
-        let x = from.x + (to.x - from.x) * share;
-        let y = from.y + (to.y - from.y) * share;
-        let stand = floor_step(ground, last, [x, y], max_rise)?;
-        // The walk map's cells are half a step wide: the map is asked at the middle of a step
-        // too, so that no line goes over a closed cell unseen (a way search's line went over
-        // the closed edge of a ledge that the steps of a tick could not cross).
-        let middle = (last.horizontal_distance(stand) > RING_STEP_M).then(|| {
-            let (x, y) = ((last.x + x) * HALF, (last.y + y) * HALF);
-            Position {
-                x,
-                y,
-                z: height_over(ground.floor_at(x, y, last.z), last.z),
-            }
-        });
-        let middle_closed = middle.is_some_and(|middle| ground.closed_by_walk_map(middle));
-        for (place, closed) in middle
-            .map(|middle| (middle, middle_closed))
-            .into_iter()
-            .chain([(stand, ground.no_stand(stand))])
-        {
-            if closed {
-                if free {
-                    beyond_ring = Some(ring_end(ground, open_at, place, max_rise)?);
-                }
-            } else {
-                open_at = place;
-                beyond_ring = None;
-            }
-            free = !closed;
+    LineStart::new(ground, from).line(ground, to, max_slope_deg)
+}
+
+/// The start of a [`floor_line`]: the lines of a search that begin at one place share it.
+#[derive(Debug, Clone, Copy)]
+struct LineStart {
+    from: Position,
+    /// Where the body stands there.
+    stand: Position,
+    /// Whether a mob may stand there.
+    free: bool,
+}
+
+impl LineStart {
+    fn new(ground: &dyn Ground, from: Position) -> Self {
+        // The line starts where the body stands; a floor more than a step over its feet is not
+        // its floor ([`stand_after_move`]).
+        let stand = stand_after_move(ground, from);
+        Self {
+            from,
+            stand,
+            free: !ground.no_stand(stand),
         }
-        last = stand;
     }
-    // A line that ends in a ring of the map ends at the open place beyond it.
-    Some(beyond_ring.unwrap_or(last))
+
+    /// The [`floor_line`] from here to `to`.
+    fn line(
+        self,
+        ground: &dyn Ground,
+        to: Position,
+        max_slope_deg: Option<f32>,
+    ) -> Option<Position> {
+        let Self {
+            from,
+            stand: mut last,
+            mut free,
+        } = self;
+        let length = from.horizontal_distance(to);
+        // A line of tens of metres.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a line of tens of metres"
+        )]
+        let steps = (length / FLOOR_STEP_M).ceil().max(1.0) as u32;
+        let max_rise = max_slope_deg.map(|slope| slope.to_radians().tan());
+        // The last place of the line where a mob may stand, and the open place beyond the ring
+        // of the walk map that the line is in ([`ring_end`]).
+        let mut open_at = last;
+        let mut beyond_ring = None;
+        for step in 1..=steps {
+            // A few hundred steps.
+            #[allow(clippy::cast_precision_loss, reason = "a few hundred steps")]
+            let share = step as f32 / steps as f32;
+            let x = from.x + (to.x - from.x) * share;
+            let y = from.y + (to.y - from.y) * share;
+            let stand = floor_step(ground, last, [x, y], max_rise)?;
+            // The walk map's cells are half a step wide: the map is asked at the middle of a step
+            // too, so that no line goes over a closed cell unseen (a way search's line went over
+            // the closed edge of a ledge that the steps of a tick could not cross).
+            let middle = (last.horizontal_distance(stand) > RING_STEP_M).then(|| {
+                let (x, y) = ((last.x + x) * HALF, (last.y + y) * HALF);
+                Position {
+                    x,
+                    y,
+                    z: height_over(ground.floor_at(x, y, last.z), last.z),
+                }
+            });
+            let middle_closed = middle.is_some_and(|middle| ground.closed_by_walk_map(middle));
+            for (place, closed) in middle
+                .map(|middle| (middle, middle_closed))
+                .into_iter()
+                .chain([(stand, ground.no_stand(stand))])
+            {
+                if closed {
+                    if free {
+                        beyond_ring = Some(ring_end(ground, open_at, place, max_rise)?);
+                    }
+                } else {
+                    open_at = place;
+                    beyond_ring = None;
+                }
+                free = !closed;
+            }
+            last = stand;
+        }
+        // A line that ends in a ring of the map ends at the open place beyond it.
+        Some(beyond_ring.unwrap_or(last))
+    }
 }
 
 /// The open place beyond a ring of the walk map that a line from the open place `open_at`
@@ -215,11 +249,13 @@ fn floor_step(
     [x, y]: [f32; 2],
     max_rise: Option<f32>,
 ) -> Option<Position> {
-    let on_floor = ground
-        .floor_at(last.x, last.y, last.z)
-        .is_some_and(|floor| (last.z - floor).abs() <= ON_FLOOR_M);
+    let on_floor = || {
+        ground
+            .floor_at(last.x, last.y, last.z)
+            .is_some_and(|floor| (last.z - floor).abs() <= ON_FLOOR_M)
+    };
     let below = ground.floor_at(x, y, last.z);
-    if on_floor && below.is_some_and(|floor| last.z - floor > MAX_STEP_DOWN_M) {
+    if below.is_some_and(|floor| last.z - floor > MAX_STEP_DOWN_M) && on_floor() {
         return None;
     }
     let z = height_over(below, last.z);
@@ -574,6 +610,9 @@ fn search(
     let mut nearest = 0;
     let mut expanded = 0;
     let mut map_closed_a_step = false;
+    // The ends of the steps from each place: about one place in five is opened again, by a
+    // shorter way to it.
+    let mut steps_from: HashMap<[u32; 3], [Option<Position>; NEIGHBOURS.len()]> = HashMap::new();
     while let Some(Queued { node, .. }) = queue.pop() {
         if expanded >= options.max_expanded {
             break;
@@ -619,15 +658,21 @@ fn search(
             };
         }
         let (column, row, _) = key_of(here.at);
-        for (step_column, step_row) in NEIGHBOURS {
-            let cell = centre_of(column + step_column, row + step_row, here.at.z);
-            if cell.horizontal_distance(from) > options.radius_m {
-                continue;
-            }
-            let Some(end) = floor_line(ground, here.at, cell, max_slope_deg) else {
-                map_closed_a_step = map_closed_a_step || ground.closed_by_walk_map(cell);
-                continue;
-            };
+        let place = [here.at.x, here.at.y, here.at.z].map(f32::to_bits);
+        let ends = *steps_from.entry(place).or_insert_with(|| {
+            let start = LineStart::new(ground, here.at);
+            NEIGHBOURS.map(|(step_column, step_row)| {
+                let cell = centre_of(column + step_column, row + step_row, here.at.z);
+                if cell.horizontal_distance(from) > options.radius_m {
+                    return None;
+                }
+                let end = start.line(ground, cell, max_slope_deg);
+                map_closed_a_step =
+                    map_closed_a_step || (end.is_none() && ground.closed_by_walk_map(cell));
+                end
+            })
+        });
+        for end in ends.into_iter().flatten() {
             let cost = here.cost + here.at.horizontal_distance(end) + (end.z - here.at.z).abs();
             let key = key_of(end);
             if best_at
@@ -684,12 +729,15 @@ fn plan(
     let mut points = Vec::new();
     let mut at = 0;
     while at + 1 < chain.len() {
+        let start = LineStart::new(ground, chain[at]);
         let furthest = (at + 2..chain.len().min(at + 1 + PULL_LOOKAHEAD))
             .rev()
             .find(|&ahead| {
-                floor_line(ground, chain[at], chain[ahead], max_slope_deg).is_some_and(|end| {
-                    !options.same_floor_pulls || (end.z - chain[ahead].z).abs() <= GOAL_HEIGHT_M
-                })
+                start
+                    .line(ground, chain[ahead], max_slope_deg)
+                    .is_some_and(|end| {
+                        !options.same_floor_pulls || (end.z - chain[ahead].z).abs() <= GOAL_HEIGHT_M
+                    })
             })
             .unwrap_or(at + 1);
         points.push(chain[furthest]);

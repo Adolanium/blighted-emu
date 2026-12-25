@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The machine: runs a function of the table with its arguments, as the client's code runs it.
 
+pub(super) mod code;
 mod cover;
+mod registers;
 
 use std::sync::Arc;
 
-use nw_content::player_script::{Node, NodeId, Operation, Piece, PlayerScript};
+use nw_content::player_script::{Condition, FlagKind, Node, PlayerScript};
 use serde::{Deserialize, Serialize};
 
 use super::MachineError;
 use super::library::{Environment, Library};
-use super::memory::{Heap, HeapChanges, Pieces, ProgramPages, Spans};
-use super::plan::{Exit, Inputs, Place, Plan, PlannedBlock, Plans, REGISTER_ARGUMENTS, Step};
-pub use cover::{Cover, CoverRun};
-
-use super::value::{
-    Address, Code, Flags, Instruction, ObjectId, QWORD, Region, VECTOR, Value, flags_of, mask,
+use super::memory::{
+    ChangedPage, Found, Heap, HeapChanges, Pieces, ProgramPages, Spans, SparePages,
 };
+use super::plan::{Plan, Plans, REGISTER_ARGUMENTS};
+use super::value::{
+    Address, Code, Flags, Instruction, ObjectId, QWORD, Region, VECTOR, Value, flags_of,
+    holds_of_words, mask,
+};
+use code::{At, Call, Callee, FIRST_OWN, FRAME, JoinPiece, Move, Op, Operand, THREAD_ID};
+pub use cover::{Cover, CoverRun};
+use registers::{Cell, Registers, Start};
 
 /// The deepest call chain the machine runs (the client's script code calls no deeper than a few
 /// tens; a deeper chain is a loop of calls).
@@ -26,8 +32,6 @@ const FIRST_STACK_ARGUMENT: u8 = 5;
 /// The most bytes one copy or fill of the client's code writes: far past its largest object, the
 /// script template.
 const MOST_BYTES: u32 = 1 << 24;
-/// The thread id the machine gives the code.
-const THREAD_ID: u128 = 1;
 
 /// A call's arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,14 +151,19 @@ pub struct Machine<'s, H> {
     program: ProgramPages,
     /// The program bytes the machine holds.
     program_held: Arc<Spans>,
+    /// The spans of [`Machine::program_held`] the code used lately, each at the slot of a page.
+    /// A span only grows, so what one held stays held.
+    held_lately: [(i64, i64); HELD_LATELY],
     /// The thread's array of thread-local blocks.
     thread: Pieces,
     heap: Heap,
     /// The stack of each function that runs, by its number, the newest last.
     frames: Vec<(u32, Pieces)>,
-    /// The cells of each function that runs ([`Plan::cells`]), the newest last; `None` until the
-    /// function sets one.
-    cells: Vec<Option<Value>>,
+    spare: SparePages,
+    /// The registers of each function that runs ([`Plan::registers`]), the newest last.
+    registers: Registers,
+    /// The stack arguments of each function that runs, the newest last.
+    stack_arguments: Vec<Cell>,
     next_frame: u32,
     /// The functions the code registered to run when the program ends (`atexit`).
     pub exit_functions: Vec<Value>,
@@ -168,10 +177,15 @@ pub struct Machine<'s, H> {
     blocks_left: u64,
 }
 
+/// How many spans of the program's bytes a machine finds without a search.
+const HELD_LATELY: usize = 64;
+/// The bits of an address that all bytes of one slot of [`Machine::held_lately`] share the rest of.
+const HELD_SLOT_BITS: u32 = 8;
+
 /// What a machine between two runs holds past the one it was cloned from, without its host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct MachineChanges {
-    program: Vec<((u32, i64), Pieces)>,
+    program: Vec<ChangedPage>,
     heap: HeapChanges,
     thread: Pieces,
     next_frame: u32,
@@ -179,35 +193,46 @@ pub(super) struct MachineChanges {
     environment: Environment,
 }
 
+/// The cell of the quick way, or, where that gives [`Cell::EMPTY`], the one of the whole way,
+/// which may fail. A macro and not a function: a `Result` of a cell goes through memory, and to
+/// read it back takes longer than most operations.
+macro_rules! near_or {
+    ($near:expr, $whole:expr) => {{
+        let near = $near;
+        if near.is_empty() { $whole? } else { near }
+    }};
+}
+
 /// What a running function holds.
 struct Run<'f, 's> {
     plans: &'f Plans<'s>,
     plan: &'f Plan<'s>,
-    /// The first of its cells.
-    cells: usize,
-    /// The block it runs.
-    block: u64,
-    frame: u32,
-    arguments: &'f Arguments,
+    /// Its registers.
+    registers: Start,
+    /// The first of its stack arguments, and how many it has.
+    stack: usize,
+    stack_count: usize,
+    /// The first operation of the block it runs, or past the last operation before it runs one.
+    entered: u32,
+    /// What the last test decided.
+    decided: bool,
+    /// What the test at the end of the block decided.
+    held: bool,
+    /// Where the next call goes.
+    callee: Callee<'f, 's>,
 }
 
-/// How a block ended.
-enum Left {
-    /// The run goes on there.
-    To(Place),
-    /// The function gave this back.
-    Returned(Returned),
-}
+/// What a function of the table gives back: rax and xmm0.
+type Results = [Cell; 2];
 
-/// The block of `plan` at `place`.
-fn block_at<'p, 's>(
-    plan: &'p Plan<'s>,
-    place: Place,
-) -> Result<&'p PlannedBlock<'s>, MachineError> {
-    match place {
-        Ok(number) => Ok(&plan.blocks[number]),
-        Err(start) => Err(MachineError::NoBlock(start)),
-    }
+/// Stack argument `number` of `arguments`. One the caller did not give has no value:
+/// `FUN_1461ddc10` takes no stack argument and passes the place of the first on as the end of a
+/// list.
+fn stack_argument(arguments: &[Cell], number: u8) -> Cell {
+    arguments
+        .get(usize::from(number.wrapping_sub(FIRST_STACK_ARGUMENT)))
+        .copied()
+        .unwrap_or(Cell::UNSET)
 }
 
 impl<'s, H: Host> Machine<'s, H> {
@@ -234,10 +259,13 @@ impl<'s, H: Host> Machine<'s, H> {
             host,
             program: ProgramPages::default(),
             program_held: Arc::default(),
+            held_lately: [(0, 0); HELD_LATELY],
             thread: Pieces::default(),
             heap: Heap::default(),
             frames: Vec::new(),
-            cells: Vec::new(),
+            spare: SparePages::default(),
+            registers: Registers::default(),
+            stack_arguments: Vec::new(),
             next_frame: 0,
             exit_functions: Vec::new(),
             environment: Environment::default(),
@@ -425,12 +453,67 @@ impl<'s, H: Host> Machine<'s, H> {
         THREAD_ID
     }
 
+    /// What the machine's own memory holds at `address`; `None` where only [`Machine::read`]
+    /// tells.
+    #[inline]
+    fn find(&mut self, address: Address, size: u32) -> Option<Found<'_>> {
+        match address.region {
+            Region::Heap(number) => self.heap.find(number, address.offset, size),
+            Region::Program if self.holds_program(address.offset, size) => {
+                self.program.find(address.offset, size)
+            }
+            Region::Frame(number) => {
+                let mut frames = self.frames.iter().rev();
+                let (_, stack) = frames.find(|(frame, _)| *frame == number)?;
+                stack.find(address.offset, size)
+            }
+            Region::Thread => self.thread.find(address.offset, size),
+            _ => None,
+        }
+    }
+
+    /// What the machine's own memory holds at `place`; [`Cell::EMPTY`] where only
+    /// [`Machine::load`] tells.
+    #[inline(always)]
+    fn near_load(&mut self, place: Cell, size: u32) -> Cell {
+        // A number is an address of the program ([`Value::memory`]).
+        let of_number = || {
+            Some(Address {
+                region: Region::Program,
+                offset: i64::try_from(place.word()?).ok()?,
+            })
+        };
+        let Some(address) = place.address().or_else(of_number) else {
+            return Cell::EMPTY;
+        };
+        let value = match self.find(address, size) {
+            Some(Found::Bits(bits)) => return Cell::small(bits),
+            Some(Found::Whole(value)) => *value,
+            None => return Cell::EMPTY,
+        };
+        self.registers.cell_of(value)
+    }
+
+    /// Reads as [`Machine::read`] does, into a register.
+    #[inline(never)]
+    fn load(&mut self, run: &Run<'_, 's>, place: Cell, size: u32) -> Result<Cell, MachineError> {
+        let address = self.memory_at(run, place)?;
+        let value = self.read(address, size)?;
+        Ok(self.registers.cell_of(value))
+    }
+
     /// Reads `size` bytes at `address`.
     ///
     /// # Errors
     ///
     /// Returns [`MachineError`] for memory that does not exist or holds part of an address.
+    #[inline]
     pub fn read(&mut self, address: Address, size: u32) -> Result<Value, MachineError> {
+        match self.find(address, size) {
+            Some(Found::Bits(bits)) => return Ok(Value::Bits(bits.into())),
+            Some(Found::Whole(value)) => return Ok(*value),
+            None => {}
+        }
         match address.region {
             Region::Object(object) => H::read(self, object, address.offset, size),
             Region::Text(text) => {
@@ -444,7 +527,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 Ok(Value::Bits(u128::from_le_bytes(wide) & mask(size)))
             }
             Region::Program => {
-                if !self.program_held.holds(address.offset, size) {
+                if !self.holds_program(address.offset, size) {
                     return Err(MachineError::NoProgramBytes(address.offset as u64));
                 }
                 self.take_program(address.offset, size)?;
@@ -465,13 +548,14 @@ impl<'s, H: Host> Machine<'s, H> {
     /// # Errors
     ///
     /// Returns [`MachineError`] for memory that does not exist or cannot be written.
+    #[inline]
     pub fn write(&mut self, address: Address, size: u32, value: Value) -> Result<(), MachineError> {
         match address.region {
             Region::Object(object) => H::write(self, object, address.offset, size, value),
             Region::Text(_) => Err(MachineError::ReadOnly(address)),
             Region::Program => {
                 self.take_program(address.offset, size)?;
-                if !self.program_held.holds(address.offset, size) {
+                if !self.holds_program(address.offset, size) {
                     Arc::make_mut(&mut self.program_held).add(address.offset, size);
                 }
                 self.program.write(address.offset, size, value)
@@ -480,10 +564,33 @@ impl<'s, H: Host> Machine<'s, H> {
                 .heap
                 .write(number, address.offset, size, value)
                 .ok_or(MachineError::Gone(address.region))?,
-            region @ (Region::Frame(_) | Region::Thread) => {
-                self.pieces_mut(region)?.write(address.offset, size, value)
+            Region::Frame(number) => {
+                let mut frames = self.frames.iter_mut().rev();
+                let (_, stack) = frames
+                    .find(|(frame, _)| *frame == number)
+                    .ok_or(MachineError::Gone(address.region))?;
+                self.spare.write(stack, address.offset, size, value)
             }
+            Region::Thread => self.thread.write(address.offset, size, value),
         }
+    }
+
+    /// Whether the machine holds every one of `size` bytes of the program from `offset`.
+    #[inline]
+    fn holds_program(&mut self, offset: i64, size: u32) -> bool {
+        let lately = &mut self.held_lately[(offset >> HELD_SLOT_BITS) as usize % HELD_LATELY];
+        let end = offset + i64::from(size);
+        if lately.0 <= offset && end <= lately.1 {
+            return true;
+        }
+        let span = self
+            .program_held
+            .span_of(offset)
+            .filter(|span| end <= span.1);
+        if let Some(span) = span {
+            *lately = span;
+        }
+        span.is_some()
     }
 
     /// Takes the table's bytes of each page of the program's data that `size` bytes from
@@ -517,21 +624,6 @@ impl<'s, H: Host> Machine<'s, H> {
                 .find(|(frame, _)| *frame == number)
                 .map(|(_, pieces)| pieces),
             Region::Thread => Some(&self.thread),
-            Region::Heap(_) | Region::Program | Region::Object(_) | Region::Text(_) => None,
-        }
-        .ok_or(MachineError::Gone(region))
-    }
-
-    /// The memory of `region` to write.
-    fn pieces_mut(&mut self, region: Region) -> Result<&mut Pieces, MachineError> {
-        match region {
-            Region::Frame(number) => self
-                .frames
-                .iter_mut()
-                .rev()
-                .find(|(frame, _)| *frame == number)
-                .map(|(_, pieces)| pieces),
-            Region::Thread => Some(&mut self.thread),
             Region::Heap(_) | Region::Program | Region::Object(_) | Region::Text(_) => None,
         }
         .ok_or(MachineError::Gone(region))
@@ -597,570 +689,958 @@ impl<'s, H: Host> Machine<'s, H> {
         plan: &Plan<'s>,
         arguments: &Arguments,
     ) -> Result<Returned, MachineError> {
-        let address = plan.function.address;
         if self.frames.len() >= MAX_DEPTH {
-            return Err(MachineError::TooDeep(address));
+            return Err(MachineError::TooDeep(plan.function.address));
         }
         if let Some(cover) = self.cover.clone() {
             cover.run(self, plans, plan, arguments);
         }
-        let mut run = self.enter(plans, plan, arguments);
-        let returned = self.blocks(&mut run);
-        self.exit(&run);
-        returned.map_err(|error| error.within(address, run.block))
+        let start = self.registers.end();
+        let run = self.enter(plans, plan, arguments);
+        let [integer, float] = self
+            .finish(run)?
+            .map(|cell| cell.value(&self.registers, &[]));
+        self.registers.drop_from(start);
+        Ok(Returned { integer, float })
     }
 
-    /// Starts a run of `plan`: its stack and its cells.
+    /// Starts a run of `plan` with `arguments`.
     fn enter<'f>(
         &mut self,
         plans: &'f Plans<'s>,
         plan: &'f Plan<'s>,
-        arguments: &'f Arguments,
+        arguments: &Arguments,
+    ) -> Run<'f, 's> {
+        let (registers, stack) = (self.registers.end(), self.stack_arguments.len());
+        self.registers.add(plan.registers);
+        let given = arguments.integers.iter().chain(&arguments.floats);
+        for (register, value) in (registers.first..).zip(given) {
+            let cell = self.registers.cell_of(*value);
+            self.registers.set(register, cell);
+        }
+        for value in &arguments.stack {
+            let cell = self.registers.cell_of(*value);
+            self.stack_arguments.push(cell);
+        }
+        self.start(plans, plan, registers, stack)
+    }
+
+    /// Starts a run of `plan`, whose register arguments and stack arguments are in their places,
+    /// with a new stack.
+    #[inline]
+    fn start<'f>(
+        &mut self,
+        plans: &'f Plans<'s>,
+        plan: &'f Plan<'s>,
+        registers: Start,
+        stack: usize,
     ) -> Run<'f, 's> {
         let frame = self.next_frame;
         self.next_frame = self.next_frame.wrapping_add(1);
         self.frames.push((frame, Pieces::default()));
-        let cells = self.cells.len();
-        self.cells.resize(cells + plan.cells, None);
+        let entry = Address {
+            region: Region::Frame(frame),
+            offset: 0,
+        };
+        self.registers
+            .set(registers.first + FRAME as usize, Cell::of_address(entry));
+        for (register, number) in (registers.first + FIRST_OWN as usize..).zip(&plan.stack) {
+            let cell = stack_argument(&self.stack_arguments[stack..], *number);
+            self.registers.set(register, cell);
+        }
         Run {
             plans,
             plan,
-            cells,
-            block: plan.function.address,
-            frame,
-            arguments,
+            registers,
+            stack,
+            stack_count: self.stack_arguments.len() - stack,
+            entered: u32::MAX,
+            decided: false,
+            held: false,
+            callee: Callee::Plan(plan),
         }
     }
 
-    /// Ends `run`: its stack and its cells are gone.
-    fn exit(&mut self, run: &Run<'_, 's>) {
-        self.cells.truncate(run.cells);
-        self.frames.pop();
-    }
-
-    fn blocks(&mut self, run: &mut Run<'_, 's>) -> Result<Returned, MachineError> {
-        let plan = run.plan;
-        let mut block = block_at(plan, plan.first)?;
-        let mut moved = Vec::new();
-        loop {
-            run.block = block.start;
-            self.blocks_left = self
-                .blocks_left
-                .checked_sub(1)
-                .ok_or(MachineError::Endless(block.start))?;
-            for step in &block.steps {
-                self.step(run, step)?;
+    /// Runs `run` to its end. Its results last as long as the registers of its caller.
+    fn finish(&mut self, mut run: Run<'_, 's>) -> Result<Results, MachineError> {
+        match self.blocks(&mut run) {
+            Ok(results) => Ok(self.exit(&run, results)),
+            Err(error) => {
+                self.exit(&run, []);
+                let block = run.plan.block_at(run.entered);
+                Err(error.within(run.plan.function.address, block))
             }
-            let next = match self.leave(run, block)? {
-                Left::To(next) => next,
-                Left::Returned(returned) => return Ok(returned),
-            };
-            self.set_variables(run, block, &mut moved)?;
-            block = block_at(plan, next)?;
         }
     }
 
-    /// Runs one operation of a block.
+    /// Ends `run`: its stack and its registers are gone, but not what `results` hold.
     #[inline]
-    fn step(&mut self, run: &mut Run<'_, 's>, step: &Step<'s>) -> Result<(), MachineError> {
-        match step {
-            Step::Let { cell, value } => {
-                let value = self.value(run, *value)?;
-                if let Some(cell) = cell {
-                    self.cells[run.cells + *cell as usize] = Some(value);
-                }
-            }
-            Step::Call {
-                integer,
-                float,
-                inputs,
-            } => {
-                let returned = self.call_with(run, inputs, None)?;
-                for (cell, value) in [(integer, returned.integer), (float, returned.float)] {
-                    if let Some(cell) = cell {
-                        self.cells[run.cells + *cell as usize] = Some(value);
-                    }
-                }
-            }
-            Step::Memory(operation) => self.memory_operation(run, operation)?,
+    fn exit<const COUNT: usize>(
+        &mut self,
+        run: &Run<'_, 's>,
+        results: [Cell; COUNT],
+    ) -> [Cell; COUNT] {
+        self.stack_arguments.truncate(run.stack);
+        if let Some((_, stack)) = self.frames.pop() {
+            self.spare.take(stack);
         }
-        Ok(())
+        self.registers.drop_but(run.registers, results)
     }
 
-    /// Where the run goes from the end of `block`.
+    fn blocks(&mut self, run: &mut Run<'_, 's>) -> Result<Results, MachineError> {
+        let first = run.plan.first.map_err(MachineError::NoBlock)?;
+        let at = self.enter_block(run, run.plan.blocks[first].code)?;
+        self.operations::<false>(run, at, 0)?
+            .ok_or_else(|| MachineError::PastEnd(run.plan.block_at(run.entered)))
+    }
+
+    /// Goes on at the block whose first operation is `at`: the number of that operation.
     #[inline]
-    fn leave(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        block: &PlannedBlock<'s>,
-    ) -> Result<Left, MachineError> {
-        Ok(match &block.exit {
-            Exit::Return { rax, xmm0 } => Left::Returned(Returned {
-                integer: self.passed(run, *rax)?,
-                float: self.passed(run, *xmm0)?,
-            }),
-            Exit::Branch {
-                condition,
-                flags,
-                taken,
-                next,
-            } => Left::To(if self.flags(run, *flags)?.holds(*condition)? {
-                *taken
-            } else {
-                *next
-            }),
-            Exit::Goto(Some(next)) => Left::To(*next),
-            Exit::Goto(None) => return Err(MachineError::PastEnd(block.start)),
-            Exit::Tail { inputs, own_stack } => {
-                let own = own_stack.then_some(&run.arguments.stack);
-                Left::Returned(self.call_with(run, inputs, own)?)
-            }
-        })
+    fn enter_block(&mut self, run: &mut Run<'_, 's>, at: u32) -> Result<usize, MachineError> {
+        let (listed, next) = (&run.plan.listed, at as usize);
+        if next >= listed.code.len() {
+            return Err(MachineError::NoBlock(
+                listed.no_blocks[next - listed.code.len()],
+            ));
+        }
+        run.entered = at;
+        self.blocks_left = self
+            .blocks_left
+            .checked_sub(1)
+            .ok_or_else(|| MachineError::Endless(run.plan.block_at(at)))?;
+        Ok(next)
     }
 
-    /// Sets the path variables on the way out of `block`; `moved` is room for their values.
-    ///
-    /// A path variable that no path into this block set leaves the variable it would set as it
-    /// is: the code reads a variable only on the paths that set it. A value the reader cannot
-    /// give is passed on as such (see `passed`), and so is the rest of an address (see
-    /// `unless_address_rest`): any use of it fails.
+    /// Runs the operations of a part of a block, from `at` to `end`; the way out of the block is
+    /// not taken, only held.
+    fn run_between(
+        &mut self,
+        run: &mut Run<'_, 's>,
+        at: u32,
+        end: u32,
+    ) -> Result<Option<Results>, MachineError> {
+        self.operations::<true>(run, at as usize, end as usize)
+    }
+
+    /// What `operand` holds, set or not.
+    #[inline(always)]
+    fn cell(&self, run: &Run<'_, 's>, operand: Operand) -> Cell {
+        match operand.place() {
+            Ok(register) => self.registers.get(run.registers.first + register),
+            Err(constant) => run.plan.listed.constants[constant],
+        }
+    }
+
+    /// What `operand` holds. One nothing set, and the rest of an address, is unset for a reader
+    /// that only passes it on; any other read of it fails.
     #[inline]
-    fn set_variables(
+    fn given(&self, run: &Run<'_, 's>, operand: Operand) -> Result<Cell, MachineError> {
+        let cell = self.cell(run, operand);
+        if cell.is_empty() {
+            return Self::absent(run, operand);
+        }
+        Ok(cell)
+    }
+
+    #[cold]
+    fn absent(run: &Run<'_, 's>, operand: Operand) -> Result<Cell, MachineError> {
+        match operand.place() {
+            Ok(register) if !operand.may_be_unset() && register < run.plan.between => {
+                Err(run.plan.absent(register))
+            }
+            _ => Ok(Cell::UNSET),
+        }
+    }
+
+    /// The value of a cell of `run`.
+    #[inline]
+    fn value_of(&self, run: &Run<'_, 's>, cell: Cell) -> Value {
+        cell.value(&self.registers, &run.plan.listed.wide)
+    }
+
+    /// The value of `operand`, as [`Machine::given`] reads it.
+    #[inline]
+    fn value(&self, run: &Run<'_, 's>, operand: Operand) -> Result<Value, MachineError> {
+        let cell = self.given(run, operand)?;
+        Ok(self.value_of(run, cell))
+    }
+
+    /// `size` bytes of `operand` from byte `offset`, where [`Cell::part`] does not tell.
+    #[inline(never)]
+    fn part(
         &mut self,
-        run: &mut Run<'_, 's>,
-        block: &PlannedBlock<'s>,
-        moved: &mut Vec<(usize, Value)>,
-    ) -> Result<(), MachineError> {
-        moved.clear();
-        for (cell, value) in &block.moves {
-            let value = if matches!(run.plan.function.nodes[*value as usize], Node::Var { .. }) {
-                self.cell(run, *value)
-            } else {
-                Some(
-                    self.unless_address_rest(run, *value, Self::passed)?
-                        .unwrap_or(Value::Unset),
-                )
-            };
-            if let Some(value) = value {
-                moved.push((run.cells + *cell as usize, value));
-            }
-        }
-        for (cell, value) in moved.drain(..) {
-            self.cells[cell] = Some(value);
-        }
-        Ok(())
-    }
-
-    /// The value in the cell of `node`; `None` where nothing set it yet, or for a node with no
-    /// cell.
-    fn cell(&self, run: &Run<'_, 's>, node: NodeId) -> Option<Value> {
-        self.cells[run.cells + run.plan.cell(node)?]
-    }
-
-    /// Calls what `inputs` names; `own_stack` is the caller's own stack arguments where the
-    /// callee gets those past its own.
-    fn call_with(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        inputs: &Inputs<'_>,
-        own_stack: Option<&Vec<Value>>,
-    ) -> Result<Returned, MachineError> {
-        let target = self.target(run, inputs.callee)?;
-        let plans = run.plans;
-        let plan = match target {
-            Target::Code(Code::Function(address)) => plans.of(address),
-            _ => None,
-        };
-        let read = plan.map_or(
-            ([true; REGISTER_ARGUMENTS], [true; REGISTER_ARGUMENTS]),
-            |plan| (plan.integers, plan.floats),
-        );
-        let mut registers = |nodes: &[NodeId; REGISTER_ARGUMENTS],
-                             read: [bool; REGISTER_ARGUMENTS]| {
-            let mut values = [Value::Unset; REGISTER_ARGUMENTS];
-            for ((value, node), _) in values
-                .iter_mut()
-                .zip(nodes)
-                .zip(read)
-                .filter(|(_, read)| *read)
-            {
-                *value = self.passed(run, *node)?;
-            }
-            Ok::<_, MachineError>(values)
-        };
-        let mut arguments = Arguments {
-            integers: registers(&inputs.integers, read.0)?,
-            floats: registers(&inputs.floats, read.1)?,
-            stack: Vec::new(),
-        };
-        for node in inputs.stack {
-            arguments.stack.push(self.passed(run, *node)?);
-        }
-        if let Some(own) = own_stack {
-            arguments.stack.extend(own.iter().skip(inputs.stack.len()));
-        }
-        match plan {
-            Some(plan) => self.run_plan(plans, plan, &arguments),
-            None => self.call(target, &arguments),
-        }
-    }
-
-    /// Runs a store, a copy or a fill.
-    fn memory_operation(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        operation: &Operation,
-    ) -> Result<(), MachineError> {
-        match operation {
-            Operation::Store {
-                base,
-                offset,
-                size,
-                index,
-                scale,
-                value,
-            } => {
-                let address = self.place(run, *base, *offset, *index, *scale)?.memory()?;
-                let value = self.value(run, *value)?;
-                self.write(address, *size, value)?;
-            }
-            Operation::Copy {
-                target,
-                source,
-                count,
-                size,
-            } => {
-                let (target, source) = (
-                    self.value(run, *target)?.address()?,
-                    self.value(run, *source)?.address()?,
-                );
-                let total = u32::try_from(self.value(run, *count)?.bits()?)
-                    .ok()
-                    .and_then(|count| count.checked_mul(*size))
-                    .ok_or(MachineError::Size(*size))?;
-                // `rep movs` copies element by element from the start: a target that starts
-                // inside the source reads elements it wrote (the repeated-element fill).
-                if total > MOST_BYTES {
-                    return Err(MachineError::Size(total));
-                }
-                let overlaps_forward = target.region == source.region
-                    && source.offset < target.offset
-                    && target.offset < source.offset + i64::from(total);
-                if overlaps_forward {
-                    for at in (0..i64::from(total)).step_by(*size as usize) {
-                        let value = self.read(source.at(at), *size)?;
-                        self.write(target.at(at), *size, value)?;
-                    }
-                } else {
-                    self.copy_bytes(target, source, total)?;
-                }
-            }
-            Operation::Fill {
-                target,
-                value,
-                count,
-                size,
-            } => {
-                let target = self.value(run, *target)?.address()?;
-                let value = self.value(run, *value)?.part(0, *size)?;
-                let count = u32::try_from(self.value(run, *count)?.bits()?)
-                    .ok()
-                    .filter(|count| *count <= MOST_BYTES)
-                    .ok_or(MachineError::Size(*size))?;
-                for element in 0..i64::from(count) {
-                    self.write(target.at(element * i64::from(*size)), *size, value)?;
-                }
-            }
-            // A plan has these as steps of their own.
-            Operation::Let { .. } | Operation::Call { .. } | Operation::Assign(_) => {}
-        }
-        Ok(())
-    }
-
-    fn target(&mut self, run: &mut Run<'_, 's>, callee: NodeId) -> Result<Target, MachineError> {
-        match &run.plan.function.nodes[callee as usize] {
-            Node::Slot { table, offset } => Ok(Target::Slot {
-                table: self.value(run, *table)?.memory()?,
-                slot: *offset,
-            }),
-            _ => Ok(Target::Code(code_of(self.value(run, callee)?)?)),
-        }
-    }
-
-    /// A value passed to a callee or back to the caller. A register the function never set,
-    /// also through a path variable no path into the block set, is passed as such: the table's
-    /// reader checked that no function of the table uses it where it matters. So is a stack
-    /// slot's piece no path into the block set: `FUN_1424896b0` writes the byte of a stack
-    /// argument at `rsp+0x20` on one path only (`0x142489e27`) and carries the slot on to its
-    /// end (`0x142489f19`), which reads it no more.
-    fn passed(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Value, MachineError> {
-        let function = run.plan.function;
-        match &function.nodes[node as usize] {
-            Node::Unread(_) => Ok(Value::Unset),
-            Node::Var { .. } => Ok(self.cell(run, node).unwrap_or(Value::Unset)),
-            Node::Join(pieces) => self.join(run, pieces, Self::passed),
-            _ => self.value(run, node),
-        }
-    }
-
-    fn flags(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Flags, MachineError> {
-        match self.value(run, node)? {
-            Value::Flags(flags) => Ok(flags),
-            other => Err(MachineError::NotFlags(other)),
-        }
-    }
-
-    /// base + offset + index * scale.
-    fn place(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        base: NodeId,
+        run: &Run<'_, 's>,
+        operand: Operand,
         offset: i64,
-        index: Option<NodeId>,
-        scale: Option<u8>,
-    ) -> Result<Value, MachineError> {
-        let mut base = self.value(run, base)?;
-        let by = match index {
-            Some(index) => {
-                let index = self.value(run, index)?;
-                if scale.unwrap_or(1) == 1 && !matches!(index, Value::Bits(_)) {
-                    // With no scale the base and the index add as an add does: the address may
-                    // be either, or come of both.
-                    base = Instruction::Add.apply(QWORD, [Some(base), Some(index), None])?;
-                    offset
-                } else {
-                    let index = index.bits()? as i64;
-                    offset.wrapping_add(index.wrapping_mul(i64::from(scale.unwrap_or(1))))
-                }
-            }
-            None => offset,
+        size: u32,
+    ) -> Result<Cell, MachineError> {
+        let part = self.value(run, operand)?.part(offset, size)?;
+        Ok(self.registers.cell_of(part))
+    }
+
+    /// Whether `condition` holds of the flags of an instruction on `first` and `second`.
+    #[inline(always)]
+    fn compare(
+        &self,
+        run: &Run<'_, 's>,
+        (kind, condition): (FlagKind, Condition),
+        first: Operand,
+        second: Operand,
+        size: u32,
+    ) -> Result<bool, MachineError> {
+        let words = (self.cell(run, first).word(), self.cell(run, second).word());
+        if let (Some(first), Some(second)) = words
+            && let Some(holds) = holds_of_words(kind, condition, first, second, size)
+        {
+            return Ok(holds);
+        }
+        self.compare_values(run, (kind, condition), first, second, size)
+    }
+
+    /// [`Machine::compare`] of any two values.
+    #[inline(never)]
+    fn compare_values(
+        &self,
+        run: &Run<'_, 's>,
+        (kind, condition): (FlagKind, Condition),
+        first: Operand,
+        second: Operand,
+        size: u32,
+    ) -> Result<bool, MachineError> {
+        let (first, second) = (self.given(run, first)?, self.given(run, second)?);
+        // Two addresses of one region compare as their offsets.
+        let words = if first.tag == second.tag {
+            kind == FlagKind::Cmp && first.tag.is_address()
+        } else {
+            matches!(kind, FlagKind::Comiss | FlagKind::Ucomiss)
+                && first.is_bits()
+                && second.is_bits()
         };
-        Ok(match base {
-            Value::Address(address) => Value::Address(address.at(by)),
-            Value::Bits(bits) => Value::Bits(bits.wrapping_add(by as u128) & mask(QWORD)),
-            other => return Err(MachineError::NotAddress(other)),
+        if words && let Some(holds) = holds_of_words(kind, condition, first.low, second.low, size) {
+            return Ok(holds);
+        }
+        // A test whether an address is 0.
+        if kind == FlagKind::Test && first.tag.is_address() && first == second {
+            return Flags::default().holds(condition);
+        }
+        let (first, second) = (self.value_of(run, first), self.value_of(run, second));
+        flags_of(kind, first, second, size)?.holds(condition)
+    }
+
+    /// The value of `operand`; `None` for the rest of an address.
+    #[inline]
+    fn unless_rest(
+        &self,
+        run: &Run<'_, 's>,
+        operand: Operand,
+    ) -> Result<Option<Value>, MachineError> {
+        if let Ok(register) = operand.place()
+            && register >= run.plan.between
+            && self.cell(run, operand).is_empty()
+        {
+            return Ok(None);
+        }
+        self.value(run, operand).map(Some)
+    }
+
+    /// Sets a register to `cell`, which is no constant.
+    #[inline(always)]
+    fn set(&mut self, run: &Run<'_, 's>, register: u32, cell: Cell) {
+        self.registers
+            .set(run.registers.first + register as usize, cell);
+    }
+
+    #[inline]
+    fn set_value(&mut self, run: &Run<'_, 's>, register: u32, value: Value) {
+        let cell = self.registers.cell_of(value);
+        self.set(run, register, cell);
+    }
+
+    /// What `operand` holds, to put in a register; [`Cell::EMPTY`] where only [`Machine::taken`]
+    /// tells.
+    #[inline(always)]
+    fn near_taken(&self, run: &Run<'_, 's>, operand: Operand) -> Cell {
+        let cell = self.cell(run, operand);
+        if cell.is_wide_constant() {
+            return Cell::EMPTY;
+        }
+        cell
+    }
+
+    /// What `operand` holds, as [`Machine::given`] reads it, to put in a register.
+    #[inline(never)]
+    fn taken(&mut self, run: &Run<'_, 's>, operand: Operand) -> Result<Cell, MachineError> {
+        let cell = self.given(run, operand)?;
+        Ok(self.registers.own(cell, &run.plan.listed.wide))
+    }
+
+    /// Sets the path variables `moves`.
+    #[inline]
+    fn move_all(&mut self, run: &Run<'_, 's>, moves: &[Move]) -> Result<(), MachineError> {
+        for set in moves {
+            if set.variable && self.cell(run, set.value).is_empty() {
+                continue;
+            }
+            let cell = near_or!(self.near_taken(run, set.value), self.taken(run, set.value));
+            self.set(run, set.into, cell);
+        }
+        Ok(())
+    }
+
+    /// Runs operations from number `next` on, until the function returns, or, when it is run in
+    /// `PARTS`, up to number `end`.
+    fn operations<const PARTS: bool>(
+        &mut self,
+        run: &mut Run<'_, 's>,
+        mut next: usize,
+        end: usize,
+    ) -> Result<Option<Results>, MachineError> {
+        let plan = run.plan;
+        let moves_of = |first: u32, count: u32| {
+            let first = first as usize;
+            &plan.listed.moves[first..first + count as usize]
+        };
+        loop {
+            if PARTS && next == end {
+                return Ok(None);
+            }
+            let op = &plan.listed.code[next];
+            next += 1;
+            match *op {
+                Op::Point {
+                    into,
+                    base,
+                    index,
+                    offset,
+                    scale,
+                } => {
+                    let at = &At {
+                        base,
+                        index,
+                        offset,
+                        scale,
+                    };
+                    let place = near_or!(self.near_place(run, at), self.place(run, at));
+                    self.set(run, into, place);
+                }
+                Op::Locate {
+                    into,
+                    base,
+                    index,
+                    offset,
+                    scale,
+                } => {
+                    let at = &At {
+                        base,
+                        index,
+                        offset,
+                        scale,
+                    };
+                    let address = self.address(run, at)?;
+                    self.set(run, into, Cell::of_address(address));
+                }
+                Op::Load {
+                    into,
+                    base,
+                    index,
+                    offset,
+                    scale,
+                    size,
+                } => {
+                    let at = &At {
+                        base,
+                        index,
+                        offset,
+                        scale,
+                    };
+                    let size = size.into();
+                    let place = near_or!(self.near_place(run, at), self.place(run, at));
+                    let cell = near_or!(self.near_load(place, size), self.load(run, place, size));
+                    self.set(run, into, cell);
+                }
+                Op::Store {
+                    value,
+                    base,
+                    index,
+                    offset,
+                    scale,
+                    size,
+                } => {
+                    let at = &At {
+                        base,
+                        index,
+                        offset,
+                        scale,
+                    };
+                    let address = self.address(run, at)?;
+                    let value = self.value(run, value)?;
+                    self.write(address, size.into(), value)?;
+                }
+                Op::Part {
+                    into,
+                    value,
+                    size,
+                    offset,
+                } => {
+                    let part = near_or!(
+                        self.cell(run, value).part(offset.into(), size),
+                        self.part(run, value, offset.into(), size)
+                    );
+                    self.set(run, into, part);
+                }
+                Op::Rest {
+                    into,
+                    value,
+                    size,
+                    offset,
+                } => {
+                    let part = match self.unless_rest(run, value)? {
+                        None => None,
+                        Some(Value::Unset) => Some(Value::Unset),
+                        Some(whole) => match whole.part(offset.into(), size) {
+                            Err(MachineError::PartOfAddress(_)) | Ok(Value::LowAddress(_)) => None,
+                            part => Some(part?),
+                        },
+                    };
+                    match part {
+                        Some(part) => self.set_value(run, into, part),
+                        None => self.registers.clear(run.registers.first + into as usize),
+                    }
+                }
+                Op::Join {
+                    into,
+                    first,
+                    count,
+                    size,
+                    narrow,
+                } => {
+                    let pieces = &plan.listed.pieces[first as usize..(first + count) as usize];
+                    let bits = if narrow {
+                        self.joined_bits(run, pieces)
+                    } else {
+                        None
+                    };
+                    match bits {
+                        Some(bits) => self.set(run, into, Cell::of_bits(bits)),
+                        None => {
+                            let value = self.joined(run, pieces, size)?;
+                            self.set_value(run, into, value);
+                        }
+                    }
+                }
+                Op::Merge {
+                    into,
+                    old,
+                    new,
+                    size,
+                } => {
+                    let old = match self.value(run, old)? {
+                        Value::Unset => Value::Bits(0),
+                        old => old,
+                    };
+                    let merged = Value::merged(old, self.value(run, new)?, size)?;
+                    self.set_value(run, into, merged);
+                }
+                Op::Flags {
+                    into,
+                    kind,
+                    first,
+                    second,
+                    size,
+                } => {
+                    let (first, second) = (self.value(run, first)?, self.value(run, second)?);
+                    let flags = flags_of(kind, first, second, size)?;
+                    self.set_value(run, into, Value::Flags(flags));
+                }
+                Op::SignFlags { into, result, size } => {
+                    let flags = Flags::of_value(self.value(run, result)?, size)?;
+                    self.set_value(run, into, Value::Flags(flags));
+                }
+                Op::Apply {
+                    into,
+                    instruction,
+                    size,
+                    inputs,
+                } => {
+                    let size = size.into();
+                    let result = near_or!(
+                        self.near_applied(run, instruction, size, inputs),
+                        self.applied(run, instruction, size, inputs)
+                    );
+                    self.set(run, into, result);
+                }
+                Op::Decide { flags, condition } => {
+                    run.decided = match self.value(run, flags)? {
+                        Value::Flags(flags) => flags.holds(condition)?,
+                        other => return Err(MachineError::NotFlags(other)),
+                    };
+                }
+                Op::Compare {
+                    kind,
+                    condition,
+                    first,
+                    second,
+                    size,
+                } => {
+                    run.decided = self.compare(run, (kind, condition), first, second, size)?;
+                }
+                Op::Answer { into } => {
+                    self.set(run, into, Cell::small(run.decided.into()));
+                }
+                Op::Pick {
+                    into,
+                    chosen,
+                    kept,
+                    size,
+                } => {
+                    let picked = if run.decided { chosen } else { kept };
+                    let part = near_or!(
+                        self.cell(run, picked).part(0, size),
+                        self.part(run, picked, 0, size)
+                    );
+                    self.set(run, into, part);
+                }
+                Op::Unless { to } => {
+                    if !run.decided {
+                        next = to as usize;
+                    }
+                }
+                Op::Jump { to } => next = to as usize,
+                Op::Check { value } => {
+                    self.given(run, value)?;
+                }
+                Op::CheckAddress { value } => {
+                    self.value(run, value)?.address()?;
+                }
+                Op::Move { into, value } => {
+                    let cell = near_or!(self.near_taken(run, value), self.taken(run, value));
+                    self.set(run, into, cell);
+                }
+                Op::Take { into, from } => {
+                    let cell = self.registers.get(run.registers.first + from as usize);
+                    self.set(run, into, cell);
+                }
+                Op::Moves { first, count } => self.move_all(run, moves_of(first, count))?,
+                Op::Copy {
+                    target,
+                    source,
+                    count,
+                    size,
+                } => {
+                    let target = self.value(run, target)?.address()?;
+                    let source = self.value(run, source)?.address()?;
+                    let count = self.value(run, count)?.bits()?;
+                    self.copy_elements(target, source, count, size)?;
+                }
+                Op::Fill {
+                    target,
+                    value,
+                    count,
+                    size,
+                } => {
+                    let target = self.value(run, target)?.address()?;
+                    let value = self.value(run, value)?;
+                    let count = u32::try_from(self.value(run, count)?.bits()?)
+                        .ok()
+                        .filter(|count| *count <= MOST_BYTES)
+                        .ok_or(MachineError::Size(size))?;
+                    for element in 0..i64::from(count) {
+                        self.write(target.at(element * i64::from(size)), size, value)?;
+                    }
+                }
+                Op::Function { number } => {
+                    run.callee = Callee::Plan(run.plans.numbered(number as usize));
+                }
+                Op::Callee { code } => {
+                    let code = code_of(self.value(run, code)?)?;
+                    let plan = match code {
+                        Code::Function(address) => run.plans.of(address),
+                        _ => None,
+                    };
+                    run.callee = plan.map_or(Callee::Other(Target::Code(code)), Callee::Plan);
+                }
+                Op::Slot { table, slot } => {
+                    let table = self.given(run, table)?;
+                    let table = match table.address() {
+                        Some(table) => table,
+                        None => self.value_of(run, table).memory()?,
+                    };
+                    let slot = slot.into();
+                    run.callee = Callee::Other(Target::Slot { table, slot });
+                }
+                Op::Unread { argument, to } => {
+                    if let Callee::Plan(callee) = run.callee
+                        && !callee.reads(argument as usize)
+                    {
+                        next = to as usize;
+                    }
+                }
+                Op::Call { number } => {
+                    let call = &plan.listed.calls[number as usize];
+                    let results = self.call_with(run, call)?;
+                    if call.leaves {
+                        return Ok(Some(results));
+                    }
+                    for (register, cell) in [call.integer, call.float].into_iter().zip(results) {
+                        if let Some(register) = register {
+                            self.set(run, register, cell);
+                        }
+                    }
+                }
+                Op::Return { rax, xmm0 } => {
+                    let results = [rax, xmm0];
+                    let mut cells = results.map(|result| self.near_taken(run, result));
+                    for (cell, result) in cells.iter_mut().zip(results) {
+                        if cell.is_empty() {
+                            *cell = self.taken(run, result)?;
+                        }
+                    }
+                    return Ok(Some(cells));
+                }
+                Op::Hold => run.held = run.decided,
+                Op::CompareHold {
+                    kind,
+                    condition,
+                    first,
+                    second,
+                    size,
+                } => {
+                    run.held = self.compare(run, (kind, condition), first, second, size)?;
+                }
+                Op::Branch { taken, next: other } => {
+                    next = self.enter_block(run, if run.held { taken } else { other })?;
+                }
+                Op::MovesBranch {
+                    first,
+                    count,
+                    taken,
+                    next: other,
+                } => {
+                    self.move_all(run, moves_of(first, count))?;
+                    if PARTS {
+                        return Ok(None);
+                    }
+                    next = self.enter_block(run, if run.held { taken } else { other })?;
+                }
+                Op::CompareBranch {
+                    kind,
+                    condition,
+                    size,
+                    first,
+                    second,
+                    taken,
+                    next: other,
+                } => {
+                    let tested = (kind, condition);
+                    run.held = self.compare(run, tested, first, second, size.into())?;
+                    if PARTS {
+                        return Ok(None);
+                    }
+                    next = self.enter_block(run, if run.held { taken } else { other })?;
+                }
+                Op::Goto { block } => next = self.enter_block(run, block)?,
+                Op::Fail { error } => return Err(plan.listed.errors[error as usize].clone()),
+            }
+        }
+    }
+
+    /// The result of an instruction the scripts run often, on words or on an address and a word;
+    /// [`Cell::EMPTY`] where only [`Machine::applied`] tells.
+    #[inline(always)]
+    fn near_applied(
+        &self,
+        run: &Run<'_, 's>,
+        instruction: Instruction,
+        size: u32,
+        [first, second, third]: [Operand; 3],
+    ) -> Cell {
+        if first == Operand::NONE || third != Operand::NONE {
+            return Cell::EMPTY;
+        }
+        let first = self.cell(run, first);
+        let second = if second == Operand::NONE {
+            None
+        } else {
+            let second = self.cell(run, second);
+            if second.word().is_none() {
+                let of_one_region = first.tag.is_address() && first.tag == second.tag;
+                if of_one_region && instruction == Instruction::Sub && size == QWORD {
+                    return Cell::small(first.low.wrapping_sub(second.low));
+                }
+                return Cell::EMPTY;
+            }
+            Some(second.low)
+        };
+        if let Some(first) = first.word() {
+            return instruction
+                .apply_words(size, first, second)
+                .map_or(Cell::EMPTY, Cell::of_bits);
+        }
+        match (instruction, second) {
+            _ if !first.tag.is_address() || size != QWORD => Cell::EMPTY,
+            (Instruction::Add, Some(by)) => first.stepped(by as i64),
+            (Instruction::Sub, Some(by)) => first.stepped((by as i64).wrapping_neg()),
+            _ => Cell::EMPTY,
+        }
+    }
+
+    /// The result of an instruction.
+    #[inline(never)]
+    fn applied(
+        &mut self,
+        run: &Run<'_, 's>,
+        instruction: Instruction,
+        size: u32,
+        inputs: [Operand; 3],
+    ) -> Result<Cell, MachineError> {
+        let mut bits = [None; 3];
+        let mut all_bits = inputs[0] != Operand::NONE;
+        for (slot, input) in bits.iter_mut().zip(inputs) {
+            if input != Operand::NONE {
+                *slot = self.cell(run, input).bits();
+                all_bits &= slot.is_some();
+            }
+        }
+        if all_bits {
+            return instruction.apply_bits(size, bits).map(Cell::of_bits);
+        }
+        let mut values = [None; 3];
+        for (slot, input) in values.iter_mut().zip(inputs) {
+            if input != Operand::NONE {
+                *slot = Some(self.value(run, input)?);
+            }
+        }
+        let result = instruction.apply(size, values)?;
+        Ok(self.registers.cell_of(result))
+    }
+
+    /// The value `pieces` make when all of them are bits or gone.
+    #[inline]
+    fn joined_bits(&self, run: &Run<'_, 's>, pieces: &[JoinPiece]) -> Option<u128> {
+        pieces.iter().try_fold(0, |joined, piece| {
+            let bits = self.cell(run, piece.value).bits()?;
+            let shift = piece.offset as u32 * u8::BITS;
+            let covered = mask(piece.size);
+            Some(joined & !(covered << shift) | (bits & covered) << shift)
         })
     }
 
-    /// The bytes of `pieces`. The rest of an address (see `unless_address_rest`) is gone from
-    /// them, as the rest of an address a write covers in part is gone from the machine's memory
-    /// ([`Pieces::write`]), and so is a piece of fewer than eight bytes that holds an unset
-    /// value: `FUN_1423f22d0` passes the eight bytes at `rsp+0x20` as a stack argument after a
-    /// byte store there, where one path left a float at `rsp+0x24` and another nothing, and its
-    /// callee reads the byte.
-    /// The value `pieces` make, each piece's value as `value_of` gives it.
-    fn join(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        pieces: &[Piece],
-        value_of: fn(&mut Self, &mut Run<'_, 's>, NodeId) -> Result<Value, MachineError>,
-    ) -> Result<Value, MachineError> {
-        if let [only] = pieces
-            && only.offset == 0
-        {
-            return value_of(self, run, only.value)?.part(0, only.size);
-        }
-        let end = pieces
-            .iter()
-            .map(|piece| piece.offset + i64::from(piece.size))
-            .max()
-            .unwrap_or(0);
-        let size = u32::try_from(end).map_err(|_| MachineError::Offset(end))?;
-        self.joined(run, pieces, value_of)?.read(0, size)
-    }
-
+    /// The value of `size` bytes `pieces` make, as memory holds it.
     fn joined(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        pieces: &[Piece],
-        value_of: fn(&mut Self, &mut Run<'_, 's>, NodeId) -> Result<Value, MachineError>,
-    ) -> Result<Pieces, MachineError> {
+        &self,
+        run: &Run<'_, 's>,
+        pieces: &[JoinPiece],
+        size: u32,
+    ) -> Result<Value, MachineError> {
         let mut joined = Pieces::default();
         for piece in pieces {
-            match self.unless_address_rest(run, piece.value, value_of)? {
+            match self.unless_rest(run, piece.value)? {
                 Some(Value::Unset) if piece.size < QWORD => {}
                 Some(value) => joined.write(piece.offset, piece.size, value)?,
                 None => {}
             }
         }
-        Ok(joined)
+        joined.read(0, size)
     }
 
-    /// The value of `node` as `value_of` gives it (a part of a value passed as such is one
-    /// too: `FUN_1423f22d0` carries bytes 1 to 3 of a stack slot it set on one path only, at
-    /// `0x1423f249d`), or `None` when it is the rest of an address:
-    /// some bytes of an address that a smaller store left in a stack slot on one path into a
-    /// block (`FUN_1423f22d0` stores a pointer at `rsp+0x20`, then on one path a float there,
-    /// and passes the slot's eight bytes as a stack argument whose callee reads four).
-    fn unless_address_rest(
-        &mut self,
-        run: &mut Run<'_, 's>,
-        node: NodeId,
-        value_of: fn(&mut Self, &mut Run<'_, 's>, NodeId) -> Result<Value, MachineError>,
-    ) -> Result<Option<Value>, MachineError> {
-        if let Node::Part {
-            value,
-            offset,
-            size,
-        } = run.plan.function.nodes[node as usize]
-        {
-            // A part of a part: the rest of a rest is one too (`FUN_1423ed7d0` stores a byte over
-            // a pointer at `rsp+0x20` and reads the four bytes at `rsp+0x24` on a later path).
-            return match self.unless_address_rest(run, value, value_of)? {
-                None => Ok(None),
-                Some(Value::Unset) => Ok(Some(Value::Unset)),
-                Some(whole) => match whole.part(offset, size) {
-                    Err(MachineError::PartOfAddress(_)) | Ok(Value::LowAddress(_)) => Ok(None),
-                    part => part.map(Some),
-                },
+    /// base + offset + index * scale, when they are an address or bits, and bits;
+    /// [`Cell::EMPTY`] where only [`Machine::place`] tells.
+    #[inline(always)]
+    fn near_place(&self, run: &Run<'_, 's>, at: &At) -> Cell {
+        let mut offset = i64::from(at.offset);
+        if at.index != Operand::NONE {
+            let Some(index) = self.cell(run, at.index).word() else {
+                return Cell::EMPTY;
             };
+            let by = (index as i64).wrapping_mul(i64::from(at.scale));
+            offset = offset.wrapping_add(by);
         }
-        value_of(self, run, node).map(Some)
+        self.cell(run, at.base).moved(offset)
     }
 
+    /// base + offset + index * scale.
+    #[inline(never)]
+    fn place(&mut self, run: &Run<'_, 's>, at: &At) -> Result<Cell, MachineError> {
+        let base = self.given(run, at.base)?;
+        let mut offset = i64::from(at.offset);
+        if at.index != Operand::NONE {
+            let index = self.given(run, at.index)?;
+            if !index.is_bits() {
+                return self.indexed(run, base, index, at);
+            }
+            let by = (index.low as i64).wrapping_mul(i64::from(at.scale));
+            offset = offset.wrapping_add(by);
+        }
+        let place = base.moved(offset);
+        if place.is_empty() {
+            return Err(MachineError::NotAddress(self.value_of(run, base)));
+        }
+        Ok(place)
+    }
+
+    /// The memory at base + offset + index * scale.
     #[inline]
-    fn value(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Value, MachineError> {
-        if let Some(value) = self.cell(run, node) {
-            return Ok(value);
-        }
-        self.worked_out(run, node)
+    fn address(&mut self, run: &Run<'_, 's>, at: &At) -> Result<Address, MachineError> {
+        let place = near_or!(self.near_place(run, at), self.place(run, at));
+        self.memory_at(run, place)
     }
 
-    /// The value of a node that no cell holds.
-    fn worked_out(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Value, MachineError> {
-        let function = run.plan.function;
-        Ok(match &function.nodes[node as usize] {
-            Node::Arg(number) => *run
-                .arguments
-                .integers
-                .get(usize::from(*number).wrapping_sub(1))
-                .ok_or(MachineError::NoArgument(*number))?,
-            Node::FloatArg(number) => *run
-                .arguments
-                .floats
-                .get(usize::from(*number).wrapping_sub(1))
-                .ok_or(MachineError::NoArgument(*number))?,
-            // one the caller did not give has no value: `FUN_1461ddc10` takes no stack argument and
-            // passes the place of the first on as the end of a list
-            Node::StackArg(number) => run
-                .arguments
-                .stack
-                .get(usize::from(number.wrapping_sub(FIRST_STACK_ARGUMENT)))
-                .copied()
-                .unwrap_or(Value::Unset),
-            Node::Saved(_) | Node::SavedSpill(_) => Value::Kept,
-            Node::Const(value) => Value::Bits(*value),
-            Node::Text(text) => Value::Address(Address {
-                region: Region::Text(*text),
-                offset: 0,
-            }),
-            Node::Import(text) => Value::Code(Code::Import(*text)),
-            Node::Address(address) => Value::Address(Address {
-                region: Region::Program,
-                offset: *address as i64,
-            }),
-            Node::Temp(key) => return Err(MachineError::NoTemp(key.at)),
-            Node::Result(at) | Node::FloatResult(at) => return Err(MachineError::NoResult(*at)),
-            Node::Pointer {
-                base,
-                offset,
-                index,
-                scale,
-            } => self.place(run, *base, *offset, *index, *scale)?,
-            Node::StackPointer(slot) => Value::Address(Address {
-                region: Region::Frame(run.frame),
-                offset: *slot,
-            }),
-            Node::Part {
-                value,
-                offset,
-                size,
-            } => self.value(run, *value)?.part(*offset, *size)?,
-            Node::Join(pieces) => self.join(run, pieces, Self::value)?,
-            // A small write to a register no path into the block set (`mov al, 1` at
-            // `0x1423fefa5`, after the path from `0x1423ff0f4`): the bytes it keeps are bytes
-            // never written ([`Node::Unset`]).
-            Node::Merge { old, new, size } => {
-                let old = match self.passed(run, *old)? {
-                    Value::Unset => Value::Bits(0),
-                    old => old,
-                };
-                Value::merged(old, self.value(run, *new)?, *size)?
-            }
-            Node::Unset => Value::Bits(0),
-            Node::Var { block, .. } => return Err(MachineError::NoVariable(*block)),
-            Node::ThreadArray => Value::Address(Address {
-                region: Region::Thread,
-                offset: 0,
-            }),
-            Node::ThreadId => Value::Bits(THREAD_ID),
-            Node::Unread(text) => {
-                return Err(MachineError::Unread(self.script.text(*text).to_owned()));
-            }
-            Node::Flags {
-                kind,
-                first,
-                second,
-                size,
-            } => {
-                let (first, second) = (self.value(run, *first)?, self.value(run, *second)?);
-                Value::Flags(flags_of(*kind, first, second, *size)?)
-            }
-            Node::SignFlags { result, size } => {
-                Value::Flags(Flags::of_value(self.value(run, *result)?, *size)?)
-            }
-            Node::Direct(address) => Value::Code(Code::Function(*address)),
-            Node::Slot { .. } => return Err(MachineError::SlotAsValue(node)),
-            Node::Load {
-                base,
-                offset,
-                size,
-                index,
-                scale,
-            } => {
-                let address = self.place(run, *base, *offset, *index, *scale)?.memory()?;
-                self.read(address, *size)?
-            }
-            Node::Op {
-                mnemonic,
-                size,
-                inputs,
-            } => {
-                let instruction = run.plans.instruction(*mnemonic).ok_or_else(|| {
-                    MachineError::Instruction(self.script.text(*mnemonic).to_owned())
-                })?;
-                let mut values = [None; 3];
-                for (slot, input) in values.iter_mut().zip(inputs) {
-                    if let Some(input) = input {
-                        *slot = Some(self.value(run, *input)?);
-                    }
+    /// The memory `place` names.
+    #[inline]
+    fn memory_at(&self, run: &Run<'_, 's>, place: Cell) -> Result<Address, MachineError> {
+        match place.address() {
+            Some(address) => Ok(address),
+            None => self.value_of(run, place).memory(),
+        }
+    }
+
+    /// The place of an index that is no bits.
+    #[cold]
+    fn indexed(
+        &mut self,
+        run: &Run<'_, 's>,
+        base: Cell,
+        index: Cell,
+        at: &At,
+    ) -> Result<Cell, MachineError> {
+        let (base, index) = (self.value_of(run, base), self.value_of(run, index));
+        if at.scale != 1 {
+            return Err(MachineError::NotBits(index));
+        }
+        // With no scale the base and the index add as an add does: the address may be either, or
+        // come of both.
+        let sum = Instruction::Add.apply(QWORD, [Some(base), Some(index), None])?;
+        let place = sum.moved(at.offset.into())?;
+        Ok(self.registers.cell_of(place))
+    }
+
+    /// Copies `count` elements of `size` bytes from `source` to `target`.
+    fn copy_elements(
+        &mut self,
+        target: Address,
+        source: Address,
+        count: u128,
+        size: u32,
+    ) -> Result<(), MachineError> {
+        let total = u32::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(size))
+            .ok_or(MachineError::Size(size))?;
+        // `rep movs` copies element by element from the start: a target that starts inside the
+        // source reads elements it wrote (the repeated-element fill).
+        if total > MOST_BYTES {
+            return Err(MachineError::Size(total));
+        }
+        let overlaps_forward = target.region == source.region
+            && source.offset < target.offset
+            && target.offset < source.offset + i64::from(total);
+        if !overlaps_forward {
+            return self.copy_bytes(target, source, total);
+        }
+        for at in (0..i64::from(total)).step_by(size as usize) {
+            let value = self.read(source.at(at), size)?;
+            self.write(target.at(at), size, value)?;
+        }
+        Ok(())
+    }
+
+    /// Makes `call`, whose callee is named.
+    fn call_with(&mut self, run: &Run<'_, 's>, call: &Call) -> Result<Results, MachineError> {
+        let plans = run.plans;
+        let plan = match run.callee {
+            Callee::Plan(plan) => Some(plan),
+            Callee::Other(Target::Slot { table, slot })
+                if !matches!(table.region, Region::Object(_)) =>
+            {
+                // An entry that cannot be read fails below, after the arguments.
+                match self.code_at(table.at(slot)) {
+                    Ok(Code::Function(address)) => plans.of(address),
+                    _ => None,
                 }
-                instruction.apply(*size, values)?
             }
-            Node::Predicate { condition, flags } => {
-                Value::Bits(u128::from(self.flags(run, *flags)?.holds(*condition)?))
+            Callee::Other(_) => None,
+        };
+        if let Some(plan) = plan
+            && self.cover.is_none()
+        {
+            let (registers, stack) = (self.registers.end(), self.stack_arguments.len());
+            let mut passed = self.pass(run, call, plan, registers.first);
+            if passed.is_ok() && self.frames.len() >= MAX_DEPTH {
+                passed = Err(MachineError::TooDeep(plan.function.address));
             }
-            Node::Select {
-                condition,
-                flags,
-                chosen,
-                kept,
-                size,
-            } => {
-                let picked = if self.flags(run, *flags)?.holds(*condition)? {
-                    chosen
-                } else {
-                    kept
-                };
-                self.value(run, *picked)?.part(0, *size)?
+            if let Err(error) = passed {
+                self.registers.drop_from(registers);
+                self.stack_arguments.truncate(stack);
+                return Err(error);
             }
-        })
+            let run = self.start(plans, plan, registers, stack);
+            return self.finish(run);
+        }
+        let mut arguments = Arguments {
+            integers: [Value::Unset; REGISTER_ARGUMENTS],
+            floats: [Value::Unset; REGISTER_ARGUMENTS],
+            stack: Vec::with_capacity(call.stack.len()),
+        };
+        let registers = arguments.integers.iter_mut().chain(&mut arguments.floats);
+        for (number, (value, operand)) in registers.zip(call.registers).enumerate() {
+            if !matches!(run.callee, Callee::Plan(callee) if !callee.reads(number)) {
+                *value = self.value(run, operand)?;
+            }
+        }
+        for operand in &call.stack {
+            arguments.stack.push(self.value(run, *operand)?);
+        }
+        if call.own_stack {
+            let own = &self.stack_arguments[run.stack..run.stack + run.stack_count];
+            let past = own.iter().skip(call.stack.len());
+            arguments
+                .stack
+                .extend(past.map(|cell| self.value_of(run, *cell)));
+        }
+        let returned = match run.callee {
+            Callee::Plan(plan) => self.run_plan(plans, plan, &arguments),
+            Callee::Other(target) => self.call(target, &arguments),
+        }?;
+        Ok([returned.integer, returned.float].map(|value| self.registers.cell_of(value)))
+    }
+
+    /// Puts the arguments of `call` in the registers from `first` on, which are those of `plan`,
+    /// and in the stack arguments.
+    #[inline]
+    fn pass(
+        &mut self,
+        run: &Run<'_, 's>,
+        call: &Call,
+        plan: &Plan<'s>,
+        first: usize,
+    ) -> Result<(), MachineError> {
+        self.registers.add(plan.registers);
+        let known = matches!(run.callee, Callee::Plan(_));
+        for (number, operand) in call.registers.iter().enumerate() {
+            if plan.reads(number) {
+                let cell = near_or!(self.near_taken(run, *operand), self.taken(run, *operand));
+                self.registers.set(first + number, cell);
+            } else if !known {
+                // Only the entry of the function table told what it reads.
+                self.given(run, *operand)?;
+            }
+        }
+        for operand in &call.stack {
+            let cell = near_or!(self.near_taken(run, *operand), self.taken(run, *operand));
+            self.stack_arguments.push(cell);
+        }
+        if call.own_stack {
+            let end = run.stack + run.stack_count;
+            let from = (run.stack + call.stack.len()).min(end);
+            self.stack_arguments.extend_from_within(from..end);
+        }
+        Ok(())
     }
 }
 
 /// The code `value` names: code, or an address of the program's code, taken as a value (a
 /// callback) or held as a number in the program's data.
-fn code_of(value: Value) -> Result<Code, MachineError> {
+pub(super) fn code_of(value: Value) -> Result<Code, MachineError> {
     match value {
         Value::Code(code) => Ok(code),
         Value::Address(Address {
@@ -1174,6 +1654,8 @@ fn code_of(value: Value) -> Result<Code, MachineError> {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::player_script::{Block, End, Function, Operation, Register, VarKey};
+
     use super::*;
 
     const FUNCTION: u64 = 0x1_4141_31a0;
@@ -1198,6 +1680,232 @@ mod tests {
         assert_eq!(code_of(heap), Err(MachineError::NotCode(heap)));
     }
 
+    /// A host with no objects whose every call gives 1.
+    #[derive(Clone)]
+    struct OneHost;
+
+    impl Host for OneHost {
+        fn read(
+            _: &mut Machine<'_, Self>,
+            object: ObjectId,
+            offset: i64,
+            _: u32,
+        ) -> Result<Value, MachineError> {
+            Err(MachineError::NoField { object, offset })
+        }
+
+        fn write(
+            _: &mut Machine<'_, Self>,
+            object: ObjectId,
+            offset: i64,
+            _: u32,
+            _: Value,
+        ) -> Result<(), MachineError> {
+            Err(MachineError::NoField { object, offset })
+        }
+
+        fn call(
+            _: &mut Machine<'_, Self>,
+            _: Target,
+            _: &Arguments,
+        ) -> Result<Returned, MachineError> {
+            Ok(Returned::integer(Value::Bits(1)))
+        }
+    }
+
+    fn script_of(functions: Vec<Function>) -> PlayerScript {
+        PlayerScript {
+            functions,
+            ..PlayerScript::default()
+        }
+    }
+
+    fn one_block(address: u64, nodes: Vec<Node>, operations: Vec<Operation>, end: End) -> Function {
+        Function {
+            address,
+            nodes,
+            blocks: vec![Block {
+                start: address,
+                operations,
+                end,
+            }],
+        }
+    }
+
+    fn load(base: u32) -> Node {
+        Node::Load {
+            base,
+            offset: 0,
+            size: QWORD,
+            index: None,
+            scale: None,
+        }
+    }
+
+    fn on_object() -> Value {
+        Value::Address(Address {
+            region: Region::Object(9),
+            offset: 0,
+        })
+    }
+
+    /// The value of the way a select does not take is not worked out: its read would fail.
+    #[test]
+    fn a_select_works_out_the_way_it_takes_only() {
+        const KEPT: u128 = 0x1_0000_0007;
+        let nodes = vec![
+            /* 0 */ Node::Arg(1),
+            /* 1 */ load(0),
+            /* 2 */ Node::Const(KEPT),
+            /* 3 */ Node::Arg(2),
+            /* 4 */
+            Node::Flags {
+                kind: FlagKind::Test,
+                first: 3,
+                second: 3,
+                size: 4,
+            },
+            /* 5 */
+            Node::Select {
+                condition: Condition::Ne,
+                flags: 4,
+                chosen: 1,
+                kept: 2,
+                size: 4,
+            },
+        ];
+        let end = End::Return { rax: 5, xmm0: 2 };
+        let script = script_of(vec![one_block(FUNCTION, nodes, Vec::new(), end)]);
+        let mut machine = Machine::new(&script, OneHost).unwrap();
+        let mut run = |taken| {
+            let arguments = Arguments::integers(&[on_object(), Value::Bits(taken)]);
+            machine.run(FUNCTION, &arguments)
+        };
+        assert_eq!(run(0).unwrap().integer, Value::Bits(7), "its low bytes");
+        assert!(run(1).is_err());
+    }
+
+    /// An argument the callee does not read is not worked out; one it reads is, and a call the
+    /// host answers reads all.
+    #[test]
+    fn an_argument_the_callee_does_not_read_is_not_worked_out() {
+        const CALLEE: u64 = FUNCTION + 0x100;
+        const OUTSIDE: u64 = FUNCTION + 0x200;
+        let caller = |callee, read: [u32; 4]| {
+            let nodes = vec![
+                /* 0 */ Node::Arg(1),
+                /* 1 */ load(0),
+                /* 2 */ Node::Const(5),
+                /* 3 */ Node::Direct(callee),
+                /* 4 */ Node::Result(FUNCTION),
+                /* 5 */ Node::Unset,
+            ];
+            let call = Operation::Call {
+                at: FUNCTION,
+                callee: 3,
+                arguments: read,
+                floats: [5; 4],
+                stack: Vec::new(),
+            };
+            one_block(FUNCTION, nodes, vec![call], End::Return { rax: 4, xmm0: 5 })
+        };
+        let callee = || {
+            let end = End::Return { rax: 0, xmm0: 0 };
+            one_block(CALLEE, vec![Node::Arg(2)], Vec::new(), end)
+        };
+        let returned = |caller| {
+            let script = script_of(vec![caller, callee()]);
+            let mut machine = Machine::new(&script, OneHost).unwrap();
+            machine.run(FUNCTION, &Arguments::integers(&[on_object()]))
+        };
+        let unread = returned(caller(CALLEE, [1, 2, 1, 2])).unwrap();
+        assert_eq!(unread.integer, Value::Bits(5));
+        assert!(returned(caller(CALLEE, [2, 1, 2, 2])).is_err());
+        assert!(returned(caller(OUTSIDE, [2, 2, 2, 1])).is_err());
+        let outside = returned(caller(OUTSIDE, [2; 4])).unwrap();
+        assert_eq!(outside.integer, Value::Bits(1));
+    }
+
+    /// Path variables set at once take the values from before, also when two change places, and
+    /// one nothing set leaves the other as it is.
+    #[test]
+    fn path_variables_are_set_at_once() {
+        const NEXT: u64 = FUNCTION + 0x10;
+        const LAST: u64 = FUNCTION + 0x20;
+        let variable = |block, number| Node::Var {
+            block,
+            key: VarKey::Register(Register::General(number)),
+        };
+        let nodes = vec![
+            /* 0 */ variable(NEXT, 0),
+            /* 1 */ variable(NEXT, 1),
+            /* 2 */ Node::Const(3),
+            /* 3 */ Node::Const(4),
+            /* 4 */ variable(NEXT, 2),
+        ];
+        let block = |start, pairs, next| Block {
+            start,
+            operations: vec![Operation::Assign(pairs)],
+            end: End::Goto(Some(next)),
+        };
+        let blocks = vec![
+            block(FUNCTION, vec![(0, 2), (1, 3)], NEXT),
+            block(NEXT, vec![(0, 1), (1, 0), (0, 4)], LAST),
+            Block {
+                start: LAST,
+                operations: Vec::new(),
+                end: End::Return { rax: 0, xmm0: 1 },
+            },
+        ];
+        let script = script_of(vec![Function {
+            address: FUNCTION,
+            nodes,
+            blocks,
+        }]);
+        let mut machine = Machine::new(&script, OneHost).unwrap();
+        let returned = machine.run(FUNCTION, &Arguments::integers(&[])).unwrap();
+        assert_eq!(returned.integer, Value::Bits(4));
+        assert_eq!(returned.float, Value::Bits(3));
+    }
+
+    /// A value nothing set fails with its own error, before a later input is worked out.
+    #[test]
+    fn a_value_nothing_set_names_itself() {
+        const NEXT: u64 = FUNCTION + 0x10;
+        let nodes = vec![
+            /* 0 */ Node::Result(NEXT),
+            /* 1 */ Node::Arg(1),
+            /* 2 */ load(1),
+            /* 3 */
+            Node::Flags {
+                kind: FlagKind::Cmp,
+                first: 0,
+                second: 2,
+                size: 4,
+            },
+            /* 4 */
+            Node::Predicate {
+                condition: Condition::E,
+                flags: 3,
+            },
+        ];
+        let script = script_of(vec![one_block(
+            FUNCTION,
+            nodes,
+            Vec::new(),
+            End::Return { rax: 4, xmm0: 4 },
+        )]);
+        let mut machine = Machine::new(&script, OneHost).unwrap();
+        let error = machine
+            .run(FUNCTION, &Arguments::integers(&[on_object()]))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            MachineError::NoResult(NEXT).within(FUNCTION, FUNCTION)
+        );
+        assert!(machine.registers.is_empty() && machine.stack_arguments.is_empty());
+    }
+
     #[test]
     fn a_number_used_as_an_address_is_the_program_s() {
         assert_eq!(
@@ -1207,5 +1915,25 @@ mod tests {
                 offset: FUNCTION as i64,
             })
         );
+    }
+
+    /// The machine keeps the spans it used lately: a write that makes one longer counts at once,
+    /// and a byte past it is still one the program does not hold.
+    #[test]
+    fn a_read_of_the_program_knows_what_it_holds() {
+        const START: i64 = 0x1_4a00_0000;
+        let script = script_of(Vec::new());
+        let mut machine = Machine::new(&script, OneHost).unwrap();
+        let at = |offset| Address {
+            region: Region::Program,
+            offset: START + offset,
+        };
+        let past = |offset| Err(MachineError::NoProgramBytes((START + offset) as u64));
+        machine.write(at(0), QWORD, Value::Bits(5)).unwrap();
+        assert_eq!(machine.read(at(0), QWORD), Ok(Value::Bits(5)));
+        assert_eq!(machine.read(at(4), QWORD), past(4));
+        machine.write(at(8), QWORD, Value::Bits(6)).unwrap();
+        assert_eq!(machine.read(at(4), QWORD), Ok(Value::Bits(6 << 32)));
+        assert_eq!(machine.read(at(9), QWORD), past(9));
     }
 }

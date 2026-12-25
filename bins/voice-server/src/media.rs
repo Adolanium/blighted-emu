@@ -193,10 +193,13 @@ impl Calls {
     /// The payload `payload` of `jid` to each other player with a known address that shares a
     /// room with it, and to itself with `echo`, each in its own stream.
     fn forward(&mut self, jid: &str, payload: &[u8], echo: bool) -> Vec<Outgoing> {
-        let Some(rooms) = self.by_jid.get(jid).map(|call| call.rooms.clone()) else {
+        let Some(speaker) = self.by_jid.get_mut(jid) else {
             return Vec::new();
         };
-        self.by_jid
+        // Taken out for the walk over the calls below, which changes each of them.
+        let rooms = std::mem::take(&mut speaker.rooms);
+        let outgoing = self
+            .by_jid
             .iter_mut()
             .filter(|(other, call)| {
                 if other.as_str() == jid {
@@ -209,7 +212,11 @@ impl Calls {
                 let peer = call.peer?;
                 Some((Arc::clone(&call.socket), peer, call.out.packet(payload)))
             })
-            .collect()
+            .collect();
+        if let Some(speaker) = self.by_jid.get_mut(jid) {
+            speaker.rooms = rooms;
+        }
+        outgoing
     }
 
     /// The roster of every room of every call with a known address, each in its own stream.

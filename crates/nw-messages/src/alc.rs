@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::client_input::{InputPosition, SlayerInput};
+use crate::client_input::InputPosition;
 use crate::wire::{MessageError, Reader, Writer};
 
 /// Type index of the class.
@@ -78,9 +78,6 @@ pub const SEQUENCE_TIME_REL_ZERO: u8 = 0x7f;
 /// absolute part (Observed: each new absolute part of a running sequence came when the steps
 /// would have been 128 to 133, every 2.0 to 2.1 s).
 const SEQUENCE_TIME_MAX_STEPS: f32 = 127.0;
-/// Child 16 carries the client's second state plus one, so "none" (`0xffff`) is 0 (Observed:
-/// row 1 `0x0024` came back as `25`, in all 7 retail rows with a second sequence).
-const SECOND_STATE_WIRE_OFFSET: u16 = 1;
 /// Slot 0 children of the FullBody scope time in 1/30 s ticks, low byte first
 /// (`scopeTimeBlob0Data0` to `Data3`; mob-animation note, section 3.3).
 const SCOPE_TIME_CHILDREN: [usize; 4] = [28, 38, 49, 50];
@@ -897,31 +894,6 @@ pub struct SecondSlayerState {
 }
 
 impl SlayerState {
-    /// The slayer state of the action `input` the client started, in ALC state `started`. The
-    /// state (child 13) goes only with an action of the second slot: in the retail newchar capture
-    /// all 7 actions with a second sequence carried 13, 16 and 18, and none of the 78 without one
-    /// carried 13. The sender adds the state of an action that plays in another state than the
-    /// one it sent last (Observed, 1,214 retail ledgers, 2026-12-02: 44,440 of 44,869 such own
-    /// starts carried 13, 33,058 of 33,845 in the same state none).
-    pub fn of_input(input: SlayerInput, started: u16) -> Self {
-        let second_plays = input.second_sequence != 0;
-        Self {
-            state: second_plays.then_some(u64::from(input.state)),
-            started: Some(started),
-            sequence: input.sequence,
-            second: Some(SecondSlayerState {
-                started,
-                playing: second_plays.then(|| {
-                    (
-                        u64::from(input.second_state.wrapping_add(SECOND_STATE_WIRE_OFFSET)),
-                        input.second_sequence,
-                    )
-                }),
-                stopped: false,
-            }),
-        }
-    }
-
     fn children(self) -> Result<Vec<(usize, Vec<u8>)>, MessageError> {
         let mut children = vec![(SLAYER_SEQUENCE_CHILD, prefixed_bytes(self.sequence)?)];
         if let Some(started) = self.started {
@@ -1902,7 +1874,8 @@ impl AlcState {
 
     /// Whether the body is the card of a fresh spawn: state number 0 and a time anchor of 0, as
     /// [`Self::mob_spawn_card`] writes (a card of a mob already alive carries its newest state).
-    pub fn is_fresh_card(&self) -> bool {
+    #[cfg(test)]
+    fn is_fresh_card(&self) -> bool {
         let Ok(children) = self.slot0_children() else {
             return false;
         };
@@ -3043,6 +3016,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::client_input::SlayerInput;
     use crate::payload::{BundlePayload, MemberState};
     use crate::position::{
         POSITION_IN_THE_WORLD_TYPE_INDEX, PositionInTheWorldReplicatedState, WorldPosition,
@@ -5030,6 +5004,37 @@ mod tests {
         };
         assert_eq!(south.bytes()[0] & !QUAT_TAG_NEGATIVE, 0x30);
         assert_eq!(south.bytes()[0] & QUAT_TAG_NEGATIVE, QUAT_TAG_NEGATIVE);
+    }
+
+    /// Child 16 carries the client's second state plus one, so "none" (`0xffff`) is 0 (Observed:
+    /// row 1 `0x0024` came back as `25`, in all 7 retail rows with a second sequence).
+    const SECOND_STATE_WIRE_OFFSET: u16 = 1;
+
+    impl SlayerState {
+        /// The slayer state of the action `input` the client started, in ALC state `started`. The
+        /// state (child 13) goes only with an action of the second slot: in the retail newchar
+        /// capture all 7 actions with a second sequence carried 13, 16 and 18, and none of the 78
+        /// without one carried 13. The sender adds the state of an action that plays in another
+        /// state than the one it sent last (Observed, 1,214 retail ledgers, 2026-12-02: 44,440 of
+        /// 44,869 such own starts carried 13, 33,058 of 33,845 in the same state none).
+        fn of_input(input: SlayerInput, started: u16) -> Self {
+            let second_plays = input.second_sequence != 0;
+            Self {
+                state: second_plays.then_some(u64::from(input.state)),
+                started: Some(started),
+                sequence: input.sequence,
+                second: Some(SecondSlayerState {
+                    started,
+                    playing: second_plays.then(|| {
+                        (
+                            u64::from(input.second_state.wrapping_add(SECOND_STATE_WIRE_OFFSET)),
+                            input.second_sequence,
+                        )
+                    }),
+                    stopped: false,
+                }),
+            }
+        }
     }
 
     #[test]

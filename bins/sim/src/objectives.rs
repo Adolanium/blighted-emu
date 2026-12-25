@@ -2161,6 +2161,7 @@ impl ObjectiveRun {
     }
 
     /// Whether task `id` is done.
+    #[cfg(test)]
     pub fn is_done(&self, id: &str) -> bool {
         self.tree
             .tasks

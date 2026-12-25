@@ -635,11 +635,6 @@ impl ClientControls {
         self
     }
 
-    /// Whether `key` goes down in this record after `before`.
-    pub fn presses(&self, key: ClientKey, before: &Self) -> bool {
-        self.keys.contains(&key) && !before.keys.contains(&key)
-    }
-
     /// The action slots the client writes for this record after the record `before`: the
     /// activity's inputs; each key down here its press set (down in `before` too: its hold
     /// set) and [`ATTACK_PRESS_VIRTUAL`] with an attack press without block; each key down in
@@ -679,7 +674,8 @@ impl ClientControls {
 
     /// The action slots of a record that holds the same as the record before it: each key's
     /// hold set (a key held on, a still player).
-    pub fn steady_slots(&self) -> InputSlots {
+    #[cfg(test)]
+    fn steady_slots(&self) -> InputSlots {
         self.slots_after(self)
     }
 }
@@ -687,7 +683,7 @@ impl ClientControls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InputRecord;
+    use crate::{ABILITY_HOLD_KEYS, InputRecord};
 
     /// The inputs a record of `slots` holds, in order.
     fn inputs_of(slots: InputSlots) -> Vec<u32> {
@@ -911,7 +907,7 @@ mod tests {
         }
         for (key, index) in [(ClientKey::Ability2, 1), (ClientKey::Ability3, 2)] {
             assert_eq!(pressed(InputDevice::Keys, key).ability_key(), Some(index));
-            assert_eq!(held(InputDevice::Keys, key).ability_key_down(), Some(index));
+            assert!(held(InputDevice::Keys, key).input_on(ABILITY_HOLD_KEYS[index]));
         }
         let slots = [
             ClientKey::QuickSlot1,

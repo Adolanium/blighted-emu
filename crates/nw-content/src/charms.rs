@@ -39,13 +39,6 @@ pub fn empty_perk(socket: &str) -> Option<&'static str> {
         .map(|(_, perk)| *perk)
 }
 
-/// Whether `perk_id` (any case) is the empty perk of a socket.
-pub fn is_empty_perk(perk_id: &str) -> bool {
-    EMPTY_PERKS
-        .iter()
-        .any(|(_, perk)| perk.eq_ignore_ascii_case(perk_id))
-}
-
 /// The `Name` text key of every item, by lowercase item id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemNames {
@@ -90,8 +83,6 @@ mod tests {
         assert_eq!(empty_perk("Defense"), Some("PerkID_Charm_EmptyDefense"));
         assert_eq!(empty_perk("Skill"), Some("PerkID_Charm_EmptySkillPerk"));
         assert_eq!(empty_perk("Rune"), None);
-        assert!(is_empty_perk("perkid_charm_emptyoffense"));
-        assert!(!is_empty_perk("PerkID_Gem_GambitGem4"));
     }
 
     #[test]

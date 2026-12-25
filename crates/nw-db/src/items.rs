@@ -209,30 +209,12 @@ impl SavedPlace {
     }
 }
 
-/// A `character_item` row's first columns: place, slot, item id, quantity, instance id, locked.
-type ItemRow = (i16, i32, String, i32, Option<Uuid>, bool);
-/// A `character_storage_item` row's first columns: storage, slot, item id, quantity, instance
-/// id, locked.
-type StoredRow = (Uuid, i32, String, i32, Option<Uuid>, bool);
-/// A whole `character_item` row as read: [`ItemRow`] and [`RollColumns`].
-type ItemRowWithRolls = (
-    i16,
-    i32,
-    String,
-    i32,
-    Option<Uuid>,
-    bool,
-    Option<i32>,
-    Option<i32>,
-    Option<Vec<String>>,
-    Option<bool>,
-    Vec<i16>,
-    i64,
-    Vec<i16>,
-);
-/// A whole `character_storage_item` row as read: [`StoredRow`] and [`RollColumns`].
-type StoredRowWithRolls = (
-    Uuid,
+/// An item row's first columns: its place (`character_item`) or its storage
+/// (`character_storage_item`), slot, item id, quantity, instance id, locked.
+type ItemRow<P> = (P, i32, String, i32, Option<Uuid>, bool);
+/// A whole item row as read: [`ItemRow`] and [`RollColumns`].
+type ItemRowWithRolls<P> = (
+    P,
     i32,
     String,
     i32,
@@ -248,15 +230,7 @@ type StoredRowWithRolls = (
 );
 
 /// A whole item row as its first columns and its rolls.
-fn split_item_row(row: ItemRowWithRolls) -> (ItemRow, RollColumns) {
-    (
-        (row.0, row.1, row.2, row.3, row.4, row.5),
-        (row.6, row.7, row.8, row.9, row.10, row.11, row.12),
-    )
-}
-
-/// A whole storage row as its first columns and its rolls.
-fn split_stored_row(row: StoredRowWithRolls) -> (StoredRow, RollColumns) {
+fn split_item_row<P>(row: ItemRowWithRolls<P>) -> (ItemRow<P>, RollColumns) {
     (
         (row.0, row.1, row.2, row.3, row.4, row.5),
         (row.6, row.7, row.8, row.9, row.10, row.11, row.12),
@@ -288,8 +262,8 @@ pub async fn character_items(
     if !ever_saved {
         return Ok(None);
     }
-    let rows: Vec<(ItemRow, RollColumns)> =
-        sqlx::query_as::<_, ItemRowWithRolls>(SELECT_CHARACTER_ITEMS)
+    let rows: Vec<(ItemRow<i16>, RollColumns)> =
+        sqlx::query_as::<_, ItemRowWithRolls<i16>>(SELECT_CHARACTER_ITEMS)
             .bind(character_id)
             .fetch_all(world)
             .await?
@@ -324,13 +298,13 @@ pub async fn character_inventory(
     world: &PgPool,
     character_id: Uuid,
 ) -> Result<SavedInventory, DbError> {
-    let stored: Vec<(StoredRow, RollColumns)> =
-        sqlx::query_as::<_, StoredRowWithRolls>(SELECT_STORAGE_ITEMS)
+    let stored: Vec<(ItemRow<Uuid>, RollColumns)> =
+        sqlx::query_as::<_, ItemRowWithRolls<Uuid>>(SELECT_STORAGE_ITEMS)
             .bind(character_id)
             .fetch_all(world)
             .await?
             .into_iter()
-            .map(split_stored_row)
+            .map(split_item_row)
             .collect();
     let loadouts: Vec<LoadoutRow> = sqlx::query_as(
         "SELECT loadout_index, name, attributes FROM character_loadout WHERE character_id = $1 \

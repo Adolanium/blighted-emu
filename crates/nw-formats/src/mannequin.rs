@@ -71,7 +71,6 @@ const DEFAULT_SPEED: f64 = 1.0;
 const DEFAULT_WEIGHT: f64 = 1.0;
 const BLEND_ELEMENT: &str = "Blend";
 const EXIT_TIME_ATTRIBUTE: &str = "ExitTime";
-const DURATION_ATTRIBUTE: &str = "Duration";
 const PROCEDURAL_ELEMENT: &str = "Procedural";
 const TYPE_ATTRIBUTE: &str = "type";
 const PROCEDURAL_PARAMS: &str = "ProceduralParams";
@@ -1122,8 +1121,6 @@ pub struct AnimClip {
     /// `grtswrd_prim_c1` at 0.1448 s and 1.15 times as fast puts the greatsword's
     /// 0.433-0.533 s damage window on the clip's horizontal swing, frames 19 to 23).
     pub anim_start_s: f64,
-    /// Its blend-in time (the blend's `Duration`), seconds.
-    pub blend_s: f64,
     /// How fast it plays (`speed`, 1 when not written).
     pub speed: f64,
     /// Whether it loops (`flags` has `Loop`).
@@ -1353,7 +1350,6 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
                     start_s: time_s,
                     anim_start_s: blend
                         .map_or(0.0, |blend| number_or(blend, START_TIME_ATTRIBUTE, 0.0)),
-                    blend_s: blend.map_or(0.0, |blend| number_or(blend, DURATION_ATTRIBUTE, 0.0)),
                     speed: number_or(node, SPEED_ATTRIBUTE, DEFAULT_SPEED),
                     looped: node
                         .attribute(FLAGS_ATTRIBUTE)
@@ -1558,15 +1554,6 @@ impl AnimDatabase {
             .filter(|fragment| Some(fragment.tags.len()) == most)
             .collect()
     }
-}
-
-/// The parts of a [`Condition`] that count as either way when it is asked whether it can hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenParts {
-    /// The player's inputs, the named conditions left open and the engine tests.
-    InputsAndEngine,
-    /// The player's inputs only.
-    Inputs,
 }
 
 /// A CAGE action list condition, as far as a character's tags, the markers of its fragment and
@@ -2179,12 +2166,6 @@ pub trait CageWorld {
     fn input_test(&self, test: &InputTest) -> bool {
         self.input(&test.name)
     }
-    /// Input `input` can be on now for some keys of the player: a virtual input whose
-    /// condition the state rules out cannot (`attack_primary_virtual` with the tag `Aim`). A
-    /// world with no virtual inputs lets every input be on.
-    fn input_may_hold(&self, _input: &str) -> bool {
-        true
-    }
     /// Action `action` is in `status`, for a time that passes `time` when the test names one.
     fn action_status(&self, _action: &str, _status: ActionPhase, _time: Option<TimeTest>) -> bool {
         false
@@ -2222,17 +2203,6 @@ pub trait CageWorld {
     fn analog_input(&self, _test: &AnalogTest) -> bool {
         false
     }
-    /// The Mannequin tags of the source `source` (`PaperdollSlot`: the item in paper doll slot
-    /// `slot`), as a `SetMannequinTagFromSource` activity sets or unsets them.
-    fn source_tags(&self, _source: &str, _slot: &str) -> Vec<String> {
-        Vec::new()
-    }
-    /// The fragment the tag source `source` gives an action that takes its tags as it starts,
-    /// in place of the action's own (`InteractingGatherable`: the gatherable's
-    /// `GatheringFragment`); none for a source that gives none.
-    fn source_fragment(&self, _source: &str) -> Option<String> {
-        None
-    }
     /// The emote the input record asks for; `None` when it asks for none.
     fn emote(&self) -> Option<EmoteRequest> {
         None
@@ -2260,11 +2230,6 @@ pub trait CageWorld {
     }
     /// Slot `test.slot` holds an item and is the active weapon slot, as `test` asks.
     fn item_in_slot(&self, _test: &SlotTest) -> bool {
-        false
-    }
-    /// Paper doll slot `slot` (an alias the asking world resolved, such as `MAIN_HAND_OPTION_2`
-    /// for `ACTIVE_MAIN_HAND_WEAPON`) holds an item.
-    fn slot_holds_item(&self, _slot: &str) -> bool {
         false
     }
     /// The item in slot `slot` has Mannequin tag `tag`.
@@ -2578,59 +2543,6 @@ impl Condition {
             Self::RequiredEquipment(classes) => world.required_equipment(classes),
             Self::TargetLock => world.target_lock(),
             Self::Other(test) => world.other(test),
-        }
-    }
-
-    /// Whether it can hold in `world` for some inputs of the player: `false` only when its parts
-    /// that read no input rule it out (an input that can be on, [`CageWorld::input_may_hold`],
-    /// a move stick, an ability key, a named condition left open and an engine test count as
-    /// either way). `attack_primary_virtual` with the tag `Aim` on cannot hold for any input.
-    pub fn may_hold_in(&self, world: &dyn CageWorld) -> bool {
-        self.known_in(world, OpenParts::InputsAndEngine) != Some(false)
-    }
-
-    /// Whether the player's inputs can make it hold in `world`: `false` when its parts that read
-    /// no input rule it out, as `world` answers them (an input that can be on,
-    /// [`CageWorld::input_may_hold`], a move stick and an ability key count as either way; a
-    /// named condition left open and an engine test count as `world` answers them). Live
-    /// 2026-12-08 record 4282: with [`Self::may_hold_in`] the client's greatsword idle started
-    /// the `Cutscene` action (activation `HasTimelineFragment`, a cutscene of the server), which
-    /// never ended and held the body: the weapon keys and the sheathe key did nothing after it.
-    pub fn inputs_may_make_hold(&self, world: &dyn CageWorld) -> bool {
-        self.known_in(world, OpenParts::Inputs) != Some(false)
-    }
-
-    /// Whether it holds in `world` whatever the parts `open` names are; `None` when that hangs
-    /// on one of them ([`Self::may_hold_in`], [`Self::inputs_may_make_hold`]).
-    fn known_in(&self, world: &dyn CageWorld, open: OpenParts) -> Option<bool> {
-        match self {
-            Self::All(parts) => {
-                let known: Vec<Option<bool>> = parts
-                    .iter()
-                    .map(|part| part.known_in(world, open))
-                    .collect();
-                if known.contains(&Some(false)) {
-                    Some(false)
-                } else {
-                    known.iter().all(Option::is_some).then_some(true)
-                }
-            }
-            Self::Any(parts) => {
-                let known: Vec<Option<bool>> = parts
-                    .iter()
-                    .map(|part| part.known_in(world, open))
-                    .collect();
-                if known.contains(&Some(true)) {
-                    Some(true)
-                } else {
-                    known.iter().all(Option::is_some).then_some(false)
-                }
-            }
-            Self::Not(part) => part.known_in(world, open).map(|holds| !holds),
-            Self::Input(test) => (!world.input_may_hold(&test.name)).then_some(false),
-            Self::AnalogInput(_) | Self::AbilityMove { .. } => None,
-            Self::External(_) | Self::Other(_) if open == OpenParts::InputsAndEngine => None,
-            known => Some(known.holds_in(world)),
         }
     }
 
@@ -3519,38 +3431,6 @@ pub struct FragmentCooldown {
     pub fragment: String,
     /// `SetCooldownTimer AbilityID`.
     pub ability: String,
-}
-
-impl AbilityUse {
-    /// It uses an ability of `world`'s character: it is the move of a mapped ability, it costs
-    /// mana, it needs or starts a cooldown, or it performs an ability the character holds
-    /// ([`CageWorld::ability_active`]). A perform of an ability the character does not hold uses
-    /// none. Observed (build 25810808): the seven attacks of `playeractions_attack`
-    /// (`Attack_Primary_C1` to `Attack_Heavy_Charged_C4`) perform `MarauderPass5`, which no
-    /// table of the build has; the heart rune actions perform the rune's ability
-    /// (`Ability_Rune_FireStorm`), which the worn rune grants; the hatchet's
-    /// `Hatchet_AimThrow_FullBody` performs `Passive_Hatchet_ThrowingAxe_AimedThrow`, the point
-    /// its aim needs.
-    pub fn uses_ability(&self, world: &dyn CageWorld) -> bool {
-        self.move_name.is_some()
-            || self.mana_cost.is_some()
-            || !self.needs_ready.is_empty()
-            || !self.cooldowns.is_empty()
-            || self
-                .performs
-                .iter()
-                .any(|ability| world.ability_active(ability))
-    }
-
-    /// The cooldowns that fragment `fragment` starts as it starts to play
-    /// ([`AbilityUse::fragment_cooldowns`]); the names compare without case, as the runner's
-    /// `IfFragmentPlaying` does.
-    pub fn cooldowns_of_fragment<'a>(&'a self, fragment: &'a str) -> impl Iterator<Item = &'a str> {
-        self.fragment_cooldowns
-            .iter()
-            .filter(move |cooldown| cooldown.fragment.eq_ignore_ascii_case(fragment))
-            .map(|cooldown| cooldown.ability.as_str())
-    }
 }
 
 /// The child `element` of `action` (`<ActivationCondition>`, ...) as one condition: all its parts.
@@ -4879,71 +4759,6 @@ mod tests {
         );
     }
 
-    /// A condition may hold unless its parts that read no input rule it out: the attack key's
-    /// virtual input with `Aim` on cannot hold for any key; an `Or` with an input part can; an
-    /// input the world rules out counts as off.
-    #[test]
-    fn a_condition_may_hold_unless_the_state_rules_it_out_for_every_input() {
-        struct NoAttackKey<'a>(CageState<'a>);
-        impl CageWorld for NoAttackKey<'_> {
-            fn tag(&self, tag: &str) -> bool {
-                self.0.tag(tag)
-            }
-            fn marker(&self, marker: &str) -> bool {
-                self.0.marker(marker)
-            }
-            fn input(&self, input: &str) -> bool {
-                self.0.input(input)
-            }
-            fn input_may_hold(&self, input: &str) -> bool {
-                input != "attack_primary_virtual"
-            }
-        }
-        let not_aim = Condition::Not(Box::new(Condition::Tag("Aim".to_owned())));
-        let attack = Condition::All(vec![
-            Condition::Input(InputTest::named("attack_primary")),
-            not_aim.clone(),
-        ]);
-        let forward = Condition::Any(vec![
-            Condition::Input(InputTest::named("moveforward")),
-            Condition::Tag("AutoRun".to_owned()),
-        ]);
-        let aiming = CageState {
-            tags: &["Aim"],
-            ..CageState::default()
-        };
-        let standing = CageState::default();
-        assert!(!attack.may_hold_in(&aiming), "in a throw aim");
-        assert!(attack.may_hold_in(&standing), "the key decides");
-        assert!(!attack.holds_in(&standing), "no key on");
-        assert!(forward.may_hold_in(&standing), "the key decides");
-        assert!(not_aim.may_hold_in(&standing) && !not_aim.may_hold_in(&aiming));
-        let virtual_input = Condition::Input(InputTest::named("attack_primary_virtual"));
-        assert!(!virtual_input.may_hold_in(&NoAttackKey(standing)));
-        assert!(virtual_input.may_hold_in(&standing));
-    }
-
-    /// The player's inputs alone cannot make a condition hold whose engine test the world
-    /// answers off: the `Cutscene` action's `HasTimelineFragment` with no cutscene (live
-    /// 2026-12-08 record 4282). Its input part still counts as either way.
-    #[test]
-    fn inputs_cannot_make_a_condition_hold_whose_engine_test_is_off() {
-        let cutscene = Condition::Other(EngineTest::named("HasTimelineFragment"));
-        let keyed = Condition::All(vec![
-            Condition::Input(InputTest::named("attack_primary")),
-            Condition::Any(vec![cutscene.clone(), Condition::Tag("Aim".to_owned())]),
-        ]);
-        let standing = CageState::default();
-        let aiming = CageState {
-            tags: &["Aim"],
-            ..CageState::default()
-        };
-        assert!(cutscene.may_hold_in(&standing), "an engine test is open");
-        assert!(!cutscene.inputs_may_make_hold(&standing), "no cutscene");
-        assert!(!keyed.inputs_may_make_hold(&standing));
-        assert!(keyed.inputs_may_make_hold(&aiming), "the key decides");
-    }
-
     #[test]
     fn a_player_grid_gives_its_alias_map_flags() {
         // `player.grid`: three alias map rows.
@@ -6110,16 +5925,6 @@ mod tests {
                 ability: "Ability_Musket_StoppingPower".to_owned(),
             }]
         );
-        let of = |fragment| {
-            ability
-                .cooldowns_of_fragment(fragment)
-                .collect::<Vec<&str>>()
-        };
-        assert_eq!(
-            of("firearm_shoot_primary_upperbody_stoppingpower"),
-            ["Ability_Musket_StoppingPower"]
-        );
-        assert!(of("Firearm_Aim_UpperBody").is_empty());
     }
 
     /// A player whose Powder Burn cooldown runs to `end_ms` (`u64::MAX`: no end), at time 0.

@@ -33,7 +33,6 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
-use crate::social_graph::narrow;
 
 const INDEX_FIELD: &str = "control point index";
 const TERRITORY_FIELD: &str = "control point territory id";
@@ -44,8 +43,6 @@ const TIME_FIELD: &str = "control point time";
 pub const FORT_POINTS: u8 = 13;
 /// The first tower entry (Observed: 18 to 56 hold the 39 towers).
 pub const FIRST_TOWER_POINT: u8 = 18;
-/// The towers of each territory (Observed: three entries turn active together).
-pub const TOWERS_PER_TERRITORY: usize = 3;
 /// How long before a conflict slot the race window opens (Observed: 2,700 s).
 pub const RACE_WINDOW_MS: u64 = 2_700_000;
 /// How long a fort captured outside the window stays locked (Observed: one hour).
@@ -147,9 +144,9 @@ pub async fn control_points(world: &PgPool) -> Result<Vec<ControlPoint>, DbError
     rows.into_iter()
         .map(|(index, territory, owner, captured, locked)| {
             Ok(ControlPoint {
-                index: narrow(i64::from(index), INDEX_FIELD)?,
-                territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
-                owner: narrow(i64::from(owner), FACTION_FIELD)?,
+                index: from_column(i64::from(index), INDEX_FIELD)?,
+                territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
+                owner: from_column(i64::from(owner), FACTION_FIELD)?,
                 captured_ms: from_column(captured, TIME_FIELD)?,
                 locked_until_ms: from_column(locked, TIME_FIELD)?,
             })
@@ -178,7 +175,10 @@ pub async fn store_control_point(world: &PgPool, point: &ControlPoint) -> Result
          AND held.locked_until_ms <= EXCLUDED.captured_ms",
     )
     .bind(i16::from(point.index))
-    .bind(narrow::<i16>(i64::from(point.territory), TERRITORY_FIELD)?)
+    .bind(from_column::<i16>(
+        i64::from(point.territory),
+        TERRITORY_FIELD,
+    )?)
     .bind(i16::from(point.owner))
     .bind(captured)
     .bind(to_column(point.locked_until_ms, TIME_FIELD)?)
@@ -202,8 +202,8 @@ pub async fn running_captures(world: &PgPool, layer: u16) -> Result<BTreeMap<u8,
     rows.into_iter()
         .map(|(index, faction)| {
             Ok((
-                narrow(i64::from(index), INDEX_FIELD)?,
-                narrow(i64::from(faction), FACTION_FIELD)?,
+                from_column(i64::from(index), INDEX_FIELD)?,
+                from_column(i64::from(faction), FACTION_FIELD)?,
             ))
         })
         .collect()
@@ -279,7 +279,7 @@ pub(crate) async fn faction_bonus(
     .await?;
     let mut owned = [0; FACTIONS];
     for (owner, count) in counts {
-        let owner = narrow::<u8>(i64::from(owner), FACTION_FIELD)?;
+        let owner = from_column::<u8>(i64::from(owner), FACTION_FIELD)?;
         if let Some(slot) = usize::from(owner)
             .checked_sub(1)
             .and_then(|index| owned.get_mut(index))
@@ -334,7 +334,7 @@ pub(crate) async fn take_tower_influence(
             .execute(&mut **transaction)
             .await?;
         due.push((
-            narrow(i64::from(owner), FACTION_FIELD)?,
+            from_column(i64::from(owner), FACTION_FIELD)?,
             steps * TOWER_INFLUENCE_POINTS,
         ));
     }

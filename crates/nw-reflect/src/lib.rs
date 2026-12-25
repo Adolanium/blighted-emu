@@ -17,7 +17,7 @@ pub mod framing;
 pub mod registration;
 pub mod type_index;
 
-pub use envelope::{Envelope, EnvelopeError};
+pub use envelope::{Envelope, EnvelopeError, EnvelopeView};
 pub use framing::{
     CLIENT_HEADER_LEN, CLIENT_SESSION_LEN, ClientMessage, FramingError, decode_client_message,
     decode_server_messages, encode_client_message, encode_server_messages,
@@ -39,5 +39,5 @@ pub use type_index::{
     REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX, REGISTRATION_RESPONSE_MSG_TYPE_INDEX,
     START_MOVEMENT_COMMUNICATION_MSG_TYPE_INDEX, TIME_SYNCH_MSG_TYPE_INDEX, TypeId, TypeIndexError,
     TypeIndexPrefix, decode_type_id, decode_type_index_prefix, encode_type_id,
-    encode_type_index_prefix,
+    encode_type_index_prefix, write_type_id, write_type_index_prefix,
 };
