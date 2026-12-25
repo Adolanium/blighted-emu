@@ -632,9 +632,11 @@ pub(crate) fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)
                         feet + height,
                     ]
                 };
+                // The line never rises with the floor: it would pass over the edge of a slab that
+                // slopes down behind it.
                 land.walled(
                     line(before, feet),
-                    line(at, floor.max(feet - AUTO_STEP_UP_M)),
+                    line(at, floor.clamp(feet - AUTO_STEP_UP_M, feet)),
                 )
             })
         });
@@ -755,6 +757,51 @@ mod tests {
         let report = report(PathBuf::new(), 0, &map);
         assert_eq!((report.closed, report.roads), (0, 0));
         assert!(report.water > 0);
+    }
+
+    #[test]
+    fn a_slab_that_leans_up_to_an_edge_is_walked_from_behind_and_not_over_its_edge() {
+        /// East of the edge the slab slopes down to the floor.
+        const EDGE_X: f32 = 1.1;
+        const EDGE_M: f32 = 0.85;
+        const FOOT_X: f32 = 2.2;
+        let slab = [
+            [EDGE_X, -5.0, EDGE_M],
+            [FOOT_X, -5.0, 0.0],
+            [FOOT_X, 5.0, 0.0],
+            [EDGE_X, 5.0, EDGE_M],
+            [EDGE_X + 0.3, -5.0, 0.0],
+            [EDGE_X + 0.3, 5.0, 0.0],
+        ];
+        let flat = Geometry::Box {
+            half_extents: [20.0, 20.0, 1.0],
+        };
+        let mut under = IDENTITY_AFFINE;
+        under[2][3] = -1.0;
+        let solids = LevelCollision {
+            geometries: vec![
+                flat,
+                Geometry::Mesh {
+                    points: slab.to_vec(),
+                    triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 5], [0, 5, 4]],
+                },
+            ],
+            bodies: vec![
+                Body {
+                    geometry: 0,
+                    place: under,
+                },
+                Body {
+                    geometry: 1,
+                    place: IDENTITY_AFFINE,
+                },
+            ],
+            ..LevelCollision::default()
+        };
+        let land = LevelLand::of_solids(Arc::new(CollisionIndex::new(solids)));
+        let on_slab = (FOOT_X - 1.5) / (FOOT_X - EDGE_X) * EDGE_M;
+        assert!(walks(&land, ([3.0, 0.0], 0.0), ([1.5, 0.0], on_slab)));
+        assert!(!walks(&land, ([0.0, 0.0], 0.0), ([3.0, 0.0], 0.0)));
     }
 
     #[test]
