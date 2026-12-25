@@ -917,8 +917,8 @@ pub const SIDESTEP_MS: u64 = 500;
 pub const WALK_BREAK_MS: u64 = 250;
 
 /// How far a bot that slides along a wall must come before its next tries start with a side step
-/// again, m.
-pub const FREE_AFTER_M: f32 = 1.0;
+/// again, m (over the 3.2 m of rock along which a bot slid to and fro in the open world).
+pub const FREE_AFTER_M: f32 = 4.0;
 /// The keys a player tries in turn when the body stops coming on: round it on one side, on the
 /// other, over it, and back from it.
 pub const WAYS_FREE: [&[ClientKey]; 4] = [
@@ -2201,6 +2201,25 @@ mod tests {
             [None],
             "a break in the walk starts the watch again"
         );
+    }
+
+    #[test]
+    fn a_bot_that_slides_to_and_fro_along_a_rock_gets_to_the_jump() {
+        /// Where a live bot stopped at one rock, in turn.
+        const STOPS: [[f32; 2]; 3] = [[7142.11, 3262.90], [7141.13, 3262.13], [7143.82, 3263.92]];
+        const FRAME_MS: u64 = 100;
+        let mut sidestep = Sidestep::default();
+        let mut held = Vec::new();
+        for (stop, at) in (0u64..).zip(STOPS) {
+            let from_ms = stop * (STUCK_AFTER_MS + SIDESTEP_MS);
+            for now_ms in
+                (from_ms..from_ms + STUCK_AFTER_MS + SIDESTEP_MS).step_by(FRAME_MS as usize)
+            {
+                held.extend(sidestep.keys(at, now_ms));
+            }
+        }
+        held.dedup();
+        assert_eq!(held, WAYS_FREE[..STOPS.len()]);
     }
 
     #[test]
