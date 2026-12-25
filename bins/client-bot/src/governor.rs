@@ -19,10 +19,12 @@ use crate::tour::{
 /// The upkeep of a claim: `UpkeepCost` 1,000,000 of every level times the `UpkeepModifier` 0.1 of
 /// every claim (build 25810808), hundredths of a coin.
 const UPKEEP_COST: u64 = 100_000;
-/// The cost and the siege window start hour of the retail declaration (CAP-0088
-/// 1793940323767 ms). How the client works a cost out is Unknown; the refusal 941 names the
-/// server's cost and hour, and the client keeps them for the next try.
+/// The cost of a war with [`FIRST_CAMP`]: the first `War Cost` of the client's
+/// `playerbaseattributes.pbadb` (Observed: the retail declaration, CAP-0088 1793940323767 ms, and
+/// 84 of the 89 retail wars with that camp; the other 5 cost a fifth, for an Unknown reason).
+/// The refusal 941 names the server's cost and hour, and the client keeps them for the next try.
 const WAR_COST: u64 = 750_000;
+/// The siege window start hour of that declaration.
 const WAR_HOUR: f32 = 5.0;
 /// The first war camp, as in that declaration.
 const FIRST_CAMP: u8 = 0;

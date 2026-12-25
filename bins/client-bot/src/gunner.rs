@@ -80,6 +80,8 @@ pub struct Gunner {
     shot: u8,
     /// How many shots the bot fired.
     fired: u32,
+    /// Whether the bot built its weapon of this war.
+    pub(crate) built: bool,
 }
 
 impl Gunner {

@@ -69,7 +69,9 @@ use nw_messages::territory_upkeep::{self, PayUpkeepCostMsg};
 use nw_messages::title_choice::{self, SetChattingStateRequest, SetPronounRequest};
 use nw_messages::transmog::{self, DyeEntry};
 use nw_messages::travel::{self, ItemPlacement, LandmarkRef, TravelClientMsg};
-use nw_messages::turrets::{self, TurretAim, TurretClientMsg, gde_ref_of};
+use nw_messages::turrets::{
+    self, BuildDefensiveStructureMsg, TurretAim, TurretClientMsg, gde_ref_of,
+};
 use nw_messages::war_signup::{self, RosterPlace, SetBackfillMsg, WarPlayer, WarSignupClientMsg};
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientOptionMsg, ContainerRef, EconomyCall, FacetHeader,
@@ -307,6 +309,7 @@ impl Need {
             | turrets::TURRET_INPUT_TYPE_INDEX
             | turrets::TURRET_FIRE_PROJECTILE_TYPE_INDEX
             | turrets::TURRET_REPEATER_INPUT_TYPE_INDEX
+            | turrets::BUILD_DEFENSIVE_STRUCTURE_TYPE_INDEX
             | UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
@@ -906,6 +909,13 @@ pub enum Fill {
         /// a ballista (Observed: 34 of 34 retail shots; the name of the field is Unknown).
         shot: u8,
     },
+    /// A weapon that a defender builds in the place of a structure of its fort (2646).
+    SiegeBuild {
+        /// The structure, with the facet target of its `DefensiveStructureInteractionComponent`.
+        structure: ObjectRef,
+        /// The weapon (`turrets::siege_weapon`).
+        weapon: u32,
+    },
     /// A company, group, raid, group finder, ping or chat (1291) call: every argument is the bot's own.
     Social(SocialCall),
 }
@@ -944,7 +954,7 @@ impl Choices {
 }
 
 /// The call families [`rewritten`] knows.
-const READER_COUNT: usize = 31;
+const READER_COUNT: usize = 32;
 
 /// Every fill holds places, angles and lengths the bot worked out, never a NaN.
 impl Eq for Fill {}
@@ -1009,6 +1019,7 @@ fn rewritten(
         rewritten_as::<WarSignupClientMsg>,
         rewritten_as::<WarClientMsg>,
         rewritten_as::<TurretClientMsg>,
+        rewritten_as::<BuildDefensiveStructureMsg>,
         rewritten_as::<MountClientMsg>,
         rewritten_as::<GameModeClientMsg>,
         rewritten_as::<FishingClientMsg>,
@@ -2081,6 +2092,26 @@ impl ClientCall for TurretClientMsg {
                 *frame_s = *frame;
             }
         }
+        true
+    }
+}
+
+impl ClientCall for BuildDefensiveStructureMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        let Fill::SiegeBuild { structure, weapon } = fill else {
+            return false;
+        };
+        self.structure = gde_ref_of(structure.id, structure.entity);
+        self.facet = structure.target;
+        self.choice = *weapon;
         true
     }
 }
@@ -3717,6 +3748,14 @@ mod tests {
                     cost: 0x21,
                 },
                 "111221".to_owned(),
+            ),
+            (
+                turrets::BUILD_DEFENSIVE_STRUCTURE_TYPE_INDEX,
+                Fill::SiegeBuild {
+                    structure: OBJECT,
+                    weapon: COUNT,
+                },
+                format!("{object}c1c2c3c4"),
             ),
             (
                 item_calls::TRADE_EQUIP_ITEM_TYPE_INDEX,

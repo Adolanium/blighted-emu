@@ -13,6 +13,7 @@
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::GuideObject;
 use nw_messages::RAW_ID_LEN;
+use nw_messages::turrets::{BUILD_DEFENSIVE_STRUCTURE_TYPE_INDEX, siege_weapon};
 use nw_messages::war_signup::REQUEST_SIGNUP_TYPE_INDEX;
 
 use crate::armory;
@@ -21,9 +22,9 @@ use crate::errand::{Errands, ObjectUse, Scene};
 use crate::gunner::Gunner;
 use crate::matches::{battle, foe_near, play};
 use crate::quest::{QuestNext, flat};
-use crate::sends::Fill;
-use crate::turret_slices::TURRET_SLICES;
-use crate::world::World;
+use crate::sends::{Fill, ObjectRef};
+use crate::turret_slices::{DEFENSE_SLICES, DefenseSlice, TURRET_SLICES};
+use crate::world::{Seen, World};
 
 /// The recipe of the sign-up.
 const SIGNUP_RECIPE: &str = "war_join";
@@ -50,12 +51,18 @@ const BATTLE_TOKEN: &str = "Battle_Token";
 /// The recipe and the interaction kind of the repair of a structure.
 const REPAIR_RECIPE: &str = "siege_repair";
 const REPAIR_KIND: u8 = 3;
+/// The recipe of a weapon in the place of a structure of the fort, and its interaction kind
+/// (`OpenTurretSelection`).
+const BUILD_RECIPE: &str = "siege_build";
+const BUILD_KIND: u8 = 62;
+/// The weapon the bot builds: one it can use itself.
+const BUILT_WEAPON: u32 = siege_weapon::BALLISTA;
 /// How far the bot goes for the work of its side, m.
 const WORK_M: f32 = 40.0;
 
 /// The work of a bot in the raid of a war: a siege turret with a foe in its reach, then, while
-/// no foe is near the bot, a purchase at the armory of the fort and the repair of a damaged
-/// structure of its side. `None` when nothing near needs it.
+/// no foe is near the bot, a purchase at the armory of the fort, the repair of a damaged
+/// structure of its side and one weapon built. `None` when nothing near needs it.
 pub fn work(gunner: &mut Gunner, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
     let (world, here) = (scene.world, scene.here);
     if let Some(raid) = world.group_raid()
@@ -66,16 +73,28 @@ pub fn work(gunner: &mut Gunner, errands: &mut Errands, scene: &Scene<'_>) -> Op
     if foe_near(world, here) {
         return None;
     }
-    let near = |object: &GuideObject| distance(here, flat(object.place)) <= WORK_M;
     if world.growth().points_of(lowercase_crc32(BATTLE_TOKEN)) >= ARMORY_PRICE {
-        let armory = world.nearest_of_asset(FORT_ARMORY_ASSET, here).filter(near);
+        let armory = world
+            .nearest_of_asset(FORT_ARMORY_ASSET, here)
+            .filter(|armory| is_near(here, armory));
         if let Some(next) = armory::buy(errands, scene, armory, ARMORY_OFFER) {
             return Some(next);
         }
     }
-    let structure = world
-        .damaged_structure(world.group_raid()?, here)
-        .filter(near)
+    repair(errands, scene).or_else(|| build(gunner, errands, scene))
+}
+
+/// Whether the bot goes from `here` to `object` for the work of its side.
+fn is_near(here: [f32; 2], object: &GuideObject) -> bool {
+    distance(here, flat(object.place)) <= WORK_M
+}
+
+/// The repair of a damaged structure of the bot's side.
+fn repair(errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
+    let structure = scene
+        .world
+        .damaged_structure(scene.world.group_raid()?, scene.here)
+        .filter(|structure| is_near(scene.here, structure))
         .filter(|structure| errands.may_use(scene, structure))?;
     let how = ObjectUse {
         recipe: REPAIR_RECIPE,
@@ -85,6 +104,70 @@ pub fn work(gunner: &mut Gunner, errands: &mut Errands, scene: &Scene<'_>) -> Op
         hold_ms: 0,
     };
     errands.use_object(scene, &structure, how, Vec::new()).ok()
+}
+
+/// The one weapon the bot builds in a war, in the place of a defensive structure of its side. The
+/// client shows no price and sends the choice at once (`turretshop.lua`).
+fn build(gunner: &mut Gunner, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
+    if gunner.built {
+        return None;
+    }
+    let cards = scene.world.cards().map(|(_, _, seen)| seen);
+    let (site, structure) = weapon_site(cards, scene.world.group_raid()?, scene.here)?;
+    if !errands.may_use(scene, &site) {
+        return None;
+    }
+    let how = ObjectUse {
+        recipe: BUILD_RECIPE,
+        kind: BUILD_KIND,
+        name: "",
+        gatherable: None,
+        hold_ms: 0,
+    };
+    let weapon = Fill::SiegeBuild {
+        structure,
+        weapon: BUILT_WEAPON,
+    };
+    let more = vec![(BUILD_DEFENSIVE_STRUCTURE_TYPE_INDEX, weapon)];
+    let next = errands.use_object(scene, &site, how, more).ok()?;
+    gunner.built = matches!(next, QuestNext::Play { .. });
+    Some(next)
+}
+
+/// The defensive structure of the raid `own_raid` among `cards` nearest to `here` that stands and
+/// is no [`BUILT_WEAPON`], and how a build names it.
+fn weapon_site<'s>(
+    cards: impl Iterator<Item = &'s Seen>,
+    own_raid: u64,
+    here: [f32; 2],
+) -> Option<(GuideObject, ObjectRef)> {
+    let slice_of = |seen: &Seen| -> Option<&'static DefenseSlice> {
+        DEFENSE_SLICES
+            .iter()
+            .find(|slice| seen.asset == Some(slice.asset) && slice.weapon != Some(BUILT_WEAPON))
+    };
+    cards
+        .filter(|seen| seen.owner_raid == Some(own_raid) && !seen.dead)
+        .filter(|seen| seen.health.is_none_or(|health| health > 0.0))
+        .filter_map(|seen| {
+            let (slice, place) = (slice_of(seen)?, seen.place?);
+            let (id, entity) = (seen.id?, seen.facet?);
+            let site = GuideObject {
+                place: [place.x, place.y, place.z()],
+                id: Some(entity),
+                ..GuideObject::default()
+            };
+            let structure = ObjectRef {
+                id,
+                entity,
+                target: slice.builder.target(entity),
+            };
+            Some((site, structure))
+        })
+        .filter(|(site, _)| is_near(here, site))
+        .min_by(|(a, _), (b, _)| {
+            distance(here, flat(a.place)).total_cmp(&distance(here, flat(b.place)))
+        })
 }
 
 /// What the server told of the bot's war since the bot signed up.
@@ -262,6 +345,7 @@ mod tests {
     use std::sync::Arc;
 
     use nw_formats::quest_guide::QuestGuide;
+    use nw_messages::WorldPosition;
     use nw_messages::war_signup::SIDE_ATTACKER;
 
     use super::*;
@@ -318,6 +402,45 @@ mod tests {
             })
         ));
         assert_eq!(repair(MOST), None, "a whole structure needs no repair");
+    }
+
+    /// The bot builds on the nearest defensive structure of its own raid that stands and is no
+    /// ballista.
+    #[test]
+    fn a_weapon_goes_in_the_place_of_another_structure_of_the_own_raid() {
+        const RAID: u64 = 9_428;
+        const NEAR_M: f32 = 5.0;
+        let slice_of = |weapon| {
+            DEFENSE_SLICES
+                .iter()
+                .find(|slice| slice.weapon == weapon)
+                .expect("the table has it")
+        };
+        let seen = |weapon, raid, x| Seen {
+            place: WorldPosition::from_metres(x, 0.0, 0.0),
+            id: Some([1; RAW_ID_LEN]),
+            facet: Some(1),
+            asset: Some(slice_of(weapon).asset),
+            owner_raid: Some(raid),
+            ..Seen::default()
+        };
+        let site = |cards: &[Seen]| weapon_site(cards.iter(), RAID, HERE);
+        let socket = seen(None, RAID, NEAR_M);
+        let horn = seen(Some(siege_weapon::HORN_OF_RESILIENCE), RAID, 2.0 * NEAR_M);
+        let (at, structure) = site(&[horn, socket.clone()]).expect("a site");
+        assert!((at.place[0] - NEAR_M).abs() < 0.1);
+        assert_eq!(structure.target, slice_of(None).builder.target(1));
+        let broken = Seen {
+            health: Some(0.0),
+            ..socket
+        };
+        let none = [
+            seen(Some(BUILT_WEAPON), RAID, NEAR_M),
+            seen(None, RAID + 1, NEAR_M),
+            seen(None, RAID, 2.0 * WORK_M),
+            broken,
+        ];
+        assert_eq!(site(&none), None);
     }
 
     #[test]

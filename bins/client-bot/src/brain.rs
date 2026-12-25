@@ -56,7 +56,7 @@ use crate::ways::{Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 314] = [
+pub const ACTIONS: [&str; 315] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -299,6 +299,7 @@ pub const ACTIONS: [&str; 314] = [
     "repeater_leave",
     "repeater_use",
     "rune_ability",
+    "siege_build",
     "siege_pick_up",
     "siege_place",
     "siege_repair",
