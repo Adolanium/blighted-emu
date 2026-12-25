@@ -39,6 +39,24 @@ pub enum TerritoryAreasError {
     Json(#[from] serde_json::Error),
 }
 
+/// Whether the polygon `corners` holds the ground point (`x`, `y`): a line from the point crosses
+/// its edges an odd number of times, so a polygon that is not convex holds its points too.
+pub fn polygon_holds(corners: &[[f32; 2]], x: f32, y: f32) -> bool {
+    let Some(last) = corners.last() else {
+        return false;
+    };
+    let mut inside = false;
+    let mut previous = *last;
+    for corner in corners {
+        let ([x1, y1], [x2, y2]) = (previous, *corner);
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            inside = !inside;
+        }
+        previous = *corner;
+    }
+    inside
+}
+
 /// The shape of one territory, area or point of interest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerritoryArea {
@@ -53,22 +71,9 @@ pub struct TerritoryArea {
 }
 
 impl TerritoryArea {
-    /// Whether its polygon holds the ground point (`x`, `y`): a line from the point crosses its
-    /// edges an odd number of times. A polygon that is not convex holds its points too.
+    /// Whether its polygon holds the ground point (`x`, `y`) ([`polygon_holds`]).
     pub fn holds(&self, x: f32, y: f32) -> bool {
-        let Some(last) = self.corners.last() else {
-            return false;
-        };
-        let mut inside = false;
-        let mut previous = *last;
-        for corner in &self.corners {
-            let ([x1, y1], [x2, y2]) = (previous, *corner);
-            if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
-                inside = !inside;
-            }
-            previous = *corner;
-        }
-        inside
+        polygon_holds(&self.corners, x, y)
     }
 
     /// The least and the greatest x and y of its corners; `None` for a polygon with no corners.

@@ -927,6 +927,7 @@ mod tests {
             power_level: 0,
             hit_stun: 0,
             creature_hit_stun: 0,
+            creature: nw_content::combat::CreatureHit::default(),
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,

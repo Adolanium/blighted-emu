@@ -1,22 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! when a dead mob of the world comes back
 //!
-//! no client table holds these times: they are measured on the 422 clean open world returns of
-//! the retail captures (research note `2026-12-24-mobs-against-retail.md`). within 2 s of retail:
+//! the game's own refresh zones say it ([`nw_world::refresh_zones`]). measured on 421 clean open
+//! world returns of the retail captures, within 2 s of retail:
 //!
-//! - a mob of an area spawner: the spawner's own range (36 of 47)
-//! - a named mob on a point spawner with a most cooldown: 90.0 s (40 of 49)
-//! - an elite on such a spawner: that cooldown, 360 s (23 of 26)
-//! - every other mob: once no player was near its place, or near a dead mob linked to it, for
-//!   120 s, at the latest 300 s after its death, a group in one moment (107 of 300)
-//!
-//! one time of 129 s for all mobs fits 13 of the 422
+//! - a point spawner in a zone: the respawn time of the zone's config (300 s, or 90 s for a
+//!   spawner with limited backfill), or sooner, once no player was in the zone for 120 s (its
+//!   dead mobs in one moment); in more than one zone the earliest (249 of 318)
+//! - a point spawner in a zone of [`UNPROVEN_CONFIGS`]: a named mob after 90 s, an elite after its
+//!   own cooldown, when its spawner has a most cooldown; every other mob like one with no spawner
+//!   (3 of 13)
+//! - a point spawner no zone counts: its own cooldown (28 of 34)
+//! - an area spawner: its own range (36 of 47)
+//! - no spawner found on the place, or one that does not spawn after a death
+//!   ([`nw_world::spawner_mobs::respawn_of`]): once no player was near it, or near a dead mob
+//!   linked to it, for 120 s, at the latest 300 s after its death (0 of 9)
+
+use std::collections::HashMap;
 
 use nw_sim_core::{Position, SpatialGrid};
 use nw_world::level_script::SpawnerKind;
 use nw_world::records::SpawnerRespawn;
+use nw_world::refresh_zones::{RefreshZone, ZoneUse};
+
+use super::ms_of_s;
 
 const MS_PER_S: u64 = 1_000;
+/// the refresh configs whose mobs keep the measured rule: play does not show the file's time
+/// (0 of 13 returns), cause unknown
+const UNPROVEN_CONFIGS: [&str; 4] = [
+    "ConfigA",
+    "ConfigB",
+    "ConfigC",
+    "Config_SpawnScaling_05WC_Reekwater",
+];
 const NAMED_COMEBACK_MS: u64 = 90 * MS_PER_S;
 /// starts of the creature types that come back like a named mob
 const NAMED_TYPES: [&str; 3] = ["Named_", "Solo+", "SoloBoss"];
@@ -33,37 +50,117 @@ const LONGEST_WAIT: [u64; 2] = [5, 2];
 pub(super) enum Comeback {
     /// this long after its death
     After(u64),
+    /// this long after its death, or one of its zones is empty for long enough
+    Zone(u64),
     /// this long with no player near its group
     Quiet(u64),
 }
 
 impl Comeback {
-    /// the rule of a mob of `creature_type` whose spawner has the times `spawner`; `quiet_ms` is
-    /// the quiet time of a normal mob
-    pub fn of(creature_type: Option<&str>, spawner: Option<SpawnerRespawn>, quiet_ms: u64) -> Self {
-        let creature_type = creature_type.unwrap_or_default();
-        match spawner {
-            Some(SpawnerRespawn {
-                kind: SpawnerKind::Area,
-                range_s: [least_s, most_s],
-            }) => Self::After(super::ms_of_s(f32::midpoint(least_s, most_s))),
-            Some(SpawnerRespawn {
-                kind: SpawnerKind::Point,
-                range_s: [_, most_s],
-            }) if most_s > 0.0 => {
-                if NAMED_TYPES
-                    .iter()
-                    .any(|named| creature_type.starts_with(named))
-                {
-                    Self::After(NAMED_COMEBACK_MS)
-                } else if creature_type.starts_with(ELITE_TYPES) {
-                    Self::After(super::ms_of_s(most_s))
-                } else {
-                    Self::Quiet(quiet_ms)
-                }
-            }
-            _ => Self::Quiet(quiet_ms),
+    /// the rule of a mob of `creature_type` whose spawner has the times `spawner` and belongs to
+    /// zones of `zones`; `quiet_ms` is the quiet time of a mob with no such rule
+    pub fn of(
+        creature_type: Option<&str>,
+        spawner: Option<&SpawnerRespawn>,
+        zones: &[RefreshZone],
+        quiet_ms: u64,
+    ) -> Self {
+        let Some(spawner) = spawner else {
+            return Self::Quiet(quiet_ms);
+        };
+        let [least_s, most_s] = spawner.range_s;
+        if spawner.kind == SpawnerKind::Area {
+            return Self::After(ms_of_s(f32::midpoint(least_s, most_s)));
         }
+        if zones_of(spawner, zones)
+            .any(|(_, zone)| UNPROVEN_CONFIGS.contains(&zone.config.as_str()))
+        {
+            return Self::measured(creature_type.unwrap_or_default(), most_s, quiet_ms);
+        }
+        // many a point spawner has its cooldown in the first place and 0 in the second
+        let own_s = least_s.max(most_s);
+        zones_of(spawner, zones)
+            .map(|(_, zone)| match spawner.zone_use {
+                ZoneUse::Refresh => zone.times.respawn_s,
+                ZoneUse::Limited => zone.times.limited_s,
+                ZoneUse::None | ZoneUse::OwnTime => own_s,
+            })
+            .min_by(f32::total_cmp)
+            .map_or(Self::After(ms_of_s(own_s)), |time_s| {
+                Self::Zone(ms_of_s(time_s))
+            })
+    }
+
+    /// the rule of a mob of a point spawner with the most cooldown `most_s`, measured by kind
+    fn measured(creature_type: &str, most_s: f32, quiet_ms: u64) -> Self {
+        let named = || {
+            NAMED_TYPES
+                .iter()
+                .any(|named| creature_type.starts_with(named))
+        };
+        if most_s > 0.0 && named() {
+            Self::After(NAMED_COMEBACK_MS)
+        } else if most_s > 0.0 && creature_type.starts_with(ELITE_TYPES) {
+            Self::After(ms_of_s(most_s))
+        } else {
+            Self::Quiet(quiet_ms)
+        }
+    }
+}
+
+/// the zones of `zones` that `spawner` belongs to, each with its index
+fn zones_of<'a>(
+    spawner: &'a SpawnerRespawn,
+    zones: &'a [RefreshZone],
+) -> impl Iterator<Item = (u32, &'a RefreshZone)> {
+    spawner
+        .zones
+        .iter()
+        .filter_map(|index| Some((*index, zones.get(*index as usize)?)))
+}
+
+/// when each zone with a dead mob last had a player in it or lost a mob, by the zone's index
+#[derive(Debug, Default)]
+pub(super) struct ZoneVisits(HashMap<u32, u64>);
+
+impl ZoneVisits {
+    /// looks at `now_ms` which zones of `zones` the `players` stand in. `dead`: when each dead
+    /// mob died, and its spawner
+    pub fn look<'a>(
+        &mut self,
+        zones: &[RefreshZone],
+        dead: impl IntoIterator<Item = (u64, &'a SpawnerRespawn)>,
+        players: &[Position],
+        now_ms: u64,
+    ) {
+        let mut visits = HashMap::new();
+        for (died_ms, spawner) in dead {
+            for (index, _) in zones_of(spawner, zones) {
+                let visited = visits
+                    .entry(index)
+                    .or_insert_with(|| self.0.get(&index).copied().unwrap_or_default());
+                *visited = died_ms.max(*visited);
+            }
+        }
+        for (index, visited) in &mut visits {
+            if let Some(zone) = zones.get(*index as usize)
+                && players
+                    .iter()
+                    .any(|player| zone.players.holds([player.x, player.y, player.z]))
+            {
+                *visited = now_ms;
+            }
+        }
+        self.0 = visits;
+    }
+
+    /// whether a zone of `spawner` had no player for its short circuit time
+    pub fn emptied(&self, spawner: &SpawnerRespawn, zones: &[RefreshZone], now_ms: u64) -> bool {
+        zones_of(spawner, zones).any(|(index, zone)| {
+            self.0.get(&index).is_some_and(|visited_ms| {
+                now_ms.saturating_sub(*visited_ms) >= ms_of_s(zone.times.empty_s)
+            })
+        })
     }
 }
 
@@ -75,6 +172,8 @@ pub(super) struct Waiting {
     pub died_ms: u64,
     /// when a player was last near its place, at first its death
     pub visited_ms: u64,
+    /// [`ZoneVisits::emptied`]
+    pub zone_emptied: bool,
     pub comeback: Comeback,
 }
 
@@ -84,6 +183,7 @@ impl Waiting {
         let dead_ms = now_ms.saturating_sub(self.died_ms);
         match self.comeback {
             Comeback::After(after_ms) => dead_ms >= after_ms,
+            Comeback::Zone(after_ms) => self.zone_emptied || dead_ms >= after_ms,
             Comeback::Quiet(quiet_ms) => {
                 let [times, over] = LONGEST_WAIT;
                 dead_ms >= quiet_ms.saturating_mul(times) / over
@@ -103,7 +203,7 @@ pub(super) fn due(waiting: &[Waiting], now_ms: u64) -> Vec<u32> {
     if waiting.iter().any(|mob| mob.quiet(now_ms)) {
         for group in groups(waiting) {
             if group.iter().all(|&at| {
-                waiting[at].quiet(now_ms) || matches!(waiting[at].comeback, Comeback::After(_))
+                waiting[at].quiet(now_ms) || !matches!(waiting[at].comeback, Comeback::Quiet(_))
             }) {
                 for at in group {
                     back[at] |= waiting[at].quiet(now_ms);
@@ -150,10 +250,30 @@ fn groups(waiting: &[Waiting]) -> Vec<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use nw_world::refresh_zones::{RefreshTimes, ZoneShape};
+
     use super::*;
 
     const QUIET_MS: u64 = 120_000;
     const LONGEST_MS: u64 = 300_000;
+    const ZONE_F: &str = "ConfigF_SpawnScaling";
+    /// the times of [`ZONE_F`], and of the game's configs A, B, C and `Config_ElitePOI`
+    const CONFIG_F: RefreshTimes = RefreshTimes {
+        respawn_s: 300.0,
+        limited_s: 90.0,
+        empty_s: 120.0,
+    };
+    const ELITE: RefreshTimes = RefreshTimes {
+        respawn_s: 360.0,
+        limited_s: 360.0,
+        empty_s: 120.0,
+    };
+    const EMPTY_MS: u64 = 120_000;
+    const INSIDE: Position = Position {
+        x: 5.0,
+        y: 5.0,
+        z: 0.0,
+    };
 
     fn dead(index: u32, x: f32, died_ms: u64, visited_ms: u64) -> Waiting {
         Waiting {
@@ -161,45 +281,171 @@ mod tests {
             place: Position { x, y: 0.0, z: 0.0 },
             died_ms,
             visited_ms,
+            zone_emptied: false,
             comeback: Comeback::Quiet(QUIET_MS),
         }
     }
 
+    /// a zone of 10 m
+    fn zone(config: &str, times: RefreshTimes) -> RefreshZone {
+        let shape = ZoneShape {
+            corners: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            ignores_height: true,
+            ..ZoneShape::default()
+        };
+        RefreshZone {
+            config: config.to_owned(),
+            times,
+            spawners: shape.clone(),
+            players: shape,
+        }
+    }
+
+    fn spawner(range_s: [f32; 2], zone_use: ZoneUse, zones: &[u32]) -> SpawnerRespawn {
+        SpawnerRespawn {
+            kind: SpawnerKind::Point,
+            range_s,
+            zone_use,
+            zones: zones.to_vec(),
+        }
+    }
+
+    /// retail: `Playthrough_Part_01` 2447.4 s, a limited spawner in a `ConfigF_SpawnScaling`
+    /// zone after 90.0 s; `dtls` 1378.3 s, one outside all zones after its own 360.0 s
     #[test]
-    fn the_type_and_the_spawner_name_the_rule() {
-        let spawner = |kind, range_s| Some(SpawnerRespawn { kind, range_s });
-        let point = spawner(SpawnerKind::Point, [360.0, 360.0]);
-        let no_most = spawner(SpawnerKind::Point, [360.0, 0.0]);
-        let named = Comeback::After(90_000);
-        let elite = Comeback::After(360_000);
-        let normal = Comeback::Quiet(QUIET_MS);
-        for (kind, spawner, comeback) in [
-            (Some("Named_Solo+"), point, named),
-            (Some("Solo+"), point, named),
+    fn the_spawner_and_its_zones_name_the_rule() {
+        let zones = [zone(ZONE_F, CONFIG_F), zone("Config_ElitePOI", ELITE)];
+        let own = [360.0, 0.0];
+        for (spawner, comeback) in [
             (
-                Some("SoloBoss"),
-                spawner(SpawnerKind::Point, [30.0, 60.0]),
-                named,
+                spawner(own, ZoneUse::Refresh, &[0]),
+                Comeback::Zone(300_000),
             ),
-            (Some("Elite-"), point, elite),
-            (Some("Solo"), point, normal),
-            (Some("Solo_StarterBeach"), point, normal),
-            (Some("Solo+"), no_most, normal),
-            (Some("Elite"), no_most, normal),
-            (Some("Elite"), None, normal),
-            (None, point, normal),
+            (spawner(own, ZoneUse::Limited, &[0]), Comeback::Zone(90_000)),
             (
-                Some("Critter"),
-                spawner(SpawnerKind::Area, [30.0, 60.0]),
+                spawner(own, ZoneUse::Refresh, &[1]),
+                Comeback::Zone(360_000),
+            ),
+            (
+                spawner(own, ZoneUse::Refresh, &[1, 0]),
+                Comeback::Zone(300_000),
+            ),
+            (
+                spawner([240.0, 240.0], ZoneUse::OwnTime, &[0]),
+                Comeback::Zone(240_000),
+            ),
+            (
+                spawner(own, ZoneUse::Refresh, &[]),
+                Comeback::After(360_000),
+            ),
+            (
+                spawner([15.0, 15.0], ZoneUse::None, &[]),
+                Comeback::After(15_000),
+            ),
+            (
+                SpawnerRespawn {
+                    kind: SpawnerKind::Area,
+                    ..spawner([30.0, 60.0], ZoneUse::None, &[])
+                },
                 Comeback::After(45_000),
             ),
         ] {
             assert_eq!(
-                Comeback::of(kind, spawner, QUIET_MS),
+                Comeback::of(None, Some(&spawner), &zones, QUIET_MS),
                 comeback,
-                "{kind:?} {spawner:?}"
+                "{spawner:?}"
             );
         }
+        assert_eq!(
+            Comeback::of(None, None, &zones, QUIET_MS),
+            Comeback::Quiet(QUIET_MS)
+        );
+    }
+
+    /// retail: `CAP-0036` 77.2 s, a rifleman of a `ConfigB` zone back after 150.0 s, its config
+    /// has 360 s
+    #[test]
+    fn a_zone_of_an_unproven_config_keeps_the_measured_rule() {
+        let quiet = Comeback::Quiet(QUIET_MS);
+        for config in UNPROVEN_CONFIGS {
+            let zones = [zone(ZONE_F, CONFIG_F), zone(config, ELITE)];
+            for (creature_type, most_s, comeback) in [
+                ("Named_Solo", 360.0, Comeback::After(90_000)),
+                ("Elite", 360.0, Comeback::After(360_000)),
+                ("Normal", 360.0, quiet),
+                ("Named_Solo", 0.0, quiet),
+                ("Elite", 0.0, quiet),
+            ] {
+                let spawner = spawner([360.0, most_s], ZoneUse::Refresh, &[0, 1]);
+                assert_eq!(
+                    Comeback::of(Some(creature_type), Some(&spawner), &zones, QUIET_MS),
+                    comeback,
+                    "{config} {creature_type} {most_s}"
+                );
+            }
+        }
+    }
+
+    /// retail: `12a_msq_20_collectcrown` 214.9 s, a bow knight back 169.1 s after its death and
+    /// 120 s after the player left the zone
+    #[test]
+    fn an_empty_zone_brings_its_dead_back_together() {
+        const LEFT_MS: u64 = 49_000;
+        const LAST_DEATH_MS: u64 = 30_000;
+        let zones = [zone(ZONE_F, CONFIG_F)];
+        let first = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
+        let deaths = [(0, &first), (LAST_DEATH_MS, &first)];
+        let mut visits = ZoneVisits::default();
+        visits.look(&zones, deaths, &[INSIDE], LEFT_MS);
+        let now_ms = LEFT_MS + EMPTY_MS;
+        visits.look(&zones, deaths, &[], now_ms - 1);
+        assert!(!visits.emptied(&first, &zones, now_ms - 1));
+        visits.look(&zones, deaths, &[], now_ms);
+        assert!(visits.emptied(&first, &zones, now_ms));
+
+        let both = [(1, 0), (2, LAST_DEATH_MS)].map(|(index, died_ms)| Waiting {
+            zone_emptied: true,
+            comeback: Comeback::Zone(LONGEST_MS),
+            ..dead(index, 0.0, died_ms, now_ms)
+        });
+        assert_eq!(due(&both, now_ms), [1, 2]);
+    }
+
+    /// retail: `NH-MSQ-7.2`, three spiders of one zone back 120 s after the last of them died
+    #[test]
+    fn a_death_in_an_empty_zone_starts_its_time_again() {
+        const LAST_DEATH_MS: u64 = 60_000;
+        let zones = [zone(ZONE_F, CONFIG_F)];
+        let spider = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
+        let mut visits = ZoneVisits::default();
+        visits.look(&zones, [(0, &spider)], &[], 1);
+        visits.look(
+            &zones,
+            [(0, &spider), (LAST_DEATH_MS, &spider)],
+            &[],
+            EMPTY_MS,
+        );
+        assert!(!visits.emptied(&spider, &zones, EMPTY_MS));
+        assert!(visits.emptied(&spider, &zones, LAST_DEATH_MS + EMPTY_MS));
+    }
+
+    /// retail: `99f_msq_er_meetwiseman` 114.5 s, a spearman back 300.0 s after its death with
+    /// the player in the zone all the time
+    #[test]
+    fn a_player_in_the_zone_waits_for_its_time() {
+        let zones = [zone(ZONE_F, CONFIG_F)];
+        let spearman = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
+        let mut visits = ZoneVisits::default();
+        for now_ms in [EMPTY_MS, LONGEST_MS - 1, LONGEST_MS] {
+            visits.look(&zones, [(0, &spearman)], &[INSIDE], now_ms);
+            assert!(!visits.emptied(&spearman, &zones, now_ms));
+        }
+        let mob = [Waiting {
+            comeback: Comeback::Zone(LONGEST_MS),
+            ..dead(1, 0.0, 0, LONGEST_MS)
+        }];
+        assert_eq!(due(&mob, LONGEST_MS - 1), [0; 0]);
+        assert_eq!(due(&mob, LONGEST_MS), [1]);
     }
 
     #[test]
@@ -226,11 +472,11 @@ mod tests {
     }
 
     #[test]
-    fn a_named_mob_does_not_hold_its_guards_away() {
-        let named = Waiting {
+    fn a_mob_with_its_own_time_does_not_hold_others_away() {
+        let own_time = Waiting {
             comeback: Comeback::After(LONGEST_MS),
             ..dead(1, 0.0, 0, QUIET_MS)
         };
-        assert_eq!(due(&[named, dead(2, 5.0, 0, 0)], QUIET_MS), [2]);
+        assert_eq!(due(&[own_time, dead(2, 5.0, 0, 0)], QUIET_MS), [2]);
     }
 }

@@ -17,6 +17,7 @@ use nw_sim_core::Position;
 
 use super::members::{self, MobCard, card_of};
 use super::mob_copies::MobCopies;
+use super::mob_reaction::MobHit;
 use super::mob_timeline::{MobPose, MobTrack, TreeEntry, TreePose};
 use super::{SimWorld, facet_entity};
 use crate::mobs::{Invulnerable, Mobs, MoveFragment};
@@ -87,9 +88,15 @@ impl MobTimelines {
         self.track(mob).play(fragment, length_ms);
     }
 
-    /// A player at `from` hit mob `mob` ([`MobTrack::hurt`]).
-    pub(super) fn hurt(&mut self, mob: u64, from: Position, limiter_count: u8, hit_stun: u32) {
-        self.track(mob).hurt(from, limiter_count, hit_stun);
+    /// The player hit `hit` landed on mob `mob` ([`MobTrack::hurt`]).
+    pub(super) fn hurt(&mut self, mob: u64, hit: MobHit) {
+        self.track(mob).hurt(hit);
+    }
+
+    /// The hit that the next card of `mob` answers.
+    #[cfg(test)]
+    pub(super) fn landed_hit(&self, mob: u64) -> Option<MobHit> {
+        self.0.get(&mob)?.track.landed_hit()
     }
 
     /// Whether mob `mob` started a reaction at or after `since_ms` ([`MobTrack::reeled_since`]).
@@ -207,6 +214,11 @@ impl SimWorld {
                 self.mobs.react(card.entity, now_ms, length_ms);
             }
             cards.insert(card.entity, card);
+        }
+        for (mob, shown) in &mut timelines.0 {
+            if let Some((from, metres)) = shown.track.push_step(server_time) {
+                self.mobs.knock_back(*mob, from, metres, &*self.mob_ground);
+            }
         }
         // A corpse leaves the skinned ones when its mob lives again or is gone.
         let mobs = &self.mobs;

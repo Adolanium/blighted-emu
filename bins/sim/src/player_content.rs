@@ -61,12 +61,14 @@ use nw_sim_core::{EquipLoad, Position};
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::camps::CampSlices;
 use nw_world::claim_plots::PlacedClaimPlot;
+use nw_world::cocoons::Cocoon;
 use nw_world::collision::QuestVolume;
 use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
+use nw_world::refresh_zones::RefreshZone;
 use nw_world::sign_boards::SignBoard;
 use nw_world::spawner_buckets::SpawnBuckets;
 use nw_world::stations::CraftingStation;
@@ -83,6 +85,7 @@ use nw_messages::{AlcState, AssetId, BundleMember, MemberState, VitalsState};
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::charting::ChartRules;
 use crate::invite_rules::InviteRules;
+use crate::mob_ai::SpawnAi;
 use crate::objectives::{
     KillTypes, ObjectiveTree, TaskBook, TaskRow, counted_game_events, quest_drop_sources, task_rows,
 };
@@ -1131,6 +1134,15 @@ impl LoreNotes {
     }
 }
 
+/// A spider cocoon of the sim's level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LevelCocoon {
+    /// The cocoon and the listed spawn of its mob.
+    pub cocoon: Cocoon,
+    /// The design overrides of its mob, resolved.
+    pub mob_ai: Option<SpawnAi>,
+}
+
 /// The player content of one content bundle and mob prefab table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerContent {
@@ -1220,6 +1232,8 @@ pub struct PlayerContent {
     pub spawn_looks: Arc<SpawnLooks>,
     /// The buff buckets of the sim level's spawns ([`crate::mobs::Mobs::set_spawn_buckets`]).
     pub spawn_buckets: Arc<SpawnBuckets>,
+    /// The refresh zones of the sim's level ([`crate::mobs::Mobs::set_refresh_zones`]).
+    pub refresh_zones: Arc<[RefreshZone]>,
     /// The buff buckets of the vitals rows and spawners.
     pub buff_buckets: BuffBuckets,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
@@ -1267,6 +1281,8 @@ pub struct PlayerContent {
     /// The start objects of the open world's encounters, in the town props table form; empty
     /// until the sim loads their file.
     pub encounter_objects: nw_content::town_props::TownProps,
+    /// The spider cocoons of the sim's level; empty until the sim loads the held spawners.
+    pub cocoons: Vec<LevelCocoon>,
     /// The dungeon entrances of the level that are network entities ([`entrance_entities`]);
     /// empty until the sim loads the entrance table.
     pub entrance_entities: Vec<EntranceEntity>,
@@ -2215,6 +2231,7 @@ impl PlayerContent {
             camp_slices: CampSlices::default(),
             spawn_looks: Arc::default(),
             spawn_buckets: Arc::default(),
+            refresh_zones: Arc::default(),
             buff_buckets: BuffBuckets::from_tables(tables),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
@@ -2234,6 +2251,7 @@ impl PlayerContent {
             slice_solids: SliceSolids::default(),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
+            cocoons: Vec::new(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
             level_door_frames: nw_world::door_frames::DoorFrames::default(),

@@ -54,7 +54,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_messages::{DAY_PHASE, DayCycle, FacetHeader, ServerMessage};
-use nw_world::records::{Position, VitalsSpawn, WorldFile};
+use nw_world::records::{VitalsSpawn, WorldFile};
 use nw_world::time_of_day::TimeOfDay;
 use sqlx::PgPool;
 
@@ -79,18 +79,23 @@ pub(super) fn phase_now(ids: &WorldIds, server_ms: u64) -> u32 {
 /// The time of day of the sim level's spawns, gatherable points and slices.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimedPlaces {
-    /// The spawns' times, by the bits of their position (a sim's spawn is a copy of its level
-    /// record, so the bits are the same).
-    spawns: HashMap<[u32; 3], TimeOfDay>,
+    /// The spawns' times, by [`spawn_key`].
+    spawns: HashMap<SpawnKey, TimeOfDay>,
     /// The gatherable points' times, by index in the level's list.
     gather_points: HashMap<usize, TimeOfDay>,
     /// The slices' times, by pak path (lower case, as the dungeon scripts name them).
     slices: HashMap<String, TimeOfDay>,
 }
 
-/// The key of a spawn's position.
-fn position_key(position: Position) -> [u32; 3] {
-    position.map(f32::to_bits)
+/// A spawn's vitals row and the bits of its position: a sim's spawn is a copy of its level
+/// record, so the bits are the same. One place may hold a day spawn and a night spawn of two rows
+/// (Observed: `Ghost_Charred_Named_01` and `Ghost_Frozen_Named_00` of
+/// `randomencounter_ghosts00_16bs_generic`).
+type SpawnKey = (u32, [u32; 3]);
+
+/// The key of `spawn`.
+fn spawn_key(spawn: &VitalsSpawn) -> SpawnKey {
+    (spawn.vitals_id, spawn.position.map(f32::to_bits))
 }
 
 /// Whether a time of day is in force in day phase `phase` (see the module text).
@@ -104,7 +109,7 @@ fn in_force(window: TimeOfDay, phase: u32) -> bool {
 
 /// Whether a thing with time of day `window` (none: always) exists in phase `phase`; `live`
 /// when it exists now, so that one whose time ends without `m_despawnOnTimeEnd` stays.
-fn holds(window: Option<&TimeOfDay>, phase: u32, live: bool) -> bool {
+pub(super) fn holds(window: Option<&TimeOfDay>, phase: u32, live: bool) -> bool {
     window.is_none_or(|window| in_force(*window, phase) || (live && !window.despawn_on_end))
 }
 
@@ -118,7 +123,7 @@ impl TimedPlaces {
                 .iter()
                 .filter_map(|timed| {
                     let spawn = level.vitals.get(usize::try_from(timed.index).ok()?)?;
-                    Some((position_key(spawn.position), timed.window))
+                    Some((spawn_key(spawn), timed.window))
                 })
                 .collect(),
             gather_points: points
@@ -136,7 +141,7 @@ impl TimedPlaces {
 
     /// Whether the mob of `spawn` exists in phase `phase` (`live`: it exists now).
     pub fn spawn_holds(&self, spawn: &VitalsSpawn, phase: u32, live: bool) -> bool {
-        holds(self.spawns.get(&position_key(spawn.position)), phase, live)
+        holds(self.spawns.get(&spawn_key(spawn)), phase, live)
     }
 
     /// Whether the gatherable point of index `point` takes a gather in phase `phase`.
@@ -609,6 +614,40 @@ pub(crate) mod tests {
             "without m_despawnOnTimeEnd it runs on"
         );
         assert!(places.slice_holds("slices/other.dynamicslice", NIGHT_PHASE, false));
+    }
+
+    /// The two ghosts of `randomencounter_ghosts00_16bs_generic`: one place, one ghost in turn (148
+    /// retail views).
+    #[test]
+    fn a_day_spawn_and_a_night_spawn_on_one_place_keep_their_own_times() {
+        const NIGHT_ROW: u32 = 7;
+        let by_day = test_spawn(MOB_A_X);
+        let by_night = VitalsSpawn {
+            vitals_id: NIGHT_ROW,
+            ..test_spawn(MOB_A_X)
+        };
+        let places = TimedPlaces::of(&WorldFile {
+            vitals: vec![by_day.clone(), by_night.clone()],
+            time_of_day: TimeOfDayPoints {
+                vitals: vec![
+                    TimedPoint {
+                        index: 0,
+                        window: DAY_STAYS,
+                    },
+                    TimedPoint {
+                        index: 1,
+                        window: NIGHT_ONLY,
+                    },
+                ],
+                ..TimeOfDayPoints::default()
+            },
+            ..WorldFile::default()
+        });
+
+        assert!(places.spawn_holds(&by_day, DAY_PHASE, false));
+        assert!(!places.spawn_holds(&by_night, DAY_PHASE, false));
+        assert!(!places.spawn_holds(&by_day, NIGHT_PHASE, false));
+        assert!(places.spawn_holds(&by_night, NIGHT_PHASE, false));
     }
 
     #[test]

@@ -166,7 +166,8 @@ pub struct CombatSettings {
     pub sleep_after_ms: u64,
     /// A player's melee reach in an attack request without a swing (`SimWorld::attack`).
     pub attack_reach_m: f32,
-    /// How long no player is near its camp before a normal dead mob comes back.
+    /// How long no player is near its camp before a dead mob comes back that has no time from
+    /// its refresh zone or its spawner.
     pub mob_respawn_ms: u64,
     /// Whether a dead world mob comes back after its respawn time: `true` from the config, set
     /// to `false` for an expedition's instance sim at its start
@@ -405,6 +406,7 @@ pub mod test_support {
             power_level: 0,
             hit_stun: 0,
             creature_hit_stun: 0,
+            creature: nw_content::combat::CreatureHit::default(),
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,
@@ -446,6 +448,7 @@ pub mod test_support {
                 power_level: 0,
                 hit_stun: 0,
                 creature_hit_stun: 0,
+                creature: nw_content::combat::CreatureHit::default(),
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,

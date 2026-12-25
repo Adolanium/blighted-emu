@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! the mobs that the spawner entities of slices name, and what their spawners give the vitals
-//! spawns on their places: the level of the area ([`AreaLevels`]) and the respawn times
+//! spawns on their places: the level of the area ([`AreaLevels`]), the respawn times and what the
+//! refresh zones do to them ([`crate::refresh_zones`])
 
 use std::collections::HashMap;
 
-use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::objectstream::{Element, lowercase_crc32};
 
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
 use crate::area_levels::AreaLevels;
-use crate::level_script::{SliceScript, Transform};
+use crate::level_script::{ScriptEntity, SliceScript, SpawnerKind, Transform};
 use crate::records::{Position, SpawnerRespawn, VitalsSpawn};
+use crate::refresh_zones::{ZoneUse, zone_uses};
 
 /// a mob that a spawner entity names, at a place in its slice or in the world
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpawnerMob<P> {
     /// its vitals row
     pub row: u32,
@@ -31,13 +33,21 @@ impl<P> SpawnerMob<P> {
             row: self.row,
             at,
             takes_area_level: self.takes_area_level,
-            respawn: self.respawn,
+            respawn: self.respawn.clone(),
         }
     }
 }
 
-/// the mobs that the spawner entities of `script` name
-pub fn spawner_mobs(script: &SliceScript) -> Vec<SpawnerMob<Transform>> {
+/// the mobs that the spawner entities of `script`, the slice whose root is `root`, name
+pub fn spawner_mobs(script: &SliceScript, root: &Element) -> Vec<SpawnerMob<Transform>> {
+    if !script
+        .entities
+        .iter()
+        .any(|entity| entity.variant.is_some())
+    {
+        return Vec::new();
+    }
+    let zone_uses = zone_uses(root);
     script
         .entities
         .iter()
@@ -47,13 +57,31 @@ pub fn spawner_mobs(script: &SliceScript) -> Vec<SpawnerMob<Transform>> {
                 row: lowercase_crc32(&variant.vitals_id),
                 at: script.placement_of(entity.id),
                 takes_area_level: variant.takes_area_level,
-                respawn: entity.rules.map(|rules| SpawnerRespawn {
-                    kind: rules.kind,
-                    range_s: rules.respawn_s,
-                }),
+                respawn: respawn_of(entity, &zone_uses),
             })
         })
         .collect()
+}
+
+/// the respawn times of the spawner of `entity`, one of a slice whose spawners the zones use as
+/// `zone_uses` says ([`zone_uses`]); its zones are not known before it has a place in the world.
+/// `None` for a point spawner that no zone uses and that does not spawn after a death
+/// (`m_respawnAfterDeath`): its cooldown is no comeback time. retail: the bomber of
+/// `cage_go_smash_ai`, 15 s, was still dead after 130.5 s
+pub fn respawn_of(
+    entity: &ScriptEntity,
+    zone_uses: &HashMap<u64, ZoneUse>,
+) -> Option<SpawnerRespawn> {
+    let rules = entity.rules?;
+    let zone_use = zone_uses.get(&entity.id).copied().unwrap_or_default();
+    let comes_back =
+        rules.kind == SpawnerKind::Area || rules.respawn_after_death || zone_use != ZoneUse::None;
+    comes_back.then(|| SpawnerRespawn {
+        kind: rules.kind,
+        range_s: rules.respawn_s,
+        zone_use,
+        zones: Vec::new(),
+    })
 }
 
 /// gives each spawn of `vitals` what the spawner of a mob of `mobs` of its row on its place says:
@@ -87,15 +115,16 @@ pub fn set_spawner_rules(
         }
         spawn.respawn = on_spawn
             .iter()
-            .filter_map(|mob| mob.respawn)
-            .max_by(|a, b| a.range_s[1].total_cmp(&b.range_s[1]));
+            .filter_map(|mob| mob.respawn.as_ref())
+            .max_by(|a, b| a.range_s[1].total_cmp(&b.range_s[1]))
+            .cloned();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level_script::{ScriptEntity, SpawnerKind, SpawnerRules, VitalsVariant};
+    use crate::level_script::{SpawnerRules, VitalsVariant};
 
     const ROW: u32 = 7;
     const OTHER_ROW: u32 = 8;
@@ -106,10 +135,14 @@ mod tests {
     const LONG: SpawnerRespawn = SpawnerRespawn {
         kind: SpawnerKind::Point,
         range_s: [15.0, 360.0],
+        zone_use: ZoneUse::None,
+        zones: Vec::new(),
     };
     const SHORT: SpawnerRespawn = SpawnerRespawn {
         kind: SpawnerKind::Area,
         range_s: [9.0, 9.0],
+        zone_use: ZoneUse::None,
+        zones: Vec::new(),
     };
 
     fn spawn(row: u32, position: Position) -> VitalsSpawn {
@@ -186,7 +219,7 @@ mod tests {
         };
 
         assert_eq!(
-            spawner_mobs(&script),
+            spawner_mobs(&script, &Element::default()),
             [SpawnerMob {
                 row: lowercase_crc32(COYOTE),
                 at: Transform::default(),
@@ -194,5 +227,29 @@ mod tests {
                 respawn: Some(LONG),
             }]
         );
+    }
+
+    #[test]
+    fn a_point_spawner_that_does_not_spawn_after_a_death_has_no_comeback_time() {
+        const ID: u64 = 1;
+        let times = |kind, respawn_after_death, zone_use| {
+            let entity = ScriptEntity {
+                id: ID,
+                rules: Some(SpawnerRules {
+                    kind,
+                    live_count: 0,
+                    respawn_s: [15.0, 15.0],
+                    spawn_on_enable: true,
+                    respawn_after_death,
+                    maintain_population: false,
+                }),
+                ..ScriptEntity::default()
+            };
+            respawn_of(&entity, &HashMap::from([(ID, zone_use)]))
+        };
+        assert_eq!(times(SpawnerKind::Point, false, ZoneUse::None), None);
+        assert!(times(SpawnerKind::Point, true, ZoneUse::None).is_some());
+        assert!(times(SpawnerKind::Point, false, ZoneUse::Refresh).is_some());
+        assert!(times(SpawnerKind::Area, false, ZoneUse::None).is_some());
     }
 }

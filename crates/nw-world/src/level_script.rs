@@ -50,6 +50,7 @@ use crate::collision::Geometry;
 use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
+use crate::time_of_day::{TIME_OF_DAY_CONSTRAINT, TimeOfDay};
 use crate::travel_slices::descendants;
 
 /// The component that runs a Slayer script on its entity (its replicated state is
@@ -332,6 +333,31 @@ pub const SCHEDULE_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
 /// The schedule id text field of [`SCHEDULE_CONSTRAINT_TYPE`] (name Unknown, CRC `0dff3914`).
 /// Observed: `Admiral2` beside the `m_scheduleId` value `af6ea229`, the CRC of `admiral2`.
 pub const SCHEDULE_TEXT_NAME: u32 = 0x0dff_3914;
+/// `{98A78FE6-9579-44D9-8360-7B4AB41DD21E}` `Javelin::Spawner::LuckConstraintComponent`: its
+/// spawner spawns with a chance of `m_successProbability` percent. Observed (slices, build
+/// 25810808): the ten coyote spawners of `randomencounter_jackal01_16bs_generic` hold 10, 10, 30,
+/// 10, 10, 65, 10, 100, 10 and 15. Observed (retail captures, 61 views of it): 2.70 coyotes stood
+/// in the mean, the one of 100 in 59 views, the one of 65 in 40 and the one of 30 in 16.
+pub const LUCK_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
+    0x98, 0xa7, 0x8f, 0xe6, 0x95, 0x79, 0x44, 0xd9, 0x83, 0x60, 0x7b, 0x4a, 0xb4, 0x1d, 0xd2, 0x1e,
+];
+/// `m_successProbability` of [`LUCK_CONSTRAINT_TYPE`], percent (its class's default is 100).
+const SUCCESS_PROBABILITY_NAME: u32 = 0x92d6_2c46;
+/// `{A1FB6D1A-345B-4E55-B2C8-0972B4DF2F40}` `PointLocationComponentServerFacet`: a location of an
+/// area spawner. Observed (slices, build 25810808): the locations of one spawner have one
+/// `m_probability` (0.25 for Weaver's Fen's six, 0.2 for the five of a First Light hunt). Observed
+/// (retail captures): an encounter stood at each of 11 visits to the six, so it is the share of a
+/// location in the pick, not a chance that nothing comes.
+pub const POINT_LOCATION_TYPE: [u8; UUID_SIZE] = [
+    0xa1, 0xfb, 0x6d, 0x1a, 0x34, 0x5b, 0x4e, 0x55, 0xb2, 0xc8, 0x09, 0x72, 0xb4, 0xdf, 0x2f, 0x40,
+];
+/// `{0F540F27-68E2-4EEB-B560-2D94E3A2C27D}` `DetectionVolumeConstraintComponentServerFacet`: its
+/// spawner spawns there only while `m_minTrackedAgents` players (1 in every slice) are in the
+/// entity's detection volume, and with `m_despawnOnEmpty` the spawn goes `m_despawnOnEmptyDelay`
+/// seconds after the last one left (Observed: 60 in Weaver's Fen, 10 in First Light).
+pub const PLAYERS_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
+    0x0f, 0x54, 0x0f, 0x27, 0x68, 0xe2, 0x4e, 0xeb, 0xb5, 0x60, 0x2d, 0x94, 0xe3, 0xa2, 0xc2, 0x7d,
+];
 /// `{1ADB6EF8-E043-FE2E-2351-E6E288346391}` `Javelin::PrefabSpawnRandomizer` (type name
 /// `FUN_143bf2190`, field list `FUN_143bf01e0`: `m_minSpawnCount`, `m_maxSpawnCount`,
 /// `m_normalSpawnTime`, `m_belowMinSpawnTime`, `m_spawnOnStartup`): it triggers some of the
@@ -618,6 +644,9 @@ pub struct VitalsVariant {
     pub level: u32,
     /// `m_useTerritoryLevelOverride`: the level of the mob's area counts, not its own
     pub takes_area_level: bool,
+    /// `m_useTerritoryPostfixOverride`: the postfix of the mob's area ends its category
+    /// ([`crate::area_levels::AreaPostfixes`]).
+    pub takes_area_postfix: bool,
     /// The buff buckets its spawner gives its mob; `None` for a spawner without some.
     pub buckets: Option<SpawnerBuckets>,
 }
@@ -1037,6 +1066,16 @@ pub struct ScriptEntity {
     /// The [`SCHEDULE_CONSTRAINT_TYPE`] element inside one of its components; `None` without
     /// one.
     pub schedule: Option<ScheduleConstraint>,
+    /// The chance, percent, that its spawner spawns ([`LUCK_CONSTRAINT_TYPE`]); `None` without
+    /// the constraint.
+    pub luck_percent: Option<f32>,
+    /// The day phases its spawner spawns in ([`TIME_OF_DAY_CONSTRAINT`]); `None` for always.
+    pub time_of_day: Option<TimeOfDay>,
+    /// Its share as a location of an area spawner ([`POINT_LOCATION_TYPE`]).
+    pub location_share: Option<f32>,
+    /// The seconds a spawn at it stays without a player in its detection volume
+    /// ([`PLAYERS_CONSTRAINT_TYPE`]); `None` when it stays for good.
+    pub empty_despawn_s: Option<u32>,
     /// The box its [`GAME_RIGID_BODY_TYPE`] of filter [`DAMAGEABLE_STRUCTURE_FILTER`] takes hits
     /// on; `None` without one.
     pub damage_box: Option<DamageBox>,
@@ -1501,6 +1540,7 @@ struct Names {
     category_row: u32,
     vitals_level: u32,
     territory_level: u32,
+    territory_postfix: u32,
     auto_activate: u32,
     auto_activate_delay: u32,
     grace_period: u32,
@@ -1563,6 +1603,9 @@ struct Names {
     rigid_configuration: u32,
     collision_shape: u32,
     collision_filter: u32,
+    location_share: u32,
+    despawn_on_empty: u32,
+    despawn_on_empty_delay: u32,
     script_name: u32,
     behavior_trees: u32,
     script_to_client: u32,
@@ -1600,6 +1643,7 @@ impl Names {
             category_row: lowercase_crc32("m_vitalsCategoryTableRowId"),
             vitals_level: lowercase_crc32("m_vitalsLevel"),
             territory_level: lowercase_crc32("m_useTerritoryLevelOverride"),
+            territory_postfix: lowercase_crc32("m_useTerritoryPostfixOverride"),
             auto_activate: lowercase_crc32("m_autoActivate"),
             auto_activate_delay: lowercase_crc32("m_autoActivateDelayMS"),
             grace_period: lowercase_crc32("m_gracePeriod"),
@@ -1662,6 +1706,9 @@ impl Names {
             rigid_configuration: lowercase_crc32("m_configuration"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             collision_filter: lowercase_crc32("m_strFilter"),
+            location_share: lowercase_crc32("m_probability"),
+            despawn_on_empty: lowercase_crc32("m_despawnOnEmpty"),
+            despawn_on_empty_delay: lowercase_crc32("m_despawnOnEmptyDelay"),
             script_name: lowercase_crc32("m_scriptName"),
             behavior_trees: lowercase_crc32("m_behaviorTreeAssets"),
             script_to_client: lowercase_crc32("m_replicateToClient"),
@@ -2480,6 +2527,24 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         {
             read.schedule = schedule_constraint(constraint, names)?;
         }
+        if let Some(constraint) = typed_descendant(component, LUCK_CONSTRAINT_TYPE) {
+            read.luck_percent = find(constraint, SUCCESS_PROBABILITY_NAME, FIELD_DEPTH)
+                .map(Element::as_f32)
+                .transpose()?;
+        }
+        if let Some(location) = typed_descendant(component, POINT_LOCATION_TYPE) {
+            read.location_share = find(location, names.location_share, FIELD_DEPTH)
+                .map(Element::as_f32)
+                .transpose()?;
+        }
+        if let Some(constraint) = typed_descendant(component, PLAYERS_CONSTRAINT_TYPE)
+            && flag(constraint, names.despawn_on_empty)?
+        {
+            read.empty_despawn_s = Some(number(constraint, names.despawn_on_empty_delay)?);
+        }
+        if let Some(constraint) = typed_descendant(component, TIME_OF_DAY_CONSTRAINT) {
+            read.time_of_day = Some(TimeOfDay::of(constraint));
+        }
         read.replicated.extend(replicated(component, names)?);
         if let Some(data) = component.child(BOSS_PHASE_DATA_NAME) {
             read.boss_phases = boss_phases(data)?;
@@ -2534,6 +2599,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     category_id: text(component, names.category_row, FIELD_DEPTH)?,
                     level: number(component, names.vitals_level)?,
                     takes_area_level: flag(component, names.territory_level)?,
+                    takes_area_postfix: flag(component, names.territory_postfix)?,
                     buckets: None,
                 });
             }
@@ -3639,6 +3705,112 @@ pub(crate) mod tests {
         );
     }
 
+    /// The luck of a coyote spawner of `randomencounter_jackal01_16bs_generic` and the night of
+    /// the frozen ghost's of `randomencounter_ghosts00_16bs_generic`.
+    #[test]
+    fn a_spawner_entity_keeps_its_luck_and_its_time_of_day() {
+        const LUCK_PERCENT: f32 = 65.0;
+        let luck = typed(
+            named(
+                "element",
+                vec![named(
+                    "m_serverFacetPtr",
+                    vec![value("m_successProbability", &LUCK_PERCENT.to_be_bytes())],
+                )],
+            ),
+            LUCK_CONSTRAINT_TYPE,
+        );
+        let night = typed(
+            named(
+                "element",
+                vec![value("m_night", &[1]), value("m_despawnOnTimeEnd", &[1])],
+            ),
+            TIME_OF_DAY_CONSTRAINT,
+        );
+        let slice = named(
+            "root",
+            vec![named(
+                "Components",
+                vec![named(
+                    "element",
+                    vec![named(
+                        "Entities",
+                        vec![
+                            entity(1, "PointSpawner_1wp_Stand_Jackal", vec![luck]),
+                            entity(2, "PointSpawner_1wp_Stand_Ghost", vec![night]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+
+        let script = slice_script(&slice).expect("script");
+
+        assert_eq!(script.entities[0].luck_percent, Some(LUCK_PERCENT));
+        assert_eq!(script.entities[0].time_of_day, None);
+        assert_eq!(script.entities[1].luck_percent, None);
+        assert_eq!(
+            script.entities[1].time_of_day,
+            Some(TimeOfDay {
+                night: true,
+                despawn_on_end: true,
+                ..TimeOfDay::default()
+            })
+        );
+    }
+
+    /// The location `sp01` of the Weaver's Fen group
+    /// (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen_3526710220`): share 0.25, empty after
+    /// 60 s.
+    #[test]
+    fn a_location_keeps_its_share_and_how_long_a_spawn_stays_without_a_player() {
+        const SHARE: f32 = 0.25;
+        const EMPTY_S: u32 = 60;
+        let facet = |type_id, children| {
+            named(
+                "element",
+                vec![typed(named("m_serverFacetPtr", children), type_id)],
+            )
+        };
+        let players = |despawns: u8| {
+            facet(
+                PLAYERS_CONSTRAINT_TYPE,
+                vec![
+                    value("m_minTrackedAgents", &1_u32.to_be_bytes()),
+                    value("m_despawnOnEmpty", &[despawns]),
+                    value("m_despawnOnEmptyDelay", &EMPTY_S.to_be_bytes()),
+                ],
+            )
+        };
+        let share = facet(
+            POINT_LOCATION_TYPE,
+            vec![value("m_probability", &SHARE.to_be_bytes())],
+        );
+        let slice = named(
+            "root",
+            vec![named(
+                "Components",
+                vec![named(
+                    "element",
+                    vec![named(
+                        "Entities",
+                        vec![
+                            entity(1, "sp01", vec![share, players(1)]),
+                            entity(2, "sp02", vec![players(0)]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+
+        let script = slice_script(&slice).expect("script");
+
+        assert_eq!(script.entities[0].location_share, Some(SHARE));
+        assert_eq!(script.entities[0].empty_despawn_s, Some(EMPTY_S));
+        assert_eq!(script.entities[1].location_share, None);
+        assert_eq!(script.entities[1].empty_despawn_s, None);
+    }
+
     /// An area spawner component (`catacombs_extraction_sustainwave`) is a spawner: its alias,
     /// its area rules and the entities of its `m_locations` under its base class.
     #[test]
@@ -4072,6 +4244,7 @@ pub(crate) mod tests {
                         value("m_vitalsCategoryTableRowId", VITALS.as_bytes()),
                         value("m_vitalsLevel", &0_u32.to_be_bytes()),
                         value("m_useTerritoryLevelOverride", &[1]),
+                        value("m_useTerritoryPostfixOverride", &[1]),
                     ],
                 )],
             ),
@@ -4100,6 +4273,7 @@ pub(crate) mod tests {
                 category_id: VITALS.to_owned(),
                 level: 0,
                 takes_area_level: true,
+                takes_area_postfix: true,
                 buckets: Some(SpawnerBuckets {
                     ids: vec!["TestBuffs".to_owned()],
                     replaces_own: true,

@@ -104,7 +104,7 @@
               "proof": "tests"
             },
             {
-              "check": "The objects of world events (explosive barrels, altars, rubble piles) are solid for a player, with the body of the game's own slice, from their card until they break, and again when they come back (2026-12-25, tests). Before, the client stood on a barrel that our server did not have, and pulled the player back. Not done: an object whose timeline moves its body (the holdout's moving door, the gates and bridges of some instances) has no body from this yet.",
+              "check": "The objects of world events (explosive barrels, altars, rubble piles) are solid for a player, with the body of the game's own slice, from their card until they break, and again when they come back (2026-12-25, tests). Before, the client stood on a barrel that our server did not have, and pulled the player back. The pillars of the Cutlass Keys raid, the platform of the Dracula trial and the monolith of the Shattered Mountain expedition are solid too. Not done: the gates and bridges of some instances, whose timeline moves their body, have no body from this yet.",
               "proof": "tests"
             },
             {
@@ -3633,7 +3633,7 @@
               "proof": "tests"
             },
             {
-              "check": "One scene per random encounter spawner (2026-12-12, tests): 212 open world random encounter spawners stood the mobs of all their listed scenes at once, 20 to 69 mobs, where retail showed 0 to 6. The sim now keeps one scene per spawner, picked by weight (the same pick in every sim of one day), and adds the scenes the level file does not list, so every scene can come up. Needs the new table: `content-tool random-encounters`.",
+              "check": "One scene per random encounter spawner (2026-12-12, tests): 212 open world random encounter spawners stood the mobs of all their listed scenes at once, 20 to 69 mobs, where retail showed 0 to 6. The sim now keeps one scene per spawner, picked by weight (the same pick in every sim of one day), and adds the scenes the level file does not list, so every scene can come up. Each mob of a scene now stands by the luck and the time of day of its own spawner (2026-12-25, tests): a coyote scene has 1 to 5 coyotes (retail 2.88 in the mean, the game data 2.70), and a ghost place has one ghost by day and another by night. Needs the new table: `content-tool random-encounters`.",
               "proof": "tests"
             },
             {
@@ -3657,7 +3657,7 @@
               "proof": "tests"
             },
             {
-              "check": "No pile on the Darkness hunt and Hunt the Hunter masters of Elysian Wilds (2026-12-19, tests): the level lists 133 mobs on the places of 17 of these 30 masters (9 named hunt mobs, or dragons, beetles, a rat and a rabbit), which the random encounter file does not hold, so they stood piled (live: 9 beetles on one point at 9736 1278). The sim now holds back every spawn on a random encounter master's place: retail showed no mob on two Darkness hunt master places. Open: the hunts themselves (retail shows the named hunt mobs with their minions 38 to 348 m from the nearest master; how the stages run is Unknown), and the one prey mob retail stands on a Hunt the Hunter master place (one beetle seen at 9245 1723; which mob is picked is Unknown).",
+              "check": "No pile on the Darkness hunt and Hunt the Hunter masters of Elysian Wilds (2026-12-19, tests): the level lists 133 mobs on the places of 17 of these 30 masters (9 named hunt mobs, or dragons, beetles, a rat and a rabbit), which the random encounter file does not hold, so they stood piled (live: 9 beetles on one point at 9736 1278). The sim now holds back every spawn on a random encounter master's place: retail showed no mob on two Darkness hunt master places. The hunts themselves now start when a player comes near, at one of the places of their group (2026-12-25, tests).",
               "proof": "tests"
             },
             {
@@ -3703,6 +3703,18 @@
             {
               "check": "Not known: the level, health and number of the spawns that no retail recording shows. The recordings cover about one spawn in six. The damage of about two thirds of the mob kinds has too few recorded hits to judge.",
               "proof": "none"
+            },
+            {
+              "check": "Groups that wait for a player (2026-12-25, tests): the hunts of the Elysian Wilds, the groups of Weaver's Fen, the loot goblins, the season turkeys, the yeti of Great Cleave and Stinky stand only when a player comes near, at one of the places of their group, as in the retail captures (11 of 11 visits in Weaver's Fen). Before, 40 of these mobs stood all day at one wrong place. Not done: the mimics of First Light (a statue or plant that becomes a beast when a player gathers it).",
+              "proof": "tests"
+            },
+            {
+              "check": "Spider cocoons (2026-12-25, tests): a cocoon stands with 94 health; when it breaks, its rat, wolf or loot box comes out at its place, and the cocoon comes back after 60 s, as in 22 retail breaks. Before, 178 cocoons stood as mobs with 947 health, with the animal beside them. Not known: how long the gather of the box takes on retail.",
+              "proof": "tests"
+            },
+            {
+              "check": "Event objects that go or open (2026-12-25, tests): the second door of the holdout opens after 71.3 s (the first retail player came through at 71.4 s; ours never opened), and the powder keg of the pirates explodes at 8.15 s and goes at 13.15 s (from the game data, no capture). Not done: the keg's explosion hurts nobody, because no capture shows whom it hits.",
+              "proof": "tests"
             }
           ]
         },
@@ -4005,6 +4017,18 @@
             {
               "check": "A mob that leaps or lunges in an attack stops at the player's body (2026-12-24, tests only). Before, the leap put the mob on top of the player, and the game then pushed the player out while the server kept the player where they were. Attacks that go through a player on retail, such as a scarab's charge, still do.",
               "proof": "tests"
+            },
+            {
+              "check": "Which hits make a mob reel, and how far they push it (2026-12-25, tests): the game's own reaction lists and damage table decide by the attack kind, its power level, the creature's class and the count of hits in a row. Of 12,729 retail hits in the replay the rule is right in 11,839; the rule of before in 8,095. Bosses do not reel (43 of 43 hits; before 11), dungeon and elite mobs reel from abilities only, and a reeling mob is pushed back as on retail (before: not at all). Not known: the cause of about 250 hits where the new rule is wrong and the old one was right.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob runs at the speed that its own tree node sets, and at the speed of its movement config when the node sets none (2026-12-25, tests): the blight fiend runs about one fifth slower, and dashes and charges are as fast as in the retail captures (33 of 44 changed groups fit better, none worse). Not known: the escape speed of the Terra Jinn, which no capture shows.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's hit with more than one damage type (2026-12-25, tests): each part has its own armor share, and an effect that the mob holds adds its part (989 retail hits: 921 had wrong parts before, 2 now). A mob with the 25 % damage buff hits a quarter harder (217 retail hits: 5 right before, 184 now). Ward gems take their share off their own damage type. Not known: the size of a physical ward gem on retail.",
+              "proof": "tests"
             }
           ]
         },
@@ -4202,7 +4226,7 @@
               "proof": "tests"
             },
             {
-              "check": "A player's normal shot with a bow, a musket or a blunderbuss takes the factor 1.2 of the game's default ammo, as the retail captures show (2026-12-25, tests). An ability of the weapon does not: 14 hits of the explosive arrow show it. Thrown weapons and magic have no ammo factor. Not known: the same factor on a shot at another player.",
+              "check": "A player's normal shot with a bow, a musket or a blunderbuss takes the factor 1.2 of the game's default ammo, as the retail captures show (2026-12-25, tests). Rapid Shot (74 of 75 retail hits), Power Shot, Powder Burn and Stopping Power take it too; the explosive arrow does not (14 of 14). Thrown weapons and magic have no ammo factor. Not known: the blunderbuss abilities, the loss of damage over distance, and the same factor on a shot at another player.",
               "proof": "tests"
             },
             {
@@ -4218,7 +4242,7 @@
               "proof": "none"
             },
             {
-              "check": "A dead mob comes back by a rule read from the retail captures (2026-12-25, tests): the mobs of an area spawner (nest rats, scorpion swarms) after their spawner's own time, named mobs after 90 s, elites after 360 s, every other mob when no player was near its camp for 120 s, and at the latest 300 s after its death. Of 422 returns in the captures 206 fit within 2 s; the one fixed time of before fits 13. Not known: why some named mobs stay dead longer than 90 s, and what other players near a camp did to a return in a capture.",
+              "check": "A dead mob comes back by the game's own refresh zones (2026-12-25, tests): the level places about 1,550 zones, each with its own times. A mob in a zone comes back when no player was in the zone for its time (most often 120 s), and at the latest after the zone's full time (most often 300 s). A mob outside all zones takes the time of its own spawner (most often 360 s), and a nest mob the time of its nest. In four zone kinds that no capture shows well the rule of before stays. Of 421 returns in the retail captures the rule gives 316 within 2 s and is too early in 14; the rule of before gives 163 and is too early in 50. Not known: whether the retail server uses the zones in just this way, the times in those four zone kinds, and what other players near a camp did to a return in a capture.",
               "proof": "tests"
             },
             {
@@ -7980,5 +8004,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-25",
-  "lastCommit": "f1042a76"
+  "lastCommit": "7ce5cbfa"
 }

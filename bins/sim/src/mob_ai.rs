@@ -944,65 +944,71 @@ pub struct SpawnAi {
 /// radius is the sim's, the wander pause and the attack bands are node literals (the boar's
 /// `LimitFidgetAndWander` 2-7 s, its 3 m and 7 m bands). They are left out with a warning.
 pub fn resolve_ai(world: &WorldFile, ai: &MobAi) -> Arc<[Option<SpawnAi>]> {
-    let names = &ai.names;
     world
         .vitals_ai
         .iter()
-        .map(|spawn| {
-            if spawn.profile.is_none() && spawn.path.is_none() {
-                return None;
-            }
-            let id = spawn.profile.as_deref().unwrap_or_default();
-            let profile = spawn
-                .profile
-                .as_ref()
-                .and_then(|id| world.ai_profiles.get(id))
-                .cloned()
-                .unwrap_or_default();
-            warn_unmapped(id, &profile);
-            let route = spawn
-                .path
-                .as_ref()
-                .and_then(|id| world.paths.get(id))
-                .map(|path| Arc::new(route_of(path, ai)));
-            let mut facts = Vec::new();
-            let mut set = |key: Option<KeyId>, value: Value| {
-                if let Some(key) = key {
-                    facts.push((key, value));
-                }
-            };
-            match profile.behaviour {
-                AiBehaviour::Wander | AiBehaviour::Patrol => {}
-                AiBehaviour::Guard => set(names.enable_wander, Value::Bool(false)),
-                AiBehaviour::Idle => {
-                    set(names.enable_wander, Value::Bool(false));
-                    set(names.is_passive, Value::Bool(true));
-                }
-            }
-            if let Some(leash) = profile.leash_radius_m {
-                set(names.ambient_leash, Value::Float(leash));
-                set(names.combat_leash, Value::Float(leash));
-            }
-            if let Some(wander) = profile.wander_radius_m {
-                set(names.wander_max, Value::Float(wander));
-            }
-            Some(SpawnAi {
-                facts,
-                // A cooldown of seconds.
-                #[allow(clippy::cast_precision_loss, reason = "a cooldown of seconds")]
-                attack_cooldown_s: profile
-                    .attack_interval_ms
-                    .map(|ms| ms as f64 / MS_PER_S_F64),
-                run_speed_mps: profile.speed_mps,
-                sight_m: profile.sight_m,
-                route: route.filter(|_| {
-                    matches!(profile.behaviour, AiBehaviour::Patrol | AiBehaviour::Wander)
-                }),
-                respawn_ms: profile.respawn_ms,
-                guard_objective: None,
-            })
-        })
+        .map(|spawn| resolve_spawn_ai(world, spawn, ai))
         .collect()
+}
+
+/// The overrides of one spawn of `world` with the design AI `spawn` ([`resolve_ai`]).
+pub fn resolve_spawn_ai(
+    world: &WorldFile,
+    spawn: &nw_world::records::SpawnAi,
+    ai: &MobAi,
+) -> Option<SpawnAi> {
+    let names = &ai.names;
+    if spawn.profile.is_none() && spawn.path.is_none() {
+        return None;
+    }
+    let id = spawn.profile.as_deref().unwrap_or_default();
+    let profile = spawn
+        .profile
+        .as_ref()
+        .and_then(|id| world.ai_profiles.get(id))
+        .cloned()
+        .unwrap_or_default();
+    warn_unmapped(id, &profile);
+    let route = spawn
+        .path
+        .as_ref()
+        .and_then(|id| world.paths.get(id))
+        .map(|path| Arc::new(route_of(path, ai)));
+    let mut facts = Vec::new();
+    let mut set = |key: Option<KeyId>, value: Value| {
+        if let Some(key) = key {
+            facts.push((key, value));
+        }
+    };
+    match profile.behaviour {
+        AiBehaviour::Wander | AiBehaviour::Patrol => {}
+        AiBehaviour::Guard => set(names.enable_wander, Value::Bool(false)),
+        AiBehaviour::Idle => {
+            set(names.enable_wander, Value::Bool(false));
+            set(names.is_passive, Value::Bool(true));
+        }
+    }
+    if let Some(leash) = profile.leash_radius_m {
+        set(names.ambient_leash, Value::Float(leash));
+        set(names.combat_leash, Value::Float(leash));
+    }
+    if let Some(wander) = profile.wander_radius_m {
+        set(names.wander_max, Value::Float(wander));
+    }
+    Some(SpawnAi {
+        facts,
+        // A cooldown of seconds.
+        #[allow(clippy::cast_precision_loss, reason = "a cooldown of seconds")]
+        attack_cooldown_s: profile
+            .attack_interval_ms
+            .map(|ms| ms as f64 / MS_PER_S_F64),
+        run_speed_mps: profile.speed_mps,
+        sight_m: profile.sight_m,
+        route: route
+            .filter(|_| matches!(profile.behaviour, AiBehaviour::Patrol | AiBehaviour::Wander)),
+        respawn_ms: profile.respawn_ms,
+        guard_objective: None,
+    })
 }
 
 fn warn_unmapped(id: &str, profile: &AiProfile) {
@@ -3682,6 +3688,18 @@ impl TreeMind {
         })
     }
 
+    /// It holds `AI_Enable_Stagger` at `now_ms` while it holds the effects `held`: no hit starts
+    /// a full-body reaction on it, also not the one that staggers it or a later one during the
+    /// stagger (Observed: 173 of 174 retail hits that started `Reaction_Staggered` started no
+    /// `Reaction`; 63 of 67 later ones did not).
+    pub fn holds_stagger(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
+        self.with_cage(ai, now_ms, held, |mob| {
+            ai.names
+                .enable_stagger
+                .is_some_and(|effect| (mob.has_effect)(effect))
+        })
+    }
+
     /// An unblocked hit of stagger `stagger` from `from` (the attacker's position, when known)
     /// lands on the mob at `at` at `now_ms` while it holds the effects `held`: with its grit
     /// on, its stamina loses [`MobGuard::grit_loss`] of it (Observed: 3,427 of 40,765 own
@@ -4552,6 +4570,11 @@ impl TreeMind {
     /// moved, and its reset started again for good (live 2026-12-10, 18 resets at one spot); the
     /// node's 0.2 m walks it in. Its speeds go by the held effects' `MoveSpeedMod`s
     /// ([`HeldEffects::speed_scale`]).
+    ///
+    /// A navigation node that sets its `MaxSpeed` runs at it, also under a config (Observed: of
+    /// the retail walks where the two differ, 460 go at the node's speed and 2 at the config's).
+    /// The blight fiend runs at its node's 4.5 m/s times its scale; the swamp fiend has the same
+    /// tree with the default on its run nodes and runs at its config's 5.5 m/s.
     fn steering(
         &self,
         ai: &MobAi,
@@ -4580,12 +4603,19 @@ impl TreeMind {
         let own_arrival_m = own.and_then(|(motion, _)| resolved(&motion.arrival_threshold));
         if let Some(config) = config {
             let run = Some(config.kind) == ai.names.run_config;
+            let max_speed_mps = match &ai.data().node(node).kind {
+                NodeKind::Navigation(nav) if nav.motion.sets_max_speed => {
+                    resolved(&nav.motion.max_speed)
+                }
+                _ => None,
+            }
+            .unwrap_or(config.max_speed);
             return Steering {
                 max_speed_mps: self
                     .state
                     .run_speed_mps
                     .filter(|_| run)
-                    .map_or(config.max_speed * speed_scale, |run_mps| {
+                    .map_or(max_speed_mps * speed_scale, |run_mps| {
                         run_mps * HeldEffects::speed_scale(view.held)
                     }),
                 min_speed_mps: config.min_speed * speed_scale,
@@ -8322,6 +8352,10 @@ mod tests {
         assert_eq!(mind.guard_stamina(), Some(0.0));
         assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         mind.step(&ai, &mut at, &around(staggered_ms + 1));
+        assert!(
+            mind.holds_stagger(&ai, staggered_ms + 1, None),
+            "no hit reels it"
+        );
         assert_eq!(
             mind.grit_hit(&ai, (at, None), staggered_ms + 1, HEAVY_STAGGER, None),
             None,
@@ -9099,6 +9133,72 @@ mod tests {
             goal.horizontal_distance(moved) < NODE_ARRIVAL_M,
             "the point goes with the target: {goal:?}"
         );
+    }
+
+    /// The speed at which a mob runs to its target under the config of
+    /// [`nw_ai::build::run_config`] (7 m/s), with `MaxSpeed` `node_mps` on its run node.
+    fn chase_speed_mps(node_mps: f32, sets_max_speed: bool) -> f32 {
+        const RUN_TASK: &str = "Move_Combat_CAGE_Task";
+        const STEP_MS: u64 = 33;
+        const FULL_SPEED_MS: u64 = 990;
+        const UNTIL_MS: u64 = 1_980;
+        const PLAYER_M: f32 = 40.0;
+        const SIGHT_M: f32 = 60.0;
+        let mut build = nw_ai::build::Build::default();
+        let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
+        let fight = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, run);
+        let stand = build.idle("Idle_Task");
+        let root = build.selector(&[fight, stand]);
+        let mut data = build.finish(root);
+        if let NodeKind::Navigation(nav) = &mut data.nodes[run as usize].kind {
+            nav.motion.max_speed = Param::literal(Value::Float(node_mps));
+            nav.motion.sets_max_speed = sets_max_speed;
+        }
+        let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+        let arch = &mut data.archetypes[0];
+        arch.nav_configs.push(nw_ai::build::run_config(kind));
+        arch.ambient_vision = Some(nw_ai::data::Vision {
+            angle_deg: 360.0,
+            distance_m: SIGHT_M,
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ground = FlatGround(GROUND_Z);
+        let seen = [Seen {
+            entity: 7,
+            position: east(PLAYER_M),
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let mut at_full_speed = START;
+        for now_ms in (0..=UNTIL_MS).step_by(STEP_MS as usize) {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ground));
+            if now_ms == FULL_SPEED_MS {
+                at_full_speed = at;
+            }
+        }
+        at.horizontal_distance(at_full_speed) / ((UNTIL_MS - FULL_SPEED_MS) as f32 / MS_PER_S)
+    }
+
+    /// Retail: the blight fiend's run node sets 4.5 m/s and the fiend runs at it (19 captures);
+    /// the swamp fiend's run nodes hold the default 5.0 and it runs at its config's speed. The
+    /// heavy sand elemental's node sets 5.0, the number of the default (11 captures).
+    #[test]
+    fn a_node_that_sets_its_speed_runs_at_it_and_not_at_the_configs() {
+        const CONFIG_MPS: f32 = 7.0;
+        const DEFAULT_MPS: f32 = 5.0;
+        const FIEND_MPS: f32 = 4.5;
+        const CLOSE_MPS: f32 = 0.05;
+        for (node_mps, sets_max_speed, expected) in [
+            (FIEND_MPS, true, FIEND_MPS),
+            (DEFAULT_MPS, true, DEFAULT_MPS),
+            (DEFAULT_MPS, false, CONFIG_MPS),
+        ] {
+            let speed_mps = chase_speed_mps(node_mps, sets_max_speed);
+            assert!(
+                (speed_mps - expected).abs() < CLOSE_MPS,
+                "{node_mps} set {sets_max_speed}: {speed_mps}"
+            );
+        }
     }
 
     /// The task of the test flight.

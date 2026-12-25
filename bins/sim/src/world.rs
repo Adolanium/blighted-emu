@@ -158,6 +158,7 @@ mod missions;
 mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
+mod mob_reaction;
 mod mob_shot;
 mod mob_timeline;
 mod mob_trail;
@@ -2015,6 +2016,7 @@ impl SimWorld {
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
         mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
+        mobs.set_refresh_zones(Arc::clone(&content.refresh_zones));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
@@ -3867,6 +3869,7 @@ impl SimWorld {
         self.tick_town_stations();
         self.tick_object_solids(now_ms);
         self.tick_seasonal_spawns(now_ms);
+        self.tick_cocoons(now_ms);
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));
         self.tick_queue();

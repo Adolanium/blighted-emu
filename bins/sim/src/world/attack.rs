@@ -57,7 +57,7 @@ use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, nearest_volume,
     placed_volumes, turn,
 };
-use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
+use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods, space_between};
 use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
@@ -486,15 +486,77 @@ struct ShrapnelBlast {
     config: u64,
 }
 
+/// The most affixes a mob's hit carries (retail's hits showed two: Thorpe's fire row under his
+/// corruption buff).
+const MAX_HIT_AFFIXES: usize = 4;
+
+/// The first [`MAX_HIT_AFFIXES`] of `affixes`, for a [`MobHitStyle`].
+fn hit_affixes(
+    affixes: impl IntoIterator<Item = AffixDamage>,
+) -> [Option<AffixDamage>; MAX_HIT_AFFIXES] {
+    let mut affixes = affixes.into_iter();
+    std::array::from_fn(|_| affixes.next())
+}
+
+/// The part of one damage type of a mob's hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HitPart {
+    /// The 3601 item tag: its damage type.
+    tag: u8,
+    /// Which armor takes it off.
+    category: DamageCategory,
+    /// The share of the row's hit it has before armor.
+    share: f64,
+}
+
+/// A part of a hit as it lands on a player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LandedPart {
+    /// The 3601 item tag.
+    tag: u8,
+    /// Its share of the hit that lands.
+    share: f64,
+    /// The share of it that the worn armor, the ward gems and the held effects let through
+    /// (Observed, retail 3601: the scales of two parts of one category differ by them).
+    kept: f64,
+}
+
+/// The shares of a hit that armor takes off, by damage category.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ArmorShares {
+    physical: f64,
+    elemental: f64,
+}
+
+impl ArmorShares {
+    /// No armor.
+    const NONE: Self = Self {
+        physical: NO_ARMOR_SHARE,
+        elemental: NO_ARMOR_SHARE,
+    };
+
+    /// The share against a hit of `category`; a hit of the `True` category takes no armor.
+    const fn against(&self, category: DamageCategory) -> f64 {
+        match category {
+            DamageCategory::True => NO_ARMOR_SHARE,
+            DamageCategory::Physical => self.physical,
+            DamageCategory::Elemental => self.elemental,
+        }
+    }
+}
+
 /// How a mob's hit on a player lands ([`SimWorld::mob_hit_style`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct MobHitStyle {
     /// The 3601 item tag: its row's damage type.
     tag: u8,
-    /// Its row's affix: the share of the hit of another type.
-    affix: Option<AffixDamage>,
+    /// The affixes that give it parts of other types: its row's, then those of the effects the
+    /// mob holds ([`SimWorld::held_affixes`]).
+    affixes: [Option<AffixDamage>; MAX_HIT_AFFIXES],
     /// The multiple of the pace's hit.
     damage_scale: f64,
+    /// Its ammo's factor, on the part of the row's own type only ([`MobHitStyle::parts`]).
+    ammo: f64,
     /// The stamina a block takes.
     block_stamina: f32,
     /// Its row, for the status effects it puts on the player ([`SimWorld::player_hit_effects_taken`]).
@@ -550,8 +612,9 @@ impl MobHitStyle {
     /// [`DEFAULT_BLOCK_STAMINA`] for a block.
     const PLAIN: Self = Self {
         tag: DEFAULT_HIT_TAG,
-        affix: None,
+        affixes: [None; MAX_HIT_AFFIXES],
         damage_scale: 1.0,
+        ammo: PLAIN_DAMAGE_FACTOR,
         block_stamina: DEFAULT_BLOCK_STAMINA,
         row: None,
         ranged: false,
@@ -571,12 +634,40 @@ impl MobHitStyle {
     pub(super) fn of_area(row: &AttackRow) -> Self {
         Self {
             tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
-            affix: row.affix,
+            affixes: hit_affixes(row.affix),
             damage_scale: row.coefficient,
             blockable: row.blockable,
             category: row.category,
             ..Self::PLAIN
         }
+    }
+
+    /// Its parts, its row's own type first. Each affix takes its share from what the affixes
+    /// before it left of the own part; an additive one adds its share of that and takes nothing.
+    /// The ammo's factor is on the own part only. Observed (retail 3601, amount over scale):
+    /// Thorpe's fire row under corruption 3:2:3, a legionnaire's additive tenth 10:1, a
+    /// musketeer's 0.4 row with 1.2 ammo under a half fire buff 0.24 and 0.2.
+    fn parts(&self) -> Vec<HitPart> {
+        let mut own = 1.0;
+        let mut parts = vec![HitPart {
+            tag: self.tag,
+            category: self.category,
+            share: own,
+        }];
+        for affix in self.affixes.iter().flatten() {
+            let share = own * affix.share;
+            if !affix.additive {
+                own -= share;
+            }
+            parts.push(HitPart {
+                tag: affix.damage_type,
+                category: affix.category,
+                share,
+            });
+        }
+        parts[0].share = own * self.ammo;
+        parts.retain(|part| part.share > 0.0);
+        parts
     }
 
     /// What a block does with the hit.
@@ -1123,8 +1214,9 @@ impl SimWorld {
         )]
         let style = MobHitStyle {
             tag,
-            affix: row.affix,
+            affixes: hit_affixes(row.affix),
             damage_scale: PLAIN_DAMAGE_FACTOR,
+            ammo: PLAIN_DAMAGE_FACTOR,
             block_stamina: (row.block_stamina(&weapon, stability) * mods.block_stamina_scale())
                 as f32,
             row: Some(row_key),
@@ -1611,16 +1703,8 @@ impl SimWorld {
                 .get::<Body>(entity)
                 .map(|body| body.motion.position())
             {
-                let creature_type = self
-                    .mobs
-                    .vitals_of(target)
-                    .and_then(|vitals| self.content.kill_rewards.creature_type(vitals));
-                self.mob_timelines.hurt(
-                    target,
-                    from,
-                    limiter_chain_count(creature_type),
-                    row.creature_hit_stun,
-                );
+                let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
+                self.mob_timelines.hurt(target, blow);
             }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
@@ -2708,9 +2792,14 @@ impl SimWorld {
         style: Option<&MobHitStyle>,
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        let kept = if self.player_by_number(target).is_some() {
-            let category = style.map_or(DamageCategory::Physical, |style| style.category);
-            1.0 - self.worn_armor_share(target, source, category)
+        let kept: f64 = if self.player_by_number(target).is_some() {
+            let armor = self.worn_armor_shares(target, source);
+            style
+                .unwrap_or(&MobHitStyle::PLAIN)
+                .parts()
+                .iter()
+                .map(|part| part.share * (1.0 - armor.against(part.category)))
+                .sum()
         } else {
             1.0
         };
@@ -2751,7 +2840,8 @@ impl SimWorld {
     }
 
     /// [`SimWorld::apply_hit`] of a mob hit of `style`: a player's 3601 carries its damage type
-    /// and its affix's part as a second item (else [`DEFAULT_HIT_TAG`]).
+    /// (else [`DEFAULT_HIT_TAG`]) and one item per affix part, each with the share its own armor
+    /// let through ([`SimWorld::landed_parts`]).
     fn apply_hit_with(
         &mut self,
         target: u64,
@@ -2807,14 +2897,11 @@ impl SimWorld {
         }
         let connection = player.connection.clone();
         let attacker_at = self.attacker_position(attacker);
-        let category = style.map_or(DamageCategory::Physical, |style| style.category);
-        let kept = 1.0 - self.worn_armor_share(target, attacker, category);
-        // A share of a hit: f32 holds it.
-        let scale = self.mobs.hit_scale(attacker, kept as f32);
-        // The player's status effects take their share of the hit (`Abs*`).
-        let tag = style.map_or(DEFAULT_HIT_TAG, |style| style.tag);
-        let amount = self.player_absorbs(entity, tag, amount);
-        let row = style.and_then(|style| style.row);
+        let style = style.unwrap_or(&MobHitStyle::PLAIN);
+        let (through, parts) = self.landed_parts(entity, target, attacker, style);
+        // A hit of a few thousand points.
+        let amount = (f64::from(amount) * through).round() as u32;
+        let row = style.row;
         let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
         let goes_down = self.goes_down(entity, attacker);
@@ -2861,17 +2948,20 @@ impl SimWorld {
         );
         self.outpost_rush_hit(target, attacker, amount);
         let total = amount_of(amount);
-        let affix = style.and_then(|style| style.affix);
-        // A share of a hit: f32 holds it.
-        let affix_share = affix.map_or(0.0, |affix| affix.share as f32);
+        let items = parts
+            .iter()
+            .map(|part| DamageItem {
+                tag: part.tag,
+                // Shares of a hit: f32 holds them.
+                amount: total * part.share as f32,
+                scale: self.mobs.hit_scale(attacker, part.kept as f32),
+            })
+            .collect();
         let melee = MeleeDamage {
             attacker,
-            amount: total * (1.0 - affix_share),
             max_health,
             attacker_at,
-            tag: style.map_or(DEFAULT_HIT_TAG, |style| style.tag),
-            scale,
-            fire: affix.map(|affix| (affix.damage_type, total * affix_share)),
+            items,
         };
         self.send_reliable(
             connection.clone(),
@@ -3241,6 +3331,114 @@ impl SimWorld {
         )
     }
 
+    /// [`SimWorld::worn_armor_share`] of the hits of each category.
+    fn worn_armor_shares(&mut self, number: u64, attacker: u64) -> ArmorShares {
+        ArmorShares {
+            physical: self.worn_armor_share(number, attacker, DamageCategory::Physical),
+            elemental: self.worn_armor_share(number, attacker, DamageCategory::Elemental),
+        }
+    }
+
+    /// `worn` once the rend effects of the player `defender` lower its armor
+    /// ([`SimWorld::player_armor_scale`]); a ghost's (`None`) take theirs at home.
+    fn rent_armor_shares(&self, defender: Option<Entity>, worn: ArmorShares) -> ArmorShares {
+        let rent = |category| {
+            rent_share(
+                worn.against(category),
+                defender.map_or(1.0, |defender| self.player_armor_scale(defender, category)),
+                category,
+            )
+        };
+        ArmorShares {
+            physical: rent(DamageCategory::Physical),
+            elemental: rent(DamageCategory::Elemental),
+        }
+    }
+
+    /// The parts of the hit of `attacker` in `style` as they land on player `target` (its
+    /// `entity`), and the share of the hit that its status effects let through (`Abs*`, each
+    /// part by its own type).
+    fn landed_parts(
+        &mut self,
+        entity: Entity,
+        target: u64,
+        attacker: u64,
+        style: &MobHitStyle,
+    ) -> (f64, Vec<LandedPart>) {
+        let worn = self.worn_armor_shares(target, attacker);
+        let rent = self.rent_armor_shares(Some(entity), worn);
+        // each part, what lands of it after armor, and the share that effects and gems let through
+        let weighed: Vec<(HitPart, f64, f64)> = style
+            .parts()
+            .into_iter()
+            .map(|part| {
+                let dealt = part.share
+                    * (1.0 - rent.against(part.category))
+                    * self.mob_hit_scale(attacker, part.tag);
+                let let_through = (self.player_taken_share(entity, part.tag)
+                    - self.worn_ward(entity, part.tag))
+                .max(0.0);
+                (part, dealt, let_through)
+            })
+            .collect();
+        let dealt: f64 = weighed.iter().map(|(_, dealt, _)| dealt).sum();
+        let through: f64 = weighed
+            .iter()
+            .map(|(_, dealt, let_through)| dealt * let_through)
+            .sum();
+        let share_of = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
+        let parts = weighed
+            .iter()
+            .map(|(part, dealt, let_through)| LandedPart {
+                tag: part.tag,
+                share: share_of(dealt * let_through, through),
+                kept: (1.0 - worn.against(part.category)) * let_through,
+            })
+            .collect();
+        (share_of(through, dealt), parts)
+    }
+
+    /// the share that the ward gems player `entity` wears take off a hit of damage type `tag`
+    /// (elements on retail hits; slash, thrust and strike Inferred: same table and columns).
+    /// a perk with `OnlyInOpenWorld` takes nothing off in an instance
+    fn worn_ward(&self, entity: Entity, tag: u8) -> f64 {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .map_or(0.0, |gear| {
+                let in_open_world = self.instance_run.is_none();
+                self.combat
+                    .data
+                    .worn_ward(&gear.worn_perks(), tag, in_open_world)
+            })
+    }
+
+    /// The damage that the effects mob `mob` holds add to its hits (`OnHitAffixes`: the buff a
+    /// mob rolls for its life, a leader's call, a rage). Observed (retail 3601): the shots of a
+    /// musketeer are half `Fire`, half `Nature` or whole by the buff it shows.
+    fn held_affixes(&self, mob: u64) -> Vec<AffixDamage> {
+        self.mob_effects.get(&mob).map_or_else(Vec::new, |effects| {
+            self.combat
+                .data
+                .effect_affixes()
+                .iter()
+                .filter(|(effect, _)| effects.holds(*effect))
+                .map(|(_, affix)| *affix)
+                .collect()
+        })
+    }
+
+    /// the affixes of a hit of `row` by mob `mob`: the row's own, then those of the effects the
+    /// mob holds when the row takes them ([`AttackRow::takes_held_affixes`])
+    fn mob_affixes(&self, mob: u64, row: &AttackRow) -> [Option<AffixDamage>; MAX_HIT_AFFIXES] {
+        let held = if row.takes_held_affixes() {
+            self.held_affixes(mob)
+        } else {
+            Vec::new()
+        };
+        hit_affixes(row.affix.into_iter().chain(held))
+    }
+
     /// The gear score of `attacker` that a defender's armor mitigates: a mob's level row's
     /// `GearScore` (`VitalsLevelData`), a player's weapon in the hand; else (a player of another
     /// sim, a player with no weapon) the weakest weapon gear score, `Min Possible Weapon Gear
@@ -3367,8 +3565,9 @@ impl SimWorld {
                 });
             return MobHitStyle {
                 tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
-                affix: row.affix,
-                damage_scale: row.coefficient * ammo,
+                affixes: self.mob_affixes(intent.mob, row),
+                damage_scale: row.coefficient,
+                ammo,
                 block_stamina: block_stamina * empower,
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
                 ranged: false,
@@ -3404,8 +3603,9 @@ impl SimWorld {
         let incoming = self.incoming_hit(mob, defender, row);
         MobHitStyle {
             tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
-            affix: row.affix,
+            affixes: self.mob_affixes(intent.mob, row),
             damage_scale: row.coefficient / attack_row.coefficient * phase_mult,
+            ammo: PLAIN_DAMAGE_FACTOR,
             // A few dozen stamina points.
             block_stamina: row.block_stamina(weapon, stability) as f32 * empower,
             row: Some(RowKey::of(&row.table, &row.damage_id)),
@@ -3765,31 +3965,33 @@ impl SimWorld {
     ) -> Option<(u32, MobHitStyle, Position)> {
         // The same hit for a player of this sim and one of another (a ghost).
         let style = self.mob_hit_style(intent, move_hit, defender);
-        // The player's rend effects lower its armor; a ghost's take theirs at home.
-        let armor_share = rent_share(
-            self.worn_armor_share(intent.target, intent.mob, style.category),
-            defender.map_or(1.0, |defender| {
-                self.player_armor_scale(defender, style.category)
-            }),
-            style.category,
-        );
-        let (amount, at) = self.mob_hit_through(intent, &style, armor_share)?;
+        let worn = self.worn_armor_shares(intent.target, intent.mob);
+        let armor = self.rent_armor_shares(defender, worn);
+        let (amount, at) = self.mob_hit_through(intent, &style, &armor)?;
         Some((amount, style, at))
     }
 
-    /// The amount of the hit of `intent` in `style` once `armor_share` of it is taken off, and
-    /// where the mob is: its attack's hit ([`SimWorld::hit_source`]), scaled by its row and its
-    /// effects.
+    /// The amount of the hit of `intent` in `style` once `armor` takes its share off each part,
+    /// and where the mob is: its attack's hit ([`SimWorld::hit_source`]), scaled by its row and
+    /// its effects.
     fn mob_hit_through(
         &self,
         intent: &MobAttackIntent,
         style: &MobHitStyle,
-        armor_share: f64,
+        armor: &ArmorShares,
     ) -> Option<(u32, Position)> {
         let (attack, at) = self.hit_source(intent.mob)?;
-        let hit = mob_hit(&attack, armor_share);
-        let scaled =
-            f64::from(hit.amount) * style.damage_scale * self.mob_hit_scale(intent.mob, style.tag);
+        let scaled: f64 = style
+            .parts()
+            .iter()
+            .map(|part| {
+                let hit = mob_hit(&attack, armor.against(part.category));
+                f64::from(hit.amount)
+                    * style.damage_scale
+                    * part.share
+                    * self.mob_hit_scale(intent.mob, part.tag)
+            })
+            .sum();
         // A hit of a few hundred points.
         Some((scaled.round() as u32, at))
     }
@@ -3821,7 +4023,7 @@ impl SimWorld {
         for (pylon, place) in self.standing_pylons() {
             if self.mob_swing_reaches(intent, at, place)
                 && self.first_swing_hit(intent, pylon)
-                && let Some((amount, _)) = self.mob_hit_through(intent, style, NO_ARMOR_SHARE)
+                && let Some((amount, _)) = self.mob_hit_through(intent, style, &ArmorShares::NONE)
             {
                 self.mob_hits_pylon(intent.mob, pylon, amount, now_ms);
             }
@@ -3851,12 +4053,12 @@ impl SimWorld {
         };
         let style = self.mob_hit_style(intent, move_hit, None);
         let gear_score = self.attacker_gear_score(intent.mob);
-        let share = rent_share(
-            armor_share(mob_armor(&armor, style.category), gear_score),
-            1.0,
-            style.category,
-        );
-        let Some((amount, _)) = self.mob_hit_through(intent, &style, share) else {
+        let share = |category| armor_share(mob_armor(&armor, category), gear_score);
+        let armor = ArmorShares {
+            physical: share(DamageCategory::Physical),
+            elemental: share(DamageCategory::Elemental),
+        };
+        let Some((amount, _)) = self.mob_hit_through(intent, &style, &armor) else {
             return;
         };
         if self.encounter_objects.hurt(intent.target, amount, now_ms) {
@@ -3880,7 +4082,7 @@ impl SimWorld {
         held: HeldHit,
     ) {
         let style = self.mob_hit_style(intent, move_hit, None);
-        let Some((amount, _)) = self.mob_hit_through(intent, &style, NO_ARMOR_SHARE) else {
+        let Some((amount, _)) = self.mob_hit_through(intent, &style, &ArmorShares::NONE) else {
             return;
         };
         self.hurt_held(held, amount, intent.mob);
@@ -3905,10 +4107,14 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         if let Some(entity) = self.player_by_number(target) {
-            // The player's passives that a hit taken fires lower it.
-            let taken = self
+            // the player's passives that a hit taken fires lower it, in one sum with the buff
+            // that `amount` holds already. Observed (retail 3601): 90 hits fit only the sum
+            // 1 + 0.25 - 0.2, 11 only the product
+            let raised = 1.0 + self.mob_equipped_damage(mob);
+            let lowered = self
                 .passive_hit_mods(entity, mob, &[Trigger::HitTaken], style.row, now_ms)
-                .taken_scale();
+                .taken_share;
+            let taken = (raised - lowered).max(0.0) / raised;
             // A hit of a few hundred points.
             let amount = (f64::from(amount) * taken).round() as u32;
             let (amount, guard) = self.defend(
@@ -3967,6 +4173,7 @@ pub(super) mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
+    use nw_content::starter::EquipSlot;
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::{
         BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
@@ -6832,7 +7039,7 @@ pub(super) mod tests {
         };
         let style = world.mob_hit_style(&swing, None, None);
         let (amount, _) = world
-            .mob_hit_through(&swing, &style, 0.0)
+            .mob_hit_through(&swing, &style, &ArmorShares::NONE)
             .expect("the mob's hit");
         assert!(amount > 0);
         assert!(
@@ -7065,6 +7272,8 @@ pub(super) mod tests {
                 Some(nw_content::combat::AffixDamage {
                     share: 0.5,
                     damage_type: FIRE,
+                    category: DamageCategory::Elemental,
+                    additive: false,
                 }),
             ),
         ] {
@@ -7087,6 +7296,7 @@ pub(super) mod tests {
                 power_level: 0,
                 hit_stun: 0,
                 creature_hit_stun: 0,
+                creature: nw_content::combat::CreatureHit::default(),
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,
@@ -7286,6 +7496,316 @@ pub(super) mod tests {
         assert_eq!(*doubled, 2 * base);
         let half = amount(*doubled) / 2.0;
         assert_eq!(damage_items(&mut world), vec![(SLASH, half), (FIRE, half)]);
+    }
+
+    /// The parts of retail hits (3601, each amount over its scale and the mob's own hit; build
+    /// 25810808).
+    #[test]
+    fn each_affix_takes_its_share_of_what_the_others_left() {
+        const NATURE: u8 = 14;
+        const CORRUPTION: u8 = 11;
+        const SHOT_AMMO: f64 = 1.2;
+        let affix = |damage_type, share, additive| AffixDamage {
+            share,
+            damage_type,
+            category: DamageCategory::Elemental,
+            additive,
+        };
+        let parts = |affixes: &[AffixDamage], ammo: f64| -> Vec<(u8, f64)> {
+            MobHitStyle {
+                tag: SLASH,
+                affixes: hit_affixes(affixes.iter().copied()),
+                ammo,
+                ..MobHitStyle::PLAIN
+            }
+            .parts()
+            .into_iter()
+            .map(|part| (part.tag, part.share))
+            .collect()
+        };
+        let same = |found: Vec<(u8, f64)>, retail: &[(u8, f64)]| {
+            assert_eq!(found.len(), retail.len(), "{found:?}");
+            for ((tag, share), (retail_tag, retail_share)) in found.iter().zip(retail) {
+                assert_eq!(tag, retail_tag);
+                assert!((share - retail_share).abs() < 1e-9, "{found:?} {retail:?}");
+            }
+        };
+        same(parts(&[], PLAIN_DAMAGE_FACTOR), &[(SLASH, 1.0)]);
+        // `Dynasty_Musketeer_60` with a fire buff, row 0.4: 0.24 and 0.2.
+        same(
+            parts(&[affix(FIRE, 0.5, false)], SHOT_AMMO),
+            &[(SLASH, 0.6), (FIRE, 0.5)],
+        );
+        // The commander's quarter fire row under a corruption buff: 3:2:3.
+        same(
+            parts(
+                &[affix(FIRE, 0.25, false), affix(CORRUPTION, 0.5, false)],
+                PLAIN_DAMAGE_FACTOR,
+            ),
+            &[(SLASH, 0.375), (FIRE, 0.25), (CORRUPTION, 0.375)],
+        );
+        // An upyr thrall's additive half: 0.2 and 0.1.
+        same(
+            parts(&[affix(NATURE, 0.5, true)], PLAIN_DAMAGE_FACTOR),
+            &[(SLASH, 1.0), (NATURE, 0.5)],
+        );
+        // `FL_AnubianGuardian_Spearman_Named_09FL01a`: 0.1549, 0.1549 and 0.031.
+        same(
+            parts(
+                &[affix(CORRUPTION, 0.5, false), affix(FIRE, 0.2, true)],
+                PLAIN_DAMAGE_FACTOR,
+            ),
+            &[(SLASH, 0.5), (CORRUPTION, 0.5), (FIRE, 0.1)],
+        );
+    }
+
+    /// Retail's armor let another share of each part through: 913 of 1,079 hits of two parts
+    /// have two scales (3601, build 25810808).
+    #[test]
+    fn each_part_of_a_hit_takes_its_own_armor() {
+        let (mut world, entity) = armored_fight();
+        let style = MobHitStyle {
+            tag: SLASH,
+            affixes: hit_affixes([AffixDamage {
+                share: 0.5,
+                damage_type: FIRE,
+                category: DamageCategory::Elemental,
+                additive: false,
+            }]),
+            ..MobHitStyle::PLAIN
+        };
+        let kept = [DamageCategory::Physical, DamageCategory::Elemental]
+            .map(|category| 1.0 - world.worn_armor_share(1, mob(), category));
+        assert!((kept[0] - kept[1]).abs() > 1e-3, "{kept:?}");
+        let (through, parts) = world.landed_parts(entity, 1, mob(), &style);
+        assert_eq!(through, 1.0, "no effect takes a share");
+        assert_eq!(
+            parts.iter().map(|part| part.tag).collect::<Vec<_>>(),
+            [SLASH, FIRE]
+        );
+        for (part, kept) in parts.iter().zip(kept) {
+            assert!((part.kept - kept).abs() < 1e-9);
+            let raw = part.share / kept;
+            let first_raw = parts[0].share / parts[0].kept;
+            assert!((raw - first_raw).abs() < 1e-9, "equal halves before armor");
+        }
+    }
+
+    /// `AI_Damage_Buff` (build 25810808: equips `AI_Brutal`, `BaseDamage` 0.25) and an ability
+    /// that adds the same share on a hit only
+    const DAMAGE_BUFF: &str = "AI_Damage_Buff";
+    const DAMAGE_BUFF_SHARE: f64 = 0.25;
+    const ON_HIT_BUFF: &str = "Mut_Ice_SlowDamage_1_Buff";
+
+    /// a fight whose content has [`DAMAGE_BUFF`] and [`ON_HIT_BUFF`]
+    fn fight_with_damage_buffs() -> SimWorld {
+        const BRUTAL: &str = "AI_Brutal";
+        const ON_HIT_ABILITY: &str = "Mut_Ice_SlowDamage_1";
+        fn table<T>(rows: Vec<T>) -> nw_content::table::Table<T> {
+            nw_content::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows,
+            }
+        }
+        let tables = nw_content::Tables {
+            status_effect_data: vec![table(
+                serde_json::from_value(serde_json::json!([
+                    { "status_id": DAMAGE_BUFF, "equip_ability": BRUTAL },
+                    { "status_id": ON_HIT_BUFF, "equip_ability": ON_HIT_ABILITY },
+                ]))
+                .expect("rows"),
+            )],
+            ability_data: vec![table(
+                serde_json::from_value(serde_json::json!([
+                    { "ability_id": BRUTAL, "base_damage": DAMAGE_BUFF_SHARE },
+                    { "ability_id": ON_HIT_ABILITY, "base_damage": DAMAGE_BUFF_SHARE, "on_hit": true },
+                ]))
+                .expect("rows"),
+            )],
+            ..nw_content::Tables::default()
+        };
+        let mut world = fight();
+        world.content = Arc::new(crate::player_content::PlayerContent {
+            status_effects: nw_content::status_effects::StatusEffectRules::from_tables(&tables),
+            ..crate::player_content::PlayerContent::default()
+        });
+        world
+    }
+
+    /// the test mob holds status effect `effect`
+    fn mob_holds(world: &mut SimWorld, effect: &str) {
+        let content = Arc::clone(&world.content);
+        let held = world.mob_effects.entry(mob()).or_default().add_by_id(
+            &content.status_effects,
+            effect,
+            1.0,
+            mob(),
+            NOW,
+        );
+        assert!(held, "{effect}");
+    }
+
+    /// retail's `Dynasty_Heavy_Named_08QP08a` hits 0.875 for a row of 0.7
+    #[test]
+    fn a_mob_with_the_damage_buff_hits_a_quarter_harder() {
+        let mut world = fight_with_damage_buffs();
+        mob_holds(&mut world, ON_HIT_BUFF);
+        assert_eq!(world.mob_hit_scale(mob(), SLASH), 1.0, "only on a hit");
+        mob_holds(&mut world, DAMAGE_BUFF);
+        assert_eq!(world.mob_equipped_damage(mob()), DAMAGE_BUFF_SHARE);
+        assert_eq!(world.mob_hit_scale(mob(), SLASH), 1.0 + DAMAGE_BUFF_SHARE);
+    }
+
+    /// retail 3601: 90 hits fit only the sum 1 + 0.25 - 0.2, 11 only the product
+    #[test]
+    fn the_damage_buff_and_the_players_reduction_are_one_sum() {
+        const REDUCTION: f64 = 0.2;
+        const PLAIN_AMOUNT: f64 = 100.0;
+        let reduction: nw_content::generated::AbilityData =
+            serde_json::from_value(serde_json::json!({
+                "ability_id": "Passive_Test_LessTaken",
+                "on_hit_taken": true,
+                "base_damage_reduction": REDUCTION
+            }))
+            .expect("row");
+        let mut world = fight_with_damage_buffs();
+        mob_holds(&mut world, DAMAGE_BUFF);
+        holding(&mut world, &[reduction]);
+        let amount = (PLAIN_AMOUNT * (1.0 + DAMAGE_BUFF_SHARE)).round() as u32;
+        let landed = match world.land_mob_hit(1, mob(), amount, MobHitStyle::PLAIN, NOW) {
+            Some(AttackOutcome::Hit { amount, .. }) => amount,
+            other => panic!("a hit: {other:?}"),
+        };
+        let sum = PLAIN_AMOUNT * (1.0 + DAMAGE_BUFF_SHARE - REDUCTION);
+        assert_eq!(landed, sum.round() as u32);
+    }
+
+    /// `PerkID_Gem_FireWard4` (build 25810808: `ABSFire` 0.04): retail's fire part of a hit has
+    /// 0.96 of the scale of the part beside it (3601, one outpost rush, two hits). The client's
+    /// sheet adds the same cells (Inferred), so one, two and five gems take their sum off one time
+    #[test]
+    fn worn_ward_gems_take_their_sum_off_their_own_type_one_time() {
+        const GEM: &str = "PerkID_Gem_FireWard4";
+        const WARD: f64 = 0.04;
+        const ARCANE: u8 = 8;
+        const PIECES: [(u32, EquipSlot); 5] = [
+            (slot::HEAD, EquipSlot::Head),
+            (slot::CHEST, EquipSlot::Chest),
+            (slot::HANDS, EquipSlot::Hands),
+            (slot::LEGS, EquipSlot::Legs),
+            (slot::FEET, EquipSlot::Feet),
+        ];
+        let mut source = crate::combat::test_support::test_source();
+        source.perk_wards = vec![nw_content::combat::PerkWard {
+            perk: GEM.to_owned(),
+            scale: nw_content::perk_effects::GearScoreScale::default(),
+            absorbed: vec![(FIRE, WARD)],
+            only_in_open_world: false,
+        }];
+        let mut world = fight();
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        );
+        let entity = world.by_connection[&connection(1)];
+        let style = MobHitStyle {
+            tag: ARCANE,
+            category: DamageCategory::Elemental,
+            affixes: hit_affixes([AffixDamage {
+                share: 0.5,
+                damage_type: FIRE,
+                category: DamageCategory::Elemental,
+                additive: false,
+            }]),
+            ..MobHitStyle::PLAIN
+        };
+        let mut hit_with = |gems: usize| {
+            let mut worn = gear::tests::starter_gear().expect("kit");
+            for (at, (slot_id, kind)) in PIECES.into_iter().enumerate() {
+                let mut piece = gear::tests::kits().item(CHEST).expect("chest").clone();
+                piece.slot = Some(kind);
+                piece.perk_ids = (at < gems).then(|| GEM.to_owned()).into_iter().collect();
+                worn.wear_new(&piece, slot_id).expect("worn");
+            }
+            world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+            world.landed_parts(entity, 1, mob(), &style)
+        };
+        let (bare_through, bare) = hit_with(0);
+        assert!((bare_through - 1.0).abs() < 1e-9, "{bare_through}");
+        for (gems, sheet) in [(1, WARD), (2, 2.0 * WARD), (5, 5.0 * WARD)] {
+            let (through, parts) = hit_with(gems);
+            assert!((through - (1.0 - sheet / 2.0)).abs() < 1e-9, "{through}");
+            let ([arcane, fire], [bare_arcane, bare_fire]) = (parts.as_slice(), bare.as_slice())
+            else {
+                panic!("two parts: {parts:?}");
+            };
+            assert!((fire.kept / bare_fire.kept - (1.0 - sheet)).abs() < 1e-9);
+            assert!((fire.share / arcane.share - (1.0 - sheet)).abs() < 1e-9);
+            assert!((arcane.kept - bare_arcane.kept).abs() < 1e-9, "same armor");
+        }
+    }
+
+    /// The hits of a mob with a damage buff carry the buff's part; without the buff none
+    /// (retail: the musketeers of one camp hit with `Fire`, `Nature` or thrust alone).
+    #[test]
+    fn a_mob_s_damage_buff_adds_its_part_to_its_hits() {
+        const BUFF: &str = "Test_Fire_Buff";
+        const FIRE_HALF: AffixDamage = AffixDamage {
+            share: 0.5,
+            damage_type: FIRE,
+            category: DamageCategory::Elemental,
+            additive: false,
+        };
+        let mut source = crate::combat::test_support::test_source();
+        source.effect_affixes = vec![(BUFF.to_owned(), FIRE_HALF)];
+        let mut world = fight();
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        );
+        world.content = Arc::new(crate::player_content::PlayerContent {
+            status_effects: nw_content::status_effects::StatusEffectRules::from_tables(
+                &nw_content::Tables {
+                    status_effect_data: vec![nw_content::table::Table {
+                        source_path: String::new(),
+                        unique_id: String::new(),
+                        rows: serde_json::from_value(serde_json::json!([{ "status_id": BUFF }]))
+                            .expect("rows"),
+                    }],
+                    ..nw_content::Tables::default()
+                },
+            ),
+            ..crate::player_content::PlayerContent::default()
+        });
+        assert!(world.held_affixes(mob()).is_empty(), "no buff");
+        let content = Arc::clone(&world.content);
+        assert!(world.mob_effects.entry(mob()).or_default().add_by_id(
+            &content.status_effects,
+            BUFF,
+            1.0,
+            mob(),
+            NOW,
+        ));
+        assert_eq!(world.held_affixes(mob()), [FIRE_HALF]);
+        let affixes = |damage_id: &str| {
+            let row = AttackRow {
+                damage_id: damage_id.to_owned(),
+                affix: None,
+                ..crate::combat::test_support::test_source().attacks[0].clone()
+            };
+            world.mob_affixes(mob(), &row)
+        };
+        assert_eq!(affixes("ShardSpike"), hit_affixes([FIRE_HALF]));
+        assert_eq!(
+            affixes("ShardSpikeExplosion"),
+            hit_affixes([]),
+            "retail: the explosion of the same shard hits whole"
+        );
     }
 
     #[test]

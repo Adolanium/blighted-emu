@@ -1781,9 +1781,10 @@ fn print_dungeon_scripts(report: &DungeonScriptsReport) {
         report.chests
     );
     println!(
-        "open world spawn groups: {} encounters; {} of alias spawners; {} of a territory level's difficulty; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
+        "open world spawn groups: {} encounters; {} of alias spawners; {} of spawners that wait for players; {} of a territory level's difficulty; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
         report.open_world_encounters,
         report.grouped_encounters,
+        report.area_encounters,
         report.level_difficulties,
         report.encounters_with_spawner_rules,
         report.encounters_with_schedule,

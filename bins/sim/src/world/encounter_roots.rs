@@ -56,6 +56,7 @@ use nw_messages::{
     Writer,
 };
 use nw_sim_core::Position;
+use nw_world::cocoons::{LARGE_COCOON, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
 use crate::player_content::MobLook;
@@ -68,6 +69,7 @@ use super::gates::{merge_members, seconds_ms, timeline_member};
 use super::slots::Slot;
 use super::unix_ns;
 
+mod cocoons;
 pub(super) mod object_hits;
 mod object_scripts;
 mod object_solids;
@@ -585,17 +587,22 @@ pub(super) fn card(asset: [u8; 16], gde_ref: [u8; nw_messages::RAW_ID_LEN]) -> B
 /// The position state of component `component` at `at`, turned by `half_yaw` (radians, half
 /// the yaw).
 pub(super) fn place_member(component: u64, at: [f32; 3], half_yaw: f32) -> BundleMember {
+    turned_member(component, at, yaw_turn(half_yaw))
+}
+
+/// The turn about the up axis by `half_yaw` (radians, half the yaw), a quaternion x, y, z, w.
+fn yaw_turn(half_yaw: f32) -> [f32; 4] {
+    [0.0, 0.0, half_yaw.sin(), half_yaw.cos()]
+}
+
+/// The position state of component `component` at `at`, with the quaternion `turn`.
+fn turned_member(component: u64, at: [f32; 3], turn: [f32; 4]) -> BundleMember {
     let [x, y, z] = at;
     BundleMember {
         component,
         state: MemberState::Position(PositionInTheWorldReplicatedState {
             position: WorldPosition::from_metres(x, y, z),
-            rotation: Some(Rotation::of_quaternion([
-                0.0,
-                0.0,
-                half_yaw.sin(),
-                half_yaw.cos(),
-            ])),
+            rotation: Some(Rotation::of_quaternion(turn)),
             scale: None,
         }),
     }
@@ -996,6 +1003,14 @@ enum ObjectFoe {
 ///
 /// Inferred: a first hit that breaks a supply carries `healthChangeFlags` 3 too, as the
 /// barrel's.
+///
+/// The spider cocoons ([`cocoons`]): the players hit them.
+///
+/// Observed (retail captures of the dunwood quests, 500 cards): a cocoon comes with 94 of 947
+/// health (`HealthInitial` 0.1 of its vitals row `Gimmick_Normal`) at level 65, delayed events 7
+/// to 11 not started and event 12 done. Observed (22 breaks): the vitals send 0 health with the
+/// dead head and `healthChangeFlags` 3, events 7, 8, 10 and 11 start with 0.1 s and event 9 with
+/// 600 s; the slot stops 17 to 34 ms after event 9's completion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DefendedKind {
     /// The slice.
@@ -1003,17 +1018,81 @@ struct DefendedKind {
     /// The vitals components that send its health; the first one's retail state gives its
     /// first health, its level and its vitals id.
     vitals: &'static [u64],
+    /// The health of its card, for a slice whose object does not come with its whole health.
+    first_health: Option<f32>,
+    /// Its delayed events that are done at its card.
+    done_at_card: &'static [u64],
+    /// Other things of the level have its vitals row too.
+    shares_row: bool,
     /// Its delayed events that start at its break, in the order of their ends.
     break_events: &'static [BreakEvent],
     /// Who hits it.
     foe: ObjectFoe,
 }
 
+impl DefendedKind {
+    /// The rules of a start object of `slice`, when it takes hits.
+    fn of(slice: &str) -> Option<&'static Self> {
+        DEFENDED_OBJECTS.iter().find(|kind| kind.slice == slice)
+    }
+
+    /// Puts its first health and its done events into `members`, its slice's first states.
+    fn at_card(&self, members: &mut [BundleMember]) {
+        for member in members {
+            match &mut member.state {
+                MemberState::Vitals(VitalsState {
+                    slot_0: Some(first),
+                    ..
+                }) if self.vitals.contains(&member.component) => {
+                    first.health_amount = self.first_health.or(first.health_amount);
+                }
+                MemberState::DelayedEvent(state)
+                    if self.done_at_card.contains(&member.component) =>
+                {
+                    *state = DELAY_DONE;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The health of a cocoon's card.
+const COCOON_FIRST_HEALTH: f32 = 94.0;
+/// The delayed event of a cocoon that is done at its card.
+const COCOON_DONE_AT_CARD: &[u64] = &[12];
+/// A cocoon's delayed events that start at its break.
+const COCOON_BREAK_EVENTS: &[BreakEvent] = &[
+    BreakEvent {
+        component: 7,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 8,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 10,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 11,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 9,
+        delay_s: 600.0,
+    },
+];
+
 /// The start objects that take hits and break.
-const DEFENDED_OBJECTS: [DefendedKind; 3] = [
+const DEFENDED_OBJECTS: [DefendedKind; 5] = [
     DefendedKind {
         slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
         vitals: &[1],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
         break_events: &[BreakEvent {
             component: 5,
             delay_s: 3.0,
@@ -1023,6 +1102,9 @@ const DEFENDED_OBJECTS: [DefendedKind; 3] = [
     DefendedKind {
         slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_10_12mb06.dynamicslice",
         vitals: &[1, 8],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
         break_events: &[
             BreakEvent {
                 component: 6,
@@ -1038,6 +1120,9 @@ const DEFENDED_OBJECTS: [DefendedKind; 3] = [
     DefendedKind {
         slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_6_12mb01.dynamicslice",
         vitals: &[1, 8],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
         break_events: &[
             BreakEvent {
                 component: 5,
@@ -1048,6 +1133,24 @@ const DEFENDED_OBJECTS: [DefendedKind; 3] = [
                 delay_s: 3.5,
             },
         ],
+        foe: ObjectFoe::Players,
+    },
+    DefendedKind {
+        slice: SMALL_COCOON,
+        vitals: &[1],
+        first_health: Some(COCOON_FIRST_HEALTH),
+        done_at_card: COCOON_DONE_AT_CARD,
+        shares_row: true,
+        break_events: COCOON_BREAK_EVENTS,
+        foe: ObjectFoe::Players,
+    },
+    DefendedKind {
+        slice: LARGE_COCOON,
+        vitals: &[1],
+        first_health: Some(COCOON_FIRST_HEALTH),
+        done_at_card: COCOON_DONE_AT_CARD,
+        shares_row: true,
+        break_events: COCOON_BREAK_EVENTS,
         foe: ObjectFoe::Players,
     },
 ];
@@ -1067,7 +1170,7 @@ impl Defended {
     /// [`DEFENDED_OBJECTS`] whose members hold its vitals with health and level and its break
     /// events.
     fn of(slice: &str, members: &[BundleMember]) -> Option<Self> {
-        let kind = DEFENDED_OBJECTS.iter().find(|kind| kind.slice == slice)?;
+        let kind = DefendedKind::of(slice)?;
         let vitals = *kind.vitals.first()?;
         let first = members.iter().find_map(|member| match &member.state {
             MemberState::Vitals(VitalsState {
@@ -1234,12 +1337,12 @@ impl StartObject {
     }
 
     /// The changes of its script that are due by `now_ms` go out as one change. Whether it
-    /// stays: a scripted object goes in the tick after its last change.
+    /// stays: some scripted objects go in the tick after their last change.
     fn plays(&mut self, now_ms: u64) -> bool {
         let Some(run) = &mut self.script else {
             return true;
         };
-        if run.ended() {
+        if run.takes_object() {
             return false;
         }
         let changes = run.due(now_ms);
@@ -1460,6 +1563,8 @@ pub(super) struct EncounterObjects {
     server_ms: u64,
     /// The sim time of the last tick: the start of a scripted object's script.
     now_ms: u64,
+    /// The cocoons as this sim runs them, in the order of the content's.
+    cocoons: Vec<cocoons::CocoonRun>,
 }
 
 impl EncounterObjects {
@@ -1472,6 +1577,9 @@ impl EncounterObjects {
                 let mut members = row_members(&row.members)?;
                 if let Some(script) = object_scripts::script_of(&slice) {
                     script.at_card(&mut members);
+                }
+                if let Some(kind) = DefendedKind::of(&slice) {
+                    kind.at_card(&mut members);
                 }
                 let vanish = GATHER_VANISHES
                     .iter()
@@ -1567,6 +1675,11 @@ impl EncounterObjects {
     /// Spawns a start object of slice `slice` at `at`, turned `yaw_deg` about the up axis; its
     /// entity number, or `None` for a slice that is no start object of the table.
     pub(super) fn spawn(&mut self, slice: &str, at: [f32; 3], yaw_deg: f32) -> Option<u64> {
+        self.spawn_turned(slice, at, yaw_turn(yaw_deg.to_radians() / 2.0))
+    }
+
+    /// [`Self::spawn`] with the quaternion `turn` (x, y, z, w).
+    fn spawn_turned(&mut self, slice: &str, at: [f32; 3], turn: [f32; 4]) -> Option<u64> {
         let kind = self.kinds.get(slice)?;
         let index = usize::try_from(self.spawned).ok()?;
         let number = ENCOUNTER_OBJECT_ENTITY_BASE + self.spawned;
@@ -1576,7 +1689,7 @@ impl EncounterObjects {
         let members = std::iter::once(card(kind.asset, gde_ref))
             .chain(kind.members.iter().map(|member| match &member.state {
                 state if state.type_index() == POSITION_CLASS => {
-                    place_member(member.component, at, yaw_deg.to_radians() / 2.0)
+                    turned_member(member.component, at, turn)
                 }
                 // A defended object's life block starts at its spawn (Inferred: as a creature's
                 // first state, [`VitalsData::alive_since`]; retail's block named a time 5.7 s
@@ -1727,11 +1840,16 @@ impl EncounterObjects {
     /// A player's gather of start object `number` ended at `now_ms`: an object of
     /// [`GATHER_VANISHES`] is emptied, its delayed event starts and its interact state goes off
     /// when its row says so (it goes at the event's end or in the next tick, [`Self::tick`]);
-    /// any other goes now.
+    /// one with loot of its own for every player stays and counts no interactor; any other goes
+    /// now.
     pub(super) fn gathered(&mut self, number: u64, now_ms: u64) {
         let Some(object) = self.objects.get_mut(&number) else {
             return;
         };
+        if object.is_instanced() {
+            object.interact_change(STOPPED_INTERACT);
+            return;
+        }
         let Some(vanish) = object.vanish.filter(|_| !object.depleted) else {
             self.objects.remove(&number);
             return;
@@ -1772,7 +1890,7 @@ impl EncounterObjects {
     /// The gathered start objects whose delayed event ended by `now_ms` go, and the broken
     /// defended ones send their completions and go in the tick after the last
     /// ([`StartObject::stays_at`]);
-    /// the scripted ones send their due changes, and go after their last
+    /// the scripted ones send their due changes, and some go after their last
     /// ([`StartObject::plays`]). `server_ms` is the server time of the tick.
     pub(super) fn tick(&mut self, now_ms: u64, server_ms: u64) {
         self.server_ms = server_ms;
@@ -1823,12 +1941,13 @@ impl EncounterObjects {
             .map(|(number, object)| (*number, object.position))
     }
 
-    /// The vitals ids of the start object slices that a player's hit lands on (the barrels').
+    /// The vitals ids of the start object slices that a player's hit lands on (the barrels'),
+    /// without a row that other things of the level have too (the cocoons').
     pub(super) fn player_target_vitals(&self) -> Vec<u32> {
         self.kinds
             .values()
             .filter_map(|kind| kind.defended)
-            .filter(|rules| rules.kind.foe == ObjectFoe::Players)
+            .filter(|rules| rules.kind.foe == ObjectFoe::Players && !rules.kind.shares_row)
             .filter_map(|rules| rules.vitals_id)
             .collect()
     }
