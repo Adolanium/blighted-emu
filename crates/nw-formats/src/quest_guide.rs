@@ -812,6 +812,9 @@ pub struct GuideObjective {
     pub kind: String,
     /// `RequiredLevel`.
     pub required_level: Option<u32>,
+    /// `DifficultyLevel`: the level it is made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<u32>,
     /// `RequiredAchievementId`.
     pub required_achievement: Option<String>,
     /// `RequiredFaction`.

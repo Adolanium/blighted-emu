@@ -21,6 +21,10 @@ use crate::world::World;
 pub const ASIDE_MS: u64 = 1_200_000;
 /// How many levels under the own one the quests whose enemies the bot fights for experience are.
 const HUNT_LEVELS: u32 = 5;
+/// How many levels over the own one a quest a bot takes from an NPC may be made for. A new
+/// character that took the soulwardens' story at level 7 died 54 times on the way to its giver
+/// (2026-12-25).
+const HARDER_LEVELS: u32 = 5;
 /// The `Type`s of the objectives a bot takes from an NPC on its own, beside the faction stories.
 const PICKED_KINDS: [&str; 5] = [
     MAIN_STORY_KIND,
@@ -130,6 +134,9 @@ fn open_to(guide: &QuestGuide, objective: &GuideObjective, world: &World) -> boo
         && objective
             .required_level
             .is_none_or(|needed| needed <= world.level())
+        && objective
+            .difficulty
+            .is_none_or(|made_for| made_for <= world.level().saturating_add(HARDER_LEVELS))
         && objective
             .required_faction
             .is_none_or(|needed| needed.met_by(world.faction()))
@@ -287,6 +294,15 @@ mod tests {
             pick(&World::with_progress(2, &[DONE_BIT])).as_deref(),
             Some("Story_2")
         );
+    }
+
+    #[test]
+    fn a_story_far_over_the_own_level_waits() {
+        let mut guide = guide();
+        guide.objectives[2].difficulty = Some(2 + HARDER_LEVELS);
+        let pick = |level| Pick::default().next(&guide, &World::with_progress(level, &[]), HERE, 0);
+        assert_eq!(pick(1).as_deref(), Some("Side_Near"));
+        assert_eq!(pick(2).as_deref(), Some("Story_1"));
     }
 
     #[test]

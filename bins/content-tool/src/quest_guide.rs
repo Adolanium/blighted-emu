@@ -717,6 +717,11 @@ fn level_records(
                 variant: slice.variant.clone(),
             })
             .collect(),
+        respawn_points: world
+            .respawn_points
+            .iter()
+            .map(|point| (point.entity, point.position))
+            .collect(),
         objects: level_objects(world, tables),
         gates: Vec::new(),
         areas: Vec::new(),

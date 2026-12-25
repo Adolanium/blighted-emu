@@ -167,6 +167,8 @@ pub struct LevelRecords {
     pub spawns: Vec<LevelSpawn>,
     /// The slices the capitals spawn: the GDE id and the place.
     pub slices: Vec<PlacedSlice>,
+    /// The respawn points, the inns among them: the GDE id and the place.
+    pub respawn_points: Vec<(u64, Place)>,
     /// The capitals and the slices they spawn, as objects a player may use.
     pub objects: Vec<LevelObject>,
     /// The gates of the level scripts that the level's capitals place.
@@ -781,7 +783,7 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         items,
         recipes,
         stations: level.stations.clone(),
-        services: inns(&index, &places)
+        services: inns(&index, &places, &level.respawn_points)
             .chain(faction_boards(&index, &places))
             .chain(level.services.iter().cloned())
             .collect(),
@@ -1172,6 +1174,9 @@ fn objective(
         required_level: row
             .required_level
             .and_then(|level| u32::try_from(level).ok()),
+        difficulty: row
+            .difficulty_level
+            .and_then(|level| u32::try_from(level).ok()),
         required_achievement: owned(row.required_achievement_id.as_ref()),
         required_faction: filled(row.required_faction.as_ref()).and_then(faction_need),
         can_be_abandoned: row.can_be_abandoned,
@@ -1547,10 +1552,13 @@ fn shop_sellers(
     sellers
 }
 
-/// The innkeepers that have a place, by `NPCId`.
+/// The innkeepers that have a place, by `NPCId`. A capital places some of them with no slice:
+/// their id is that of the respawn point in `respawn_points` at their place (retail names
+/// `@12_InnkeepBiton` with the id of `@12_InnName`, three captures).
 fn inns<'a>(
     index: &TableIndex<'a>,
     places: &'a LevelIndex<'_>,
+    respawn_points: &'a [(u64, Place)],
 ) -> impl Iterator<Item = GuideService> {
     let mut rows: Vec<&str> = index
         .npc_rows
@@ -1566,7 +1574,12 @@ fn inns<'a>(
             name: keeper.name,
             object: GuideObject {
                 place: keeper.place,
-                id: keeper.actor,
+                id: keeper.actor.or_else(|| {
+                    respawn_points
+                        .iter()
+                        .find(|(_, place)| place_cell(*place) == place_cell(keeper.place))
+                        .map(|(id, _)| *id)
+                }),
                 tags: Vec::new(),
             },
             faction: None,
@@ -1880,6 +1893,27 @@ mod tests {
 
     fn guide() -> QuestGuide {
         from_tables(&tables(), &level())
+    }
+
+    #[test]
+    fn an_innkeeper_with_no_slice_has_the_id_of_the_inn_at_its_place() {
+        const KEEPER: &str = "12_InnkeepBiton";
+        const INN: u64 = 0xf55e_98cd_3c71_8923;
+        const INN_PLACE: Place = [7383.5, 3732.5, 112.669];
+        let mut tables = tables();
+        tables.npc_data = table(vec![row(json!({
+            "npc_id": KEEPER, "generic_name": "@12_InnkeepBiton", "conversation_state_id": {}
+        }))]);
+        let mut level = level();
+        level.npcs.push((lowercase_crc32(KEEPER), INN_PLACE));
+        level.respawn_points = vec![(INN + 1, GIVER_PLACE), (INN, INN_PLACE)];
+        let guide = from_tables(&tables, &level);
+        let keeper = guide
+            .services
+            .iter()
+            .find(|service| service.kind == ServiceKind::Inn)
+            .expect("the innkeeper");
+        assert_eq!(keeper.object.id, Some(INN));
     }
 
     /// The tables with an objective of the one task `only`, which gives it its id.
