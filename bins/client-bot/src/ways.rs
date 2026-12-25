@@ -53,6 +53,9 @@ const CLIMB_COST_M: f32 = 15.0;
 /// The cost of a climb over the corner of a cell, in metres of road (Inferred: the bot runs along
 /// the wall there and not at it).
 const SLANTED_CLIMB_COST_M: f32 = 20.0;
+/// The cost of a narrow opening beside its length, in metres of road (Inferred: a player takes
+/// the open way when it is not much longer).
+const NARROW_COST_M: f32 = 5.0;
 /// How near its foot the bot starts a climb, m.
 const CLIMB_REACH_M: f32 = 1.0;
 /// How long the bot waits after a climb before it tries again, ms (retail stood on the ledge
@@ -99,8 +102,9 @@ const OFF_WAY_M: f32 = 10.0;
 /// How far ahead on its way the bot looks, m.
 const LOOK_AHEAD_M: f32 = 4.0;
 /// How far off its way a straight walk to a point ahead may lead, m: a cell of the map is 1 m, and
-/// only the ground of the way itself was looked at.
-const CORNER_M: f32 = 0.75;
+/// only the ground of the way itself was looked at (live 2026-12-24: 0.7 m off its way a bot ran
+/// against a rock of the tutorial's ruins).
+const CORNER_M: f32 = 0.5;
 /// The same in a narrow opening, m (Inferred: a door is some decimetres wider than the body).
 const NARROW_CORNER_M: f32 = 0.2;
 /// How many points of its way after the last one the bot looks for its own place among.
@@ -512,7 +516,7 @@ fn search(
                     .iter()
                     .any(|corner| closed.contains(&map.cell_at(*corner)))
             })
-            .map(|gap| (gap.to, 0.0));
+            .map(|gap| (gap.to, NARROW_COST_M));
         let others = steps.map(|next| (next, 0.0)).chain(climbs).chain(gaps);
         for (next, extra) in linked.chain(others) {
             if closed.contains(&next.cell) {
@@ -1328,7 +1332,9 @@ mod tests {
             [658.5, 409.5],
             [657.5, 410.5],
         ]);
-        assert_eq!(corner_before([660.9, 406.5], &round), Some([661.5, 408.5]));
+        for here in [[660.9, 406.5], [661.7, 404.9]] {
+            assert_eq!(corner_before(here, &round), Some([661.5, 408.5]));
+        }
         let straight = way(&[[0.5, 0.5], [1.5, 0.5], [2.5, 1.5], [3.5, 1.5], [4.5, 2.5]]);
         assert_eq!(corner_before([0.4, 0.4], &straight), None);
         assert_eq!(corner_before([0.4, 0.4], &straight[..1]), None);
