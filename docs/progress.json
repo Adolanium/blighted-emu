@@ -3937,6 +3937,18 @@
             {
               "check": "A withered swarmancer calls one beetle with each of its command attacks, as in the Lost Legacy trial (2026-12-23, tests): it comes 1.5 m beside the swarmancer, takes no hits while it stands up, charges once and is gone. The times are the ones of the retail recordings. Before, no beetle came.",
               "proof": "tests"
+            },
+            {
+              "check": "A boss action with a targeting profile of the game goes to the player that profile names: the farthest, a random one, one beyond 5 or 10 m, or several at once (2026-12-24, tests). Before, every such action went to the player the boss fought. In the retail recordings 56 of 92 spells of the \"farthest\" actions hit the farthest player, where chance gives 25. An action for a far target waits until a player is far enough away. Needs a new AI table (`content-tool ai-data`).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: a boss action that aims at a marker of its arena, such as the middle of the room. The server does not hold these markers as objects, so the parts of a fight that wait for one do not start.",
+              "proof": "none"
+            },
+            {
+              "check": "Not known: how a retail mob chooses the player it fights when nobody has hit it and it changes its target. The points of the game's targeting profiles were tried on 5,670 first picks of the retail recordings: where they differ from the server's present choice (the most threat, else the nearest), they name the retail target less often, so the present choice stays.",
+              "proof": "none"
             }
           ]
         },
@@ -7331,6 +7343,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
     "**Live check of the mobs that had lost their look (2026-12-24, tests only).** Build the content again, then start the servers. See the Ancient Guardian mage summon its skeletons, an elite undead pirate brute and a named undead shaman at a siren cage, and the briar tangles of the Cutlass Keys raid. Fight a boss: its marker, its helpers and its ice bridges should be as on retail. The new tables are proven by tests only, not by live play.\n\nThe light bots of this version are proven live in the tutorial only. Their other systems (quests, gear, trade, houses, dungeons, player fights, wars) are not proven live.",
     "**Live check: a server on tables built only from the install (2026-12-23, tests only).**\n\n- Build the content again with `just content` (the world files, the mob table, the expedition, war, invasion, breach, town and tutorial tables are new), then start the servers.\n- Tutorial: play it from the ship to the beach; the triggers, the chests and the captain's bag must work.\n- Breach: win one portal, one hive and one monolith; look at the difficulty on the map.\n- Expedition: run Amrine and Starstone; each gate must open, and none may stay shut for good.\n- War and invasion: the fort's gates, turrets and the invasion waves.\n- Outpost Rush: build a gate and a turret.\n- Town: lights, stations, house plots and the trading post.\n- Die in the open world and at an expedition boss: you must come back at a point of the level.",
     "**The rest of the Fire Cannon cave (2026-12-23):** one player went in and out live. Still to play: go in and out standing, crouched and prone. Stand in a gap until the wall comes back: the player should be moved to the point beside it, never held in it. A second player on the other side of the wall should see the same wall and should be able to use the cannon after it grows back. Chop a tree: its stump should block the player as on retail.",

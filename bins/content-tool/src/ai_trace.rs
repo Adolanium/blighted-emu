@@ -308,14 +308,16 @@ pub struct TraceStats {
 
 /// One group of a payload: its interest and the members that were read.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ReadGroup {
-    pub(crate) interest: u16,
-    pub(crate) members: Vec<BundleMember>,
+pub struct ReadGroup {
+    /// The interest id of the entity slot.
+    pub interest: u16,
+    /// Its members that were read.
+    pub members: Vec<BundleMember>,
 }
 
 /// What the walk of [`payload_groups`] does with a member that only [`extra_members`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExtraMembers {
+pub enum ExtraMembers {
     /// Passes it.
     Skip,
     /// Keeps it in its group as a recorded state (its class and body bytes).
@@ -347,7 +349,7 @@ struct Pass {
 /// (`extra`); when that fails too, the walk looks for the next group one byte at a time
 /// ([`resync_pass`]). With [`ExtraMembers::Keep`] the members of one group stay in one
 /// [`ReadGroup`] around a kept member.
-pub(crate) fn payload_groups(
+pub fn payload_groups(
     payload: &[u8],
     extra: ExtraMembers,
     stats: &mut TraceStats,
@@ -578,7 +580,7 @@ fn name_of(names: &[String], number: u16) -> Option<String> {
 
 /// The delta-compressed ALC values of one mob (or of the own player).
 #[derive(Debug, Default)]
-pub(crate) struct AlcTrack {
+pub struct AlcTrack {
     id_abs: Option<u8>,
     id_rel: Option<u8>,
     pos10: Option<InputPosition>,
@@ -909,7 +911,7 @@ impl<'a> Tracer<'a> {
 impl AlcTrack {
     /// Applies one state (`card_state` when it came with the card), its slot-0 `children` and
     /// its `pos10`, and gives its sample.
-    pub(crate) fn apply(
+    pub fn apply(
         &mut self,
         time_ms: u64,
         card_state: bool,

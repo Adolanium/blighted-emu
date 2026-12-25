@@ -14,6 +14,7 @@ pub mod decode;
 pub mod keys;
 pub mod node;
 pub mod rng;
+pub mod targeting;
 pub mod value;
 
 pub use brain::{Brain, Command, Runtime, World};

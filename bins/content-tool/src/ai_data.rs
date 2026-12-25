@@ -18,6 +18,9 @@
 //!   (`MotionParams` chunk: frames x ticks per frame x seconds per tick) from its blend
 //!   `StartTime`, divided by its `speed`; a blend space plays the length its example clips share.
 //!   A length that cannot be read is Unknown and listed in the report; nothing is filled in.
+//! - Every targeting profile that a tree or a creature slice names ([`targeting`]).
+
+mod targeting;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -30,7 +33,7 @@ use nw_ai::data::{
     TagActivity, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
-use nw_ai::node::NodeId;
+use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
 use nw_ai::value::{NameId, Param, Value};
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_attacks::AttackMotion;
@@ -64,6 +67,8 @@ use crate::player_attacks::{
 };
 use crate::source::GameSource;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
+
+use self::targeting::targeting_profiles;
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
 pub const DEFAULT_SERVER_PAK: &str = "local-data/server-pak/Server.pak";
@@ -151,6 +156,12 @@ const NAV_START_RULE: &str = "m_navStartRule";
 const MAX_SLOPE: &str = "m_maxSlope";
 /// The `StatusEffectsComponent` field of the effects the creature spawns with.
 const INITIAL_STATUS_EFFECTS: &str = "m_initialStatusEffects";
+/// `NWTagComponentServerFacet` (the client's class table: `62E0BC1E-9FB2-489B-B575-C890CE0C300B`)
+/// and its field of the entity's networked tags.
+const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
+    0x62, 0xe0, 0xbc, 0x1e, 0x9f, 0xb2, 0x48, 0x9b, 0xb5, 0x75, 0xc8, 0x90, 0xce, 0x0c, 0x30, 0x0b,
+];
+const NW_TAGS: &str = "Tags";
 /// The `GritComponent` field (client reflection `FUN_1468e90f0`) that makes the grit value the
 /// stamina.
 const GRIT_USES_STAMINA: &str = "m_useStaminaAsValue";
@@ -300,6 +311,8 @@ pub struct AiDataReport {
     pub projectile_slices: usize,
     /// Projectile slices the ranged clips name, with a replicated entity.
     pub projectile_entities: usize,
+    /// Targeting profiles the trees and slices name.
+    pub targeting_profiles: usize,
     /// Files that could not be used, with the reason.
     pub skipped: BTreeMap<String, String>,
 }
@@ -315,7 +328,7 @@ struct SliceAi {
     combat_vision: Option<Vision>,
     group_aggro_distance: Option<f32>,
     group_aggro_cap: Option<u32>,
-    targeting_profile: Option<String>,
+    targeting_profile: Option<AiAssetRef>,
     aggro_delay_override_s: Option<f32>,
     nav_configs: Vec<NavConfig>,
     max_slope_deg: Option<f32>,
@@ -325,6 +338,8 @@ struct SliceAi {
     weapon: Option<String>,
     /// The slice's `TriggerEntityComponent`s: name, child (main `Id` XOR owner `Id`), component.
     triggers: Vec<(String, u64, u64)>,
+    /// `Tags` of its `NWTagComponent`s, in stream order.
+    nw_tags: Vec<String>,
     /// `m_initialStatusEffects`, in stream order.
     initial_effects: Vec<String>,
     /// `GritComponent.m_useStaminaAsValue`.
@@ -476,6 +491,11 @@ impl SliceAi {
             // Each entry holds the effect id as its one text value (Observed in the bear slice).
             slice.initial_effects = effects.children.iter().filter_map(text_leaf).collect();
         }
+        slice.nw_tags = components_of(root, &NW_TAG_COMPONENT_TYPE)
+            .into_iter()
+            .filter_map(|component| child(component, NW_TAGS))
+            .flat_map(|tags| tags.children.iter().filter_map(text_leaf))
+            .collect();
         slice.grit_uses_stamina = first(root, GRIT_USES_STAMINA)
             .and_then(|element| element.as_bool().ok())
             .unwrap_or(false);
@@ -493,20 +513,18 @@ impl SliceAi {
         if overridden == Some(true) {
             slice.aggro_delay_override_s = float(decoder, root, AGGRO_DELAY)?;
         }
-        let asset_path = |decoder: &mut TreeDecoder,
-                          field: &'static str|
-         -> Result<Option<String>, AiDataError> {
-            let Some(element) = first(root, field) else {
-                return Ok(None);
-            };
-            Ok(decoder
-                .asset_of(field, element)
-                .map_err(&err)?
-                .and_then(|asset| asset.hint)
-                .map(|hint| decoder.name(hint).to_owned()))
+        let asset = |decoder: &mut TreeDecoder,
+                     field: &'static str|
+         -> Result<Option<AiAssetRef>, AiDataError> {
+            match first(root, field) {
+                Some(element) => decoder.asset_of(field, element).map_err(&err),
+                None => Ok(None),
+            }
         };
-        slice.targeting_profile = asset_path(decoder, TARGETING_PROFILE)?;
-        slice.grid = asset_path(decoder, ACTION_GRID)?;
+        slice.targeting_profile = asset(decoder, TARGETING_PROFILE)?;
+        slice.grid = asset(decoder, ACTION_GRID)?
+            .and_then(|asset| asset.hint)
+            .map(|hint| decoder.name(hint).to_owned());
         let text_at = |decoder: &mut TreeDecoder,
                        element: Option<&Element>|
          -> Result<Option<String>, AiDataError> {
@@ -1760,10 +1778,7 @@ pub fn build_ai_data(
             combat_vision: slice.combat_vision,
             group_aggro_distance: slice.group_aggro_distance,
             group_aggro_cap: slice.group_aggro_cap,
-            targeting_profile: slice
-                .targeting_profile
-                .as_ref()
-                .map(|profile| decoder.intern(profile)),
+            targeting_profile: slice.targeting_profile.map(|profile| profile.guid),
             aggro_delay_override_s: slice.aggro_delay_override_s,
             nav_configs: slice.nav_configs.clone(),
             max_slope_deg: slice.max_slope_deg,
@@ -1784,6 +1799,11 @@ pub fn build_ai_data(
             weapon_item: slice.weapon.as_ref().map(|item| decoder.intern(item)),
             default_tags: row_tags
                 .into_iter()
+                .map(|tag| decoder.intern(tag))
+                .collect(),
+            nw_tags: slice
+                .nw_tags
+                .iter()
                 .map(|tag| decoder.intern(tag))
                 .collect(),
             initial_effects: slice
@@ -1828,6 +1848,12 @@ pub fn build_ai_data(
         path: "stand-in".to_owned(),
         source,
     })?;
+    let profile_assets = decoder
+        .targeting_profiles()
+        .chain(archetypes.iter().filter_map(|arch| arch.targeting_profile))
+        .collect();
+    let targeting_profiles =
+        targeting_profiles(source, &profile_assets, &mut decoder, &mut report)?;
     let trees = decoder.finish();
     for archetype in &mut archetypes {
         for reference in &archetype.trees {
@@ -1914,6 +1940,7 @@ pub fn build_ai_data(
         ranged_attack_streams: shots.streams,
         projectile_entities: shots.entities,
         damage_table_rows,
+        targeting_profiles,
     };
     Ok((data, report))
 }
@@ -3447,6 +3474,20 @@ pub(crate) mod tests {
                         vec![text("m_statusEffectId", "AI_Enable_Stagger")],
                     )],
                 ),
+                Element {
+                    type_id: NW_TAG_COMPONENT_TYPE,
+                    ..typed(
+                        "m_serverFacetPtr",
+                        Class::Node,
+                        Vec::new(),
+                        vec![typed(
+                            NW_TAGS,
+                            Class::Node,
+                            Vec::new(),
+                            vec![text("element", "Buck")],
+                        )],
+                    )
+                },
                 typed(GRIT_USES_STAMINA, Class::Bool, vec![1], Vec::new()),
                 fx_lists(&[LARGE_STATUS_EFFECTS_FX]),
             ],
@@ -3454,6 +3495,7 @@ pub(crate) mod tests {
         let mut decoder = TreeDecoder::default();
         let slice = SliceAi::read(&root, &mut decoder, "boar").expect("slice");
         assert_eq!(slice.initial_effects, ["AI_Enable_Stagger"]);
+        assert_eq!(slice.nw_tags, ["Buck"]);
         assert!(slice.grit_uses_stamina);
         assert!(slice.large_status_effects_fx);
         assert_eq!(

@@ -29,7 +29,7 @@
 use nw_ai::brain::{Brain, Command, MotionOutcome, Runtime, Slot, World};
 use nw_ai::data::{AiData, Grid};
 use nw_ai::keys::EngineKey;
-use nw_ai::node::{EntityQueryParams, NodeKind, PositionType, SelectPositionParams, TrackerParams};
+use nw_ai::node::{EntityQueryParams, NodeKind, PositionType, SelectPositionParams};
 use nw_ai::value::{Blackboard, NameId, Value};
 
 use crate::ai_trace::{AiTrace, MobTrace};
@@ -161,8 +161,8 @@ impl World for ReplayWorld {
         }
     }
 
-    fn action_targets(&self, _params: &TrackerParams) -> u32 {
-        1
+    fn finds_targets(&self) -> bool {
+        true
     }
 
     fn entity_query(&self, _params: &EntityQueryParams, _board: &dyn Blackboard) -> bool {

@@ -377,6 +377,11 @@ impl Threat {
         *threat = threat.saturating_add(amount);
     }
 
+    /// `attacker`'s threat.
+    pub fn of(&self, attacker: u64) -> u64 {
+        self.by_attacker.get(&attacker).copied().unwrap_or_default()
+    }
+
     /// Removes `attacker`.
     pub fn forget(&mut self, attacker: u64) {
         self.by_attacker.remove(&attacker);

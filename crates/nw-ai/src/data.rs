@@ -15,6 +15,7 @@ use nw_content::player_attacks::{AttackMotion, Flight};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
+use crate::targeting::TargetingProfile;
 use crate::value::{KeyId, NameId, Value};
 
 /// The container header of the file.
@@ -24,7 +25,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,8 +114,9 @@ pub struct Archetype {
     pub group_aggro_distance: Option<f32>,
     /// `m_groupAggroShareCap`.
     pub group_aggro_cap: Option<u32>,
-    /// `m_targetingProfile` (`.curveconfiglist`).
-    pub targeting_profile: Option<NameId>,
+    /// `m_targetingProfile`: the asset GUID of its [`TargetingProfile`]. The sim does not pick a
+    /// mob's own target by it (findings `2026-12-24-mob-target-choice.md`).
+    pub targeting_profile: Option<[u8; 16]>,
     /// `m_aggroDelayOverrideSec` when `m_overrideAggroDelay` is set.
     pub aggro_delay_override_s: Option<f32>,
     /// `m_navConfigs`.
@@ -137,6 +139,9 @@ pub struct Archetype {
     /// The Mannequin tags the creature always has (slice default tags and main-hand weapon
     /// tags, as the creature animation table).
     pub default_tags: Vec<NameId>,
+    /// The networked tags of the slice's `NWTagComponent` (`Tags`): the target filters of other
+    /// mobs' trees name them.
+    pub nw_tags: Vec<NameId>,
     /// The slice's `TriggerEntityComponent`s, in stream order.
     pub triggers: Vec<SliceTriggerRef>,
     /// `m_initialStatusEffects`: the status effects the creature holds from its spawn
@@ -950,6 +955,8 @@ pub struct AiData {
     pub projectile_entities: Vec<ProjectileEntity>,
     /// The rows of the archetypes' damage tables.
     pub damage_table_rows: Vec<DamageTableRows>,
+    /// The targeting profiles that the trees and the archetypes name.
+    pub targeting_profiles: Vec<TargetingProfile>,
 }
 
 impl AiData {
@@ -1058,6 +1065,13 @@ impl AiData {
     pub fn cage_action(&self, archetype: &Archetype, task: NameId) -> Option<&CageAction> {
         let grid = self.grids.get(archetype.grid? as usize)?;
         self.cage_actions.get(grid.action(task)? as usize)
+    }
+
+    /// The targeting profile of asset GUID `asset`.
+    pub fn targeting_profile(&self, asset: &[u8; 16]) -> Option<&TargetingProfile> {
+        self.targeting_profiles
+            .iter()
+            .find(|profile| profile.asset == *asset)
     }
 
     /// The attack `attack` of the ranged profile `profile`.
@@ -1444,6 +1458,7 @@ mod tests {
                 damage_table_id: None,
                 weapon_item: None,
                 default_tags: Vec::new(),
+                nw_tags: Vec::new(),
                 triggers: Vec::new(),
                 initial_effects: Vec::new(),
                 grit_uses_stamina: false,
