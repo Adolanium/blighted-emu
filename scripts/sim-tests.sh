@@ -7,8 +7,8 @@
 #   fast  every test but the slow group: the unit tests, the movement tests on the installed
 #         runner tables and on the real level's player ground, and the live replays.
 #   slow  the slow group (test groups `sim-slow` and `sim-script-sweep`): mob AI on the real
-#         ground, quest walks, the retail data scans and the sweeps over the player's script;
-#         once with the mobs' walk map off and once with it on.
+#         ground, quest walks, the retail data scans, the sweeps over the player's script and the
+#         long clock test of an honest client; once with the mobs' walk map off and once with it on.
 # On 2026-12-15 one run of all sim tests took 518 to 4781 s, and one ran 5 h at 16 GB of memory
 # and 25 GB of swap: every test read the level files for itself, side by side.
 #
@@ -24,7 +24,10 @@
 #   SIM_TESTS_BUILD_LIMIT_S  the most seconds the test build may take (default 900)
 #   SIM_TESTS_LIMIT_S        the most seconds one test run may take, the build not included
 #                            (default 120 for fast, 900 for slow)
-#   CARGO_LOW_*        the settings of cargo-low.sh; the memory cap defaults to 8G with no swap
+#   SIM_TESTS_MEMINFO        the file that says how much memory is free (default /proc/meminfo)
+#   CARGO_LOW_*        the settings of cargo-low.sh. The memory cap defaults to 17G with no swap when
+#                      24 GB are free, else to 8G with fewer tests at once: a test that reads the
+#                      real level takes about 1.1 GB, and under a full cap all of them crawl.
 set -euo pipefail
 
 readonly EXIT_USAGE=2
@@ -32,10 +35,14 @@ readonly DEFAULT_BUILD_LIMIT_S=900
 readonly FAST_LIMIT_S=120
 readonly SLOW_LIMIT_S=900
 readonly KILL_AFTER_S=30
-readonly MEMORY_HIGH="7G"
-readonly MEMORY_MAX="8G"
+readonly ROOMY_FREE_KB=$((24 * 1024 * 1024))
+readonly ROOMY_MEMORY_HIGH="15G"
+readonly ROOMY_MEMORY_MAX="17G"
+readonly ROOMY_TEST_THREADS=12
+readonly TIGHT_MEMORY_HIGH="7G"
+readonly TIGHT_MEMORY_MAX="8G"
+readonly TIGHT_TEST_THREADS=5
 readonly SWAP_MAX="0"
-readonly TEST_THREADS=12
 readonly BUILD_JOBS=12
 readonly CARGO_PROFILE="sim-test"
 readonly NEXTEST_PROFILE="sim"
@@ -60,9 +67,6 @@ case "$group" in
   slow) limit_s="${SIM_TESTS_LIMIT_S:-$SLOW_LIMIT_S}" ;;
   *) usage ;;
 esac
-export CARGO_LOW_MEMORY_HIGH="${CARGO_LOW_MEMORY_HIGH:-$MEMORY_HIGH}"
-export CARGO_LOW_MEMORY_MAX="${CARGO_LOW_MEMORY_MAX:-$MEMORY_MAX}"
-export CARGO_LOW_SWAP_MAX="${CARGO_LOW_SWAP_MAX:-$SWAP_MAX}"
 
 # Take the shared build lock before any time limit starts, and hold it to the end of the run.
 lock="$(build_lock_path)"
@@ -71,6 +75,17 @@ exec {lock_fd}>>"$lock"
 echo "sim-tests: waiting for the build lock $lock" >&2
 flock -w "$BUILD_LOCK_WAIT_S" "$lock_fd"
 export CARGO_LOW_LOCK_FD="$lock_fd"
+
+# The memory cap and the test threads, from the memory that is free now that no other build runs.
+free_kb="$(awk '/^MemAvailable:/ { print $2 }' "${SIM_TESTS_MEMINFO:-/proc/meminfo}")"
+if ((free_kb >= ROOMY_FREE_KB)); then
+  memory_high="$ROOMY_MEMORY_HIGH" memory_max="$ROOMY_MEMORY_MAX" test_threads="$ROOMY_TEST_THREADS"
+else
+  memory_high="$TIGHT_MEMORY_HIGH" memory_max="$TIGHT_MEMORY_MAX" test_threads="$TIGHT_TEST_THREADS"
+fi
+export CARGO_LOW_MEMORY_HIGH="${CARGO_LOW_MEMORY_HIGH:-$memory_high}"
+export CARGO_LOW_MEMORY_MAX="${CARGO_LOW_MEMORY_MAX:-$memory_max}"
+export CARGO_LOW_SWAP_MAX="${CARGO_LOW_SWAP_MAX:-$SWAP_MAX}"
 
 # Runs `nextest run` on the sim tests with the extra arguments, stopped after `seconds`.
 nextest_run() {
@@ -97,7 +112,7 @@ run_tests() {
   (
     unset "$WALK_MAP_VARIABLE"
     [[ "$walk_map" == on ]] && export "$WALK_MAP_VARIABLE=1"
-    nextest_run "$limit_s" -j "$TEST_THREADS" --no-fail-fast -E "($filter) & ($narrow)"
+    nextest_run "$limit_s" -j "$test_threads" --no-fail-fast -E "($filter) & ($narrow)"
   )
 }
 
