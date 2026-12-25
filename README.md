@@ -61,7 +61,7 @@ just infra-test
 
 ## Start a server
 
-This is the full order to start one world that players can enter. Each step names the section that holds its details. Run every command from the repository folder.
+This is the full order to start one world that players can enter, for work on the code and for tests. It is not ready for a public or private server (see the warning at the top). Each step names the section that holds its details. Run every command from the repository folder.
 
 ### Set up once
 
@@ -248,6 +248,17 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `services/map-cut.json` | derived | `content-tool map-cut` (reads the open world's world, road, quest volume and territory area files; for `world-director`) | The whole map is one block: only one open-world sim of each layer gets a part of it |
 
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. `cargo run -p content-tool -- --help` lists every subcommand.
+
+These commands make no table that a server reads. They check the tables or help with work on the code:
+
+| Command | What it does |
+|---|---|
+| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. It still reports each `slice_areas` place of a `quest-guide.json` as `outside the map`: those places are offsets in a slice and are not wrong. Any other `ERROR` line needs a look |
+| `content-tool catacomb-check` | Makes the layouts of 100 catacombs runs (`--runs`) and checks their tiles against the game files |
+| `content-tool player-script-run <file>` | Runs the player script table through and writes what it asks of the server |
+| `content-tool player-script-listing <file>` | Writes the player script table as JSON |
+| `content-tool ai-trace <ledger>` | Writes what the mobs of a capture ledger did, as JSON. Run it under a memory limit |
+| `content-tool dungeon-trace <ledger>` | Prints the level entity traffic of a capture ledger, to compare a dungeon run with the server's |
 
 An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
 
@@ -600,6 +611,8 @@ Known gaps:
    The gateway refuses connections above `limits.max_connections` (2,000 in the committed config). Raise it above the largest step, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS=12000`.
 2. Run `old-client-bot swarm --bots 1000`, then 2,500, 5,000 and 10,000, with `mpstat 5` beside it. A step passes when every check prints `pass`. A step that fails while the PC has less than 5 % idle CPU shows the limit of the PC.
 
+`sim --config config/sim.toml loop-bench` measures the main loop of one `sim` without a database, a bus or a gateway: by default 200 players in one town and 200 at mob camps. `--layers` adds more layers to the process.
+
 ### M5 exit test
 
 1. `cargo test --workspace` and `just test-infra` pass.
@@ -893,23 +906,25 @@ Those remain the property of their respective owners and are used here only for 
 
 Blighted Emu is not affiliated with, endorsed by, or connected to Amazon Games or Amazon.com, Inc. New World and New World: Aeternum are trademarks of their respective owners. This is an independent, community-built implementation based on reverse engineering and the work of the New World emulation and preservation community. It is provided for educational and game-preservation purposes only.
 
-### Run your own server
+### Fork and change the code
 
-You are welcome to run your own server, fork this project and change it. The AGPL-3.0-or-later (`LICENSE`) asks one thing in return: keep the code open.
+You are welcome to fork this project and change it. Please do not set up a private server with it: it is early development work and not ready for that (see the warning at the top).
+
+The AGPL-3.0-or-later (`LICENSE`) asks one thing in return: keep the code open.
 
 - If you run a changed version as a server that players connect to, offer those players the full source of the version that runs, at no charge. A public fork with your changes does this.
 - If you share a copy (source or programs), share the full source with it, under the same licence, and keep the copyright and licence notices.
 - Say what you changed and when. A public git history does this.
 
-Because your changes are open under the same licence, any fix you make can come back to this project and to every other server.
+Because your changes are open under the same licence, any fix you make can come back to this project and to every fork.
 
 ### Give back
 
-Every server runs on the same code, so one fix helps all of them. Please:
+Every fork starts from the same code, so one fix helps all of them. Please:
 
 - report the bugs you find: [open an issue](https://github.com/BlightedEmu/blighted-emu/issues);
 - send your fixes as a pull request against the `dev` branch (see [CONTRIBUTING.md](CONTRIBUTING.md));
-- link back to this project from your fork or server page.
+- link back to this project from your fork.
 
 The project comes with no warranty (see `LICENSE`).
 
