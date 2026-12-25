@@ -88,6 +88,9 @@ pub struct QuestGuide {
     /// The game modes a player can enter, by `GameModeID`.
     #[serde(default)]
     pub modes: Vec<GuideMode>,
+    /// The camps, the lowest rank first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub camps: Vec<GuideCamp>,
     /// The price of each reward of the reward tracks (`BuyCategoricalProgressionCost`), by
     /// `RewardId`.
     #[serde(default)]
@@ -342,6 +345,11 @@ impl QuestGuide {
         by_id(&self.npcs, id, |npc| &npc.id)
     }
 
+    /// The best camp of the camping rank `rank`.
+    pub fn camp(&self, rank: u32) -> Option<&GuideCamp> {
+        self.camps.iter().rev().find(|camp| camp.rank <= rank)
+    }
+
     /// The gatherable of id `id` (any case).
     pub fn gatherable(&self, id: &str) -> Option<&GuideGatherable> {
         by_id(&self.gatherables, id, |gatherable| &gatherable.id)
@@ -586,6 +594,26 @@ pub enum GuideSource {
         /// `GameModeID`.
         mode: String,
     },
+    /// Put a lore note into the journal.
+    Lore {
+        /// The name the interaction with it carries (`Title` of its `LoreData` row).
+        name: String,
+        /// The note.
+        object: GuideObject,
+    },
+    /// Build the own camp near the task's places ([`QuestGuide::camps`]).
+    Camp,
+}
+
+/// The camp of one rank of the camping skill.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuideCamp {
+    /// The rank that opens it, 1 for the first camp.
+    pub rank: u32,
+    /// `BlueprintID` (`CampT1`): the skin its placement names.
+    pub id: String,
+    /// What it is built with.
+    pub cost: Vec<GuideIngredient>,
 }
 
 /// One recipe.
@@ -1158,6 +1186,23 @@ mod tests {
         );
         assert_eq!(back.item_sources("woodt1"), [GuideSource::Chest]);
         assert!(back.item_sources("WoodT2").is_empty());
+    }
+
+    #[test]
+    fn a_rank_opens_its_camp_and_those_below() {
+        let camp = |rank: u32| GuideCamp {
+            rank,
+            id: format!("CampT{rank}"),
+            ..GuideCamp::default()
+        };
+        let guide = QuestGuide {
+            camps: vec![camp(1), camp(2)],
+            ..QuestGuide::default()
+        };
+        let id = |rank| guide.camp(rank).map(|camp| camp.id.as_str());
+        assert_eq!(id(0), None);
+        assert_eq!(id(1), Some("CampT1"));
+        assert_eq!(id(5), Some("CampT2"));
     }
 
     #[test]

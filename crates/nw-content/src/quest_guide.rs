@@ -34,14 +34,16 @@ use std::path::Path;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{
-    AreaSwitch, FactionNeed, FishStep, GateWork, GuideArea, GuideEvent, GuideGates, GuideHouse,
-    GuideLandmark, GuideMission, GuideMode, GuideNote, GuideNpc, GuideObject, GuideObjective,
-    GuideService, GuideSheet, GuideSong, GuideSource, GuideStation, GuideStep, GuideTask,
-    GuideTool, QuestGuide, ServiceKind, TaskKind,
+    AreaSwitch, FactionNeed, FishStep, GateWork, GuideArea, GuideCamp, GuideEvent, GuideGates,
+    GuideHouse, GuideIngredient, GuideLandmark, GuideMission, GuideMode, GuideNote, GuideNpc,
+    GuideObject, GuideObjective, GuideService, GuideSheet, GuideSong, GuideSource, GuideStation,
+    GuideStep, GuideTask, GuideTool, QuestGuide, ServiceKind, TaskKind,
 };
 
 use crate::Tables;
 use crate::achievements::AchievementIndexes;
+use crate::camps::default_camp;
+use crate::crafting::StructureCosts;
 use crate::dungeon_entrances::entrance_mode;
 use crate::factions::faction_named;
 use crate::generated::{MissionData, NPAData, NPCData, ObjectiveTasks, Objectives};
@@ -179,6 +181,8 @@ pub struct LevelRecords {
     pub event_objects: BTreeMap<String, String>,
     /// The gather points.
     pub gather_points: Vec<GatherPoint>,
+    /// The lore points: the CRC-32 of the lowercase lore id and the place.
+    pub lore: Vec<(u32, Place)>,
     /// The crafting stations.
     pub stations: Vec<GuideStation>,
     /// The storage sheds and the project boards of the towns.
@@ -684,6 +688,11 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
             _ => None,
         }),
     );
+    let camps = if tasks().any(|task| task.sources.contains(&GuideSource::Camp)) {
+        camps(tables)
+    } else {
+        Vec::new()
+    };
     let works: Vec<GuideSource> = level
         .gates
         .iter()
@@ -717,6 +726,12 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
             })
             .chain(tools.iter().map(|tool| tool.item.as_str()))
             .chain(match_resources(&level.level).iter().copied())
+            .chain(
+                camps
+                    .iter()
+                    .flat_map(|camp| &camp.cost)
+                    .flat_map(|cost| cost.items.iter().map(String::as_str)),
+            )
             .chain(
                 songs
                     .iter()
@@ -781,6 +796,7 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         events: level.events.clone(),
         event_objects: level.event_objects.clone(),
         modes: game_modes(tables, level),
+        camps,
         track_rewards: track_rewards(tables),
         track_points: track_points(tables),
         achievements,
@@ -789,6 +805,29 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         areas: level.areas.clone(),
         slice_areas: level.slice_areas.clone(),
     }
+}
+
+/// The default camp of each rank of the camping skill and what it is built with.
+fn camps(tables: &Tables) -> Vec<GuideCamp> {
+    let costs = StructureCosts::from_tables(tables);
+    (1..)
+        .map(|rank| {
+            let id = default_camp(rank);
+            let cost = costs
+                .of(&id)
+                .iter()
+                .map(|(item, quantity)| GuideIngredient {
+                    items: vec![item.clone()],
+                    quantity: *quantity,
+                });
+            GuideCamp {
+                rank,
+                cost: cost.collect(),
+                id,
+            }
+        })
+        .take_while(|camp| !camp.cost.is_empty())
+        .collect()
 }
 
 /// The houses of `plots` whose type `tables` knows, the cheapest first.
@@ -1843,25 +1882,100 @@ mod tests {
         from_tables(&tables(), &level())
     }
 
-    #[test]
-    fn an_item_of_remains_comes_from_skinning_before_the_kill() {
-        const HUNT: &str = "03_Hunt";
-        const HIDE: &str = "Hide";
+    /// The tables with an objective of the one task `only`, which gives it its id.
+    fn tables_with(only: ObjectiveTasks) -> Tables {
+        let id = only.task_id.clone();
         let mut tables = tables();
         tables.objectives.push(Table {
             rows: vec![row(
-                json!({ "objective_id": HUNT, "task": HUNT, "type": "Side" }),
+                json!({ "objective_id": id, "task": id, "type": "Side" }),
             )],
             ..tables.objectives[0].clone()
         });
         tables.objective_tasks.push(Table {
-            rows: vec![task(
-                HUNT,
-                "TaskGatherItems",
-                json!({ "item_name": HIDE, "item_drop_vc": ENEMY }),
-            )],
+            rows: vec![only],
             ..tables.objective_tasks[0].clone()
         });
+        tables
+    }
+
+    #[test]
+    fn a_journal_step_comes_from_its_lore_note() {
+        const READ: &str = "04_Read";
+        const TITLE: &str = "@13_WeaversFen_Title_11_01";
+        const NOTE: u64 = 0x7855_d3a4_39d9_a0d3;
+        let mut tables = tables_with(task(
+            READ,
+            "TaskAchievement",
+            json!({ "item_name": "Lore_unlock_13_WeaversFen_Title_11_01\r\n" }),
+        ));
+        tables.lore_data = table(vec![row(json!({
+            "lore_id": "Fen_Note", "order": 1, "title": TITLE, "type": "Default"
+        }))]);
+        let mut level = level();
+        level.lore = vec![(lowercase_crc32("fen_note"), TALKER_PLACE)];
+        level.objects = vec![LevelObject {
+            id: Some(NOTE),
+            place: TALKER_PLACE,
+            ..LevelObject::default()
+        }];
+        let guide = from_tables(&tables, &level);
+        assert_eq!(
+            guide.objective(READ).expect("the objective").tasks[0].sources,
+            [GuideSource::Lore {
+                name: TITLE.to_owned(),
+                object: GuideObject {
+                    place: TALKER_PLACE,
+                    id: Some(NOTE),
+                    tags: Vec::new(),
+                },
+            }]
+        );
+        assert!(guide.camps.is_empty(), "no task asks for a camp");
+    }
+
+    #[test]
+    fn a_camp_step_brings_the_camps_and_their_cost() {
+        const BUILD: &str = "05_Build";
+        let mut tables = tables_with(task(
+            BUILD,
+            "TaskGameEvent",
+            json!({ "kill_enemy_type": "BindCamp" }),
+        ));
+        tables.blueprint_item_definitions = table(vec![row(json!({
+            "blueprint_id": "CampT1", "name": "",
+            "structure_cost_ingredient1": "WoodT1", "structure_cost_qty1": 5,
+            "structure_cost_ingredient2": "FlintT1", "structure_cost_qty2": 1
+        }))]);
+        let guide = from_tables(&tables, &level());
+        assert_eq!(
+            guide.objective(BUILD).expect("the objective").tasks[0].sources,
+            [GuideSource::Camp]
+        );
+        let cost = |item: &str, quantity| GuideIngredient {
+            items: vec![item.to_owned()],
+            quantity,
+        };
+        assert_eq!(
+            guide.camps,
+            [GuideCamp {
+                rank: 1,
+                id: "CampT1".to_owned(),
+                cost: vec![cost("WoodT1", 5), cost("FlintT1", 1)],
+            }]
+        );
+        assert!(guide.items.iter().any(|item| item.id == "WoodT1"));
+    }
+
+    #[test]
+    fn an_item_of_remains_comes_from_skinning_before_the_kill() {
+        const HUNT: &str = "03_Hunt";
+        const HIDE: &str = "Hide";
+        let mut tables = tables_with(task(
+            HUNT,
+            "TaskGatherItems",
+            json!({ "item_name": HIDE, "item_drop_vc": ENEMY }),
+        ));
         tables.gatherable_data = table(vec![row(
             json!({ "gatherable_id": ENEMY, "tradeskill": "Skinning", "base_gather_time": 0.0,
                     "max_respawn_rate": 0.0, "min_respawn_rate": 0.0 }),

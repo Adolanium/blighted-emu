@@ -9,6 +9,8 @@
 //!   whose game event rewards it, and the mobs whose loot gives it. A table can hold an item its
 //!   rolls almost never give, so a source counts only when [`SOURCE_ROLLS`] rolls give the item.
 //! - A game event: the placed gatherables whose gather fires it, and the recipes whose craft does.
+//!   The event of a built camp: the own camp.
+//! - An achievement: the lore notes of the level that set it, and what else grants it.
 //! - An enemy with no spawn in the level: the game modes whose levels spawn it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -27,6 +29,7 @@ use crate::gathering::{CyclicGatherables, GatherRules, Gatherable, Gatherables};
 use crate::interact_tags::{damageable_quest_tags, gatherable_tags};
 use crate::kill_types::{KillTypes, categories_of};
 use crate::loot::{LootContext, LootTables, MobLoot};
+use crate::lore;
 use crate::quest_guide::{
     GatherPoint, LevelObject, LevelRecords, LevelSpawn, STORAGE_TAG, place_cell,
 };
@@ -60,6 +63,9 @@ const CHEST_REACH_M: f32 = 120.0;
 const SETTLEMENT_TAG: &str = "settlement";
 /// `Tradeskill` of the remains of a mob.
 const SKINNING: &str = "Skinning";
+/// The game event of a camp that is built (Observed: retail `12a_msq_12_camptutorial`
+/// 1790520035049 ms, when the resources are in).
+const CAMP_EVENT: &str = "BindCamp";
 
 /// What a task's cells say of its sources.
 #[derive(Debug, Clone, Copy, Default)]
@@ -89,6 +95,10 @@ pub(crate) struct SourceIndex<'a> {
     placed: HashMap<u32, usize>,
     /// The gatherables that the objects of the level are, by variant and by place.
     object_gatherables: HashMap<u32, Vec<&'a LevelObject>>,
+    /// The objects of the level, by the cell of their place.
+    objects_at: HashMap<[i64; 3], Vec<&'a LevelObject>>,
+    /// The lore notes of the level, by the lowercase achievement they set.
+    lore: HashMap<String, Vec<GuideSource>>,
     recipes: Recipes,
     loot: LootTables,
     mob_loot: MobLoot,
@@ -149,6 +159,24 @@ impl<'a> SourceIndex<'a> {
         for point in &level.gather_points {
             *placed.entry(point.gatherable).or_default() += 1;
         }
+        let mut objects_at: HashMap<[i64; 3], Vec<&LevelObject>> = HashMap::new();
+        for object in &level.objects {
+            objects_at
+                .entry(place_cell(object.place))
+                .or_default()
+                .push(object);
+        }
+        let mut lore: HashMap<String, Vec<GuideSource>> = HashMap::new();
+        for note in lore::notes(tables) {
+            let placed = level.lore.iter().filter(|(id, _)| *id == note.id);
+            let sources = placed.map(|(_, place)| GuideSource::Lore {
+                name: note.title.clone(),
+                object: object_of_point(&objects_at, *place),
+            });
+            lore.entry(note.achievement.to_lowercase())
+                .or_default()
+                .extend(sources);
+        }
         let names = tables
             .gatherable_data
             .iter()
@@ -183,6 +211,8 @@ impl<'a> SourceIndex<'a> {
             cyclics,
             placed,
             object_gatherables,
+            objects_at,
+            lore,
             recipes: Recipes::from_tables(tables),
             loot: LootTables::from_tables(tables),
             mob_loot: MobLoot::from_tables(tables),
@@ -362,6 +392,9 @@ impl<'a> SourceIndex<'a> {
 
     /// What fires game event `event`.
     pub(crate) fn of_event(&self, event: &str) -> Vec<GuideSource> {
+        if event.eq_ignore_ascii_case(CAMP_EVENT) {
+            return vec![GuideSource::Camp];
+        }
         let mut gathers: Vec<&Gatherable> = self
             .placed
             .keys()
@@ -403,8 +436,8 @@ impl<'a> SourceIndex<'a> {
             .collect()
     }
 
-    /// What sets an achievement that `expression` names without a `!`: a recipe's craft, or a
-    /// game event that grants it.
+    /// What sets an achievement that `expression` names without a `!`: a lore note, a recipe's
+    /// craft, or a game event that grants it.
     pub(crate) fn of_achievement(&self, expression: &str) -> Vec<GuideSource> {
         achievement_names(expression)
             .into_iter()
@@ -429,7 +462,8 @@ impl<'a> SourceIndex<'a> {
                         });
                     }
                 }
-                gathers.into_iter().chain(craft)
+                let notes = self.lore.get(&name.to_lowercase()).into_iter().flatten();
+                notes.cloned().chain(gathers).chain(craft)
             })
             .collect()
     }
@@ -737,7 +771,6 @@ impl<'a> SourceIndex<'a> {
         &self,
         id: &str,
         points: &HashMap<u32, Vec<GatherPoint>>,
-        objects_at: &HashMap<[i64; 3], Vec<&LevelObject>>,
     ) -> Option<GuideGatherable> {
         let crc = lowercase_crc32(id);
         let gatherable = self.gatherables.get(crc)?;
@@ -749,17 +782,11 @@ impl<'a> SourceIndex<'a> {
             }
         }
         for point in points.get(&crc).into_iter().flatten() {
-            let cell = place_cell(point.place);
-            if !seen.insert(cell) {
+            if !seen.insert(place_cell(point.place)) {
                 continue;
             }
-            // Two objects on one place: which of them is the gatherable is Unknown.
-            let own = match objects_at.get(&cell).map(Vec::as_slice) {
-                Some([only]) => guide_object(only),
-                _ => GuideObject::default(),
-            };
+            let own = object_of_point(&self.objects_at, point.place);
             objects.push(GuideObject {
-                place: point.place,
                 id: point.plant.or(own.id),
                 ..own
             });
@@ -888,15 +915,8 @@ impl<'a> SourceIndex<'a> {
                 points.entry(point.gatherable).or_default().push(*point);
             }
         }
-        let mut objects_at: HashMap<[i64; 3], Vec<&LevelObject>> = HashMap::new();
-        for object in &self.level.objects {
-            objects_at
-                .entry(place_cell(object.place))
-                .or_default()
-                .push(object);
-        }
         ids.into_iter()
-            .filter_map(|id| self.gatherable(id, &points, &objects_at))
+            .filter_map(|id| self.gatherable(id, &points))
             .map(|entry| GuideGatherable {
                 objects: keep(entry.objects),
                 ..entry
@@ -940,7 +960,9 @@ impl<'a> SourceIndex<'a> {
             | GuideSource::Station { .. }
             | GuideSource::Buy { .. }
             | GuideSource::Chest
-            | GuideSource::Play { .. } => {}
+            | GuideSource::Play { .. }
+            | GuideSource::Lore { .. }
+            | GuideSource::Camp => {}
         }
     }
 }
@@ -952,6 +974,19 @@ fn guide_object(object: &LevelObject) -> GuideObject {
         id: object.id,
         tags: object.tags.clone(),
     }
+}
+
+/// The object at the point `place` of the level's metadata, one of `objects_at`. Two objects on
+/// one place: which of them the point means is Unknown, and the entry has the place alone.
+fn object_of_point(
+    objects_at: &HashMap<[i64; 3], Vec<&LevelObject>>,
+    place: [f32; 3],
+) -> GuideObject {
+    let own = match objects_at.get(&place_cell(place)).map(Vec::as_slice) {
+        Some([only]) => guide_object(only),
+        _ => GuideObject::default(),
+    };
+    GuideObject { place, ..own }
 }
 
 /// `objects`, or [`CELL_OBJECTS`] of each square of [`CELL_M`] when there are more than

@@ -735,6 +735,11 @@ fn level_records(
                 }
             })
             .collect(),
+        lore: world
+            .lore
+            .iter()
+            .map(|point| (point.lore_id, point.position))
+            .collect(),
         stations: guide_stations(world, towns),
         services: guide_services(world),
         landmarks: world
