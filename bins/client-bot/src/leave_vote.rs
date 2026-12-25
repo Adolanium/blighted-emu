@@ -3,7 +3,9 @@
 //! player starts it (6305), the server tells every player (6303), the others answer (6291), and
 //! after the result (6304) the match closes in 10 s.
 
-use nw_messages::social::group_calls::{ABANDON_VOTE_PASSED, AbandonPush};
+use nw_messages::social::group_calls::{ABANDON_VOTE_PASSED, AbandonPush, abandon_result_name};
+
+use crate::social::with_name;
 
 /// The recipe that starts the vote.
 pub const START: &str = "abandon_start";
@@ -89,7 +91,10 @@ impl LeaveVote {
     pub fn step(&mut self, news: &VoteNews, clock_ns: Option<u64>, inside_ms: u64) -> VoteNext {
         match news.result {
             Some(ABANDON_VOTE_PASSED) => return VoteNext::Passed,
-            Some(result) => return VoteNext::Failed(format!("the vote ended with {result}")),
+            Some(result) => {
+                let named = with_name(result, abandon_result_name(result));
+                return VoteNext::Failed(format!("the vote ended with {named}"));
+            }
             None => {}
         }
         if let Some(acted_ms) = self.acted_ms {
@@ -184,9 +189,9 @@ mod tests {
             VoteNext::Failed("the server did not start the vote".to_owned())
         );
         news.read(AbandonPush::Result(ABANDON_VOTE_PASSED - 1));
-        assert!(matches!(
+        assert_eq!(
             first.step(&news, None, START_AFTER_MS),
-            VoteNext::Failed(_)
-        ));
+            VoteNext::Failed("the vote ended with 4 (Timeout)".to_owned())
+        );
     }
 }

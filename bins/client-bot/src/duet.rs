@@ -40,6 +40,7 @@ use nw_messages::social::group_finder::{
     REMOVE_APPLICATION_SUCCESS_TYPE_INDEX, REMOVE_APPLICATION_TYPE_INDEX, REMOVE_MEMBER_TYPE_INDEX,
     SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX, SUBMIT_APPLICATION_TYPE_INDEX,
     UPDATE_GROUP_SUCCESS_TYPE_INDEX, UPDATE_GROUP_TYPE_INDEX, UPDATE_MEMBER_TYPE_INDEX,
+    decline_reason_name,
 };
 use nw_messages::social::groups::{
     CHOOSE_ROLE_TYPE_INDEX, GROUP_PING_TYPE_INDEX, GroupCall, KICK_VOTE_TYPE_INDEX,
@@ -61,7 +62,7 @@ use crate::errand::Scene;
 use crate::pairs::{Partner, Post};
 use crate::quest::QuestNext;
 use crate::sends::Fill;
-use crate::social::Finder;
+use crate::social::{Finder, with_name};
 use crate::tour::{
     ActOf, COMPANY_NOTE, Doing, Notes, Visit, bag_stack, company, company_create, company_deposit,
     company_leave, company_message, company_withdraw, own_place, play, request_id, result,
@@ -1337,9 +1338,12 @@ fn finder_add(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
 /// after (CAP-0050 1793933037034 ms).
 fn finder_joined(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     match scene.world.social().finder().declined() {
-        Some(reason) => Err(format!(
-            "the listing invite was declined for reason {reason}"
-        )),
+        Some(reason) => {
+            let named = with_name(u32::from(reason), decline_reason_name(reason));
+            Err(format!(
+                "the listing invite was declined for reason {named}"
+            ))
+        }
         None => partner_played::<CONFIRM, 1>(scene, notes),
     }
 }

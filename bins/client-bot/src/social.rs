@@ -68,6 +68,11 @@ pub fn character_text(id: &[u8; RAW_ID_LEN]) -> String {
     Uuid::from_bytes(*id).to_string()
 }
 
+/// `number` with the client's `name` for it, for a report.
+pub fn with_name(number: u32, name: Option<&str>) -> String {
+    name.map_or_else(|| number.to_string(), |name| format!("{number} ({name})"))
+}
+
 /// One side of a trade.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Offer {
