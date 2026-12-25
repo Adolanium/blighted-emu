@@ -1442,6 +1442,12 @@ impl StatusEffects {
         (1.0 + self.sum_by_type(rules, tag, |rule| &rule.damage_mods)).max(0.0)
     }
 
+    /// the share the abilities of the held effects add to a mob's hits
+    /// ([`StatusEffectRule::equipped_damage`])
+    fn equipped_damage(&self, rules: &StatusEffectRules) -> f64 {
+        self.sum_of(rules, |rule| rule.equipped_damage)
+    }
+
     /// The gathering efficiency the held effects add to gathers of tradeskill `tradeskill`
     /// (`EFF_*`: food and the music buffs, `MusicBuff_GatheringSpeed_*` 0.75).
     pub(super) fn gather_efficiency(&self, rules: &StatusEffectRules, tradeskill: &str) -> f64 {
@@ -2116,6 +2122,14 @@ impl SimWorld {
         self.mob_effects
             .get(&mob)
             .map_or(PLAIN_POTENCY, |effects| effects.damage_scale(rules, tag))
+            * (PLAIN_POTENCY + self.mob_equipped_damage(mob))
+    }
+
+    /// the share the abilities of mob `mob`'s effects add to its hits (`AI_Damage_Buff` 0.25)
+    pub(super) fn mob_equipped_damage(&self, mob: u64) -> f64 {
+        self.mob_effects.get(&mob).map_or(0.0, |effects| {
+            effects.equipped_damage(&self.content.status_effects)
+        })
     }
 
     /// Gives each mob the status effects this sim holds on it, for its tick: its tree reads
