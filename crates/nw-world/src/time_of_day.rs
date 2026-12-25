@@ -16,6 +16,9 @@
 //!   `DyePlantBlackWhite`, night only);
 //! - in encounter slices that an open world spawn group spawns (`enc_worldevent_*_walshamhaunt`,
 //!   `_perivillehaunt`, the khepri elite hunt, the tarot tower);
+//! - in the scenes of the random encounter masters (the two ghosts of
+//!   `randomencounter_ghosts00_16bs_generic`): [`crate::random_encounters`] gives their spawns the
+//!   time;
 //! - on props and spawners the client loads with the level and the server does not run (pirate
 //!   flags by day or night, glyph chest force fields, the lucky rabbit spawner of the fast travel
 //!   shrines, spawn group masters of no open world encounter).
@@ -74,7 +77,7 @@ impl Names {
 
 impl TimeOfDay {
     /// The flags of a `TimeOfDayConstraintComponent` element; a missing flag is off.
-    fn of(component: &Element) -> Self {
+    pub(crate) fn of(component: &Element) -> Self {
         let names = Names::new();
         let all = descendants(component);
         let flag = |name: u32| {

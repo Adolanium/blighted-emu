@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `content-tool random-encounters`: the random encounter file ([`nw_world::random_encounters`])
-//! from the game paks: each open world capital of a [`MASTER_PREFIX`] slice, with each scene its
+//! from the game paks: each open world capital of a master slice ([`is_master_slice`]), with each scene its
 //! area spawner may spawn (through its alias of category slices, whose spawners name scene
 //! slices) at each of its locations, and the world place and vitals row of each mob of the
 //! scene there.
@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use nw_content::ContentBundle;
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RANDOM_ENCOUNTERS};
-use nw_world::area_levels::AreaLevels;
+use nw_world::area_levels::{AreaLevels, AreaPostfixes, areas_near};
 use nw_world::level_script::{ScriptEntity, SliceScript, Spawner, Transform, slice_script};
 use nw_world::random_encounters::{
-    EncounterChoice, HeldSpawner, MASTER_PREFIX, RandomEncounter, RandomEncounters, SceneMob,
+    EncounterChoice, HeldSpawner, RandomEncounter, RandomEncounters, SceneMob, is_master_slice,
 };
 use nw_world::records::{VitalsSpawn, WorldFile};
 use nw_world::refresh_zones::{ZoneUse, zone_uses};
@@ -22,12 +22,12 @@ use nw_world::spawner_mobs::respawn_of;
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
-    DungeonScriptsBuildError, PakSlices, SliceSource, file_name, position_of, read_alias,
-    read_script, script_placements, slice_root,
+    DungeonScriptsBuildError, PakSlices, SliceSource, position_of, read_alias, read_script,
+    script_placements, slice_root,
 };
 use crate::error::ToolError;
 use crate::seasonal_spawns::area_spawner;
-use crate::world::area_levels;
+use crate::world::{area_levels, area_postfixes};
 
 /// The most slices from a master's spawner to a scene's: the master names a category, whose
 /// spawner names a scene (Observed: `randomencounter_category_16bs_sandelemental`), with one
@@ -88,11 +88,6 @@ pub struct RandomEncountersReport {
     pub missing_slices: Vec<String>,
 }
 
-/// Whether the capital that places the slice at `path` is a random encounter master.
-pub fn is_master(path: &str) -> bool {
-    file_name(path).to_lowercase().starts_with(MASTER_PREFIX)
-}
-
 /// The mobs of `script` (a scene slice) placed in `frame`: each spawner entity with a vitals row,
 /// with its respawn times. The refresh zones use its spawners as `uses` says ([`zone_uses`]).
 pub fn scene_mobs(
@@ -122,7 +117,10 @@ fn scene_mob(script: &SliceScript, entity: &ScriptEntity, frame: &Transform) -> 
         category_id: variant.category_id.clone(),
         level: variant.level,
         takes_area_level: variant.takes_area_level,
+        takes_area_postfix: variant.takes_area_postfix,
         position: position_of(&frame.then(&script.placement_of(entity.id))),
+        luck_percent: entity.luck_percent,
+        time_of_day: entity.time_of_day,
         respawn: None,
     })
 }
@@ -197,7 +195,7 @@ fn master_of(
     script: &SliceScript,
     capital: &Transform,
 ) -> Result<Option<RandomEncounter>, ToolError> {
-    let Some((entity, _)) = area_spawner(script) else {
+    let Some((entity, rules)) = area_spawner(script) else {
         return Ok(None);
     };
     let Some(spawner) = &entity.spawner else {
@@ -234,6 +232,7 @@ fn master_of(
     Ok(Some(RandomEncounter {
         capital: position_of(capital),
         choices,
+        live_count: rules.live_count,
         listed,
     }))
 }
@@ -403,21 +402,26 @@ fn held_of(
     Ok(held)
 }
 
-/// Gives each choice's mob that takes the level of its area that level: the area of the spawn of
-/// `vitals` nearest to it.
-fn take_area_levels(
+/// Gives each choice's mob that takes the level or the category postfix of its area those: the area
+/// of the spawn of `vitals` nearest to it.
+fn take_area_values(
     encounters: &mut [RandomEncounter],
-    levels: &AreaLevels,
+    (levels, postfixes): (&AreaLevels, &AreaPostfixes),
     vitals: &[VitalsSpawn],
 ) {
     let mobs = encounters
         .iter_mut()
         .flat_map(|encounter| &mut encounter.choices)
         .flat_map(|choice| &mut choice.mobs)
-        .filter(|mob| mob.takes_area_level);
+        .filter(|mob| mob.takes_area_level || mob.takes_area_postfix);
     for mob in mobs {
-        if let Some(level) = levels.level_near(vitals, &mob.position) {
+        let areas = areas_near(vitals, &mob.position);
+        if let Some(level) = levels.level(areas).filter(|_| mob.takes_area_level) {
             mob.level = level;
+        }
+        let category = postfixes.category(areas, &mob.category_id);
+        if let Some(category) = category.filter(|_| mob.takes_area_postfix) {
+            mob.category_id = category;
         }
     }
 }
@@ -433,12 +437,14 @@ pub fn build_random_encounters(
     index: &PakIndex,
     layout: &ContentLayout,
 ) -> Result<RandomEncountersReport, ToolError> {
-    let levels = area_levels(&ContentBundle::load(layout)?.tables);
+    let tables = ContentBundle::load(layout)?.tables;
+    let (levels, postfixes) = (area_levels(&tables), area_postfixes(&tables));
+    drop(tables);
     let vitals = WorldFile::load(layout, OPEN_WORLD_LEVEL)?.vitals;
     let mut slices = PakSlices::new(index);
     let mut report = RandomEncountersReport::default();
     let mut encounters = Vec::new();
-    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, is_master)? {
+    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, is_master_slice)? {
         report.capitals += 1;
         let Some(script) = read_script(&mut slices, &path, &mut report.missing_slices)? else {
             report.skipped += 1;
@@ -461,9 +467,13 @@ pub fn build_random_encounters(
             _ => report.skipped += 1,
         }
     }
-    take_area_levels(&mut encounters, &levels, &vitals);
+    take_area_values(&mut encounters, (&levels, &postfixes), &vitals);
     let mut placed: BTreeMap<String, Vec<Transform>> = BTreeMap::new();
-    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, |path| !is_master(path))? {
+    // A capital can name its slice without the slices folder (`placed_script`), so that only a
+    // path that is there is its slice.
+    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, |path| {
+        index.has(path) && !is_master_slice(path)
+    })? {
         placed.entry(path).or_default().push(capital);
     }
     let paths: Vec<String> = placed.keys().cloned().collect();
@@ -506,6 +516,7 @@ mod tests {
     use nw_world::level_script::{
         AssetRef, ScheduleConstraint, SpawnerKind, SpawnerRules, VitalsVariant,
     };
+    use nw_world::time_of_day::TimeOfDay;
 
     const SOLDIER: &str = "Sand_Elemental_Soldier";
     const CATEGORY: &str = "Sand_Elemental_Soldier_16BS01";
@@ -524,10 +535,13 @@ mod tests {
 
     #[test]
     fn a_master_capital_is_known_by_its_slice_file_name() {
-        assert!(is_master(
+        assert!(is_master_slice(
             "coatgen/37f5fcb/worldevent_randomencounter_spawner_master_551533534.dynamicslice"
         ));
-        assert!(!is_master(
+        assert!(is_master_slice(
+            "coatgen/ca2ac125/worldevent_randomencounter_spawner_15ec_all_2387349255.dynamicslice"
+        ));
+        assert!(!is_master_slice(
             "slices/worldevents/randomencounter/scenes/randomencounter_dryad01.dynamicslice"
         ));
     }
@@ -569,6 +583,26 @@ mod tests {
                 ..SceneMob::default()
             }]
         );
+    }
+
+    #[test]
+    fn a_scene_mob_keeps_the_luck_and_the_time_of_day_of_its_spawner() {
+        const LUCK_PERCENT: f32 = 65.0;
+        const NIGHT: TimeOfDay = TimeOfDay {
+            night: true,
+            dawn: false,
+            day: false,
+            dusk: false,
+            despawn_on_end: true,
+        };
+        let mut script = rabbit_scene();
+        script.entities[0].luck_percent = Some(LUCK_PERCENT);
+        script.entities[0].time_of_day = Some(NIGHT);
+
+        let mobs = scene_mobs(&script, &HashMap::new(), &at(CAPITAL));
+
+        assert_eq!(mobs[0].luck_percent, Some(LUCK_PERCENT));
+        assert_eq!(mobs[0].time_of_day, Some(NIGHT));
     }
 
     /// The point spawners of the scene slices respawn after 360 s (build 25810808).
@@ -792,10 +826,12 @@ mod tests {
     /// spawner's own place, and the file keeps those places too.
     #[test]
     fn a_master_lists_its_scenes_at_each_location_and_at_its_spawners_own_place() {
+        /// `m_liveCount` of the master of Ebonscale Reach.
+        const LIVE_COUNT: u32 = 5;
         let mut area = spawner(SPAWNER_ID, SCENE);
         area.rules = Some(nw_world::level_script::SpawnerRules {
             kind: nw_world::level_script::SpawnerKind::Area,
-            live_count: 1,
+            live_count: LIVE_COUNT,
             respawn_s: [120.0, 120.0],
             spawn_on_enable: true,
             respawn_after_death: true,
@@ -818,6 +854,7 @@ mod tests {
             .expect("walk")
             .expect("a master");
 
+        assert_eq!(master.live_count, LIVE_COUNT);
         let choices: Vec<(usize, [f32; 3])> = master
             .choices
             .iter()
@@ -838,17 +875,21 @@ mod tests {
     }
 
     #[test]
-    fn a_choices_mob_with_the_switch_takes_the_level_of_the_nearest_spawns_area() {
+    fn a_choices_mob_with_a_switch_takes_the_level_and_postfix_of_the_nearest_spawns_area() {
         const AREA: u16 = 9178;
-        let mob = |takes_area_level| SceneMob {
+        const COYOTE: &str = "Desert_Coyote";
+        const COYOTE_OF_AREA: &str = "Desert_Coyote_16BS08";
+        let mob = |takes_area_level, takes_area_postfix| SceneMob {
+            category_id: COYOTE.to_owned(),
             level: LEVEL,
             takes_area_level,
+            takes_area_postfix,
             position: CAPITAL.map(|value| value as f32),
             ..SceneMob::default()
         };
         let mut encounters = [RandomEncounter {
             choices: vec![EncounterChoice {
-                mobs: vec![mob(true), mob(false)],
+                mobs: vec![mob(true, false), mob(false, true)],
                 ..EncounterChoice::default()
             }],
             ..RandomEncounter::default()
@@ -858,17 +899,20 @@ mod tests {
             ..VitalsSpawn::default()
         }];
 
-        take_area_levels(
+        take_area_values(
             &mut encounters,
-            &AreaLevels::of([(AREA.into(), Some(63))]),
+            (
+                &AreaLevels::of([(AREA.into(), Some(63))]),
+                &AreaPostfixes::of([(AREA.into(), Some("_16BS08"))], [COYOTE_OF_AREA]),
+            ),
             &vitals,
         );
 
-        let levels: Vec<u32> = encounters[0].choices[0]
+        let taken: Vec<(u32, &str)> = encounters[0].choices[0]
             .mobs
             .iter()
-            .map(|mob| mob.level)
+            .map(|mob| (mob.level, mob.category_id.as_str()))
             .collect();
-        assert_eq!(levels, [63, LEVEL]);
+        assert_eq!(taken, [(63, COYOTE), (LEVEL, COYOTE_OF_AREA)]);
     }
 }

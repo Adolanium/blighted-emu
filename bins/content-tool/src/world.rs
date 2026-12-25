@@ -18,7 +18,7 @@ use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
-use nw_world::area_levels::AreaLevels;
+use nw_world::area_levels::{AreaLevels, AreaPostfixes};
 use nw_world::capitals::{capital_asset, parse_capitals_and_cookies};
 use nw_world::child_slices::{
     PlacedChild, PlacedGroup, SliceChildren, capital_placement, flat_copy_source_file, mob_groups,
@@ -714,6 +714,25 @@ pub(crate) fn area_levels(tables: &Tables) -> AreaLevels {
             .iter()
             .flat_map(|table| &table.rows)
             .map(|row| (row.territory_id, row.ai_variant_level_override)),
+    )
+}
+
+/// The category postfix of each area of `tables` that has one.
+pub(crate) fn area_postfixes(tables: &Tables) -> AreaPostfixes {
+    AreaPostfixes::of(
+        tables
+            .territory_definition
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| {
+                let postfix = row.ai_variant_vitals_category_postfix_override.as_deref();
+                (row.territory_id, postfix)
+            }),
+        tables
+            .vitals_category_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| row.vitals_category_id.as_str()),
     )
 }
 
