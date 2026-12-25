@@ -466,8 +466,9 @@ pub const CHASE_GIVE_UP_MS: u64 = 10_000;
 /// A bot that walks straight at a goal for this long and comes no farther than
 /// [`CHASE_PROGRESS_M`] goes on by the way map, before it jumps at what is in its way, ms.
 pub const CHASE_WAY_MS: u64 = 2_000;
-/// How far a bot that walks at goals must come to count as progress, m.
-pub const CHASE_PROGRESS_M: f32 = 1.0;
+/// How far a bot that walks at goals must come to count as progress, m (over the 4.7 m of rock
+/// along which a bot slid to and fro for 3 minutes while an enemy 16 m away shot at it).
+pub const CHASE_PROGRESS_M: f32 = 5.0;
 /// A goal the bot gave up on is a goal again within this distance, m: a mob that comes round the
 /// wall to the bot gets fought.
 pub const CHASE_AGAIN_M: f32 = 6.0;
@@ -2189,6 +2190,19 @@ mod tests {
             !chase.skips(MOB, CHASE_AGAIN_M),
             "a mob that comes near is fought"
         );
+    }
+
+    #[test]
+    fn a_bot_that_slides_to_and_fro_at_a_rock_goes_round_it() {
+        const MOB: u64 = 7;
+        const SLIDE_MS: usize = 1_000;
+        const ENDS: [[f32; 2]; 2] = [[7718.3, 3757.0], [7721.4, 3760.5]];
+        let mut chase = Chase::default();
+        for (at, now_ms) in ENDS.iter().cycle().zip((0..=CHASE_WAY_MS).step_by(SLIDE_MS)) {
+            assert_eq!(chase.by_way, None);
+            chase.walk_at(MOB, *at, now_ms);
+        }
+        assert_eq!(chase.by_way, Some(MOB));
     }
 
     #[test]
