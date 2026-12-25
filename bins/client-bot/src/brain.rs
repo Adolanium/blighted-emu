@@ -56,7 +56,7 @@ use crate::ways::{Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 312] = [
+pub const ACTIONS: [&str; 314] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -185,6 +185,7 @@ pub const ACTIONS: [&str; 312] = [
     "house_travel",
     "house_travel_reset",
     "house_view",
+    "invite_option",
     "item_lock",
     "leave_tutorial",
     "loadout_add",
@@ -320,6 +321,7 @@ pub const ACTIONS: [&str; 312] = [
     "trade_cancel",
     "trade_coins",
     "trade_confirm",
+    "trade_ask_blocked",
     "trade_invite",
     "trade_items",
     "trade_lock",

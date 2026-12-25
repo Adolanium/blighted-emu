@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::RAW_ID_LEN;
+use nw_messages::generic_invite::OPTION_CHANGED_TYPE_INDEX;
 use nw_messages::items::{ITEM_BOUND, ITEM_LOCKED};
 use nw_messages::p2p_trade::{
     OfferedStack, UPDATE_OFFERED_COIN_TYPE_INDEX, UPDATE_OFFERED_ITEMS_TYPE_INDEX, failure,
@@ -51,7 +52,8 @@ use nw_messages::social::guilds::{
 };
 use nw_messages::social::players::{
     CLEAR_SOCIAL_BLOCK_TYPE_INDEX, FRIEND_STATUS_CHANGE_TYPE_INDEX, PlayerCall,
-    SEARCH_PLAYERS_TYPE_INDEX, SET_SOCIAL_BLOCK_TYPE_INDEX,
+    SEARCH_PLAYERS_TYPE_INDEX, SET_SOCIAL_BLOCK_TYPE_INDEX, STREAMER_MODE_SYNC_TYPE_INDEX,
+    STREAMER_MODE_TRADE,
 };
 
 use crate::brain::distance;
@@ -143,6 +145,8 @@ pub(crate) struct DuetNotes {
     groups: [Option<u64>; 2],
     /// The Group Finder before the last call.
     finder: Finder,
+    /// Whether an invite came while the bot blocked them.
+    invited: bool,
 }
 
 /// One stop of the two bots.
@@ -236,6 +240,23 @@ const STOPS: &[Stop] = &[
         name: "trade refused",
         first: &[near, trade_ask, trade_refused],
         second: &[near, trade_refuse, invite_gone],
+    },
+    Stop {
+        name: "trade blocked",
+        first: &[
+            near,
+            partner_played::<INVITE_OPTION, 1>,
+            trade_ask_blocked,
+            partner_played::<INVITE_OPTION, 2>,
+        ],
+        second: &[
+            near,
+            trade_block,
+            partner_played::<ASK_BLOCKED, 1>,
+            watch_invites,
+            trade_allow,
+            never_invited,
+        ],
     },
     Stop {
         name: "company",
@@ -489,16 +510,24 @@ const CHAT: &[ActOf] = &[
 
 /// The recipes one bot waits for that the server tells it nothing of, as [`partner_played`]
 /// names them.
-const TOLD_RECIPES: [&str; 4] = [
+const TOLD_RECIPES: [&str; 6] = [
     "finder_apply",
     "finder_confirm",
     "finder_convert",
     "finder_update",
+    "invite_option",
+    "trade_ask_blocked",
 ];
 const APPLY: usize = 0;
 const CONFIRM: usize = 1;
 const CONVERT: usize = 2;
 const UPDATE: usize = 3;
+const INVITE_OPTION: usize = 4;
+const ASK_BLOCKED: usize = 5;
+/// How long the bot looks for an invite it blocked, ms (retail invites show after 64 to 102 ms).
+const BLOCKED_INVITE_MS: u64 = 3_000;
+/// The activity of a trade invite (CRC-32 of its lowercase name).
+static TRADE_ACTIVITY: LazyLock<u32> = LazyLock::new(|| lowercase_crc32("trade"));
 
 /// The partner's character id.
 fn partner(notes: &Notes) -> Result<String, String> {
@@ -743,6 +772,59 @@ fn trade_refuse(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
         "trade_refuse",
         "no invite to a trade came",
     ))
+}
+
+/// The switch "block trade invites": the streamer settings and the invite option in one frame
+/// (CAP-0058, 1794066174173 ms).
+fn trade_switch(blocked: bool) -> Doing {
+    let bits = if blocked { STREAMER_MODE_TRADE } else { 0 };
+    let settings = SocialCall::Player(PlayerCall::StreamerMode {
+        settings: bits.to_le_bytes(),
+    });
+    let option = Fill::InviteOption {
+        activity: *TRADE_ACTIVITY,
+        enabled: !blocked,
+    };
+    play(
+        "invite_option",
+        vec![
+            (STREAMER_MODE_SYNC_TYPE_INDEX, Fill::Social(settings)),
+            (OPTION_CHANGED_TYPE_INDEX, option),
+        ],
+    )
+}
+
+fn trade_block(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    notes.duet.invited = false;
+    Ok(trade_switch(true))
+}
+
+fn trade_allow(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(trade_switch(false))
+}
+
+fn trade_ask_blocked(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    partner(notes)?;
+    Ok(play("trade_ask_blocked", Vec::new()))
+}
+
+/// The bot looks for an invite for a moment; [`never_invited`] judges once they are let through
+/// again.
+fn watch_invites(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    notes.duet.invited |= scene.world.generic_invite();
+    Ok(if scene.now_ms < notes.duet.act_ms + BLOCKED_INVITE_MS {
+        Doing::Wait
+    } else {
+        Doing::Seen
+    })
+}
+
+fn never_invited(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    Ok(if notes.duet.invited {
+        Doing::Failed("a blocked trade invite came".to_owned())
+    } else {
+        Doing::Seen
+    })
 }
 
 fn invite_gone(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
@@ -1964,6 +2046,29 @@ mod tests {
         ] {
             assert_eq!(number, channel.wire());
         }
+    }
+
+    #[test]
+    fn a_blocked_invite_that_comes_fails_the_stop_after_the_block_is_off() {
+        let mut notes = Notes::default();
+        let world = World::default();
+        let end = scene(&world, BLOCKED_INVITE_MS);
+        for (invited, over) in [
+            (false, Doing::Seen),
+            (
+                true,
+                Doing::Failed("a blocked trade invite came".to_owned()),
+            ),
+        ] {
+            notes.duet.invited = invited;
+            assert_eq!(
+                watch_invites(&scene(&world, 0), &mut notes),
+                Ok(Doing::Wait)
+            );
+            assert_eq!(watch_invites(&end, &mut notes), Ok(Doing::Seen));
+            assert_eq!(never_invited(&end, &mut notes), Ok(over));
+        }
+        assert_eq!(*TRADE_ACTIVITY, 0x7e1a_4366, "the retail bytes of CAP-0058");
     }
 
     /// Each recipe the bots wait for is one of the folder.

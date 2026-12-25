@@ -42,7 +42,8 @@ use nw_messages::facet::{
 use nw_messages::fishing::{self, FishingClientMsg};
 use nw_messages::game_mode::{self, CATACOMBS_ACTIVITY, GameModeClientMsg};
 use nw_messages::generic_invite::{
-    InviteCall, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX, SEND_NEW_INVITE_TYPE_INDEX,
+    InviteCall, OPTION_CHANGED_TYPE_INDEX, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX,
+    SEND_NEW_INVITE_TYPE_INDEX,
 };
 use nw_messages::item_calls::DropEntry;
 use nw_messages::item_descriptor::ShortItemDescriptor;
@@ -273,6 +274,8 @@ impl Need {
             | players::SET_SOCIAL_BLOCK_TYPE_INDEX
             | players::CLEAR_SOCIAL_BLOCK_TYPE_INDEX
             | players::SEARCH_PLAYERS_TYPE_INDEX
+            | players::STREAMER_MODE_SYNC_TYPE_INDEX
+            | OPTION_CHANGED_TYPE_INDEX
             | chat::SET_CHAT_MUTE_TYPE_INDEX
             | chat::CLEAR_CHAT_MUTE_TYPE_INDEX
             | players::FRIEND_STATUS_CHANGE_TYPE_INDEX
@@ -380,6 +383,13 @@ pub enum Fill {
     Character(String),
     /// The invite the accept answers.
     GroupInvite([u8; RAW_ID_LEN]),
+    /// Whether the player takes invites to an activity (3407).
+    InviteOption {
+        /// The CRC-32 of the lowercase activity.
+        activity: u32,
+        /// Whether they are let through.
+        enabled: bool,
+    },
     /// An equip (3895): the item's bag slot, units and instance and the paperdoll slot.
     Equip {
         /// The bag slot.
@@ -1178,6 +1188,18 @@ impl ClientCall for EconomyCall {
         match (fill, self) {
             (Fill::Character(character), Self::Invite(InviteCall::Send { target, .. })) => {
                 *target = character.clone().into_bytes();
+            }
+            (
+                Fill::InviteOption {
+                    activity: of,
+                    enabled: state,
+                },
+                Self::Invite(InviteCall::OptionChanged {
+                    activity, enabled, ..
+                }),
+            ) => {
+                *activity = *of;
+                *enabled = *state;
             }
             (Fill::ShopBuy { conversion, count }, Self::Shop(call)) => {
                 call.conversion = *conversion;
@@ -2979,6 +3001,9 @@ mod tests {
                     request: 1,
                     character,
                 }),
+                SocialCall::Player(PlayerCall::StreamerMode {
+                    settings: [0x10, 0],
+                }),
             ]
         };
         for (retail, own) in of("retail").iter().zip(of(PARTNER)) {
@@ -3028,6 +3053,21 @@ mod tests {
             answer: 1,
         });
         assert_eq!(filled, expected.encode(header).expect("encodes"));
+        let option = |activity, enabled| InviteCall::OptionChanged {
+            header: FacetHeader::of(component::TIME, 7),
+            activity,
+            enabled,
+        };
+        let own = Fill::InviteOption {
+            activity: 4,
+            enabled: true,
+        };
+        let retail = option(3, false).encode().expect("encodes");
+        assert_eq!(
+            own.apply(OPTION_CHANGED_TYPE_INDEX, &retail)
+                .expect("fills"),
+            option(4, true).encode().expect("encodes")
+        );
         let challenge = InviteCall::Send {
             header: FacetHeader::of(component::TIME, 7),
             activity: 3,

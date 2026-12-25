@@ -27,6 +27,7 @@ use nw_messages::fishing::FISHING_TYPE_INDEX;
 use nw_messages::game_mode::{
     ROLE_SELECTION_CANCELED_TYPE_INDEX, START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX,
 };
+use nw_messages::generic_invite::INVITE_FAILED_TYPE_INDEX;
 use nw_messages::interactor::INTERACTOR_TYPE_INDEX;
 use nw_messages::item_calls::REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX;
 use nw_messages::items::ITEM_LOCKED;
@@ -1450,6 +1451,7 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "trade_invite" | "duel" => return vec![Expect::Invited(true)],
         // `trading_between_players`: 2652 to both sides after the answer, 2179 with 17 to both
         // sides after a cancel; the refused invite is gone after 50 ms.
+        "trade_ask_blocked" => return came(Sign::Message(INVITE_FAILED_TYPE_INDEX)),
         "trade_accept" => return vec![Expect::Trading(true)],
         "trade_refuse" => return vec![Expect::Invited(false)],
         "trade_lock" => return vec![Expect::OfferLocked],
@@ -1584,6 +1586,7 @@ fn doubt_of(recipe: &Recipe, expects: &[Expect], world: &World) -> Option<String
     let doubt = match recipe.name.as_str() {
         DESK_RECIPE => return desk_access(world).err(),
         "take_all" => "an empty container gives nothing",
+        "trade_ask_blocked" => "no capture shows the answer to a blocked invite",
         "storage_put_class" | "storage_take_class" => "nothing of the class may be there",
         // `taxes_due_ns` is 7 days after the purchase or the last payment
         "house_pay_taxes" if due(|house| house.taxes_due_ns) => "no tax may be due yet",
