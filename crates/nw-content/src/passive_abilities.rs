@@ -85,6 +85,8 @@ const BLOCKING_ROWS: [&str; 2] = [
 ];
 /// The `DamageData.IsRanged` cell of a ranged row (the others write `0` or nothing).
 const RANGED_CELL: &str = "1";
+/// The `DamageData.AttackType` of an ability's hit.
+const ABILITY_ATTACK: &str = "Ability";
 /// The `CDRImmediatelyOptions` that shortens every ability of the held weapon.
 const ACTIVE_WEAPON_SCOPE: &str = "ActiveWeapon";
 /// The `CDRImmediatelyOptions` that shortens every ability but the named one.
@@ -2060,6 +2062,15 @@ pub struct HitTraits {
     pub category: DamageCategory,
 }
 
+impl HitTraits {
+    /// whether it is a normal shot, which hits by its ammo's factor. an ability's does not
+    /// (Observed, retail level 26 to 32: 14 hits of the bow's `Bow_ExplosionShot_Projectile`
+    /// fit its 0.5 alone, none 0.5 x 1.2, with normal shots of 1.0 x 1.2 in the same play)
+    pub fn takes_ammo(&self) -> bool {
+        self.ranged && self.attack_type.as_deref() != Some(ABILITY_ATTACK)
+    }
+}
+
 /// Every passive ability that combat events fire, and the traits of every damage row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PassiveAbilities {
@@ -2874,5 +2885,19 @@ mod tests {
         );
         assert!(!Trigger::BlockedHitTaken.by_holder());
         assert!(Trigger::TargetBlockBreak.by_holder());
+    }
+
+    #[test]
+    fn a_normal_shot_takes_the_ammo_s_factor_and_an_ability_does_not() {
+        let hit = |attack_type: &str, ranged| HitTraits {
+            attack_type: Some(attack_type.to_owned()),
+            ranged,
+            damage_type: None,
+            category: DamageCategory::Physical,
+        };
+        assert!(hit("Light", true).takes_ammo());
+        assert!(hit("Heavy", true).takes_ammo());
+        assert!(!hit(ABILITY_ATTACK, true).takes_ammo());
+        assert!(!hit("Light", false).takes_ammo());
     }
 }

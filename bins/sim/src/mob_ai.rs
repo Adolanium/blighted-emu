@@ -1408,6 +1408,8 @@ pub struct RangedClip {
     /// `SliceOverride`: the projectile slice (lower-case pak path); `None` when the clip names
     /// none.
     pub slice: Option<String>,
+    /// the creature's ammo item, whose damage factor the shot takes
+    pub ammo: Option<String>,
     /// `AILeadTarget`: it aims where the target will be when it gets there.
     pub lead: bool,
     /// `AILeadTargetMaxAngle`: how far from the target the lead may turn the aim (radians).
@@ -2794,6 +2796,7 @@ impl MindState {
                         ranged: ranged.map(|ranged| RangedClip {
                             attack: ai.name(ranged.attack).to_owned(),
                             slice: ranged.slice.map(|slice| ai.name(slice).to_lowercase()),
+                            ammo: arch.ammo_item.map(|item| ai.name(item).to_owned()),
                             lead: ranged.lead,
                             lead_max_rad: ranged.lead_max_rad,
                             speed_mps: ranged.speed_mps,

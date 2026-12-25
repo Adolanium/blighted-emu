@@ -166,7 +166,7 @@ pub struct CombatSettings {
     pub sleep_after_ms: u64,
     /// A player's melee reach in an attack request without a swing (`SimWorld::attack`).
     pub attack_reach_m: f32,
-    /// Time from a mob's death to its respawn.
+    /// How long no player is near its camp before a normal dead mob comes back.
     pub mob_respawn_ms: u64,
     /// Whether a dead world mob comes back after its respawn time: `true` from the config, set
     /// to `false` for an expedition's instance sim at its start
@@ -229,6 +229,10 @@ pub mod test_support {
     pub const TEST_RANGED_ITEM: &str = "Test_Mob_Crossbow";
     /// The weapon row of [`TEST_RANGED_ITEM`].
     const TEST_RANGED_WEAPON: &str = "Test_Mob_CrossbowT1";
+    /// An ammo item.
+    pub const TEST_STRONG_AMMO: &str = "Test_Strong_Shot";
+    /// its damage factor
+    pub const TEST_STRONG_AMMO_DAMAGE: f64 = 2.0;
     /// The installed player attack table.
     pub fn test_player_attacks() -> PlayerAttacks {
         PlayerAttacks::load(&nw_content::layout::repo_layout()).expect("player attack table")
@@ -356,6 +360,7 @@ pub mod test_support {
                     block_stability: 0.0,
                     ranged_block: None,
                     stagger_damage: 0.0,
+                    shot_damage: 1.0,
                 },
             )],
             attacks: test_attack_rows(&rows.damage_table)
@@ -374,6 +379,7 @@ pub mod test_support {
                 TEST_RANGED_WEAPON.to_owned(),
                 crate::mob_ai::test_support::TEST_RANGED_PROFILE.to_owned(),
             )],
+            ammo_damage: vec![(TEST_STRONG_AMMO.to_owned(), TEST_STRONG_AMMO_DAMAGE)],
             ..CombatSource::default()
         }
     }

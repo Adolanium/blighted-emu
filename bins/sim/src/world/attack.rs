@@ -30,7 +30,7 @@ use nw_content::combat::{
     AffixDamage, AttackRow, CombatData, DamageCategory, IncomingHit, LevelRow, MobGuard,
     RangedBlock, TauntRow, WeaponRow,
 };
-use nw_content::passive_abilities::Trigger;
+use nw_content::passive_abilities::{HitTraits, Trigger};
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
 use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
@@ -1029,7 +1029,7 @@ impl SimWorld {
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let attack = PlayerAttack {
             base_damage: weapon.base_damage * gear_score.map_or(1.0, weapon_damage_scale),
-            coefficient: row.coefficient,
+            coefficient: row.coefficient * self.shot_damage(&weapon, row),
             scaling: self.damage_scaling(entity, &weapon),
             can_crit: row.can_crit,
             crit_chance,
@@ -1390,6 +1390,21 @@ impl SimWorld {
         Err(AttackRefusal::TooFast)
     }
 
+    /// the ammo's damage factor on a hit of `row` with `weapon`, on a mob or a player (the
+    /// latter Inferred)
+    fn shot_damage(&self, weapon: &WeaponRow, row: &AttackRow) -> f64 {
+        let shot = self
+            .content
+            .passive_abilities
+            .hit(RowKey::of(&row.table, &row.damage_id))
+            .is_some_and(HitTraits::takes_ammo);
+        if shot {
+            weapon.shot_damage
+        } else {
+            PLAIN_DAMAGE_FACTOR
+        }
+    }
+
     /// Lands one hit of `strike` at `now_ms`: rolls the damage of its weapon (else the config's)
     /// and row against the target's level, applies it here or sends it to the target's sim, and
     /// tells the attacker with the message `dealt` makes of the amount, the crit, the kill and the
@@ -1466,7 +1481,7 @@ impl SimWorld {
         let attack = PlayerAttack {
             base_damage: weapon.base_damage
                 * held.map_or(1.0, |(_, gear_score)| weapon_damage_scale(gear_score)),
-            coefficient: row.coefficient,
+            coefficient: row.coefficient * self.shot_damage(&weapon, row),
             scaling: self.damage_scaling(entity, &weapon),
             can_crit: row.can_crit,
             crit_chance,
@@ -3339,6 +3354,11 @@ impl SimWorld {
                 .weapon
                 .as_deref()
                 .and_then(|weapon| data.weapon_of_item(weapon));
+            let ammo = strike
+                .ranged
+                .as_ref()
+                .and_then(|clip| clip.ammo.as_deref())
+                .map_or(PLAIN_DAMAGE_FACTOR, |ammo| data.ammo_damage(ammo));
             let incoming = self.incoming_hit(intent.mob, defender, row);
             let block_stamina = weapon
                 // A few dozen stamina points.
@@ -3348,7 +3368,7 @@ impl SimWorld {
             return MobHitStyle {
                 tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
                 affix: row.affix,
-                damage_scale: row.coefficient,
+                damage_scale: row.coefficient * ammo,
                 block_stamina: block_stamina * empower,
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
                 ranged: false,

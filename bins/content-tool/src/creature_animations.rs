@@ -63,6 +63,8 @@ const OFF_HAND_SLOT: u32 = 27;
 /// is `EquippableMouth` with the `AI_Ghost` ranged profile its `LightningBolt` clip fires,
 /// game data sweep 2026-11-17; wolves hold `Wolf_Teeth` there).
 const MOUTH_SLOT: u32 = 21;
+/// the paperdoll slot of a creature's ammo (`ShotT2` on 26 slices of riflemen and pistoleers)
+const AMMO_SLOT: u32 = 13;
 /// The separator of a `MannequinTag` cell (retail `1H_Melee,Club`).
 const MANNEQUIN_TAG_SEPARATOR: char = ',';
 /// A creature's body collider component's fields: the filter and the radius by name (their CRCs
@@ -834,6 +836,13 @@ pub fn weapon_item(root: &Element) -> Option<String> {
     let mut all = Vec::new();
     descendants(root, &mut all);
     hand_item_in(&all, MAIN_HAND_SLOT).or_else(|| hand_item_in(&all, MOUTH_SLOT))
+}
+
+/// the ammo item of the creature slice `root`'s paperdoll
+pub fn ammo_item(root: &Element) -> Option<String> {
+    let mut all = Vec::new();
+    descendants(root, &mut all);
+    hand_item_in(&all, AMMO_SLOT)
 }
 
 /// The item of paperdoll slot `hand` among the elements `all` of a slice.
@@ -1791,7 +1800,6 @@ mod tests {
                 ],
             )
         };
-        const AMMO_SLOT: u32 = 13;
         let ghost = Element::with_children(
             0,
             vec![
@@ -1803,6 +1811,7 @@ mod tests {
             weapon_item(&ghost).as_deref(),
             Some("Ghost_Shipwrecked_Weapon")
         );
+        assert_eq!(ammo_item(&ghost).as_deref(), Some("ShotT2"));
         let soldier = Element::with_children(
             0,
             vec![
@@ -1815,6 +1824,7 @@ mod tests {
             Some("Weapon_AI_Dryad_Soldier"),
             "the main hand first"
         );
+        assert_eq!(ammo_item(&soldier), None);
     }
 
     #[test]

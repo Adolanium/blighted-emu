@@ -57,7 +57,7 @@ use nw_world::level_script::{
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
 
-use crate::creature_animations::{read_databases, read_entries, text_of, weapon_item};
+use crate::creature_animations::{ammo_item, read_databases, read_entries, text_of, weapon_item};
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
@@ -336,6 +336,7 @@ struct SliceAi {
     animation_database: Option<String>,
     damage_table: Option<String>,
     weapon: Option<String>,
+    ammo: Option<String>,
     /// The slice's `TriggerEntityComponent`s: name, child (main `Id` XOR owner `Id`), component.
     triggers: Vec<(String, u64, u64)>,
     /// `Tags` of its `NWTagComponent`s, in stream order.
@@ -1566,6 +1567,7 @@ pub fn build_ai_data(
             Ok(root) => {
                 let mut slice = SliceAi::read(&root, &mut decoder, path)?;
                 slice.weapon = weapon_item(&root);
+                slice.ammo = ammo_item(&root);
                 // A slice without triggers, or with an unreadable one, runs none.
                 slice.triggers = slice_triggers(&root)
                     .map(|triggers| {
@@ -1797,6 +1799,7 @@ pub fn build_ai_data(
                 .and_then(|table| tables.get(table))
                 .map(|sheet| decoder.intern(&sheet.unique_id)),
             weapon_item: slice.weapon.as_ref().map(|item| decoder.intern(item)),
+            ammo_item: slice.ammo.as_ref().map(|item| decoder.intern(item)),
             default_tags: row_tags
                 .into_iter()
                 .map(|tag| decoder.intern(tag))
