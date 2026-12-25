@@ -62,6 +62,9 @@ pub struct SceneMob {
     pub category_id: String,
     /// Its level; 0 takes the level of the level's spawns of its row.
     pub level: u32,
+    /// takes the level of its area; the file already holds that level in `level`
+    #[serde(skip)]
+    pub takes_area_level: bool,
     /// Its world place.
     pub position: Position,
 }
@@ -446,6 +449,7 @@ mod tests {
             vitals_id: row.to_owned(),
             category_id: CATEGORY.to_owned(),
             level: 60,
+            takes_area_level: false,
             position,
         }
     }

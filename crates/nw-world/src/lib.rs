@@ -5,6 +5,7 @@
 //! settlements, influence towers, the Outpost Rush and capture the flag maps).
 
 pub mod alias_spawners;
+pub mod area_levels;
 pub mod camps;
 pub mod capitals;
 pub mod catacomb_tiles;

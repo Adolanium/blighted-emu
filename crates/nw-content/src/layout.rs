@@ -138,6 +138,8 @@ const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The level whose world file names the capitals of `alias-spawners`.
 const ALIAS_SPAWNERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The levels of the random encounter file.
+const RANDOM_ENCOUNTERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels of the map cut: the sims share only the open world.
 const MAP_CUT_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
@@ -828,9 +830,9 @@ pub const STEPS: [StepSpec; 52] = [
     install_step(
         Step::RandomEncounters,
         "random-encounters",
-        StepLevels::None,
+        StepLevels::Named(&RANDOM_ENCOUNTERS_LEVELS),
         &[StepFile::Build(RANDOM_ENCOUNTERS)],
-        &[],
+        &[StepFile::Build(BUNDLE), StepFile::Level(WORLD)],
     ),
     install_step(
         Step::SeasonalSpawns,

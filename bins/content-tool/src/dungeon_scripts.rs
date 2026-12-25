@@ -2600,9 +2600,7 @@ impl SliceMobs {
         Self {
             variant: Some(VitalsVariant {
                 vitals_id: vitals_id.to_owned(),
-                category_id: String::new(),
-                level: 0,
-                buckets: None,
+                ..VitalsVariant::default()
             }),
             count: ONE_MOB,
             by_difficulty: slice_difficulty(path)

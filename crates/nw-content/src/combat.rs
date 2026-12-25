@@ -1721,11 +1721,19 @@ impl CombatData {
                 .or_insert(MobType::PLAIN);
         }
         for (id, base_id) in source.variants {
-            let kind = base
-                .get(&lowercase_crc32(&base_id))
-                .cloned()
-                .unwrap_or(MobType::PLAIN);
-            mob_types.entry(lowercase_crc32(&id)).or_insert(kind);
+            let (id, base_id) = (lowercase_crc32(&id), lowercase_crc32(&base_id));
+            match base.get(&base_id) {
+                // the base row a variant names counts before a base row of the variant's own id
+                // (retail health of Wereraven_20211 and Werewolf_20211)
+                Some(kind) if id != base_id => {
+                    mob_types.insert(id, kind.clone());
+                }
+                kind => {
+                    mob_types
+                        .entry(id)
+                        .or_insert_with(|| kind.cloned().unwrap_or(MobType::PLAIN));
+                }
+            }
         }
         Ok(Self {
             mob_types,
@@ -3088,6 +3096,19 @@ mod tests {
             Some(&boar())
         );
         assert_eq!(data().mob_type(lowercase_crc32("Nobody")), None);
+    }
+
+    #[test]
+    fn a_variant_that_names_another_row_counts_before_its_own_base_row() {
+        const DOUBLE: &str = "Boar_Double";
+        let mut source = source();
+        source.base_types.push((DOUBLE.to_owned(), MobType::PLAIN));
+        source.variants.extend([
+            (DOUBLE.to_owned(), "Boar_20".to_owned()),
+            (DOUBLE.to_owned(), DOUBLE.to_owned()),
+        ]);
+        let data = CombatData::build(source, &rows()).expect("data");
+        assert_eq!(data.mob_type(lowercase_crc32(DOUBLE)), Some(&boar()));
     }
 
     #[test]
