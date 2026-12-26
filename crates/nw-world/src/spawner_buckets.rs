@@ -5,12 +5,16 @@
 //!
 //! The level lists the mob of a spawner as a vitals spawn on the spawner's place, so the spawner
 //! slice on a spawn's place that names the spawn's row gives the spawn its buckets.
+//!
+//! A slice is its GUID and its sub id. Observed (data, build 25810808): the generated spawner
+//! slices of one `coatgen/` folder share one GUID, and their capitals name them by sub id.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::layout::{ContentLayout, SPAWNER_BUCKETS, write_atomic};
+use nw_formats::asset_catalog::AssetKey;
 use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +27,8 @@ use crate::slice_data::GUID_LEN;
 pub struct BucketSpawner {
     /// The asset GUID of its slice.
     pub asset: [u8; GUID_LEN],
+    /// The sub id of its slice.
+    pub sub_id: u32,
     /// The vitals row it gives its mob.
     pub vitals_id: String,
     /// The buckets.
@@ -98,11 +104,11 @@ impl SpawnBuckets {
         capitals: &[Capital],
         children: &[ChildSlice],
     ) -> Self {
-        let by_slice: HashMap<([u8; GUID_LEN], u32), &SpawnerBuckets> = spawners
+        let by_slice: HashMap<(AssetKey, u32), &SpawnerBuckets> = spawners
             .iter()
             .map(|spawner| {
                 let row = lowercase_crc32(&spawner.vitals_id);
-                ((spawner.asset, row), &spawner.buckets)
+                (((spawner.asset, spawner.sub_id), row), &spawner.buckets)
             })
             .collect();
         let capitals = PlacedSlices::of_capitals(capitals);
@@ -139,6 +145,8 @@ impl SpawnBuckets {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::asset_catalog::SLICE_SUB_ID;
+
     use super::*;
 
     const SPAWNER: [u8; GUID_LEN] = [7; GUID_LEN];
@@ -161,6 +169,7 @@ mod tests {
         };
         let spawners = [BucketSpawner {
             asset: SPAWNER,
+            sub_id: SLICE_SUB_ID,
             vitals_id: ROW.to_owned(),
             buckets: buckets.clone(),
         }];
@@ -179,12 +188,73 @@ mod tests {
         assert_eq!(found.get(&vitals[0]), Some(&buckets));
     }
 
+    /// Two generated spawners of one folder share their GUID and give one row other buckets, as
+    /// `coatgen/4be42497/pointspawner_bear_elemental_*` do (data, build 25810808).
+    #[test]
+    fn two_spawners_of_one_guid_give_each_spawn_its_own_buckets() {
+        const SUB_IDS: [u32; 3] = [0x3b1a_5f02, 0x7c44_0e91, 0x7c44_0e92];
+        let buckets = |id: &str| SpawnerBuckets {
+            ids: vec![id.to_owned()],
+            replaces_own: false,
+        };
+        let given = [buckets("AIDamageBuff"), buckets("AIArmorBuff")];
+        let spawners: Vec<BucketSpawner> = SUB_IDS
+            .iter()
+            .zip(&given)
+            .map(|(sub_id, buckets)| BucketSpawner {
+                asset: SPAWNER,
+                sub_id: *sub_id,
+                vitals_id: ROW.to_owned(),
+                buckets: buckets.clone(),
+            })
+            .collect();
+        let digits: String = SPAWNER.iter().map(|byte| format!("{byte:02X}")).collect();
+        let places = [PLACE, [50.0, 20.0, 30.0], [90.0, 20.0, 30.0]];
+        let capitals: Vec<Capital> = SUB_IDS
+            .iter()
+            .zip(places)
+            .map(|(sub_id, position)| Capital {
+                position,
+                slice_asset_id: format!("{{{digits}}}:{sub_id:x}"),
+                ..Capital::default()
+            })
+            .collect();
+        let vitals = places.map(|place| spawn(ROW, place));
+
+        let found = SpawnBuckets::of(&spawners, &vitals, &capitals, &[]);
+
+        assert_eq!(found.get(&vitals[0]), Some(&given[0]));
+        assert_eq!(found.get(&vitals[1]), Some(&given[1]));
+        assert_eq!(found.get(&vitals[2]), None, "a spawner without buckets");
+    }
+
+    #[test]
+    fn a_file_without_sub_ids_does_not_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = ContentLayout::new(dir.path(), "1");
+        let spawner = BucketSpawner {
+            asset: SPAWNER,
+            sub_id: SLICE_SUB_ID,
+            vitals_id: ROW.to_owned(),
+            buckets: SpawnerBuckets::default(),
+        };
+        let path = layout.file(SPAWNER_BUCKETS);
+        write(&[spawner], &path).expect("write");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        old[0].as_object_mut().expect("spawner").remove("sub_id");
+        std::fs::write(&path, old.to_string()).expect("write");
+        let error = load(&layout).expect_err("an old file").to_string();
+        assert!(error.contains("sub_id"), "{error}");
+    }
+
     #[test]
     fn the_file_reads_back_as_written() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(dir.path(), "1");
         let spawners = vec![BucketSpawner {
             asset: SPAWNER,
+            sub_id: SLICE_SUB_ID,
             vitals_id: ROW.to_owned(),
             buckets: SpawnerBuckets::default(),
         }];

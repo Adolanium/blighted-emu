@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `content-tool spawner-buckets`: the point spawner slices that give their mob buff buckets
-//! ([`nw_world::spawner_buckets`]), from the game paks. A spawner without an asset in the
-//! catalog is left out and counted.
+//! ([`nw_world::spawner_buckets`]), from the game paks, each by its full asset id (GUID and sub
+//! id). A spawner without an asset in the catalog is left out and counted.
 
 use std::path::PathBuf;
 
 use nw_content::layout::{ContentLayout, SPAWNER_BUCKETS};
-use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
+use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetKey, all_slice_assets};
 use nw_world::spawner_buckets::{BucketSpawner, write};
 use nw_world::spawner_slices::SpawnerCreature;
 
@@ -15,8 +15,13 @@ use crate::error::ToolError;
 use crate::source::GameSource;
 use crate::world::{WorldBuildError, asset_catalog};
 
-/// The folder part that every slice of the paks has.
-const ANY_FOLDER: &str = "";
+/// The level of the missing catalog error: the catalog belongs to no level.
+const NO_LEVEL: &str = "";
+
+/// What tells one spawner of the file from another: its asset id and the row it gives.
+fn key_of(spawner: &BucketSpawner) -> (AssetKey, &str) {
+    ((spawner.asset, spawner.sub_id), &spawner.vitals_id)
+}
 
 /// What `spawner-buckets` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,10 +47,10 @@ pub fn build_spawner_buckets(
     layout: &ContentLayout,
 ) -> Result<SpawnerBucketsReport, ToolError> {
     let catalog = asset_catalog(source)?.ok_or_else(|| WorldBuildError::MissingFile {
-        level: ANY_FOLDER.to_owned(),
+        level: NO_LEVEL.to_owned(),
         file: ASSET_CATALOG_ENTRY,
     })?;
-    let assets = slice_assets_in(&catalog, ANY_FOLDER).map_err(WorldBuildError::from)?;
+    let assets = all_slice_assets(&catalog).map_err(WorldBuildError::from)?;
     let mut spawners = Vec::new();
     let mut uncatalogued = Vec::new();
     source.for_each_entry(
@@ -59,8 +64,9 @@ pub fn build_spawner_buckets(
                     continue;
                 };
                 match assets.get(path) {
-                    Some(&(asset, _)) => spawners.push(BucketSpawner {
+                    Some(&(asset, sub_id)) => spawners.push(BucketSpawner {
                         asset,
+                        sub_id,
                         vitals_id: creature.vitals_id,
                         buckets,
                     }),
@@ -70,8 +76,8 @@ pub fn build_spawner_buckets(
             Ok(())
         },
     )?;
-    spawners.sort_by(|a, b| (a.asset, &a.vitals_id).cmp(&(b.asset, &b.vitals_id)));
-    spawners.dedup_by(|a, b| (a.asset, &a.vitals_id) == (b.asset, &b.vitals_id));
+    spawners.sort_by(|a, b| key_of(a).cmp(&key_of(b)));
+    spawners.dedup_by(|a, b| key_of(a) == key_of(b));
     let path = layout.file(SPAWNER_BUCKETS);
     write(&spawners, &path)?;
     Ok(SpawnerBucketsReport {

@@ -369,6 +369,12 @@ pub struct StatusEffectRule {
     pub allow_add_if_dead: bool,
     /// `UseLightweightReplication`: it goes in the lightweight map of the 4236 state.
     pub lightweight: bool,
+    /// Its row has something for other players: a nameplate text (`ShowTextInNameplates`), a
+    /// nameplate icon (`ShowInNameplates`) or a look (`FxScriptOn`). Observed (retail captures,
+    /// build 25810808): the cards of mobs carry only such effects, 483 of 483 seen; of the 99
+    /// that mobs hold by their row or slice, the ones without any of the three never show
+    /// (`AI_Elite_Unbreakable_Grit_Buff`: 0 of 7,370 mobs).
+    pub shown_to_others: bool,
     /// `IsClientPredicted`: its lightweight value is a 30 Hz tick, not a time.
     pub client_predicted: bool,
     /// `StopOnHitCount` with the `OnHitTaken` condition: it ends after this many hits taken.
@@ -677,6 +683,8 @@ pub struct EffectSourceRow {
     pub allow_add_if_dead: bool,
     /// `UseLightweightReplication`.
     pub lightweight: bool,
+    /// `ShowTextInNameplates` or `ShowInNameplates` is set, or it has an `FxScriptOn`.
+    pub shown_to_others: bool,
     /// `IsClientPredicted`.
     pub client_predicted: bool,
     /// `StopOnHitCount`.
@@ -852,6 +860,9 @@ impl EffectSourceRow {
             runs_offline: row.disable_pause_on_persist.unwrap_or(false),
             allow_add_if_dead: row.allow_add_if_dead.unwrap_or(false),
             lightweight: row.use_lightweight_replication.unwrap_or(false),
+            shown_to_others: row.show_text_in_nameplates.unwrap_or(false)
+                || row.show_in_nameplates.unwrap_or(false)
+                || row.fx_script_on.as_deref().is_some_and(|fx| !fx.is_empty()),
             client_predicted: row.is_client_predicted.unwrap_or(false),
             stop_on_hit_count: row.stop_on_hit_count,
             hit_condition: row.hit_condition.clone(),
@@ -1211,6 +1222,7 @@ fn rule(
         runs_offline: row.runs_offline,
         allow_add_if_dead: row.allow_add_if_dead,
         lightweight: row.lightweight,
+        shown_to_others: row.shown_to_others,
         client_predicted: row.client_predicted,
         stop_on_hits_taken: (row.hit_condition.as_deref() == Some(HIT_TAKEN_CONDITION))
             .then_some(row.stop_on_hit_count)
@@ -1580,6 +1592,30 @@ mod tests {
             Some(DEFAULT_STACK_MAX),
             "the first row of a repeated id"
         );
+    }
+
+    /// Rows of build 25810808, trimmed. Retail captures: the first four show on mob cards, the
+    /// last never does (0 of 7,370 mobs that hold it).
+    #[test]
+    fn an_effect_with_a_nameplate_text_an_icon_or_a_look_is_shown_to_others() {
+        let shown = |row: serde_json::Value| EffectSourceRow::of(&data_row(row)).shown_to_others;
+        assert!(shown(serde_json::json!({
+            "status_id": "AI_Damage_Buff", "show_text_in_nameplates": true,
+        })));
+        assert!(shown(serde_json::json!({
+            "status_id": "AI_Bleed_9", "show_in_nameplates": true,
+        })));
+        assert!(shown(serde_json::json!({
+            "status_id": "Stunned_Afflict", "fx_script_on": "StatFX_Stun_ON",
+        })));
+        assert!(shown(serde_json::json!({
+            "status_id": "Dungeon_SunTurretAlert", "show_in_nameplates": true,
+            "use_lightweight_replication": true,
+        })));
+        assert!(!shown(serde_json::json!({
+            "status_id": "AI_Elite_Unbreakable_Grit_Buff", "fx_script_on": "",
+            "show_in_nameplates": false, "show_text_in_nameplates": false,
+        })));
     }
 
     #[test]

@@ -273,7 +273,7 @@ impl SimWorld {
         let effects = self
             .mob_effects
             .get(&entity)
-            .map(|held| held.remote_entries(&content.status_effects))
+            .map(|held| held.mob_remote_entries(&content.status_effects))
             .unwrap_or_default();
         let told = view.effects.as_ref();
         if told.is_some_and(|(_, entries)| *entries != effects)

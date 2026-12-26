@@ -1753,11 +1753,29 @@ impl StatusEffects {
     /// lightweight, with its stacks and whether its potency is above 0 (Observed: retail sent a
     /// mob's `Status_Flail_HexDoT` with stacks 1 to 3, `AI_FireResist_Buff`, `ResetAI`).
     pub(super) fn remote_entries(&self, rules: &StatusEffectRules) -> Vec<(u16, RemoteEffect)> {
+        self.entries_where(rules, |rule| !rule.lightweight)
+    }
+
+    /// The effects others see on a mob: every held effect whose row has something for them
+    /// ([`StatusEffectRule::shown_to_others`]), lightweight or not. Observed: retail sent the
+    /// lightweight `Dungeon_SunTurretAlert` on a mob's card.
+    pub(super) fn mob_remote_entries(&self, rules: &StatusEffectRules) -> Vec<(u16, RemoteEffect)> {
+        self.entries_where(rules, |rule| rule.shown_to_others)
+    }
+
+    /// The held effects whose rule `shown` holds for, as others see them (`m_remoteEffectsMap`,
+    /// by key): the stacks and whether the potency is above 0 (Observed: retail sent a mob's
+    /// `Status_Flail_HexDoT` with stacks 1 to 3, `AI_FireResist_Buff`, `ResetAI`).
+    fn entries_where(
+        &self,
+        rules: &StatusEffectRules,
+        shown: impl Fn(&StatusEffectRule) -> bool,
+    ) -> Vec<(u16, RemoteEffect)> {
         let mut entries: Vec<(u16, RemoteEffect)> = self
             .held
             .iter()
             .filter_map(|held| {
-                let rule = rules.get(held.crc).filter(|rule| !rule.lightweight)?;
+                let rule = rules.get(held.crc).filter(|rule| shown(rule))?;
                 // A potency of a few dozen at most.
                 let potency = self.potency(rules, held, rule) as f32;
                 Some((held.key, RemoteEffect::of(held.stacks, potency)))
@@ -3927,6 +3945,51 @@ mod tests {
             Some(Some(KeyedList::full(3, Vec::new()))),
             "the buff ended: an empty map"
         );
+    }
+
+    /// Retail captures, build 25810808: a mob's card shows the effects whose row has something for
+    /// other players, the lightweight `Dungeon_SunTurretAlert` too, and never
+    /// `AI_Elite_Unbreakable_Grit_Buff`. A player's effects keep the lightweight rule.
+    #[test]
+    fn a_mob_shows_the_effects_with_a_look_and_a_player_the_heavy_ones() {
+        const GRIT: &str = "AI_Elite_Unbreakable_Grit_Buff";
+        const DAMAGE: &str = "AI_Damage_Buff";
+        const ALERT: &str = "Dungeon_SunTurretAlert";
+        let endless = |id: &str, shown_to_others, lightweight| EffectSourceRow {
+            base_duration_s: Some(-1.0),
+            shown_to_others,
+            lightweight,
+            ..row(id)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                endless(GRIT, false, false),
+                endless(DAMAGE, true, false),
+                endless(ALERT, true, true),
+            ],
+            damage_types: Vec::new(),
+            hit_effects: Vec::new(),
+        });
+        let mut held = StatusEffects::default();
+        for id in [GRIT, DAMAGE, ALERT] {
+            assert!(held.add(&rules, crc(&rules, id), Application::plain(MOB), START_MS));
+        }
+        let keys = |ids: &[&str]| {
+            let mut keys: Vec<u16> = ids
+                .iter()
+                .map(|id| rules.by_id(id).expect("rule").key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let shown = |entries: Vec<(u16, RemoteEffect)>| -> Vec<u16> {
+            entries.into_iter().map(|(key, _)| key).collect()
+        };
+        assert_eq!(
+            shown(held.mob_remote_entries(&rules)),
+            keys(&[DAMAGE, ALERT])
+        );
+        assert_eq!(shown(held.remote_entries(&rules)), keys(&[GRIT, DAMAGE]));
     }
 
     #[test]
