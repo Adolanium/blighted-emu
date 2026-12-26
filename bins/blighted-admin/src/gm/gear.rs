@@ -319,6 +319,7 @@ mod tests {
         CatalogItem {
             id: id.to_owned(),
             name: name.to_owned(),
+            named: true,
             category: category.to_owned(),
             family: None,
             group: None,
@@ -329,6 +330,8 @@ mod tests {
             rarity: 0,
             max_stack: None,
             icon: None,
+            perks: Vec::new(),
+            stats: Vec::new(),
             housing: false,
         }
     }

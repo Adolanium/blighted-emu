@@ -48,9 +48,11 @@
         <section class="game-panel picked" aria-label="Picked item" id="picked" hidden>
           <h2 id="picked-name"></h2>
           <p class="hint" id="picked-facts"></p>
+          <p class="hint" id="picked-stats"></p>
           <form class="gm gear-form" id="give">
             <input type="text" id="quantity" inputmode="numeric" aria-label="quantity" placeholder="quantity" value="1">
             <button type="submit">Give</button>
+            <button type="button" id="take" title="Takes every stack of this item from the player, worn ones too">Take all</button>
           </form>
         </section>
         <p class="status game-note" id="status" role="status"></p>
