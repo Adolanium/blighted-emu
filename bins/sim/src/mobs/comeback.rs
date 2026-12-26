@@ -9,7 +9,7 @@
 //!   dead mobs in one moment); in more than one zone the earliest (249 of 318)
 //! - a point spawner in a zone of [`UNPROVEN_CONFIGS`]: a named mob after 90 s, an elite after its
 //!   own cooldown, when its spawner has a most cooldown; every other mob like one with no spawner
-//!   (3 of 13)
+//!   (2 of 31)
 //! - a point spawner no zone counts: its own cooldown (28 of 34)
 //! - an area spawner: its own range (36 of 47)
 //! - no spawner found on the place, or one that does not spawn after a death
@@ -27,13 +27,8 @@ use super::ms_of_s;
 
 const MS_PER_S: u64 = 1_000;
 /// the refresh configs whose mobs keep the measured rule: play does not show the file's time
-/// (0 of 13 returns), cause unknown
-const UNPROVEN_CONFIGS: [&str; 4] = [
-    "ConfigA",
-    "ConfigB",
-    "ConfigC",
-    "Config_SpawnScaling_05WC_Reekwater",
-];
+/// (1 of 31 returns), cause unknown
+const UNPROVEN_CONFIGS: [&str; 3] = ["ConfigA", "ConfigB", "Config_SpawnScaling_05WC_Reekwater"];
 const NAMED_COMEBACK_MS: u64 = 90 * MS_PER_S;
 /// starts of the creature types that come back like a named mob
 const NAMED_TYPES: [&str; 3] = ["Named_", "Solo+", "SoloBoss"];
@@ -311,10 +306,16 @@ mod tests {
     }
 
     /// retail: `Playthrough_Part_01` 2447.4 s, a limited spawner in a `ConfigF_SpawnScaling`
-    /// zone after 90.0 s; `dtls` 1378.3 s, one outside all zones after its own 360.0 s
+    /// zone after 90.0 s; `dtls` 1378.3 s, one outside all zones after its own 360.0 s;
+    /// `0713_0101` in Shattered Mountain, four deaths in a `ConfigC` zone (242.8, 256.5, 434.1
+    /// and 455.1 s), each back after 360.0 s
     #[test]
     fn the_spawner_and_its_zones_name_the_rule() {
-        let zones = [zone(ZONE_F, CONFIG_F), zone("Config_ElitePOI", ELITE)];
+        let zones = [
+            zone(ZONE_F, CONFIG_F),
+            zone("Config_ElitePOI", ELITE),
+            zone("ConfigC", ELITE),
+        ];
         let own = [360.0, 0.0];
         for (spawner, comeback) in [
             (
@@ -324,6 +325,10 @@ mod tests {
             (spawner(own, ZoneUse::Limited, &[0]), Comeback::Zone(90_000)),
             (
                 spawner(own, ZoneUse::Refresh, &[1]),
+                Comeback::Zone(360_000),
+            ),
+            (
+                spawner(own, ZoneUse::Refresh, &[2]),
                 Comeback::Zone(360_000),
             ),
             (
