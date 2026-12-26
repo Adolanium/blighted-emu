@@ -551,13 +551,36 @@ impl Gear {
     /// Wears a new stack of one `item` in paperdoll slot `slot_id`; the item worn there goes
     /// into the bag (refused when the bag is full, or when the item does not go into that slot).
     pub(super) fn wear_new(&mut self, item: &KitItem, slot_id: u32) -> Result<(), EquipRefusal> {
-        if !fits(item.slot, slot_id) {
+        self.wear_made(item.slot, slot_id, |gear| gear.new_stack(item, 1))
+    }
+
+    /// Wears a new stack of one `item` with the own values `values` (its rolled gear score and
+    /// perks) in paperdoll slot `slot_id`, as [`Self::wear_new`] does.
+    pub(super) fn wear_rolled(
+        &mut self,
+        kits: &StarterKits,
+        (item, values): (&KitItem, &nw_bus::ItemState),
+        slot_id: u32,
+    ) -> Result<(), EquipRefusal> {
+        self.wear_made(item.slot, slot_id, |gear| {
+            gear.restored_stack(kits, item, 1, values)
+        })
+    }
+
+    /// Wears the stack that `make` makes, of an item worn in `slot`, in paperdoll slot `slot_id`.
+    fn wear_made(
+        &mut self,
+        slot: Option<EquipSlot>,
+        slot_id: u32,
+        make: impl FnOnce(&mut Self) -> Stack,
+    ) -> Result<(), EquipRefusal> {
+        if !fits(slot, slot_id) {
             return Err(EquipRefusal::WrongSlot);
         }
         if self.worn_item(slot_id).is_some() && !self.bag_has_room() {
             return Err(EquipRefusal::BagFull);
         }
-        let new = self.new_stack(item, 1);
+        let new = make(self);
         if let Some(taken_off) = self.take_off(slot_id) {
             self.bag_taken_off(taken_off, None);
         }
@@ -2400,29 +2423,6 @@ pub(crate) mod tests {
         assert_eq!(gear.worn_item(POTION_SLOT), Some(POTION), "one left");
     }
 
-    #[test]
-    fn a_removed_weapon_leaves_the_hand_and_its_place_for_the_next() {
-        const DRAWN_NS: u64 = 1;
-        const REMOVED_NS: u64 = 2;
-        let kits = kits();
-        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.draw(0, 0, DRAWN_NS));
-        gear.tick_hands(ATTACH_MS, DRAWN_NS);
-        assert!(gear.remove(SWORD, REMOVED_NS, ItemReason::GmGive));
-        let after = gear.take_change().expect("change");
-        let public = after.paperdoll.public.as_ref().expect("public");
-        assert_eq!(whole(public.visuals.as_ref())[1], ItemVisual::of(0));
-        assert_eq!(
-            gear.hands(),
-            Hands {
-                drawn: None,
-                active: Some(slot::MAIN_HAND_OPTION_1),
-                attached: false,
-                off_hand: None,
-                ammo: [
-                    Some(LoadedAmmo {
-                        count: 0,
-                        time_ns: REMOVED_NS
     /// Retail, a player that used its last potion (232.069 s): quick slot 14 kept its place in
     /// the list of 17 with an empty record of sync reason 5, and a later stack filled it there.
     #[test]
@@ -2460,6 +2460,29 @@ pub(crate) mod tests {
         assert_eq!(items[at].quantity, ONE);
     }
 
+    #[test]
+    fn a_removed_weapon_leaves_the_hand_and_its_place_for_the_next() {
+        const DRAWN_NS: u64 = 1;
+        const REMOVED_NS: u64 = 2;
+        let kits = kits();
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
+        assert!(gear.draw(0, 0, DRAWN_NS));
+        gear.tick_hands(ATTACH_MS, DRAWN_NS);
+        assert!(gear.remove(SWORD, REMOVED_NS, ItemReason::GmGive));
+        let after = gear.take_change().expect("change");
+        let public = after.paperdoll.public.as_ref().expect("public");
+        assert_eq!(whole(public.visuals.as_ref())[1], ItemVisual::of(0));
+        assert_eq!(
+            gear.hands(),
+            Hands {
+                drawn: None,
+                active: Some(slot::MAIN_HAND_OPTION_1),
+                attached: false,
+                off_hand: None,
+                ammo: [
+                    Some(LoadedAmmo {
+                        count: 0,
+                        time_ns: REMOVED_NS
                     }),
                     Some(LoadedAmmo {
                         count: 0,
