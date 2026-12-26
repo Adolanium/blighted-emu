@@ -109,6 +109,19 @@ impl CompareOp {
         }
     }
 
+    /// The operator an action list writes (`Operator="GreaterThanOrEqual"`).
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "Equal" => Self::Equal,
+            "NotEqual" => Self::NotEqual,
+            "LessThan" => Self::LessThan,
+            "GreaterThan" => Self::GreaterThan,
+            "LessThanOrEqual" => Self::LessThanOrEqual,
+            "GreaterThanOrEqual" => Self::GreaterThanOrEqual,
+            _ => return None,
+        })
+    }
+
     /// Whether `left op right` holds. Numbers (and bools as 0/1) compare by value; a bool
     /// compares with anything that has a bool; text and positions compare only for (in)equality
     /// with their own kind. Any other pair cannot be compared and the condition fails (the client

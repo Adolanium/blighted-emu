@@ -1919,7 +1919,7 @@ impl Mobs {
         let action = self.ai.cage_action(shown.action)?;
         let action_name = self.ai.name(action.action);
         let fragment = mind
-            .stagger_fragment()
+            .engine_fragment()
             .or_else(|| {
                 mind.waypoint_task()
                     .filter(|_| WAYPOINT_TASK_ACTIONS.contains(&action_name))

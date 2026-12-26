@@ -49,7 +49,7 @@ use crate::node::{
     SelectionMethod,
 };
 use crate::rng::Rng48;
-use crate::value::{Blackboard, ConditionGroup, KeyId, NameId, Param, Value};
+use crate::value::{Blackboard, Condition, ConditionGroup, KeyId, NameId, Param, Value};
 
 /// Plans made at most in one tick (our engineering limit: a tree whose plan finishes at once,
 /// for example a lone `SetCooldownAction`, would otherwise plan forever).
@@ -799,6 +799,15 @@ impl Brain {
     pub fn resolve(&self, runtime: &Runtime, world: &impl World, param: &Param) -> Option<Value> {
         let arch = runtime.data().archetypes.get(self.archetype as usize)?;
         param.resolve(&board(runtime, arch, world, &self.facts))
+    }
+
+    /// Whether `condition` holds on the mob's blackboard.
+    pub fn holds(&self, runtime: &Runtime, world: &impl World, condition: &Condition) -> bool {
+        runtime
+            .data()
+            .archetypes
+            .get(self.archetype as usize)
+            .is_some_and(|arch| condition.holds(&board(runtime, arch, world, &self.facts)))
     }
 
     /// Bytes of the brain's state (inline and on the heap), for the memory budget.

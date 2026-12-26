@@ -13,11 +13,12 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
+use nw_formats::mannequin::ValueCompare;
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
 use crate::targeting::TargetingProfile;
-use crate::value::{KeyId, NameId, Value};
+use crate::value::{Condition, KeyId, NameId, Value};
 
 /// The container header of the file.
 pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
@@ -26,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 15;
+const SCHEMA_VERSION: u32 = 16;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +230,7 @@ pub const NAMED_CLIP: &str = "CAGE-Named";
 pub const NAMED_CLIP_NAME: &str = "Name";
 
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CageCondition {
     /// `<And>`.
     All(Vec<CageCondition>),
@@ -256,6 +257,16 @@ pub enum CageCondition {
         /// `Max`, degrees.
         max_deg: i32,
     },
+    /// `<IfHealthPercentage Comparison Percentage>`: the mob's share of its health (0 to 1)
+    /// compares with `share` so.
+    HealthShare {
+        /// `Comparison`.
+        compare: ValueCompare,
+        /// `Percentage`, a share (0 to 1).
+        share: f32,
+    },
+    /// `<BlackboardCondition LeftOperand Operator RightOperand>`: a test of the mob's blackboard.
+    Fact(Condition),
     /// Any other test, by element name: the mob says whether it holds
     /// ([`MobCage::holds_test`]; the runtime holds no input or ability state).
     Other(NameId),
@@ -280,6 +291,8 @@ impl CageCondition {
             has_effect: &|_| false,
             plays_fragment: &|_| false,
             holds_test: &|_| false,
+            health_share: None,
+            holds_fact: &|_| false,
             hit_angle_deg: None,
         })
     }
@@ -301,6 +314,10 @@ impl CageCondition {
                 let (min, max) = (*min_deg as f32, *max_deg as f32);
                 (min - ANGLE_TOLERANCE_DEG..=max + ANGLE_TOLERANCE_DEG).contains(&angle)
             }),
+            Self::HealthShare { compare, share } => mob
+                .health_share
+                .is_some_and(|own| compare.holds_value(own, *share)),
+            Self::Fact(condition) => (mob.holds_fact)(condition),
             Self::Other(test) => (mob.holds_test)(*test),
         }
     }
@@ -357,6 +374,10 @@ pub struct MobCage<'a> {
     /// Whether the test of that element name holds for it (a test with no variant of its own,
     /// such as `IfHasAttackTarget`); false for a test it does not know.
     pub holds_test: &'a dyn Fn(NameId) -> bool,
+    /// Its share of its health, 0 to 1; `None`: Unknown here, and no health test holds.
+    pub health_share: Option<f32>,
+    /// Whether the test of its blackboard holds.
+    pub holds_fact: &'a dyn Fn(&Condition) -> bool,
     /// The side the hit that is tested came from, degrees from its facing (-180 to 180, positive
     /// to its right); `None` when no hit is tested.
     pub hit_angle_deg: Option<f32>,
@@ -378,7 +399,7 @@ pub struct Completion {
 
 /// A `TriggerEntity` activity of a CAGE action: it runs when the action starts and its branch
 /// conditions hold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityTrigger {
     /// `TriggerName`.
     pub trigger: NameId,
@@ -455,7 +476,7 @@ pub enum BlockEffect {
 /// An `ActivateBlock` activity of a mob action (Observed: `damned_block.actionlist`
 /// `Block_On` and `Block`, `baseai_block.actionlist`): its block is up while the activity is on
 /// and its start raises it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockActivity {
     /// The conditions of the branches it is in; `True` for none.
     pub condition: CageCondition,
@@ -722,6 +743,16 @@ pub struct CageAction {
     /// It ends by itself this many seconds before its fragment does (the `ExitOffsetSeconds` of
     /// the `IfFragmentDone` in its `<DeactivationCondition>`); `None`: it names no such end.
     pub end_offset_s: Option<f32>,
+    /// It is a move of the mob's own: the engine starts it by [`CageAction::activation`], with no
+    /// task of the tree, and it takes the whole body until its end. Observed (the action lists of
+    /// build 25810808): its `SetReactionFragment` names an empty reaction table with
+    /// `IsFullBody="true"`, which the lists' own comment gives as the way "to prevent behavior
+    /// evaluations while in this action"; retail mobs started these moves at the health share
+    /// their conditions name (`Kneeling_Start` 11 times at 0.498 to 0.507 for 0.5, the jesters'
+    /// `PhaseChange` at 0.9, 0.7, 0.3 and 0.1).
+    pub own_move: bool,
+    /// Its `ModifyStatusEffects` activities, in file order.
+    pub effects: Vec<EffectActivity>,
     /// Its `ActivateBlock` activities.
     pub blocks: Vec<BlockActivity>,
     /// `DisableStaminaRegen`: no stamina regen while this branch condition holds.
@@ -734,6 +765,18 @@ pub struct CageAction {
     /// Its `ChangeActionFragment` cases, in file order: the first whose condition holds as it
     /// starts plays in place of its fragment.
     pub fragment_cases: Vec<FragmentCase>,
+}
+
+/// A `ModifyStatusEffects` activity: the effects the mob takes on and loses as it starts and
+/// ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectActivity {
+    /// The condition of the branches it is in; `True` for none.
+    pub condition: CageCondition,
+    /// The changes on its start, the removals first: the effect and whether it goes on.
+    pub on_enter: Vec<(NameId, bool)>,
+    /// The changes on its end, in the same form.
+    pub on_exit: Vec<(NameId, bool)>,
 }
 
 /// A `ChangeActionFragment` case of a CAGE action: while its condition holds as the action
@@ -1254,6 +1297,7 @@ impl AiData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::{CompareOp, Param};
 
     const GORE_FRAMES_S: f32 = 46.0 / 30.0;
     const GORE_SPEED: f32 = 0.85;
@@ -1270,18 +1314,42 @@ mod tests {
         const STAGGER_FRAGMENT: NameId = 6;
         const HAS_TARGET_TEST: NameId = 7;
         const UNKNOWN_TEST: NameId = 8;
+        const SET_KEY: KeyId = 9;
+        const HALF: f32 = 0.5;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
             has_effect: &|effect| effect == RESET_AI,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
             holds_test: &|test| test == HAS_TARGET_TEST,
+            health_share: Some(HALF),
+            holds_fact: &|condition| condition.left.key == Some(SET_KEY),
             hit_angle_deg: None,
         };
         assert!(!CageCondition::Not(Box::new(CageCondition::Marker(DISABLE))).holds_with(&mob));
         // A test by its element name holds when the mob says so (`IfHasAttackTarget`).
         assert!(CageCondition::Other(HAS_TARGET_TEST).holds_with(&mob));
         assert!(!CageCondition::Other(UNKNOWN_TEST).holds_with(&mob));
+        // The mob's health and its blackboard (`Kneeling_Start`: at half its health, before
+        // `Phase2`).
+        let share = |compare, share| CageCondition::HealthShare { compare, share };
+        assert!(share(ValueCompare::AtMost, HALF).holds_with(&mob));
+        assert!(!share(ValueCompare::Below, HALF).holds_with(&mob));
+        assert!(
+            !share(ValueCompare::AtMost, HALF).holds(&|_| true),
+            "no health test holds where the health is not known"
+        );
+        let fact = |key| {
+            CageCondition::Fact(Condition {
+                left: Param::of_key(key),
+                op: CompareOp::Equal,
+                right: Param::literal(Value::Bool(true)),
+                auto_plan: false,
+                allow_dynamic_scaling: false,
+            })
+        };
+        assert!(fact(SET_KEY).holds_with(&mob));
+        assert!(!fact(SET_KEY + 1).holds_with(&mob));
         assert!(CageCondition::FragmentPlaying(STAGGER_FRAGMENT).holds_with(&mob));
         assert!(
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
@@ -1358,6 +1426,8 @@ mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
+                health_share: None,
+                holds_fact: &|_| false,
                 hit_angle_deg: angle,
             });
             let length = CageAction::variant_of(variants, &|_| false).map(|v| v.length.clone());
@@ -1412,6 +1482,8 @@ mod tests {
             activation: None,
             deactivation: None,
             end_offset_s: None,
+            own_move: false,
+            effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
