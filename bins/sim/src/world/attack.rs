@@ -30,7 +30,7 @@ use nw_content::combat::{
     AffixDamage, AttackRow, CombatData, DamageCategory, IncomingHit, LevelRow, MobGuard,
     RangedBlock, TauntRow, WeaponRow,
 };
-use nw_content::passive_abilities::{HitTraits, Trigger};
+use nw_content::passive_abilities::{Effect, HitTraits, Side, Trigger};
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
 use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
@@ -48,6 +48,7 @@ use nw_sim_core::{
     mob_hit, player_hit, weapon_damage_scale,
 };
 
+use super::abilities::{HeldAbility, PLAIN_ABILITY};
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
 use super::encounter_roots::EncounterObjects;
@@ -58,7 +59,7 @@ use super::hit_shape::{
     placed_volumes, turn,
 };
 use super::mob_timeline::{HitSide, yaw_toward};
-use super::passives::{EventCause, HitAim, HitMods, space_between};
+use super::passives::{EventCause, Fired, HitAim, HitMods, fired, space_between};
 use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
@@ -73,6 +74,7 @@ use crate::mobs::{
     spawn_index,
 };
 use crate::objectives::Event;
+use crate::player_content::PlayerContent;
 
 /// The game event a player's kill of another player fires for the killer.
 pub(super) const PLAYER_KILL_EVENT: &str = "PlayerKill";
@@ -133,6 +135,30 @@ const BROKEN_GUARD_DAMAGE_DIVISOR: u32 = 2;
 /// guards whose main hands have a `BlockStability` of 15, such as `Undead_Navigator_Pistol`,
 /// `1hSwordT1Damned` and `Lost_Knight_Axe`).
 const NO_BLOCK_STABILITY: f64 = 0.0;
+/// a block pays the whole price
+const FULL_BLOCK_SCALE: f32 = 1.0;
+/// what a block costs less for each level the mob is below the player. Observed (retail: 858 of
+/// 1,075 blocks fit): a measure, in no game table. one player lost 3.366 with a gap of 3 (269.23 s)
+/// and 3.168 with a gap of 4 (271.98 s). a player's hit on a player was not measured
+const BLOCK_SCALE_PER_LEVEL: f32 = 0.05;
+/// the least of the price a block pays for a mob's low level. Observed, a measure as
+/// [`BLOCK_SCALE_PER_LEVEL`]
+const LEAST_BLOCK_SCALE: f32 = 0.5;
+
+/// what a block of a player of shown level `player` pays of the price of a mob of level `mob`; a
+/// mob above the player costs no more (retail: 10 blocks only, 4 fit the plain price, none a rise)
+fn block_level_scale(mob: u32, player: u32) -> f32 {
+    // a gap of at most the highest level
+    let below = player.saturating_sub(mob) as f32;
+    (FULL_BLOCK_SCALE - BLOCK_SCALE_PER_LEVEL * below).max(LEAST_BLOCK_SCALE)
+}
+
+/// the effects of a block whose equipped abilities make a second blocked hit cheaper. the block's
+/// script holds the tracker while the block is up; its ability puts the reduction on, whose ability
+/// takes the share off. only these two: other held effects equip block abilities too
+/// (`GM_CTF_Flag`), and no retail hit shows theirs
+const REPEATED_BLOCK_EFFECTS: [&str; 2] = ["Block_Spam_Reduction_Tracker", "Block_Spam_Reduction"];
+
 /// How far from a player's body the mobs whose capsules stop it are looked for, m (Inferred: an
 /// input message moves the body by at most eight records, under 2 m at a sprint, and the widest
 /// mob capsules are a few metres; our choice with room to spare).
@@ -559,6 +585,9 @@ pub(super) struct MobHitStyle {
     ammo: f64,
     /// The stamina a block takes.
     block_stamina: f32,
+    /// what its attacker's effects add to the share of it a block pays
+    /// ([`SimWorld::mob_block_stamina_raise`])
+    block_stamina_raise: f32,
     /// Its row, for the status effects it puts on the player ([`SimWorld::player_hit_effects_taken`]).
     row: Option<RowKey>,
     /// A projectile's hit ([`SimWorld::defend`]).
@@ -589,6 +618,9 @@ pub struct Blow {
     pub row: Option<RowKey>,
     /// The stamina its block takes.
     pub stamina: f32,
+    /// what the attacker's effects add to the share of it the block pays: one sum with the
+    /// player's own reductions
+    pub stamina_raise: f32,
     /// A projectile's hit: only a weapon with `CanBlockRanged` blocks it.
     pub ranged: bool,
     /// A block stops it at all.
@@ -616,6 +648,7 @@ impl MobHitStyle {
         damage_scale: 1.0,
         ammo: PLAIN_DAMAGE_FACTOR,
         block_stamina: DEFAULT_BLOCK_STAMINA,
+        block_stamina_raise: 0.0,
         row: None,
         ranged: false,
         blockable: true,
@@ -675,6 +708,7 @@ impl MobHitStyle {
         Blow {
             row: self.row,
             stamina: self.block_stamina,
+            stamina_raise: self.block_stamina_raise,
             ranged: self.ranged,
             blockable: self.blockable,
             power_level: self.power_level,
@@ -821,6 +855,8 @@ struct Strike<'a> {
     rated: bool,
     /// Where its pull takes a mob ([`Pace::pull_to`]).
     pull_to: Option<Position>,
+    /// the share of its damage that the distance leaves ([`Pace::distance_scale`])
+    distance_scale: f64,
 }
 
 /// The status effect of a taunted mob (Observed: `TauntAI` of the category `Taunt`, 4 s where the
@@ -849,6 +885,10 @@ pub(super) struct Pace {
     /// Where a pull of the hit's row takes a mob: the centre of the spell area that hit it
     /// ([`nw_content::player_abilities::SpellBlast`]); `None`: toward the attacker.
     pub(super) pull_to: Option<Position>,
+    /// the share of its damage a shot keeps over its distance
+    /// ([`nw_content::player_attacks::DamageFalloff`]). on a mob only: every retail pair that
+    /// proves it has a mob as its target, so a shot at a player keeps all
+    pub(super) distance_scale: f64,
 }
 
 impl Pace {
@@ -860,6 +900,7 @@ impl Pace {
             input: true,
             volume: None,
             pull_to: None,
+            distance_scale: PLAIN_DAMAGE_FACTOR,
         }
     }
 
@@ -877,6 +918,7 @@ impl Pace {
             input: false,
             volume: None,
             pull_to: None,
+            distance_scale: PLAIN_DAMAGE_FACTOR,
         }
     }
 
@@ -1220,7 +1262,7 @@ impl SimWorld {
             (hit.amount, rated),
             now_ms,
         );
-        let stability = self.hand_weapon(target_entity).block_stability;
+        let stability = self.block_stability(target_entity);
         // A player's hit on a player shakes it by the row's base `PowerLevel` and `HitStun`
         // (Inferred: the client reads the base column for a target that is no creature, as it
         // does for a creature's hit on a player; no PvP reaction was captured), and its block
@@ -1236,6 +1278,7 @@ impl SimWorld {
             ammo: PLAIN_DAMAGE_FACTOR,
             block_stamina: (row.block_stamina(&weapon, stability) * mods.block_stamina_scale())
                 as f32,
+            block_stamina_raise: 0.0,
             row: Some(row_key),
             ranged: false,
             blockable: row.blockable,
@@ -1431,6 +1474,7 @@ impl SimWorld {
                 volume: pace.volume,
                 rated: pace.input,
                 pull_to: pace.pull_to,
+                distance_scale: pace.distance_scale,
             },
             now_ms,
             |amount, crit, killed, scale| {
@@ -1540,6 +1584,7 @@ impl SimWorld {
             volume,
             rated,
             pull_to,
+            distance_scale,
         } = strike;
         let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
         let plain_share = held
@@ -1671,7 +1716,8 @@ impl SimWorld {
         let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation));
         // A hit of a few thousand points.
         hit.amount =
-            (f64::from(hit.amount) * vitals_share * effects_scale * through).round() as u32;
+            (f64::from(hit.amount) * vitals_share * effects_scale * through * distance_scale)
+                .round() as u32;
         hit.amount = self.checked_hit(
             entity,
             target,
@@ -2093,6 +2139,7 @@ impl SimWorld {
                         volume: None,
                         rated: true,
                         pull_to: None,
+                        distance_scale: PLAIN_DAMAGE_FACTOR,
                     },
                     now_ms,
                     |amount, crit, killed, scale| {
@@ -2472,6 +2519,22 @@ impl SimWorld {
             .or_else(|| gear.main_weapon().and_then(|(item, _)| block(item)))
     }
 
+    /// the `BlockStability` of the block of player `entity`: its shield's when the weapon in the
+    /// hand comes with one, else the weapon's. the block action takes the off-hand weapon under the
+    /// tag `Shield_OH`; retail: the shield's own fits 152 of 156 blocks with a shield, the
+    /// weapon's none
+    fn block_stability(&self, entity: Entity) -> f64 {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .filter(|gear| gear.held_shield())
+            .and_then(|gear| self.combat.data.weapon_of_item(gear.off_hand_weapon()?))
+            .map_or_else(
+                || self.hand_weapon(entity).block_stability,
+                |shield| shield.block_stability,
+            )
+    }
+
     pub(super) fn held_weapon(&self, entity: Entity) -> Option<(WeaponRow, u32)> {
         let (item, gear_score) = self
             .world
@@ -2618,10 +2681,11 @@ impl SimWorld {
                 range_m,
                 radius_m,
                 flight,
+                falloff,
                 ..
             } => self.fire(
                 swing,
-                Shot::projectile(range_m, radius_m, flight),
+                Shot::projectile(range_m, radius_m, flight).with_falloff(falloff),
                 position,
                 &places,
                 now_ms,
@@ -2755,6 +2819,8 @@ impl SimWorld {
                 amount,
                 threat,
                 block_stamina_milli: mob_blow.map(|blow| Hit::milli_of(blow.stamina)),
+                block_raise_milli: mob_blow
+                    .map_or(0, |blow| Hit::signed_milli_of(blow.stamina_raise)),
                 ranged: mob_blow.is_some_and(|blow| blow.ranged),
                 unblockable: mob_blow.is_some_and(|blow| !blow.blockable),
                 power_level: mob_blow.map_or(0, |blow| blow.power_level),
@@ -3538,12 +3604,14 @@ impl SimWorld {
 
     /// How the hit `intent` of a mob, of the move hit `move_hit` when it has one, lands on the
     /// player `defender`, from its damage rows: the row's damage type and affix, its multiple, and
-    /// the stamina a block takes ([`AttackRow::block_stamina`], with the weapon's `BlockStability`
-    /// of a defender of this sim, else of the config's weapon: a player of another sim blocks
-    /// there). The row is the damage window's (its multiple is the row's coefficient,
-    /// [`crate::mobs::ROW_CARRIES_ATTACK`]), or a paced mob's move row over its attack row (which
-    /// the pace's attack factor fits), times its second phase's multiple. A mob without rows the
-    /// tables have hits with [`DEFAULT_HIT_TAG`] and takes [`DEFAULT_BLOCK_STAMINA`].
+    /// the stamina a block takes ([`AttackRow::block_stamina`], with the `BlockStability` of a
+    /// defender of this sim ([`SimWorld::block_stability`]) and its level
+    /// ([`SimWorld::level_block_scale`]), else of the config's weapon: a player of another sim
+    /// blocks there, and its sim takes the level then). The row is the damage window's (its
+    /// multiple is the row's coefficient, [`crate::mobs::ROW_CARRIES_ATTACK`]), or a paced mob's
+    /// move row over its attack row (which the pace's attack factor fits), times its second
+    /// phase's multiple. A mob without rows the tables have hits with [`DEFAULT_HIT_TAG`] and
+    /// takes [`DEFAULT_BLOCK_STAMINA`].
     fn mob_hit_style(
         &self,
         intent: &MobAttackIntent,
@@ -3558,8 +3626,13 @@ impl SimWorld {
             effects.block_stamina_scale(&self.content.status_effects) as f32
         });
         let stability = defender.map_or(data.weapon().block_stability, |defender| {
-            self.hand_weapon(defender).block_stability
+            self.block_stability(defender)
         });
+        let level_scale = defender.map_or(FULL_BLOCK_SCALE, |defender| {
+            self.level_block_scale(self.mobs.level(intent.mob), defender)
+        });
+        let price_scale = empower * level_scale;
+        let block_stamina_raise = self.mob_block_stamina_raise(intent.mob) as f32;
         if let Some(strike) = &intent.strike {
             let Some(row) = data.mob_attack(&strike.table, &strike.row) else {
                 tracing::warn!(mob = intent.mob, ?strike, "mob damage row missing");
@@ -3585,7 +3658,8 @@ impl SimWorld {
                 affixes: self.mob_affixes(intent.mob, row),
                 damage_scale: row.coefficient,
                 ammo,
-                block_stamina: block_stamina * empower,
+                block_stamina: block_stamina * price_scale,
+                block_stamina_raise,
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
                 ranged: false,
                 blockable: row.blockable,
@@ -3624,7 +3698,8 @@ impl SimWorld {
             damage_scale: row.coefficient / attack_row.coefficient * phase_mult,
             ammo: PLAIN_DAMAGE_FACTOR,
             // A few dozen stamina points.
-            block_stamina: row.block_stamina(weapon, stability) as f32 * empower,
+            block_stamina: row.block_stamina(weapon, stability) as f32 * price_scale,
+            block_stamina_raise,
             row: Some(RowKey::of(&row.table, &row.damage_id)),
             ranged: false,
             blockable: row.blockable,
@@ -3636,6 +3711,85 @@ impl SimWorld {
             // A count of a few hits.
             breakout: row.stun_breakout as f32,
             forced: row.forced,
+        }
+    }
+
+    /// what a block of player `defender` pays of a mob's price: less against a mob below its
+    /// level ([`block_level_scale`]), all when `mob_level` is not known
+    fn level_block_scale(&self, mob_level: Option<u32>, defender: Entity) -> f32 {
+        mob_level.zip(self.world.get::<Player>(defender)).map_or(
+            FULL_BLOCK_SCALE,
+            |(mob, player)| {
+                block_level_scale(
+                    mob,
+                    self.content.progression.shown_level_of(player.experience),
+                )
+            },
+        )
+    }
+
+    /// what the block tracker ([`REPEATED_BLOCK_EFFECTS`]) of player `entity` does at a blocked
+    /// hit of `attacker` with row `row`: the abilities the held effects equip that the hit fires,
+    /// by their own rows. a held block meets their `RequireReaction` (Observed: 5 of 5 retail held
+    /// blocks with no health lost started the effect)
+    fn repeated_block<'a>(
+        &self,
+        content: &'a PlayerContent,
+        (entity, attacker): (Entity, u64),
+        row: Option<RowKey>,
+        now_ms: u64,
+    ) -> Vec<Fired<'a>> {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return Vec::new();
+        };
+        let equipped: Vec<HeldAbility<'a>> = REPEATED_BLOCK_EFFECTS
+            .iter()
+            .filter_map(|effect| content.status_effects.by_id(effect))
+            .filter(|rule| player.status_effects.holds(rule.crc))
+            .filter_map(|rule| Some((rule.equip_ability.as_deref()?, PLAIN_ABILITY)))
+            .collect();
+        if equipped.is_empty() {
+            return Vec::new();
+        }
+        self.with_event(
+            content,
+            (entity, attacker),
+            (&[Trigger::BlockedHitTaken], EventCause::default()),
+            (row, true),
+            now_ms,
+            |_, ready, event, effects| {
+                let book = &content.passive_abilities;
+                fired(book, &equipped, ready, event, effects, now_ms)
+            },
+        )
+        .unwrap_or_default()
+    }
+
+    /// puts on player `entity` the effects that `repeated` ([`SimWorld::repeated_block`]) gives
+    /// its holder at a block that held
+    fn note_repeated_block(
+        &mut self,
+        content: &PlayerContent,
+        entity: Entity,
+        repeated: &[Fired<'_>],
+    ) {
+        let server_ms = self.server_ms;
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let holder = Application::plain(player.number);
+        for effect in repeated.iter().flat_map(|fired| &fired.ability.effects) {
+            if let Effect::Apply {
+                side: Side::Holder,
+                ids,
+            } = effect
+            {
+                for id in ids {
+                    player
+                        .status_effects
+                        .add_named(&content.status_effects, id, holder, server_ms);
+                }
+            }
         }
     }
 
@@ -3673,6 +3827,10 @@ impl SimWorld {
     ///   ([`SimWorld::ranged_block_of`]): its block takes the block stamina times
     ///   `RangedBlockStaminaDamageScaling`, and `RangedBlockHealthDamageScaling` of the health
     ///   passes it (Inferred from the data: no retail ranged block was captured).
+    /// - A block's price takes one sum: what the attacker's effects add ([`Blow::stamina_raise`]),
+    ///   less the player's reductions and the 0.15 of a second hit within 0.5 s
+    ///   ([`SimWorld::repeated_block`]), for a player's hit too (Inferred: the rows ask nothing
+    ///   about the attacker).
     /// - A block fires the player's `OnBlockedHitTaken` passives, a guard break its
     ///   `OnBlockBreak` ones ([`super::passives`]); the hit's row `row` is known for a mob of
     ///   this sim.
@@ -3738,15 +3896,19 @@ impl SimWorld {
         // The passives of a blocked hit take a share of its block stamina. The row of
         // `Passive_Greatsword_Def_7` ("reduce the stamina damage from all attacks while blocking")
         // names `OnBlockedHit`.
-        let block_taken = self
-            .passive_hit_mods(
-                entity,
-                attacker,
-                &[Trigger::BlockedHitTaken, Trigger::BlockedHit],
-                row,
-                now_ms,
-            )
-            .block_taken_scale();
+        let mut block_mods = self.passive_hit_mods(
+            entity,
+            attacker,
+            &[Trigger::BlockedHitTaken, Trigger::BlockedHit],
+            row,
+            now_ms,
+        );
+        let content = Arc::clone(&self.content);
+        let repeated = self.repeated_block(&content, (entity, attacker), row, now_ms);
+        // one sum with the attacker's raise: `AI_Shattering` 0.5 against a player's 0.15 is 1.35
+        block_mods.block_taken +=
+            HitMods::of(&repeated).block_taken - f64::from(blow.stamina_raise);
+        let block_taken = block_mods.block_taken_scale();
         let mut player = self.world.get_mut::<Player>(entity)?;
         let block_up = !player.script.block_disabled;
         // A few dozen stamina points.
@@ -3782,6 +3944,9 @@ impl SimWorld {
             }
             None => Some(amount),
         };
+        if guard == Some(Guard::Held) {
+            self.note_repeated_block(&content, entity, &repeated);
+        }
         if guard.is_some() {
             self.outpost_rush_blocked(target, amount.saturating_sub(passed.unwrap_or(0)));
         }
@@ -3850,6 +4015,15 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         let entity = self.player_by_number(target)?;
+        // the mob's sim does not know the player's level, but this one has the mob's ghost
+        let mob_level = self
+            .ghost(attacker)
+            .and_then(|(_, ghost)| ghost.mob)
+            .map(|mob| mob.level);
+        let blow = Blow {
+            stamina: blow.stamina * self.level_block_scale(mob_level, entity),
+            ..blow
+        };
         let (amount, guard) =
             self.defend(entity, (target, attacker), (amount, None), blow, now_ms)?;
         let outcome = self.apply_hit(target, attacker, amount, 0, now_ms);
@@ -4151,6 +4325,9 @@ impl SimWorld {
                     (style.row, amount),
                     now_ms,
                 );
+                if guard.is_none() {
+                    self.run_mob_hit((mob, entity), (style.row, amount), now_ms);
+                }
             }
             return outcome;
         }
@@ -4682,6 +4859,7 @@ pub(super) mod tests {
             amount: 1,
             threat: 1,
             block_stamina_milli: None,
+            block_raise_milli: 0,
             ranged: false,
             unblockable: false,
             power_level: 0,
@@ -6517,6 +6695,7 @@ pub(super) mod tests {
         Blow {
             row: None,
             stamina,
+            stamina_raise: 0.0,
             ranged,
             blockable: true,
             power_level: 0,
@@ -7608,6 +7787,15 @@ pub(super) mod tests {
         }
     }
 
+    /// a datasheet with `rows`
+    fn sheet<T>(rows: Vec<T>) -> nw_content::table::Table<T> {
+        nw_content::table::Table {
+            source_path: String::new(),
+            unique_id: String::new(),
+            rows,
+        }
+    }
+
     /// `AI_Damage_Buff` (build 25810808: equips `AI_Brutal`, `BaseDamage` 0.25) and an ability
     /// that adds the same share on a hit only
     const DAMAGE_BUFF: &str = "AI_Damage_Buff";
@@ -7618,22 +7806,15 @@ pub(super) mod tests {
     fn fight_with_damage_buffs() -> SimWorld {
         const BRUTAL: &str = "AI_Brutal";
         const ON_HIT_ABILITY: &str = "Mut_Ice_SlowDamage_1";
-        fn table<T>(rows: Vec<T>) -> nw_content::table::Table<T> {
-            nw_content::table::Table {
-                source_path: String::new(),
-                unique_id: String::new(),
-                rows,
-            }
-        }
         let tables = nw_content::Tables {
-            status_effect_data: vec![table(
+            status_effect_data: vec![sheet(
                 serde_json::from_value(serde_json::json!([
                     { "status_id": DAMAGE_BUFF, "equip_ability": BRUTAL },
                     { "status_id": ON_HIT_BUFF, "equip_ability": ON_HIT_ABILITY },
                 ]))
                 .expect("rows"),
             )],
-            ability_data: vec![table(
+            ability_data: vec![sheet(
                 serde_json::from_value(serde_json::json!([
                     { "ability_id": BRUTAL, "base_damage": DAMAGE_BUFF_SHARE },
                     { "ability_id": ON_HIT_ABILITY, "base_damage": DAMAGE_BUFF_SHARE, "on_hit": true },
@@ -7652,12 +7833,17 @@ pub(super) mod tests {
 
     /// the test mob holds status effect `effect`
     fn mob_holds(world: &mut SimWorld, effect: &str) {
+        holds_effect(world, mob(), effect);
+    }
+
+    /// mob `mob` holds status effect `effect`
+    fn holds_effect(world: &mut SimWorld, mob: u64, effect: &str) {
         let content = Arc::clone(&world.content);
-        let held = world.mob_effects.entry(mob()).or_default().add_by_id(
+        let held = world.mob_effects.entry(mob).or_default().add_by_id(
             &content.status_effects,
             effect,
             1.0,
-            mob(),
+            mob,
             NOW,
         );
         assert!(held, "{effect}");
@@ -7832,6 +8018,13 @@ pub(super) mod tests {
         // 14.6 stamina.
         const RETAIL_LOSS: f32 = 14.6;
         let mut world = boss_rows_fight(100.0, 27.0);
+        let mob = rows_mob(&mut world);
+        let loss = blocked_swing(&mut world, mob);
+        assert!((loss - RETAIL_LOSS).abs() < 1e-3, "{loss}");
+    }
+
+    /// a mob of [`BOSS_ATTACK`] beside player 1 of a [`boss_rows_fight`]
+    fn rows_mob(world: &mut SimWorld) -> u64 {
         let pace = crate::mobs::Pace {
             attack_factor: 1.0,
             swing_gap_ms: (1_000, 1_000),
@@ -7850,11 +8043,16 @@ pub(super) mod tests {
             moves: &[],
             phase_two: None,
         };
-        let mob = world
+        world
             .mobs
             .spawn_personal(test_spawn(MOB_X), 1, false, Some(pace), None, NOW)
-            .expect("rows");
-        hold_block(&mut world, 1, true);
+            .expect("rows")
+    }
+
+    /// the stamina that player 1's block pays for one swing of `mob`
+    fn blocked_swing(world: &mut SimWorld, mob: u64) -> f32 {
+        hold_block(world, 1, true);
+        let before = player_stamina(world, 1);
         let swing = MobAttackIntent {
             mob,
             target: 1,
@@ -7870,8 +8068,492 @@ pub(super) mod tests {
             world.mob_hits(vec![(swing, None)], NOW).is_empty(),
             "blocked"
         );
-        let loss = 100.0 - player_stamina(&mut world, 1);
-        assert!((loss - RETAIL_LOSS).abs() < 1e-3, "{loss}");
+        before - player_stamina(world, 1)
+    }
+
+    /// player `number` has shown level `level`
+    fn at_level(world: &mut SimWorld, number: u64, level: u32) {
+        const LEVELS: u32 = 70;
+        const EXPERIENCE_PER_LEVEL: u32 = 100;
+        let mut content = (*world.content).clone();
+        content.progression = nw_content::progression::Progression::build(
+            (0..LEVELS).map(|at| (i64::from(at), i64::from(at * EXPERIENCE_PER_LEVEL))),
+            [],
+            std::iter::empty::<(&str, i64)>(),
+        );
+        world.content = Arc::new(content);
+        let entity = world.player_by_number(number).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .experience = (level - 1) * EXPERIENCE_PER_LEVEL;
+    }
+
+    /// retail, 858 of 1,075 blocks: 5 % less for each level the mob is lower, never under half,
+    /// and nothing more for a mob above the player
+    #[test]
+    fn a_block_pays_less_for_a_mob_below_the_player() {
+        const PLAYER_LEVEL: u32 = 70;
+        let mut world = fight();
+        at_level(&mut world, 1, PLAYER_LEVEL);
+        let entity = world.player_by_number(1).expect("player");
+        for (mob, share) in [
+            (70, 1.0),
+            (69, 0.95),
+            (68, 0.9),
+            (62, 0.6),
+            (60, 0.5),
+            (45, 0.5),
+            (72, 1.0),
+        ] {
+            let scale = world.level_block_scale(Some(mob), entity);
+            assert!((scale - share).abs() < 1e-6, "level {mob}: {scale}");
+        }
+        assert_eq!(world.level_block_scale(None, entity), 1.0, "no level known");
+    }
+
+    /// retail, one player: 3.366 at a gap of 3 and 3.168 at a gap of 4 is one price of 3.96
+    #[test]
+    fn the_level_gap_scales_the_whole_price_of_a_swing() {
+        const FULL: f32 = 20.0;
+        let mut world = boss_rows_fight(100.0, 0.0);
+        let mob = rows_mob(&mut world);
+        let mob_level = world.mobs.level(mob).expect("level");
+        for (gap, share) in [(0, 1.0), (3, 0.85), (4, 0.8), (30, 0.5)] {
+            at_level(&mut world, 1, mob_level + gap);
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .stamina = Default::default();
+            let loss = blocked_swing(&mut world, mob);
+            assert!((loss - FULL * share).abs() < 1e-3, "gap {gap}: {loss}");
+        }
+    }
+
+    /// the mob's own sim does not know the player's level: the player's sim takes it from the ghost
+    #[test]
+    fn a_block_of_a_mob_of_another_sim_takes_the_level_of_its_ghost() {
+        const PRICE: f32 = 20.0;
+        const PLAYER_LEVEL: u32 = 40;
+        let loss = |mob_level: u32| {
+            let mut world = border();
+            at_level(&mut world, 1, PLAYER_LEVEL);
+            let mut ghost = mob_ghost(BORDER_X + 1.0, MOB_HEALTH, false);
+            ghost.mob = ghost.mob.map(|mob| MobGhost {
+                level: mob_level,
+                ..mob
+            });
+            world.set_ghosts(&sim_b(), vec![ghost], NOW);
+            hold_block(&mut world, 1, true);
+            let before = player_stamina(&mut world, 1);
+            assert!(
+                world
+                    .remote_mob_hit(1, mob(), 1, blow(PRICE, false), NOW)
+                    .is_none()
+            );
+            before - player_stamina(&mut world, 1)
+        };
+        assert!((loss(PLAYER_LEVEL) - PRICE).abs() < 1e-3);
+        assert!((loss(PLAYER_LEVEL - 4) - PRICE * 0.8).abs() < 1e-3);
+    }
+
+    /// the level part was measured on mobs only: a player's hit costs the same at each level
+    #[test]
+    fn a_player_s_hit_costs_a_block_the_same_at_each_level() {
+        const PLAYER_2: u64 = 2;
+        let loss = |target_level: u32| {
+            let mut source = crate::combat::test_support::test_source();
+            source.weapons[0].1.block_stamina_damage = 100.0;
+            for row in &mut source.attacks {
+                row.block_stamina_mod = 0.2;
+            }
+            let mut world = fight();
+            world.combat.data = Arc::new(test_data_of(source));
+            join(&mut world, PLAYER_2, MOB_X + 3.0);
+            flag(&mut world, 1);
+            flag(&mut world, PLAYER_2);
+            at_level(&mut world, PLAYER_2, target_level);
+            hold_block(&mut world, PLAYER_2, true);
+            let before = player_stamina(&mut world, PLAYER_2);
+            assert_eq!(
+                world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
+                Ok(AttackOutcome::Missed),
+                "blocked"
+            );
+            before - player_stamina(&mut world, PLAYER_2)
+        };
+        let same_level = loss(1);
+        assert!(same_level > 0.0);
+        assert!((loss(70) - same_level).abs() < 1e-3);
+    }
+
+    /// retail: the shield's own stability fits 152 of 156 blocks with a shield, the weapon's none.
+    /// a staff does not draw the shield, so its block keeps the staff's
+    #[test]
+    fn a_block_with_a_shield_takes_the_shield_s_stability() {
+        const SHIELD: &str = "1hShieldAT2";
+        const SWORD_STABILITY: f64 = 22.0;
+        const SHIELD_STABILITY: f64 = 30.0;
+        const STAFF_STABILITY: f64 = 10.0;
+        let with_shield = |main_hand: &str, shield: bool| {
+            let mut world = fight();
+            let mut source = crate::combat::test_support::test_source();
+            let sword = source.weapons[0].1;
+            let (row_id, _) = source.weapons[0].clone();
+            source.weapons[0].1.block_stability = SWORD_STABILITY;
+            for (item, stability) in [
+                (SHIELD, SHIELD_STABILITY),
+                (gear::tests::STAFF, STAFF_STABILITY),
+            ] {
+                source.weapons.push((
+                    item.to_owned(),
+                    WeaponRow {
+                        block_stability: stability,
+                        ..sword
+                    },
+                ));
+                source.item_stats.push((item.to_owned(), item.to_owned()));
+            }
+            source
+                .item_stats
+                .push((gear::tests::SWORD.to_owned(), row_id));
+            world.combat.data = Arc::new(test_data_of(source));
+            let kits = gear::tests::kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield")]);
+            let mut worn =
+                Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+                    .expect("kit");
+            worn.wear_new(
+                kits.item(main_hand).expect("weapon"),
+                slot::MAIN_HAND_OPTION_1,
+            )
+            .expect("worn");
+            if shield {
+                worn.wear_new(kits.item(SHIELD).expect("shield"), slot::OFF_HAND_OPTION_1)
+                    .expect("worn");
+            }
+            let entity = world.player_by_number(1).expect("player");
+            world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+            world.block_stability(entity)
+        };
+        assert_eq!(with_shield(gear::tests::SWORD, false), SWORD_STABILITY);
+        assert_eq!(with_shield(gear::tests::SWORD, true), SHIELD_STABILITY);
+        assert_eq!(with_shield(gear::tests::STAFF, true), STAFF_STABILITY);
+    }
+
+    const TRACKER: &str = "Block_Spam_Reduction_Tracker";
+    const REDUCTION: &str = "Block_Spam_Reduction";
+    /// a held effect whose ability changes a block too (`BlockDamageReduction` -0.3)
+    const FLAG: &str = "GM_CTF_Flag";
+    /// `AI_StaminaDamage_Buff` equips `AI_Shattering` (`BlockDamage` 0.5)
+    const STAMINA_BUFF: &str = "AI_StaminaDamage_Buff";
+    const STAMINA_RAISE: f32 = 0.5;
+
+    /// `world` with the block tracker's rows, the flag's and the mob's stamina buff (build
+    /// 25810808), and a passive of player 1 that takes `own` off each block
+    fn with_block_rows(world: &mut SimWorld, own: f64) {
+        const OWN: &str = "Passive_Test_LessBlock";
+        let tables = nw_content::Tables {
+            status_effect_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "status_id": TRACKER, "base_duration": -1.0, "stack_max": 1,
+                      "use_lightweight_replication": true,
+                      "equip_ability": "Block_StaminaDmgReduction_Tracker" },
+                    { "status_id": REDUCTION, "base_duration": 0.5, "duration_max": 0.5,
+                      "stack_max": 1, "use_lightweight_replication": true,
+                      "equip_ability": "Block_StaminaDmgReduction_Reduction" },
+                    { "status_id": FLAG, "base_duration": -1.0, "stack_max": 1,
+                      "equip_ability": "Ability_GM_CTF_Flag_IncreaseBlockDam" },
+                    { "status_id": STAMINA_BUFF, "equip_ability": "AI_Shattering" },
+                ]))
+                .expect("rows"),
+            )],
+            ability_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "ability_id": "Block_StaminaDmgReduction_Tracker",
+                      "on_blocked_hit_taken": true, "require_reaction": true,
+                      "dont_have_status_effect": REDUCTION,
+                      "self_apply_status_effect": REDUCTION },
+                    { "ability_id": "Block_StaminaDmgReduction_Reduction",
+                      "on_blocked_hit_taken": true, "require_reaction": true,
+                      "status_effect": REDUCTION, "block_damage_reduction": 0.15 },
+                    { "ability_id": "Ability_GM_CTF_Flag_IncreaseBlockDam",
+                      "on_blocked_hit_taken": true, "block_damage_reduction": -0.3 },
+                    { "ability_id": "AI_Shattering", "block_damage": STAMINA_RAISE },
+                    { "ability_id": OWN, "on_blocked_hit_taken": true,
+                      "block_damage_reduction": own },
+                ]))
+                .expect("rows"),
+            )],
+            ..nw_content::Tables::default()
+        };
+        let mut content = (*world.content).clone();
+        content.status_effects =
+            nw_content::status_effects::StatusEffectRules::from_tables(&tables);
+        content.passive_abilities =
+            nw_content::passive_abilities::PassiveAbilities::from_tables(&tables);
+        content.attribute_bonuses =
+            nw_content::attribute_bonuses::AttributeBonuses::build([(0, 0, OWN.to_owned())], []);
+        world.content = Arc::new(content);
+        hold_block(world, 1, true);
+    }
+
+    /// player 1 holds status effect `effect` from server time `at_ms`
+    fn player_holds(world: &mut SimWorld, effect: &str, at_ms: u64) {
+        let content = Arc::clone(&world.content);
+        let entity = world.player_by_number(1).expect("player");
+        assert!(
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .add_named(
+                    &content.status_effects,
+                    effect,
+                    Application::plain(1),
+                    at_ms
+                ),
+            "{effect}"
+        );
+    }
+
+    /// when player 1's reduction of a second blocked hit ends; `None`: it has none
+    fn reduction_ends_ms(world: &mut SimWorld) -> Option<u64> {
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .status_effects
+            .ends_ms(lowercase_crc32(REDUCTION))
+    }
+
+    /// the stamina player 1's block pays for `blow` at server time `at_ms`, with the effects whose
+    /// time is over gone
+    fn block_paid(world: &mut SimWorld, blow: Blow, at_ms: u64) -> f32 {
+        const HEALTH: f64 = 100.0;
+        const AMOUNT: u32 = 40;
+        world.server_ms = at_ms;
+        let content = Arc::clone(&world.content);
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .status_effects
+            .tick(&content.status_effects, at_ms, HEALTH);
+        let before = player_stamina(world, 1);
+        assert_eq!(
+            world.defend(entity, (1, mob()), (AMOUNT, None), blow, NOW),
+            None,
+            "a held block"
+        );
+        before - player_stamina(world, 1)
+    }
+
+    /// retail record of one block: the reduction goes on at 176.329 s with the first hit and again
+    /// at 176.865 s. it ran out after 0.5 s, the hit between did not make it longer
+    #[test]
+    fn a_second_blocked_hit_within_half_a_second_costs_less() {
+        const FIRST_MS: u64 = 176_329;
+        const SECOND_MS: u64 = 176_629;
+        const LATER_MS: u64 = 176_865;
+        const HALF_SECOND_MS: u64 = 500;
+        const PRICE: f32 = 10.0;
+        let mut world = fight();
+        with_block_rows(&mut world, 0.0);
+        player_holds(&mut world, TRACKER, FIRST_MS);
+        let mut paid = |at_ms: u64| {
+            let paid = block_paid(&mut world, blow(PRICE, false), at_ms);
+            (paid, reduction_ends_ms(&mut world))
+        };
+        let (first, ends) = paid(FIRST_MS);
+        assert!((first - PRICE).abs() < 1e-3, "{first}");
+        assert_eq!(ends, Some(FIRST_MS + HALF_SECOND_MS));
+        let (second, ends) = paid(SECOND_MS);
+        assert!((second - PRICE * 0.85).abs() < 1e-3, "{second}");
+        assert_eq!(ends, Some(FIRST_MS + HALF_SECOND_MS), "not longer");
+        let (later, ends) = paid(LATER_MS);
+        assert!((later - PRICE).abs() < 1e-3, "{later}");
+        assert_eq!(ends, Some(LATER_MS + HALF_SECOND_MS));
+    }
+
+    /// the 0.15 goes into one sum with the player's other reductions
+    #[test]
+    fn a_second_blocked_hit_adds_to_the_player_s_own_reduction() {
+        const PRICE: f32 = 10.0;
+        const START_MS: u64 = 1_000;
+        let mut world = fight();
+        with_block_rows(&mut world, 0.1);
+        player_holds(&mut world, TRACKER, START_MS);
+        let first = block_paid(&mut world, blow(PRICE, false), START_MS);
+        assert!((first - PRICE * 0.9).abs() < 1e-3, "{first}");
+        let second = block_paid(&mut world, blow(PRICE, false), START_MS + 100);
+        assert!((second - PRICE * 0.75).abs() < 1e-3, "{second}");
+    }
+
+    /// without the script's tracker nothing starts, and a broken guard starts nothing. another held
+    /// effect whose ability changes a block stays without effect, as before
+    #[test]
+    fn only_the_block_tracker_makes_a_second_hit_cheaper() {
+        const PRICE: f32 = 10.0;
+        const START_MS: u64 = 1_000;
+        let mut world = fight();
+        with_block_rows(&mut world, 0.0);
+        player_holds(&mut world, FLAG, START_MS);
+        for at_ms in [START_MS, START_MS + 100] {
+            let paid = block_paid(&mut world, blow(PRICE, false), at_ms);
+            assert!((paid - PRICE).abs() < 1e-3, "{paid}");
+        }
+        assert_eq!(reduction_ends_ms(&mut world), None);
+        player_holds(&mut world, TRACKER, START_MS);
+        let entity = world.player_by_number(1).expect("player");
+        let broken = world.defend(entity, (1, mob()), (40, None), blow(1_000.0, false), NOW);
+        assert_eq!(broken, Some((20, Some(Guard::Broken))));
+        assert_eq!(reduction_ends_ms(&mut world), None);
+    }
+
+    /// `AI_StaminaDamage_Buff` on a mob: a price of 20 costs 30, and 27 with the player's 0.15 (one
+    /// sum); without the buff 20 and 17
+    #[test]
+    fn a_mob_s_stamina_buff_and_the_player_s_reduction_are_one_sum() {
+        let loss = |buffed: bool, own: f64| {
+            let mut world = boss_rows_fight(100.0, 0.0);
+            with_block_rows(&mut world, own);
+            let mob = rows_mob(&mut world);
+            if buffed {
+                holds_effect(&mut world, mob, STAMINA_BUFF);
+            }
+            blocked_swing(&mut world, mob)
+        };
+        for (buffed, own, price) in [
+            (true, 0.0, 30.0),
+            (true, 0.15, 27.0),
+            (false, 0.0, 20.0),
+            (false, 0.15, 17.0),
+        ] {
+            let paid = loss(buffed, own);
+            assert!((paid - price).abs() < 1e-3, "{buffed} {own}: {paid}");
+        }
+    }
+
+    /// a hit for a player of another sim carries the raise, so that its sim can make the one sum
+    #[test]
+    fn a_hit_for_another_sim_carries_the_mob_s_stamina_raise() {
+        const LESS: f32 = -0.25;
+        let world = fight();
+        let sent = |stamina_raise: f32| {
+            let blow = Blow {
+                stamina_raise,
+                ..blow(20.0, false)
+            };
+            world
+                .remote_hit(slot("sim-b").id, (9, mob()), (1, 0), RemoteBlow::Mob(blow))
+                .hit
+                .block_raise()
+        };
+        assert!((sent(STAMINA_RAISE) - STAMINA_RAISE).abs() < 1e-3);
+        assert!((sent(LESS) - LESS).abs() < 1e-3, "{}", sent(LESS));
+    }
+
+    /// `Bow/Basic` of build 25810808
+    const BOW_FALL: nw_content::player_attacks::DamageFalloff =
+        nw_content::player_attacks::DamageFalloff {
+            start_m: 30.0,
+            length_m: 80.0,
+            most: 1.0,
+        };
+
+    /// what a shot at `target` that flew off player 1 at `NOW` deals when it lands. the tick
+    /// wakes the mobs: a mob has no place for a shot before
+    fn shot_deals(world: &mut SimWorld, shot: Shot, target: u64) -> Vec<(u64, u32)> {
+        tick(world, NOW);
+        world.launch(
+            &connection(1),
+            (shot, ShotHit::plain(LIGHT)),
+            (target, None),
+            0.0,
+            NOW,
+        );
+        world
+            .projectile_flights_due(NOW)
+            .into_iter()
+            .map(|result| match result {
+                Ok(AttackOutcome::Hit { target, amount }) => (target, amount),
+                other => panic!("a hit: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// a test arrow
+    fn arrow() -> Shot {
+        Shot::projectile(
+            100.0,
+            0.15,
+            nw_content::player_attacks::Flight {
+                base_speed_mps: 100.0,
+                extra_speed_mps: 0.0,
+                time_for_max_speed_s: 0.0,
+                gravity_mps2: 0.0,
+                lifetime_s: 10.0,
+                launch: None,
+            },
+        )
+    }
+
+    /// retail bow shots at mobs, pairs of one state: 0.8174 at 44.6 m, 0.7080 at 53.4 m. a shot
+    /// without the fall (a musket's) keeps all
+    #[test]
+    fn a_far_bow_shot_hits_a_mob_softer() {
+        for (distance_m, share) in [(10.0, 1.0), (30.0, 1.0), (50.0, 0.75), (70.0, 0.5)] {
+            let amount = (f64::from(SWORD_HIT) * share).round() as u32;
+            let mut world = fight_at(MOB_X + distance_m);
+            assert_eq!(
+                shot_deals(&mut world, arrow().with_falloff(Some(BOW_FALL)), mob()),
+                [(mob(), amount)],
+                "{distance_m} m"
+            );
+            let mut world = fight_at(MOB_X + distance_m);
+            assert_eq!(
+                shot_deals(&mut world, arrow(), mob()),
+                [(mob(), SWORD_HIT)],
+                "{distance_m} m, no fall"
+            );
+        }
+    }
+
+    /// the explosive arrow: Unknown whether its splash loses damage, so it keeps all
+    #[test]
+    fn a_far_shot_s_splash_keeps_its_damage() {
+        const DISTANCE_M: f32 = 70.0;
+        const SPLASH_M: f32 = 3.0;
+        let mut world = fight_in(
+            world_with_spawns(vec![test_spawn(MOB_X), test_spawn(MOB_X - 1.0)]),
+            MOB_X + DISTANCE_M,
+        );
+        let shot = arrow().with_splash(SPLASH_M).with_falloff(Some(BOW_FALL));
+        assert_eq!(
+            shot_deals(&mut world, shot, mob()),
+            [(mob(), SWORD_HIT / 2), (mob_entity(1), SWORD_HIT)]
+        );
+    }
+
+    /// every retail pair has a mob as its target: a far shot at a player keeps all, as before
+    #[test]
+    fn a_far_bow_shot_at_a_player_keeps_its_damage() {
+        const PLAYER_2: u64 = 2;
+        const DISTANCE_M: f32 = 70.0;
+        let dealt = |shot: Shot| {
+            let mut world = fight();
+            join(&mut world, PLAYER_2, MOB_X + 2.0 + DISTANCE_M);
+            flag(&mut world, 1);
+            flag(&mut world, PLAYER_2);
+            shot_deals(&mut world, shot, PLAYER_2)
+        };
+        assert_eq!(dealt(arrow().with_falloff(Some(BOW_FALL))), dealt(arrow()));
     }
 
     #[test]

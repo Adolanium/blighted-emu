@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The spider cocoons of a level: the objects of the held spawners
-//! ([`crate::random_encounters::HoldingObject`]), each with the listed spawn of its mob.
+//! The spider cocoons and the scorpion nests of a level: the objects of the held spawners
+//! ([`crate::random_encounters::HoldingObject`]), each with the spawn of its mob.
 //!
 //! Observed (data, build 25810808): 178 cocoons stand in the open world (108 small, 70 large).
 //! The level lists each one's own vitals entity ([`COCOON_ROW`]) and its rat or wolf as spawns on
 //! one place. Retail shows the cocoon as an object with delayed events, and its mob only after
 //! the cocoon broke (500 whole cocoon cards, 22 breaks).
+//!
+//! Observed (the same data): 51 lone nests stand in the open world, and one in each scene of
+//! `randomencounter_scorplings_16bs_generic`. The level lists no scorpion at the scenes' locations,
+//! so a nest's scorpion is what its spawner names, not a listed spawn. Every listed scorpion of a
+//! nest has level 1, the category the spawner names, no AI profile and no path.
 
 use std::collections::HashSet;
 
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::alias_spawners::on_place;
+use crate::area_levels::areas_near;
 use crate::level_script::SpawnerKind;
-use crate::random_encounters::{HeldSpawner, RandomEncounters};
+use crate::random_encounters::{HeldSpawner, RandomEncounters, SceneMob};
 use crate::records::{Position, SpawnAi, SpawnerRespawn, VitalsSpawn, WorldFile};
 use crate::refresh_zones::{ZoneUse, set_refresh_zones};
 
@@ -23,6 +29,8 @@ pub const SMALL_COCOON: &str =
 /// The large cocoon.
 pub const LARGE_COCOON: &str =
     "slices/dunwood/gimmicks/spider_cocoon/spidergimmick_cocoon_damageable_large.dynamicslice";
+/// The scorpion nest.
+pub const SCORPION_NEST: &str = "slices/pois/brimstone/totem_scorpion_nest_sm.dynamicslice";
 /// The loot container that comes out of a small cocoon.
 pub const SMALL_CONTAINER: &str =
     "slices/dunwood/gimmicks/spider_cocoon/spidergimmick_cocoon_lootcontainer_small.dynamicslice";
@@ -43,7 +51,7 @@ const MOB_RESPAWN_S: f32 = 360.0;
 /// The chance of a mob whose spawner names none.
 const CERTAIN_PERCENT: f32 = 100.0;
 
-/// A cocoon and the mob that may come out of it.
+/// A cocoon or a nest and the mob that may come out of it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Cocoon {
     /// Its slice.
@@ -54,10 +62,10 @@ pub struct Cocoon {
     pub turn: [f32; 4],
     /// The turn of what comes out of it.
     pub content_turn: [f32; 4],
-    /// The time from its end to its next one, seconds.
-    pub respawn_s: f32,
-    /// The listed spawn of its mob, on the place where its content comes out, with the respawn
-    /// times of the spawner that brings it.
+    /// The time from its end to its next one, seconds; `None` for one that does not come again.
+    pub respawn_s: Option<f32>,
+    /// The spawn of its mob, on the place where its content comes out: for a cocoon the listed one,
+    /// with the respawn times of the spawner that brings it.
     pub mob: VitalsSpawn,
     /// The AI of its mob.
     pub ai: SpawnAi,
@@ -78,16 +86,17 @@ pub fn is_container(slice: &str) -> bool {
     CONTAINERS.iter().any(|(_, container)| *container == slice)
 }
 
-/// The cocoons of `encounters` in `world`, in the order of the held spawners; one whose mob the
-/// level does not list is left out.
-pub fn cocoons_of(encounters: &RandomEncounters, world: &WorldFile) -> Vec<Cocoon> {
-    if encounters.level != world.level.name {
-        return Vec::new();
-    }
-    let rows: HashSet<u32> = encounters
-        .held
+/// The cocoons and nests of `encounters` in `world` that stand while the vitals spawns of indexes
+/// `stand` do ([`RandomEncounters::standing_objects`]); a cocoon whose mob the level does not list is
+/// left out.
+pub fn cocoons_of(
+    encounters: &RandomEncounters,
+    world: &WorldFile,
+    stand: &HashSet<usize>,
+) -> Vec<Cocoon> {
+    let objects = encounters.standing_objects(&world.level.name, &world.vitals, stand);
+    let rows: HashSet<u32> = objects
         .iter()
-        .filter(|held| held.object.is_some())
         .flat_map(|held| &held.mobs)
         .map(|mob| lowercase_crc32(&mob.vitals_id))
         .collect();
@@ -98,17 +107,52 @@ pub fn cocoons_of(encounters: &RandomEncounters, world: &WorldFile) -> Vec<Cocoo
         .filter(|(_, spawn)| rows.contains(&spawn.vitals_id))
         .map(|(index, _)| index)
         .collect();
-    encounters
-        .held
-        .iter()
+    objects
+        .into_iter()
         .filter_map(|held| cocoon_of(held, world, &listed))
         .collect()
 }
 
-/// The cocoon of held spawner `held`, whose mob is one of the spawns `listed` of `world`.
+/// The cocoon or nest of held spawner `held`; a cocoon's mob is one of the spawns `listed` of `world`.
 fn cocoon_of(held: &HeldSpawner, world: &WorldFile, listed: &[usize]) -> Option<Cocoon> {
     let object = held.object.as_ref()?;
     let mob = held.mobs.first()?;
+    let (spawn, ai) = if object.slice == SCORPION_NEST {
+        (scorpion_of(mob, world), SpawnAi::default())
+    } else {
+        listed_mob(mob, world, listed)?
+    };
+    Some(Cocoon {
+        slice: object.slice.clone(),
+        position: object.position,
+        turn: object.turn,
+        content_turn: object.content_turn,
+        respawn_s: object.respawn_s,
+        mob: spawn,
+        ai,
+        mob_percent: mob.luck_percent.unwrap_or(CERTAIN_PERCENT),
+    })
+}
+
+/// The spawn of the scorpion `mob` of a nest in `world`, in the areas of the level's nearest spawn. It
+/// has no respawn times: its spawner goes with the broken nest.
+fn scorpion_of(mob: &SceneMob, world: &WorldFile) -> VitalsSpawn {
+    VitalsSpawn {
+        vitals_id: lowercase_crc32(&mob.vitals_id),
+        category_id: lowercase_crc32(&mob.category_id),
+        level: mob.level,
+        position: mob.position,
+        territory_ids: areas_near(&world.vitals, &mob.position).to_vec(),
+        ..VitalsSpawn::default()
+    }
+}
+
+/// The spawn of `listed` of `world` that is the mob `mob` of a cocoon, and its AI.
+fn listed_mob(
+    mob: &SceneMob,
+    world: &WorldFile,
+    listed: &[usize],
+) -> Option<(VitalsSpawn, SpawnAi)> {
     let vitals_id = lowercase_crc32(&mob.vitals_id);
     let index = *listed.iter().find(|index| {
         let spawn = &world.vitals[**index];
@@ -124,16 +168,8 @@ fn cocoon_of(held: &HeldSpawner, world: &WorldFile, listed: &[usize]) -> Option<
         ..world.vitals[index].clone()
     };
     set_refresh_zones(std::slice::from_mut(&mut spawn), &world.refresh_zones);
-    Some(Cocoon {
-        slice: object.slice.clone(),
-        position: object.position,
-        turn: object.turn,
-        content_turn: object.content_turn,
-        respawn_s: object.respawn_s,
-        mob: spawn,
-        ai: world.vitals_ai.get(index).cloned().unwrap_or_default(),
-        mob_percent: mob.luck_percent.unwrap_or(CERTAIN_PERCENT),
-    })
+    let ai = world.vitals_ai.get(index).cloned().unwrap_or_default();
+    Some((spawn, ai))
 }
 
 /// The indexes of the spawns `vitals` that are the cocoons `cocoons` themselves: objects, no
@@ -156,7 +192,7 @@ pub fn cocoon_spawns(cocoons: &[Cocoon], vitals: &[VitalsSpawn]) -> HashSet<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random_encounters::{HoldingObject, SceneMob};
+    use crate::random_encounters::{EncounterChoice, HoldingObject, RandomEncounter};
     use crate::refresh_zones::{RefreshZone, ZoneShape};
 
     const LEVEL: &str = "newworld_vitaeeterna";
@@ -214,7 +250,7 @@ mod tests {
                     position: COCOON_AT,
                     turn: TURN,
                     content_turn: CONTENT_TURN,
-                    respawn_s: RESPAWN_S,
+                    respawn_s: Some(RESPAWN_S),
                 })),
             ],
             ..RandomEncounters::default()
@@ -250,7 +286,7 @@ mod tests {
             },
             ..RefreshZone::default()
         }];
-        let cocoons = cocoons_of(&encounters(RAT_AT), &world);
+        let cocoons = cocoons_of(&encounters(RAT_AT), &world, &HashSet::new());
         assert_eq!(cocoons[0].mob.respawn, Some(respawn(vec![0])));
     }
 
@@ -258,7 +294,7 @@ mod tests {
     fn a_cocoon_has_its_place_and_the_listed_spawn_of_its_mob() {
         let world = world();
 
-        let cocoons = cocoons_of(&encounters(RAT_AT), &world);
+        let cocoons = cocoons_of(&encounters(RAT_AT), &world, &HashSet::new());
 
         assert_eq!(
             cocoons,
@@ -267,7 +303,7 @@ mod tests {
                 position: COCOON_AT,
                 turn: TURN,
                 content_turn: CONTENT_TURN,
-                respawn_s: RESPAWN_S,
+                respawn_s: Some(RESPAWN_S),
                 mob: VitalsSpawn {
                     respawn: Some(respawn(Vec::new())),
                     ..world.vitals[4].clone()
@@ -282,7 +318,7 @@ mod tests {
     #[test]
     fn only_the_cocoon_itself_leaves_the_level_s_spawns() {
         let world = world();
-        let cocoons = cocoons_of(&encounters(RAT_AT), &world);
+        let cocoons = cocoons_of(&encounters(RAT_AT), &world, &HashSet::new());
         assert_eq!(cocoon_spawns(&cocoons, &world.vitals), HashSet::from([2]));
     }
 
@@ -290,8 +326,80 @@ mod tests {
     fn a_cocoon_without_a_listed_mob_or_of_another_level_is_none() {
         const NOWHERE: Position = [0.0, 0.0, 0.0];
         let mut world = world();
-        assert!(cocoons_of(&encounters(NOWHERE), &world).is_empty());
+        let stand = HashSet::new();
+        assert!(cocoons_of(&encounters(NOWHERE), &world, &stand).is_empty());
         world.level.name.clear();
-        assert!(cocoons_of(&encounters(RAT_AT), &world).is_empty());
+        assert!(cocoons_of(&encounters(RAT_AT), &world, &stand).is_empty());
+    }
+
+    /// The nest of a random encounter scene: it stands while its scene does, and the level lists no
+    /// scorpion there. Retail: the scorpions out of nests are of level 1.
+    #[test]
+    fn a_nest_stands_with_its_scene_and_holds_the_scorpion_its_spawner_names() {
+        const SCORPION: &str = "Desert_Scorpion_Small";
+        const CATEGORY: &str = "Desert_Small_Scorpion_16BS12";
+        const TERRITORY: u16 = 16;
+        const NEST_AT: Position = [7000.0, 8000.0, 200.0];
+        /// The mob of the scene: spawn 0 of the test world.
+        const SCENE_SPAWN: usize = 0;
+        let mut world = world();
+        for spawn in &mut world.vitals {
+            spawn.territory_ids = vec![TERRITORY];
+        }
+        let nest = HeldSpawner {
+            mobs: vec![SceneMob {
+                vitals_id: SCORPION.to_owned(),
+                category_id: CATEGORY.to_owned(),
+                level: 1,
+                position: NEST_AT,
+                ..SceneMob::default()
+            }],
+            object: Some(HoldingObject {
+                slice: SCORPION_NEST.to_owned(),
+                position: NEST_AT,
+                turn: TURN,
+                content_turn: CONTENT_TURN,
+                respawn_s: None,
+            }),
+            ..HeldSpawner::default()
+        };
+        let encounters = RandomEncounters {
+            level: LEVEL.to_owned(),
+            encounters: vec![RandomEncounter {
+                choices: vec![EncounterChoice {
+                    mobs: vec![SceneMob {
+                        vitals_id: COCOON_ROW.to_owned(),
+                        position: FAR,
+                        ..SceneMob::default()
+                    }],
+                    objects: vec![nest],
+                    ..EncounterChoice::default()
+                }],
+                ..RandomEncounter::default()
+            }],
+            ..RandomEncounters::default()
+        };
+
+        assert!(cocoons_of(&encounters, &world, &HashSet::new()).is_empty());
+        let nests = cocoons_of(&encounters, &world, &HashSet::from([SCENE_SPAWN]));
+
+        assert_eq!(
+            nests,
+            vec![Cocoon {
+                slice: SCORPION_NEST.to_owned(),
+                position: NEST_AT,
+                turn: TURN,
+                content_turn: CONTENT_TURN,
+                respawn_s: None,
+                mob: VitalsSpawn {
+                    category_id: lowercase_crc32(CATEGORY),
+                    level: 1,
+                    territory_ids: vec![TERRITORY],
+                    ..listed(SCORPION, NEST_AT)
+                },
+                ai: SpawnAi::default(),
+                mob_percent: CERTAIN_PERCENT,
+            }]
+        );
     }
 }

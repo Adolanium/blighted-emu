@@ -1372,6 +1372,8 @@ mod unit_tests {
             combat_vision: None,
             group_aggro_distance: None,
             group_aggro_cap: None,
+            call_classes: Vec::new(),
+            classes: Vec::new(),
             targeting_profile: None,
             aggro_delay_override_s: None,
             nav_configs: vec![

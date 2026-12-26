@@ -141,6 +141,8 @@ const HEALTH_PERCENT_NAME: u32 = 0xf467_82de;
 pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
     0x8b, 0x86, 0xf1, 0xed, 0x3c, 0xa0, 0x4e, 0x28, 0xb8, 0x16, 0x4f, 0x5b, 0xa3, 0x26, 0x7c, 0x13,
 ];
+/// The field of a [`VARIANT_PROVIDER_TYPE`] component that names the vitals row.
+pub(crate) const VITALS_ROW_FIELD: &str = "m_vitalsTableRowId";
 /// `{CE314F18-FE45-4683-BA5F-C045A19DFAEA}` `BuffBucketsProviderComponent` (client
 /// `FUN_143bc4120`).
 pub const BUFF_BUCKETS_TYPE: [u8; UUID_SIZE] = [
@@ -343,6 +345,10 @@ pub const LUCK_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
 ];
 /// `m_successProbability` of [`LUCK_CONSTRAINT_TYPE`], percent (its class's default is 100).
 const SUCCESS_PROBABILITY_NAME: u32 = 0x92d6_2c46;
+/// The luck of a spawner that always spawns, percent.
+const CERTAIN_PERCENT: f32 = 100.0;
+/// `m_cooldownAfterConstraintFail` of a point or area spawner (its class's default is false).
+const COOLDOWN_AFTER_CONSTRAINT_FAIL_NAME: u32 = 0x2bd6_2a30;
 /// `{A1FB6D1A-345B-4E55-B2C8-0972B4DF2F40}` `PointLocationComponentServerFacet`: a location of an
 /// area spawner. Observed (slices, build 25810808): the locations of one spawner have one
 /// `m_probability` (0.25 for Weaver's Fen's six, 0.2 for the five of a First Light hunt). Observed
@@ -602,6 +608,11 @@ pub struct Spawner {
     /// `Corrupted-Breaches-Festering-Hive-lvl45` 58.0 -> 65.1 s and `-lvl55` 30.4 -> 37.5 s; the
     /// catacomb survive waves, `CATACOMBS5` 1604.9 s).
     pub destroys_spawns_on_deactivate: bool,
+    /// `m_destroySpawnsOnDestroyed` of the same component: its spawns go when its own entity goes.
+    /// A death alone does not do it: that is `m_destroySpawnsOnDeath`. Observed (a retail capture):
+    /// an Ancient mage's body and the three point spawners of her area spawner went in one tick,
+    /// 10.06 s after her death.
+    pub destroys_spawns_on_destroyed: bool,
 }
 
 /// The kind of a spawner entity's spawn rules.
@@ -631,6 +642,16 @@ pub struct SpawnerRules {
     pub respawn_after_death: bool,
     /// `m_maintainPopulation`.
     pub maintain_population: bool,
+}
+
+/// The luck of a spawner: the chance that a throw of it spawns, and the time to its next throw.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpawnLuck {
+    /// `m_successProbability`, percent ([`LUCK_CONSTRAINT_TYPE`]).
+    pub percent: f32,
+    /// The seconds from one throw to the next: the spawner's cooldown
+    /// ([`SpawnerRules::respawn_s`]).
+    pub again_s: f32,
 }
 
 /// The vitals row of a spawner slice's mob (`AIVariantProviderComponent`).
@@ -1069,6 +1090,9 @@ pub struct ScriptEntity {
     /// The chance, percent, that its spawner spawns ([`LUCK_CONSTRAINT_TYPE`]); `None` without
     /// the constraint.
     pub luck_percent: Option<f32>,
+    /// `m_cooldownAfterConstraintFail`: its spawner's cooldown runs after a constraint refused a
+    /// spawn ([`Self::spawn_luck`]).
+    pub cools_down_after_failed_constraint: bool,
     /// The day phases its spawner spawns in ([`TIME_OF_DAY_CONSTRAINT`]); `None` for always.
     pub time_of_day: Option<TimeOfDay>,
     /// Its share as a location of an area spawner ([`POINT_LOCATION_TYPE`]).
@@ -1190,6 +1214,27 @@ pub struct SliceScript {
 }
 
 impl ScriptEntity {
+    /// The luck of its spawner; `None` when the spawner always spawns, or when its slice does not
+    /// say when it throws again.
+    ///
+    /// Observed (data, build 25810808): each spawner that a level places with a luck and
+    /// `m_cooldownAfterConstraintFail` has a cooldown of one length: 300 s of the ghost scares'
+    /// masters, 3,600 s of the mirage elk. Inferred from the field's name: a failed throw starts
+    /// that cooldown, and the next throw comes at its end.
+    pub fn spawn_luck(&self) -> Option<SpawnLuck> {
+        let percent = self
+            .luck_percent
+            .filter(|percent| *percent < CERTAIN_PERCENT)?;
+        let [least_s, most_s] = self
+            .rules
+            .filter(|_| self.cools_down_after_failed_constraint)?
+            .respawn_s;
+        Some(SpawnLuck {
+            percent,
+            again_s: least_s.max(most_s),
+        })
+    }
+
     /// The component number of its replicated component of kind `kind`.
     pub fn component_of(&self, kind: &ReplicatedKind) -> Option<u64> {
         self.replicated
@@ -1534,6 +1579,7 @@ struct Names {
     client_spawned: u32,
     persists: u32,
     destroy_spawns_on_deactivate: u32,
+    destroy_spawns_on_destroyed: u32,
     add_status_effects: u32,
     effect_id: u32,
     vitals_row: u32,
@@ -1637,9 +1683,10 @@ impl Names {
             client_spawned: lowercase_crc32("m_isClientAuthoratative"),
             persists: lowercase_crc32("m_persistPrefab"),
             destroy_spawns_on_deactivate: lowercase_crc32("m_destroySpawnsOnDeactivate"),
+            destroy_spawns_on_destroyed: lowercase_crc32("m_destroySpawnsOnDestroyed"),
             add_status_effects: lowercase_crc32("m_addStatusEffects"),
             effect_id: lowercase_crc32("m_effectId"),
-            vitals_row: lowercase_crc32("m_vitalsTableRowId"),
+            vitals_row: lowercase_crc32(VITALS_ROW_FIELD),
             category_row: lowercase_crc32("m_vitalsCategoryTableRowId"),
             vitals_level: lowercase_crc32("m_vitalsLevel"),
             territory_level: lowercase_crc32("m_useTerritoryLevelOverride"),
@@ -2325,6 +2372,7 @@ fn spawner(component: &Element, names: &Names) -> Result<Spawner, LevelScriptErr
         persists: flag(component, names.persists)?,
         locations: references(find(component, names.locations, FIELD_DEPTH), names)?,
         destroys_spawns_on_deactivate: false,
+        destroys_spawns_on_destroyed: false,
     })
 }
 
@@ -2495,6 +2543,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         ..ScriptEntity::default()
     };
     let mut destroys_spawns_on_deactivate = false;
+    let mut destroys_spawns_on_destroyed = false;
     let mut buckets = None;
     for component in element
         .child(names.components)
@@ -2518,6 +2567,8 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         }
         if read.rules.is_none() {
             read.rules = spawner_rules(component, names)?;
+            read.cools_down_after_failed_constraint =
+                flag(component, COOLDOWN_AFTER_CONSTRAINT_FAIL_NAME)?;
         }
         if read.rewards.is_none() {
             read.rewards = difficulty_rewards(component)?;
@@ -2586,6 +2637,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             SPAWNER_SETTINGS_TYPE => {
                 destroys_spawns_on_deactivate |=
                     flag(component, names.destroy_spawns_on_deactivate)?;
+                destroys_spawns_on_destroyed |= flag(component, names.destroy_spawns_on_destroyed)?;
             }
             CREATURE_VITALS_TYPE => {
                 let vitals = text(component, CREATURE_VITALS_NAME, FIELD_DEPTH)?;
@@ -2707,6 +2759,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
     }
     if let Some(spawner) = read.spawner.as_mut() {
         spawner.destroys_spawns_on_deactivate = destroys_spawns_on_deactivate;
+        spawner.destroys_spawns_on_destroyed = destroys_spawns_on_destroyed;
     }
     if let Some(variant) = read.variant.as_mut() {
         variant.buckets = buckets;
@@ -3606,8 +3659,16 @@ pub(crate) mod tests {
                     value("m_spawnOnEnable", &[1]),
                     value("m_respawnAfterDeath", &[1]),
                     value("m_maintainPopulation", &[0]),
+                    value("m_cooldownAfterConstraintFail", &[1]),
                 ],
             )],
+        );
+        let luck = typed(
+            named(
+                "element",
+                vec![value("m_successProbability", &1.0_f32.to_be_bytes())],
+            ),
+            LUCK_CONSTRAINT_TYPE,
         );
         let point = named(
             "element",
@@ -3617,23 +3678,39 @@ pub(crate) mod tests {
                 value("m_spawnOnInitialize", &[0]),
             ],
         );
-        let slice = |component: Element| {
+        let slice = |components: Vec<Element>| {
             named(
                 "root",
                 vec![named(
                     "Components",
                     vec![named(
                         "element",
-                        vec![named("Entities", vec![entity(1, "Group", vec![component])])],
+                        vec![named("Entities", vec![entity(1, "Group", components)])],
                     )],
                 )],
             )
         };
         let rules = |component| {
-            slice_script(&slice(component)).expect("script").entities[0]
+            slice_script(&slice(vec![component]))
+                .expect("script")
+                .entities[0]
                 .rules
                 .expect("rules")
         };
+        let luck_of = |spawner: &Element| {
+            slice_script(&slice(vec![spawner.clone(), luck.clone()]))
+                .expect("script")
+                .entities[0]
+                .spawn_luck()
+        };
+        assert_eq!(
+            luck_of(&area),
+            Some(SpawnLuck {
+                percent: 1.0,
+                again_s: 1_200.0,
+            })
+        );
+        assert_eq!(luck_of(&point), None, "no cooldown after a failed throw");
         assert_eq!(
             rules(area),
             SpawnerRules {
@@ -3834,9 +3911,16 @@ pub(crate) mod tests {
             ),
             AREA_SPAWNER_TYPE,
         );
-        // The holdout's spawners name the flag on their spawn settings component.
+        // The holdout's spawners name the first flag on their spawn settings component, the
+        // Ancient mage's the second one.
         let settings = typed(
-            named("element", vec![value("m_destroySpawnsOnDeactivate", &[1])]),
+            named(
+                "element",
+                vec![
+                    value("m_destroySpawnsOnDeactivate", &[1]),
+                    value("m_destroySpawnsOnDestroyed", &[1]),
+                ],
+            ),
             SPAWNER_SETTINGS_TYPE,
         );
         let root = named(
@@ -3872,6 +3956,7 @@ pub(crate) mod tests {
         );
         assert_eq!(read.locations, [2, 3]);
         assert!(read.destroys_spawns_on_deactivate);
+        assert!(read.destroys_spawns_on_destroyed);
         let rules = group.rules.expect("rules");
         assert_eq!(rules.kind, SpawnerKind::Area);
         assert_eq!(rules.live_count, 4);

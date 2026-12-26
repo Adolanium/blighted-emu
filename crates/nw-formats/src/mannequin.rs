@@ -972,12 +972,13 @@ impl GridList {
         pak_path(&self.path)
     }
 
-    /// Whether its `<AliasMap>` names action `name` (the client compares the names without
-    /// case: `_stricmp` in `FUN_142a4f6c0`).
+    /// Whether its `<AliasMap>` names action `name`, in the same case. `FUN_142a4f6c0` compares
+    /// without case (`_stricmp`), but only to check the file. Inferred (retail captures): the
+    /// numbering compares with case, since `cryptkeeper.grid` writes 5 names `Gravedigger_*`
+    /// where its list has `GraveDigger_*`, and retail's numbers do not count them. No other grid
+    /// of build 25810808 writes a name in another case than its list.
     pub fn names(&self, name: &str) -> bool {
-        self.aliased
-            .iter()
-            .any(|action| action.name.eq_ignore_ascii_case(name))
+        self.aliased.iter().any(|action| action.name == name)
     }
 }
 
@@ -998,7 +999,8 @@ pub fn pak_path(path: &str) -> String {
 
 impl CageGrid {
     /// The action lists of `*.grid`, in file order: the `<ActionList>`s of its `<ActionLists>`
-    /// (the `<ReactionTables>` lists name no actions).
+    /// (the `<ReactionTables>` lists name no actions). `legionsignifer.grid` writes two of its
+    /// entries `Actionname`, and retail's numbers count both (Observed, retail captures).
     ///
     /// # Errors
     ///
@@ -1031,7 +1033,7 @@ impl CageGrid {
                         .into_iter()
                         .filter_map(|action| {
                             Some(GridAction {
-                                name: action.attribute(ACTION_NAME_ATTRIBUTE)?.to_owned(),
+                                name: action.attribute_any_case(ACTION_NAME_ATTRIBUTE)?.to_owned(),
                                 alias: action.attribute(ALIAS_ATTRIBUTE).map(str::to_owned),
                                 ignored_by_grid: action
                                     .attribute(IGNORED_BY_GRID_ATTRIBUTE)
@@ -4702,7 +4704,7 @@ mod tests {
   </AliasMap></ActionList>
   <ActionList Path="SharedAssets/Broken_Global.actionlist"><AliasMap>
     <Action ActionName="LookPose" Alias="LookPose"/>
-    <Action ActionName="equip" IsIgnoredByGrid="true"/>
+    <Action ActionName="Equip" IsIgnoredByGrid="true"/>
   </AliasMap></ActionList>
 </ActionLists><ReactionTables><ActionList Path="SharedAssets/Harness.actionlist"/></ReactionTables></Grid>"#;
     /// `Thorpe_Combat.actionlist` holds `Phase_Transition_1_to_2`, which this grid's
@@ -4742,6 +4744,62 @@ mod tests {
             grid.actions,
             ["Invasion_Special", "Combat_Tell", "Equip", "LookPose"]
         );
+    }
+
+    /// The numbers of the actions of `list` in `grid`, which has that one list.
+    fn numbered(grid: &str, list: &str) -> Vec<String> {
+        let lists = CageGrid::lists(grid).expect("grid");
+        let list = ActionList::parse(list).expect("list");
+        CageGrid::number(&lists, |_| Some(&list))
+            .expect("numbered")
+            .actions
+    }
+
+    /// `legionsignifer.grid` lines 77 and 78, cut: retail's numbers after `LookPose` are 2 higher
+    /// than without the two `Actionname` entries.
+    #[test]
+    fn a_grid_entry_counts_with_its_attribute_in_another_case() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/Signifer.actionlist"><AliasMap>
+  <Action ActionName="LookPose" Alias="LookPose"/>
+  <Action Actionname="HeroOfLegion_Broken" Alias="Reaction" IsIgnoredByGrid="false"/>
+  <Action ActionName="Idle" Alias="Idle"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="LookPose"/><Action Name="HeroOfLegion_Broken"/><Action Name="Idle"/>
+</Actions></ActionList>"#;
+        assert_eq!(
+            numbered(grid, list),
+            ["LookPose", "HeroOfLegion_Broken", "Idle"]
+        );
+    }
+
+    /// `cryptkeeper.grid` lines 64 to 68, cut: retail's numbers do not count the names that the
+    /// grid writes in another case than the list.
+    #[test]
+    fn a_grid_name_in_another_case_than_its_list_does_not_count() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/Gravedigger.actionlist"><AliasMap>
+  <Action ActionName="GraveDigger_Slam" Alias="Attack"/>
+  <Action ActionName="Gravedigger_WalkBack" Alias="Attack"/>
+  <Action ActionName="Idle" Alias="Idle"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="GraveDigger_Slam"/><Action Name="GraveDigger_WalkBack"/><Action Name="Idle"/>
+</Actions></ActionList>"#;
+        assert_eq!(numbered(grid, list), ["GraveDigger_Slam", "Idle"]);
+    }
+
+    /// `player.grid`, cut: each of its 530 entries writes `ActionName` and the name in the case
+    /// of its list, so each counts, in the list's order.
+    #[test]
+    fn a_player_grid_counts_each_action_it_names() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/PlayerActions_Use.actionlist"><AliasMap>
+  <Action ActionName="Use_2" Alias="Use" IsIgnoredByGrid="false"/>
+  <Action ActionName="Use_1" Alias="Use" IsIgnoredByGrid="false"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="Use_1"/><Action Name="Use_2"/><Action Name="Use_Not_In_Grid"/>
+</Actions></ActionList>"#;
+        assert_eq!(numbered(grid, list), ["Use_1", "Use_2"]);
     }
 
     #[test]

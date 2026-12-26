@@ -493,10 +493,14 @@ impl SimWorld {
     }
 
     /// Takes the camp entity of player `entity` out of the world, when it has one, with its
-    /// build: a build that ran leaves the builder state idle.
+    /// build: a build that ran leaves the builder state idle, and a later save (the death of a
+    /// body whose client left) does not name the unbuilt camp.
     pub(super) fn despawn_camp(&mut self, entity: Entity) {
         let camp = self.world.get_mut::<Player>(entity).and_then(|mut player| {
             let build = player.travel.camp_build.take();
+            if build.is_some() {
+                player.travel.forget_placed_camp();
+            }
             if build.is_some_and(|build| matches!(build.stage, BuildStage::Committing { .. })) {
                 player.travel.builder_changed(building(false));
             }

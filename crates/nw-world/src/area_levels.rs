@@ -15,11 +15,21 @@
 //! listed spawn, 485 of 487 such spawn cards, in the 12 areas of Brimstone Sands and 2 of First
 //! Light, had that category (32 without the postfix, 30 of them of a category with no such row:
 //! `FL_Beetle_09FL09`); the other 2 stood by the border of two areas.
+//!
+//! A category that the category table does not hold is no category. Observed (retail captures):
+//! 207 of 207 cards on a spawner that names one (13 names: `Turkey_50`, `Spider_17DW02_10301`,
+//! `Blight_Fiend_59`, ...) had none; 59,407 of 59,409 cards on a spawner with a name of the table
+//! had that name.
 
 use std::collections::{HashMap, HashSet};
 
+use nw_formats::objectstream::lowercase_crc32;
+
 use crate::records::{Position, VitalsSpawn};
 use crate::territory_areas::TerritoryArea;
+
+/// The category id of a spawn without a category.
+const NO_CATEGORY: u32 = 0;
 
 /// The mob level of each area that has one, by territory id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,8 +71,8 @@ impl AreaLevels {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AreaPostfixes {
     by_area: HashMap<u16, String>,
-    /// The rows of the vitals category table, in lower case.
-    categories: HashSet<String>,
+    /// The rows of the vitals category table: CRC-32s of the lower-case ids.
+    categories: HashSet<u32>,
 }
 
 impl AreaPostfixes {
@@ -80,7 +90,7 @@ impl AreaPostfixes {
                     Some((u16::try_from(area).ok()?, postfix.to_owned()))
                 })
                 .collect(),
-            categories: categories.into_iter().map(str::to_lowercase).collect(),
+            categories: categories.into_iter().map(lowercase_crc32).collect(),
         }
     }
 
@@ -91,7 +101,21 @@ impl AreaPostfixes {
             .iter()
             .filter_map(|area| self.by_area.get(area))
             .map(|postfix| format!("{category}{postfix}"))
-            .find(|full| self.categories.contains(&full.to_lowercase()))
+            .find(|full| self.has(full))
+    }
+
+    /// Whether the category table holds `category`.
+    pub fn has(&self, category: &str) -> bool {
+        self.categories.contains(&lowercase_crc32(category))
+    }
+
+    /// Takes the category from each spawn of `vitals` whose category the table does not hold.
+    pub fn clear_unknown(&self, vitals: &mut [VitalsSpawn]) {
+        for spawn in vitals {
+            if !self.categories.contains(&spawn.category_id) {
+                spawn.category_id = NO_CATEGORY;
+            }
+        }
     }
 }
 
@@ -170,6 +194,28 @@ mod tests {
         );
         assert_eq!(postfixes.category(&areas, "FL_Beetle_09FL09"), None);
         assert_eq!(postfixes.category(&[TERRITORY], "Desert_Coyote"), None);
+    }
+
+    /// Retail cards of the turkeys of `Turkey_50` and the spiders of `Spider_17DW02_10301` had no
+    /// category; the cards of a name of the table had that name.
+    #[test]
+    fn a_spawn_keeps_only_a_category_of_the_table() {
+        const COYOTE: &str = "Desert_Coyote_16BS08";
+        let categories = AreaPostfixes::of([], [COYOTE]);
+        let of_category = |category: &str| VitalsSpawn {
+            category_id: lowercase_crc32(category),
+            ..spawn(ROW, PLACE, &[])
+        };
+        let mut vitals = ["Turkey_50", COYOTE, "Spider_17DW02_10301", ""].map(of_category);
+
+        categories.clear_unknown(&mut vitals);
+
+        assert_eq!(
+            vitals,
+            ["", "desert_coyote_16bs08", "", ""].map(of_category)
+        );
+        assert!(categories.has("desert_coyote_16bs08"));
+        assert!(!categories.has("Turkey_50"));
     }
 
     #[test]

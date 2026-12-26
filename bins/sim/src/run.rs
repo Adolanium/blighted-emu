@@ -2,6 +2,7 @@
 //! `serve`: reads the configuration, the world file and the level collision file, connects to the
 //! databases and NATS, and runs the worlds of the process until Ctrl-C ([`crate::worlds`]).
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -239,7 +240,11 @@ impl LoadedLevel {
 pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
     let layout = ContentLayout::open(content_dir, &build)?;
-    let (world_file, random_encounters) = world_with_encounters(&layout, &config.level)?;
+    let SpawnedWorld {
+        world_file,
+        random_encounters,
+        alias_spawners,
+    } = world_with_encounters(&layout, &config.level)?;
     let world_file = Arc::new(world_file);
     let level_collision =
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
@@ -552,18 +557,26 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         "interaction animations: the beds, chairs, rugs and pets a player can use"
     );
     let mut spawn_looks = level_spawn_looks(
-        &layout,
+        alias_spawners.as_ref(),
         &world_file,
         random_encounters.as_ref(),
         &content.mob_looks,
     );
     if let Some(encounters) = &random_encounters {
-        let cocoons = cocoons_of(encounters, &world_file);
+        let indexes: Vec<usize> = (0..world_file.vitals.len()).collect();
+        let stand: HashSet<usize> = spawn_looks.kept(&indexes).into_iter().collect();
+        content.waiting_scenes =
+            encounters.waiting_scenes(&world_file.level.name, &world_file.vitals, &stand);
+        tracing::info!(
+            scenes = content.waiting_scenes.len(),
+            "random encounter scenes that wait for a player"
+        );
+        let cocoons = cocoons_of(encounters, &world_file, &stand);
         let dropped = cocoon_spawns(&cocoons, &world_file.vitals);
         tracing::info!(
             cocoons = cocoons.len(),
             dropped_spawns = dropped.len(),
-            "spider cocoons: objects that players break, not mobs"
+            "spider cocoons and scorpion nests: objects that players break, not mobs"
         );
         spawn_looks.drop_spawns(dropped);
         content.cocoons = cocoons
@@ -575,6 +588,9 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             .collect();
     }
     content.spawn_looks = Arc::new(spawn_looks);
+    content.mob_groups = alias_spawners.as_ref().map_or_else(Vec::new, |spawners| {
+        spawners.groups_in(&world_file.level.name).to_vec()
+    });
     content.spawn_buckets = Arc::new(level_spawn_buckets(&layout, &world_file));
     content.refresh_zones = Arc::from(world_file.refresh_zones.as_slice());
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
@@ -1056,8 +1072,18 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
     Ok((world, combat, spawn_ai))
 }
 
-/// The world file of `level` with the random encounter scene mobs it does not list, and the
-/// random encounters (`None` when their file is missing).
+/// The world file of a level with the mobs that other tables add to it, and those tables.
+pub(crate) struct SpawnedWorld {
+    /// The world file.
+    pub(crate) world_file: WorldFile,
+    /// The random encounters; `None` when their file is missing.
+    pub(crate) random_encounters: Option<RandomEncounters>,
+    /// The alias spawners; `None` when their file is missing.
+    pub(crate) alias_spawners: Option<AliasSpawners>,
+}
+
+/// The world file of `level` with the mobs that its creatures keep around them
+/// ([`AliasSpawners::stand_groups_in`]) and the random encounter scene mobs it does not list.
 ///
 /// # Errors
 ///
@@ -1065,8 +1091,26 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
 pub(crate) fn world_with_encounters(
     layout: &ContentLayout,
     level: &str,
-) -> Result<(WorldFile, Option<RandomEncounters>), RunError> {
+) -> Result<SpawnedWorld, RunError> {
     let mut world_file = WorldFile::load(layout, level)?;
+    let alias_spawners = match AliasSpawners::load(layout) {
+        Ok(spawners) => {
+            let added = spawners.stand_groups_in(&mut world_file);
+            tracing::info!(
+                groups = spawners.groups.len(),
+                added_spawns = added,
+                "alias spawners: the mobs that a creature keeps around it"
+            );
+            Some(spawners)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
+            );
+            None
+        }
+    };
     let random_encounters = match RandomEncounters::load(layout) {
         Ok(encounters) => {
             let added = encounters.add_unlisted_spawns(&mut world_file);
@@ -1084,7 +1128,11 @@ pub(crate) fn world_with_encounters(
             None
         }
     };
-    Ok((world_file, random_encounters))
+    Ok(SpawnedWorld {
+        world_file,
+        random_encounters,
+        alias_spawners,
+    })
 }
 
 /// The buff buckets that the point spawners of `world_file` give its vitals spawns; none, with a
@@ -1120,22 +1168,21 @@ fn level_spawn_buckets(layout: &ContentLayout, world_file: &WorldFile) -> SpawnB
 /// (of `random_encounters`) and held at load, the slices placed on a spawn that `mob_looks`
 /// shows, and the objects that no slice of their own shows ([`MobLooks::is_lone_object`]).
 pub(crate) fn level_spawn_looks(
-    layout: &ContentLayout,
+    alias_spawners: Option<&AliasSpawners>,
     world_file: &WorldFile,
     random_encounters: Option<&RandomEncounters>,
     mob_looks: &MobLooks,
 ) -> SpawnLooks {
-    let mut spawn_looks = match AliasSpawners::load(layout) {
-        Ok(spawners) => {
-            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
+    let mut spawn_looks = match alias_spawners {
+        Some(spawners) => {
+            let mut looks = SpawnLooks::of(spawners, &world_file.level.name, &world_file.vitals);
             tracing::info!(
                 spawners = looks.merged(),
                 extra_spawns = looks.dropped(),
                 unmatched = looks.unmatched(),
                 "alias spawners: one mob each, of a look picked at each spawn"
             );
-            let other_rows =
-                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
+            let other_rows = other_row_spawns(spawners, &world_file.level.name, &world_file.vitals);
             tracing::info!(
                 spawners = spawners.row_spawners.len(),
                 dropped_spawns = other_rows.len(),
@@ -1144,13 +1191,7 @@ pub(crate) fn level_spawn_looks(
             looks.drop_spawns(other_rows);
             looks
         }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
-            );
-            SpawnLooks::default()
-        }
+        None => SpawnLooks::default(),
     };
     if let Some(encounters) = random_encounters {
         let (masters, unmatched) =

@@ -1105,7 +1105,8 @@ impl SimWorld {
             .map_or(Shot::hit_scan(projectile.range_m), |flight| {
                 Shot::projectile(projectile.range_m, projectile.radius_m, flight)
             })
-            .with_splash(splash_m);
+            .with_splash(splash_m)
+            .with_falloff(projectile.falloff);
         let targets = spell.target_types.as_deref().unwrap_or_default();
         let takes_enemies = ENEMY_TARGETS.contains(&targets);
         let enemy_row = spell.damage_row.as_deref().filter(|_| takes_enemies);
@@ -2197,6 +2198,7 @@ mod tests {
                     lifetime_s: BOLT_LIFETIME_S,
                     launch: None,
                 }),
+                falloff: None,
             }),
             ..spell()
         }
@@ -2297,6 +2299,7 @@ mod tests {
                     lifetime_s: ORB_LIFETIME_S,
                     launch: None,
                 }),
+                falloff: None,
             }),
             ..bolt(None)
         };

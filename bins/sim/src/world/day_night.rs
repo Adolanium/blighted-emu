@@ -48,8 +48,7 @@
 //! changed anchor goes to each client as the answer to its time request does, 4246 then 4247
 //! (Inferred: no retail capture holds a time change by a game master).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -60,6 +59,7 @@ use sqlx::PgPool;
 
 use super::{Player, SimWorld};
 use crate::login::{WorldIds, time_answers};
+use crate::random_encounters::throw_succeeds;
 
 /// How often a sim reads the world clock anchor again, ms (Player's design choice).
 pub(super) const CLOCK_READ_MS: u64 = 30_000;
@@ -79,8 +79,9 @@ pub(super) fn phase_now(ids: &WorldIds, server_ms: u64) -> u32 {
 /// The time of day of the sim level's spawns, gatherable points and slices.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimedPlaces {
-    /// The spawns' times, by [`spawn_key`].
-    spawns: HashMap<SpawnKey, TimeOfDay>,
+    /// The times of the spawns of each [`spawn_key`] with a timed one, in level order; `None` for
+    /// one of them without a time.
+    spawns: HashMap<SpawnKey, Vec<Option<TimeOfDay>>>,
     /// The gatherable points' times, by index in the level's list.
     gather_points: HashMap<usize, TimeOfDay>,
     /// The slices' times, by pak path (lower case, as the dungeon scripts name them).
@@ -90,11 +91,13 @@ pub struct TimedPlaces {
 /// A spawn's vitals row and the bits of its position: a sim's spawn is a copy of its level
 /// record, so the bits are the same. One place may hold a day spawn and a night spawn of two rows
 /// (Observed: `Ghost_Charred_Named_01` and `Ghost_Frozen_Named_00` of
-/// `randomencounter_ghosts00_16bs_generic`).
-type SpawnKey = (u32, [u32; 3]);
+/// `randomencounter_ghosts00_16bs_generic`), or of one row (Observed: the two
+/// `Desert_Coyote_Named_01` at 6858.8, 8972.9, one of a day spawner and one of a night spawner), so a
+/// key can stand for more than one spawn.
+pub(super) type SpawnKey = (u32, [u32; 3]);
 
 /// The key of `spawn`.
-fn spawn_key(spawn: &VitalsSpawn) -> SpawnKey {
+pub(super) fn spawn_key(spawn: &VitalsSpawn) -> SpawnKey {
     (spawn.vitals_id, spawn.position.map(f32::to_bits))
 }
 
@@ -117,15 +120,22 @@ impl TimedPlaces {
     /// The times of the level `level`.
     pub fn of(level: &WorldFile) -> Self {
         let points = &level.time_of_day;
+        let windows: HashMap<usize, TimeOfDay> = points
+            .vitals
+            .iter()
+            .filter_map(|timed| Some((usize::try_from(timed.index).ok()?, timed.window)))
+            .collect();
+        let mut spawns: HashMap<SpawnKey, Vec<Option<TimeOfDay>>> = windows
+            .keys()
+            .filter_map(|index| Some((spawn_key(level.vitals.get(*index)?), Vec::new())))
+            .collect();
+        for (index, spawn) in level.vitals.iter().enumerate() {
+            if let Some(of_key) = spawns.get_mut(&spawn_key(spawn)) {
+                of_key.push(windows.get(&index).copied());
+            }
+        }
         Self {
-            spawns: points
-                .vitals
-                .iter()
-                .filter_map(|timed| {
-                    let spawn = level.vitals.get(usize::try_from(timed.index).ok()?)?;
-                    Some((spawn_key(spawn), timed.window))
-                })
-                .collect(),
+            spawns,
             gather_points: points
                 .gatherables
                 .iter()
@@ -139,9 +149,21 @@ impl TimedPlaces {
         }
     }
 
-    /// Whether the mob of `spawn` exists in phase `phase` (`live`: it exists now).
-    pub fn spawn_holds(&self, spawn: &VitalsSpawn, phase: u32, live: bool) -> bool {
-        holds(self.spawns.get(&spawn_key(spawn)), phase, live)
+    /// The times of the timed spawns of `spawns` (a sim's, in level order), by index: the first
+    /// spawn of a key has the time of the level's first one, and so on.
+    pub(super) fn windows_of(&self, spawns: &[VitalsSpawn]) -> HashMap<u32, TimeOfDay> {
+        let mut seen: HashMap<SpawnKey, usize> = HashMap::new();
+        (0_u32..)
+            .zip(spawns)
+            .filter_map(|(index, spawn)| {
+                let key = spawn_key(spawn);
+                let of_key = self.spawns.get(&key)?;
+                let turn = seen.entry(key).or_default();
+                let window = of_key.get(*turn).copied().flatten();
+                *turn += 1;
+                Some((index, window?))
+            })
+            .collect()
     }
 
     /// Whether the gatherable point of index `point` takes a gather in phase `phase`.
@@ -158,7 +180,8 @@ impl TimedPlaces {
 /// The anchor reads and sets of one sim.
 #[derive(Debug, Default)]
 pub(crate) struct WorldClock {
-    /// The phase in which the timed spawns were last held; `None` when they must be held again.
+    /// The phase in which the timed spawns were last held; `None` when they and the mobs that wait
+    /// for a player must be held again.
     spawns_held: Option<u32>,
     /// When the next read is due, sim ms.
     next_read_ms: u64,
@@ -212,22 +235,44 @@ impl SimWorld {
     }
 
     /// Takes out the mobs of the spawns whose time of day ended and spawns those whose time came
-    /// ([`TimedPlaces`]), once per phase and again after the mob cells changed; at server time
-    /// `server_ms`, before the mobs think.
+    /// ([`TimedPlaces`]), and the same for the scenes that wait for a player
+    /// ([`Self::wake_scenes`]) and for the mobs that go with a creature
+    /// ([`crate::mobs::Mobs::look_at_creatures`]); a spawn with a luck comes only by a throw that
+    /// succeeds ([`throw_succeeds`]): once per phase and again after the mob cells, the awake scenes
+    /// or the creatures that stand changed; at server time `server_ms`, before the mobs think.
     pub(super) fn hold_timed_spawns(&mut self, server_ms: u64) {
+        self.wake_scenes();
+        if self.mobs.look_at_creatures() {
+            self.recheck_timed_spawns();
+        }
         let phase = phase_now(&self.ids, server_ms);
         if self.world_clock.spawns_held == Some(phase) {
             return;
         }
         self.world_clock.spawns_held = Some(phase);
         tracing::debug!(phase, server_ms, "timed spawns held");
-        let content = Arc::clone(&self.content);
-        self.mobs
-            .hold_time_of_day(|spawn, live| content.time_of_day.spawn_holds(spawn, phase, live));
+        let windows = self.content.time_of_day.windows_of(self.mobs.spawns());
+        let asleep = self.asleep_spawns();
+        let waiting = self.mobs.waiting_for_creature().clone();
+        let unlucky: HashSet<u32> = (0_u32..)
+            .zip(self.mobs.spawns())
+            .filter(|(index, spawn)| {
+                spawn
+                    .luck
+                    .is_some_and(|luck| !throw_succeeds(luck, u64::from(*index), server_ms))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.mobs.hold_spawns(|index, live| {
+            !asleep.contains(&index)
+                && !waiting.contains(&index)
+                && (live || !unlucky.contains(&index))
+                && holds(windows.get(&index), phase, live)
+        });
     }
 
-    /// The mob cells changed: the next tick holds the timed spawns again, since the new cells
-    /// spawned every one of their spawns.
+    /// The mob cells, the awake scenes or the creatures that stand changed: the next hold looks at
+    /// every spawn again, since new cells spawned every one of their spawns.
     pub(super) fn recheck_timed_spawns(&mut self) {
         self.world_clock.spawns_held = None;
     }
@@ -365,15 +410,20 @@ impl SimWorld {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+
     use nw_messages::NIGHT_PHASE;
     use nw_messages::facet::{ClientFacetMsg, component};
     use nw_reflect::Envelope;
+    use nw_world::child_slices::PlacedGroup;
+    use nw_world::level_script::AssetRef;
     use nw_world::time_of_day::{TimeOfDayPoints, TimedPoint, TimedSlicePath};
 
     use super::*;
     use crate::mobs::mob_entity;
     use crate::world::tests::{
-        NOW, SERVER_TIME, admit_at, connection, table, test_spawn, world_with_spawns,
+        NOW, SERVER_TIME, admit_at, connection, looks_with_body, table, test_spawn,
+        world_with_spawns,
     };
 
     const PLAYER: u64 = 42;
@@ -400,6 +450,11 @@ pub(crate) mod tests {
         day: true,
         dusk: true,
         despawn_on_end: false,
+    };
+    /// The retail flags of a day-only spawner.
+    const DAY_ONLY: TimeOfDay = TimeOfDay {
+        despawn_on_end: true,
+        ..DAY_STAYS
     };
     const MOB_A_X: f32 = 20.0;
     const MOB_B_X: f32 = 40.0;
@@ -589,16 +644,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_time_of_day_is_in_force_by_its_night_or_day_flag() {
-        let places = TimedPlaces::of(&timed_level());
-        let [always, night_only] = [test_spawn(MOB_A_X), test_spawn(MOB_B_X)];
-        assert!(places.spawn_holds(&always, DAY_PHASE, false));
-        assert!(places.spawn_holds(&always, NIGHT_PHASE, true));
-        assert!(!places.spawn_holds(&night_only, DAY_PHASE, false));
-        assert!(
-            !places.spawn_holds(&night_only, DAY_PHASE, true),
-            "it goes at its end"
-        );
-        assert!(places.spawn_holds(&night_only, NIGHT_PHASE, false));
+        const ALWAYS: u32 = 0;
+        const NIGHTLY: u32 = 1;
+        let level = timed_level();
+        let places = TimedPlaces::of(&level);
+        let windows = places.windows_of(&level.vitals);
+        let spawn_holds = |index, phase, live| holds(windows.get(&index), phase, live);
+        assert!(spawn_holds(ALWAYS, DAY_PHASE, false));
+        assert!(spawn_holds(ALWAYS, NIGHT_PHASE, true));
+        assert!(!spawn_holds(NIGHTLY, DAY_PHASE, false));
+        assert!(!spawn_holds(NIGHTLY, DAY_PHASE, true), "it goes at its end");
+        assert!(spawn_holds(NIGHTLY, NIGHT_PHASE, false));
         assert!(!places.gather_point_shows(0, DAY_PHASE));
         assert!(places.gather_point_shows(0, NIGHT_PHASE));
         assert!(
@@ -616,38 +672,137 @@ pub(crate) mod tests {
         assert!(places.slice_holds("slices/other.dynamicslice", NIGHT_PHASE, false));
     }
 
-    /// The two ghosts of `randomencounter_ghosts00_16bs_generic`: one place, one ghost in turn (148
-    /// retail views).
-    #[test]
-    fn a_day_spawn_and_a_night_spawn_on_one_place_keep_their_own_times() {
-        const NIGHT_ROW: u32 = 7;
-        let by_day = test_spawn(MOB_A_X);
-        let by_night = VitalsSpawn {
-            vitals_id: NIGHT_ROW,
-            ..test_spawn(MOB_A_X)
-        };
-        let places = TimedPlaces::of(&WorldFile {
-            vitals: vec![by_day.clone(), by_night.clone()],
+    /// A level with `by_day` by day and `by_night` at night, after a spawn that always stands.
+    fn day_and_night(by_day: VitalsSpawn, by_night: VitalsSpawn) -> WorldFile {
+        WorldFile {
+            vitals: vec![test_spawn(MOB_B_X), by_day, by_night],
             time_of_day: TimeOfDayPoints {
                 vitals: vec![
                     TimedPoint {
-                        index: 0,
-                        window: DAY_STAYS,
+                        index: 1,
+                        window: DAY_ONLY,
                     },
                     TimedPoint {
-                        index: 1,
+                        index: 2,
                         window: NIGHT_ONLY,
                     },
                 ],
                 ..TimeOfDayPoints::default()
             },
             ..WorldFile::default()
-        });
+        }
+    }
 
-        assert!(places.spawn_holds(&by_day, DAY_PHASE, false));
-        assert!(!places.spawn_holds(&by_night, DAY_PHASE, false));
-        assert!(!places.spawn_holds(&by_day, NIGHT_PHASE, false));
-        assert!(places.spawn_holds(&by_night, NIGHT_PHASE, false));
+    /// The two ghosts of `randomencounter_ghosts00_16bs_generic`: one place, one ghost in turn (148
+    /// retail views).
+    #[test]
+    fn a_day_spawn_and_a_night_spawn_on_one_place_keep_their_own_times() {
+        const NIGHT_ROW: u32 = 7;
+        let level = day_and_night(
+            test_spawn(MOB_A_X),
+            VitalsSpawn {
+                vitals_id: NIGHT_ROW,
+                ..test_spawn(MOB_A_X)
+            },
+        );
+        let windows = TimedPlaces::of(&level).windows_of(&level.vitals);
+        assert_eq!(windows, HashMap::from([(1, DAY_ONLY), (2, NIGHT_ONLY)]));
+    }
+
+    /// The spawners `pointspawner_1wp_stand_3653601474` (day) and `_120008455` (night): two
+    /// `Desert_Coyote_Named_01` on one place, one in turn.
+    #[test]
+    fn two_spawns_of_one_row_and_place_stand_one_at_a_time() {
+        let level = day_and_night(test_spawn(MOB_A_X), test_spawn(MOB_A_X));
+        let mut world = world_with_spawns(level.vitals.clone());
+        let mut content = (*world.content).clone();
+        content.time_of_day = TimedPlaces::of(&level);
+        world.content = Arc::new(content);
+        world.ids.time_change_time = ANCHOR_NS;
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let [always, by_day, by_night] = [mob_entity(0), mob_entity(1), mob_entity(2)];
+        let live = |world: &SimWorld| {
+            let mut live = world.mobs.live_entities();
+            live.sort_unstable();
+            live
+        };
+        world.hold_timed_spawns(DAY_MS);
+        assert_eq!(live(&world), [always, by_day]);
+        world.hold_timed_spawns(NIGHT_MS);
+        assert_eq!(live(&world), [always, by_night]);
+    }
+
+    /// An Ancient mage and a panther of hers: her slice takes her body away 10 s after her death,
+    /// and retail took her point spawners in the same tick, 10.06 s after her death.
+    #[test]
+    fn a_creatures_group_goes_with_her_body_not_at_her_death() {
+        const BODY_S: f32 = 10.0;
+        const DIED_MS: u64 = 1_000;
+        const BODY_GONE_MS: u64 = DIED_MS + 10_000;
+        let spawns = vec![test_spawn(MOB_A_X), test_spawn(MOB_B_X)];
+        let row = spawns[0].vitals_id;
+        let mut world = world_with_spawns(spawns.clone());
+        world.mobs.set_creature_groups(&[PlacedGroup {
+            row,
+            at: spawns[0].position,
+            places: vec![spawns[1].position],
+            members: Vec::new(),
+            slice: AssetRef::default(),
+            goes_with: Some(row),
+        }]);
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(row, BODY_S, BODY_S);
+        world.content = Arc::new(content);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let (mage, panther) = (mob_entity(0), mob_entity(1));
+        let body = world.mobs.get_mut(mage).expect("the mage");
+        body.health.take(body.health.max());
+        world.mobs.died(mage, DIED_MS);
+        for (now_ms, there) in [
+            (BODY_GONE_MS - 1, vec![mage, panther]),
+            (BODY_GONE_MS, vec![mage]),
+        ] {
+            world.bury_corpses(now_ms);
+            world.hold_timed_spawns(DAY_MS);
+            let mut live = world.mobs.live_entities();
+            live.sort_unstable();
+            assert_eq!(live, there, "at {now_ms} ms");
+        }
+        assert_eq!(world.mobs.take_left(), [panther], "for the clients");
+    }
+
+    /// The mirage elk (`randomencounter_actor_1wp_stand_mirageelemental`): luck 1 %, by day only.
+    #[test]
+    fn a_day_spawn_with_a_luck_comes_by_day_and_by_a_throw_that_succeeds() {
+        let elk = |percent| VitalsSpawn {
+            luck: Some(nw_world::level_script::SpawnLuck {
+                percent,
+                again_s: 3_600.0,
+            }),
+            ..test_spawn(MOB_A_X)
+        };
+        for (percent, by_day) in [(0.0, vec![]), (100.0, vec![mob_entity(1)])] {
+            let mut level = day_and_night(elk(percent), test_spawn(MOB_A_X));
+            level.vitals.pop();
+            level.time_of_day.vitals.pop();
+            let mut world = world_with_spawns(level.vitals.clone());
+            let mut content = (*world.content).clone();
+            content.time_of_day = TimedPlaces::of(&level);
+            world.content = Arc::new(content);
+            world.ids.time_change_time = ANCHOR_NS;
+            world.set_table(&table(&["sim-a"])).expect("table");
+            let elks = |world: &SimWorld| {
+                let mut live = world.mobs.live_entities();
+                live.retain(|entity| *entity != mob_entity(0));
+                live
+            };
+            world.hold_timed_spawns(NIGHT_MS);
+            assert!(elks(&world).is_empty(), "no elk at night");
+            world.hold_timed_spawns(DAY_MS);
+            assert_eq!(elks(&world), by_day, "luck {percent} %");
+            world.hold_timed_spawns(NIGHT_MS);
+            assert!(elks(&world).is_empty(), "it goes with the day");
+        }
     }
 
     #[test]

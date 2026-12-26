@@ -2478,6 +2478,7 @@ impl SimWorld {
                             is_encounter: true,
                             territory_ids: Vec::new(),
                             respawn: None,
+                            luck: None,
                         },
                         encounter.slice.clone(),
                     ))

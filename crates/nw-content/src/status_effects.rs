@@ -24,7 +24,7 @@ use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_COUNT;
-use crate::generated::StatusEffectData;
+use crate::generated::{AbilityData, StatusEffectData};
 use crate::passive_abilities::Compare;
 
 /// Separates the entries of a list cell (`EffectCategories`, `AddStatusEffects`, mods).
@@ -369,6 +369,12 @@ pub struct StatusEffectRule {
     pub allow_add_if_dead: bool,
     /// `UseLightweightReplication`: it goes in the lightweight map of the 4236 state.
     pub lightweight: bool,
+    /// Its row has something for other players: a nameplate text (`ShowTextInNameplates`), a
+    /// nameplate icon (`ShowInNameplates`) or a look (`FxScriptOn`). Observed (retail captures,
+    /// build 25810808): the cards of mobs carry only such effects, 483 of 483 seen; of the 99
+    /// that mobs hold by their row or slice, the ones without any of the three never show
+    /// (`AI_Elite_Unbreakable_Grit_Buff`: 0 of 7,370 mobs).
+    pub shown_to_others: bool,
     /// `IsClientPredicted`: its lightweight value is a 30 Hz tick, not a time.
     pub client_predicted: bool,
     /// `StopOnHitCount` with the `OnHitTaken` condition: it ends after this many hits taken.
@@ -415,6 +421,10 @@ pub struct StatusEffectRule {
     /// of foes: the share its holder's hits gain (`AI_Damage_Buff`, `AI_Brutal`: 0.25). a mob's
     /// only: a player's equipped abilities run as passives
     pub equipped_damage: f64,
+    /// the share its `EquipAbility` adds to what a block of the holder's hit costs
+    /// (`AbilityData.BlockDamage` of an ability that asks for no event: `AI_Shattering` 0.5).
+    /// for a mob: a player's block price reads its passives instead
+    pub equipped_block_stamina: f64,
     /// `EquipAbility`: the ability its holder holds while it holds the effect
     /// (`VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`).
     pub equip_ability: Option<String>,
@@ -677,6 +687,8 @@ pub struct EffectSourceRow {
     pub allow_add_if_dead: bool,
     /// `UseLightweightReplication`.
     pub lightweight: bool,
+    /// `ShowTextInNameplates` or `ShowInNameplates` is set, or it has an `FxScriptOn`.
+    pub shown_to_others: bool,
     /// `IsClientPredicted`.
     pub client_predicted: bool,
     /// `StopOnHitCount`.
@@ -713,6 +725,8 @@ pub struct EffectSourceRow {
     pub stagger_reduction: Option<f64>,
     /// `BaseDamage` of the same row, when it asks for no event and no number of foes.
     pub equipped_damage: Option<f64>,
+    /// `BlockDamage` of the same `EquipAbility`
+    pub equipped_block_stamina: Option<f64>,
     /// `EquipAbility`.
     pub equip_ability: Option<String>,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
@@ -852,6 +866,9 @@ impl EffectSourceRow {
             runs_offline: row.disable_pause_on_persist.unwrap_or(false),
             allow_add_if_dead: row.allow_add_if_dead.unwrap_or(false),
             lightweight: row.use_lightweight_replication.unwrap_or(false),
+            shown_to_others: row.show_text_in_nameplates.unwrap_or(false)
+                || row.show_in_nameplates.unwrap_or(false)
+                || row.fx_script_on.as_deref().is_some_and(|fx| !fx.is_empty()),
             client_predicted: row.is_client_predicted.unwrap_or(false),
             stop_on_hit_count: row.stop_on_hit_count,
             hit_condition: row.hit_condition.clone(),
@@ -901,6 +918,7 @@ impl EffectSourceRow {
             // Its equip ability's: the row alone does not have it ([`StatusEffectSource`]).
             stagger_reduction: None,
             equipped_damage: None,
+            equipped_block_stamina: None,
             equip_ability: row
                 .equip_ability
                 .as_deref()
@@ -981,17 +999,21 @@ impl StatusEffectSource {
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.ability_id.to_lowercase(), row.stagger_damage_reduction?)))
             .collect();
-        let equipped_damages: HashMap<String, f64> = tables
-            .ability_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter(|row| {
-                row.on_hit != Some(true)
-                    && row.on_hit_taken != Some(true)
-                    && row.num_around_me.is_none()
-            })
-            .filter_map(|row| Some((row.ability_id.to_lowercase(), row.base_damage?)))
-            .collect();
+        let eventless = |cell: fn(&AbilityData) -> Option<f64>| -> HashMap<String, f64> {
+            tables
+                .ability_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    row.on_hit != Some(true)
+                        && row.on_hit_taken != Some(true)
+                        && row.num_around_me.is_none()
+                })
+                .filter_map(|row| Some((row.ability_id.to_lowercase(), cell(row)?)))
+                .collect()
+        };
+        let equipped_damages = eventless(|row| row.base_damage);
+        let equipped_block_staminas = eventless(|row| row.block_damage);
         Self {
             effects: tables
                 .status_effect_data
@@ -1008,6 +1030,7 @@ impl StatusEffectSource {
                     EffectSourceRow {
                         stagger_reduction: of_ability(&stagger_reductions),
                         equipped_damage: of_ability(&equipped_damages),
+                        equipped_block_stamina: of_ability(&equipped_block_staminas),
                         ..EffectSourceRow::of(row)
                     }
                 })
@@ -1211,6 +1234,7 @@ fn rule(
         runs_offline: row.runs_offline,
         allow_add_if_dead: row.allow_add_if_dead,
         lightweight: row.lightweight,
+        shown_to_others: row.shown_to_others,
         client_predicted: row.client_predicted,
         stop_on_hits_taken: (row.hit_condition.as_deref() == Some(HIT_TAKEN_CONDITION))
             .then_some(row.stop_on_hit_count)
@@ -1233,6 +1257,7 @@ fn rule(
         block_stamina_mod: row.block_stamina_mod.unwrap_or(0.0),
         stagger_reduction: row.stagger_reduction.unwrap_or(0.0),
         equipped_damage: row.equipped_damage.unwrap_or(0.0),
+        equipped_block_stamina: row.equipped_block_stamina.unwrap_or(0.0),
         equip_ability: row.equip_ability.clone(),
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),
@@ -1582,6 +1607,30 @@ mod tests {
         );
     }
 
+    /// Rows of build 25810808, trimmed. Retail captures: the first four show on mob cards, the
+    /// last never does (0 of 7,370 mobs that hold it).
+    #[test]
+    fn an_effect_with_a_nameplate_text_an_icon_or_a_look_is_shown_to_others() {
+        let shown = |row: serde_json::Value| EffectSourceRow::of(&data_row(row)).shown_to_others;
+        assert!(shown(serde_json::json!({
+            "status_id": "AI_Damage_Buff", "show_text_in_nameplates": true,
+        })));
+        assert!(shown(serde_json::json!({
+            "status_id": "AI_Bleed_9", "show_in_nameplates": true,
+        })));
+        assert!(shown(serde_json::json!({
+            "status_id": "Stunned_Afflict", "fx_script_on": "StatFX_Stun_ON",
+        })));
+        assert!(shown(serde_json::json!({
+            "status_id": "Dungeon_SunTurretAlert", "show_in_nameplates": true,
+            "use_lightweight_replication": true,
+        })));
+        assert!(!shown(serde_json::json!({
+            "status_id": "AI_Elite_Unbreakable_Grit_Buff", "fx_script_on": "",
+            "show_in_nameplates": false, "show_text_in_nameplates": false,
+        })));
+    }
+
     #[test]
     fn a_tick_of_no_time_is_no_tick() {
         let tick_ms = |seconds: f64| {
@@ -1705,5 +1754,45 @@ mod tests {
             "exp_woodworking": "StatFX_Silence_ON",
         }));
         assert_eq!(EffectSourceRow::of(&silence).rewards, RewardMods::default());
+    }
+
+    /// rows of build 25810808: `AI_StaminaDamage_Buff` equips `AI_Shattering` (`BlockDamage` 0.5,
+    /// no event). an ability of a landed hit is no part of a block's price
+    #[test]
+    fn an_equipped_ability_raises_the_price_of_a_block() {
+        fn sheet<T>(rows: Vec<T>) -> crate::table::Table<T> {
+            crate::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows,
+            }
+        }
+        let rules = StatusEffectRules::from_tables(&Tables {
+            status_effect_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "status_id": "AI_StaminaDamage_Buff", "equip_ability": "AI_Shattering" },
+                    { "status_id": "Test_OnHit", "equip_ability": "Test_OnHit_Ability" },
+                    { "status_id": "Test_Plain" },
+                ]))
+                .expect("rows"),
+            )],
+            ability_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "ability_id": "AI_Shattering", "block_damage": 0.5 },
+                    { "ability_id": "Test_OnHit_Ability", "block_damage": 0.5, "on_hit": true },
+                ]))
+                .expect("rows"),
+            )],
+            ..Tables::default()
+        });
+        for (effect, raise) in [
+            ("AI_StaminaDamage_Buff", 0.5),
+            ("Test_OnHit", 0.0),
+            ("Test_Plain", 0.0),
+        ] {
+            let rule = rules.by_id(effect).expect(effect);
+            assert_eq!(rule.equipped_block_stamina, raise, "{effect}");
+            assert_eq!(rule.equipped_damage, 0.0, "{effect}");
+        }
     }
 }

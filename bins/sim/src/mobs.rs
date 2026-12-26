@@ -57,12 +57,14 @@ use crate::mob_ai::{
     Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
+use crate::random_encounters::throw_succeeds;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 
 mod comeback;
+mod companions;
 mod handover;
 mod live;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
@@ -531,7 +533,7 @@ const HALF: f32 = 0.5;
     clippy::cast_sign_loss,
     reason = "ms"
 )]
-fn ms_of_s(seconds: f32) -> u64 {
+pub(crate) fn ms_of_s(seconds: f32) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
 
@@ -884,6 +886,8 @@ pub struct Mobs {
     wake_scans: u64,
     /// Mobs that left since the last [`Mobs::take_left`]: removed, or gone with their cell.
     left: Vec<u64>,
+    /// Mobs that died or left since the last [`Mobs::take_ended`].
+    ended: Vec<u64>,
     /// Mobs that respawned since the last [`Mobs::take_respawned`].
     respawned: Vec<u64>,
     /// Mobs that fell asleep since the last [`Mobs::take_slept`].
@@ -908,6 +912,8 @@ pub struct Mobs {
     standing_by: BTreeSet<u64>,
     /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
     structures: FxHashMap<u32, StructureSpawn>,
+    /// The groups that go and come back with a creature ([`Mobs::set_creature_groups`]).
+    creature_groups: companions::CreatureGroups,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -1255,6 +1261,7 @@ impl Mobs {
             scanned: HashMap::new(),
             wake_scans: 0,
             left: Vec::new(),
+            ended: Vec::new(),
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
@@ -1266,6 +1273,7 @@ impl Mobs {
             invulnerable: FxHashMap::default(),
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
+            creature_groups: companions::CreatureGroups::default(),
         }
     }
 
@@ -1395,6 +1403,17 @@ impl Mobs {
     /// number; their ids end with them.
     pub fn take_left(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.left)
+    }
+
+    /// The mobs that died or left since the last call, by entity number: their effects go.
+    pub fn take_ended(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ended)
+    }
+
+    /// Notes that mob `entity` is no longer here.
+    fn leaves(&mut self, entity: u64) {
+        self.left.push(entity);
+        self.ended.push(entity);
     }
 
     /// The mobs made since the last call (first spawns and respawns), by entity number: each
@@ -1662,7 +1681,7 @@ impl Mobs {
         for (index, spawn) in (0_u32..).zip(spawns.iter()) {
             if self.in_area_group(spawn) && self.live.remove(&index).is_some() {
                 self.awake.remove(&index);
-                self.left.push(mob_entity(index));
+                self.leaves(mob_entity(index));
             }
         }
     }
@@ -1753,7 +1772,7 @@ impl Mobs {
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
-        self.left.push(entity);
+        self.leaves(entity);
         true
     }
 
@@ -1802,7 +1821,7 @@ impl Mobs {
         {
             self.live.remove(&index);
             self.awake.remove(&index);
-            self.left.push(entity);
+            self.leaves(entity);
         }
     }
 
@@ -2279,7 +2298,7 @@ impl Mobs {
             self.live.remove(&index);
             self.awake.remove(&index);
             self.invulnerable.remove(&index);
-            self.left.push(mob_entity(index));
+            self.leaves(mob_entity(index));
         }
     }
 
@@ -2293,7 +2312,8 @@ impl Mobs {
                 if !self.owned.insert(index) {
                     continue;
                 }
-                if self.in_area_group(spawn) {
+                // A spawn with a luck comes by its throw (`SimWorld::hold_timed_spawns`).
+                if self.in_area_group(spawn) || spawn.luck.is_some() {
                     continue;
                 }
                 match self.make_world(index, spawn) {
@@ -2315,7 +2335,7 @@ impl Mobs {
                 self.awake.remove(&index);
                 if self.live.remove(&index).is_some() {
                     changes.removed += 1;
-                    self.left.push(mob_entity(index));
+                    self.leaves(mob_entity(index));
                 }
             }
         }
@@ -2357,13 +2377,19 @@ impl Mobs {
         }
     }
 
-    /// Takes each owned spawn's mob out while `holds` (the spawn, whether its mob is in the
-    /// world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
-    /// only at some times of day ([`crate::world::day_night::TimedPlaces`]). Observed (ledger
+    /// The level's vitals spawns this sim's mobs come from, by spawn index.
+    pub fn spawns(&self) -> &[VitalsSpawn] {
+        &self.spawns
+    }
+
+    /// Takes each owned spawn's mob out while `holds` (the spawn's index, whether its mob is in
+    /// the world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
+    /// only at some times of day ([`crate::world::day_night::TimedPlaces`]) and those of a scene
+    /// that waits for a player. Observed (ledger
     /// `Playthrough_Part_18`, night at 2,040,836 ms): the mobs of day-only spawners sent their
     /// last groups 15 to 284 ms before the night's `SyncDayPhase`, and the mobs of night-only
     /// spawners came 18 and 35 ms after it.
-    pub fn hold_time_of_day(&mut self, holds: impl Fn(&VitalsSpawn, bool) -> bool) {
+    pub fn hold_spawns(&mut self, holds: impl Fn(u32, bool) -> bool) {
         let spawns = Arc::clone(&self.spawns);
         for index in self.owned.iter().copied().collect::<Vec<u32>>() {
             let Some(spawn) = spawns.get(index as usize) else {
@@ -2371,7 +2397,7 @@ impl Mobs {
             };
             let live = self.live.contains_key(&index);
             let [x, y, _] = spawn.position;
-            if live && !holds(spawn, true) {
+            if live && !holds(index, true) {
                 // live 2026-12-13: a night haven boss left at dawn with no line
                 tracing::info!(
                     mob = mob_entity(index),
@@ -2379,13 +2405,13 @@ impl Mobs {
                     level = spawn.level,
                     x,
                     y,
-                    "time of day spawn left"
+                    "held spawn left"
                 );
                 self.live.remove(&index);
                 self.awake.remove(&index);
-                self.left.push(mob_entity(index));
+                self.leaves(mob_entity(index));
             } else if !live
-                && holds(spawn, false)
+                && holds(index, false)
                 && !self.in_area_group(spawn)
                 && let Some(mob) = self.make_world(index, spawn)
             {
@@ -2401,7 +2427,7 @@ impl Mobs {
                     level = spawn.level,
                     x,
                     y,
-                    "time of day spawn came"
+                    "held spawn came"
                 );
                 self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
@@ -2618,9 +2644,18 @@ impl Mobs {
             .extend(found.into_iter().map(|trigger| (target, trigger)));
     }
 
-    /// The status effects the sim holds on each mob, for the mobs' next tick.
-    pub fn set_held_effects(&mut self, held: FxHashMap<u64, HeldEffects>) {
-        self.held = held;
+    /// The status effects the sim holds on each mob whose effects changed, for the mobs' next
+    /// tick; `None` for a mob that holds none any more.
+    pub fn set_held_effects(
+        &mut self,
+        changed: impl IntoIterator<Item = (u64, Option<HeldEffects>)>,
+    ) {
+        for (mob, held) in changed {
+            match held {
+                Some(held) => self.held.insert(mob, held),
+                None => self.held.remove(&mob),
+            };
+        }
     }
 
     /// The mobs whose mind waits from the next tick on, in place of the last set: each stands
@@ -2703,6 +2738,12 @@ impl Mobs {
             let Some(spawn) = self.spawn_of(index).cloned() else {
                 continue;
             };
+            if spawn
+                .luck
+                .is_some_and(|luck| !throw_succeeds(luck, index.into(), now_ms))
+            {
+                continue;
+            }
             if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
                 self.enter(index, mob);
@@ -2712,7 +2753,11 @@ impl Mobs {
     }
 
     /// What spawn `index` waits for when it is dead: its design override's time, else its
-    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the rule of its spawner.
+    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the time to its next throw when it
+    /// has a luck, else the rule of its spawner.
+    ///
+    /// An emptied zone does not shorten the time to a throw: the mirage elk's spawner has
+    /// `m_ignoreCooldownOverride` (Observed, its slice; that it means this is Inferred from the name).
     fn comeback_of(&self, index: u32) -> Comeback {
         let own_ms = self
             .overrides
@@ -2722,6 +2767,9 @@ impl Mobs {
             .or_else(|| self.structures.get(&index)?.respawn_ms);
         if let Some(own_ms) = own_ms {
             return Comeback::After(own_ms);
+        }
+        if let Some(luck) = self.spawn_of(index).and_then(|spawn| spawn.luck) {
+            return Comeback::After(ms_of_s(luck.again_s));
         }
         let creature_type = self
             .spawn_of(index)
@@ -2848,9 +2896,9 @@ impl Mobs {
     }
 
     /// The mobs that took a target this tick share it with the mobs of their slice's group aggro
-    /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`: the boar's 20 m and 5;
-    /// Inferred: awake tree mobs without a target within that distance take the same target, up
-    /// to the cap).
+    /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`; Inferred: awake tree mobs
+    /// without a target within that distance take the same target, up to the cap), of the classes
+    /// that its call reaches ([`nw_ai::data::Archetype::calls`]).
     fn share_aggro(&mut self, acquired: &[(u32, u64)], now_ms: u64) {
         if acquired.is_empty() {
             return;
@@ -2881,10 +2929,11 @@ impl Mobs {
             return;
         };
         for &(index, target) in acquired {
-            let Some((at, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
+            let Some((at, caller, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
                 let arch = self.ai.arch(mob.tree()?.archetype())?;
                 Some((
                     mob.position,
+                    arch,
                     arch.group_aggro_distance?,
                     arch.group_aggro_cap?,
                 ))
@@ -2897,7 +2946,11 @@ impl Mobs {
                 .filter_map(|(other, _)| {
                     let mob = self.live.get(&other).filter(|mob| mob.awake)?;
                     let distance = mob.position.horizontal_distance(at);
-                    (distance <= distance_m).then_some((other, distance))
+                    let hears = || {
+                        let arch = self.ai.arch(mob.tree()?.archetype())?;
+                        Some(caller.calls(arch))
+                    };
+                    (distance <= distance_m && hears() == Some(true)).then_some((other, distance))
                 })
                 .collect();
             // The nearest first.
@@ -3080,6 +3133,7 @@ impl Mobs {
         };
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = self.live.get_mut(&index) {
+            self.ended.push(entity);
             mob.dead_since_ms = Some(now_ms);
             mob.visited_ms = now_ms;
             let at = mob.position;
@@ -3389,6 +3443,7 @@ mod tests {
     use nw_formats::objectstream::lowercase_crc32;
     use nw_sim_core::{Ground, MobState};
     use nw_world::WorldFile;
+    use nw_world::level_script::SpawnLuck;
     use nw_world::records::{AiBehaviour, AiProfile, SpawnAi as DesignSpawn};
 
     use super::*;
@@ -3747,10 +3802,10 @@ mod tests {
         let held = |control| {
             FxHashMap::from_iter([(
                 mob_entity(0),
-                HeldEffects {
+                Some(HeldEffects {
                     control,
                     ..HeldEffects::default()
-                },
+                }),
             )])
         };
         let start = at(&mobs, 0);
@@ -3776,7 +3831,7 @@ mod tests {
         steps(&mut mobs);
         assert!(moved(&mobs) < f32::EPSILON, "rooted");
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "it thinks");
-        mobs.set_held_effects(FxHashMap::default());
+        mobs.set_held_effects([(mob_entity(0), None)]);
         steps(&mut mobs);
         assert!(moved(&mobs) > 0.0, "free, it runs");
     }
@@ -4407,6 +4462,81 @@ mod tests {
         );
     }
 
+    /// The first mob sees the player; the second is passive, in its group distance. `change`
+    /// changes the AI data of both. Gives the target of the second.
+    fn target_of_a_called_mob(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Option<u64> {
+        let mut data = crate::mob_ai::test_support::test_ai_data();
+        change(&mut data);
+        let looks = [(
+            lowercase_crc32(TEST_MOB),
+            crate::mob_ai::test_support::TEST_ASSET,
+        )];
+        let combat = crate::combat::CombatSettings {
+            ai: Arc::new(crate::mob_ai::MobAi::new(
+                data,
+                crate::mob_ai::AiRates::default(),
+                looks.into_iter().collect(),
+            )),
+            ..test_combat()
+        };
+        let spawns = vec![
+            spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+            spawn_at(SPAWN_X - TEST_GROUP_AGGRO_M / 2.0, TEST_MOB, TEST_LEVEL),
+        ];
+        let mut mobs = Mobs::new(spawns.into(), &combat);
+        let world = WorldFile {
+            ai_profiles: BTreeMap::from([(
+                "passive".to_owned(),
+                AiProfile {
+                    behaviour: AiBehaviour::Idle,
+                    ..AiProfile::default()
+                },
+            )]),
+            vitals_ai: vec![
+                DesignSpawn::default(),
+                DesignSpawn {
+                    profile: Some("passive".to_owned()),
+                    path: None,
+                },
+            ],
+            ..WorldFile::default()
+        };
+        mobs.set_ai(resolve_ai(&world, mobs.ai()));
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + TEST_SIGHT_M / 2.0);
+        run(&mut mobs, &[player], 0, 3 * TICK_MS);
+        assert_eq!(
+            mobs.target(mob_entity(0)),
+            Some(PLAYER),
+            "it sees the player"
+        );
+        mobs.target(mob_entity(1))
+    }
+
+    #[test]
+    fn a_call_reaches_only_the_classes_of_the_callers_filter() {
+        // Retail captures (10,000 first wakes): a boar's filter `Empty` hits no class, and none of
+        // the 16 idle mobs near a boar that woke joined it; a coyote's `PredatorAggroShareCast`
+        // hits predators only; `AIAggroShareCast` hits each creature.
+        const PREDATOR: &str = "Predator";
+        const CORRUPTED: &str = "Corrupted";
+        assert_eq!(target_of_a_called_mob(|_| ()), Some(PLAYER), "every AI");
+        assert_eq!(
+            target_of_a_called_mob(|data| data.archetypes[0].call_classes.clear()),
+            None,
+            "a boar"
+        );
+        let of_classes = |call: &'static str, own: &'static str| {
+            target_of_a_called_mob(move |data| {
+                let (call, own) = (data.intern(call), data.intern(own));
+                data.archetypes[0].call_classes = vec![call];
+                data.archetypes[0].classes = vec![own];
+            })
+        };
+        assert_eq!(of_classes(PREDATOR, PREDATOR), Some(PLAYER));
+        assert_eq!(of_classes(PREDATOR, CORRUPTED), None);
+    }
+
     #[test]
     fn a_shared_target_is_not_shared_on() {
         // Live 2026-11-30 16:55:29: one hit gave 15 beach boars up to 98 m away the player, each
@@ -4882,6 +5012,35 @@ mod tests {
         assert_eq!(at(&mobs, 0).x, SPAWN_X);
         let mob = mobs.get(entity).expect("mob");
         assert_eq!(mob.health.current(), mob.health.max());
+    }
+
+    /// The mirage elk (`randomencounter_actor_1wp_stand_mirageelemental`, luck 1 %): it does not
+    /// stand as its cell comes, and a dead one comes back only by a throw that succeeds.
+    #[test]
+    fn a_mob_with_a_luck_comes_only_by_its_throw() {
+        const COOLDOWN_S: f32 = 3_600.0;
+        let elk = |percent| VitalsSpawn {
+            luck: Some(SpawnLuck {
+                percent,
+                again_s: COOLDOWN_S,
+            }),
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        };
+        let cooldown_ms = ms_of_s(COOLDOWN_S);
+        for (percent, back) in [(0.0, vec![]), (100.0, vec![mob_entity(0)])] {
+            let mut mobs = mobs(vec![elk(percent)]);
+            mobs.set_cells(every);
+            assert!(mobs.live_entities().is_empty(), "its cell brings no elk");
+            let mob = mobs.make_world(0, &elk(percent)).expect("mob");
+            mobs.enter(0, mob);
+            let mob = mobs.get_mut(mob_entity(0)).expect("mob");
+            mob.health.take(mob.health.max());
+            mobs.died(mob_entity(0), 0);
+            tick(&mut mobs, &[], cooldown_ms - RESPAWN_LOOK_MS);
+            assert!(mobs.take_respawned().is_empty(), "before its cooldown");
+            tick(&mut mobs, &[], cooldown_ms);
+            assert_eq!(mobs.take_respawned(), back, "luck {percent} %");
+        }
     }
 
     #[test]
@@ -5556,6 +5715,7 @@ mod tests {
 mod retail_tests {
     mod called_beetle;
     mod comeback_replay;
+    mod mage_panthers;
 
     use std::time::{Duration, Instant};
 

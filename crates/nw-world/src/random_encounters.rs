@@ -25,10 +25,8 @@
 //! the others (for example every `randomencounter_dunephantom01_16bs_generic` choice): the sims
 //! add those ([`RandomEncounters::add_unlisted_spawns`]), so that every choice can come up.
 //!
-//! Observed (the same): the master of Ebonscale Reach (`WorldEvent_RandomEncounter_Spawner_15EC`,
-//! `alias_randomencounter_15ec`) names ten scenes and seven locations, live count 5.
-//!
-//! Not in the file: the 30 `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` masters. Their
+//! Not in the file as a master: the spawner of Ebonscale Reach ([`MASTER_PREFIXES`] says why), and
+//! the 30 `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` masters. Their
 //! alias (`alias_randomencounter_darknesshunt_09fl`, stored by file name only) lists
 //! staged encounter slices (`enc_worldevent_09fl_darkness_hunt_*`), not scenes, and their
 //! locations lie 50 to 370 m from the capital; nor its `..._Master_Hunt_The_Hunter` masters.
@@ -53,7 +51,11 @@
 //! Observed (the same): the spawners of `randomencounter_sulfurpool01_16bs_generic`, `02` and
 //! `05` are not active as the level loads; a player who enters `encounter_trigger_volume` starts
 //! them. Retail sent their 16 mobs with the player 1 m to 6 m away, and the mobs of the active
-//! spawners of `03` with the player 50 m to 100 m away. The sims stand them from the start.
+//! spawners of `03` with the player 50 m to 100 m away. So such a mob waits for that player
+//! ([`SceneMob::waits_for`], [`RandomEncounters::waiting_scenes`]).
+//!
+//! A scene can hold a scorpion nest too: an object with its scorpion inside
+//! ([`EncounterChoice::objects`]).
 //!
 //! The file also holds the spawners of the other capitals that hold their spawns back as the
 //! level loads ([`HeldSpawner`]): the level lists their mobs too, and the sims leave those spawns
@@ -67,6 +69,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
+use crate::dungeon_scripts::Detector;
 use crate::records::{Position, SpawnAi, SpawnerRespawn, VitalsSpawn, WorldFile};
 use crate::refresh_zones::set_refresh_zones;
 use crate::time_of_day::{TimeOfDay, TimedPoint};
@@ -98,6 +101,10 @@ pub struct SceneMob {
     /// The respawn times of its spawner; its refresh zones are not known here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub respawn: Option<SpawnerRespawn>,
+    /// The volume whose first player starts its spawner; `None` for a spawner that spawns with
+    /// its scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<Detector>,
 }
 
 /// One choice of a master: a scene slice at one of the master's locations.
@@ -111,6 +118,9 @@ pub struct EncounterChoice {
     pub percent: u32,
     /// Its mobs.
     pub mobs: Vec<SceneMob>,
+    /// The objects it stands that hold a spawner until a player breaks them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<HeldSpawner>,
 }
 
 /// One random encounter master of the open world.
@@ -121,7 +131,7 @@ pub struct RandomEncounter {
     /// Its choices.
     pub choices: Vec<EncounterChoice>,
     /// How many of its choices stand at a time, each at a location of its own (`m_liveCount`: 1
-    /// for 212 masters, 5 for the one of Ebonscale Reach); 0 counts as 1.
+    /// for the 212 masters of build 25810808); 0 counts as 1.
     #[serde(default)]
     pub live_count: u32,
     /// The mobs of all its scenes at its spawner's own place: where the level lists them
@@ -144,11 +154,12 @@ pub struct RandomEncounter {
 /// ledger, six cards within 0.15 s.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeldSpawner {
-    /// The world place of its capital.
+    /// The world place of its capital; of its scene, for one of [`EncounterChoice::objects`].
     pub capital: Position,
     /// Its entity name.
     pub name: String,
-    /// The mobs of every slice it may spawn, at each of its locations.
+    /// The mobs of every slice it may spawn, at each of its locations. For an object
+    /// ([`Self::object`]): first the mob that comes out, then what else the level lists for it.
     pub mobs: Vec<SceneMob>,
     /// The object whose destruction starts it; `None` for a spawner of the capital itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +171,9 @@ pub struct HeldSpawner {
 /// Observed (data, build 25810808): the death event of `spidergimmick_cocoon_damageable_small`
 /// and `_large` triggers `DestroyDelay`, which triggers `Spawn` 0.1 s later; `Spawn` picks a rat
 /// (a wolf for the large one) or a loot container, 50 each.
+///
+/// Observed (the same): the death event of `totem_scorpion_nest_sm` activates `AI_Spawner`, whose
+/// live count is 1: one `Desert_Scorpion_Small`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HoldingObject {
     /// Its slice.
@@ -170,8 +184,19 @@ pub struct HoldingObject {
     pub turn: [f32; 4],
     /// The turn of what its spawner spawns.
     pub content_turn: [f32; 4],
-    /// The time from its end to its next one, seconds.
-    pub respawn_s: f32,
+    /// The time from its end to its next one, seconds; `None` for one that does not come again
+    /// ([`crate::spawner_mobs::respawn_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respawn_s: Option<f32>,
+}
+
+/// The mobs of picked scenes that wait for the first player in one volume.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingScene {
+    /// The volume.
+    pub volume: Detector,
+    /// The level's vitals spawns of the mobs.
+    pub spawns: Vec<VitalsSpawn>,
 }
 
 /// The random encounter masters of one level.
@@ -306,6 +331,7 @@ impl RandomEncounters {
                     is_encounter: false,
                     territory_ids: territory_ids.clone(),
                     respawn: mob.respawn.clone(),
+                    luck: None,
                 });
                 world.vitals_ai.push(SpawnAi::default());
                 take_time_of_day(world, added, mob, &mut timed);
@@ -328,6 +354,85 @@ impl RandomEncounters {
             .flat_map(|spawner| &spawner.mobs)
             .flat_map(|mob| index.on_place(vitals, mob))
             .collect()
+    }
+
+    /// The scenes that wait for a player, of the choices that stand: those with a mob whose spawn
+    /// of `vitals` (of level `level`) is one of the indexes `stand`. Mobs of one volume wait
+    /// together; none for another level.
+    pub fn waiting_scenes(
+        &self,
+        level: &str,
+        vitals: &[VitalsSpawn],
+        stand: &HashSet<usize>,
+    ) -> Vec<WaitingScene> {
+        let mut scenes: Vec<WaitingScene> = Vec::new();
+        for (_, mobs) in self.standing_choices(level, vitals, stand) {
+            for (index, mob) in mobs {
+                let Some(volume) = &mob.waits_for else {
+                    continue;
+                };
+                let spawn = vitals[index].clone();
+                match scenes.iter_mut().find(|scene| scene.volume == *volume) {
+                    Some(scene) => scene.spawns.push(spawn),
+                    None => scenes.push(WaitingScene {
+                        volume: volume.clone(),
+                        spawns: vec![spawn],
+                    }),
+                }
+            }
+        }
+        scenes
+    }
+
+    /// The spawners in an object ([`HeldSpawner::object`]) that stand: the capitals' own and those
+    /// of the choices that stand ([`Self::waiting_scenes`]); none for another level.
+    pub fn standing_objects(
+        &self,
+        level: &str,
+        vitals: &[VitalsSpawn],
+        stand: &HashSet<usize>,
+    ) -> Vec<&HeldSpawner> {
+        if self.level != level {
+            return Vec::new();
+        }
+        let of_choices = self
+            .standing_choices(level, vitals, stand)
+            .into_iter()
+            .flat_map(|(choice, _)| &choice.objects);
+        self.held
+            .iter()
+            .filter(|held| held.object.is_some())
+            .chain(of_choices)
+            .collect()
+    }
+
+    /// The choices with a mob whose spawn of `vitals` is one of `stand`, each with those mobs and
+    /// their spawns. Two locations of a master can share a place (4 of the 165 of
+    /// `randomencounter_scorplings_16bs_generic`): the spawn there counts for the first choice.
+    fn standing_choices(
+        &self,
+        level: &str,
+        vitals: &[VitalsSpawn],
+        stand: &HashSet<usize>,
+    ) -> Vec<(&EncounterChoice, Vec<(usize, &SceneMob)>)> {
+        if self.level != level {
+            return Vec::new();
+        }
+        let index = SpawnIndex::of(vitals);
+        let mut counted = HashSet::new();
+        let mut standing = Vec::new();
+        for choice in self.encounters.iter().flat_map(|master| &master.choices) {
+            let mobs: Vec<(usize, &SceneMob)> = choice
+                .mobs
+                .iter()
+                .filter_map(|mob| Some((*index.on_place(vitals, mob).first()?, mob)))
+                .filter(|(spawn, _)| stand.contains(spawn) && counted.insert(*spawn))
+                .collect();
+            if !mobs.is_empty() {
+                standing.push((choice, mobs));
+            }
+        }
+        standing
     }
 }
 
@@ -474,13 +579,19 @@ impl EncounterSpawns {
 }
 
 /// The starts of the slice file names (lower case) of the random encounter masters' capitals: the
-/// 242 of the zones, the one of Ebonscale Reach and the two of Weaver's Fen
-/// (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen`). Observed (data, build 25810808): the
+/// 242 of the zones and the two of Weaver's Fen (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen`). Observed (data, build 25810808): the
 /// level lists the mobs of every encounter of a Weaver's Fen group on the group's own place too, 18
 /// on each. Observed (retail captures, 11 visits): its encounters stood at its locations only.
-const MASTER_PREFIXES: [&str; 3] = [
+///
+/// One named exception: `worldevent_randomencounter_spawner_15ec_all_` (Ebonscale Reach, 12430 5759;
+/// ten scenes, seven locations, live count 5) is no master here, so its scenes stand nowhere and the
+/// 25 spawns the level lists for them go ([`RandomEncounters::held_spawns`]). Observed (retail
+/// captures): no mob of its scenes in 9 visits to its locations in 6 recordings; the masters of
+/// Brimstone Sands showed a scene in 923 of 1,291 visits. The cause is Unknown: no value of its slice
+/// tells it from the masters that do spawn (the loot goblins' spawners have its 26 m
+/// `m_sliceSpawnRadius` too, and retail showed goblins 158 m to 432 m from the player).
+const MASTER_PREFIXES: [&str; 2] = [
     "worldevent_randomencounter_spawner_master_",
-    "worldevent_randomencounter_spawner_15ec_all_",
     "dynamicevent_spawngroup_randomeencounters_weaversfen_",
 ];
 
@@ -572,6 +683,7 @@ pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> Ha
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collision::Geometry;
     use crate::level_script::SpawnerKind;
     use crate::records::Capital;
     use crate::refresh_zones::{RefreshZone, ZoneShape, ZoneUse};
@@ -626,12 +738,14 @@ mod tests {
                         location: 0,
                         percent: 100,
                         mobs: vec![mob(SOLDIER, FIRST), mob(SOLDIER, SECOND)],
+                        objects: Vec::new(),
                     },
                     EncounterChoice {
                         scene: "randomencounter_dryad04".to_owned(),
                         location: 0,
                         percent: 50,
                         mobs: vec![mob(SHAMAN, FIRST)],
+                        objects: Vec::new(),
                     },
                 ],
                 live_count: 1,
@@ -657,6 +771,91 @@ mod tests {
 
         assert_eq!(table().held_spawns(LEVEL, &vitals), HashSet::from([1]));
         assert!(table().held_spawns("newworld_other", &vitals).is_empty());
+    }
+
+    /// The box of `encounter_trigger_volume` in `randomencounter_sulfurpool01_16bs_generic`: 2 m,
+    /// scaled 1.5.
+    fn volume_at([x, y, z]: Position) -> Detector {
+        const HALF_M: f32 = 1.0;
+        const SCALE: f32 = 1.5;
+        Detector {
+            shape: Geometry::Box {
+                half_extents: [HALF_M; 3],
+            },
+            place: [
+                [SCALE, 0.0, 0.0, x],
+                [0.0, SCALE, 0.0, y],
+                [0.0, 0.0, SCALE, z],
+            ],
+        }
+    }
+
+    /// Retail: the 16 mobs of sulfur pools 01, 02 and 05 came with the player 1 m to 6 m away.
+    #[test]
+    fn only_a_standing_choices_mob_with_a_volume_waits() {
+        let mut table = table();
+        for mob in &mut table.encounters[0].choices[0].mobs {
+            mob.waits_for = Some(volume_at(FIRST));
+        }
+        let vitals = vec![
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, SECOND),
+            spawn(SHAMAN, FIRST),
+        ];
+        let scenes = |level, stand: &[usize]| {
+            table.waiting_scenes(level, &vitals, &stand.iter().copied().collect())
+        };
+
+        assert_eq!(
+            scenes(LEVEL, &[0, 1]),
+            [WaitingScene {
+                volume: volume_at(FIRST),
+                spawns: vitals[..2].to_vec(),
+            }]
+        );
+        assert!(scenes(LEVEL, &[2]).is_empty(), "sulfur pool 03 stands");
+        assert!(scenes("newworld_other", &[0, 1]).is_empty());
+    }
+
+    /// Two locations of one master can stand on one place: one nest there, not two.
+    #[test]
+    fn an_object_of_a_scene_stands_once_and_with_its_choice_only() {
+        let nest = |capital| HeldSpawner {
+            capital,
+            object: Some(HoldingObject::default()),
+            ..HeldSpawner::default()
+        };
+        let mut table = table();
+        table.held.push(nest(SECOND));
+        let mut twin = table.encounters[0].choices[1].clone();
+        table.encounters[0].choices[1].objects = vec![nest(FIRST)];
+        twin.location = 1;
+        twin.objects = vec![nest(FIRST)];
+        table.encounters[0].choices.push(twin);
+        let vitals = vec![spawn(SOLDIER, FIRST), spawn(SHAMAN, FIRST)];
+        let objects = |level, stand| -> Vec<Position> {
+            table
+                .standing_objects(level, &vitals, &HashSet::from([stand]))
+                .iter()
+                .map(|held| held.capital)
+                .collect()
+        };
+
+        assert_eq!(objects(LEVEL, 0), [SECOND], "the scene was not picked");
+        assert_eq!(objects(LEVEL, 1), [SECOND, FIRST]);
+        assert!(objects("newworld_other", 1).is_empty());
+    }
+
+    /// The table of a build before these fields: nothing waits, no scene has an object.
+    #[test]
+    fn a_choice_without_the_new_fields_reads_as_none() {
+        let choice: EncounterChoice = serde_json::from_str(
+            r#"{"scene": "a", "location": 0, "percent": 1, "mobs": [{"vitals_id": "b",
+                "category_id": "", "level": 1, "position": [0.0, 0.0, 0.0]}]}"#,
+        )
+        .expect("an old choice");
+        assert_eq!(choice.mobs[0].waits_for, None);
+        assert!(choice.objects.is_empty());
     }
 
     #[test]
@@ -834,6 +1033,7 @@ mod tests {
                 is_encounter: false,
                 territory_ids: vec![TERRITORY],
                 respawn: None,
+                luck: None,
             }
         );
         let (masters, unmatched) = EncounterSpawns::of(&encounters, LEVEL, &world.vitals);

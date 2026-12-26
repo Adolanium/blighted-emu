@@ -1711,6 +1711,7 @@ impl Loop {
                 crate::world::Blow {
                     row: hit.row.map(|(table, row)| RowKey { table, row }),
                     stamina: block_stamina,
+                    stamina_raise: hit.block_raise(),
                     ranged: hit.ranged,
                     blockable: !hit.unblockable,
                     power_level: hit.power_level,

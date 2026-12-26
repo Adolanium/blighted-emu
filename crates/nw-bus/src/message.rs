@@ -2126,6 +2126,10 @@ pub struct Hit {
     /// runs the block and the dodge); `None` for a player's hit.
     #[serde(default)]
     pub block_stamina_milli: Option<u32>,
+    /// a mob's hit on a player: what the mob's effects add to the share of the stamina its block
+    /// pays, in thousandths (below 0: less); 0 for a player's hit
+    #[serde(default)]
+    pub block_raise_milli: i32,
     /// A mob's hit by a projectile (only a weapon with `CanBlockRanged` blocks it).
     #[serde(default)]
     pub ranged: bool,
@@ -2196,6 +2200,23 @@ impl Hit {
     pub fn block_stamina(&self) -> Option<f32> {
         self.block_stamina_milli
             .map(|milli| milli as f32 / MILLI_PER_UNIT)
+    }
+
+    /// `share` in the thousandths of [`Hit::block_raise_milli`].
+    #[must_use]
+    // a share of a few units
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn signed_milli_of(share: f32) -> i32 {
+        (share * MILLI_PER_UNIT).round() as i32
+    }
+
+    /// what the mob's effects add to the share a block of this hit pays
+    /// ([`Hit::block_raise_milli`])
+    #[must_use]
+    // thousandths of a share of a few units
+    #[allow(clippy::cast_precision_loss)]
+    pub fn block_raise(&self) -> f32 {
+        self.block_raise_milli as f32 / MILLI_PER_UNIT
     }
 
     /// The stagger of this hit ([`Hit::stagger_milli`]).
@@ -3369,6 +3390,7 @@ mod tests {
             amount: 42,
             threat: 43,
             block_stamina_milli: None,
+            block_raise_milli: 0,
             ranged: false,
             unblockable: false,
             power_level: 0,
@@ -3385,6 +3407,7 @@ mod tests {
             amount: 42,
             threat: 0,
             block_stamina_milli: Some(16_500),
+            block_raise_milli: -250,
             ranged: true,
             unblockable: true,
             power_level: 2,

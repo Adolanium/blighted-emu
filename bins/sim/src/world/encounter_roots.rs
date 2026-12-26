@@ -34,7 +34,7 @@
 //! door animation; their checks are in `world_event_doors.rs`): they stand until a stage or the
 //! encounter's end takes them away.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
@@ -56,7 +56,7 @@ use nw_messages::{
     Writer,
 };
 use nw_sim_core::Position;
-use nw_world::cocoons::{LARGE_COCOON, SMALL_COCOON};
+use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
 use crate::player_content::MobLook;
@@ -73,6 +73,7 @@ mod cocoons;
 pub(super) mod object_hits;
 mod object_scripts;
 mod object_solids;
+mod waiting_scenes;
 
 use object_scripts::ScriptRun;
 
@@ -1011,6 +1012,14 @@ enum ObjectFoe {
 /// to 11 not started and event 12 done. Observed (22 breaks): the vitals send 0 health with the
 /// dead head and `healthChangeFlags` 3, events 7, 8, 10 and 11 start with 0.1 s and event 9 with
 /// 600 s; the slot stops 17 to 34 ms after event 9's completion.
+///
+/// The scorpion nests (`totem_scorpion_nest_sm`, [`cocoons`]): the players hit them.
+///
+/// Observed (a retail capture of a Brimstone Sands hunt, 72 cards): a whole nest comes with 27 of 27
+/// health at level 63, delayed event 6 done and 11 to 15 not started. Observed (the same, 28
+/// breaks): the vitals send 0 health with the dead head and `healthChangeFlags` 3, events 11 and
+/// 14 start with 0.6 s, event 12 with 0.7 s and event 13 with 4 s, event 15 does not start; the
+/// slot stops 14 to 35 ms after event 13's completion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DefendedKind {
     /// The slice.
@@ -1026,6 +1035,8 @@ struct DefendedKind {
     shares_row: bool,
     /// Its delayed events that start at its break, in the order of their ends.
     break_events: &'static [BreakEvent],
+    /// Its body stays from its break until its card goes.
+    solid_when_broken: bool,
     /// Who hits it.
     foe: ObjectFoe,
 }
@@ -1085,8 +1096,30 @@ const COCOON_BREAK_EVENTS: &[BreakEvent] = &[
     },
 ];
 
+/// The delayed event of a scorpion nest that is done at its card.
+const NEST_DONE_AT_CARD: &[u64] = &[6];
+/// A scorpion nest's delayed events that start at its break.
+const NEST_BREAK_EVENTS: &[BreakEvent] = &[
+    BreakEvent {
+        component: 11,
+        delay_s: 0.6,
+    },
+    BreakEvent {
+        component: 14,
+        delay_s: 0.6,
+    },
+    BreakEvent {
+        component: 12,
+        delay_s: 0.7,
+    },
+    BreakEvent {
+        component: 13,
+        delay_s: 4.0,
+    },
+];
+
 /// The start objects that take hits and break.
-const DEFENDED_OBJECTS: [DefendedKind; 5] = [
+const DEFENDED_OBJECTS: [DefendedKind; 6] = [
     DefendedKind {
         slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
         vitals: &[1],
@@ -1097,6 +1130,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 5] = [
             component: 5,
             delay_s: 3.0,
         }],
+        solid_when_broken: false,
         foe: ObjectFoe::Mobs,
     },
     DefendedKind {
@@ -1115,6 +1149,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 5] = [
                 delay_s: 3.5,
             },
         ],
+        solid_when_broken: false,
         foe: ObjectFoe::Players,
     },
     DefendedKind {
@@ -1133,6 +1168,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 5] = [
                 delay_s: 3.5,
             },
         ],
+        solid_when_broken: false,
         foe: ObjectFoe::Players,
     },
     DefendedKind {
@@ -1142,6 +1178,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 5] = [
         done_at_card: COCOON_DONE_AT_CARD,
         shares_row: true,
         break_events: COCOON_BREAK_EVENTS,
+        solid_when_broken: false,
         foe: ObjectFoe::Players,
     },
     DefendedKind {
@@ -1151,6 +1188,17 @@ const DEFENDED_OBJECTS: [DefendedKind; 5] = [
         done_at_card: COCOON_DONE_AT_CARD,
         shares_row: true,
         break_events: COCOON_BREAK_EVENTS,
+        solid_when_broken: false,
+        foe: ObjectFoe::Players,
+    },
+    DefendedKind {
+        slice: SCORPION_NEST,
+        vitals: &[1],
+        first_health: None,
+        done_at_card: NEST_DONE_AT_CARD,
+        shares_row: true,
+        break_events: NEST_BREAK_EVENTS,
+        solid_when_broken: true,
         foe: ObjectFoe::Players,
     },
 ];
@@ -1563,8 +1611,10 @@ pub(super) struct EncounterObjects {
     server_ms: u64,
     /// The sim time of the last tick: the start of a scripted object's script.
     now_ms: u64,
-    /// The cocoons as this sim runs them, in the order of the content's.
+    /// The cocoons and nests as this sim runs them, in the order of the content's.
     cocoons: Vec<cocoons::CocoonRun>,
+    /// The scenes of the content that a player woke, by index ([`waiting_scenes`]).
+    awake_scenes: HashSet<usize>,
 }
 
 impl EncounterObjects {

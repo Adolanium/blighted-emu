@@ -425,7 +425,7 @@ impl SimWorld {
     /// resources, its vitals dead, its own delayed event runs; its owner's save forgets it.
     fn fell_camp(&mut self, owner: Entity, camp: &CampEntity, components: RaidComponents) {
         if let Some(mut player) = self.world.get_mut::<Player>(owner) {
-            player.travel.camp_fell();
+            player.travel.forget_placed_camp();
         }
         let version = self.stations.members(camp.number).and_then(|members| {
             members.iter().find_map(|member| match &member.state {

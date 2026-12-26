@@ -106,6 +106,7 @@ use uuid::Uuid;
 
 mod area_groups;
 mod key_arena;
+pub(super) use key_arena::holds as in_volume;
 
 use super::day_night::holds;
 use super::encounter_roots::EncounterObjects;
@@ -114,6 +115,7 @@ use super::loot_bag::LimitsSent;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::mob_ai::{ObjectivePlace, script_mob_ai};
 use crate::objectives::Event;
+use crate::random_encounters::throw_succeeds;
 
 /// What the name of an encounter's intro stage holds, in lower case (`Intro 1 - Play`,
 /// `01 - Intro - Brute Goliath`, `Stage1_Intro`; [`DungeonRun::boss_intro_over`]).
@@ -4341,16 +4343,17 @@ impl SimWorld {
 
     /// Which open world encounters of `run` this sim runs at `unix_ms`, by index: those of its
     /// own cells in their time of day (that of their slice, [`super::day_night::TimedPlaces`], and
-    /// that of their spawner) and in their schedule
-    /// ([`super::schedule_gate`]). An encounter out of its time or its schedule resets as one of
-    /// another sim's cell does; one that runs keeps running.
+    /// that of their spawner), in their schedule ([`super::schedule_gate`]) and with a throw of
+    /// their spawner's luck that succeeds ([`throw_succeeds`]). An encounter out of its time or its
+    /// schedule resets as one of another sim's cell does; one that runs keeps running.
     fn runs_here(&self, run: &DungeonRun, unix_ms: u64) -> Vec<bool> {
         let phase = self.day_phase();
         run.script
             .encounters
             .iter()
             .zip(&run.encounters)
-            .map(|(encounter, state)| {
+            .zip(0_u64..)
+            .map(|((encounter, state), index)| {
                 let [x, y, z] = encounter.position;
                 let running = state.status != EncounterStatus::Idle;
                 self.owns(Point { x, y, z })
@@ -4359,7 +4362,11 @@ impl SimWorld {
                         .time_of_day
                         .slice_holds(&encounter.slice, phase, running)
                     && holds(encounter.time_of_day.as_ref(), phase, running)
-                    && (running || self.schedule_allows(encounter.schedule.as_ref(), unix_ms))
+                    && (running
+                        || (self.schedule_allows(encounter.schedule.as_ref(), unix_ms)
+                            && encounter
+                                .luck
+                                .is_none_or(|luck| throw_succeeds(luck, index, unix_ms))))
             })
             .collect()
     }
@@ -6934,6 +6941,34 @@ mod tests {
         let day = world.day_phase() == nw_messages::DAY_PHASE;
 
         assert_eq!(world.runs_here(&run, NOW_MS), [day, !day]);
+    }
+
+    /// The master `WorldEvent_SpawnGroup_Single_Master_JumpScareGhost_00` has a luck of 1 %.
+    #[test]
+    fn an_encounter_starts_only_by_a_throw_that_succeeds() {
+        use crate::world::tests::{table, world_with_spawns};
+        const NOW_MS: u64 = 1_800_000_000_000;
+        let scare = |percent| Encounter {
+            luck: Some(nw_world::level_script::SpawnLuck {
+                percent,
+                again_s: 300.0,
+            }),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::of_open_world(
+            script(vec![boss_encounter(), scare(0.0), scare(100.0)]),
+            open_rules(),
+            &|_| false,
+        );
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a"])).expect("table");
+        assert_eq!(world.runs_here(&run, NOW_MS), [true, false, true]);
+        run.encounters[1].status = EncounterStatus::Running;
+        assert_eq!(
+            world.runs_here(&run, NOW_MS),
+            [true; 3],
+            "one that runs goes on"
+        );
     }
 
     /// The tick step and the mobs of [`wave_world`].

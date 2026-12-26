@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use serde::{Deserialize, Serialize};
 
+use crate::level_script::{VARIANT_PROVIDER_TYPE, VITALS_ROW_FIELD};
 use crate::records::{Capital, Position};
 use crate::travel_slices::{
     AXES, SliceEntities, TRANSLATION_AT, UUID_LEN, capital_point, descendants, uuid,
@@ -100,6 +101,8 @@ impl TimeOfDay {
 pub struct TimedHolder {
     /// Where it stands in the slice's frame: its `m_localTM` up its `m_parentId` chain.
     pub at: [f32; AXES],
+    /// The vitals row (the CRC-32 of its lower-case name) that its spawner names, when it does.
+    pub row: Option<u32>,
     /// Its time of day.
     pub window: TimeOfDay,
 }
@@ -127,15 +130,19 @@ impl TimedSlice {
         let holders: Vec<TimedHolder> = entities
             .all()
             .filter_map(|(id, entity)| {
-                let component = entity
-                    .children
-                    .iter()
-                    .flat_map(|child| std::iter::once(child).chain(&child.children))
-                    .find(|element| element.type_id == TIME_OF_DAY_CONSTRAINT)?;
+                let component = |type_id: [u8; UUID_LEN]| {
+                    entity
+                        .children
+                        .iter()
+                        .flat_map(|child| std::iter::once(child).chain(&child.children))
+                        .find(|element| element.type_id == type_id)
+                };
+                let constraint = component(TIME_OF_DAY_CONSTRAINT)?;
                 let placed = entities.placed(id);
                 Some(TimedHolder {
                     at: std::array::from_fn(|axis| placed[TRANSLATION_AT + axis]),
-                    window: TimeOfDay::of(component),
+                    row: component(VARIANT_PROVIDER_TYPE).and_then(row_of),
+                    window: TimeOfDay::of(constraint),
                 })
             })
             .collect();
@@ -153,7 +160,7 @@ impl TimedSlice {
             .iter()
             .map(|holder| TimedHolder {
                 at: capital_point(capital, holder.at),
-                window: holder.window,
+                ..*holder
             })
             .collect()
     }
@@ -165,7 +172,7 @@ impl TimedSlice {
             .iter()
             .map(|holder| TimedHolder {
                 at: std::array::from_fn(|axis| position[axis] + holder.at[axis]),
-                window: holder.window,
+                ..*holder
             })
             .collect()
     }
@@ -202,11 +209,29 @@ pub struct TimeOfDayPoints {
     pub slices: Vec<TimedSlicePath>,
 }
 
-/// The points of `points` (in list order) on which a holder of `holders` stands, within
-/// [`ON_POINT_M`] on each axis; a point under two holders takes the first one's time of day.
+/// The vitals row that the variant provider `component` names.
+fn row_of(component: &Element) -> Option<u32> {
+    let name = lowercase_crc32(VITALS_ROW_FIELD);
+    descendants(component)
+        .into_iter()
+        .find(|element| element.name_crc == Some(name))
+        .and_then(|element| element.as_string().ok())
+        .filter(|row| !row.is_empty())
+        .map(lowercase_crc32)
+}
+
+/// The points of `points` (place and vitals row, in list order) on which a holder of `holders`
+/// stands, within [`ON_POINT_M`] on each axis. Of more than one holder on a point: the first point of
+/// a row takes the first holder of that row, the second one the second, and so on; a point of a row
+/// that no holder names takes the first holder.
+///
+/// Observed (data, build 25810808): 8 places of the open world have a day holder and a night holder
+/// with two spawns: `Ghost_Charred_Named_01` by day and `Ghost_Frozen_Named_00` at night at 6 of
+/// them, two animals of two rows at 8370.7, 1024.1, and two `Desert_Coyote_Named_01` at 6858.8,
+/// 8972.9.
 pub fn points_under(
     holders: &[TimedHolder],
-    points: impl IntoIterator<Item = Position>,
+    points: impl IntoIterator<Item = (Position, Option<u32>)>,
 ) -> Vec<TimedPoint> {
     // The holders by cell of [`ON_POINT_M`]: a holder within it on each axis is in the point's
     // cell or a neighbour (a level holds millions of plant points, `crate::records`).
@@ -214,11 +239,12 @@ pub fn points_under(
     for (index, holder) in holders.iter().enumerate() {
         cells.entry(holder.at.map(cell_of)).or_default().push(index);
     }
+    let mut taken = vec![false; holders.len()];
     (0_u32..)
         .zip(points)
-        .filter_map(|(index, point)| {
+        .filter_map(|(index, (point, row))| {
             let home = point.map(cell_of);
-            let holder = NEIGHBOUR_STEPS
+            let mut on_point: Vec<usize> = NEIGHBOUR_STEPS
                 .iter()
                 .flat_map(|dx| NEIGHBOUR_STEPS.iter().map(move |dy| (*dx, *dy)))
                 .flat_map(|(dx, dy)| NEIGHBOUR_STEPS.iter().map(move |dz| [dx, dy, *dz]))
@@ -234,7 +260,17 @@ pub fn points_under(
                         .zip(point)
                         .all(|(a, b)| (a - b).abs() <= ON_POINT_M)
                 })
-                .min()?;
+                .collect();
+            on_point.sort_unstable();
+            let first = *on_point.first()?;
+            on_point.retain(|holder| row.is_some() && holders[*holder].row == row);
+            let holder = on_point
+                .iter()
+                .find(|holder| !taken[**holder])
+                .or_else(|| on_point.first())
+                .copied()
+                .unwrap_or(first);
+            taken[holder] = true;
             Some(TimedPoint {
                 index,
                 window: holders[holder].window,
@@ -399,9 +435,10 @@ mod tests {
     fn only_points_under_a_holder_take_its_time() {
         let holders = [TimedHolder {
             at: [5.0, 5.0, 5.0],
+            row: None,
             window: NIGHT_ONLY,
         }];
-        let points = [[0.0, 0.0, 0.0], [5.0, 5.005, 5.0], [5.0, 5.5, 5.0]];
+        let points = [[0.0, 0.0, 0.0], [5.0, 5.005, 5.0], [5.0, 5.5, 5.0]].map(|at| (at, None));
         assert_eq!(
             points_under(&holders, points),
             [TimedPoint {
@@ -409,5 +446,80 @@ mod tests {
                 window: NIGHT_ONLY
             }]
         );
+    }
+
+    const DAY_ONLY: TimeOfDay = TimeOfDay {
+        night: false,
+        dawn: true,
+        day: true,
+        dusk: true,
+        despawn_on_end: true,
+    };
+    const COYOTE: u32 = 1;
+    const FROZEN_GHOST: u32 = 2;
+    const PLACE: Position = [6858.76, 8972.9, 220.3];
+
+    /// The windows that `points` of these rows on one place take from `holders`.
+    fn windows(holders: [(Option<u32>, TimeOfDay); 2], points: &[Option<u32>]) -> Vec<TimeOfDay> {
+        let holders = holders.map(|(row, window)| TimedHolder {
+            at: PLACE,
+            row,
+            window,
+        });
+        points_under(&holders, points.iter().map(|row| (PLACE, *row)))
+            .into_iter()
+            .map(|point| point.window)
+            .collect()
+    }
+
+    /// `pointspawner_1wp_stand_3653601474` (day) and `_120008455` (night), both
+    /// `Desert_Coyote_Named_01`.
+    #[test]
+    fn two_spawns_of_one_row_and_place_take_one_holder_each() {
+        let holders = [(Some(COYOTE), DAY_ONLY), (Some(COYOTE), NIGHT_ONLY)];
+        assert_eq!(windows(holders, &[Some(COYOTE); 2]), [DAY_ONLY, NIGHT_ONLY]);
+    }
+
+    /// The ghosts of `randomencounter_ghosts00_16bs_generic`.
+    #[test]
+    fn two_spawns_of_two_rows_on_a_place_take_the_holder_of_their_own_row() {
+        let holders = [(Some(COYOTE), DAY_ONLY), (Some(FROZEN_GHOST), NIGHT_ONLY)];
+        assert_eq!(
+            windows(holders, &[Some(FROZEN_GHOST), Some(COYOTE)]),
+            [NIGHT_ONLY, DAY_ONLY]
+        );
+    }
+
+    /// More spawns than holders of the row, or no holder of it: a time all the same.
+    #[test]
+    fn a_spawn_without_a_holder_of_its_own_takes_the_first_one() {
+        let holders = [(Some(COYOTE), NIGHT_ONLY), (None, DAY_ONLY)];
+        assert_eq!(
+            windows(
+                holders,
+                &[Some(COYOTE), Some(COYOTE), Some(FROZEN_GHOST), None]
+            ),
+            [NIGHT_ONLY; 4]
+        );
+    }
+
+    #[test]
+    fn a_holder_names_the_row_of_its_spawner() {
+        const ROW: &str = "Desert_Coyote_Named_01";
+        let provider = typed(
+            VARIANT_PROVIDER_TYPE,
+            vec![named(VITALS_ROW_FIELD, ROW.as_bytes().to_vec())],
+        );
+        let slice = TimedSlice::of(&Element::with_children(
+            0,
+            vec![entity(
+                HOLDER_ID,
+                None,
+                HOLDER_AT,
+                vec![provider, constraint(NIGHT_ONLY)],
+            )],
+        ))
+        .expect("a holder");
+        assert_eq!(slice.holders[0].row, Some(lowercase_crc32(ROW)));
     }
 }

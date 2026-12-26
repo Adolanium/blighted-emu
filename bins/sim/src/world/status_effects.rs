@@ -41,6 +41,7 @@ use nw_sim_core::slayer_script::components::StatMultipliers;
 use super::attack::Vitals;
 use super::gear::{server_ms_of, unix_ns};
 use super::governance::claim_of;
+use super::mob_effects::Stepped;
 use super::passives::EventCause;
 use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
@@ -229,6 +230,17 @@ struct Held {
 }
 
 impl Held {
+    /// When it is over by the clock (server ms). The records end what the script put on; without
+    /// records it ends at the most their clock may lag.
+    fn over_ms(&self) -> Option<u64> {
+        let late_ms = if self.ends_record.is_some() {
+            MAX_INPUT_CLOCK_LAG_MS
+        } else {
+            0
+        };
+        Some(self.ends_ms?.saturating_add(late_ms))
+    }
+
     /// Whether it is over in the input record `counter` of the script that put it on.
     fn is_over_in(&self, counter: u16) -> bool {
         self.ends_record
@@ -1138,6 +1150,17 @@ impl StatusEffects {
         self.dead = dead;
     }
 
+    /// When [`Self::tick`] has something to do next (server ms): a change over time or an end of a
+    /// held effect; `None` when nothing it holds has either.
+    pub(super) fn due_ms(&self, rules: &StatusEffectRules) -> Option<u64> {
+        let changes = self.held.iter().filter_map(|held| {
+            rules.get(held.crc)?.tick_ms?;
+            held.next_tick_ms
+        });
+        let ends = self.held.iter().filter_map(Held::over_ms);
+        changes.chain(ends).min()
+    }
+
     /// The vitals changes due at server time `now_ms` for a holder of `max_health`, the effects
     /// that ended gone; the effects their changes and ends add (`OnTickStatusEffect`,
     /// `OnEndStatusEffect`) are added. A consumable's effects change no vitals here.
@@ -1189,19 +1212,34 @@ impl StatusEffects {
             }
             self.held[index].next_tick_ms = Some(next_ms);
         }
-        // The records end what the script put on; without records it ends at the most their
-        // clock may lag.
         follow_ups.extend(self.take_ended(rules, |held| {
-            let late_ms = if held.ends_record.is_some() {
-                MAX_INPUT_CLOCK_LAG_MS
-            } else {
-                0
-            };
-            held.ends_ms
-                .is_some_and(|ends| ends.saturating_add(late_ms) <= now_ms)
+            held.over_ms().is_some_and(|over| over <= now_ms)
         }));
         self.add_follow_ups(rules, follow_ups, now_ms);
         changes
+    }
+
+    /// One step of a living mob of `max_health` at server time `now_ms`: its vitals changes
+    /// ([`Self::tick`]) and what became of its effects.
+    pub(super) fn step(
+        &mut self,
+        rules: &StatusEffectRules,
+        now_ms: u64,
+        max_health: f64,
+    ) -> (Vec<VitalsTick>, Stepped) {
+        if self.held.is_empty() {
+            return (Vec::new(), Stepped::Gone);
+        }
+        // No ability of a mob runs on an effect that was put on it.
+        self.take_applied();
+        let ticks = self.tick(rules, now_ms, max_health);
+        // no state goes out for a mob, so only this reads its flag
+        let stepped = if std::mem::take(&mut self.changed) {
+            Stepped::Changed
+        } else {
+            Stepped::Same
+        };
+        (ticks, stepped)
     }
 
     /// Whether held effect `crc`, which the holder's script put on, is over in its input record
@@ -1446,6 +1484,12 @@ impl StatusEffects {
     /// ([`StatusEffectRule::equipped_damage`])
     fn equipped_damage(&self, rules: &StatusEffectRules) -> f64 {
         self.sum_of(rules, |rule| rule.equipped_damage)
+    }
+
+    /// the share the abilities of the held effects add to what a block of a mob's hit costs
+    /// ([`StatusEffectRule::equipped_block_stamina`])
+    fn equipped_block_stamina(&self, rules: &StatusEffectRules) -> f64 {
+        self.sum_of(rules, |rule| rule.equipped_block_stamina)
     }
 
     /// The gathering efficiency the held effects add to gathers of tradeskill `tradeskill`
@@ -1749,15 +1793,31 @@ impl StatusEffects {
         }
     }
 
-    /// The effects others see (`m_remoteEffectsMap`, by key): every held effect that is not
-    /// lightweight, with its stacks and whether its potency is above 0 (Observed: retail sent a
-    /// mob's `Status_Flail_HexDoT` with stacks 1 to 3, `AI_FireResist_Buff`, `ResetAI`).
+    /// The effects others see on a player: every held effect that is not lightweight.
     pub(super) fn remote_entries(&self, rules: &StatusEffectRules) -> Vec<(u16, RemoteEffect)> {
+        self.entries_where(rules, |rule| !rule.lightweight)
+    }
+
+    /// The effects others see on a mob: every held effect whose row has something for them
+    /// ([`StatusEffectRule::shown_to_others`]), lightweight or not. Observed: retail sent the
+    /// lightweight `Dungeon_SunTurretAlert` on a mob's card.
+    pub(super) fn mob_remote_entries(&self, rules: &StatusEffectRules) -> Vec<(u16, RemoteEffect)> {
+        self.entries_where(rules, |rule| rule.shown_to_others)
+    }
+
+    /// The held effects whose rule `shown` holds for, as others see them (`m_remoteEffectsMap`,
+    /// by key): the stacks and whether the potency is above 0 (Observed: retail sent a mob's
+    /// `Status_Flail_HexDoT` with stacks 1 to 3, `AI_FireResist_Buff`, `ResetAI`).
+    fn entries_where(
+        &self,
+        rules: &StatusEffectRules,
+        shown: impl Fn(&StatusEffectRule) -> bool,
+    ) -> Vec<(u16, RemoteEffect)> {
         let mut entries: Vec<(u16, RemoteEffect)> = self
             .held
             .iter()
             .filter_map(|held| {
-                let rule = rules.get(held.crc).filter(|rule| !rule.lightweight)?;
+                let rule = rules.get(held.crc).filter(|rule| shown(rule))?;
                 // A potency of a few dozen at most.
                 let potency = self.potency(rules, held, rule) as f32;
                 Some((held.key, RemoteEffect::of(held.stacks, potency)))
@@ -2132,17 +2192,20 @@ impl SimWorld {
         })
     }
 
-    /// Gives each mob the status effects this sim holds on it, for its tick: its tree reads
+    /// the share the abilities of mob `mob`'s effects add to what a block of its hits costs
+    /// (`AI_StaminaDamage_Buff` 0.5): one sum with the player's own reductions
+    pub(super) fn mob_block_stamina_raise(&self, mob: u64) -> f64 {
+        self.mob_effects.get(&mob).map_or(0.0, |effects| {
+            effects.equipped_block_stamina(&self.content.status_effects)
+        })
+    }
+
+    /// Gives each mob whose effects changed those this sim holds on it, for its tick: its tree reads
     /// them (`SE_` keys, `StatusEffectDecorator` conditions) and its control holds it
     /// ([`crate::mob_ai::TreeMind::step`]).
     pub(super) fn share_mob_effects(&mut self) {
-        let rules = &self.content.status_effects;
-        let held = self
-            .mob_effects
-            .iter()
-            .map(|(mob, effects)| (*mob, effects.held_view(rules)))
-            .collect();
-        self.mobs.set_held_effects(held);
+        let changed = self.mob_effects.take_changed(&self.content.status_effects);
+        self.mobs.set_held_effects(changed);
     }
 
     /// Puts the status effects the mobs' trees and engine actions put on them (fire resist,
@@ -2359,28 +2422,25 @@ impl SimWorld {
     /// lands as hits of the player that applied it, who gets a 2071 with the status-effect flag;
     /// a heal heals the mob.
     fn tick_mob_effects(&mut self, now_ms: u64) {
+        self.run_mob_events(now_ms);
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
+        for mob in self.mobs.take_ended() {
+            self.mob_effects.touch(mob);
+        }
         let mobs = &self.mobs;
-        self.mob_effects.retain(|mob, effects| {
-            let alive = mobs.get(*mob).is_some_and(|mob| !mob.health.is_dead());
-            alive && !effects.held.is_empty()
+        let mut due: Vec<(u64, VitalsTick)> = Vec::new();
+        self.mob_effects.step_due(rules, server_ms, |mob, effects| {
+            let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
+                return Stepped::Gone;
+            };
+            let (ticks, stepped) = effects.step(rules, server_ms, alive.health.max().into());
+            due.extend(ticks.into_iter().map(|tick| (mob, tick)));
+            stepped
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
-        let mut due: Vec<(u64, VitalsTick)> = Vec::new();
-        for (mob, effects) in &mut self.mob_effects {
-            // Mobs run no passives of the player tables (the AI tables are not built).
-            effects.take_applied();
-            let max_health = self
-                .mobs
-                .get(*mob)
-                .map_or(0.0, |mob| f64::from(mob.health.max()));
-            for tick in effects.tick(rules, server_ms, max_health) {
-                due.push((*mob, tick));
-            }
-        }
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
         }
@@ -3927,6 +3987,51 @@ mod tests {
             Some(Some(KeyedList::full(3, Vec::new()))),
             "the buff ended: an empty map"
         );
+    }
+
+    /// Retail captures, build 25810808: a mob's card shows the effects whose row has something for
+    /// other players, the lightweight `Dungeon_SunTurretAlert` too, and never
+    /// `AI_Elite_Unbreakable_Grit_Buff`. A player's effects keep the lightweight rule.
+    #[test]
+    fn a_mob_shows_the_effects_with_a_look_and_a_player_the_heavy_ones() {
+        const GRIT: &str = "AI_Elite_Unbreakable_Grit_Buff";
+        const DAMAGE: &str = "AI_Damage_Buff";
+        const ALERT: &str = "Dungeon_SunTurretAlert";
+        let endless = |id: &str, shown_to_others, lightweight| EffectSourceRow {
+            base_duration_s: Some(-1.0),
+            shown_to_others,
+            lightweight,
+            ..row(id)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                endless(GRIT, false, false),
+                endless(DAMAGE, true, false),
+                endless(ALERT, true, true),
+            ],
+            damage_types: Vec::new(),
+            hit_effects: Vec::new(),
+        });
+        let mut held = StatusEffects::default();
+        for id in [GRIT, DAMAGE, ALERT] {
+            assert!(held.add(&rules, crc(&rules, id), Application::plain(MOB), START_MS));
+        }
+        let keys = |ids: &[&str]| {
+            let mut keys: Vec<u16> = ids
+                .iter()
+                .map(|id| rules.by_id(id).expect("rule").key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let shown = |entries: Vec<(u16, RemoteEffect)>| -> Vec<u16> {
+            entries.into_iter().map(|(key, _)| key).collect()
+        };
+        assert_eq!(
+            shown(held.mob_remote_entries(&rules)),
+            keys(&[DAMAGE, ALERT])
+        );
+        assert_eq!(shown(held.remote_entries(&rules)), keys(&[GRIT, DAMAGE]));
     }
 
     #[test]
