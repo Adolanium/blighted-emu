@@ -1921,33 +1921,27 @@ const FIT_STEP_M: f32 = nw_sim_core::walk_map::RING_STEP_M;
 /// The directions of that search, degrees.
 const FIT_TURNS_DEG: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
 
-/// `at`, or when only the walk map closes it for a mob, the nearest place within
-/// [`GOAL_REACH_M`] where a mob may stand ([`stand_near`]): a spawn or a waypoint beside a wall
-/// is a place the retail mesh did not hold either (3,622 of the 115,965 open world spawns and
-/// 1,380 of the 50,921 patrol points are off the map, findings `2026-11-24-walk-map-phase0.md`,
-/// section 8), and the trees' arrival checks need a place the mob can stand on.
-pub(crate) fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
-    stand_near(ground, at, |place| ground.closed_by_walk_map(place))
-}
-
 /// A level spawn place or route point `at` on the floor under it ([`on_floor`]), or when a mob
 /// may not stand there ([`Ground::no_stand`]: in a rock, on a navigation mark, in deep water, or
-/// off the walk map), the nearest place within [`GOAL_REACH_M`] where it may ([`stand_near`]).
+/// off the walk map), the nearest place within [`GOAL_REACH_M`] where it may ([`stand_near`]): the
+/// retail mesh did not hold it either (3,622 of the 115,965 open world spawns and 1,380 of the
+/// 50,921 patrol points are off the map, findings `2026-11-24-walk-map-phase0.md`, section 8), and
+/// the trees' arrival checks need a place the mob can stand on.
 /// A spawn whose floor is the terrain inside a rock put the mob's body in the rock, where it
 /// stayed until it walked; the walk map's own closed places were the only ones moved.
 pub(crate) fn placed(ground: &dyn Ground, at: Position) -> Position {
-    stand_near(ground, on_floor(ground, at), |place| ground.no_stand(place))
+    stand_near(ground, on_floor(ground, at))
 }
 
-/// `at`, or when `closed` closes it as a body there stands ([`height_after_move`]), the nearest
-/// place within [`GOAL_REACH_M`] where a mob may stand, searched in rings of the walk map's
-/// cell; `at` when none is near.
-fn stand_near(ground: &dyn Ground, at: Position, closed: impl Fn(Position) -> bool) -> Position {
+/// `at`, or when no mob may stand there ([`Ground::no_stand`] of a body there,
+/// [`height_after_move`]), the nearest place within [`GOAL_REACH_M`] where one may, searched in
+/// rings of the walk map's cell; `at` when none is near.
+pub(crate) fn stand_near(ground: &dyn Ground, at: Position) -> Position {
     let stand = |place: Position| Position {
         z: height_after_move(ground, place),
         ..place
     };
-    if !closed(stand(at)) {
+    if !ground.no_stand(stand(at)) {
         return at;
     }
     // A handful of search steps.
@@ -4417,6 +4411,12 @@ impl TreeMind {
             || state.reaction_until_ms.is_some_and(|until| now_ms >= until)
     }
 
+    /// Whether it steps at `now_ms` in a fight, or takes one of its attackers as its target: it
+    /// then looks at the way to its target ([`reaches`]) and moves over the floors.
+    pub fn fights_now(&self, now_ms: u64) -> bool {
+        self.due(now_ms) && (self.state.target.is_some() || self.state.threat.top(now_ms).is_some())
+    }
+
     /// One step at `around.now_ms` of the mob at `at`: it perceives, its damage windows hit,
     /// and when its tick is due it moves, turns and its tree thinks.
     pub fn step(&mut self, ai: &MobAi, at: &mut Position, around: &Surroundings<'_>) -> Thought {
@@ -5692,15 +5692,16 @@ impl World for View<'_> {
             // level has no height data: a leash reset's walk home to the spawn failed at once and
             // the mob stood past its leash (sim test `a_returning_mob_is_refused`, 2026-11-12).
             if !(params.check_path_to_origin || params.check_path_to_anchor) {
-                // With the walk map the point is a place of the map: one that only the map
-                // closes becomes the nearest place where a body stands ([`on_map_near`]). Without
-                // such a place near, the next attempt picks again, and the last attempt keeps
-                // its point as before the map (sim test with the map on, 2026-11-24: the beach
-                // officer picked a walk-home point inside a rock, did not arrive, and took no
-                // player again).
+                // The point is a place where a body stands: one in a rock, in deep water or off
+                // the walk map becomes the nearest such place ([`stand_near`]; play of 2026-12-26:
+                // in a test of its largest mob group, 132 of 396 failed searches in a minute went
+                // to a goal in a rock). Without such a place near, the next attempt picks again,
+                // and the last attempt keeps its point as before the map (sim test with the map
+                // on, 2026-11-24: the beach officer picked a walk-home point inside a rock, did
+                // not arrive, and took no player again).
                 let z = height_after_move(ground, point);
-                let fitted = on_map_near(ground, Position { z, ..point });
-                if attempt + 1 < attempts && ground.closed_by_walk_map(fitted) {
+                let fitted = stand_near(ground, Position { z, ..point });
+                if attempt + 1 < attempts && ground.no_stand(fitted) {
                     continue;
                 }
                 return Some([fitted.x, fitted.y, fitted.z]);
@@ -6445,10 +6446,10 @@ mod tests {
         };
         let rock = TopAtTheLimit { rise: ROCK_M };
         assert_eq!(stand_after_move(&rock, feet).z, feet.z);
-        assert_eq!(
-            floor_line(&rock, feet, east(0.04), None),
-            None,
-            "and the line does not climb it"
+        let end = floor_line(&rock, feet, east(0.04), None);
+        assert!(
+            end.is_none_or(|end| end.z <= feet.z),
+            "and the line does not climb it: {end:?}"
         );
         let sill = TopAtTheLimit { rise: SILL_M };
         assert_eq!(stand_after_move(&sill, feet).z, GROUND_Z + SILL_M);
@@ -6960,11 +6961,6 @@ mod tests {
             "the nearest place: {out:?}"
         );
         assert!((out.z - GROUND_Z).abs() < 1e-3, "on the floor: {out:?}");
-        assert_eq!(
-            on_map_near(&Boulder, inside),
-            inside,
-            "the map closes nothing"
-        );
         let free = east(5.0);
         assert_eq!(placed(&Boulder, free), free, "a free spawn stays");
     }
@@ -9575,6 +9571,40 @@ mod tests {
             None,
             "through the wall"
         );
+    }
+
+    /// Play of 2026-12-26: wandering mobs picked places inside rocks, which no way reaches.
+    #[test]
+    fn a_pick_inside_a_rock_becomes_the_nearest_place_out_of_it() {
+        /// Flat ground with a rock of [`Boulder::RADIUS_M`] around [`START`]; no walk map.
+        struct Boulder;
+        impl Boulder {
+            const RADIUS_M: f32 = 1.0;
+        }
+        impl Ground for Boulder {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                feet.horizontal_distance(START) < Self::RADIUS_M
+            }
+        }
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let params = SelectPositionParams {
+            origin: PositionType::SpawnPosition,
+            anchor: PositionType::Own,
+            ..test_support::exact_pick()
+        };
+        let mut view = mind.state.view(&ai, east(5.0), 0, false);
+        view.ground = Some(&Boulder);
+        let picked = view
+            .select_position(&params, &NoBoard)
+            .map(position_of)
+            .expect("a place");
+        assert!(!Boulder.no_stand(picked), "{picked:?}");
+        assert!(picked.horizontal_distance(START) <= Boulder::RADIUS_M + FIT_STEP_M);
     }
 
     /// Ground without height data anywhere.

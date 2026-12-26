@@ -2153,14 +2153,27 @@ impl HitTraits {
     }
 }
 
+/// What the rows say of one `AbilityID`. A hit asks for all of this for each ability that a
+/// player holds: with the ids themselves, a player of 252 abilities paid 0.75 ms for a hit.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct NumberedId {
+    /// The index of its ability; `None` for an id that rows only require.
+    ability: Option<usize>,
+    /// The numbers of the ids its ability requires ([`PassiveAbility::requires`]).
+    requires: Vec<usize>,
+    /// The numbers of its helper abilities ([`PassiveAbility::helps`]).
+    helpers: Vec<usize>,
+}
+
 /// Every passive ability that combat events fire, and the traits of every damage row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PassiveAbilities {
     abilities: Vec<PassiveAbility>,
-    /// The abilities of each lowercase `AbilityID`, by index.
-    by_id: HashMap<String, usize>,
-    /// The helper abilities of each lowercase `AbilityID`, by index.
-    helpers: HashMap<String, Vec<usize>>,
+    /// The number of each `AbilityID` that a row has or requires, as the rows write it and in
+    /// lowercase: its place in the order of the lowercase ids.
+    numbers: HashMap<String, usize>,
+    /// The abilities of each number.
+    numbered: Vec<NumberedId>,
     /// The traits of each damage row.
     hits: HashMap<RowKey, HitTraits>,
     /// The crowd volumes of each lowercase `AbilityID`.
@@ -2218,20 +2231,35 @@ impl PassiveAbilities {
         rows: impl IntoIterator<Item = &'a AbilityData>,
         hits: impl IntoIterator<Item = (&'a str, &'a str, HitTraits)>,
     ) -> Self {
-        let mut abilities = Vec::new();
-        let mut by_id = HashMap::new();
-        let mut helpers: HashMap<String, Vec<usize>> = HashMap::new();
-        for ability in rows.into_iter().filter_map(PassiveAbility::of_row) {
-            by_id
-                .entry(ability.id.to_lowercase())
-                .or_insert(abilities.len());
-            if let Some(helped) = &ability.helps {
-                helpers
-                    .entry(helped.to_lowercase())
-                    .or_default()
-                    .push(abilities.len());
+        let abilities: Vec<PassiveAbility> = rows
+            .into_iter()
+            .filter_map(PassiveAbility::of_row)
+            .collect();
+        let ids: BTreeSet<&String> = abilities
+            .iter()
+            .flat_map(|ability| ability.requires.iter().chain([&ability.id]))
+            .collect();
+        let lowercase: BTreeSet<String> = ids.iter().map(|id| id.to_lowercase()).collect();
+        let mut numbered = vec![NumberedId::default(); lowercase.len()];
+        let mut numbers: HashMap<String, usize> = lowercase
+            .into_iter()
+            .enumerate()
+            .map(|(number, id)| (id, number))
+            .collect();
+        for id in ids {
+            let number = numbers[&id.to_lowercase()];
+            numbers.insert(id.clone(), number);
+        }
+        for (index, ability) in abilities.iter().enumerate() {
+            let number = numbers[&ability.id];
+            // The first row of an id counts.
+            if numbered[number].ability.is_none() {
+                numbered[number].ability = Some(index);
+                numbered[number].requires = ability.requires.iter().map(|id| numbers[id]).collect();
             }
-            abilities.push(ability);
+            if let Some(helped) = &ability.helps {
+                numbered[numbers[helped]].helpers.push(number);
+            }
         }
         let hits = hits
             .into_iter()
@@ -2239,8 +2267,8 @@ impl PassiveAbilities {
             .collect();
         Self {
             abilities,
-            by_id,
-            helpers,
+            numbers,
+            numbered,
             hits,
             crowds: HashMap::new(),
         }
@@ -2259,9 +2287,35 @@ impl PassiveAbilities {
 
     /// The ability of id `id` (case does not matter).
     pub fn get(&self, id: &str) -> Option<&PassiveAbility> {
-        self.by_id
-            .get(&id.to_lowercase())
-            .and_then(|index| self.abilities.get(*index))
+        self.numbered_ability(self.number(id)?)
+    }
+
+    /// The number of `AbilityID` `id` (case does not matter): its place in the order of the
+    /// lowercase ids. `None` for an id that no row has or requires.
+    pub fn number(&self, id: &str) -> Option<usize> {
+        self.numbers
+            .get(id)
+            .or_else(|| self.numbers.get(&id.to_lowercase()))
+            .copied()
+    }
+
+    /// The ability of number `number` ([`Self::number`]).
+    pub fn numbered_ability(&self, number: usize) -> Option<&PassiveAbility> {
+        self.abilities.get(self.numbered.get(number)?.ability?)
+    }
+
+    /// The numbers of the abilities that ability `number` requires.
+    pub fn required_numbers(&self, number: usize) -> &[usize] {
+        self.numbered
+            .get(number)
+            .map_or(&[], |id| id.requires.as_slice())
+    }
+
+    /// The numbers of the helper abilities of ability `number`.
+    pub fn helper_numbers(&self, number: usize) -> &[usize] {
+        self.numbered
+            .get(number)
+            .map_or(&[], |id| id.helpers.as_slice())
     }
 
     /// The abilities a holder has with no point spent ([`PassiveAbility::held_by_default`]).
@@ -2273,11 +2327,10 @@ impl PassiveAbilities {
 
     /// The helper abilities of ability `id` (case does not matter).
     pub fn helpers_of(&self, id: &str) -> impl Iterator<Item = &PassiveAbility> {
-        self.helpers
-            .get(&id.to_lowercase())
+        self.number(id)
             .into_iter()
-            .flatten()
-            .filter_map(|index| self.abilities.get(*index))
+            .flat_map(|number| self.helper_numbers(number))
+            .filter_map(|number| self.numbered_ability(*number))
     }
 
     /// The script conditions that the abilities `held` (ids) and their helpers name.
@@ -2312,6 +2365,34 @@ mod tests {
 
     fn row(fields: serde_json::Value) -> AbilityData {
         serde_json::from_value(fields).expect("row")
+    }
+
+    #[test]
+    fn an_id_has_its_number_in_every_spelling_in_the_order_of_the_lowercase_ids() {
+        let of = |id: &str, required: Option<&str>, share: f64| {
+            row(serde_json::json!({
+                "ability_id": id, "on_hit": true, "base_damage": share,
+                "required_equipped_ability_id": required,
+            }))
+        };
+        let rows = [
+            of("b_helper", Some("C_Helped"), 0.1),
+            of("a_first", None, 0.2),
+            of("A_FIRST", None, 0.3),
+            of("d_helper", Some("c_helped"), 0.4),
+        ];
+        let book = PassiveAbilities::build(&rows, []);
+        let numbers = ["A_first", "B_HELPER", "c_helped", "D_helper"].map(|id| book.number(id));
+        assert_eq!(numbers, [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(book.number("no_row"), None);
+        assert_eq!(
+            book.get("A_FIRST"),
+            PassiveAbility::of_row(&rows[1]).as_ref(),
+            "the first row of an id"
+        );
+        assert_eq!(book.numbered_ability(2), None, "an id that rows only name");
+        assert_eq!(book.helper_numbers(2), [1, 3]);
+        assert_eq!(book.required_numbers(1), [2]);
     }
 
     #[test]

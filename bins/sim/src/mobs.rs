@@ -106,6 +106,21 @@ const FIRST_MOB_OFFSET: u64 = 1;
 /// awake mobs ran on one thread at 512, with a mob tick of 33 to 100 ms).
 pub const MIN_MOBS_PER_THREAD: usize = 128;
 
+/// The parts that the steps of `minds` minds are cut into on `threads` threads: a part for each
+/// of the `fighting` minds that step now ([`TreeMind::fights_now`]), for the idle threads to
+/// share. The first look at the way to a target checks up to 13 floor lines of up to 90 m. Play
+/// of 2026-12-26: one shot hurt 34 mobs, and their looks, 1 to 8 ms each, ran on one thread in a
+/// tick of 90 ms.
+fn think_parts(minds: usize, fighting: usize, threads: usize) -> usize {
+    if threads <= 1 {
+        return 1;
+    }
+    threads
+        .min(minds / MIN_MOBS_PER_THREAD)
+        .max(fighting)
+        .max(1)
+}
+
 /// How long the grid of the awake mobs for the group aggro serves before it is made again (our
 /// engineering limit), and how far a mob may have moved since (a run of 7 m/s for a second,
 /// with room).
@@ -2531,9 +2546,13 @@ impl Mobs {
                 held: &self.held,
                 paths: self.paths.as_ref(),
             };
-            let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
+            let fighting = trees
+                .iter()
+                .filter(|(_, mob)| mob.tree().is_some_and(|mind| mind.fights_now(now_ms)))
+                .count();
+            let parts = think_parts(trees.len(), fighting, threads);
             clock.mob(MobPart::Select);
-            crate::tick_pool::map_parts(&mut trees, threads, JoinSite::Think, |part| {
+            crate::tick_pool::map_parts(&mut trees, parts, JoinSite::Think, |part| {
                 part.iter_mut()
                     .map(|(index, mob)| view.think(*index, mob))
                     .collect::<Vec<Step>>()
@@ -4361,6 +4380,52 @@ mod tests {
         let one = positions(1);
         assert!(one.1 > 0, "the mobs near the player fought");
         assert_eq!(positions(THREADS), one);
+    }
+
+    #[test]
+    fn each_mob_that_fights_is_work_for_another_thread() {
+        const THREADS: usize = 8;
+        const HURT: usize = 34;
+        assert_eq!(think_parts(60, HURT, THREADS), HURT);
+        assert_eq!(think_parts(60, 0, THREADS), 1, "quiet mobs");
+        assert_eq!(think_parts(60, HURT, 1), 1, "one thread");
+        assert_eq!(think_parts(4 * MIN_MOBS_PER_THREAD, 1, THREADS), 4);
+    }
+
+    #[test]
+    fn mobs_hurt_by_one_shot_act_the_same_on_threads() {
+        const MOBS: u32 = 34;
+        const SPACING_M: f32 = 2.0;
+        let spawns: Vec<VitalsSpawn> = (0..MOBS)
+            .map(|index| spawn_at(SPAWN_X + index as f32 * SPACING_M, TEST_MOB, TEST_LEVEL))
+            .collect();
+        let player = player_at(SPAWN_X + 30.0);
+        let after = |threads: usize| {
+            let mut mobs = mobs(spawns.clone());
+            mobs.set_cells(every);
+            mobs.tick(&[player], 0, &Flat, threads);
+            for index in 0..MOBS {
+                assert!(mobs.hurt(mob_entity(index), PLAYER, player.position, 1, 0));
+            }
+            let mut hits = 0;
+            for now in (TICK_MS..2_000).step_by(TICK_MS as usize) {
+                hits += mobs.tick(&[player], now, &Flat, threads).len();
+            }
+            let minds: Vec<(Option<u64>, u32, u32)> = (0..MOBS)
+                .map(|index| {
+                    let at = at(&mobs, index);
+                    (
+                        mobs.target(mob_entity(index)),
+                        at.x.to_bits(),
+                        at.y.to_bits(),
+                    )
+                })
+                .collect();
+            (minds, hits)
+        };
+        let one = after(1);
+        assert!(one.0.iter().all(|(target, ..)| *target == Some(PLAYER)));
+        assert_eq!(after(8), one);
     }
 
     #[test]
@@ -9248,7 +9313,7 @@ mod retail_tests {
     /// every point instead of 184).
     ///
     /// A point counts as reached at the point or where the mob goes for it: the place of the map
-    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
+    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::stand_near`]).
     /// Observed 2026-12-07: with the kinds' wider bodies ([`nw_content::measured::MOB_BODY_RADII`]), a ghost's point
     /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
@@ -9350,7 +9415,7 @@ mod retail_tests {
                         y: point[1],
                         z: point[2],
                     };
-                    [point, crate::mob_ai::on_map_near(&sized, point)]
+                    [point, crate::mob_ai::stand_near(&sized, point)]
                 })
                 .collect();
                 entities.push((index, entity, points));
