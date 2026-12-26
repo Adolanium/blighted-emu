@@ -974,6 +974,9 @@ pub struct PassiveAbility {
     pub effects: Vec<Effect>,
     /// The time between two firings (`ActivationCooldown`).
     pub cooldown_ms: u64,
+    /// `Duration`: for a row of an `AfterSequence`, how long after the start of that play it can
+    /// fire.
+    pub duration_ms: u64,
     /// Its holder has it with its weapon in the hand and no point spent (`UnlockDefault` and
     /// `EquipWhenUnsheathed`: the daggers' `Core_Dagger_Combo`).
     pub held_by_default: bool,
@@ -1090,6 +1093,7 @@ impl PassiveAbility {
             triggers,
             effects,
             cooldown_ms: seconds_cell_ms(row.activation_cooldown),
+            duration_ms: seconds_cell_ms(row.duration),
             held_by_default: row.unlock_default == Some(true)
                 && row.equip_when_unsheathed == Some(true),
             stack_max: if stackable {
@@ -1197,13 +1201,14 @@ impl PassiveAbility {
     }
 
     /// Whether the start of a play of the fragment `fragment` (CRC-32 of the lowercase name)
-    /// ends the count of its hits. Observed (`FUN_1467a6c50`): one of `InSequence` does, and one
-    /// that is not of `AfterSequence`. Inferred: any does for a row that tracks the hits of an
-    /// attack and names no sequence (`Ability_Spear_CDROnLight`: "max 1 reduction per attack"),
-    /// but not for one whose count only the script reads, which ends it itself.
+    /// ends the count of its hits. Observed (`FUN_1467a6c50`) for a row that names sequences: one
+    /// of `InSequence` does, and one that is not of `AfterSequence`. Observed (30 retail
+    /// recordings): any does for a row that tracks the hits of an attack and names no sequence
+    /// (`Ability_Spear_CDROnLight` in 115 of 116), but not for one whose count only the script
+    /// reads, which ends it itself. A row of one ability's hits (`Rapier_Slash_Mod2`) keeps its
+    /// count to the next attack there; no hit counts for it until then.
     pub fn ends_count(&self, fragment: u32) -> bool {
         match &self.count_ends {
-            CountEnds::At(fragments) => fragments.contains(&fragment),
             CountEnds::OtherThan(fragments) => !fragments.contains(&fragment),
             CountEnds::Any => !self.effects.is_empty(),
             CountEnds::Never => false,
@@ -1327,8 +1332,6 @@ impl CrowdVolume {
 /// The plays whose start ends the count of a row's hits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CountEnds {
-    /// One of these.
-    At(Vec<u32>),
     /// Any but these.
     OtherThan(Vec<u32>),
     /// Any.
@@ -1341,10 +1344,13 @@ impl CountEnds {
     fn of(row: &AbilityData) -> Self {
         let within = crcs_of(row.in_sequence.as_deref());
         let after = crcs_of(row.after_sequence.as_deref());
-        if !within.is_empty() && nonzero(row.in_sequence_time).is_some() {
-            Self::At(within)
-        } else if !after.is_empty() {
-            Self::OtherThan(after)
+        if !after.is_empty() || !within.is_empty() && nonzero(row.in_sequence_time).is_some() {
+            Self::OtherThan(
+                after
+                    .into_iter()
+                    .filter(|fragment| !within.contains(fragment))
+                    .collect(),
+            )
         } else if row.track_hit_count == Some(true) {
             Self::Any
         } else {
@@ -2310,6 +2316,43 @@ mod tests {
         );
     }
 
+    /// Rows of build 25810808: a play of its `AfterSequence` keeps a count, the start of any other
+    /// ends it, and that of its own `InSequence` too (`FUN_1467a6c50`).
+    #[test]
+    fn the_start_of_a_play_ends_the_count_of_a_row() {
+        const SLASH: &str = "Ability_Rapier_Slash";
+        const PATH: &str = "Ability_WarHammer_PathOfDestiny";
+        const LIGHT: &str = "Attack_Primary";
+        let tracks = |fields: serde_json::Value| {
+            let mut cells = serde_json::json!({
+                "ability_id": "Counts",
+                "on_hit": true,
+                "track_hit_count": true,
+                "base_damage": 0.1
+            });
+            let columns = cells.as_object_mut().expect("columns");
+            columns.extend(fields.as_object().expect("fields").clone());
+            PassiveAbility::of_row(&row(cells)).expect("a passive")
+        };
+        for (ability, ending, keeping) in [
+            (
+                tracks(serde_json::json!({"after_sequence": SLASH})),
+                vec![LIGHT, PATH],
+                vec![SLASH],
+            ),
+            (
+                tracks(serde_json::json!({"in_sequence": PATH, "in_sequence_time": 0.1})),
+                vec![PATH, LIGHT],
+                vec![],
+            ),
+            (tracks(serde_json::json!({})), vec![LIGHT, SLASH], vec![]),
+        ] {
+            let ends = |fragment: &&str| ability.ends_count(lowercase_crc32(fragment));
+            assert!(ending.iter().all(ends), "{:?}", ability.count_ends);
+            assert!(!keeping.iter().any(ends), "{:?}", ability.count_ends);
+        }
+    }
+
     /// Rows of build 25810808 (`javelindata_ability_ai`): the six of the elite buffs run on their
     /// event. Every other row with such an event stays out, as before they were read.
     #[test]
@@ -2924,10 +2967,12 @@ mod tests {
             "ability_id": "Global_Common_CDRonDodge",
             "after_action": "Dodge",
             "after_sequence": "Dodge_Roll,Dodge_Roll_Fast,Dodge_Roll_Slow",
+            "duration": 2.0,
             "stamina": 5
         })))
         .expect("passive");
         assert_eq!(dodges.triggers, [Trigger::AfterSequence]);
+        assert_eq!(dodges.duration_ms, 2_000);
         assert_eq!(
             dodges.conditions,
             [Condition::PlayEnded(

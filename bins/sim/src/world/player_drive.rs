@@ -22,7 +22,7 @@ use nw_messages::mount::MountClientMsg;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
     BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, FacetHeader,
-    InputDevice, MOUNT_FACET, MemberState,
+    InputDevice, MOUNT_FACET, MemberState, ReplicatedList,
 };
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
@@ -926,6 +926,109 @@ fn an_own_group_goes_in_component_order() {
         "the state goes with it"
     );
     assert_no_error(&drive.errors);
+}
+
+/// A weapon with the active point `id` on its tree, and that point.
+fn weapon_with(id: &str) -> (&'static str, &'static PointRule) {
+    installed()
+        .weapons
+        .iter()
+        .find_map(|(item, _)| {
+            let point = ability_points(item)
+                .into_iter()
+                .find(|point| point.id.eq_ignore_ascii_case(id))?;
+            Some((item.as_str(), point))
+        })
+        .expect("a weapon with the ability")
+}
+
+/// The point `id` of any tree.
+fn point(id: &str) -> &'static PointRule {
+    installed()
+        .content
+        .progression
+        .points
+        .points()
+        .find(|point| point.id.eq_ignore_ascii_case(id))
+        .expect("a point")
+}
+
+/// Whether `member` is an action list, and if it is, whether it has the ability `ability`.
+fn lists(member: &BundleMember, ability: u32) -> Option<bool> {
+    match &member.state {
+        MemberState::Abilities(state) => state
+            .action_abilities
+            .as_ref()
+            .and_then(ReplicatedList::full)
+            .map(|list| list.elements.contains(&ability)),
+        _ => None,
+    }
+}
+
+/// The passive of the orb is under way from the start of the orb's play to the next attack
+/// without it: retail lists it at that start in 35 of 35 casts, and takes it off with the first
+/// shot of another play.
+#[test]
+fn the_orb_lists_its_passive_until_the_next_shot() {
+    let (staff, orb) = weapon_with("Ability_Lifestaff_OrbofProtection");
+    let shares = point("Upgrade_Lifestaff_OrbofProtection_ShareBuffs");
+    let mut drive = Drive::new(&[staff], true);
+    drive.learns(&[orb, shares]);
+    drive.tap(ClientKey::Weapon1, REST);
+    let listed = |drive: &mut Drive, key| {
+        drive.own_groups.clear();
+        drive.tap(key, REST);
+        let groups = std::mem::take(&mut drive.own_groups);
+        groups
+            .iter()
+            .flatten()
+            .find_map(|member| lists(member, shares.crc))
+    };
+    assert_eq!(listed(&mut drive, ClientKey::Ability1), Some(true));
+    assert_eq!(listed(&mut drive, ClientKey::Attack), Some(false));
+    assert_no_error(&drive.errors);
+}
+
+/// The attack of an ability takes the passives whose cooldown is over off the action list, in the
+/// group of its own cooldown. In retail the first group of a flail cooldown has the list at each
+/// of 50 starts that change it and at none of 18 that do not.
+#[test]
+fn a_flail_blast_sends_its_cooldown_with_the_changed_list() {
+    let (flail, blast) = weapon_with("Ability_Flail_Blast");
+    let cooled = point("Passive_Flail_Eldritch_Passive4");
+    let cooldown_groups = |drive: &mut Drive| -> Vec<Option<bool>> {
+        drive.own_groups.clear();
+        drive.tap(ClientKey::Ability1, REST);
+        drive
+            .own_groups
+            .iter()
+            .filter(|group| {
+                group
+                    .iter()
+                    .any(|member| member.component == COOLDOWNS_COMPONENT)
+            })
+            .map(|group| group.iter().find_map(|member| lists(member, cooled.crc)))
+            .collect()
+    };
+    let blast_after = |fired: bool| {
+        let mut drive = Drive::new(&[flail], true);
+        drive.learns(&[blast, cooled]);
+        drive.tap(ClientKey::Weapon1, REST);
+        if fired {
+            let content = Arc::clone(&drive.world.content);
+            let ability = content
+                .passive_abilities
+                .get(&cooled.id)
+                .expect("the passive");
+            drive.player_mut().action_list.fired(ability, 0);
+        }
+        drive.hold(&[], TAP);
+        let groups = cooldown_groups(&mut drive);
+        assert_no_error(&drive.errors);
+        groups.first().copied().expect("the cooldown")
+    };
+    assert_eq!(blast_after(true), Some(false));
+    assert_eq!(blast_after(false), None);
 }
 
 /// A dodge breaks out of a stagger from the second one in a row on, and only while it plays

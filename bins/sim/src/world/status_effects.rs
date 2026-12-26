@@ -793,7 +793,9 @@ impl StatusEffects {
             (true, false) => {
                 self.add(rules, rule.crc, Application::plain(holder), now_ms);
             }
-            (false, true) => self.remove(rule.crc),
+            (false, true) => {
+                self.remove(rule.crc);
+            }
             _ => {}
         }
     }
@@ -909,10 +911,12 @@ impl StatusEffects {
         }
     }
 
-    pub(super) fn remove(&mut self, crc: u32) {
+    pub(super) fn remove(&mut self, crc: u32) -> bool {
         let before = self.held.len();
         self.held.retain(|held| held.crc != crc);
-        self.changed |= self.held.len() != before;
+        let removed = self.held.len() != before;
+        self.changed |= removed;
+        removed
     }
 
     /// Takes the first `count` of its effects of `category` off at `now_ms` for the holder `giver`
@@ -1015,15 +1019,15 @@ impl StatusEffects {
 
     /// Takes the effects it holds that `matched` names off at `now_ms`, the oldest first: at most
     /// `effects` of them and `stacks` stacks of each (`None`: all), for `by`, whose debuffs
-    /// removed count ([`Self::take_debuffs_removed`]). Gives back the damage a holder of
-    /// `max_health` still had to take from what went.
+    /// removed count ([`Self::take_debuffs_removed`]). Gives back how many effects it took from
+    /// and the damage a holder of `max_health` still had to take from what went.
     pub(super) fn cleanse(
         &mut self,
         rules: &StatusEffectRules,
         (matched, by): (&EffectMatch, u64),
         (effects, stacks): (Option<u32>, Option<u32>),
         (now_ms, max_health): (u64, f64),
-    ) -> Vec<VitalsTick> {
+    ) -> (usize, Vec<VitalsTick>) {
         let named: Vec<u32> = self
             .held
             .iter()
@@ -1031,6 +1035,7 @@ impl StatusEffects {
             .map(|held| held.crc)
             .take(effects.map_or(usize::MAX, |most| most as usize))
             .collect();
+        let taken_from = named.len();
         let mut left = Vec::new();
         for crc in named {
             let (Some(index), Some(rule)) = (self.index(crc), rules.get(crc)) else {
@@ -1068,7 +1073,7 @@ impl StatusEffects {
                 }
             }
         }
-        left
+        (taken_from, left)
     }
 
     /// The health one change of `held` (of `rule`) gives a holder of `max_health`, before the
@@ -2716,12 +2721,13 @@ mod tests {
         let ticks = held.tick(&rules, AFTER_THREE_TICKS_MS, MAX_HEALTH);
         assert_eq!(ticks.len(), 3);
         let every = EffectMatch::Ids(vec![BLEED.to_lowercase()]);
-        let left = held.cleanse(
+        let (taken_from, left) = held.cleanse(
             &rules,
             (&every, PLAYER),
             (None, None),
             (AFTER_THREE_TICKS_MS, MAX_HEALTH),
         );
+        assert_eq!(taken_from, 1);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].source, MOB);
         assert!((left[0].health + 3.0 * (0.015 * MAX_HEALTH + 0.05 * HIT)).abs() < 1e-6);

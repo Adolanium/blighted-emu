@@ -50,9 +50,11 @@ const ABILITY_HITS_IN_A_ROW: (i64, u64) = (0x1b0, 0x1_4682_5da0);
 /// The player starts or leaves the action of a name CRC (the ctx's entry `0xfa0`,
 /// `FUN_1448ab7c0`): for each ability that names it in its list at the row's `+0x3e8`, the
 /// handler keeps the time the seconds at `+0x408` are over while a layer plays the action, and
-/// drops it when none does. The action goes on (`0xfa8`, `FUN_1448909f0`, each record): each such
-/// ability whose time came activates, once. The columns are `InSequence` and `InSequenceTime`
-/// (Inferred from the seconds and the columns' order).
+/// drops it when none does. The script calls it for a dodge, a block and an aim only; retail lists
+/// the abilities at the start of every such play, so the world goes by the starts of the layers.
+/// The action goes on (`0xfa8`, `FUN_1448909f0`, each record): each such ability whose time came
+/// activates, once. The columns are `InSequence` and `InSequenceTime` (Inferred from the seconds
+/// and the columns' order).
 const ABILITY_ACTION_CHANGES: (i64, u64) = (0x110, 0x1_4693_5600);
 const ABILITY_ACTION_GOES_ON: (i64, u64) = (0x138, 0x1_4688_0e60);
 /// The action of a name CRC is done (the ctx's entry `0xfb0`, `FUN_14488bb10`): `FUN_1467664f0`
@@ -394,17 +396,15 @@ pub(super) fn answer(
         AIM_MARK | WEAPON_GLOW | WEAPON_GLOWS => {
             return Some(Ok(Returned::integer(Value::Bits(0))));
         }
+        _ if method == ABILITY_ACTION_CHANGES.1 => {
+            return Some(Ok(Returned::integer(Value::Bits(0))));
+        }
         STORAGE_IS_OPEN => return Some(storage_is_open(machine, arguments)),
-        _ if method == ABILITY_ACTION_CHANGES.1 || method == ABILITY_ACTION_GOES_ON.1 => {
-            let action = if method == ABILITY_ACTION_CHANGES.1 {
-                StepAction::ActionChanges
-            } else {
-                StepAction::ActionGoesOn
-            };
+        _ if method == ABILITY_ACTION_GOES_ON.1 => {
             let name = arguments.integers[ASKED].bits();
             return Some(name.map(|name| {
                 let name = (name & u128::from(u32::MAX)) as u32;
-                tell(machine, action(name))
+                tell(machine, StepAction::ActionGoesOn(name))
             }));
         }
         _ if method == ABILITY_AFTER_ACTION.1 => {

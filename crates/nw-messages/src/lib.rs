@@ -113,7 +113,8 @@ pub mod wire;
 
 pub use abilities::{
     ABILITY_COMPONENT, ABILITY_HOLD_KEYS, ABILITY_KEYS, ABILITY_TYPE_INDEX, AbilityState,
-    MAX_MAPPED_SLOTS, MappedSlot, MappedTable, MasteryTreeRespecResponseMsg, PersistentAbilities,
+    MAX_MAPPED_SLOTS, MappedSlot, MappedTable, MasteryTreeRespecResponseMsg, PairVersions,
+    PersistentAbilities,
 };
 pub use achievements::{
     ACHIEVEMENT_COMPONENT, ACHIEVEMENT_TYPE_INDEX, AchievementBits, AchievementState, ByteChange,

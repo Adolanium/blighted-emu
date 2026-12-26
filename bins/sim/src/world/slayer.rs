@@ -53,7 +53,7 @@ const CLIENT_STATE_OFFSET: u64 = 1;
 /// The Slayer layers the script runner plays: the first slot's (0) and the upper slots' (1 to 3).
 const SCRIPT_LAYERS: usize = 4;
 /// The runner's layer of the first slot (children 13 to 15).
-const BODY_LAYER: usize = 0;
+pub(super) const BODY_LAYER: usize = 0;
 
 /// The wire states of the first slot that the remote view and the weapon accuracy read: the
 /// client's layer 0 states plus [`CLIENT_STATE_OFFSET`].

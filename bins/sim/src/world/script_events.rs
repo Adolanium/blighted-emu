@@ -58,6 +58,9 @@ pub(super) struct ScriptBatch {
     pub(super) layers: Vec<Layer>,
     /// The fragments its layers play after the record, by the CRC-32 of the lowercase name.
     pub(super) playing: Vec<u32>,
+    /// Those of them that start in the record, each with its layer; `None` when each layer goes on
+    /// as before it.
+    pub(super) started: Option<Vec<(u8, u32)>>,
     /// The events, in order.
     pub(super) events: Vec<StepEvent>,
 }
@@ -100,6 +103,11 @@ struct ScriptHit {
 pub(super) struct ScriptHitsMade(Vec<ScriptHit>);
 
 impl ScriptHitsMade {
+    /// Whether the hit `key` of the run `mark` is not made yet.
+    fn is_new(&self, (mark, key): (u32, u32)) -> bool {
+        !self.0.iter().any(|hit| (hit.mark, hit.key) == (mark, key))
+    }
+
     /// The hit `key` of the run `mark` at `to_ms` of its sequence, which counts from `from_ms`
     /// when it is new; `new_pulse` frees its targets. Gives the hit and the span to sweep.
     fn go_on(
@@ -237,6 +245,9 @@ impl SimWorld {
         let data = Arc::clone(&self.combat.data);
         let slayer = data.player_slayer();
         let mut results = Vec::new();
+        if let Some(started) = &batch.started {
+            self.plays_changed(entity, (&batch.playing, started), now_ms);
+        }
         for event in &batch.events {
             // The dead hit nothing.
             if self
@@ -278,6 +289,10 @@ impl SimWorld {
                     }
                     if *takes_durability {
                         self.wear_weapon(number);
+                    }
+                    if let Some(damage_row) = &row.damage_row {
+                        let start = (damage_row.as_str(), batch.playing.as_slice());
+                        self.action_attack_starts(entity, start, now_ms);
                     }
                     let action = batch
                         .layers
@@ -323,13 +338,6 @@ impl SimWorld {
                     match quick_slot {
                         Some(quick_slot) => self.drink(number, quick_slot, now_ms, self.server_ms),
                         None => tracing::warn!(player = number, "script item use without a slot"),
-                    }
-                }
-                StepAction::ActionChanges(fragment) => {
-                    if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                        let book = &self.content.passive_abilities;
-                        let change = (*fragment, batch.playing.as_slice());
-                        player.plays.changed(book, change, now_ms);
                     }
                 }
                 StepAction::ActionGoesOn(_) => {
@@ -423,6 +431,14 @@ impl SimWorld {
         // ([`SimWorld::give_up_deaths_door`]).
         if damage.hits_self {
             return Vec::new();
+        }
+        let starts = new_pulse
+            || self
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.script.hits_made.is_new((mark, damage.key)));
+        if starts {
+            self.action_attack_starts(entity, (row, batch.playing.as_slice()), now_ms);
         }
         let frame_ms = nearest_ms(f64::from(batch.frame_s));
         let id = (damage.row, damage.key);
@@ -584,6 +600,8 @@ impl SimWorld {
             );
             return Vec::new();
         };
+        let damage_row = attack.damage_row.as_str();
+        self.action_attack_starts(entity, (damage_row, batch.playing.as_slice()), now_ms);
         let spread = self
             .held_weapon(entity)
             .is_some_and(|(weapon, _)| weapon.spread_shot);
@@ -767,6 +785,7 @@ mod tests {
                 frame_s: 0.0,
                 layers: Vec::new(),
                 playing: Vec::new(),
+                started: None,
                 events: vec![StepEvent { step: None, action }],
             };
             world.land_script_batch(&batch, NOW);
@@ -817,6 +836,7 @@ mod tests {
                     frame_s: 0.0,
                     layers: Vec::new(),
                     playing: Vec::new(),
+                    started: None,
                     events: vec![StepEvent { step: None, action }],
                 };
                 world.land_script_batch(&batch, now_ms);
