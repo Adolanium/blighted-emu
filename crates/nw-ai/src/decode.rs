@@ -320,6 +320,8 @@ pub struct TreeDecoder {
     name_index: HashMap<String, NameId>,
     keys: Vec<NameId>,
     key_index: HashMap<String, KeyId>,
+    /// The Mannequin tags by their lower-case name.
+    tag_index: HashMap<String, NameId>,
     nodes: Vec<Node>,
     /// Nodes by their postcard bytes (a node holds floats, so it has no `Hash`).
     node_index: HashMap<Vec<u8>, NodeId>,
@@ -377,6 +379,21 @@ impl TreeDecoder {
         let id = KeyId::try_from(self.keys.len()).unwrap_or(KeyId::MAX);
         self.keys.push(name);
         self.key_index.insert(lower, id);
+        id
+    }
+
+    /// The id of the Mannequin tag `text`, one id for every spelling (its first), added when new.
+    ///
+    /// The game's files spell a tag in two ways: the crypt keeper's slice says `cryptkeeper`,
+    /// its moves `Cryptkeeper`. Retail crypt keepers play these moves (Observed), so the client
+    /// compares tags without case (Inferred).
+    pub fn tag(&mut self, text: &str) -> NameId {
+        let lower = text.to_lowercase();
+        if let Some(id) = self.tag_index.get(&lower) {
+            return *id;
+        }
+        let id = self.intern(text);
+        self.tag_index.insert(lower, id);
         id
     }
 
@@ -574,6 +591,13 @@ impl TreeDecoder {
                 value: i64::MIN,
             }),
         }
+    }
+
+    /// The Mannequin tag of a tag node ([`Self::tag`]).
+    fn mannequin_tag(&mut self, fields: &mut Fields<'_>) -> Result<NameId, DecodeError> {
+        let id = self.text(fields, "Tag")?;
+        let spelling = self.name(id).to_owned();
+        Ok(self.tag(&spelling))
     }
 
     /// A text parameter: a text literal, a key, or a key with a text fall-back.
@@ -1249,12 +1273,12 @@ impl TreeDecoder {
             },
             Class::MannequinTagCondition => NodeKind::MannequinTag {
                 child: self.child(fields, expanded)?,
-                tag: self.text(fields, "Tag")?,
+                tag: self.mannequin_tag(fields)?,
                 invert: self.boolean(fields, "InvertCheck")?,
             },
             Class::SetMannequinTag => NodeKind::SetMannequinTag {
                 child: self.child(fields, expanded)?,
-                tag: self.text(fields, "Tag")?,
+                tag: self.mannequin_tag(fields)?,
             },
             Class::ActionTargetTrackerDecorator => {
                 let child = self.child(fields, expanded)?;
@@ -1834,6 +1858,26 @@ mod tests {
         };
         assert!(pick(false).is_unset());
         assert_eq!(pick(true), Param::literal(Value::Float(0.0)));
+    }
+
+    #[test]
+    fn every_spelling_of_a_tag_is_one_tag() {
+        const IN_SLICE: &str = "cryptkeeper";
+        const IN_MOVES: &str = "Cryptkeeper";
+        let mut decoder = TreeDecoder::default();
+        let tag = decoder.tag(IN_SLICE);
+        assert_eq!(decoder.tag(IN_MOVES), tag);
+        assert_ne!(decoder.tag("Undead"), tag);
+        let condition = field(
+            ELEMENT,
+            Class::MannequinTagCondition,
+            Vec::new(),
+            vec![text("Tag", IN_MOVES)],
+        );
+        let read = decoder
+            .mannequin_tag(&mut Fields::of(Class::MannequinTagCondition, &condition))
+            .expect("a tag");
+        assert_eq!(read, tag);
     }
 
     #[test]

@@ -3899,7 +3899,7 @@
               "proof": "tests"
             },
             {
-              "check": "Two remaining mob trees (`trial_quest_dracula_boss_lillith_base_overrides`, `undead_base_behavior_cryptkeeper`) and 21 encounter managers, hazards and relics have no stand-in tree yet.",
+              "check": "One remaining mob tree (`trial_quest_dracula_boss_lillith_base_overrides`) and 21 encounter managers, hazards and relics have no stand-in tree yet.",
               "proof": "none"
             },
             {
@@ -4160,6 +4160,10 @@
             },
             {
               "check": "An animal that flees does not stop at a player's body (2026-12-26, tests, not played). In retail most walks go on, and an elk ran straight through a player. Before, a bison that picked a place behind the player stood against them.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's tag counts in every spelling (2026-12-26, tests, not played). The crypt keeper's own files spell its tag in two ways, so it stood still in a fight; with the fix it attacks, as in 8 retail fights.",
               "proof": "tests"
             }
           ]

@@ -1417,7 +1417,7 @@ mod unit_tests {
             damage_table_id: None,
             weapon_item: None,
             ammo_item: None,
-            default_tags: tags.iter().map(|tag| decoder.intern(tag)).collect(),
+            default_tags: tags.iter().map(|tag| decoder.tag(tag)).collect(),
             nw_tags: Vec::new(),
             triggers: Vec::new(),
             initial_effects: Vec::new(),
@@ -1454,7 +1454,7 @@ mod unit_tests {
             motion_multiplier: Some(1.0),
             facing: None,
             variants: vec![FragmentVariant {
-                tags: tags.iter().map(|tag| decoder.intern(tag)).collect(),
+                tags: tags.iter().map(|tag| decoder.tag(tag)).collect(),
                 frag_tags: Vec::new(),
                 length: FragmentLength::Seconds(1.0),
                 root_motion: None,
