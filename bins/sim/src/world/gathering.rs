@@ -342,6 +342,10 @@ enum GatherRefusal {
     NoFfaFlag,
     /// The player does not hold the gatherable's `RequiredStatusEffect`.
     NoEffect,
+    /// The player has not read the lore pages that the chest's lock asks for.
+    NoLorePage,
+    /// The chest's lock is closed.
+    Locked,
 }
 
 /// A gather that runs.
@@ -807,6 +811,10 @@ impl SimWorld {
             Err(GatherRefusal::Opened)
         } else if !self.quest_opens(number, &request) {
             Err(GatherRefusal::NotOnQuest)
+        } else if object.is_some_and(|object| !self.lock_opens_for(entity, object)) {
+            Err(GatherRefusal::NoLorePage)
+        } else if node_at.is_some_and(|at| self.loot_locks.covers(at)) {
+            Err(GatherRefusal::Locked)
         } else if self.holds_tool(entity, &gatherable) {
             self.meets_gather_rule(entity, &gatherable, request.gatherable)
         } else {
@@ -1222,6 +1230,20 @@ impl SimWorld {
             .interact_tags
             .quest_gate(request.target_entity, request.gatherable);
         self.gate_opens(number, gate, request.gatherable)
+    }
+
+    /// Whether player `entity` has the achievements that lock `object` asks for; true for an
+    /// object that is no lock.
+    fn lock_opens_for(&self, entity: Entity, object: u64) -> bool {
+        self.loot_locks.required(object).is_none_or(|required| {
+            self.world.get::<Player>(entity).is_some_and(|player| {
+                crate::player_content::requirement_met(required, |achievement| {
+                    player
+                        .flow
+                        .has_achievement(&self.achievement_rules, achievement)
+                })
+            })
+        })
     }
 
     /// Whether the quest gate `gate` of an object that gathers `gatherable` is open to player
@@ -3970,6 +3992,73 @@ pub(crate) mod tests {
         assert_eq!(card[0], "060c010104");
         world.gather_open_world(entity, NUMBER, open, &[], end_ms + RESPAWN_AT_MS);
         assert_eq!(world.open_gathers.len(), 1, "it opens again");
+    }
+
+    /// The tarot chest of cards 1 and 16 (`17DW_ArcanaLock_Chest_01_16`): its lid opens with
+    /// both pages read, and the chest under it once the lid is open.
+    #[test]
+    fn a_locked_chest_opens_only_with_the_pages_its_lock_asks_for() {
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::loot_locks::{LockKind, LootLock, LootLocks};
+
+        use super::super::level_flow::AchievementRules;
+        const LID: &str = "17DW_ArcanaLock_Chest";
+        const CHEST: &str = "LootContainer_Elite";
+        const PAGES: [&str; 2] = [
+            "Lore_unlock_Topic_17_Nighthaven_Title_03_01",
+            "Lore_unlock_Topic_17_Nighthaven_Title_03_16",
+        ];
+        let (mut world, entity) = admitted();
+        world.achievement_rules = AchievementRules::of(
+            &AchievementIndexes::build([(PAGES[0].to_owned(), 1), (PAGES[1].to_owned(), 2)]),
+            &[],
+        );
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(LID, true), gatherable(CHEST, true)]);
+        world.content = Arc::new(content);
+        place_nodes(&mut world, NUMBER, &[CHEST]);
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let file = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([7; RAW_ID_LEN]),
+                place: 1,
+                ..LockKind::default()
+            }],
+            locks: vec![LootLock {
+                position: [at.x, at.y, at.z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                gatherable: LID.to_owned(),
+                required: Some(PAGES.join(" && ")),
+                ..LootLock::default()
+            }],
+        };
+        world.loot_locks = super::super::loot_locks::LiveLocks::build(&file, &mut world.stations);
+        let [(_, target)] = world.loot_locks.refs()[..] else {
+            panic!("one lid stands");
+        };
+        let lid = InteractionRequest {
+            target,
+            ..request(1, 0, LID)
+        };
+        let chest = request(2, 0x21, CHEST);
+        for page in PAGES {
+            world.gather_open_world(entity, NUMBER, lid, &[], NOW);
+            assert!(world.open_gathers.is_empty(), "{page} is not read yet");
+            let rules = world.achievement_rules.clone();
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.flow.set_achievement(&rules, page);
+        }
+        world.gather_open_world(entity, NUMBER, chest, &[], NOW);
+        assert!(world.open_gathers.is_empty(), "the lid is on the chest");
+        world.gather_open_world(entity, NUMBER, lid, &[], NOW);
+        let end_ms = world.open_gathers.first().expect("the lid opens").end_ms;
+        world.gathers_due(end_ms);
+        world.gather_open_world(entity, NUMBER, chest, &[], end_ms);
+        assert_eq!(world.open_gathers.len(), 1, "the chest is free");
     }
 
     #[test]

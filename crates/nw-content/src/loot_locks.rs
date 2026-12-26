@@ -79,6 +79,10 @@ pub struct LootLock {
     pub gatherable: String,
     /// Its variation state, hex, when its chest's variant names one.
     pub variation: Option<String>,
+    /// The achievements a player needs to open it, as one expression: the lore pages of its
+    /// glyphs or cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<String>,
 }
 
 /// The loot locks of one level.
@@ -137,6 +141,7 @@ mod tests {
             }],
             locks: vec![LootLock {
                 position: [1.0, 2.0, 3.0],
+                required: Some("Lore_unlock_a && Lore_unlock_b".to_owned()),
                 ..LootLock::default()
             }],
         };

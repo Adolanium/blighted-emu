@@ -13,8 +13,10 @@
 //!
 //! They are level entities of the stations' list ([`super::crafting::Stations`]), as the level
 //! doors are. The players stand against a lock as against a start object
-//! ([`super::encounter_roots`]). Our choice: the chest under a closed lock is not refused to a
-//! player whose client asks for it.
+//! ([`super::encounter_roots`]).
+//!
+//! A lock opens only for a player with its lore pages ([`LootLock::required`]), as the client's
+//! interact card says, and the chest under a closed lock is refused.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,6 +37,7 @@ use super::encounter_roots::card;
 use super::gates::seconds_ms;
 use super::town_stations::card_solids_in;
 use crate::asset_solids::{ShownSolids, SliceSolids};
+use crate::player_content::CAPITAL_ON_POINT_M;
 
 /// Names the ids this server makes for the locks.
 const LOCK_NAMESPACE: u64 = 0x6c6f_6f74_6c6f_636b;
@@ -58,6 +61,7 @@ struct LiveLock {
     kind: usize,
     gde_ref: [u8; RAW_ID_LEN],
     gatherable: u32,
+    required: Option<String>,
     place: PositionInTheWorldReplicatedState,
     at: Position,
     state: u8,
@@ -115,6 +119,7 @@ fn station(index: usize, lock: &LootLock, kind: &LockKind) -> Option<(Station, L
         kind: lock.kind,
         gde_ref,
         gatherable: nw_formats::objectstream::lowercase_crc32(&lock.gatherable),
+        required: lock.required.clone(),
         place,
         at,
         state: HEALTHY_GATHERABLE,
@@ -211,6 +216,22 @@ impl LiveLocks {
     /// Where lock `number` stands.
     pub(super) fn place_of(&self, number: u64) -> Option<Position> {
         self.locks.get(&number).map(|lock| lock.at)
+    }
+
+    /// The achievements that lock `number` asks for.
+    pub(super) fn required(&self, number: u64) -> Option<&str> {
+        self.locks.get(&number)?.required.as_deref()
+    }
+
+    /// Whether a closed lock stands on the chest at `chest`.
+    pub(super) fn covers(&self, chest: Position) -> bool {
+        let on = |a: f32, b: f32| (a - b).abs() <= CAPITAL_ON_POINT_M;
+        self.locks.values().any(|lock| {
+            lock.state == HEALTHY_GATHERABLE
+                && on(lock.at.x, chest.x)
+                && on(lock.at.y, chest.y)
+                && on(lock.at.z, chest.z)
+        })
     }
 
     /// A player starts to open lock `number`, or stops.
