@@ -4234,6 +4234,25 @@ impl SimWorld {
         }
     }
 
+    /// Drops each running quest of player `number` whose row says that it resets at a change of
+    /// faction (`ShouldResetOnFactionChange`: the rank stories and the PvP missions), as a drop by
+    /// its player. The done list stays (Observed, retail `Change-Faction` 190.102 s, 32 ms after the
+    /// pick: the running quests written again, among them the rank quest of the new faction and none
+    /// of another, and no done list).
+    fn reset_quests_of_old_faction(&mut self, number: u64) {
+        let ended: Vec<u64> = self
+            .quests
+            .get(&number)
+            .into_iter()
+            .flatten()
+            .filter(|quest| quest.def.resets_on_faction_change)
+            .map(|quest| instance_of(&quest.def.id, number))
+            .collect();
+        for instance in ended {
+            self.abandon_quest(number, instance);
+        }
+    }
+
     /// Drops each running quest whose schedule closed and whose row says that it resets then
     /// (`ShouldResetInProgressQuestOnScheduleEnd`: the winter and spring event quests of
     /// content bundle 25810808), as a drop by its player: no reward, and it can be taken again.

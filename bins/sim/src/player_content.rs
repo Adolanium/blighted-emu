@@ -150,6 +150,8 @@ pub struct QuestDef {
     /// `ShouldResetInProgressQuestOnScheduleEnd`: it leaves the journal when its schedule
     /// closes.
     pub resets_at_schedule_end: bool,
+    /// `ShouldResetOnFactionChange`: it leaves the journal when its player changes faction.
+    pub resets_on_faction_change: bool,
 }
 
 /// An objective's `ProgressionReward` cell, `<CategoricalProgressionId> <rank> [<points>]`
@@ -224,6 +226,8 @@ pub struct ObjectiveRow {
     pub schedule: Option<String>,
     /// `ShouldResetInProgressQuestOnScheduleEnd`.
     pub resets_at_schedule_end: bool,
+    /// `ShouldResetOnFactionChange`.
+    pub resets_on_faction_change: bool,
 }
 
 /// One `MissionData` row (finding "mission board"): an objective template (`ObjectiveID`)
@@ -418,6 +422,9 @@ pub struct QuestBook {
     mission_by_crc: HashMap<u32, String>,
 }
 
+/// The cell text of a set flag in a text column (`ShouldResetOnFactionChange`: `1`, else `false`).
+const FLAG_SET: &str = "1";
+
 /// A cell that is empty or missing as `None`.
 fn cell(value: Option<&String>) -> Option<String> {
     value.filter(|text| !text.is_empty()).cloned()
@@ -450,6 +457,8 @@ impl QuestBook {
                     resets_at_schedule_end: row
                         .should_reset_in_progress_quest_on_schedule_end
                         .unwrap_or_default(),
+                    resets_on_faction_change: row.should_reset_on_faction_change.as_deref()
+                        == Some(FLAG_SET),
                 }),
             TaskBook::new(rows),
         )
@@ -638,6 +647,7 @@ impl QuestBook {
             next_objective: row.next_objective.clone(),
             schedule: row.schedule.clone(),
             resets_at_schedule_end: row.resets_at_schedule_end,
+            resets_on_faction_change: row.resets_on_faction_change,
         }
     }
 }

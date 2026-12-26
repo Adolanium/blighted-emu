@@ -286,6 +286,9 @@ impl SimWorld {
         if let Some(view) = self.social_player_of(entity, &sim) {
             self.social_inputs.push(nw_bus::SocialInput::Updated(view));
         }
+        if switched.is_some() {
+            self.reset_quests_of_old_faction(number);
+        }
         self.quest_event(number, Event::FactionChosen(faction), now_ms);
     }
 }
@@ -574,6 +577,7 @@ mod tests {
                     id: COVENANT_ONLY.to_owned(),
                     root: "root".to_owned(),
                     required_faction: Some("Covenant".to_owned()),
+                    resets_on_faction_change: true,
                     ..ObjectiveRow::default()
                 },
             ],
@@ -616,6 +620,13 @@ mod tests {
         bodies
     }
 
+    fn runs(world: &SimWorld, objective: &str) -> bool {
+        world
+            .quests_of_player(PLAYER)
+            .iter()
+            .any(|quest| quest.def.id == objective)
+    }
+
     #[test]
     fn a_pick_joins_the_faction_ends_the_join_task_and_a_switch_counts() {
         let (mut world, entity) = world();
@@ -647,7 +658,14 @@ mod tests {
         world
             .accept_quest(PLAYER, COVENANT_ONLY, None, NOW)
             .expect("of the Covenant now");
+        assert!(runs(&world, COVENANT_ONLY));
         world.set_faction(entity, PLAYER, SYNDICATE, NOW);
+        assert!(
+            !runs(&world, COVENANT_ONLY),
+            "the old faction's quest ended (retail `Change-Faction` 190.102 s)"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(!player.done_quests.iter().any(|id| id == COVENANT_ONLY));
         let faction = world.world.get::<Player>(entity).expect("player").faction;
         assert_eq!((faction.faction, faction.changes), (SYNDICATE, 1));
         assert_eq!(faction.changed_ns, unix_ns(world.server_ms));
