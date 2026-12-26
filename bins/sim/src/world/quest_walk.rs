@@ -2462,7 +2462,13 @@ impl SimWorld {
                                 .kill_types
                                 .of(lowercase_crc32(&mob.vitals_id))
                                 .is_some_and(|(vitals_id, categories)| {
-                                    kills_count(enemy, vitals_id, categories, &[])
+                                    let spawner = lowercase_crc32(&mob.category_id);
+                                    kills_count(
+                                        enemy,
+                                        vitals_id,
+                                        categories,
+                                        &self.content.kill_types.spawn_categories(Some(spawner)),
+                                    )
                                 })
                         })?;
                     Some((
