@@ -83,6 +83,12 @@ const HELD_MS: u64 = 600;
 const HOP_AFTER_MS: u64 = 1_500;
 /// How long the bot waits for the next such jump, ms (our choice).
 const HOP_AGAIN_MS: u64 = 2_000;
+/// A bot this far under the foot of a climb fell off its way, m: it looks for the way from there
+/// (live 2026-12-26 00:58:28 UTC: a bot 3 m under a ledge of a wreck jumped at it for 150 s).
+const FELL_M: f32 = 1.5;
+/// How long after that the bot trusts its way, ms: longer than [`STUCK_ON_WAY_MS`], for a place
+/// where the map has no floor under the bot.
+const FELL_AGAIN_MS: u64 = 10_000;
 /// The edges a bot steps up, m over the feet (Observed: the client's `m_stepUpMinDetectionHeight`
 /// 0.25 and `m_stepUpMaxDetectionHeight` 1.3).
 const STEP_UP_M: std::ops::RangeInclusive<f32> = 0.25..=1.3;
@@ -754,6 +760,8 @@ pub struct Way {
     stepped_ms: Option<u64>,
     /// When the bot jumped at something low last, ms.
     hopped_ms: Option<u64>,
+    /// When the bot stood under the foot of its climb last, ms.
+    fell_ms: Option<u64>,
     /// When the bot asked for its way last, ms.
     asked_ms: u64,
     /// The near goal the bot goes straight to, and since when, ms.
@@ -782,6 +790,7 @@ impl Way {
             used_ms: None,
             stepped_ms: None,
             hopped_ms: None,
+            fell_ms: None,
             asked_ms: 0,
             direct: None,
             piece: None,
@@ -888,9 +897,9 @@ impl Way {
     ) -> Heading {
         let goal = goal.into();
         self.watch(level, feet, now_ms);
-        // A hop takes longer than the pause, and the bot that hops is stuck.
-        let hopped = self.hopped_ms == Some(self.asked_ms);
-        if !hopped && now_ms.saturating_sub(self.asked_ms) > PAUSE_MS {
+        // A hop, a climb or a door takes longer than the pause, and the bot does not come on.
+        let acted = [self.hopped_ms, self.stepped_ms, self.used_ms].contains(&Some(self.asked_ms));
+        if !acted && now_ms.saturating_sub(self.asked_ms) > PAUSE_MS {
             self.at.1 = now_ms;
         }
         self.asked_ms = now_ms;
@@ -1025,13 +1034,27 @@ impl Way {
             .iter()
             .map(|point| point.place)
             .find(|place| distance(here, *place) >= LOOK_AHEAD_M);
-        let corner = corner_before(here, &self.points[index..=index + to_act]);
+        // The way begins in the middle of the bot's own cell, where a thing may stand that the map
+        // does not know: a place where the bot came no farther is no corner again.
+        let corner = corner_before(here, &self.points[index..=index + to_act])
+            .filter(|corner| !self.closed.contains(corner));
         // The door or the climb the bot is at.
         let act = ahead
             .get(to_act)
             .copied()
             .filter(|_| next.is_none() && corner.is_none());
-        let foot = self.points[index + to_act.min(ahead.len() - 1)].place;
+        let foot = self.points[index + to_act.min(ahead.len() - 1)];
+        let fell = act.is_some_and(|point| point.by == By::Climb)
+            && foot.height_m - feet[2] > FELL_M
+            && self
+                .fell_ms
+                .is_none_or(|fell_ms| now_ms.saturating_sub(fell_ms) > FELL_AGAIN_MS);
+        if fell {
+            self.fell_ms = Some(now_ms);
+            self.ask(feet, goal);
+            return Heading::Wait;
+        }
+        let foot = foot.place;
         if index > last {
             self.at = (index, now_ms);
             self.used_ms = None;
@@ -1554,21 +1577,31 @@ mod tests {
         assert!(walk(&mut way, true).1.is_empty(), "no door is there");
     }
 
-    #[test]
-    fn a_bot_climbs_the_ledge_that_no_way_goes_round() {
-        const LEDGE: i32 = 12;
+    /// The column where the ledge of [`ledge`] begins.
+    const LEDGE: i32 = 12;
+
+    /// Land with a ledge to climb, and a floor [`DECK_M`] under the land before it.
+    fn ledge() -> WayMap {
         let cells: Vec<Vec<Floor>> = cells_of([0, 0])
             .map(|[column, _]| {
                 let up = if column < LEDGE { 0.0 } else { LEDGE_M };
                 let floor = Floor::at(FLOOR_M + up, GroundKind::Land);
-                vec![match column + 1 {
-                    LEDGE => floor.with_climbs(1),
-                    _ => floor.with_steps(1),
-                }]
+                let under = Floor::at(FLOOR_M - DECK_M, GroundKind::Land).with_steps(1);
+                match column + 1 {
+                    LEDGE => vec![under, floor.with_climbs(1)],
+                    before if before < LEDGE => vec![under, floor.with_steps(1)],
+                    _ => vec![floor.with_steps(1)],
+                }
             })
             .collect();
         let mut map = WayMap::new(CELL_M);
         map.put_chunk([0, 0], &cells);
+        map
+    }
+
+    #[test]
+    fn a_bot_climbs_the_ledge_that_no_way_goes_round() {
+        let map = ledge();
         let points = find_way(&map, FROM, TO, &[]);
         let climbs: Vec<By> = points
             .iter()
@@ -1704,29 +1737,83 @@ mod tests {
         panic!("the bot stands at {feet:?} after {hops:?}");
     }
 
-    /// Live 2026-12-25 20:19:44 UTC: a bot hopped at one wall for 9 minutes.
-    #[test]
-    fn a_wall_that_no_hop_passes_closes_the_way_there() {
-        const HOP_TAKES_MS: u64 = 1_400;
+    /// How many tries a bot that stays at `from` makes on `map` to come on to `to`, until its way
+    /// closes the place ahead.
+    fn tries_at(map: &WayMap, from: [f32; 3], to: [f32; 2]) -> usize {
+        const TRY_TAKES_MS: u64 = 1_400;
         let levels = tempfile::tempdir().expect("a folder");
-        let mut way = way_on(levels.path(), &river(0));
-        let mut now_ms = 0;
-        let mut hops = 0;
+        let mut way = way_on(levels.path(), map);
+        let (mut now_ms, mut tries) = (0, 0);
         while way.leads().next().is_none() {
             assert!(
                 now_ms < 2 * STUCK_ON_WAY_MS,
-                "still there after {hops} hops"
+                "still there after {tries} tries"
             );
-            match way.heading(OPEN_WORLD_LEVEL.folder, FROM, [FROM[0], 60.0], now_ms) {
-                Heading::Wait => std::thread::sleep(Duration::from_millis(1)),
-                Heading::Hop(_) => {
-                    hops += 1;
-                    now_ms += HOP_TAKES_MS;
+            match way.heading(OPEN_WORLD_LEVEL.folder, from, to, now_ms) {
+                Heading::Wait => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    now_ms += 1;
+                }
+                Heading::Hop(_) | Heading::Climb(_) => {
+                    tries += 1;
+                    now_ms += TRY_TAKES_MS;
                 }
                 _ => now_ms += 30,
             }
         }
-        assert!(hops > 1);
+        tries
+    }
+
+    /// Live 2026-12-25 20:19:44 UTC: a bot hopped at one wall for 9 minutes.
+    #[test]
+    fn a_wall_that_no_hop_passes_closes_the_way_there() {
+        assert!(tries_at(&river(0), FROM, [FROM[0], 60.0]) > 1);
+    }
+
+    #[test]
+    fn a_climb_that_never_comes_up_closes_the_way_there() {
+        let map = ledge();
+        let [x, y] = map.middle([LEDGE - 1, 2]);
+        assert!(tries_at(&map, [x, y, FLOOR_M], TO) > 1);
+    }
+
+    #[test]
+    fn a_bot_that_fell_under_its_climb_looks_for_a_way_from_there() {
+        let map = ledge();
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &map);
+        let [x, y] = map.middle([LEDGE - 1, 2]);
+        let climbs = |way: &mut Way, height_m: f32, from_ms: u64| {
+            (0..200).any(|tick| {
+                std::thread::sleep(Duration::from_millis(1));
+                let now_ms = from_ms + tick * 30;
+                let heading = way.heading(OPEN_WORLD_LEVEL.folder, [x, y, height_m], TO, now_ms);
+                matches!(heading, Heading::Climb(_))
+            })
+        };
+        assert!(climbs(&mut way, FLOOR_M, 0));
+        assert!(!climbs(&mut way, FLOOR_M - DECK_M, 6_000), "it is under it");
+    }
+
+    /// Live 2026-12-26 00:50:33 UTC: the trading post of a town stood in the middle of the bot's
+    /// cell, and the bot pushed at it for 10 minutes.
+    #[test]
+    fn a_bot_beside_a_thing_in_its_own_cell_goes_on() {
+        let map = land(&[]);
+        let [x, y] = map.middle(map.cell_at([FROM[0], FROM[1]]));
+        let here = [x + CELL_M * 0.45, y + CELL_M * 0.15, FLOOR_M];
+        let goal = [x, y + 40.0];
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &map);
+        let mut pushed = false;
+        for now_ms in (0..3 * STUCK_ON_WAY_MS).step_by(30) {
+            match way.heading(OPEN_WORLD_LEVEL.folder, here, goal, now_ms) {
+                Heading::Toward(at) if at == [x, y] => pushed = true,
+                Heading::Toward(_) if pushed => return,
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        panic!("the bot pushed at the thing: {pushed}");
     }
 
     #[test]
