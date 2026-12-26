@@ -67,6 +67,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nw_content::layout::{
     COLLISION, ContentLayout, ENCOUNTER_OBJECTS, OPEN_WORLD_LEVEL, TOWN_PROPS,
 };
+use nw_content::loot_locks::{LootLocks, LootLocksError};
 use nw_content::town_props::{TownProp, TownProps, TownPropsError};
 use nw_content::town_stations::{TownStations, TownStationsError};
 use nw_formats::asset_catalog::{
@@ -399,6 +400,9 @@ pub enum CollisionError {
     /// The station buildings table cannot be read.
     #[error(transparent)]
     StationBuildings(#[from] StationBuildingsError),
+    /// The loot locks of the open world cannot be read.
+    #[error(transparent)]
+    LootLocks(#[from] LootLocksError),
     /// A timeline asset cannot be read.
     #[error("{path}: {source}")]
     Timeline {
@@ -2358,6 +2362,7 @@ fn server_placed_slices(
             &TownStations::default(),
             &StationBuildings::default(),
             script_objects(&objects, &DungeonScripts::load(layout)?, level),
+            &LootLocks::default(),
         ));
     }
     Ok(card_slices(
@@ -2365,6 +2370,7 @@ fn server_placed_slices(
         &TownStations::load(layout)?,
         &StationBuildings::load(layout)?,
         objects.iter(),
+        &LootLocks::load(layout, level)?,
     ))
 }
 
@@ -2407,8 +2413,8 @@ fn script_objects<'a>(
 /// The slices of the cards whose solids the sim places at the card's place, once each, in
 /// order: every town prop of `props` (lights, fireplaces, armories, house plots), the trading
 /// post building ([`TRADING_POST_BUILDING`]) when `stations` has a trading post, every
-/// settlement station slice of `stations` (each tier), every building of `buildings` and every
-/// start object of `objects`.
+/// settlement station slice of `stations` (each tier), every building of `buildings`, every
+/// start object of `objects` and every kind of lid of `locks`.
 ///
 /// Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the client stood on the
 /// trading post building's floors at the place and turn its card sent, not on the level's
@@ -2416,11 +2422,13 @@ fn script_objects<'a>(
 /// to the client the same way, as a card of their slice with a place state; the level places
 /// neither slice at their places. So does a start object: the client stood against an explosive
 /// barrel of a pirate camp where the server had no solid (Observed, VM 2026-12-24 03:38:13).
+/// And so does the lid of a locked chest.
 fn card_slices<'a>(
     props: &TownProps,
     stations: &TownStations,
     buildings: &StationBuildings,
     objects: impl Iterator<Item = &'a TownProp>,
+    locks: &LootLocks,
 ) -> Vec<AssetKey> {
     let trading_post = stations
         .trading_posts()
@@ -2438,7 +2446,12 @@ fn card_slices<'a>(
                 .map(|slice| slice.asset),
         )
         .chain(buildings.buildings.iter().map(|building| building.asset))
-        .chain(objects.map(|object| object.asset));
+        .chain(objects.map(|object| object.asset))
+        .chain(locks.kinds.iter().filter_map(|kind| {
+            let mut asset = [0; GUID_LEN];
+            hex::decode_to_slice(&kind.asset, &mut asset).ok()?;
+            Some(asset)
+        }));
     let mut seen = HashSet::new();
     cards
         .filter(|asset| seen.insert(*asset))
@@ -4052,9 +4065,10 @@ mod tests {
 
     /// A level's collision keeps the slice of every card the sim spawns (the trading post
     /// building, each prop, each station slice of every tier, each station building, each world
-    /// event object) once, as a deferred slice at the origin of its own frame.
+    /// event object, each lid of a locked chest) once, as a deferred slice at the origin of its own frame.
     #[test]
     fn a_level_keeps_each_card_slice_once_at_its_own_origin() {
+        use nw_content::loot_locks::LockKind;
         use nw_world::station_buildings::StationBuilding;
         /// Two props of one slice (two lanterns) and one of another.
         const PROPS: &str = r#"{"props": [
@@ -4082,7 +4096,14 @@ mod tests {
             ..StationBuilding::default()
         }]);
         let objects = TownProps::parse(OBJECTS).expect("objects");
-        let slices = card_slices(&props, &stations, &buildings, objects.iter());
+        let locks = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([0x77; GUID_LEN]),
+                ..LockKind::default()
+            }],
+            ..LootLocks::default()
+        };
+        let slices = card_slices(&props, &stations, &buildings, objects.iter(), &locks);
         let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
         assert_eq!(
             slices,
@@ -4094,6 +4115,7 @@ mod tests {
                 ([0x44; GUID_LEN], SLICE_SUB_ID),
                 ([0x55; GUID_LEN], SLICE_SUB_ID),
                 ([0x66; GUID_LEN], SLICE_SUB_ID),
+                ([0x77; GUID_LEN], SLICE_SUB_ID),
             ]
         );
         let pending: Vec<Pending> = at_own_origins(&slices).collect();
@@ -4108,7 +4130,8 @@ mod tests {
                 &props,
                 &none,
                 &StationBuildings::default(),
-                TownProps::default().iter()
+                TownProps::default().iter(),
+                &LootLocks::default(),
             )
             .len(),
             2,

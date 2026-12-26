@@ -753,6 +753,20 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     };
     content.level_door_frames =
         nw_world::door_frames::DoorFrames::of_level(&content.level_doors, &world_file.capitals);
+    content.loot_locks = match nw_content::loot_locks::LootLocks::load(&layout, &config.level) {
+        Ok(locks) => {
+            tracing::info!(
+                locks = locks.locks.len(),
+                kinds = locks.kinds.len(),
+                "loot locks"
+            );
+            locks
+        }
+        Err(error) => {
+            tracing::info!(%error, "no loot locks: no locked chest of this level is shown");
+            nw_content::loot_locks::LootLocks::default()
+        }
+    };
     content.war_forts = match nw_content::war_forts::WarForts::load(&layout) {
         Ok(forts) => {
             tracing::info!(forts = forts.len(), "war forts");

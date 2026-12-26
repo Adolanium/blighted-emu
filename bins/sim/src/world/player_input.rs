@@ -87,6 +87,8 @@ struct Shared<'a> {
     ground: &'a Arc<dyn Ground + Send + Sync>,
     /// The solids of the encounter objects.
     object_solids: Option<Arc<CollisionIndex>>,
+    /// The solids of the loot locks.
+    lock_solids: Option<Arc<CollisionIndex>>,
     /// The sim time and the server time of the last tick, ms.
     server_clock_ms: (u64, u64),
 }
@@ -424,6 +426,7 @@ impl SimWorld {
             settings: &self.settings,
             ground: &self.ground,
             object_solids: self.encounter_objects.solids(),
+            lock_solids: self.loot_locks.solids(),
             server_clock_ms: (self.server_ms_at, self.server_ms),
         };
         let players = match self.world.get_entity_mut(entities.as_slice()) {
@@ -552,6 +555,14 @@ fn run_move(
         .clone()
         .map(|solids| LevelGround::new(level, solids));
     let level: &dyn Ground = match &with_objects {
+        Some(ground) => ground,
+        None => level,
+    };
+    let with_locks = shared
+        .lock_solids
+        .clone()
+        .map(|solids| LevelGround::new(level, solids));
+    let level: &dyn Ground = match &with_locks {
         Some(ground) => ground,
         None => level,
     };

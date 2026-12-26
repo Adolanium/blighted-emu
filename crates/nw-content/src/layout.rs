@@ -125,6 +125,9 @@ pub const ROADS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// [`COLLISION_LEVELS`] have no door slice (Observed: 0 in the 27 levels but for the
 /// player-versus-player ones); their gates are in the level scripts.
 pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The levels whose loot locks file `loot-locks` builds: the open world, whose capitals hold the
+/// chests that a server lock stands on.
+pub const LOOT_LOCKS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose quest volume file `quest-volumes` builds: every level with a collision
 /// file from its capitals and chunks.
 pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS;
@@ -339,6 +342,8 @@ content_files! {
     ROADS: LevelFile = "roads", Levels, "roads.bin", Scope::Level, Install;
     /// The door capitals of a level.
     LEVEL_DOORS: LevelFile = "level-doors", Levels, "doors.json", Scope::Level, Install;
+    /// The loot locks of a level.
+    LOOT_LOCKS: LevelFile = "loot-locks", Levels, "loot-locks.json", Scope::Level, Install;
     /// The quest trigger volumes of a level.
     QUEST_VOLUMES: LevelFile = "quest-volumes", Levels, "quest-volumes.json", Scope::Level, Install;
     /// The quests with their tasks, givers and places in the level (the light client bot).
@@ -484,6 +489,8 @@ pub enum Step {
     Roads,
     /// `level-doors`.
     LevelDoors,
+    /// `loot-locks`.
+    LootLocks,
     /// `quest-volumes`.
     QuestVolumes,
     /// `player-attacks`.
@@ -643,7 +650,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 52] = [
+pub const STEPS: [StepSpec; 53] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -715,6 +722,13 @@ pub const STEPS: [StepSpec; 52] = [
         StepLevels::Named(&LEVEL_DOORS_LEVELS),
         &[StepFile::Level(LEVEL_DOORS)],
         &[StepFile::Level(WORLD)],
+    ),
+    install_step(
+        Step::LootLocks,
+        "loot-locks",
+        StepLevels::Named(&LOOT_LOCKS_LEVELS),
+        &[StepFile::Level(LOOT_LOCKS)],
+        &[StepFile::Level(WORLD), StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::QuestVolumes,
@@ -1008,6 +1022,7 @@ pub const STEPS: [StepSpec; 52] = [
             StepFile::Build(TOWN_STATIONS),
             StepFile::Build(STATION_BUILDINGS),
             StepFile::Build(ENCOUNTER_OBJECTS),
+            StepFile::Level(LOOT_LOCKS),
         ],
     ),
     StepSpec {
@@ -1726,7 +1741,8 @@ mod tests {
                 "town-props",
                 "town-stations",
                 "station-buildings",
-                "encounter-objects"
+                "encounter-objects",
+                "loot-locks/ftue_v2"
             ]
         );
         let catacombs = FileRef::level(COLLISION, CATACOMB_LEVEL);

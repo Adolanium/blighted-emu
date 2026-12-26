@@ -50,7 +50,7 @@ pub(crate) fn class_head(class: &[u8]) -> u32 {
 }
 
 /// The events that a part with the state entities `states` sends when it goes `from` > `to`.
-fn way_events(states: &[(u8, &Element)], from: u8, to: u8) -> Vec<Event> {
+pub(crate) fn way_events(states: &[(u8, &Element)], from: u8, to: u8) -> Vec<Event> {
     let ways = [
         (
             from,
@@ -194,6 +194,26 @@ fn use_plays(starts: Vec<Start>) -> Vec<UsePlay> {
         .collect()
 }
 
+/// The state events of `slice` with the gatherable state each stands for, of the entities that
+/// `owned` picks.
+pub(crate) fn gatherable_states<'a>(
+    slice: &'a EventSlice<'a>,
+    owned: impl Fn(&u64) -> bool,
+) -> Vec<(u8, &'a Element)> {
+    slice
+        .entities
+        .iter()
+        .filter(|(id, _)| owned(id))
+        .flat_map(|(_, entity)| entity.parts.iter().map(move |held| (entity, held)))
+        .filter(|(_, held)| class_head(&held.class) == STATE_EVENTS)
+        .filter_map(|(entity, held)| {
+            let name = entity.name.to_lowercase();
+            let (_, state) = STATE_WORDS.iter().find(|(word, _)| *word == name)?;
+            Some((*state, held.element))
+        })
+        .collect()
+}
+
 /// The gatherable parts of the slice `root`, read as `script`, in entity order; `layers` holds
 /// the layers of its timelines' assets by pak path. The slice stands at `placed`.
 pub(crate) fn gate_parts(
@@ -215,18 +235,7 @@ pub(crate) fn gate_parts(
         .filter_map(|part| {
             let component = u64::from(part.number("m_replicationIndex")?);
             let own = slice.under(part.entity_id);
-            let states: Vec<(u8, &Element)> = slice
-                .entities
-                .iter()
-                .filter(|(id, _)| alone || own.contains(id))
-                .flat_map(|(_, entity)| entity.parts.iter().map(move |held| (entity, held)))
-                .filter(|(_, held)| class_head(&held.class) == STATE_EVENTS)
-                .filter_map(|(entity, held)| {
-                    let name = entity.name.to_lowercase();
-                    let (_, state) = STATE_WORDS.iter().find(|(word, _)| *word == name)?;
-                    Some((*state, held.element))
-                })
-                .collect();
+            let states = gatherable_states(&slice, |id| alone || own.contains(id));
             let locked = states.iter().any(|(state, _)| *state == LOCKED_GATHERABLE);
             let ways = STATE_WORDS
                 .iter()

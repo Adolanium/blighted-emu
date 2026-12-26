@@ -57,6 +57,7 @@ pub mod level_doors;
 pub mod level_scripts;
 pub mod loot;
 pub mod loot_limits;
+pub mod loot_locks;
 pub mod manifest;
 pub mod map_cut;
 pub mod measured;

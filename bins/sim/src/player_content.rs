@@ -1298,6 +1298,9 @@ pub struct PlayerContent {
     /// The door capitals of the level ([`nw_content::level_doors`]); empty until the sim loads
     /// their file.
     pub level_doors: nw_content::level_doors::LevelDoors,
+    /// The loot locks of the level ([`nw_content::loot_locks`]); empty until the sim loads their
+    /// file.
+    pub loot_locks: nw_content::loot_locks::LootLocks,
     /// Where a pass of each level door lands ([`nw_world::door_frames`]); empty until the
     /// sim loads the door capitals.
     pub level_door_frames: nw_world::door_frames::DoorFrames,
@@ -2265,6 +2268,7 @@ impl PlayerContent {
             waiting_scenes: Vec::new(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
+            loot_locks: nw_content::loot_locks::LootLocks::default(),
             level_door_frames: nw_world::door_frames::DoorFrames::default(),
             war_boards: Vec::new(),
             town_boards: Vec::new(),
