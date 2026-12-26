@@ -2246,14 +2246,23 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 {
                     return LeafStart::Done(Status::Failure);
                 }
-                let destination = if let Some(key) = nav.nav_key {
-                    match self.resolve(&Param::of_key(key)).and_then(Value::as_vec3) {
-                        Some(point) => Destination::Point(point),
-                        None => return LeafStart::Done(Status::Failure),
-                    }
-                } else if let Some(params) = &nav.motion.select_position {
+                let destination = if let Some(params) = &nav.motion.select_position {
                     let board = board(self.rt, self.arch, self.world, &self.brain.facts);
                     match self.world.select_position(params, &board) {
+                        Some(point) => {
+                            // each step with a pick of its own and a key has `Selected_Pos`: the
+                            // charges of the boar, bear, elk and turkey and the sandworm's burrow.
+                            // the pick fills it. retail: 11 elks and reindeer ran theirs at 11 to
+                            // 14.5 m/s, the speed of the step (capture list 283 at 135.49 s)
+                            if let Some(key) = nav.nav_key {
+                                self.set_fact(key, Value::Vec3(point));
+                            }
+                            Destination::Point(point)
+                        }
+                        None => return LeafStart::Done(Status::Failure),
+                    }
+                } else if let Some(key) = nav.nav_key {
+                    match self.resolve(&Param::of_key(key)).and_then(Value::as_vec3) {
                         Some(point) => Destination::Point(point),
                         None => return LeafStart::Done(Status::Failure),
                     }
@@ -3642,6 +3651,73 @@ mod tests {
         world.now = 533;
         mob.tick(&runtime, &world, &mut out);
         assert_eq!(played(&out, &data), ["Gore"]);
+    }
+
+    /// the boar's `ChargeCloseRange`: `NavKey` `Selected_Pos` and a pick of its own, and no
+    /// `SelectPosition` step before it
+    #[test]
+    fn a_charge_picks_the_place_that_its_key_names() {
+        const CHARGE: &str = "Attack_Charge_CAGE_Task";
+        let mut build = Build::default();
+        let root = build.navigation_to(CHARGE, None, PositionType::Target);
+        let key = build.key(EngineKey::SelectedPos.name());
+        let mut data = build.finish(root);
+        let NodeKind::Navigation(nav) = &mut data.nodes[root as usize].kind else {
+            panic!("a walk");
+        };
+        nav.nav_key = Some(key);
+        let runtime = Runtime::new(data.clone());
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &TestWorld::default(), &mut out);
+        let [
+            Command::Navigate {
+                destination: Destination::Point(place),
+                ..
+            },
+        ] = out[..]
+        else {
+            panic!("{out:?}");
+        };
+        assert_eq!(mob.fact(key), Some(Value::Vec3(place)));
+    }
+
+    /// the crawler's tree: the run whose config picks a point at the mob itself does not plan,
+    /// the plain run after it does
+    #[test]
+    fn a_run_at_the_mob_itself_leaves_its_place_to_the_next_run() {
+        const AT_ITSELF: &str = "RunToTarget_Faster";
+        const AT_TARGET: &str = "RunToTarget";
+        let mut build = Build::default();
+        let runs =
+            [AT_ITSELF, AT_TARGET].map(|config| build.navigation(COMBAT_RUN_TASK, Some(config)));
+        let kinds = [AT_ITSELF, AT_TARGET].map(|config| build.name(config));
+        let root = build.selector(&runs);
+        let mut data = build.finish(root);
+        data.archetypes[0].nav_configs = [PositionType::Own, PositionType::Target]
+            .into_iter()
+            .zip(kinds)
+            .map(|(origin, kind)| crate::data::NavConfig {
+                select_position: Some(SelectPositionParams {
+                    anchor: PositionType::Own,
+                    ..crate::build::point_pick(origin)
+                }),
+                ..crate::build::run_config(kind)
+            })
+            .collect();
+        let runtime = Runtime::new(data.clone());
+        let mut out = Vec::new();
+        brain(&data).tick(&runtime, &TestWorld::default(), &mut out);
+        assert!(
+            matches!(
+                out[..],
+                [Command::Navigate {
+                    config: Some(1),
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]

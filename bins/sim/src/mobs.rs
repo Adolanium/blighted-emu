@@ -7035,7 +7035,9 @@ mod retail_tests {
         // the player saw it jump back and forth through its body. Retail beach boars (newchar
         // 2026-09-18, Windsward 2026-11-30) played every `Attack_Gore` 1.60 m or more from the
         // player. The boar tree's charge comes for a target 3 to 7 m away
-        // ([`a_boar_charge_strikes_the_player_it_runs_into`]).
+        // ([`a_boar_charge_strikes_the_player_it_runs_into`]). only the run of it goes through a
+        // body: it has a `DisableCollision` clip from its start on (the elk's and the bear's
+        // have none).
         const ID: &str = "Boar_Named_00";
         const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
         /// Boars far apart, each with its own player standing still north of it.
@@ -7056,7 +7058,8 @@ mod retail_tests {
         let homes: Vec<Position> = (0..BOARS).map(|boar| at(&mobs, boar)).collect();
         let stop_m = mobs.capsule(mob_entity(0)).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
         let mut nearest = f32::INFINITY;
-        let mut beyond = Vec::new();
+        let mut last_m = vec![f32::INFINITY; BOARS as usize];
+        let mut ran_through = false;
         let mut struck = 0;
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
             let ahead_m = if now < CLOSE_MS { CLOSE_M } else { BACK_M };
@@ -7077,10 +7080,12 @@ mod retail_tests {
                 .count();
             for (boar, player) in (0..BOARS).zip(&seen) {
                 let place = at(&mobs, boar);
-                nearest = nearest.min(place.horizontal_distance(player.position));
-                // North of its player: it went through the player's body.
-                if place.y > player.position.y + stop_m {
-                    beyond.push((boar, now, place.y - player.position.y));
+                let apart = place.horizontal_distance(player.position);
+                let last = std::mem::replace(&mut last_m[boar as usize], apart);
+                if mobs.passed_bodies(mob_entity(boar), now) {
+                    ran_through |= apart < stop_m - SLACK_M;
+                } else if apart < last {
+                    nearest = nearest.min(apart);
                 }
             }
         }
@@ -7089,10 +7094,7 @@ mod retail_tests {
             nearest >= stop_m - SLACK_M,
             "a boar came {nearest} m near its player"
         );
-        assert!(
-            beyond.is_empty(),
-            "boars went through their players: {beyond:?}"
-        );
+        assert!(ran_through, "the run of a charge goes through a body");
     }
 
     #[test]
