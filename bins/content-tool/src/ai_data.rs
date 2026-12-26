@@ -2396,12 +2396,12 @@ impl CageBuilder<'_> {
     /// 2026-11-26 05:28:32 UTC on); retail `Playthrough_Part_01` (interest 52, record ms
     /// 1792338599733) sends `355/182/45`, `Move_Combat`, for the same slice's run.
     ///
-    /// Inferred, the fall-back to an action that no `<AliasMap>` names: resolved only to named
-    /// actions, 3,266 of the 25,051 grid tasks that the archetypes' trees use (build 25810808)
-    /// had no action at all (for example the legion signifer's `Dodge_L_CAGE_Task` and the evil
-    /// knights' attacks), and their CAGE leaves would end at once; with the fall-back, the named
-    /// rule changes the action of 174 used tasks (169 of them `Move_Combat_Blocking` to
-    /// `Move_Combat`).
+    /// An action that no `<AliasMap>` names gets no task: the client has no number for it, and
+    /// its leaf fails when it starts, so the tree picks a different one. Observed: retail dryad
+    /// soldiers show none of `Attack_Far_1H_Sword_03` in 340 attacks, and all of their 151 hits
+    /// on the recorded player come out of a named action. With the task, 13 of 54 attacks of our
+    /// dryad soldier were that one, and it slid at the player in its idle pose with no swing
+    /// (live 2026-12-26).
     fn grid(
         &mut self,
         decoder: &mut TreeDecoder,
@@ -2448,7 +2448,7 @@ impl CageBuilder<'_> {
         for named in [true, false] {
             for (_, name, action_tasks, index) in found.iter().filter(|entry| entry.0 == named) {
                 names.entry(*name).or_insert(*index);
-                for task in action_tasks {
+                for task in action_tasks.iter().filter(|_| named) {
                     tasks.entry(*task).or_insert(*index);
                 }
             }
@@ -3255,8 +3255,21 @@ pub(crate) mod tests {
             action_of("Move_Combat_Walk_CAGE_Task"),
             Some("Move_Combat_Walk")
         );
-        // No list names an action for this task: it keeps the first action that has it.
-        assert_eq!(action_of("WalkBack_CAGE_Task"), Some("WalkBack"));
+        assert_eq!(action_of("WalkBack_CAGE_Task"), None, "no list names it");
+    }
+
+    /// The dryad soldier's far sword attack: retail never shows it.
+    #[test]
+    fn a_move_the_grid_does_not_name_gets_no_task() {
+        const GRID: &str = r#"<Grid><ActionLists>
+<ActionList Path="Dryad_Combat.actionlist"><AliasMap><Action ActionName="Close"/></AliasMap></ActionList>
+</ActionLists></Grid>"#;
+        const LIST: &str = r#"<ActionList><Actions>
+<Action Name="Close" FragmentName="Close"><ActivationCondition><IfBehaviorTreeTask ActionName="Close_Task"/></ActivationCondition></Action>
+<Action Name="Far" FragmentName="Close"><ActivationCondition><IfBehaviorTreeTask ActionName="Far_Task"/></ActivationCondition></Action>
+</Actions></ActionList>"#;
+        let tasks = resolved_tasks(GRID, &[("dryad_combat.actionlist", LIST)]);
+        assert_eq!(tasks, [("Close_Task".to_owned(), "Close".to_owned())]);
     }
 
     #[test]
