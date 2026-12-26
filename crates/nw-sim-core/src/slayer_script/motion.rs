@@ -13,7 +13,7 @@
 use super::MachineError;
 use super::components;
 use super::machine::{Arguments, Machine, Returned};
-use super::player::{BODY_VELOCITY, PlayerHost, PlayerObjects};
+use super::player::{BODY_FALL_VELOCITY, BODY_VELOCITY, PlayerHost, PlayerObjects};
 use super::steps::low_dword;
 use super::value::{Address, BYTE, DWORD, Value};
 use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
@@ -151,6 +151,9 @@ pub struct ScriptMotion {
     /// The velocity along the ground the body brakes from when nothing moves it, m/s: its own one
     /// of the last record, or none after the script's stop (ctx `0x928`, `FUN_144836ff0`).
     pub velocity_mps: [f32; 2],
+    /// How fast gravity pulls the body down, m/s: as after the last record, or none after the
+    /// script's stop.
+    pub fall_mps: f32,
     /// Whether it stands at once and has no brake when nothing moves it: a body that slows with its
     /// layer (`FUN_142a29f70` asks the bit of `FUN_142a242b0`).
     pub stands: bool,
@@ -198,6 +201,8 @@ pub struct BodyStep {
     /// start `FUN_142a2fbf0` takes the body's last velocity (`+0x500`) from the last frame's
     /// asked one ([`BODY_ASKED`]).
     pub own_mps: [f32; 3],
+    /// How fast the body falls before the step ([`ScriptMotion::fall_mps`]).
+    pub fall_mps: f32,
 }
 
 impl ScriptMotion {
@@ -267,6 +272,7 @@ impl ScriptMotion {
                 gravity: self.gravity,
             },
             own_mps: [move_m[0], move_m[1], own_lift_m].map(|part| part * per_s),
+            fall_mps: self.fall_mps,
         }
     }
 }
@@ -325,6 +331,7 @@ pub(super) fn take_motion(
     let PlayerObjects { alc, body, .. } = *objects;
     let [_, _, sin, cos] = read_floats(machine, body.at(BODY_ROTATION))?;
     let [velocity_x, velocity_y, ..] = read_floats(machine, body.at(BODY_VELOCITY))?;
+    let [_, _, fall_z, _] = read_floats(machine, body.at(BODY_FALL_VELOCITY))?;
     let asked_mps = read_floats(machine, body.at(BODY_ASKED))?;
     let added = read_floats(machine, body.at(BODY_ADDED))?;
     let [push_x, push_y, push_z, _] = read_floats(machine, body.at(BODY_ADDED_MOVE))?;
@@ -355,6 +362,7 @@ pub(super) fn take_motion(
         rotation: [sin, cos],
         asked_mps: asked.then_some([asked_mps[0], asked_mps[1], asked_mps[2]]),
         velocity_mps: [velocity_x, velocity_y],
+        fall_mps: -fall_z,
         stands: slows,
         added_mps: [added[0] + x, added[1] + y, added[2] + z],
         added_m: [push_x, push_y, push_z],
@@ -489,6 +497,7 @@ mod tests {
         rotation: [std::f32::consts::FRAC_1_SQRT_2; 2],
         asked_mps: None,
         velocity_mps: [0.0; 2],
+        fall_mps: 0.0,
         stands: false,
         added_mps: [0.0; 3],
         added_m: [0.0; 3],

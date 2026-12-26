@@ -1944,6 +1944,17 @@ impl Character {
         self.equip_load
     }
 
+    /// How fast gravity pulls it down while its script moves it, m/s.
+    pub const fn fall_mps(&self) -> f32 {
+        self.script_fall_mps
+    }
+
+    /// Sets how fast gravity pulls it down: the script's stop ends a fall's speed
+    /// (`FUN_142a24260`).
+    pub const fn set_fall(&mut self, fall_mps: f32) {
+        self.script_fall_mps = fall_mps;
+    }
+
     /// Puts it at `at` with all its motion kept: the place a handoff's giver gave for the body
     /// it carried ([`crate::TrackedBody::go_on_as`]).
     pub const fn go_on_at(&mut self, at: Position) {

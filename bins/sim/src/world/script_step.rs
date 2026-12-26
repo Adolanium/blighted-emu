@@ -1300,8 +1300,10 @@ pub(super) fn run_body(
         rotation,
         step: asked,
         own_mps,
+        fall_mps,
     } = run.motion.body_step(run.clip_step, run.body_s);
     input.dt_s = run.body_s;
+    player.tracked.set_fall(fall_mps);
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
         input_way_rad: input_way(input)

@@ -159,6 +159,7 @@ pub(in crate::slayer_script) const STANDING: PlayerBody = PlayerBody {
     ground_normal: [0.0, 0.0, 1.0],
     on_character: false,
     velocity: [0.0, 0.0, 0.0],
+    fall_mps: 0.0,
     output_velocity: [0.0, 0.0, 0.0],
     moved_velocity: [0.0, 0.0, 0.0],
     water_height_m: None,

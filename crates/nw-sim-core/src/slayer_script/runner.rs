@@ -350,7 +350,7 @@ mod local_data_tests {
 
     /// The body of a player over flat ground at height 0 after `step`, as the server moves it:
     /// the clip's root with its own lift, the keys, and gravity off the floor.
-    fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
+    fn moved(body: &PlayerBody, step: &RunnerStep) -> PlayerBody {
         let RunnerStep {
             motion,
             body_s: frame_s,
@@ -361,6 +361,7 @@ mod local_data_tests {
             rotation,
             step: along,
             own_mps,
+            fall_mps,
         } = motion.body_step(step.clip_step, frame_s);
         let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
             fall_mps + along.gravity * FALL_GRAVITY_MPS2 * frame_s
@@ -373,7 +374,7 @@ mod local_data_tests {
             along.move_m[1] / frame_s,
             (height - body.place[2]) / frame_s,
         ];
-        let body = PlayerBody {
+        PlayerBody {
             place: [
                 body.place[0] + along.move_m[0],
                 body.place[1] + along.move_m[1],
@@ -382,13 +383,13 @@ mod local_data_tests {
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, height == 0.0),
             ground_distance_m: height,
             velocity: own_mps,
+            fall_mps,
             output_velocity: [went[0], went[1], 0.0],
             moved_velocity: went,
             yaw: along.yaw,
             rotation: Some(rotation),
             ..*body
-        };
-        (body, fall_mps)
+        }
     }
 
     /// What one record left: the script's step, and the body after the server moved it.
@@ -551,7 +552,6 @@ mod local_data_tests {
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, true),
             ..BODY
         };
-        let mut fall_mps = 0.0;
         let mut before = ClientControls::new(InputDevice::Keys);
         let mut asks_for_ray = false;
         let holds = scene.holds.iter().cloned();
@@ -655,7 +655,7 @@ mod local_data_tests {
                 let step = runner
                     .step(&record, scene.frame_s, facts)
                     .map_err(|error| format!("record {counter} ({held:?}): {error}"))?;
-                (body, fall_mps) = moved(&body, fall_mps, &step);
+                body = moved(&body, &step);
                 gear.active = step.hands.active;
                 gear.sheathed = step.hands.sheathed;
                 if let Some(rules) = scene.effects {

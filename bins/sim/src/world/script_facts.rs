@@ -473,6 +473,7 @@ pub(super) fn script_body(
         ground_normal: ground_normal(ground, feet, tracked.is_mounted()),
         on_character: false,
         velocity: last.own_mps,
+        fall_mps: tracked.fall_mps(),
         output_velocity: last.output_mps,
         moved_velocity: last.went_mps,
         water_height_m: ground.water_surface(feet.x, feet.y, sea_level_m),
