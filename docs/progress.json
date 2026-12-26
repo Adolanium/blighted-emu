@@ -4165,6 +4165,10 @@
             {
               "check": "A mob's tag counts in every spelling (2026-12-26, tests, not played). The crypt keeper's own files spell its tag in two ways, so it stood still in a fight; with the fix it attacks, as in 8 retail fights.",
               "proof": "tests"
+            },
+            {
+              "check": "The gorilla of the Hercyne and the elemental gorilla boss of the catacombs attack (2026-12-26, tests, not played), as in 16 retail fights. Before, both had the tree of another gorilla that picks none of their attacks, so they only ran at the player. Their attack rhythm is not yet as on retail.",
+              "proof": "tests"
             }
           ]
         },

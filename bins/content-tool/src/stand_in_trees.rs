@@ -341,7 +341,13 @@ const FTUE_SCRIPTED_TREES: [&str; 3] = [
 
 /// Missing trees whose exact sibling base tree exists in `Server.pak` (Inferred: newer
 /// parameter-override or solo variants of a creature family whose base tree Server.pak holds).
-const SIBLING_TREES: [(&str, &str); 14] = [
+///
+/// A tree is a sibling only when it picks the creature's own attacks. The Hercyne gorilla and
+/// the catacombs elemental gorilla are not here: the held gorilla trees pick none of the first
+/// one's Hercyne attacks (its base tree waits for an elemental phase), and the elemental one
+/// only runs at the target and destroys itself. In 16 retail fights they attacked 73 times
+/// (Observed); in play with these trees they never did.
+const SIBLING_TREES: [(&str, &str); 12] = [
     (
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base_overrides.behaviortree",
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base.behaviortree",
@@ -363,10 +369,6 @@ const SIBLING_TREES: [(&str, &str); 14] = [
         "sharedassets/ai/behaviortrees/dryad_siren/dryadsiren_basebehavior.behaviortree",
     ),
     (
-        "sharedassets/ai/behaviortrees/catacombs/gorillaelemental_boss/catacombs_gorillaelemental_base_overrides.behaviortree",
-        "sharedassets/ai/behaviortrees/gorilla/gorilla_boss_elemental_basebehavior.behaviortree",
-    ),
-    (
         "sharedassets/ai/behaviortrees/catacombs/nagacorrupted_boss/catacombs_naga_corrupted_base_overrides.behaviortree",
         "sharedassets/ai/behaviortrees/naga/naga_basebehavior.behaviortree",
     ),
@@ -385,10 +387,6 @@ const SIBLING_TREES: [(&str, &str); 14] = [
     (
         "sharedassets/ai/behaviortrees/medusa/medusa_maze_basebehavior.behaviortree",
         "sharedassets/ai/behaviortrees/medusa/medusa_basebehavior.behaviortree",
-    ),
-    (
-        "sharedassets/ai/behaviortrees/hercyne/gorilla_h_base_behavior.behaviortree",
-        "sharedassets/ai/behaviortrees/gorilla/gorilla_boss_basebehavior.behaviortree",
     ),
     (
         "sharedassets/ai/behaviortrees/hercyne/hercyne_pounce_base_behavior.behaviortree",
