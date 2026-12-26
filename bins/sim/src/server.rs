@@ -119,8 +119,6 @@ use crate::world_scope;
 use crate::worlds::WorldGround;
 use nw_world::script::LevelDesign;
 
-/// Time between checks of the tick clock.
-pub const POLL: Duration = Duration::from_millis(5);
 pub use nw_messages::SERVER_EPOCH_UNIX_MS;
 /// Handoff answers that may wait for the loop.
 const RESULT_QUEUE: usize = 1024;
@@ -148,7 +146,7 @@ const SIM_QUEUE: usize = 256;
 const HEARTBEAT_QUEUE: usize = 16;
 
 /// When the next heartbeat is due. The loop asks it before each wait, not as one more branch of
-/// its `select!`: under load the tick ([`POLL`]) and the input branches are ready every round, and
+/// its `select!`: under load the tick and the input branches are ready every round, and
 /// the random first branch of `select!` reached the beat about once in 30 rounds, so a beat
 /// left up to 2.7 s after the one before (bus listener, 2026-11-15, 110 bots on one sim) and the
 /// director took the sim for silent after 3 s and moved its cells.
@@ -755,7 +753,6 @@ pub async fn serve(
     let nodes = state.read_nodes().await;
     state.hold_nodes(nodes);
     let mut clock = TickClock::new(0);
-    let mut poll = tokio::time::interval(POLL);
     let mut save_timer = tokio::time::interval(state.settings.save_interval);
     let mut beats = BeatClock::new(Instant::now(), state.settings.heartbeat_interval);
     let mut snapshot_timer = state.settings.snapshot_interval.map(tokio::time::interval);
@@ -798,6 +795,11 @@ pub async fn serve(
         if inputs_wait {
             state.tick(&mut clock, &mut times, &mut tail);
         }
+        // Woken at the time itself: a check each 5 ms made each tick, and each answer to a
+        // player, up to 5 ms late.
+        let tick_due = tokio::time::Instant::from_std(
+            state.started + Duration::from_micros(clock.next_due_us()),
+        );
         tokio::select! {
             () = std::future::ready(()), if inputs_wait => {}
             () = &mut shutdown => break,
@@ -923,7 +925,7 @@ pub async fn serve(
                 Ok(news) => state.node_news_arrived(&news.message),
                 Err(error) => tracing::warn!(%error, "bad node news"),
             }),
-            _ = poll.tick() => state.tick(&mut clock, &mut times, &mut tail),
+            () = tokio::time::sleep_until(tick_due) => state.tick(&mut clock, &mut times, &mut tail),
             _ = save_timer.tick() => times.time(LoopPart::Saves, || state.save_all()),
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(beats.due())) => {}
             () = next_snapshot(snapshot_timer.as_mut()) => times.time(LoopPart::Rest, || state.snapshot()),
