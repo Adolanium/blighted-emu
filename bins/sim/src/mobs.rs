@@ -9313,7 +9313,7 @@ mod retail_tests {
     /// every point instead of 184).
     ///
     /// A point counts as reached at the point or where the mob goes for it: the place of the map
-    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
+    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::stand_near`]).
     /// Observed 2026-12-07: with the kinds' wider bodies ([`nw_content::measured::MOB_BODY_RADII`]), a ghost's point
     /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
@@ -9415,7 +9415,7 @@ mod retail_tests {
                         y: point[1],
                         z: point[2],
                     };
-                    [point, crate::mob_ai::on_map_near(&sized, point)]
+                    [point, crate::mob_ai::stand_near(&sized, point)]
                 })
                 .collect();
                 entities.push((index, entity, points));
