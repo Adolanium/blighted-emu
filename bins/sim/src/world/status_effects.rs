@@ -1448,6 +1448,12 @@ impl StatusEffects {
         self.sum_of(rules, |rule| rule.equipped_damage)
     }
 
+    /// the share the abilities of the held effects add to what a block of a mob's hit costs
+    /// ([`StatusEffectRule::equipped_block_stamina`])
+    fn equipped_block_stamina(&self, rules: &StatusEffectRules) -> f64 {
+        self.sum_of(rules, |rule| rule.equipped_block_stamina)
+    }
+
     /// The gathering efficiency the held effects add to gathers of tradeskill `tradeskill`
     /// (`EFF_*`: food and the music buffs, `MusicBuff_GatheringSpeed_*` 0.75).
     pub(super) fn gather_efficiency(&self, rules: &StatusEffectRules, tradeskill: &str) -> f64 {
@@ -1749,9 +1755,7 @@ impl StatusEffects {
         }
     }
 
-    /// The effects others see (`m_remoteEffectsMap`, by key): every held effect that is not
-    /// lightweight, with its stacks and whether its potency is above 0 (Observed: retail sent a
-    /// mob's `Status_Flail_HexDoT` with stacks 1 to 3, `AI_FireResist_Buff`, `ResetAI`).
+    /// The effects others see on a player: every held effect that is not lightweight.
     pub(super) fn remote_entries(&self, rules: &StatusEffectRules) -> Vec<(u16, RemoteEffect)> {
         self.entries_where(rules, |rule| !rule.lightweight)
     }
@@ -2150,6 +2154,14 @@ impl SimWorld {
         })
     }
 
+    /// the share the abilities of mob `mob`'s effects add to what a block of its hits costs
+    /// (`AI_StaminaDamage_Buff` 0.5): one sum with the player's own reductions
+    pub(super) fn mob_block_stamina_raise(&self, mob: u64) -> f64 {
+        self.mob_effects.get(&mob).map_or(0.0, |effects| {
+            effects.equipped_block_stamina(&self.content.status_effects)
+        })
+    }
+
     /// Gives each mob the status effects this sim holds on it, for its tick: its tree reads
     /// them (`SE_` keys, `StatusEffectDecorator` conditions) and its control holds it
     /// ([`crate::mob_ai::TreeMind::step`]).
@@ -2377,6 +2389,7 @@ impl SimWorld {
     /// lands as hits of the player that applied it, who gets a 2071 with the status-effect flag;
     /// a heal heals the mob.
     fn tick_mob_effects(&mut self, now_ms: u64) {
+        self.run_mob_events(now_ms);
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
@@ -2389,7 +2402,7 @@ impl SimWorld {
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
         for (mob, effects) in &mut self.mob_effects {
-            // Mobs run no passives of the player tables (the AI tables are not built).
+            // No ability of a mob runs on an effect that was put on it.
             effects.take_applied();
             let max_health = self
                 .mobs

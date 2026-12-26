@@ -7,9 +7,9 @@
 //! `OnCritTaken` (12), `OnUsedConsumable` (21: the earring potion perks), `OnWeaponSwap`
 //! (5), `OnGatheringComplete` (the tool perk `Global_Tools_HasteOnGather`), `OnSelfDamage`,
 //! `OnFatalDamageTaken` and `OnProjPassedThrough`; and since 2026-12-22 `OnDismount`,
-//! `OnLegShot` and `OnTargetStatusEffectRemoved`. Not read: `OnTargetSet`, `OnHasDied`,
-//! `OnHealthChanged`, `OnDeath` and the others of [`UNREAD_EVENTS`], which no item, mastery point
-//! or attribute of build 25810808 gives a player.
+//! `OnLegShot` and `OnTargetStatusEffectRemoved`. `OnTargetSet`, `OnHasDied` and `OnDeath` are read
+//! for the [`MOB_EVENT_ABILITIES`] only. Not read: `OnHealthChanged` and the others of
+//! [`UNREAD_EVENTS`], which no item, mastery point or attribute of build 25810808 gives a player.
 //!
 //! A row is a trigger, the conditions of the event it needs and the effects it has. The engine
 //! reads these columns (column names in the data, **Inferred** meaning from the names and the
@@ -93,12 +93,18 @@ const ABILITY_ATTACK: &str = "Ability";
 /// and its last one's by 0.075; `ExplosionShot`'s 0.5 row by 0.025.
 /// musket Observed: stopping power hits for 0.9000 of a normal shot (level 17, 2 hits), powder
 /// burn for 1.1 of one (level 67, 9 of 11 hits) and power shot for 1.6 (5 of 7), all with the
-/// ammo on both. `Musket_Damage_PowderBurn_Upg` and `Musket_Damage_StoppingPower_Hipfire` are
-/// Inferred: same ability, same coefficient, and no hit tells the two rows apart. Unknown for the
-/// bow's other ability shots and the blunderbuss's
-const AMMO_ABILITY_ROWS: [&str; 7] = [
+/// ammo on both. bow Observed: the penetrating shot hits for 1.5 of a normal shot (6,137.997 and
+/// 6,140.864 s) and the evade shot's `BowAttackKnockBack` for 0.9 (164.129 and 270.996 s), both the
+/// row's own coefficient with the arrow on both; `Bow_Penetrating_AttackA1` is Inferred, the same
+/// shot with an upgrade. `Musket_Damage_PowderBurn_Upg` and `Musket_Damage_StoppingPower_Hipfire`
+/// are Inferred: same ability, same coefficient, and no hit tells the two rows apart. Unknown for
+/// `Bow_Penetrating_AttackA2`, `BowAttackJumpBack` (no hit seen) and the blunderbuss's
+const AMMO_ABILITY_ROWS: [&str; 10] = [
     "Bow_RapidAttack_Standard",
     "Bow_RapidAttack_KnockBack",
+    "Bow_Penetrating_Attack",
+    "Bow_Penetrating_AttackA1",
+    "BowAttackKnockBack",
     "MusketAttack_ChargedShot",
     "Musket_Damage_PowderBurn",
     "Musket_Damage_PowderBurn_Upg",
@@ -239,6 +245,41 @@ pub enum Trigger {
     /// An effect of the holder took a debuff off a friend (`OnTargetStatusEffectRemoved`; Inferred
     /// from the texts: "every time you remove a debuff from an ally").
     TargetEffectRemoved,
+    /// The holder, a mob, took the first target of a fight (`OnTargetSet`). Observed (retail: 96
+    /// of 98 cold auras): once in a fight, and again only after the mob lost its target.
+    TargetSet,
+    /// The holder, a mob, died (`OnHasDied`).
+    HasDied,
+    /// The holder, a mob, died (`OnDeath`). Unknown: how it differs from `OnHasDied`; the retail
+    /// objects of both come at the death.
+    Death,
+}
+
+/// The abilities that the buffs of a mob equip and that run on what the mob does or what becomes
+/// of it: its landed hit, its first target, its death.
+///
+/// This list is the one place that keeps the other rows of the AI tables with these events off.
+/// About 3,240 spawns can hold one of three buffs whose name shows, as on retail, and whose
+/// ability does nothing yet:
+/// - `AI_Slime` (`AI_Slime_Buff`): the reach of its slime is not measured.
+/// - `AI_ProjectileShield` (`AI_ProjectileShield_Buff`): no server code stops a shot at a shield.
+/// - `AI_PillarGoat_Knockback` (`AI_PillarGoat_Buff`): no server code pushes a player off it.
+///
+/// The rest (`AI_Turret`, the `Mut_*` rows and others) is not proven against retail.
+pub const MOB_EVENT_ABILITIES: [&str; 6] = [
+    "AI_PoisonOnHit",
+    "AI_SelfDestruct_OnDeath",
+    "AI_SelfDestruct_Corruption_OnDeath",
+    "AI_Corruption_Pool",
+    "AI_Frost_Aura",
+    "AI_RotatingBeam",
+];
+
+/// Whether ability `id` is one of [`MOB_EVENT_ABILITIES`].
+pub fn runs_on_mob_events(id: &str) -> bool {
+    MOB_EVENT_ABILITIES
+        .iter()
+        .any(|ability| ability.eq_ignore_ascii_case(id))
 }
 
 impl Trigger {
@@ -966,6 +1007,7 @@ pub struct PassiveAbility {
 impl PassiveAbility {
     /// The ability of `row`; `None` for a row that does nothing the engine runs.
     pub fn of_row(row: &AbilityData) -> Option<Self> {
+        let of_mob = |event: Option<bool>| event.filter(|_| runs_on_mob_events(&row.ability_id));
         let named: Vec<Trigger> = [
             (row.on_hit, Trigger::Hit),
             (row.on_crit, Trigger::Crit),
@@ -999,6 +1041,9 @@ impl PassiveAbility {
                 row.on_target_status_effect_removed,
                 Trigger::TargetEffectRemoved,
             ),
+            (of_mob(row.on_target_set), Trigger::TargetSet),
+            (of_mob(row.on_has_died), Trigger::HasDied),
+            (of_mob(row.on_death), Trigger::Death),
         ]
         .into_iter()
         .filter(|(set, _)| *set == Some(true))
@@ -2021,7 +2066,8 @@ fn count(cell: Option<i64>) -> bool {
     cell.is_some_and(|count| count != 0)
 }
 
-/// The event columns that the server runs no event for.
+/// The event columns that the server runs no event for; the first three run for the
+/// [`MOB_EVENT_ABILITIES`] alone.
 const UNREAD_EVENTS: &[Filled] = &[
     ("OnTargetSet", |row| row.on_target_set == Some(true)),
     ("OnHasDied", |row| row.on_has_died == Some(true)),
@@ -2261,6 +2307,99 @@ mod tests {
                 "max_mana": 0.1
             }))),
             None
+        );
+    }
+
+    /// Rows of build 25810808 (`javelindata_ability_ai`): the six of the elite buffs run on their
+    /// event. Every other row with such an event stays out, as before they were read.
+    #[test]
+    fn only_the_named_abilities_of_mobs_run_on_a_target_and_a_death() {
+        let of = |id: &str, event: &str, spell: &str| {
+            PassiveAbility::of_row(&row(serde_json::json!({
+                "ability_id": id, event: true, "cast_spell": spell,
+            })))
+        };
+        for (id, event, spell, trigger) in [
+            (
+                "AI_Frost_Aura",
+                "on_target_set",
+                "AI_FrostAura",
+                Trigger::TargetSet,
+            ),
+            (
+                "AI_RotatingBeam",
+                "on_target_set",
+                "AI_RotatingBeam",
+                Trigger::TargetSet,
+            ),
+            (
+                "AI_SelfDestruct_OnDeath",
+                "on_has_died",
+                "AI_Explosion",
+                Trigger::HasDied,
+            ),
+            (
+                "AI_SelfDestruct_Corruption_OnDeath",
+                "on_has_died",
+                "AI_Corruption_Explosion",
+                Trigger::HasDied,
+            ),
+            (
+                "AI_Corruption_Pool",
+                "on_death",
+                "AI_Corruption_Pool",
+                Trigger::Death,
+            ),
+        ] {
+            let ability = of(id, event, spell).expect(id);
+            assert_eq!(ability.triggers, [trigger], "{id}");
+            assert_eq!(ability.effects, [Effect::CastSpell(spell.to_owned())]);
+            assert!(ability.fires(), "{id}");
+        }
+        for id in ["AI_Slime", "AI_ProjectileShield", "AI_PillarGoat_Knockback"] {
+            assert!(!runs_on_mob_events(id), "{id}: its effect is not built");
+        }
+        for (id, event) in [
+            ("AI_Slime", "on_target_set"),
+            ("AI_ProjectileShield", "on_target_set"),
+            ("AI_Turret", "on_target_set"),
+            ("AI_Geyser", "on_target_set"),
+            ("Mut_RotatingBeam", "on_target_set"),
+            (
+                "AI_SelfDestruct_Corruption_25Percent_OnDeath",
+                "on_has_died",
+            ),
+            ("Mut_Fir_Death", "on_has_died"),
+            ("AI_Haunted", "on_death"),
+        ] {
+            assert_eq!(of(id, event, "AI_Test"), None, "{id}");
+        }
+    }
+
+    /// Build 25810808 `AI_PoisonOnHit`.
+    #[test]
+    fn the_poison_buff_needs_a_heavy_or_magic_hit_that_did_damage() {
+        let poison = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "AI_PoisonOnHit",
+            "on_hit": true,
+            "require_reaction": true,
+            "attack_type": "Heavy,Magic",
+            "other_apply_status_effect": "AI_PoisonOnHit_Damage"
+        })))
+        .expect("passive");
+        assert_eq!(poison.triggers, [Trigger::Hit]);
+        assert!(poison.fires());
+        assert!(poison.conditions.contains(&Condition::Reaction));
+        assert!(poison.conditions.contains(&Condition::AttackTypes(vec![
+            "Heavy".to_owned(),
+            "Magic".to_owned()
+        ])));
+        assert_eq!(
+            poison.effects,
+            [Effect::Apply {
+                side: Side::Other,
+                ids: vec!["AI_PoisonOnHit_Damage".to_owned()],
+            }]
         );
     }
 
@@ -2966,6 +3105,24 @@ mod tests {
         assert!(takes_ammo(&book, "Bow_RapidAttack_Standard"));
         assert!(takes_ammo(&book, "Bow_RapidAttack_KnockBack"));
         assert!(!takes_ammo(&book, "Bow_ExplosionShot_Projectile"));
+    }
+
+    /// build 25810808. retail: the penetrating shot 1.5 of a normal shot (6,137.997 s), the evade
+    /// shot 0.9 (164.129 s). the two rows with no retail hit stay without the ammo
+    #[test]
+    fn the_penetrating_and_the_evade_shot_take_the_ammo() {
+        let book = ranged_abilities(&[
+            "Bow_Penetrating_Attack",
+            "Bow_Penetrating_AttackA1",
+            "BowAttackKnockBack",
+            "Bow_Penetrating_AttackA2",
+            "BowAttackJumpBack",
+        ]);
+        assert!(takes_ammo(&book, "Bow_Penetrating_Attack"));
+        assert!(takes_ammo(&book, "Bow_Penetrating_AttackA1"));
+        assert!(takes_ammo(&book, "BowAttackKnockBack"));
+        assert!(!takes_ammo(&book, "Bow_Penetrating_AttackA2"));
+        assert!(!takes_ammo(&book, "BowAttackJumpBack"));
     }
 
     /// The musket rows of build 25810808. Retail (level 17, one fight): the normal shot hits for

@@ -30,10 +30,13 @@
 //! ([`SimWorld::spell_heal_base`]).
 //!
 //! A mob holds the abilities that its status effects equip (`EquipAbility`): a player's hit
-//! on it fires those of `OnHitTaken` ([`SimWorld::run_mob_hit_taken`]).
+//! on it fires those of `OnHitTaken` ([`SimWorld::run_mob_hit_taken`]). Its own landed hit, its
+//! first target and its death fire the [`nw_content::passive_abilities::MOB_EVENT_ABILITIES`] only
+//! ([`SimWorld::run_mob_hit`], [`SimWorld::run_mob_events`]).
 //!
-//! Not run: the passives of the mobs' own tables (`AIAbilityTable`), a knockback of a player
-//! (Unknown), and a hit on a mob of another sim gives no effect to that mob.
+//! Not run: the other passives of the mobs' own tables (`AIAbilityTable`), a knockback of a player
+//! (Unknown), and a hit on a mob of another sim gives no effect to that mob, as a mob's hit on a
+//! player of another sim gives that player none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,7 +44,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_content::passive_abilities::{
     AppliedHit, Condition, CooldownScope, Effect, EffectMatch, HitRule, PassiveAbilities,
-    PassiveAbility, Scale, Side, Trigger, Vital,
+    PassiveAbility, Scale, Side, Trigger, Vital, runs_on_mob_events,
 };
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
@@ -49,13 +52,14 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::AbilityState;
 use nw_messages::items::FIRST_VERSION;
 use nw_messages::{AdjustFxScriptsMsg, ServerMessage};
-use nw_sim_core::{EquipLoad, Position};
+use nw_sim_core::{EquipLoad, Position, mob_hit};
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY, held_abilities};
 use super::attack::Vitals;
 use super::gear::Gear;
 use super::script_facts::held_status_effects;
 use super::script_step::tree_of;
+use super::spell_areas::NO_ARMOR_SHARE;
 use super::status_effects::{Application, CastOf, StatusEffects, VitalsTick};
 use super::{Body, Player, SimWorld};
 use crate::mobs::spawn_index;
@@ -350,16 +354,23 @@ impl PlayWindows {
     }
 }
 
-/// When each passive ability of a player may fire again.
+/// When each passive ability of a player or a mob may fire again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct PassiveReady {
     /// Server time from which each ability (lowercase id) fires again.
     ready_ms: HashMap<String, u64>,
     /// The casts of the player that healed others lately, each with the target.
     healed: HashSet<(CastOf, u64)>,
+    /// The mob has had a target since it was last without one.
+    in_fight: bool,
 }
 
 impl PassiveReady {
+    /// Whether the mob is in the fight that its `OnTargetSet` abilities ran for.
+    pub(super) const fn in_fight(&self) -> bool {
+        self.in_fight
+    }
+
     fn ready(&self, id: &str, now_ms: u64) -> bool {
         self.ready_ms
             .get(&id.to_lowercase())
@@ -1203,7 +1214,7 @@ impl SimWorld {
     /// between it and the other side `mob` (a mob, or a player in PvP; of damage row `row`;
     /// `dealt` whether it dealt damage) at `now_ms` by `content`, when its passives may fire
     /// again and the effects of both sides; `None` for a player with no ability.
-    fn with_event<T>(
+    pub(super) fn with_event<T>(
         &self,
         content: &PlayerContent,
         (entity, mob): (Entity, u64),
@@ -1845,16 +1856,18 @@ impl SimWorld {
         }
     }
 
-    /// The abilities that the status effects mob `mob` holds equip (`EquipAbility`) and that
-    /// the hit of player `attacker` (damage row `row`; `dealt` whether it dealt damage) fires as
-    /// a hit the mob took (`OnHitTaken`) at `now_ms`, by `content`. Client data (build
+    /// The abilities that the status effects mob `mob` holds equip (`EquipAbility`) and that an
+    /// event of `triggers` with player `other` (`None`: with no other side) fires at `now_ms`, by
+    /// `content`; the hit has the damage row `row` and `dealt` damage. Client data (build
     /// 25810808): `VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`
     /// (`OnHitTaken`, `OtherApplyStatusEffect` `VoidGauntlet_EssenceRupture_Heal`): each hit on
-    /// the ruptured mob heals its attacker.
-    fn fired_on_mob<'a>(
+    /// the ruptured mob heals its attacker. An event other than a hit the mob took fires the
+    /// abilities of [`runs_on_mob_events`] only.
+    fn fired_of_mob<'a>(
         &self,
         content: &'a PlayerContent,
-        (mob, attacker): (u64, Entity),
+        (mob, other): (u64, Option<Entity>),
+        triggers: &[Trigger],
         (row, dealt): (Option<RowKey>, bool),
         now_ms: u64,
     ) -> Vec<Fired<'a>> {
@@ -1864,26 +1877,28 @@ impl SimWorld {
         let held: Vec<HeldAbility<'_>> = effects
             .equip_abilities(&content.status_effects)
             .into_iter()
+            .filter(|ability| triggers.contains(&Trigger::HitTaken) || runs_on_mob_events(ability))
             .map(|ability| (ability, PLAIN_ABILITY))
             .collect();
         if held.is_empty() {
             return Vec::new();
         }
-        let (Some(holder), Some(player)) = (
-            self.mob_view(mob, now_ms),
-            self.world.get::<Player>(attacker),
-        ) else {
+        let Some(holder) = self.mob_view(mob, now_ms) else {
             return Vec::new();
         };
+        let player = other.and_then(|other| self.world.get::<Player>(other));
+        if other.is_some() && player.is_none() {
+            return Vec::new();
+        }
         let arms = HolderArms::default();
         let event = PassiveEvent {
-            triggers: &[Trigger::HitTaken],
+            triggers,
             row,
             dealt,
-            distance_m: self.distance_to_other(attacker, mob),
+            distance_m: other.map_or(0.0, |other| self.distance_to_other(other, mob)),
             holder,
-            other: self
-                .player_facts(attacker, content, now_ms)
+            other: other
+                .and_then(|other| self.player_facts(other, content, now_ms))
                 .map(|facts| facts.view),
             arms: &arms,
             crowds: None,
@@ -1903,14 +1918,14 @@ impl SimWorld {
             &event,
             (
                 &content.status_effects,
-                (Some(effects), Some(&player.status_effects)),
+                (Some(effects), player.map(|player| &player.status_effects)),
             ),
             now_ms,
         )
     }
 
     /// The share of the hit of player `attacker` (damage row `row`) on mob `mob` at `now_ms`
-    /// that the abilities of the mob's effects let through ([`Self::fired_on_mob`]).
+    /// that the abilities of the mob's effects let through ([`Self::fired_of_mob`]).
     pub(super) fn mob_taken_scale(
         &self,
         (mob, attacker): (u64, Entity),
@@ -1918,12 +1933,18 @@ impl SimWorld {
         now_ms: u64,
     ) -> f64 {
         let content = Arc::clone(&self.content);
-        HitMods::of(&self.fired_on_mob(&content, (mob, attacker), (row, true), now_ms))
-            .taken_scale()
+        HitMods::of(&self.fired_of_mob(
+            &content,
+            (mob, Some(attacker)),
+            &[Trigger::HitTaken],
+            (row, true),
+            now_ms,
+        ))
+        .taken_scale()
     }
 
     /// Runs the abilities of the effects mob `mob` holds that the landed hit of player
-    /// `attacker` (damage row `row`, `amount` dealt) fires at `now_ms` ([`Self::fired_on_mob`]):
+    /// `attacker` (damage row `row`, `amount` dealt) fires at `now_ms` ([`Self::fired_of_mob`]):
     /// their effects on the mob and on the attacker (an effect on the attacker takes `amount`
     /// as its hit: the heal of `HealthModifierDamageBased`), the mob effects they end, and
     /// their cooldowns. Their hit changes ran before the hit ([`Self::mob_taken_scale`]).
@@ -1933,8 +1954,6 @@ impl SimWorld {
         (row, amount): (Option<RowKey>, u32),
         now_ms: u64,
     ) {
-        let content = Arc::clone(&self.content);
-        let fired = self.fired_on_mob(&content, (mob, attacker), (row, amount > 0), now_ms);
         let Some(number) = self
             .world
             .get::<Player>(attacker)
@@ -1942,13 +1961,104 @@ impl SimWorld {
         else {
             return;
         };
-        let rules = &content.status_effects;
-        let server_ms = self.server_ms;
-        let data = Arc::clone(&self.combat.data);
         let hit = Application {
             hit_amount: f64::from(amount),
             ..Application::plain(number)
         };
+        self.run_of_mob(
+            (mob, Some((attacker, number))),
+            &[Trigger::HitTaken],
+            ((row, amount > 0), hit),
+            now_ms,
+        );
+    }
+
+    /// Runs the buff abilities of mob `mob` that its landed hit (damage row `row`, `amount` dealt)
+    /// on player `target` fires at `now_ms` (`OnHit`): the poison of `AI_PoisonOnHit`. What it puts
+    /// on takes the mob's plain hit as its base, not this hit. Observed (18 retail poisonings): each
+    /// tick is 5 % of the base before armor, whatever the hit's row, and the mob's damage buffs do
+    /// not raise it. Inferred: a blocked hit gives none; the caller leaves it out.
+    pub(super) fn run_mob_hit(
+        &mut self,
+        (mob, target): (u64, Entity),
+        (row, amount): (Option<RowKey>, u32),
+        now_ms: u64,
+    ) {
+        let (Some(base), Some(number)) = (
+            self.mobs
+                .get(mob)
+                .map(|state| mob_hit(&state.attack, NO_ARMOR_SHARE).amount),
+            self.world.get::<Player>(target).map(|player| player.number),
+        ) else {
+            return;
+        };
+        let hit = Application {
+            hit_amount: f64::from(base),
+            ..Application::plain(mob)
+        };
+        self.run_of_mob(
+            (mob, Some((target, number))),
+            &[Trigger::Hit],
+            ((row, amount > 0), hit),
+            now_ms,
+        );
+    }
+
+    /// Runs the buff abilities of the mobs that a death or the first target of a fight fires at
+    /// `now_ms`. It runs before a dead mob loses its effects, so each death fires once, and a mob
+    /// without a target is out of its fight: its next target starts another.
+    pub(super) fn run_mob_events(&mut self, now_ms: u64) {
+        let content = Arc::clone(&self.content);
+        let holders: Vec<u64> = self
+            .mob_effects
+            .iter()
+            .filter(|(_, effects)| {
+                effects
+                    .equip_abilities(&content.status_effects)
+                    .into_iter()
+                    .any(runs_on_mob_events)
+            })
+            .map(|(mob, _)| *mob)
+            .collect();
+        for mob in holders {
+            let Some(dead) = self.mobs.get(mob).map(|state| state.health.is_dead()) else {
+                continue;
+            };
+            let fights = !dead && self.mobs.target(mob).is_some();
+            let ready = self.mob_passives.entry(mob).or_default();
+            let starts = fights && !ready.in_fight;
+            ready.in_fight = fights;
+            let triggers: &[Trigger] = if dead {
+                &[Trigger::HasDied, Trigger::Death]
+            } else if starts {
+                &[Trigger::TargetSet]
+            } else {
+                continue;
+            };
+            let no_hit = ((None, false), Application::plain(mob));
+            self.run_of_mob((mob, None), triggers, no_hit, now_ms);
+        }
+    }
+
+    /// Runs what an event of `triggers` of mob `mob` with the player `other` (entity and number)
+    /// fires at `now_ms` ([`Self::fired_of_mob`]); an effect on the player goes on as `hit`.
+    fn run_of_mob(
+        &mut self,
+        (mob, other): (u64, Option<(Entity, u64)>),
+        triggers: &[Trigger],
+        (row, hit): ((Option<RowKey>, bool), Application),
+        now_ms: u64,
+    ) {
+        let content = Arc::clone(&self.content);
+        let holder_and_other = (mob, other.map(|(entity, _)| entity));
+        let side_of = |side: Side| match side {
+            Side::Holder => Some(mob),
+            Side::Other => other.map(|(_, number)| number),
+        };
+        let fired = self.fired_of_mob(&content, holder_and_other, triggers, row, now_ms);
+        let rules = &content.status_effects;
+        let server_ms = self.server_ms;
+        let data = Arc::clone(&self.combat.data);
         for Fired {
             ability, potency, ..
         } in &fired
@@ -1968,7 +2078,9 @@ impl SimWorld {
                         side: Side::Other,
                         ids,
                     } => {
-                        if let Some(mut player) = self.world.get_mut::<Player>(attacker) {
+                        if let Some((entity, _)) = other
+                            && let Some(mut player) = self.world.get_mut::<Player>(entity)
+                        {
                             for id in ids {
                                 player.status_effects.add_named(rules, id, hit, server_ms);
                             }
@@ -1979,11 +2091,9 @@ impl SimWorld {
                         matched,
                         seconds,
                     } => {
-                        let on = match side {
-                            Side::Holder => mob,
-                            Side::Other => number,
-                        };
-                        if let Some(effects) = self.other_effects_mut(on) {
+                        if let Some(on) = side_of(*side)
+                            && let Some(effects) = self.other_effects_mut(on)
+                        {
                             effects.lengthen(rules, matched, signed_ms(*seconds), server_ms);
                         }
                     }
@@ -2002,11 +2112,9 @@ impl SimWorld {
                         }
                     }
                     Effect::Cleanse { side, .. } | Effect::EffectTime { side, .. } => {
-                        let on = match side {
-                            Side::Holder => mob,
-                            Side::Other => number,
-                        };
-                        self.change_effects((mob, on), effect, now_ms);
+                        if let Some(on) = side_of(*side) {
+                            self.change_effects((mob, on), effect, now_ms);
+                        }
                     }
                     // A mob holds no mana, stamina, combo points or cooldowns of the player tables,
                     // and a mob's knockback of its attacker is not run (module text); the hit
@@ -2271,10 +2379,20 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use nw_content::combat::MobSpell;
     use nw_content::generated::AbilityData;
+    use nw_content::player_abilities::SpellRow;
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
 
     use super::*;
+    use crate::combat::test_support::{test_data_of, test_source};
+    use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
+    use crate::mobs::mob_entity;
+    use crate::world::tests::{
+        CELL_M, NOW as FIGHT_MS, connection, hold_block, join, table, test_spawn, tick,
+        world_with_spawns,
+    };
 
     const NOW: u64 = 10_000;
     static NO_ARMS: HolderArms = HolderArms {
@@ -2287,6 +2405,237 @@ mod tests {
     const PARENT: &str = "Passive_Test_Parent";
     const HELPER: &str = "Passive_Test_Parent_Helper";
     const KILL: &str = "Passive_Test_OnKill";
+
+    const ELITE_BUFF: &str = "Test_Elite_Buff";
+    const POISON: &str = "AI_PoisonOnHit_Damage";
+    const MOB_X: f32 = CELL_M / 2.0;
+    const PLAYER_AWAY_M: f32 = 2.0;
+    const ATTACK: &str = "1H_Sword_Attack1";
+    const TICK_MS: u64 = 33;
+
+    /// The status effect `id` that lasts until it is taken off.
+    pub(in crate::world) fn effect_row(id: &str) -> EffectSourceRow {
+        EffectSourceRow {
+            status_id: id.to_owned(),
+            ..EffectSourceRow::default()
+        }
+    }
+
+    /// A mob that fights player 1 and holds a buff that equips the ability `row`; it knows the
+    /// spells `spells`, and there are the status effects `effects`.
+    fn fighting_mob(
+        row: AbilityData,
+        spells: Vec<SpellRow>,
+        mut effects: Vec<EffectSourceRow>,
+    ) -> SimWorld {
+        let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, 1, MOB_X + PLAYER_AWAY_M);
+        let mut source = test_source();
+        source
+            .mob_spells
+            .extend(spells.into_iter().map(|row| MobSpell {
+                row,
+                flies: false,
+                table: Some(TEST_MOB_TABLE.to_owned()),
+                channel_s: None,
+            }));
+        world.combat.data = Arc::new(test_data_of(source));
+        effects.push(EffectSourceRow {
+            equip_ability: Some(row.ability_id.clone()),
+            ..effect_row(ELITE_BUFF)
+        });
+        let content = Arc::make_mut(&mut world.content);
+        content.status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects,
+            ..StatusEffectSource::default()
+        });
+        content.passive_abilities = PassiveAbilities::build(&[row], []);
+        fight(&mut world, FIGHT_MS);
+        let rules = world.content.status_effects.clone();
+        let server_ms = world.server_ms;
+        assert!(
+            world
+                .mob_effects
+                .entry(mob_entity(0))
+                .or_default()
+                .add_by_id(&rules, ELITE_BUFF, 1.0, mob_entity(0), server_ms)
+        );
+        world
+    }
+
+    /// Player 1 hits the mob at `now_ms`, which takes it as its target.
+    fn fight(world: &mut SimWorld, now_ms: u64) {
+        world
+            .attack(&connection(1), mob_entity(0), ATTACK, now_ms)
+            .expect("hit");
+        tick(world, now_ms + TICK_MS);
+        assert_eq!(world.mobs.target(mob_entity(0)), Some(1));
+    }
+
+    /// [`fighting_mob`] whose ability `id` casts `spell` on `event`.
+    pub(in crate::world) fn elite(
+        (id, event): (&str, &str),
+        spell: SpellRow,
+        effects: Vec<EffectSourceRow>,
+    ) -> SimWorld {
+        let ability = row(serde_json::json!({
+            "ability_id": id, event: true, "cast_spell": spell.id,
+        }));
+        fighting_mob(ability, vec![spell], effects)
+    }
+
+    /// An area of a mob with the id `id`.
+    fn area_spell(id: &str) -> SpellRow {
+        SpellRow {
+            id: id.to_owned(),
+            types: None,
+            shape: None,
+            radius_m: Some(5.0),
+            cast_distance_m: None,
+            duration_ms: Some(5_000),
+            damage_row: None,
+            status_effects: Vec::new(),
+            target_types: Some("Enemy".to_owned()),
+            mana_cost: None,
+            projectile: None,
+            clear_on_exit: false,
+            clear_on_end: false,
+            secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
+            attach_to_owner: false,
+            blasts: Vec::new(),
+            ahead_box: None,
+        }
+    }
+
+    /// `AI_PoisonOnHit_Damage` of build 25810808: 20 s, a tick each second, 0.05 of the hit.
+    fn poison() -> EffectSourceRow {
+        EffectSourceRow {
+            base_duration_s: Some(20.0),
+            tick_s: Some(1.0),
+            stack_max: Some(1),
+            hit_share: Some(-0.05),
+            ..effect_row(POISON)
+        }
+    }
+
+    /// A mob whose ability `id` puts [`POISON`] on who it hits.
+    fn poisoner(id: &str) -> SimWorld {
+        let ability = row(serde_json::json!({
+            "ability_id": id, "on_hit": true, "other_apply_status_effect": POISON,
+        }));
+        fighting_mob(ability, Vec::new(), vec![poison()])
+    }
+
+    fn poisoned(world: &mut SimWorld) -> bool {
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .status_effects
+            .holds(lowercase_crc32(POISON))
+    }
+
+    /// A hit of the mob's test row lands on player 1.
+    fn mob_hits(world: &mut SimWorld, now_ms: u64) {
+        let at = world.mobs.get(mob_entity(0)).expect("mob").position;
+        world.mob_area_hit(
+            mob_entity(0),
+            (1, at),
+            (TEST_MOB_TABLE, TEST_MOB_ROW),
+            now_ms,
+        );
+    }
+
+    /// Retail (18 poisonings): the hit of `AI_PoisonOnHit` poisons. Inferred: a blocked one does
+    /// not.
+    #[test]
+    fn a_landed_hit_of_a_poisoner_poisons_and_a_blocked_one_does_not() {
+        for blocks in [false, true] {
+            let mut world = poisoner("AI_PoisonOnHit");
+            hold_block(&mut world, 1, blocks);
+            assert!(!poisoned(&mut world));
+            mob_hits(&mut world, FIGHT_MS + 2 * TICK_MS);
+            assert_eq!(poisoned(&mut world), !blocks, "blocks: {blocks}");
+        }
+    }
+
+    /// Retail (18 poisonings): a tick is 5 % of the mob's base before armor, whatever the hit dealt.
+    #[test]
+    fn a_poison_tick_is_a_share_of_the_mob_s_base_and_not_of_its_hit() {
+        const POISON_SHARE: f64 = 0.05;
+        for dealt in [1, 999] {
+            let mut world = poisoner("AI_PoisonOnHit");
+            let entity = world.player_by_number(1).expect("player");
+            let health = |world: &SimWorld| {
+                let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+                vitals.health.current()
+            };
+            let base = mob_hit(
+                &world.mobs.get(mob_entity(0)).expect("mob").attack,
+                NO_ARMOR_SHARE,
+            );
+            let tick = (f64::from(base.amount) * POISON_SHARE).round() as u32;
+            let before = health(&world);
+            world.run_mob_hit((mob_entity(0), entity), (None, dealt), FIGHT_MS + TICK_MS);
+            world.tick_status_effects(FIGHT_MS + TICK_MS);
+            assert!(tick > 0);
+            assert_eq!(before - health(&world), tick, "a hit of {dealt}");
+        }
+    }
+
+    /// Retail: an aura comes at the first target of a fight, and again only for a target after the
+    /// mob had none.
+    #[test]
+    fn a_target_ability_runs_once_in_a_fight() {
+        const LATER_MS: u64 = 5_000;
+        let mut world = elite(
+            ("AI_Frost_Aura", "on_target_set"),
+            area_spell("AI_FrostAura"),
+            Vec::new(),
+        );
+        world.tick_status_effects(FIGHT_MS);
+        world.tick_status_effects(FIGHT_MS);
+        assert_eq!(world.spell_areas.len(), 1, "once");
+        world.mobs.forget(1);
+        world.tick_status_effects(FIGHT_MS);
+        world.tick_spell_areas(FIGHT_MS);
+        assert!(world.spell_areas.is_empty(), "the fight is over");
+        fight(&mut world, FIGHT_MS + LATER_MS);
+        world.tick_status_effects(FIGHT_MS + LATER_MS);
+        assert_eq!(world.spell_areas.len(), 1, "a new fight");
+    }
+
+    /// The buff's name shows and its ability does nothing: `ability` on a first target.
+    fn starts_nothing_on_a_target(ability: &str) {
+        let mut world = elite((ability, "on_target_set"), area_spell(ability), Vec::new());
+        world.tick_status_effects(FIGHT_MS);
+        assert!(world.spell_areas.is_empty(), "{ability}");
+        assert!(
+            world.mob_effects[&mob_entity(0)].holds(lowercase_crc32(ELITE_BUFF)),
+            "{ability}: the buff stays"
+        );
+    }
+
+    #[test]
+    fn the_slime_buff_starts_nothing() {
+        starts_nothing_on_a_target("AI_Slime");
+    }
+
+    #[test]
+    fn the_projectile_shield_buff_starts_nothing() {
+        starts_nothing_on_a_target("AI_ProjectileShield");
+    }
+
+    #[test]
+    fn the_pillar_goat_buff_does_nothing_on_a_hit() {
+        let mut world = poisoner("AI_PillarGoat_Knockback");
+        mob_hits(&mut world, FIGHT_MS + 2 * TICK_MS);
+        assert!(!poisoned(&mut world));
+    }
 
     fn row(fields: serde_json::Value) -> AbilityData {
         serde_json::from_value(fields).expect("row")

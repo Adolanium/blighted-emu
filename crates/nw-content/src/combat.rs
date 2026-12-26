@@ -18,7 +18,7 @@ use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, S
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
 use crate::perk_effects::GearScoreScale;
-use crate::player_abilities::{PlayerAbilities, SpellRow};
+use crate::player_abilities::{PlayerAbilities, SpellRow, hits_in_own_volume};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_items::{ComboRule, PlayerItems};
 use crate::player_slayer::PlayerSlayer;
@@ -2301,11 +2301,22 @@ impl CombatData {
         }
     }
 
-    /// This data with the player's ability table `abilities`.
+    /// This data with the player's ability table `abilities`. A creature's spell of
+    /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
+    /// it; every other one stays as its `SpellData` row makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
+        let mut mob_spells = self.mob_spells;
+        for row in &abilities.spells {
+            if hits_in_own_volume(&row.id)
+                && let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase())
+            {
+                spell.row.blasts.clone_from(&row.blasts);
+            }
+        }
         Self {
+            mob_spells,
             player_abilities: abilities,
             script_hits,
             ..self
@@ -3053,6 +3064,45 @@ mod tests {
             table: row.damage_table.clone(),
             channel_s: None,
         }
+    }
+
+    /// Slice `Elite_Explosion` of build 25810808. The damage volumes of a player's spell stay out of
+    /// the creature's copy.
+    #[test]
+    fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
+        use crate::player_abilities::SpellBlast;
+        const BLAST: &str = "AI_Explosion";
+        let named = |id: &str| {
+            let mut spell = mob_bomb();
+            id.clone_into(&mut spell.row.id);
+            spell
+        };
+        let volume = SpellBlast {
+            after_ms: 1_700,
+            until_ms: Some(1_900),
+            radius_m: 5.0,
+            damage_row: "Explosion".to_owned(),
+        };
+        let data = CombatData::build(
+            CombatSource {
+                mob_spells: vec![named(BLAST), named(MOB_SPELL)],
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data")
+        .with_player_abilities(PlayerAbilities {
+            spells: [BLAST, MOB_SPELL]
+                .map(|id| SpellRow {
+                    blasts: vec![volume.clone()],
+                    ..named(id).row
+                })
+                .to_vec(),
+            ..PlayerAbilities::default()
+        });
+        let blasts = |id: &str| data.spell_by_id(id).expect("spell").row.blasts.clone();
+        assert_eq!(blasts(BLAST), [volume]);
+        assert_eq!(blasts(MOB_SPELL), []);
     }
 
     #[test]

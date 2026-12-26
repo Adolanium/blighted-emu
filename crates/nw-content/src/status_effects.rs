@@ -24,7 +24,7 @@ use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_COUNT;
-use crate::generated::StatusEffectData;
+use crate::generated::{AbilityData, StatusEffectData};
 use crate::passive_abilities::Compare;
 
 /// Separates the entries of a list cell (`EffectCategories`, `AddStatusEffects`, mods).
@@ -421,6 +421,10 @@ pub struct StatusEffectRule {
     /// of foes: the share its holder's hits gain (`AI_Damage_Buff`, `AI_Brutal`: 0.25). a mob's
     /// only: a player's equipped abilities run as passives
     pub equipped_damage: f64,
+    /// the share its `EquipAbility` adds to what a block of the holder's hit costs
+    /// (`AbilityData.BlockDamage` of an ability that asks for no event: `AI_Shattering` 0.5).
+    /// for a mob: a player's block price reads its passives instead
+    pub equipped_block_stamina: f64,
     /// `EquipAbility`: the ability its holder holds while it holds the effect
     /// (`VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`).
     pub equip_ability: Option<String>,
@@ -721,6 +725,8 @@ pub struct EffectSourceRow {
     pub stagger_reduction: Option<f64>,
     /// `BaseDamage` of the same row, when it asks for no event and no number of foes.
     pub equipped_damage: Option<f64>,
+    /// `BlockDamage` of the same `EquipAbility`
+    pub equipped_block_stamina: Option<f64>,
     /// `EquipAbility`.
     pub equip_ability: Option<String>,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
@@ -912,6 +918,7 @@ impl EffectSourceRow {
             // Its equip ability's: the row alone does not have it ([`StatusEffectSource`]).
             stagger_reduction: None,
             equipped_damage: None,
+            equipped_block_stamina: None,
             equip_ability: row
                 .equip_ability
                 .as_deref()
@@ -992,17 +999,21 @@ impl StatusEffectSource {
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.ability_id.to_lowercase(), row.stagger_damage_reduction?)))
             .collect();
-        let equipped_damages: HashMap<String, f64> = tables
-            .ability_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter(|row| {
-                row.on_hit != Some(true)
-                    && row.on_hit_taken != Some(true)
-                    && row.num_around_me.is_none()
-            })
-            .filter_map(|row| Some((row.ability_id.to_lowercase(), row.base_damage?)))
-            .collect();
+        let eventless = |cell: fn(&AbilityData) -> Option<f64>| -> HashMap<String, f64> {
+            tables
+                .ability_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    row.on_hit != Some(true)
+                        && row.on_hit_taken != Some(true)
+                        && row.num_around_me.is_none()
+                })
+                .filter_map(|row| Some((row.ability_id.to_lowercase(), cell(row)?)))
+                .collect()
+        };
+        let equipped_damages = eventless(|row| row.base_damage);
+        let equipped_block_staminas = eventless(|row| row.block_damage);
         Self {
             effects: tables
                 .status_effect_data
@@ -1019,6 +1030,7 @@ impl StatusEffectSource {
                     EffectSourceRow {
                         stagger_reduction: of_ability(&stagger_reductions),
                         equipped_damage: of_ability(&equipped_damages),
+                        equipped_block_stamina: of_ability(&equipped_block_staminas),
                         ..EffectSourceRow::of(row)
                     }
                 })
@@ -1245,6 +1257,7 @@ fn rule(
         block_stamina_mod: row.block_stamina_mod.unwrap_or(0.0),
         stagger_reduction: row.stagger_reduction.unwrap_or(0.0),
         equipped_damage: row.equipped_damage.unwrap_or(0.0),
+        equipped_block_stamina: row.equipped_block_stamina.unwrap_or(0.0),
         equip_ability: row.equip_ability.clone(),
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),
@@ -1741,5 +1754,45 @@ mod tests {
             "exp_woodworking": "StatFX_Silence_ON",
         }));
         assert_eq!(EffectSourceRow::of(&silence).rewards, RewardMods::default());
+    }
+
+    /// rows of build 25810808: `AI_StaminaDamage_Buff` equips `AI_Shattering` (`BlockDamage` 0.5,
+    /// no event). an ability of a landed hit is no part of a block's price
+    #[test]
+    fn an_equipped_ability_raises_the_price_of_a_block() {
+        fn sheet<T>(rows: Vec<T>) -> crate::table::Table<T> {
+            crate::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows,
+            }
+        }
+        let rules = StatusEffectRules::from_tables(&Tables {
+            status_effect_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "status_id": "AI_StaminaDamage_Buff", "equip_ability": "AI_Shattering" },
+                    { "status_id": "Test_OnHit", "equip_ability": "Test_OnHit_Ability" },
+                    { "status_id": "Test_Plain" },
+                ]))
+                .expect("rows"),
+            )],
+            ability_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "ability_id": "AI_Shattering", "block_damage": 0.5 },
+                    { "ability_id": "Test_OnHit_Ability", "block_damage": 0.5, "on_hit": true },
+                ]))
+                .expect("rows"),
+            )],
+            ..Tables::default()
+        });
+        for (effect, raise) in [
+            ("AI_StaminaDamage_Buff", 0.5),
+            ("Test_OnHit", 0.0),
+            ("Test_Plain", 0.0),
+        ] {
+            let rule = rules.by_id(effect).expect(effect);
+            assert_eq!(rule.equipped_block_stamina, raise, "{effect}");
+            assert_eq!(rule.equipped_damage, 0.0, "{effect}");
+        }
     }
 }
