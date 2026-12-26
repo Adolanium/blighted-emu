@@ -28,6 +28,8 @@ const MOST_DELAY_MS: u64 = 350;
 /// How long the client looks at the gaps before it cuts the delay (Observed:
 /// `g_actionStateDynInterpMaxSamplePeriodInMS`).
 const WINDOW_MS: u64 = 750;
+/// For how long after a state its copies come: a window that ends then ends with a state.
+const COPIES_MS: u64 = TICK_MS;
 /// Shorter gaps cut it only when they are this much shorter (Observed:
 /// `g_actionStateDynInterpValueDecreaseThreshold`).
 const SHORTER_MS: u64 = 5;
@@ -66,11 +68,13 @@ pub(super) struct MobPlace {
 /// Checked with 624 places of a moving target that the client sent in homing inputs (retail
 /// recordings): the middle error is 4 cm for a mob that walks for over 2 s (67 moves) and 1 cm at a
 /// fight's start (19 moves). Only a few moves are of a mob just off its rest: 5 in the first 0.75 s
-/// (1 cm), 2 up to 2 s (5 cm).
+/// (1 cm), 2 up to 2 s (2 cm).
 ///
-/// The client cuts the delay only when a state comes before the next frame after [`WINDOW_MS`], which
-/// the server cannot know. Against a copy of the client's code this is 36 ms off in the mean in the
-/// first 4 s of a walk from a rest, 16 ms of it too early; no other window is better by over 2 ms.
+/// The window ends in the first frame after [`WINDOW_MS`], with a state or without one, and only one
+/// that ends with a state cuts the delay (`FUN_144872440`). The server cannot know in which frame a
+/// client's windows end. Against a copy of the client's code this is 36 ms off in the mean in the
+/// first 4 s of a walk from a long rest, 8 ms of it too early; two clients of equal streams are
+/// 28 ms apart.
 #[derive(Debug)]
 struct DrawDelay {
     drawn_ms: u64,
@@ -99,10 +103,22 @@ impl Default for DrawDelay {
 }
 
 impl DrawDelay {
-    /// One tick on, with the mob's newest state of `sent_ms`; gives the delay, ms.
-    fn tick(&mut self, sent_ms: Option<u64>, fights: bool) -> u64 {
-        if let Some(sent_ms) = sent_ms.filter(|_| sent_ms != self.newest_ms) {
-            self.arrives(sent_ms, fights);
+    /// The tick at `now_ms`, with the mob's newest state of `sent_ms`; gives the delay, ms.
+    fn tick(&mut self, now_ms: u64, sent_ms: Option<u64>, fights: bool) -> u64 {
+        let new = sent_ms.filter(|_| sent_ms != self.newest_ms);
+        let released = self
+            .cut_ms
+            .take_if(|cut_ms| now_ms.saturating_sub(*cut_ms) >= CUT_HOLDS_MS)
+            .is_some();
+        let changed = new.is_some_and(|sent_ms| self.arrives(sent_ms, fights));
+        let over = released || now_ms.saturating_sub(self.window_ms) > WINDOW_MS;
+        if let Some(newest_ms) = self.newest_ms.filter(|_| changed || over) {
+            let with_state = now_ms.saturating_sub(newest_ms) <= COPIES_MS;
+            if !changed && with_state && self.longest_ms + SHORTER_MS < self.target_ms {
+                self.target_ms = self.longest_ms;
+            }
+            self.window_ms = now_ms;
+            self.longest_ms = 0;
         }
         self.drawn_ms = if self.drawn_ms > self.target_ms {
             self.drawn_ms.saturating_sub(FALLS_MS).max(self.target_ms)
@@ -112,33 +128,29 @@ impl DrawDelay {
         self.drawn_ms
     }
 
-    fn arrives(&mut self, now_ms: u64, fights: bool) {
+    /// A state of `now_ms`; gives whether it changed the delay to come.
+    fn arrives(&mut self, now_ms: u64, fights: bool) -> bool {
         let starts = fights && !self.fights;
         self.fights = fights;
         let Some(before_ms) = self.newest_ms.replace(now_ms) else {
             self.window_ms = now_ms;
-            return;
+            return false;
         };
         let gap_ms = now_ms.saturating_sub(before_ms);
         self.longest_ms = self.longest_ms.max(gap_ms);
-        let holds = self
-            .cut_ms
-            .is_some_and(|cut_ms| now_ms.saturating_sub(cut_ms) < CUT_HOLDS_MS);
         if starts && self.target_ms >= CUT_FROM_MS {
             self.drawn_ms = CUT_TO_MS;
             self.target_ms = CUT_TARGET_MS;
             self.cut_ms = Some(now_ms);
-        } else if self.longest_ms > self.target_ms && self.target_ms < MOST_DELAY_MS && !holds {
+        } else if self.longest_ms > self.target_ms
+            && self.target_ms < MOST_DELAY_MS
+            && self.cut_ms.is_none()
+        {
             self.target_ms = self.longest_ms.min(MOST_DELAY_MS);
-        } else if now_ms.saturating_sub(self.window_ms) > WINDOW_MS {
-            if self.longest_ms + SHORTER_MS < self.target_ms {
-                self.target_ms = self.longest_ms;
-            }
         } else {
-            return;
+            return false;
         }
-        self.window_ms = now_ms;
-        self.longest_ms = 0;
+        true
     }
 }
 
@@ -191,7 +203,7 @@ impl MobTrails {
         } in mobs
         {
             let mut trail = self.trails.remove(&mob).unwrap_or_default();
-            let delay_ms = trail.delay.tick(sent_ms, fighting);
+            let delay_ms = trail.delay.tick(now_ms, sent_ms, fighting);
             trail.places.push_back(Stood {
                 at_ms: now_ms,
                 at,
@@ -325,7 +337,7 @@ mod tests {
                     sent_ms = now_ms;
                 }
                 fought = fights;
-                delay.tick(Some(sent_ms), fights)
+                delay.tick(now_ms, Some(sent_ms), fights)
             })
             .collect()
     }
@@ -360,6 +372,26 @@ mod tests {
         let leaves = delays(300, |tick| (tick >= 200, false));
         assert_eq!(leaves[210], REST_DELAY_MS);
         assert_eq!(leaves[299], TICK_MS);
+    }
+
+    /// The windows of a mob at rest end by time and not with its next state: a walk that starts
+    /// at any moment is drawn late for two windows at most, and for one that began in the last rest
+    /// at least.
+    #[test]
+    fn a_mob_s_delay_falls_in_the_second_window_of_its_walk() {
+        const WINDOW_TICKS: usize = (WINDOW_MS / TICK_MS) as usize + 1;
+        for starts in 200..200 + WINDOW_TICKS {
+            let leaves = delays(300, |tick| (tick >= starts as u64, false));
+            let falls = leaves
+                .iter()
+                .skip(starts)
+                .position(|delay_ms| *delay_ms < REST_DELAY_MS)
+                .expect("it falls");
+            assert!(
+                (WINDOW_TICKS - REST_TICKS as usize..=2 * WINDOW_TICKS).contains(&falls),
+                "{falls} ticks after a start at {starts}"
+            );
+        }
     }
 
     #[test]
