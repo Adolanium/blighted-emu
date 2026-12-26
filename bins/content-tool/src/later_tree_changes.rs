@@ -6,18 +6,52 @@
 //! the creatures that attack with this tree, and retail plays it in none (Observed, findings
 //! `2026-12-26-mob-trees-against-the-client.md`, section 8). That the developers took it out is
 //! Inferred, with one exception: their notes of 2024-02-14 name the mist spell of the Swamp Dryad
-//! Shamans.
+//! Shamans. The goal of a run is another one here only where the retail runs end elsewhere than
+//! the tree says, in each half of the recordings (section 18).
 
 use nw_ai::classes::{Class, class_of};
-use nw_formats::objectstream::{Element, parse_object_stream, write_object_stream};
+use nw_formats::objectstream::{
+    Element, lowercase_crc32, parse_object_stream, write_object_stream,
+};
 
 use crate::stand_in_trees::{
     CHILDREN, NAME, field, field_mut, for_each_mut, holds_text, node_name, text,
 };
 
-/// A move that left a tree: the tree's lower-case path, the selector that had it as a choice,
-/// and the task that plays it.
-type RemovedMove = (&'static str, &'static str, &'static str);
+/// One change of a tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LaterChange {
+    /// The selector `selector` lost its choice that plays `task`.
+    Removed {
+        /// The selector that had it as a choice.
+        selector: &'static str,
+        /// The task.
+        task: &'static str,
+    },
+    /// The run `node` ends at another distance range from its target, metres.
+    Goal {
+        /// The node that runs.
+        node: &'static str,
+        /// The range in Server.pak: its nearest and its farthest distance.
+        from_m: (f32, f32),
+        /// The range since.
+        to_m: (f32, f32),
+    },
+}
+
+impl LaterChange {
+    const fn removed(selector: &'static str, task: &'static str) -> Self {
+        Self::Removed { selector, task }
+    }
+
+    /// Makes the change under `tree`; the number of places it changed.
+    fn apply(self, tree: &mut Element) -> usize {
+        match self {
+            Self::Removed { selector, task } => drop_choice(tree, selector, task),
+            Self::Goal { node, from_m, to_m } => move_goal(tree, node, from_m, to_m),
+        }
+    }
+}
 
 const DAMNED_SWORD: &str =
     "sharedassets/ai/behaviortrees/damned/damnedswordsman_attacktree.behaviortree";
@@ -29,28 +63,61 @@ const SKELETON_GREATSWORD: &str = "sharedassets/ai/behaviortrees/skeleton/attack
 const SKELETON_GREATSWORD_MEDIUM: &str = "sharedassets/ai/behaviortrees/skeleton/attacktrees/skeleton_2hsword_attackbehavior_medium.behaviortree";
 const SWAMP_SHAMAN: &str =
     "sharedassets/ai/behaviortrees/swamp_dryad/swamp_dryad_shaman_combatbehavior.behaviortree";
+const UNDEAD_HUNTER: &str =
+    "sharedassets/ai/behaviortrees/undead/undead_hunter_combatbehavior.behaviortree";
 
 const CLOSE_SWORD: &str = "Attack_Close_1H_Sword_02_CAGE_Task";
 const FAR_SWORD: &str = "Attack_Far_1H_Sword_03_CAGE_Task";
 const FLURRY: &str = "Attack_2H_Flurry_CAGE_Task";
 const MISTS: &str = "Shaman_Swamp_Summon_Mists_CAGE_Task";
 
-const REMOVED_MOVES: [RemovedMove; 7] = [
-    (DAMNED_SWORD, "ChooseAttack", CLOSE_SWORD),
-    (DAMNED_SWORD_FAR, "SelectMeleeAttack", FAR_SWORD),
-    (BEACH_SAILOR, "SelectMeleeAttack", CLOSE_SWORD),
-    (SKELETON_GREATSWORD, "SelectMeleeCombatBehavior", FLURRY),
+const RANGE_MIN: &str = "RangeMinParam";
+const RANGE_MAX: &str = "RangeMaxParam";
+
+/// The changes, each with its tree's lower-case path.
+const LATER_CHANGES: [(&str, LaterChange); 8] = [
+    (
+        DAMNED_SWORD,
+        LaterChange::removed("ChooseAttack", CLOSE_SWORD),
+    ),
+    (
+        DAMNED_SWORD_FAR,
+        LaterChange::removed("SelectMeleeAttack", FAR_SWORD),
+    ),
+    (
+        BEACH_SAILOR,
+        LaterChange::removed("SelectMeleeAttack", CLOSE_SWORD),
+    ),
+    (
+        SKELETON_GREATSWORD,
+        LaterChange::removed("SelectMeleeCombatBehavior", FLURRY),
+    ),
     (
         SKELETON_GREATSWORD_MEDIUM,
-        "SelectMeleeCombatBehavior",
-        FLURRY,
+        LaterChange::removed("SelectMeleeCombatBehavior", FLURRY),
     ),
-    (SWAMP_SHAMAN, "MidRangeAttackBehavior", MISTS),
-    (SWAMP_SHAMAN, "SelectFarRangeCombatAction", MISTS),
+    (
+        SWAMP_SHAMAN,
+        LaterChange::removed("MidRangeAttackBehavior", MISTS),
+    ),
+    (
+        SWAMP_SHAMAN,
+        LaterChange::removed("SelectFarRangeCombatAction", MISTS),
+    ),
+    // Observed: the crossbow run of the Undead Hunter ends 9.5 to 11.6 m from a player who stands
+    // still (25 of 27 runs, the middle at 10.5 m), and not at the 4.5 to 6 m of the tree.
+    (
+        UNDEAD_HUNTER,
+        LaterChange::Goal {
+            node: "MoveToTargetMid",
+            from_m: (4.5, 6.0),
+            to_m: (10.0, 11.0),
+        },
+    ),
 ];
 
 /// A later change that does not fit the trees.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, PartialEq)]
 pub enum LaterChangeError {
     /// A tree does not read or write.
     #[error("{path}: {reason}")]
@@ -60,26 +127,24 @@ pub enum LaterChangeError {
         /// Why.
         reason: String,
     },
-    /// No tree has the move as this choice.
-    #[error("{tree}: {selector} has no choice {task}")]
-    NoChoice {
+    /// No tree has the place of the change.
+    #[error("{tree}: no place for {change:?}")]
+    NoPlace {
         /// The tree.
         tree: &'static str,
-        /// The selector.
-        selector: &'static str,
-        /// The task.
-        task: &'static str,
+        /// The change.
+        change: LaterChange,
     },
 }
 
-/// Takes the [`REMOVED_MOVES`] out of the tree `entries` (lower-case path and `ObjectStream`
-/// bytes), also where one holds a copy of the changed tree.
+/// Makes the [`LATER_CHANGES`] in the tree `entries` (lower-case path and `ObjectStream` bytes),
+/// also where one holds a copy of the changed tree.
 ///
 /// # Errors
 ///
-/// Returns [`LaterChangeError`] when an entry does not read or no tree has one of the moves.
-pub fn remove_moves(entries: &mut [(String, Vec<u8>)]) -> Result<(), LaterChangeError> {
-    let mut removed = [0; REMOVED_MOVES.len()];
+/// Returns [`LaterChangeError`] when an entry does not read or no tree has the place of a change.
+pub fn make_later_changes(entries: &mut [(String, Vec<u8>)]) -> Result<(), LaterChangeError> {
+    let mut made = [0; LATER_CHANGES.len()];
     for (path, bytes) in entries {
         let failed = |reason: &dyn std::fmt::Display| LaterChangeError::Stream {
             path: path.clone(),
@@ -87,34 +152,26 @@ pub fn remove_moves(entries: &mut [(String, Vec<u8>)]) -> Result<(), LaterChange
         };
         let mut root = parse_object_stream(bytes).map_err(|error| failed(&error))?;
         let mut changed = false;
-        for ((tree, selector, task), removed) in REMOVED_MOVES.iter().zip(&mut removed) {
-            let mut choices = 0;
+        for ((tree, change), made) in LATER_CHANGES.iter().zip(&mut made) {
+            let mut places = 0;
             if path == tree {
-                choices = drop_choice(&mut root, selector, task);
+                places = change.apply(&mut root);
             } else {
                 for_each_mut(&mut root, &mut |element| {
                     if is_tree(element, tree) {
-                        choices += drop_choice(element, selector, task);
+                        places += change.apply(element);
                     }
                 });
             }
-            *removed += choices;
-            changed |= choices > 0;
+            *made += places;
+            changed |= places > 0;
         }
         if changed {
             *bytes = write_object_stream(&root).map_err(|error| failed(&error))?;
         }
     }
-    match REMOVED_MOVES
-        .iter()
-        .zip(removed)
-        .find(|(_, removed)| *removed == 0)
-    {
-        Some(((tree, selector, task), _)) => Err(LaterChangeError::NoChoice {
-            tree,
-            selector,
-            task,
-        }),
+    match LATER_CHANGES.iter().zip(made).find(|(_, made)| *made == 0) {
+        Some((&(tree, change), _)) => Err(LaterChangeError::NoPlace { tree, change }),
         None => Ok(()),
     }
 }
@@ -143,6 +200,58 @@ fn drop_choice(tree: &mut Element, selector: &str, task: &str) -> usize {
     dropped
 }
 
+/// Gives each run named `node` under `tree` whose goal lies `from_m` from its target the range
+/// `to_m`; the number of runs.
+fn move_goal(tree: &mut Element, node: &str, from_m: (f32, f32), to_m: (f32, f32)) -> usize {
+    let mut moved = 0;
+    for_each_mut(tree, &mut |element| {
+        if node_name(element) != Some(node)
+            || number(element, RANGE_MIN) != Some(from_m.0)
+            || number(element, RANGE_MAX) != Some(from_m.1)
+        {
+            return;
+        }
+        set_number(element, RANGE_MIN, to_m.0);
+        set_number(element, RANGE_MAX, to_m.1);
+        moved += 1;
+    });
+    moved
+}
+
+/// The float of the parameter `name` of the node `element`; `None` too when more than one part of
+/// the node has such a parameter.
+fn number(element: &mut Element, name: &str) -> Option<f32> {
+    let mut found = Vec::new();
+    for_each_float(element, name, &mut |value| found.push(*value));
+    match found[..] {
+        [value] => Some(value),
+        _ => None,
+    }
+}
+
+fn set_number(element: &mut Element, name: &str, to: f32) {
+    for_each_float(element, name, &mut |value| *value = to);
+}
+
+/// Calls `visit` on the float of each parameter `name` under `element`.
+fn for_each_float(element: &mut Element, name: &str, visit: &mut dyn FnMut(&mut f32)) {
+    let crc = lowercase_crc32(name);
+    for_each_mut(element, &mut |parameter| {
+        if parameter.name_crc != Some(crc) {
+            return;
+        }
+        for_each_mut(parameter, &mut |part| {
+            if class_of(&part.type_id) == Some(Class::Float)
+                && let Ok(bytes) = <[u8; 4]>::try_from(part.value.as_slice())
+            {
+                let mut value = f32::from_be_bytes(bytes);
+                visit(&mut value);
+                part.value = value.to_be_bytes().to_vec();
+            }
+        });
+    });
+}
+
 #[cfg(all(test, feature = "local-data"))]
 mod tests {
     use super::*;
@@ -152,7 +261,7 @@ mod tests {
     fn a_removed_move_leaves_every_copy_of_its_tree_and_the_other_choices_stay() {
         const STAYS: &str = "Attack_Close_1H_Sword_01_CAGE_Task";
         let mut entries = entries();
-        remove_moves(&mut entries).expect("each move is a choice of its tree");
+        make_later_changes(&mut entries).expect("each change has its place");
         let mut copies = 0;
         for (path, bytes) in &entries {
             let mut root = parse_object_stream(bytes).expect("a tree");
@@ -167,10 +276,29 @@ mod tests {
         assert!(copies > 0, "trees that hold a copy");
         assert!(
             matches!(
-                remove_moves(&mut entries),
-                Err(LaterChangeError::NoChoice { .. })
+                make_later_changes(&mut entries),
+                Err(LaterChangeError::NoPlace { .. })
             ),
             "they are gone"
         );
+    }
+    #[test]
+    fn the_hunter_s_run_ends_at_the_range_of_its_crossbow() {
+        const RUN: &str = "MoveToTargetMid";
+        let mut entries = entries();
+        make_later_changes(&mut entries).expect("each change has its place");
+        let bytes = entries
+            .iter()
+            .find_map(|(path, bytes)| (path == UNDEAD_HUNTER).then_some(bytes))
+            .expect("its tree");
+        let mut root = parse_object_stream(bytes).expect("a tree");
+        let mut goals = Vec::new();
+        for_each_mut(&mut root, &mut |element| {
+            if node_name(element) == Some(RUN) {
+                goals.push((number(element, RANGE_MIN), number(element, RANGE_MAX)));
+            }
+        });
+        assert!(goals.contains(&(Some(10.0), Some(11.0))), "{goals:?}");
+        assert!(!goals.contains(&(Some(4.5), Some(6.0))), "{goals:?}");
     }
 }

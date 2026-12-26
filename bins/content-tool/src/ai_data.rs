@@ -66,7 +66,7 @@ use crate::creature_animations::{
     WeaponLook, ammo_item, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
-use crate::later_tree_changes::{LaterChangeError, remove_moves};
+use crate::later_tree_changes::{LaterChangeError, make_later_changes};
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
 use crate::player_attacks::{
@@ -1856,7 +1856,7 @@ pub fn build_ai_data(
     {
         let mut entries =
             server_pak_entries(server_pak, &KrakenDecompressor).map_err(AiDataError::from)?;
-        remove_moves(&mut entries).map_err(AiDataError::from)?;
+        make_later_changes(&mut entries).map_err(AiDataError::from)?;
         decode_entries(&mut decoder, &entries).map_err(AiDataError::from)?;
         for (path, root) in stand_in_trees(&entries).map_err(AiDataError::from)? {
             decoder
