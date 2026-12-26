@@ -60,9 +60,12 @@ impl AbilityStats {
 /// `Foc_Bonus_350_1`, `All` when a heart rune is used); `Foc_Bonus_25_1` (-0.03) has none.
 /// Ours added the 131 to every cooldown: the server's flail and life staff cooldowns ended
 /// before the client's, and the client played no animation for a press the server took
-/// (live 2026-11-14).
-fn lasting_cooldown(timer: Option<f64>, immediately: Option<&str>) -> f64 {
-    if immediately.is_some_and(|options| !options.trim().is_empty()) {
+/// (live 2026-11-14). None either for a row `of_consumables` (`OnUsedConsumable`): the client
+/// leaves it out of an ability's whole time (`FUN_1467f4b70`). Build 25810808: 7 rows, the potion
+/// perks of the earrings. Ours added them to every weapon cooldown, and the client's icon shows no
+/// number for more than its whole time (`GlobalPerk_Artifact_Set1_Earring1_2`: 0.25 more).
+fn lasting_cooldown(timer: Option<f64>, immediately: Option<&str>, of_consumables: bool) -> f64 {
+    if of_consumables || immediately.is_some_and(|options| !options.trim().is_empty()) {
         return 0.0;
     }
     timer.unwrap_or_default()
@@ -116,6 +119,7 @@ impl AttributeBonuses {
                         cooldown: lasting_cooldown(
                             row.cooldown_timer,
                             row.cdr_immediately_options.as_deref(),
+                            row.on_used_consumable.unwrap_or_default(),
                         ),
                     },
                 )
@@ -343,11 +347,19 @@ mod tests {
 
     #[test]
     fn a_cooldown_cut_at_an_event_is_no_lasting_share() {
-        assert!((lasting_cooldown(Some(-0.03), None) + 0.03).abs() < 1e-9);
-        assert!((lasting_cooldown(Some(-0.03), Some(" ")) + 0.03).abs() < 1e-9);
-        assert_eq!(lasting_cooldown(Some(-0.05), Some("AbilitySpecific")), 0.0);
-        assert_eq!(lasting_cooldown(Some(-0.07), Some("All")), 0.0);
-        assert_eq!(lasting_cooldown(None, None), 0.0);
+        assert!((lasting_cooldown(Some(-0.03), None, false) + 0.03).abs() < 1e-9);
+        assert!((lasting_cooldown(Some(-0.03), Some(" "), false) + 0.03).abs() < 1e-9);
+        assert_eq!(
+            lasting_cooldown(Some(-0.05), Some("AbilitySpecific"), false),
+            0.0
+        );
+        assert_eq!(lasting_cooldown(Some(-0.07), Some("All"), false), 0.0);
+        assert_eq!(lasting_cooldown(None, None, false), 0.0);
+    }
+
+    #[test]
+    fn a_potion_perk_leaves_the_ability_cooldowns() {
+        assert_eq!(lasting_cooldown(Some(0.25), None, true), 0.0);
     }
 
     /// The real rows: Focus 25 cuts every cooldown by 3 %; Focus 350 and the Slam's first
@@ -360,6 +372,9 @@ mod tests {
         assert!((bonuses.stats_of([("Foc_Bonus_25_1", PLAIN)]).cooldown + 0.03).abs() < 1e-9);
         for event_cut in [
             "Foc_Bonus_350_1",
+            "Ability_Perk_Earring_PotionCDR",
+            "GlobalPerk_Artifact_Set1_Earring1_2",
+            "GlobalPerk_RechargePotion",
             "Upgrade_Flail_Slam_Upgrade1",
             "Passive_Flail_Eldritch_Passive2",
             "GlobalPerk_Ability_Flail_DefensiveStrike",
