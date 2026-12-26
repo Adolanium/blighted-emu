@@ -325,7 +325,7 @@ const REWARD_TRACK_TYPE_INDEX: u64 = 4913;
 /// Type index of `MB::ItemSkinningComponentReplicatedState` (component 35).
 const ITEM_SKINNING_TYPE_INDEX: u64 = 3765;
 /// Type index of `MB::ReactionTrackingReplicatedState` (component 31).
-const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
+pub const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
 /// The own player component of the reaction tracking state (Observed: own only).
 const REACTION_TRACKING_COMPONENT: u64 = 31;
 /// Its children, and the ones a hit sets: all but child 1, `damagingGDEID` (Observed: the hit
@@ -1356,7 +1356,9 @@ pub struct HitReactionState {
     pub stun_to_breakout: f32,
     /// `reactionFlags`: how the hit was met.
     pub flags: u8,
-    /// `attackerLevel`.
+    /// `attackerLevel`: 0, except for a hit that the level gap changed. The client gives a hit
+    /// with a level here the power level and stun of the gap's row, whatever that row says
+    /// (Observed, client `FUN_146891750` and `FUN_14683ebe0`; retail: 0 in 16,762 of 16,762).
     pub attacker_level: u8,
 }
 

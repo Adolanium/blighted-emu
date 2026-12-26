@@ -5,8 +5,11 @@
 //! The kill's raw experience ([`KillRewards::raw_experience`]) is `RewardData.KillExperience`
 //! of the mob's level times the `RewardModifierData.Experience` of the mob's creature type
 //! (`VitalsBaseData.CreatureType`, a level variant takes its base's) and one plus the
-//! `LevelDisparityData.KillExpModifier` of the level gap, in 32-bit floats. The gap is the mob's
-//! level minus the player's level as the client shows it (one-based). A mob whose
+//! `LevelDisparityData.KillExpModifier` of the level gap, in 32-bit floats. The gap is
+//! [`crate::progression::Progression::level_gap`]: from the level the client shows, and none for a
+//! level 70 player, who gets the whole (Observed, retail weapon mastery of kills of a `Solo` mob 10
+//! and more levels below: at level 70, 386 fit the whole only and none the cut only; one player got
+//! the cut in 10 of 10 at level 69, then the whole at level 70). A mob whose
 //! `NoExpNoCoin` is set gives none (Observed, content bundle 25810808: the tutorial ship's
 //! sailors `Corrupted_Sailor_1H_Club_FTUE`; retail gave no experience for them and 20 for each
 //! island foe, which are `Solo`).
@@ -389,27 +392,21 @@ impl KillRewards {
         }
     }
 
-    /// The raw experience of a kill of the mob type `vitals_crc` of level `mob_level` by a
-    /// player of the one-based level `player_level` (the level the client shows: the zero-based
-    /// progression level plus one), whose `RewardData` kill experience is `base` (module note):
-    /// `base` x the creature type's experience modifier x (1 + the level gap's modifier, the
-    /// gap clamped to the table's rows), in 32-bit floats, never below 0. `None` for a mob
-    /// without a reward, an unknown mob type or a creature type without a modifier row.
-    pub fn raw_experience(
-        &self,
-        vitals_crc: u32,
-        base: u32,
-        mob_level: u32,
-        player_level: u32,
-    ) -> Option<f32> {
+    /// The raw experience of a kill of the mob type `vitals_crc` at the level gap `gap`
+    /// ([`crate::progression::Progression::level_gap`]; `None`: no modifier), whose `RewardData`
+    /// kill experience is `base` (module note): `base` x the creature type's experience modifier x
+    /// (1 + the level gap's modifier, the gap clamped to the table's rows), in 32-bit floats,
+    /// never below 0. `None` for a mob without a reward, an unknown mob type or a creature type
+    /// without a modifier row.
+    pub fn raw_experience(&self, vitals_crc: u32, base: u32, gap: Option<i64>) -> Option<f32> {
         let kind = self.mobs.get(&vitals_crc).filter(|kind| !kind.no_reward)?;
         let creature = kind
             .creature_type
             .as_ref()
             .and_then(|kind| self.creature_mods.get(&kind.to_lowercase()))?;
-        let gap = i64::from(mob_level) - i64::from(player_level);
         let scaled = single_amount(base) * single(creature.experience);
-        Some((scaled * (PLAIN + single(self.gap_modifier(gap)))).max(0.0))
+        let modifier = gap.map_or(0.0, |gap| self.gap_modifier(gap));
+        Some((scaled * (PLAIN + single(modifier))).max(0.0))
     }
 
     /// The game event a kill of the mob type `vitals_crc` of level `mob_level` fires and what it
@@ -744,8 +741,8 @@ mod tests {
     const BASE_1: u32 = 10;
     const BASE_16: u32 = 25;
 
-    fn raw(rewards: &KillRewards, vitals: &str, base: u32, mob: u32, player: u32) -> Option<f32> {
-        rewards.raw_experience(lowercase_crc32(vitals), base, mob, player)
+    fn raw(rewards: &KillRewards, vitals: &str, base: u32, mob: i64, player: i64) -> Option<f32> {
+        rewards.raw_experience(lowercase_crc32(vitals), base, Some(mob - player))
     }
 
     #[test]
@@ -768,6 +765,9 @@ mod tests {
         assert!(near(raw(&rewards, LEGION, BASE_1, 1, 11), 6.0));
         assert!(near(raw(&rewards, LEGION, BASE_1, 1, 31), 2.0));
         assert_eq!(raw(&rewards, LEGION, BASE_1, 40, 1), Some(10.0));
+        // no gap row (a level 70 player): the whole
+        let none = rewards.raw_experience(lowercase_crc32(LEGION), BASE_1, None);
+        assert_eq!(none, Some(10.0));
     }
 
     #[test]

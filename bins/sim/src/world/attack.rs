@@ -596,11 +596,9 @@ pub(super) struct MobHitStyle {
     blockable: bool,
     /// Its row's damage category: which armor takes it off.
     category: DamageCategory,
-    /// Its row's power level after the level disparity
-    /// ([`nw_content::combat::CombatData::incoming_hit`]): which hit reaction it starts
-    /// ([`super::hit_reaction`]).
+    /// Its row's power level: which hit reaction it starts ([`super::hit_reaction`]).
     power_level: u32,
-    /// Its row's `HitStun` after the level disparity, frames: how long its reaction stuns.
+    /// Its row's `HitStun`, frames: how long its reaction stuns.
     hit_stun: u32,
     /// The grit it takes from a player whose grit is on ([`AttackRow::stagger`]).
     stagger: f32,
@@ -3040,18 +3038,14 @@ impl SimWorld {
     fn goes_down(&mut self, entity: Entity, attacker: u64) -> bool {
         let attacker_player = self.player_by_number(attacker);
         let progression = &self.content.progression;
-        let level_of_player = |entity: Entity| {
-            self.world
-                .get::<Player>(entity)
-                .map(|player| progression.level_of(player.experience))
-        };
-        let attacker_level = self
-            .mobs
-            .level(attacker)
-            .or_else(|| attacker_player.and_then(level_of_player));
-        let gap = attacker_level
-            .zip(level_of_player(entity))
-            .map(|(attacker, own)| i64::from(attacker) - i64::from(own));
+        let experience_of = |entity: Entity| Some(self.world.get::<Player>(entity)?.experience);
+        let attacker_level = self.mob_level(attacker).or_else(|| {
+            let experience = attacker_player.and_then(experience_of)?;
+            Some(progression.shown_level_of(experience))
+        });
+        let gap = experience_of(entity)
+            .zip(attacker_level)
+            .and_then(|(own, attacker)| progression.level_gap(own, attacker));
         let mode = self.instance_run.as_ref().map(|run| run.game_mode());
         // The loser of a duel goes down; it does not die (Observed: retail `duel_capture`).
         let duel = self
@@ -3624,7 +3618,6 @@ impl SimWorld {
                 .as_ref()
                 .and_then(|clip| clip.ammo.as_deref())
                 .map_or(PLAIN_DAMAGE_FACTOR, |ammo| data.ammo_damage(ammo));
-            let incoming = self.incoming_hit(intent.mob, defender, row);
             let block_stamina = weapon
                 // A few dozen stamina points.
                 .map_or(DEFAULT_BLOCK_STAMINA, |weapon| {
@@ -3641,8 +3634,8 @@ impl SimWorld {
                 ranged: false,
                 blockable: row.blockable,
                 category: row.category,
-                power_level: incoming.power_level,
-                hit_stun: incoming.hit_stun,
+                power_level: row.power_level,
+                hit_stun: row.hit_stun,
                 // A stagger of a few hundred.
                 stagger: weapon.map_or(0.0, |weapon| row.stagger(weapon) as f32),
                 // A count of a few hits.
@@ -3668,7 +3661,6 @@ impl SimWorld {
             .mobs
             .phase_two(mob)
             .map_or(1.0, |phase| phase.damage_mult);
-        let incoming = self.incoming_hit(mob, defender, row);
         MobHitStyle {
             tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
             affixes: self.mob_affixes(intent.mob, row),
@@ -3681,8 +3673,8 @@ impl SimWorld {
             ranged: false,
             blockable: row.blockable,
             category: row.category,
-            power_level: incoming.power_level,
-            hit_stun: incoming.hit_stun,
+            power_level: row.power_level,
+            hit_stun: row.hit_stun,
             // A stagger of a few hundred.
             stagger: row.stagger(weapon) as f32,
             // A count of a few hits.
@@ -3770,18 +3762,29 @@ impl SimWorld {
         }
     }
 
-    /// How mob `mob`'s hit of `row` shakes player `defender` (`None`: a player ghost, whose
-    /// level this sim does not have: the row's own): the row's `PowerLevel` and `HitStun`,
-    /// shifted by the levels the mob stands above the player
-    /// ([`nw_content::combat::CombatData::incoming_hit`]).
-    fn incoming_hit(&self, mob: u64, defender: Option<Entity>, row: &AttackRow) -> IncomingHit {
-        let progression = &self.content.progression;
-        let disparity = defender
-            .and_then(|defender| self.world.get::<Player>(defender))
-            .map(|player| progression.level_of(player.experience))
-            .zip(self.mobs.level(mob))
-            .map_or(0, |(own, mob)| i64::from(mob) - i64::from(own));
-        self.combat.data.incoming_hit(row, disparity)
+    /// what the level gap makes of the hit `blow` of mob `mob` on player `defender`
+    /// ([`nw_content::combat::CombatData::incoming_hit`]), with the level of the mob; `None` when
+    /// it leaves the hit as it is. a hit with no damage row has no power level to change, and a
+    /// player's hit was never seen to change
+    pub(super) fn incoming_hit(
+        &self,
+        mob: u64,
+        defender: Entity,
+        blow: &Blow,
+    ) -> Option<(IncomingHit, u32)> {
+        blow.row?;
+        let level = self.mob_level(mob)?;
+        let experience = self.world.get::<Player>(defender)?.experience;
+        let gap = self.content.progression.level_gap(experience, level);
+        let hit = self.combat.data.incoming_hit(blow.power_level, gap)?;
+        Some((hit, level))
+    }
+
+    /// the level of mob `mob`, one of this sim or the ghost of another sim's
+    fn mob_level(&self, mob: u64) -> Option<u32> {
+        self.mobs
+            .level(mob)
+            .or_else(|| Some(self.ghost(mob)?.1.mob?.level))
     }
 
     /// How the player `entity` (number `target`) takes the hit of `amount` of `attacker` (a mob,
@@ -3993,12 +3996,8 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         let entity = self.player_by_number(target)?;
         // the mob's sim does not know the player's level, but this one has the mob's ghost
-        let mob_level = self
-            .ghost(attacker)
-            .and_then(|(_, ghost)| ghost.mob)
-            .map(|mob| mob.level);
         let blow = Blow {
-            stamina: blow.stamina * self.level_block_scale(mob_level, entity),
+            stamina: blow.stamina * self.level_block_scale(self.mob_level(attacker), entity),
             ..blow
         };
         let (amount, guard) =
@@ -8136,6 +8135,155 @@ pub(super) mod tests {
         };
         assert!((loss(PLAYER_LEVEL) - PRICE).abs() < 1e-3);
         assert!((loss(PLAYER_LEVEL - 4) - PRICE * 0.8).abs() < 1e-3);
+    }
+
+    /// the stun of each damage row of [`gap_fight`], frames
+    const OWN_STUN: u32 = 10;
+
+    /// gives `world` the level gap rows of build 25810808 (10 to 20 levels above: power level 0
+    /// becomes 1 with a stun of 20, and no death's door), and player 1 the shown level `level`
+    fn with_gap_rows(world: &mut SimWorld, level: u32) {
+        const GAPS: std::ops::RangeInclusive<i64> = 10..=20;
+        const DOOR_MS: (u64, u64) = (120_000, 1_000);
+        let mut source = crate::combat::test_support::test_source();
+        source.power_level_shifts = GAPS
+            .map(|disparity| nw_content::combat::PowerLevelShift {
+                disparity,
+                required: 0,
+                adjusted: 1,
+                adjusted_hit_stun: 20,
+            })
+            .collect();
+        for row in &mut source.attacks {
+            row.hit_stun = OWN_STUN;
+            row.impact.hit.stun = OWN_STUN;
+        }
+        world.combat.data = Arc::new(crate::world::hit_reaction::test_support::with_reactions(
+            test_data_of(source),
+        ));
+        at_level(world, 1, level);
+        Arc::make_mut(&mut world.content).deaths_door =
+            nw_content::deaths_door::DeathsDoorRules::new(DOOR_MS, &[], Some(*GAPS.start()));
+    }
+
+    /// player 1 of shown level `level` and a mob of level `mob_level` of another sim
+    fn gap_fight(level: u32, mob_level: u32) -> SimWorld {
+        let mut world = border();
+        with_gap_rows(&mut world, level);
+        let mut ghost = mob_ghost(BORDER_X + 1.0, MOB_HEALTH, false);
+        ghost.mob.as_mut().expect("a mob").level = mob_level;
+        world.set_ghosts(&sim_b(), vec![ghost], NOW);
+        world
+    }
+
+    /// what the script of player 1 takes of a hit of `attacker` with a damage row of
+    /// `power_level`: its power level, its stun, and the attacker's level that the client hears
+    fn shaken(world: &mut SimWorld, attacker: u64, power_level: u32) -> (i32, f32, u8) {
+        let row = crate::combat::test_support::test_source().attacks[0].clone();
+        let blow = Blow {
+            row: Some(RowKey::of(&row.table, &row.damage_id)),
+            ..shaking(power_level, OWN_STUN)
+        };
+        let entity = world.player_by_number(1).expect("player");
+        world.react_to_hit(entity, attacker, blow, None, NOW);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let hit = player.script.hit.take().expect("the hit");
+        let told = player
+            .extra_members
+            .iter()
+            .find_map(|member| match &member.state {
+                nw_messages::MemberState::Recorded { class, body }
+                    if *class == nw_messages::player_components::REACTION_TRACKING_TYPE_INDEX =>
+                {
+                    body.last().copied()
+                }
+                _ => None,
+            })
+            .expect("the client hears of it");
+        (hit.power_level, hit.stun_frames, told)
+    }
+
+    /// retail: 63 of 63 weak hits of level 80 mobs left level 70 players as they were, and 16,762
+    /// of 16,762 hits told level 0. below 70 the client's own rule (`FUN_14683ebe0`,
+    /// `FUN_146891750`) counts from the shown level
+    #[test]
+    fn a_weak_hit_of_a_far_higher_mob_shakes_a_player_below_level_70_only() {
+        const OWN: f32 = OWN_STUN as f32;
+        for (level, mob_level, power_level, taken) in [
+            (70, 80, 0, (0, OWN, 0)),
+            (70, 95, 0, (0, OWN, 0)),
+            (69, 79, 0, (1, 20.0, 79)),
+            (69, 78, 0, (0, OWN, 0)),
+            (69, 95, 0, (1, 20.0, 95)),
+            (55, 65, 0, (1, 20.0, 65)),
+            (55, 64, 0, (0, OWN, 0)),
+            (55, 65, 2, (2, OWN, 0)),
+        ] {
+            let mut world = gap_fight(level, mob_level);
+            assert_eq!(
+                shaken(&mut world, mob(), power_level),
+                taken,
+                "level {level}, mob {mob_level}, power {power_level}"
+            );
+        }
+    }
+
+    /// whether a deadly hit of `attacker` sends player 1 to death's door; else it dies at once
+    fn goes_to_the_door(world: &mut SimWorld, attacker: u64) -> bool {
+        match world.apply_hit(1, attacker, LETHAL, 0, NOW) {
+            Some(AttackOutcome::Hit { .. }) => true,
+            Some(AttackOutcome::Killed { .. }) => false,
+            other => panic!("no deadly hit: {other:?}"),
+        }
+    }
+
+    /// retail 1025 at 161.372 s: a level 80 mob sent a level 70 player to death's door, as in 21
+    /// of 21 such deaths
+    #[test]
+    fn a_far_higher_mob_kills_a_player_below_level_70_at_once() {
+        for (level, mob_level, door) in [
+            (70, 80, true),
+            (70, 95, true),
+            (69, 80, false),
+            (69, 79, false),
+            (69, 78, true),
+            (55, 65, false),
+            (55, 64, true),
+        ] {
+            let mut world = gap_fight(level, mob_level);
+            assert_eq!(
+                goes_to_the_door(&mut world, mob()),
+                door,
+                "level {level}, mob {mob_level}"
+            );
+        }
+    }
+
+    /// the same rule for a mob of this sim, and a player's hit as before: its door goes by the
+    /// gap of the two players, and its hit never changes
+    #[test]
+    fn the_level_gap_counts_for_a_mob_of_this_sim_and_for_a_player() {
+        const PLAYER_2: u64 = 2;
+        const GAP: u32 = 10;
+        let mob_level = fight().mobs.level(mob()).expect("level");
+        for (gap, door, power_level) in [(GAP, false, 1), (GAP - 1, true, 0)] {
+            let mut world = fight();
+            with_gap_rows(&mut world, mob_level - gap);
+            assert_eq!(shaken(&mut world, mob(), 0).0, power_level, "gap {gap}");
+            assert_eq!(goes_to_the_door(&mut world, mob()), door, "gap {gap}");
+        }
+        for (level, other, door) in [(55, 65, false), (55, 64, true), (70, 70, true)] {
+            let mut world = fight();
+            join(&mut world, PLAYER_2, MOB_X + 3.0);
+            with_gap_rows(&mut world, level);
+            at_level(&mut world, PLAYER_2, other);
+            assert_eq!(shaken(&mut world, PLAYER_2, 0), (0, OWN_STUN as f32, 0));
+            assert_eq!(
+                goes_to_the_door(&mut world, PLAYER_2),
+                door,
+                "level {level} against {other}"
+            );
+        }
     }
 
     /// the level part was measured on mobs only: a player's hit costs the same at each level

@@ -328,7 +328,14 @@ impl SimWorld {
         let data = Arc::clone(&self.combat.data);
         let [x, y, z] = self.attacker_position(attacker);
         let from = Position { x, y, z };
-        let attacker_level = self.attacker_level(attacker);
+        let changed = self.incoming_hit(attacker, entity, &blow);
+        let blow = changed.map_or(blow, |(hit, _)| Blow {
+            power_level: hit.power_level,
+            hit_stun: hit.hit_stun,
+            ..blow
+        });
+        // the client changes the hit by the same rule, and only when it hears a level
+        let attacker_level = changed.map_or(0, |(_, level)| u8::try_from(level).unwrap_or(u8::MAX));
         let rules = &self.content.status_effects;
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
@@ -402,10 +409,11 @@ impl SimWorld {
             let impact = impact_row
                 .map(|(_, impact)| impact.of_hit(hit.blocked, blow.critical))
                 .unwrap_or_default();
-            // The stun a level disparity set holds for each outcome (`FUN_14683ebe0`).
-            let stun = match impact_row {
-                Some((_, own)) if own.hit.stun == blow.hit_stun => impact.stun,
-                _ => blow.hit_stun,
+            // The stun a level gap set holds for each outcome (`FUN_14683ebe0`).
+            let stun = if impact_row.is_some() && changed.is_none() {
+                impact.stun
+            } else {
+                blow.hit_stun
             };
             let push_scale = player.standing.push_scale(hit.blocked);
             // Metres and rates of a table cell.
@@ -535,16 +543,6 @@ impl SimWorld {
             };
             self.add_sprint_delay(entity, attacker, delays);
         }
-    }
-
-    /// The level of `attacker`, a mob or a player; 0 for one that is not here.
-    fn attacker_level(&mut self, attacker: u64) -> u8 {
-        let level = self.mobs.level(attacker).or_else(|| {
-            let entity = self.player_by_number(attacker)?;
-            let player = self.world.get::<Player>(entity)?;
-            Some(self.content.progression.level_of(player.experience))
-        });
-        level.map_or(0, |level| u8::try_from(level).unwrap_or(u8::MAX))
     }
 
     /// Puts on player `entity` the sprint delay of `delays` (fast, normal, slow) for its equip
