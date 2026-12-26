@@ -64,7 +64,7 @@ use uuid::Uuid;
 use super::bag_gather::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::crafting::{NO_GUILD_ID, NO_PERMISSION_OPTIONS, NO_RAID};
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
-use super::gear::{BagEntry, ItemReason, MovedStack, unix_ns};
+use super::gear::{BagEntry, ItemReason, MAX_CONTAINER_SLOTS, MovedStack, unix_ns};
 use super::item_calls::moved_stacks;
 use super::slots::Slot;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
@@ -648,6 +648,28 @@ impl LootBags {
             bag.enter(Stage::Taken, now_ms);
         }
         Some(((item_id, taken), values))
+    }
+
+    /// Whether bag `id` of `player` can take one more stack.
+    pub(super) fn has_room(&self, id: &[u8; RAW_ID_LEN], player: u64) -> bool {
+        self.bags
+            .values()
+            .find(|bag| bag.open_to(id, TakeBy::Owner(player)))
+            .is_some_and(|bag| bag.items.len() < MAX_CONTAINER_SLOTS)
+    }
+
+    /// `player` puts `stack` into its bag `id` ([`Self::has_room`]), as its last entry.
+    pub(super) fn put_in(&mut self, id: &[u8; RAW_ID_LEN], player: u64, stack: MovedStack) {
+        let Some(bag) = self
+            .bags
+            .values_mut()
+            .find(|bag| bag.open_to(id, TakeBy::Owner(player)))
+        else {
+            tracing::error!(?stack, "no bag for the item given");
+            return;
+        };
+        bag.items.push((stack.item_id, stack.quantity));
+        bag.values.push(stack.values);
     }
 
     /// The bags' stages move on at `now_ms`, and faded bags go.

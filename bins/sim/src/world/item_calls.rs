@@ -45,6 +45,8 @@ use crate::objectives::Event;
 use crate::trading_post::STORAGE_REACH_M;
 use nw_world::settlements::{settlement_storage, settlement_wire_id};
 
+mod open_bag;
+
 /// The interaction kind of a storage chest and of a bag of dropped items (`OpenStorage`).
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
 /// The interaction kind of a gear set choice on the player itself (`EquipGearSet`).
@@ -257,9 +259,12 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
-                if !self.outpost_rush_shed_give(entity, &container.id, instance, quantity)
-                    && self.storage_session_in_reach(entity)
-                {
+                if self.outpost_rush_shed_give(entity, &container.id, instance, quantity) {
+                    return;
+                }
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    self.give_to_open_bag((entity, number), bag, (instance, quantity));
+                } else if self.storage_session_in_reach(entity) {
                     self.refused(entity, "deposit", |gear| gear.deposit(instance, quantity));
                 }
             }
@@ -281,7 +286,10 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
-                if self.storage_session_in_reach(entity) {
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    let taken = (slot, instance, quantity);
+                    self.equip_from_open_bag((entity, number), bag, taken, now_ms);
+                } else if self.storage_session_in_reach(entity) {
                     self.refused(entity, "equip from storage", |gear| {
                         gear.equip_from_storage(slot, instance, quantity)
                             .map(|_| ())
@@ -289,7 +297,9 @@ impl SimWorld {
                 }
             }
             ItemCallMsg::TradeUnequipItem { slot, instance, .. } => {
-                if self.storage_session_in_reach(entity) {
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    self.unequip_to_open_bag((entity, number), bag, (slot, instance));
+                } else if self.storage_session_in_reach(entity) {
                     self.refused(entity, "unequip to storage", |gear| {
                         gear.unequip_to_storage(slot, instance)
                     });
@@ -400,13 +410,27 @@ impl SimWorld {
                     return;
                 }
                 let content = Arc::clone(&self.content);
-                let stored = self.with_gear(entity, |gear, _| {
+                let of_class = |gear: &Gear| -> Vec<[u8; RAW_ID_LEN]> {
                     gear.bag_stacks()
                         .into_iter()
                         .filter(|(_, item_id, _, locked)| {
                             !locked && content.is_of_ui_class(item_id, class)
                         })
-                        .filter(|(_, _, instance, _)| {
+                        .map(|(_, _, instance, _)| instance)
+                        .collect()
+                };
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    let given = self.with_gear(entity, |gear, _| of_class(gear));
+                    for instance in given.unwrap_or_default() {
+                        let whole = (instance, ALL_OF_THE_STACK);
+                        self.give_to_open_bag((entity, number), bag, whole);
+                    }
+                    return;
+                }
+                let stored = self.with_gear(entity, |gear, _| {
+                    of_class(gear)
+                        .into_iter()
+                        .filter(|instance| {
                             gear.deposit(*instance, ALL_OF_THE_STACK)
                                 .inspect_err(|refusal| {
                                     tracing::debug!(?refusal, "deposit by class refused");
@@ -1014,29 +1038,20 @@ impl SimWorld {
         values: &[Option<ItemState>],
     ) {
         let content = Arc::clone(&self.content);
-        let emptied = !self.bags.lying(&bag);
-        let left = self.bags.takeable(&bag, number);
-        let server_ms = self.server_ms;
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let player = &mut *player;
         let kit_items = valued_kit_items(&content.kits, items, values);
-        if let Some(gear) = player.gear.as_mut() {
+        self.with_gear(entity, |gear, _| {
             if !gear.take_dropped(&content.kits, &kit_items, ItemReason::Drop) {
                 tracing::error!(?items, "dropped items did not fit after the room check");
             }
-            match left {
-                Some(left) => {
-                    let shown = valued_kit_items(&content.kits, &left.items, &left.values);
-                    gear.open_dropped(&content.kits, bag, &shown);
-                }
-                None => {
-                    gear.close_container();
-                }
-            }
-        }
-        if emptied {
+        });
+        self.show_open_bag(entity, number, bag);
+    }
+
+    /// The tracker of player `entity` lists its emptied bag `bag` as looted, with the global
+    /// storage emptied.
+    fn bag_looted(&mut self, entity: Entity, bag: [u8; RAW_ID_LEN]) {
+        let server_ms = self.server_ms;
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.list_version += 1;
             let version = player.list_version;
             let taken = player.loot.taken(&bag, server_ms, version);
@@ -1874,13 +1889,9 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_dropped_stack_lies_in_a_bag_its_owner_opens_and_takes_back() {
-            let mut world = world();
-            let flint = gear_of(&world)
-                .bag_item(1)
-                .map(|(_, item)| item.instance)
-                .expect("flint");
+        /// Player 1 drops its flint and opens the bag of it; the bag.
+        fn drop_and_open(world: &mut SimWorld) -> [u8; RAW_ID_LEN] {
+            let flint = flint_instance(world);
             world.item_call(
                 &connection(1),
                 ItemCallMsg::DropInventoryItems {
@@ -1894,7 +1905,7 @@ mod tests {
                 },
                 NOW,
             );
-            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+            assert_eq!(gear_of(world).bag_count(FLINT), 0);
             assert_eq!(world.bags.counts(), (1, 1), "one bag, the player's");
             let bag = world
                 .world
@@ -1913,6 +1924,95 @@ mod tests {
                 b"",
                 NOW,
             );
+            bag
+        }
+
+        /// The instance of the first stack of `item_id` that the second container shows.
+        fn shown_instance(world: &SimWorld, item_id: &str) -> Option<[u8; RAW_ID_LEN]> {
+            gear_of(world)
+                .open_stacks()
+                .into_iter()
+                .find(|(shown, _)| shown == item_id)
+                .map(|(_, instance)| instance)
+        }
+
+        /// retail `Drop_Item_Lootbag` 34.74 to 56.64 s: a piece of gear goes from the player into
+        /// its open bag and back on, a stack goes in, and Take All gives the rest
+        #[test]
+        fn the_open_bag_of_dropped_items_takes_and_gives_gear_and_stacks() {
+            const GIVEN: u32 = 2;
+            let mut world = world();
+            let bag = drop_and_open(&mut world);
+            let entity = world.by_connection[&connection(1)];
+            let potion = gear_of(&world)
+                .bag_item(0)
+                .map(|(_, item)| item.instance)
+                .expect("potions");
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::GiveItem {
+                    header: header(),
+                    container: own_container(),
+                    instance: potion,
+                    quantity: GIVEN,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).bag_count(POTION), POTIONS - GIVEN);
+            let shown = shown_instance(&world, POTION).expect("the potions show in the bag");
+            assert_ne!(shown, potion, "a new stack has an instance of its own");
+
+            let slot = nw_messages::paperdoll::slot::MAIN_HAND_OPTION_1;
+            let sword = gear_of(&world)
+                .worn_instance(slot)
+                .expect("a weapon in the hand");
+            let sword_id = gear_of(&world)
+                .worn_item(slot)
+                .expect("a weapon in the hand")
+                .to_owned();
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::TradeUnequipItem {
+                    header: header(),
+                    container: own_container(),
+                    slot,
+                    instance: sword,
+                    quantity: 1,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).worn_item(slot), None);
+            let shown = shown_instance(&world, &sword_id).expect("the weapon shows in the bag");
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::TradeEquipItem {
+                    header: header(),
+                    container: own_container(),
+                    slot,
+                    instance: shown,
+                    quantity: 1,
+                    flag: 0,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).worn_item(slot), Some(sword_id.as_str()));
+            assert_eq!(
+                gear_of(&world).worn_instance(slot),
+                Some(sword),
+                "gear keeps its instance"
+            );
+            assert_eq!(shown_instance(&world, &sword_id), None);
+            assert_eq!(gear_of(&world).open_bag(), Some(bag), "still open");
+
+            assert!(world.take_all_open(entity, 1, NOW));
+            assert_eq!(gear_of(&world).bag_count(POTION), POTIONS);
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
+        }
+
+        #[test]
+        fn a_dropped_stack_lies_in_a_bag_its_owner_opens_and_takes_back() {
+            let mut world = world();
+            let bag = drop_and_open(&mut world);
             let answers: Vec<Vec<u8>> = messages_to(&tick(&mut world, NOW).messages, 1)
                 .into_iter()
                 .filter_map(|message| match message {

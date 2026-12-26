@@ -1250,6 +1250,48 @@ impl Gear {
         Ok(item_id)
     }
 
+    /// Wears `quantity` of `item` with its own `values`, a stack of a bag of dropped items, in
+    /// paperdoll slot `slot_id` (1461): the item worn there, which goes into that bag.
+    pub(in crate::world) fn equip_dropped(
+        &mut self,
+        kits: &StarterKits,
+        slot_id: u32,
+        (item, quantity, values): (&KitItem, u32, Option<&ItemState>),
+    ) -> Result<Option<MovedStack>, ItemRefusal> {
+        if !fits(item.slot, slot_id) {
+            return Err(ItemRefusal::WrongSlot);
+        }
+        let locked = self
+            .worn_stacks()
+            .any(|(worn, stack)| worn == slot_id && stack.item.locked);
+        if locked {
+            return Err(ItemRefusal::Locked);
+        }
+        let made = match values {
+            Some(values) => self.restored_stack(kits, item, quantity, values),
+            None => self.new_stack(item, quantity),
+        };
+        let mut taken = self.own_instance(made);
+        if taken.bind_on_equip {
+            taken.item.bound = true;
+        }
+        let off = self.take_off(slot_id).map(|off| off.moved());
+        self.put_on(slot_id, taken);
+        self.touched();
+        self.note_items(ItemReason::Drop, &item.item_id, i64::from(quantity));
+        if let Some(off) = &off {
+            self.note_items(ItemReason::Drop, &off.item_id, -i64::from(off.quantity));
+        }
+        Ok(off)
+    }
+
+    /// The instance id of the item worn in paperdoll slot `slot_id`.
+    pub(in crate::world) fn worn_instance(&self, slot_id: u32) -> Option<[u8; RAW_ID_LEN]> {
+        self.worn_stacks()
+            .find(|(worn, _)| *worn == slot_id)
+            .map(|(_, stack)| stack.item.instance)
+    }
+
     /// Takes the item of instance `instance` worn in paperdoll slot `slot_id` off into the open
     /// storage chest (2950).
     pub(in crate::world) fn unequip_to_storage(
@@ -1260,13 +1302,7 @@ impl Gear {
         if !has_room(self.open_slots()?) {
             return Err(ItemRefusal::Full);
         }
-        let worn = self.worn.iter().any(|(worn, stack)| {
-            *worn == slot_id
-                && stack
-                    .as_ref()
-                    .is_some_and(|stack| stack.item.instance == instance)
-        });
-        if !worn {
+        if self.worn_instance(slot_id) != Some(instance) {
             return Err(ItemRefusal::NoSuchItem);
         }
         let off = self.take_off(slot_id).ok_or(ItemRefusal::NoSuchItem)?;
