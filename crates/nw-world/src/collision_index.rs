@@ -1717,8 +1717,41 @@ impl CollisionIndex {
                 );
             }
             Geometry::Capsule { from, to, radius } => {
-                capsule_hits(
-                    [*from, *to],
+                sphere_hits(
+                    *from,
+                    *radius,
+                    local_origin,
+                    local_direction,
+                    faces,
+                    &mut |hit| {
+                        if dot(
+                            sub(add(local_origin, scale(local_direction, hit.t)), *from),
+                            sub(*to, *from),
+                        ) <= 0.0
+                        {
+                            take(hit);
+                        }
+                    },
+                );
+                sphere_hits(
+                    *to,
+                    *radius,
+                    local_origin,
+                    local_direction,
+                    faces,
+                    &mut |hit| {
+                        if dot(
+                            sub(add(local_origin, scale(local_direction, hit.t)), *to),
+                            sub(*from, *to),
+                        ) <= 0.0
+                        {
+                            take(hit);
+                        }
+                    },
+                );
+                tube_hits(
+                    *from,
+                    *to,
                     *radius,
                     local_origin,
                     local_direction,
@@ -2070,7 +2103,7 @@ fn triangle_nearest([a, b, c]: [Vec3; 3], point: Vec3) -> Vec3 {
 }
 
 /// The nearest points of the segments `first` and `second`: (on the first, on the second).
-pub fn segments_nearest(first: [Vec3; 2], second: [Vec3; 2]) -> (Vec3, Vec3) {
+fn segments_nearest(first: [Vec3; 2], second: [Vec3; 2]) -> (Vec3, Vec3) {
     let (d1, d2) = (sub(first[1], first[0]), sub(second[1], second[0]));
     let r = sub(first[0], second[0]);
     let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
@@ -2216,57 +2249,6 @@ fn sphere_hits(
             take(LocalHit { t, normal });
         }
     }
-}
-
-/// The surface of the capsule of radius `radius` around the segment `ends` on the line.
-fn capsule_hits(
-    ends: [Vec3; 2],
-    radius: f32,
-    origin: Vec3,
-    direction: Vec3,
-    faces: Faces,
-    take: &mut impl FnMut(LocalHit),
-) {
-    let [from, to] = ends;
-    for (end, other) in [(from, to), (to, from)] {
-        sphere_hits(end, radius, origin, direction, faces, &mut |hit| {
-            let point = add(origin, scale(direction, hit.t));
-            if dot(sub(point, end), sub(other, end)) <= 0.0 {
-                take(hit);
-            }
-        });
-    }
-    tube_hits(from, to, radius, origin, direction, faces, take);
-}
-
-/// How far from `origin` along `direction` (of unit length, up to `reach`) a line enters the
-/// capsule of radius `radius` around the segment `ends`: 0 where it starts inside, `None` where it
-/// does not meet it.
-pub fn capsule_entry_m(
-    ends: [Vec3; 2],
-    radius: f32,
-    origin: Vec3,
-    direction: Vec3,
-    reach: f32,
-) -> Option<f32> {
-    let (start, axis) = segments_nearest([origin, origin], ends);
-    if length(sub(start, axis)) <= radius {
-        return Some(0.0);
-    }
-    let mut entry: Option<f32> = None;
-    capsule_hits(
-        ends,
-        radius,
-        origin,
-        direction,
-        Faces::Entering,
-        &mut |hit| {
-            if (0.0..=reach).contains(&hit.t) {
-                entry = Some(entry.map_or(hit.t, |first| first.min(hit.t)));
-            }
-        },
-    );
-    entry
 }
 
 /// The side of the tube around the segment from `from` to `to`, between its ends.
@@ -3772,28 +3754,6 @@ mod tests {
             };
             assert_eq!(contact.solid, Some(rail), "{contact:?}");
         }
-    }
-
-    /// A line enters a lying capsule at its side and at its end, not at the parts of its spheres
-    /// and its tube that are inside it.
-    #[test]
-    fn a_line_enters_a_capsule_at_its_surface() {
-        const HALF_LINE_M: f32 = 1.0;
-        const RADIUS_M: f32 = 0.5;
-        const REACH_M: f32 = 10.0;
-        let ends = [[-HALF_LINE_M, 0.0, 0.0], [HALF_LINE_M, 0.0, 0.0]];
-        let entry = |origin: Vec3, direction: Vec3| {
-            capsule_entry_m(ends, RADIUS_M, origin, direction, REACH_M)
-        };
-        let close = |entry: Option<f32>, want: f32| {
-            entry.is_some_and(|entry| (entry - want).abs() < TOLERANCE)
-        };
-        let (east, north) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-        assert!(close(entry([0.5, -3.0, 0.0], north), 2.5), "its side");
-        assert!(close(entry([-4.0, 0.0, 0.0], east), 2.5), "its end");
-        assert_eq!(entry([0.5, 0.0, 0.2], east), Some(0.0), "from inside");
-        assert_eq!(entry([1.6, -3.0, 0.0], north), None, "past its end");
-        assert_eq!(entry([-12.0, 0.0, 0.0], east), None, "out of reach");
     }
 
     #[test]

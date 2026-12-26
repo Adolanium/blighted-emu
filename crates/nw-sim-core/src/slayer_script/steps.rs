@@ -282,16 +282,8 @@ const IMMUNE_TEXT: i64 = 0x48;
 /// `Homing`.
 const HOMING_LOCKS_PLACE: i64 = 0x91;
 const HOMING_EXPONENTIAL: i64 = 0x92;
-const HOMING_FALLS_BACK: i64 = 0x93;
-const HOMING_REPEATS_INPUT: i64 = 0x94;
 const HOMING_TURN_RATE: i64 = 0x98;
 const HOMING_RADIUS: i64 = 0x9c;
-const HOMING_MAX_ANGLE: i64 = 0xa0;
-const HOMING_HEIGHT: i64 = 0xa4;
-const HOMING_RADIUS_WEIGHT: i64 = 0xa8;
-const HOMING_ANGLE_WEIGHT: i64 = 0xac;
-const HOMING_HEIGHT_WEIGHT: i64 = 0xb0;
-const HOMING_CONE_WIDTH: i64 = 0xb4;
 const HOMING_MOVES: i64 = 0xb8;
 const HOMING_DISTANCE: i64 = 0xbc;
 const HOMING_DURATION: i64 = 0xc0;
@@ -299,13 +291,6 @@ const HOMING_VELOCITY: i64 = 0xc4;
 const HOMING_MOST_DISTANCE: i64 = 0xc8;
 const HOMING_TURNS_ON: i64 = 0xcc;
 const HOMING_MOVES_ON: i64 = 0xcd;
-const HOMING_UPWARDS: i64 = 0xce;
-const HOMING_AI_RADIUS: i64 = 0xcf;
-const HOMING_CAMERA_LOCK: i64 = 0xd0;
-const HOMING_ARC: i64 = 0xd1;
-const HOMING_SWITCHES: i64 = 0xd2;
-const HOMING_ARC_AHEAD: i64 = 0xd4;
-const HOMING_ARC_RAISE: i64 = 0xd8;
 
 /// `SpawnSlice`; its last field is its run state: the condition held.
 const SLICE_PATH: i64 = 0x68;
@@ -412,33 +397,18 @@ pub struct RangedStep {
     pub aim_joint: u32,
 }
 
-/// A `Homing` step's fields: the turn and move to the best target.
+/// The fields of a `Homing` step that move the body: the turn and move to the target the client
+/// sent. Those that pick the target are the client's alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomingStep {
     /// `m_lockInitialTargetPos`.
     pub locks_place: bool,
     /// `m_useExponential`.
     pub exponential: bool,
-    /// `m_fallbackToInputDir`.
-    pub falls_back_to_input: bool,
-    /// `m_repeatInitialInput`.
-    pub repeats_input: bool,
     /// `m_turnRate`.
     pub turn_rate: f32,
     /// `m_radius`, metres.
     pub radius_m: f32,
-    /// `m_maxAngle`, degrees.
-    pub max_angle_deg: f32,
-    /// `m_height`, metres.
-    pub height_m: f32,
-    /// `m_radiusWeight`.
-    pub radius_weight: f32,
-    /// `m_angleWeight`.
-    pub angle_weight: f32,
-    /// `m_heightWeight`.
-    pub height_weight: f32,
-    /// `m_minConeWidth`, metres.
-    pub cone_width_m: f32,
     /// `m_moveToTarget`.
     pub moves: bool,
     /// `m_moveToDistance`, metres.
@@ -453,20 +423,6 @@ pub struct HomingStep {
     pub turns_on: bool,
     /// `m_allowMovementAfterReachingTargetPos`.
     pub moves_on: bool,
-    /// `m_allowUpwardsMovement`.
-    pub upwards: bool,
-    /// `m_useRadiusforAITarget`.
-    pub ai_radius: bool,
-    /// `m_cameraTargetLock`.
-    pub camera_lock: bool,
-    /// `m_useArc`.
-    pub arc: bool,
-    /// `m_allowTargetSwitching`.
-    pub switches_target: bool,
-    /// `m_arcLookAhead`.
-    pub arc_ahead: f32,
-    /// `m_arcTargetAdjustZ`, metres.
-    pub arc_raise_m: f32,
 }
 
 /// What a step asks of the server.
@@ -1125,16 +1081,8 @@ impl StepRun<'_, '_> {
         Ok(HomingStep {
             locks_place: self.flag(HOMING_LOCKS_PLACE)?,
             exponential: self.flag(HOMING_EXPONENTIAL)?,
-            falls_back_to_input: self.flag(HOMING_FALLS_BACK)?,
-            repeats_input: self.flag(HOMING_REPEATS_INPUT)?,
             turn_rate: self.float(HOMING_TURN_RATE)?,
             radius_m: self.float(HOMING_RADIUS)?,
-            max_angle_deg: self.float(HOMING_MAX_ANGLE)?,
-            height_m: self.float(HOMING_HEIGHT)?,
-            radius_weight: self.float(HOMING_RADIUS_WEIGHT)?,
-            angle_weight: self.float(HOMING_ANGLE_WEIGHT)?,
-            height_weight: self.float(HOMING_HEIGHT_WEIGHT)?,
-            cone_width_m: self.float(HOMING_CONE_WIDTH)?,
             moves: self.flag(HOMING_MOVES)?,
             stop_distance_m: self.float(HOMING_DISTANCE)?,
             duration_s: self.float(HOMING_DURATION)?,
@@ -1142,13 +1090,6 @@ impl StepRun<'_, '_> {
             most_distance_m: self.float(HOMING_MOST_DISTANCE)?,
             turns_on: self.flag(HOMING_TURNS_ON)?,
             moves_on: self.flag(HOMING_MOVES_ON)?,
-            upwards: self.flag(HOMING_UPWARDS)?,
-            ai_radius: self.flag(HOMING_AI_RADIUS)?,
-            camera_lock: self.flag(HOMING_CAMERA_LOCK)?,
-            arc: self.flag(HOMING_ARC)?,
-            switches_target: self.flag(HOMING_SWITCHES)?,
-            arc_ahead: self.float(HOMING_ARC_AHEAD)?,
-            arc_raise_m: self.float(HOMING_ARC_RAISE)?,
         })
     }
 

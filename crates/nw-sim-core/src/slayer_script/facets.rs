@@ -66,8 +66,6 @@ pub(super) const SETTING_ON: (i64, u64) = (0x18, 0x1_42a6_3dd0);
 const NO_SETTING: u64 = u64::MAX;
 /// The setting that makes a pad's stick strafe the body.
 const STICK_STRAFE_SETTING: &str = "LockedStrafeMovement_Alternate";
-/// the setting that makes attacks face with the body and not with the keys
-const ATTACK_FACING_SETTING: &str = "AttackFacing";
 /// The player's settings (`slices/player.dynamicslice`), each at its bit of the mask the client
 /// sends (message 2515; research repository `notes/findings/2026-12-03-player-settings.md`).
 const SETTINGS: [&str; 20] = [
@@ -405,13 +403,6 @@ pub fn stick_strafes(settings: u32) -> bool {
     named_on(settings, STICK_STRAFE_SETTING)
 }
 
-/// whether the settings mask `settings` makes attacks face with the body: a homing then looks for
-/// its target along the body, on a pad too (`FUN_144604e50`)
-#[must_use]
-pub fn attacks_face_with_body(settings: u32) -> bool {
-    named_on(settings, ATTACK_FACING_SETTING)
-}
-
 fn named_on(settings: u32, name: &str) -> bool {
     SETTINGS
         .iter()
@@ -518,10 +509,8 @@ mod local_data_tests {
     }
 
     #[test]
-    fn an_unchanged_client_s_attacks_face_with_the_body() {
+    fn an_unchanged_client_s_stick_does_not_strafe() {
         const UNCHANGED: u32 = 0x97c9;
-        assert!(attacks_face_with_body(UNCHANGED));
-        assert!(!attacks_face_with_body(0));
         assert!(!stick_strafes(UNCHANGED));
     }
 

@@ -951,9 +951,6 @@ struct TargetView {
     owner: Option<BusId>,
 }
 
-/// A player that an attack may meet: its number and where it is.
-pub(super) type FoePlace = (Entity, u64, Position);
-
 impl SimWorld {
     /// The player of `attacker` attacks `target` with its weapon's attack `damage_id`.
     ///
@@ -1044,30 +1041,12 @@ impl SimWorld {
     /// The PvP foes of player `entity` ([`SimWorld::pvp_foes`]) that an attack can meet, alive or
     /// on death's door, by their numbers, with their bodies.
     pub(super) fn foe_places(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
-        let candidates = self.foe_candidates();
-        self.foes_among(entity, &candidates)
-    }
-
-    /// The players that an attack can meet, alive or on death's door.
-    pub(super) fn foe_candidates(&mut self) -> Vec<FoePlace> {
         let mut query = self.world.query::<(Entity, &Player, &Body, &Vitals)>();
         query
             .iter(&self.world)
             .filter(|(_, _, _, vitals)| !vitals.health.is_dead() || vitals.downed())
-            .map(|(other, player, body, _)| (other, player.number, body.motion.position()))
-            .collect()
-    }
-
-    /// Those of `candidates` that are PvP foes of player `entity`, as [`Self::foe_places`].
-    pub(super) fn foes_among(
-        &self,
-        entity: Entity,
-        candidates: &[FoePlace],
-    ) -> Vec<(u64, Position, Capsule)> {
-        candidates
-            .iter()
-            .filter(|(other, _, _)| self.pvp_foes(entity, *other))
-            .map(|(_, number, at)| (*number, *at, PLAYER_CAPSULE))
+            .filter(|(other, _, _, _)| self.pvp_foes(entity, *other))
+            .map(|(_, player, body, _)| (player.number, body.motion.position(), PLAYER_CAPSULE))
             .collect()
     }
 

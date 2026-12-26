@@ -2,12 +2,11 @@
 //! The inputs of a crowd in one batch ([`SimWorld::client_inputs`]) do what they do one by one.
 
 use nw_bus::ConnectionRef;
-use nw_sim_core::slayer_script::homing::LONGEST_RADIUS_M;
 use nw_sim_core::slayer_script::layers::Layer;
 use uuid::Uuid;
 
 use super::super::Outgoing;
-use super::super::player_input::TWO_INPUTS_M;
+use super::super::player_input::FOES_MEET_M;
 use super::*;
 
 /// The threads of the worlds that run their batches side by side; each also runs on every core.
@@ -235,12 +234,11 @@ fn a_crowd_that_fights_itself_does_what_it_does_one_by_one() {
     }
 }
 
-/// A chain of foes, each just in or just out of the reach of the next one's homing.
+/// A chain of foes, each just near enough to meet the next one or just not.
 #[test]
 fn foes_at_the_edge_of_the_reach_do_what_they_do_one_by_one() {
-    const REACH_M: f32 = LONGEST_RADIUS_M + TWO_INPUTS_M;
     const STEP_M: f32 = 0.5;
-    for apart_m in [REACH_M - STEP_M, REACH_M + STEP_M] {
+    for apart_m in [FOES_MEET_M - STEP_M, FOES_MEET_M + STEP_M] {
         let fights = Fights::EachOther(apart_m);
         let one_by_one = play(fights, Gives::OneByOne, 1);
         assert!(all_go(&one_by_one));

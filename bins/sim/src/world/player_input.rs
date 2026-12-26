@@ -2,8 +2,9 @@
 //! The input messages of the players: a batch holds one input of each of its players, and their
 //! scripts and bodies run on the tick threads side by side. What the players share is read before
 //! they run and written after, one player after the other in the order of the batch, so a batch
-//! does what its inputs do one by one. A homing reads where a foe stands: of two players of a
-//! batch that may home to each other, the later one takes a later turn ([`SimWorld::turns`]).
+//! does what its inputs do one by one. A hit, a push or a block of a player changes what its foe
+//! reads: of two foes of a batch near each other, the later one takes a later turn
+//! ([`SimWorld::turns`]).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,11 +17,10 @@ use nw_messages::InputRecord;
 use nw_messages::client_input::{ClientInputMsg, InteractionRequest};
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::movement::{Ground, Position};
-use nw_sim_core::slayer_script::homing::Target;
 use nw_sim_core::{CharacterBody, GroundCheck, LevelGround};
 use nw_world::collision_index::CollisionIndex;
 
-use super::attack::{FoePlace, Vitals};
+use super::attack::Vitals;
 use super::gear::{Gear, HandMove};
 use super::hit_reaction::ReactionCount;
 use super::script_events::ScriptBatch;
@@ -41,10 +41,10 @@ use crate::tick_pool::map_parts;
 /// takes the next, and the batch still ends in a part of a tick.
 const INPUTS_PER_THREAD: usize = 2;
 const ONE_THREAD: usize = 1;
-/// The most that two players come nearer to each other in one input of each, m (our choice with
-/// room to spare: the loop runs at most two records of an input at once, 0.1 s, and the fastest
-/// homing goes 30 m/s).
-pub(super) const TWO_INPUTS_M: f32 = 8.0;
+/// How near two foes are that may meet in one input of each, m (our choice with room to spare: the
+/// longest reach of a homing is 20 m, the fastest goes 30 m/s, and the loop runs at most two
+/// records of an input at once, 0.1 s).
+pub(super) const FOES_MEET_M: f32 = 28.0;
 
 /// The result of a move and the place checked.
 type Moved = (Result<GroundCheck, MoveError>, Position);
@@ -70,8 +70,6 @@ struct BeforeMove<'a> {
     server_at: Position,
     /// The bodies that stop it.
     characters: Vec<CharacterBody>,
-    /// The bodies a homing goes to.
-    targets: Vec<Target>,
     around: WorldFacts,
     vitals: Vitals,
     encumbered: bool,
@@ -136,9 +134,8 @@ impl SimWorld {
     }
 
     /// The turns of the inputs of `connections`, each a batch that may run side by side: the
-    /// places of its inputs in `connections`. An input takes the first turn with no player that it
-    /// may home to or that may home to it, so all does what the inputs do one by one in the order
-    /// of the turns.
+    /// places of its inputs in `connections`. An input takes the first turn with no foe that it may
+    /// meet ([`FOES_MEET_M`]), so all does what the inputs do one by one in the order of the turns.
     pub(super) fn turns(&self, connections: &[&ConnectionRef]) -> Vec<Vec<usize>> {
         let entities: Vec<Option<Entity>> = connections
             .iter()
@@ -150,7 +147,7 @@ impl SimWorld {
                 turn.iter().any(|other| {
                     entity
                         .zip(entities[*other])
-                        .is_some_and(|(entity, other)| self.may_home(entity, other))
+                        .is_some_and(|(entity, other)| self.may_meet(entity, other))
                 })
             };
             match turns.iter_mut().find(|turn| !waits(turn)) {
@@ -161,21 +158,12 @@ impl SimWorld {
         turns
     }
 
-    /// Whether one of the players `first` and `second` may home to the other in its next input.
-    fn may_home(&self, first: Entity, second: Entity) -> bool {
-        let of = |entity: Entity| {
-            let at = self.world.get::<Body>(entity)?.motion.position();
-            Some((self.world.get::<Player>(entity)?, at))
-        };
-        let Some(((one, one_at), (other, other_at))) = of(first).zip(of(second)) else {
-            return false;
-        };
-        let near = one
-            .script
-            .may_home_to(one_at, other.number, other_at, TWO_INPUTS_M)
-            || other
-                .script
-                .may_home_to(other_at, one.number, one_at, TWO_INPUTS_M);
+    /// Whether the players `first` and `second` are foes that may meet in their next inputs.
+    fn may_meet(&self, first: Entity, second: Entity) -> bool {
+        let at = |entity: Entity| Some(self.world.get::<Body>(entity)?.motion.position());
+        let near = at(first)
+            .zip(at(second))
+            .is_some_and(|(first, second)| first.horizontal_distance(second) <= FOES_MEET_M);
         near && (self.pvp_foes(first, second) || self.pvp_foes(second, first))
     }
 
@@ -353,13 +341,10 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<Option<Moved>> {
         let bodies_started = Instant::now();
-        let foes = self.foe_candidates();
         let before: Vec<BeforeMove> = moves
             .iter()
             .enumerate()
-            .filter_map(|(turn, (connection, records))| {
-                self.before_move(turn, connection, records, &foes)
-            })
+            .filter_map(|(turn, (connection, records))| self.before_move(turn, connection, records))
             .collect();
         input_part(InputPart::Bodies, bodies_started);
         let after = self.run_moves(before, now_ms);
@@ -371,31 +356,22 @@ impl SimWorld {
         moved
     }
 
-    /// Reads what the move of the player of `connection` by `records` needs of the world, with the
-    /// other players at `foes`. `None` for no such player.
+    /// Reads what the move of the player of `connection` by `records` needs of the world. `None`
+    /// for no such player.
     fn before_move<'a>(
         &mut self,
         turn: usize,
         connection: &ConnectionRef,
         records: &'a [InputRecord],
-        foes: &[FoePlace],
     ) -> Option<BeforeMove<'a>> {
         let entity = *self.by_connection.get(connection)?;
         let server_at = self.world.get::<Body>(entity)?.motion.position();
-        let mobs: Vec<Target> = self.character_bodies_near(server_at);
-        let characters = mobs
-            .iter()
-            .filter(|(mob, _)| !self.passes_bodies(*mob))
-            .map(|(_, body)| *body)
-            .collect();
-        // The other players it fights stop no body, and a homing goes to them as to the mobs.
-        let targets = mobs
+        // The other players it fights stop no body.
+        let characters = self
+            .character_bodies_near(server_at)
             .into_iter()
-            .chain(
-                self.foes_among(entity, foes)
-                    .into_iter()
-                    .map(|(foe, at, body)| (foe, body.body_at(at))),
-            )
+            .filter(|(mob, _)| !self.passes_bodies(*mob))
+            .map(|(_, body)| body)
             .collect();
         Some(BeforeMove {
             turn,
@@ -404,7 +380,6 @@ impl SimWorld {
             views: record_views(records),
             server_at,
             characters,
-            targets,
             around: self.script_world(entity)?,
             vitals: *self.world.get::<Vitals>(entity)?,
             encumbered: self.encumbered(entity),
@@ -684,7 +659,7 @@ fn run_move(
                 world: &before.around,
                 sea_level_m: shared.settings.ocean_level_m,
             },
-            (input, &before.targets),
+            input,
         );
         batches.extend(batch);
         // The dodge's `ResetReactionCount`.
@@ -751,6 +726,7 @@ fn run_move(
         // its place: the record holds no place of the client's own body (its fields), so a
         // rubber band is read against the client trace's body at the same counter (live
         // 2026-12-12: three rollbacks whose size the log could not tell).
+        // The place an attack goes to shows where the client had its target.
         let body_velocity = player.tracked.velocity();
         tracing::debug!(
             player = player.number,
@@ -784,6 +760,7 @@ fn run_move(
             mask = record.mask,
             flags = record.bit_0,
             stick_bytes = ?record.slots.bytes,
+            homing = ?record.homing_target(),
             "input record"
         );
         // The server's place wins. A client whose own states are not numbered with its input
@@ -816,7 +793,6 @@ fn run_move(
 mod tests {
     use nw_messages::alc::LookDir;
     use nw_messages::{ClientControls, ClientKey, InputDevice};
-    use nw_sim_core::slayer_script::homing::LONGEST_RADIUS_M;
 
     use super::super::tests::{MANY, NOW, camera_record, connection, join, settings, world_of};
     use super::*;
@@ -919,23 +895,30 @@ mod tests {
         world.turns(&connections.iter().collect::<Vec<_>>())
     }
 
-    /// The later of two foes that may home to each other waits for the other's input; a friend
-    /// and a foe out of reach do not.
+    /// The later of two foes that may meet waits for the other's input; a friend and a foe out of
+    /// reach do not.
     #[test]
-    fn foes_in_reach_of_a_homing_take_turns() {
+    fn foes_that_may_meet_take_turns() {
         const X: f32 = 10.0;
-        const REACH_M: f32 = LONGEST_RADIUS_M + TWO_INPUTS_M;
         const STEP_M: f32 = 0.5;
         let (one, other) = (1, 2);
         let foes = |apart_m: f32| turns_of(&[(one, X), (other, X + apart_m)]);
-        assert_eq!(foes(REACH_M - STEP_M), [vec![0], vec![1]], "just in reach");
-        assert_eq!(foes(REACH_M + STEP_M), [vec![0, 1]], "just out of reach");
+        assert_eq!(
+            foes(FOES_MEET_M - STEP_M),
+            [vec![0], vec![1]],
+            "just in reach"
+        );
+        assert_eq!(
+            foes(FOES_MEET_M + STEP_M),
+            [vec![0, 1]],
+            "just out of reach"
+        );
         assert_eq!(turns_of(&[(one, X), (one, X + STEP_M)]), [vec![0, 1]]);
         // A reaches B and B reaches C, but A does not reach C.
         let chain = [
             (one, X),
-            (other, X + REACH_M - STEP_M),
-            (one, X + 2.0 * (REACH_M - STEP_M)),
+            (other, X + FOES_MEET_M - STEP_M),
+            (one, X + 2.0 * (FOES_MEET_M - STEP_M)),
         ];
         assert_eq!(turns_of(&chain), [vec![0, 2], vec![1]]);
         // Two sides in one place need two turns, whatever their order.
