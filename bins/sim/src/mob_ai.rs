@@ -2444,7 +2444,10 @@ impl MindState {
         yaw: f32,
         now_ms: u64,
     ) -> Position {
-        if self.passes_bodies(now_ms) {
+        let flees = self
+            .motion
+            .is_some_and(|motion| matches!(motion.kind, MotionKind::Flight { .. }));
+        if flees || self.passes_bodies(now_ms) {
             return to;
         }
         let own = CharacterBody {
@@ -2473,6 +2476,11 @@ impl MindState {
             MotionKind::Flight { goal, .. } => goal,
             MotionKind::Strafe { .. } | MotionKind::Away => None,
         }
+    ///
+    /// no body stops a flight to its picked point either. Observed: in 1,476 retail recordings 78
+    /// of 94 walks that met a player kept 80% or more of their speed, and an elk at 9.8 m/s ran
+    /// straight through a player that stood still. one kind of bison picks its point on the
+    /// player's side, and would stand against the player for good. other walks still stop
     }
 
     /// Where a mob at `at` that flees its target at `target_at`, else where it was last hit,
@@ -3343,19 +3351,6 @@ impl MindState {
                         z = at.z,
                         "mob move ended short of its goal"
                     );
-                }
-                // A run away from its target never gets to it: its contact hits lapse (live
-                // 2026-12-11: a bison's ended flight trampled the player beside it each tick).
-                // Inferred for a flight to its picked point: in 1,221 retail ledgers a bison hit
-                // a player once.
-                if matches!(motion.kind, MotionKind::Away | MotionKind::Flight { .. }) {
-                    self.windows.retain(|window| window.at_ms != ON_CONTACT_MS);
-                } else if outcome == MotionOutcome::Arrived {
-                    for window in &mut self.windows {
-                        if window.at_ms == ON_CONTACT_MS {
-                            window.at_ms = now_ms;
-                        }
-                    }
                 }
                 if outcome == MotionOutcome::Arrived
                     && short_of_point
@@ -6754,6 +6749,27 @@ mod tests {
         let through = Position {
             y: START.y + 5.0,
             ..START
+        let mut end_of_walk = |kind| {
+            mind.state.motion = Some(Motion {
+                slot: 1,
+                kind,
+                steering: STANDING,
+                to_waypoint: false,
+                start: None,
+            });
+            mind.state
+                .clear_of(START, through, Some(player), &[], 0.0, END_MS)
+        };
+        assert_ne!(
+            end_of_walk(MotionKind::To(through)),
+            through,
+            "a walk stops"
+        );
+        let flight = MotionKind::Flight {
+            goal: Some(through),
+            around: Around::Config(0),
+        };
+        assert_eq!(end_of_walk(flight), through, "a flight goes on");
         };
         let near = |position| {
             [Seen {
