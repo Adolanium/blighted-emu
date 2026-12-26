@@ -21,8 +21,8 @@ use nw_messages::alc::LookDir;
 use nw_messages::mount::MountClientMsg;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
-    BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, FacetHeader,
-    InputDevice, MOUNT_FACET, MemberState, ReplicatedList,
+    BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, EntitySlots,
+    FacetHeader, InputDevice, MOUNT_FACET, MemberState, ReplicatedList, SlotRead, SlotUpdate,
 };
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
@@ -34,10 +34,13 @@ use super::members::own_state_counter;
 use super::progression::Masteries;
 use super::status_effects::{OwnRecord, PLAIN_POTENCY};
 use super::tests::{
-    CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, own_members, settings, table,
-    test_spawn, world_with_combat,
+    CELL_M, MANY, MAX_PLAYERS, NOW, bundle_in, camera_record, connection, join, own_members,
+    settings, table, test_spawn, world_with_combat,
 };
-use super::{Body, HandoffStart, Player, SimWorld, Vitals, WorldSettings, gear};
+use super::{
+    Body, HandoffStart, Outgoing, Player, REPLICATION_CHANNEL, SimWorld, Vitals, WorldSettings,
+    gear,
+};
 use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
@@ -108,6 +111,24 @@ impl Ground for Floor {
 
     fn blocked(&self, _: Position, _: Position) -> bool {
         false
+    }
+}
+
+/// A floor that rises along x.
+#[derive(Clone, Copy)]
+struct Slope {
+    rise: f32,
+}
+
+impl Slope {
+    fn height_m(self, x: f32) -> f32 {
+        FLOOR_M + self.rise * (x - PLAYER_X)
+    }
+}
+
+impl Ground for Slope {
+    fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+        Some(self.height_m(x))
     }
 }
 
@@ -239,6 +260,8 @@ struct Drive {
     own_groups: Vec<Vec<BundleMember>>,
     /// Half a tick after each input, the sim answers it, as the server's loop does.
     half_ticks: bool,
+    /// The messages of the last tick.
+    messages: Vec<Outgoing>,
     /// What the layers started since [`Drive::ends`]: the layer and its fragment.
     started: Vec<(u8, String)>,
     /// The script errors so far, each with what the player did then.
@@ -267,6 +290,7 @@ impl Drive {
             handoffs: Vec::new(),
             own_groups: Vec::new(),
             half_ticks: false,
+            messages: Vec::new(),
             started: Vec::new(),
             errors: Vec::new(),
         }
@@ -352,6 +376,7 @@ impl Drive {
         self.handoffs.extend(output.handoffs);
         self.own_groups
             .push(own_members(&output.messages, &connection(PLAYER)));
+        self.messages = output.messages;
         let data = Arc::clone(&self.world.combat.data);
         let slayer = data.player_slayer();
         for layer in self.player().slayer.layers().to_vec() {
@@ -903,6 +928,85 @@ fn the_autorun_runs_turns_and_stops() {
             "drawn {draws}: {after_m} m after the stop"
         );
         drive.ends("autorun");
+        assert_no_error(&drive.errors);
+    }
+}
+
+/// Another player gets the height of the body in each state, off its floor in a jump and on it from
+/// the landing on: a client draws another player at the height that the server sends while the
+/// floor bit is on (`FUN_142a256a0`), so a body over its floor would float there. Retail: the body
+/// of another player sinks 0.03 m or less after the bit in 90 % of 871 landings.
+#[test]
+fn another_player_sees_the_body_on_its_floor_on_a_slope() {
+    const VIEWER: u64 = 2;
+    const DATA_BITS: usize = 41;
+    const ON_FLOOR: u8 = 0x10;
+    const RISES: [f32; 4] = [0.0, 0.4, -0.4, 0.8];
+    /// A height on the wire goes in steps of 0.032 m.
+    const HEIGHT_STEP_M: f32 = 0.033;
+    const ON_FLOOR_M: f32 = 0.01;
+    let viewer = connection(VIEWER);
+    for (rise, runs) in RISES
+        .into_iter()
+        .flat_map(|rise| [(rise, false), (rise, true)])
+    {
+        let mut drive = Drive::new(&[], false);
+        let slope = Slope { rise };
+        drive.world.ground = Arc::new(slope);
+        join(&mut drive.world, VIEWER, PLAYER_X);
+        let keys: &[ClientKey] = if runs { &[ClientKey::Forward] } else { &[] };
+        let mut slots = EntitySlots::default();
+        let mut seen_after = |drive: &mut Drive, keys: &[ClientKey]| -> Option<SlotUpdate> {
+            drive.hold(keys, 1);
+            drive
+                .messages
+                .iter()
+                .filter(|out| out.connection == viewer && out.channel == REPLICATION_CHANNEL)
+                .flat_map(|out| &out.envelopes)
+                .flat_map(|bytes| {
+                    let mut read = SlotRead::of(&bundle_in(bytes)).expect("read");
+                    slots.resolve(&mut read);
+                    read.updates
+                })
+                .filter(|update| update.entity == Some(PLAYER))
+                .last()
+        };
+        for _ in 0..HOLD {
+            seen_after(&mut drive, keys);
+        }
+        let (mut on_floor, mut left, mut landed) = (true, false, false);
+        for record in 0..REST {
+            let mut held = keys.to_vec();
+            held.extend((record < TAP).then_some(ClientKey::Jump));
+            let seen = seen_after(&mut drive, &held).expect("a state of the player");
+            let body = drive.at();
+            let height = seen.position.expect("a place").z();
+            assert!(
+                (height - body.z).abs() < HEIGHT_STEP_M,
+                "rise {rise}, runs {runs}, record {record}: sent {height}, the body {}",
+                body.z
+            );
+            let bits = seen.members.iter().find_map(|member| match &member.state {
+                MemberState::Alc(alc) => alc
+                    .slot0_children()
+                    .ok()?
+                    .into_iter()
+                    .find(|(child, _)| *child == DATA_BITS),
+                _ => None,
+            });
+            if let Some((_, bits)) = bits {
+                on_floor = bits[0] & ON_FLOOR != 0;
+                left |= !on_floor;
+                landed |= left && on_floor;
+            }
+            let over_m = body.z - slope.height_m(body.x);
+            assert!(
+                !landed || !on_floor || over_m < ON_FLOOR_M,
+                "rise {rise}, runs {runs}, record {record}: {over_m} m over its floor"
+            );
+        }
+        assert!(landed, "rise {rise}, runs {runs}: no landing");
+        drive.ends("slope");
         assert_no_error(&drive.errors);
     }
 }
