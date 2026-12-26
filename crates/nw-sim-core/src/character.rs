@@ -114,6 +114,9 @@ const MAX_FALL_MPS: f32 = 100.0;
 /// How far below the sea a swimming body's feet are, m (Observed: the retail own place at 18.59 m
 /// in the tutorial sea of level 20, every record of the swim to shore).
 pub const SWIM_DEPTH_M: f32 = 1.41;
+/// Swim entry in FUN_1421ad840. The animation can lift the root to this depth
+/// each record while the feet rest one centimetre deeper.
+const SWIM_ENTRY_DEPTH_M: f32 = 1.40;
 
 /// The feet of a body on a floor at least this deep under the water's surface wade, m
 /// (Observed: the own state's water depth went from very shallow to shallow at feet depths of
@@ -625,6 +628,31 @@ pub struct Character {
 /// The height of a swimming body's feet in the sea at `sea_level_m`.
 pub fn swim_floor(sea_level_m: f32) -> f32 {
     sea_level_m - SWIM_DEPTH_M
+}
+
+/// The swim height if the feet at this position are deep enough to swim.
+/// Keep a rising bank or the lower boundary of the water under the feet
+/// when the last centimetre to the resting height would cross it.
+pub fn swim_height_at(
+    ground: &(impl Ground + ?Sized),
+    at: Position,
+    sea_level_m: f32,
+) -> Option<f32> {
+    let surface = ground.water_at_feet(at, sea_level_m)?;
+    if at.z > surface - SWIM_ENTRY_DEPTH_M {
+        return None;
+    }
+    let rest = swim_floor(surface);
+    if at.z > rest {
+        let resting = Position { z: rest, ..at };
+        if ground.water_at_feet(resting, sea_level_m).is_none() {
+            return Some(at.z);
+        }
+        if let Some(floor) = ground.floor_at(at.x, at.y, at.z) {
+            return Some(rest.max(floor.min(at.z)));
+        }
+    }
+    Some(rest)
 }
 
 /// The height of a swimming body's feet at (`x`, `y`) of `ground`, with the sea at
@@ -1631,10 +1659,10 @@ pub fn landing_place(
     });
     places.find_map(|(x, y)| {
         let floor = ground.floor_at(x, y, asked.z + LANDING_ABOVE_M)?;
-        let dry = ground
-            .water_surface(x, y, sea_level_m)
-            .is_none_or(|surface| floor >= surface);
         let feet = Position { x, y, z: floor };
+        let dry = ground
+            .water_at_feet(feet, sea_level_m)
+            .is_none_or(|surface| floor >= surface);
         (dry && stands_free(ground, feet)).then_some(feet)
     })
 }
@@ -1907,9 +1935,7 @@ impl Character {
             intent
         };
         self.body_yaw = Some(step.yaw);
-        let surface = ground.water_surface(self.position.x, self.position.y, sea_level_m);
-        // Where no water is, no floor of water holds the body.
-        let swim = surface.map_or(f32::NEG_INFINITY, swim_floor);
+        let surface = ground.water_at_feet(self.position, sea_level_m);
         let wading = self.is_wading(surface);
         self.update_mount_pace(ground, surface, dt_s);
         self.change_posture(intent, wading);
@@ -1955,6 +1981,14 @@ impl Character {
             }
         }
         let distance = start.horizontal_distance(next);
+        // A swimmer follows the water across the bed. Never extend the old plane
+        // onto a dry bank or treat a new, higher water surface as a step up.
+        let swim = if self.swimming {
+            swim_height_at(ground, next, sea_level_m)
+                .map_or(f32::NEG_INFINITY, |height| height.min(next.z))
+        } else {
+            f32::NEG_INFINITY
+        };
         if let Some(step) = height_step {
             self.script_height(&mut next, (step, intent.jump), dt_s, ground, swim);
         } else if let Some(height_m) = (!halts && !self.swimming)
@@ -1965,11 +1999,15 @@ impl Character {
         } else {
             self.walk(&mut next, distance, ground, (swim, (climbs, slide.stepped)));
         }
-        if next.z < swim {
-            next.z = swim;
+        // Slides, slope projection and root motion can all change the final water cell.
+        let rest = swim_height_at(ground, next, sea_level_m);
+        self.swimming = rest.is_some();
+        if let Some(height) = rest {
+            next.z = height;
             self.vertical = Vertical::Grounded;
+            self.script_fall_mps = 0.0;
+            self.script_hovered = 0;
         }
-        self.swimming = next.z <= swim;
         self.position = next;
         [next.x - start.x, next.y - start.y]
     }
@@ -3605,6 +3643,64 @@ mod tests {
             (true, TOP_M),
             "feet near the top land on it"
         );
+    }
+
+    #[test]
+    fn swimming_follows_the_endpoint_across_the_shore_and_root_lifts() {
+        const LEVEL: f32 = 1.51;
+        struct Shore;
+        impl Ground for Shore {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+
+            fn water_surface(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+                (x >= 0.0).then_some(LEVEL)
+            }
+        }
+        let mut body = Character::new(Position {
+            x: -0.1,
+            ..origin()
+        });
+        let mut tick = |dx, lift_m| {
+            let step = ScriptedStep {
+                move_m: [dx, 0.0],
+                yaw: 0.0,
+                lift_m,
+                gravity: 0.0,
+            };
+            body.step_scripted(input(0, 0), step, &Shore, SEA);
+            (body.is_swimming(), body.position())
+        };
+        let (swimming, entered) = tick(0.2, 0.0);
+        assert!(swimming && entered.x > 0.0);
+        for _ in 0..60 {
+            let (swimming, at) = tick(0.0, 0.009_99);
+            assert!(swimming);
+            assert!((at.z - swim_floor(LEVEL)).abs() < CLOSE);
+        }
+        let (swimming, left) = tick(-0.2, 0.0);
+        assert!(!swimming && left.x < 0.0);
+        assert!(
+            left.z.abs() < CLOSE,
+            "the previous lake must not hold the body"
+        );
+    }
+
+    #[test]
+    fn swim_entry_is_inclusive_and_keeps_a_shallow_bank() {
+        let entry = 2.0 - 1.40;
+        let at = Position {
+            z: entry,
+            ..origin()
+        };
+        assert_eq!(swim_height_at(&Flat, at, 2.0), Some(swim_floor(2.0)));
+        let higher = Position {
+            z: entry.next_up(),
+            ..at
+        };
+        assert_eq!(swim_height_at(&Flat, higher, 2.0), None);
+        assert_eq!(swim_height_at(&Flat, origin(), 1.405), Some(0.0));
     }
 
     #[test]

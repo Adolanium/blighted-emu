@@ -156,6 +156,12 @@ pub trait Ground {
         Some(sea_level_m)
     }
 
+    /// Surface over a body's feet, excluding water above a cave or a lower floor.
+    /// Grounds without a lower water boundary use the same surface at every height.
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.water_surface(at.x, at.y, sea_level_m)
+    }
+
     /// The flags of the water at (`_x`, `_y`) when water is there: the kind bits of the level's
     /// water map ([`nw_world::water::WaterMap::flags_at`]: sea `0x0a`, lake or river `0x07`,
     /// pond `0x04`). `None` where the implementation knows no water map.
@@ -253,6 +259,10 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).water_surface(x, y, sea_level_m)
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        (**self).water_at_feet(at, sea_level_m)
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         (**self).water_flags(x, y)
     }
@@ -332,6 +342,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
         (**self).water_surface(x, y, sea_level_m)
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        (**self).water_at_feet(at, sea_level_m)
     }
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
@@ -552,7 +566,13 @@ impl MoveLimits {
         let floor = ground
             .floor_at(position.x, position.y, from)
             .unwrap_or(terrain);
-        let z = crate::character::swim_floor_at(ground, position.x, position.y, sea_level_m)
+        let feet = Position {
+            z: floor,
+            ..position
+        };
+        let z = ground
+            .water_at_feet(feet, sea_level_m)
+            .map(crate::character::swim_floor)
             .map_or(floor, |swim| swim.max(floor));
         let arrived = Position { z, ..position };
         crate::character::out_of_solid(ground, arrived, CapsuleShape::Default, sea_level_m)

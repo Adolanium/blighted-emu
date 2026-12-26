@@ -324,6 +324,13 @@ impl<T: Ground> Ground for LevelGround<T> {
         )
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.water.as_ref().map_or_else(
+            || self.terrain.water_at_feet(at, sea_level_m),
+            |water| water.surface_at_height(at.x, at.y, at.z),
+        )
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.water.as_ref().map_or_else(
             || self.terrain.water_flags(x, y),
@@ -638,6 +645,26 @@ mod tests {
         assert_eq!(ground.water_surface(10.0, 1.0, SEA_M), None, "dry");
         let shown = LevelGround::new(&ground, Arc::new(CollisionIndex::default()));
         assert_eq!(shown.water_surface(1.0, 1.0, SEA_M), Some(LAKE_M));
+        let boundary = Position {
+            x: 1.0,
+            y: 1.0,
+            z: LAKE_M - 2.0,
+        };
+        let below = Position {
+            z: boundary.z.next_down(),
+            ..boundary
+        };
+        assert_eq!(shown.water_at_feet(boundary, SEA_M), Some(LAKE_M));
+        assert_eq!(shown.water_at_feet(below, SEA_M), None);
+        assert_eq!(crate::character::swim_height_at(&shown, below, SEA_M), None);
+        assert_eq!(
+            crate::Footing::of(&shown, below, SEA_M).water,
+            crate::footing::WaterDepth::None
+        );
+        assert_eq!(
+            crate::Footing::of(&shown, boundary, SEA_M).water,
+            crate::footing::WaterDepth::Shallow
+        );
     }
 
     /// Live 2026-12-12 (sim records 21023 to 21040, client trace): strafing at a table's edge

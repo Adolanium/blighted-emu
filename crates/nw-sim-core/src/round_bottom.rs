@@ -83,6 +83,10 @@ impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
         self.ground.water_surface(x, y, sea_level_m)
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_at_feet(at, sea_level_m)
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.ground.water_flags(x, y)
     }
