@@ -1425,6 +1425,9 @@ mod unit_tests {
             abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            beams: Vec::new(),
+            launcher: None,
+            own_launchers: Vec::new(),
         }
     }
 

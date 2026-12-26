@@ -183,6 +183,24 @@ pub struct Archetype {
     /// `fxscriptlist_npc_statuseffects` or a kind's own list): one half of the large body rule of
     /// its grit (`nw_content::combat::GritBody::of`).
     pub large_status_effects_fx: bool,
+    /// The beams of the slice's `BeamAttackComponent`, in its order: `SetBeamAttackActive`
+    /// switches them by name.
+    pub beams: Vec<Beam>,
+    /// What `SpawnProjectile` fires, for a slice with a `ProjectileSpawnerComponent`.
+    pub launcher: Option<Launcher>,
+    /// The launchers that the slice's own area spawners set up as the creature comes.
+    pub own_launchers: Vec<OwnLauncher>,
+}
+
+/// A launcher that a creature's own area spawner sets up at one of its places.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnLauncher {
+    /// Its slice (lower-case pak path).
+    pub slice: NameId,
+    /// Its place in the slice of the creature, metres.
+    pub at: [f32; 3],
+    /// Its facing there, radians.
+    pub yaw_rad: f32,
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs
@@ -612,6 +630,167 @@ impl FragmentLength {
             }
         }
     }
+}
+
+/// The kind of the [`ProcWindow`] that holds the path of a beam's bone over an entry of a
+/// creature whose beam hangs on one, and the parameter with the beam's name. Our own: the
+/// animation databases have no such clip.
+pub const BEAM_BONE_CLIP: &str = "BeamBone";
+/// See [`BEAM_BONE_CLIP`].
+pub const BEAM_NAME: &str = "BeamName";
+
+/// The `ProjectileSpawnerComponent` of a slice: how it shoots at a place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Launcher {
+    /// The XOR of the slice's main entity `Id` and that of the entity of the component.
+    pub child: u64,
+    /// The component `Id`.
+    pub component: u64,
+    /// Where its shots leave, in the slice, metres.
+    pub muzzle: [f32; 3],
+    /// How far a shot is raised as it leaves (`m_defaultFireAngleDeg`).
+    pub angle_deg: f32,
+    /// The gravity its speed is worked out with (`m_projectileGravity`).
+    pub gravity_mps2: f32,
+    /// How far from its aim point a shot may go (`m_accuracyRadius`), metres.
+    pub accuracy_m: f32,
+    /// Where it aims from the place of its target (`m_targetOffset`), metres.
+    pub target_offset: [f32; 3],
+    /// Its shot.
+    pub shot: LauncherShot,
+}
+
+/// The shot of a [`Launcher`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherShot {
+    /// The asset GUID of its slice (sub id 2).
+    pub asset: [u8; 16],
+    /// The component of its projectile state.
+    pub component: u64,
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// How it falls (`m_accel`), m/s².
+    pub fall_mps2: f32,
+    /// How long it flies at most (`m_flyingLifetime`), seconds.
+    pub flying_s: f32,
+    /// How long it stays where it hit (`m_stuckLifetime`), seconds.
+    pub stuck_s: f32,
+    /// The ranged attack that its state names, by its index in the database.
+    pub ranged_attack: u64,
+    /// How thick it is (`m_projectileRadius`), metres.
+    pub radius_m: f32,
+    /// The damage table that its state names, by its unique id.
+    pub table: NameId,
+    /// The row of it that its hit has.
+    pub row: NameId,
+    /// The row's place in the table.
+    pub row_index: u16,
+    /// What it spawns where it hits.
+    pub impact: Option<LauncherImpact>,
+}
+
+/// What the shot of a [`Launcher`] spawns where it lands (`m_spawnOnHitAsset`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherImpact {
+    /// The asset GUID of its slice (sub id 2).
+    pub asset: [u8; 16],
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// The component of its position state, when it has one.
+    pub position_component: Option<u64>,
+    /// Its delayed events, in component order; one that waits for a trigger has no delay.
+    pub delayed_events: Vec<DelayedEvent>,
+    /// How long it stands, seconds.
+    pub lasts_s: f32,
+    /// What hurts there.
+    pub hits: Vec<LauncherHit>,
+    /// What gives status effects there.
+    pub fields: Vec<LauncherField>,
+}
+
+/// A status effect area of a [`LauncherImpact`] (`AreaStatusEffectComponent`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherField {
+    /// `m_addStatusEffects`.
+    pub effects: Vec<NameId>,
+    /// The radius of its sphere, metres.
+    pub radius_m: f32,
+    /// `m_removeOnExit`: who leaves loses the effects.
+    pub remove_on_exit: bool,
+    /// `m_initialDelaySeconds`, in ms: from the entry to the first effects.
+    pub initial_delay_ms: u64,
+    /// `m_reapplicationDelaySeconds`, in ms: from one to the next; 0: once per entry.
+    pub reapply_ms: u64,
+    /// When it comes on, seconds from the landing.
+    pub from_s: f32,
+    /// When it goes off.
+    pub until_s: f32,
+}
+
+/// A damage volume of a [`LauncherImpact`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherHit {
+    /// `m_damageDataTable`.
+    pub table: NameId,
+    /// `m_damageDataEntry`.
+    pub row: NameId,
+    /// `m_baseDamage`; `None`: the launcher's own (`m_inheritVitalsBaseDamage`).
+    pub base_damage: Option<u32>,
+    /// The radius of its sphere, metres.
+    pub radius_m: f32,
+    /// `m_damageRate`: the seconds between two hits; `None`: it hits once.
+    pub every_s: Option<f32>,
+    /// When it comes on, seconds from the landing.
+    pub from_s: f32,
+    /// When it goes off.
+    pub until_s: f32,
+    /// Its collision filter meets the structures of a fort too.
+    pub structures: bool,
+}
+
+/// A beam of a creature (`BeamAttackData`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Beam {
+    /// `m_name`.
+    pub name: NameId,
+    /// Its place in the component's list, by which its replicated state names it.
+    pub index: u32,
+    /// Where it starts while no action of the creature moves its bone.
+    pub source: BeamSource,
+    /// `m_maxLength`.
+    pub length_m: f32,
+    /// `m_radius`.
+    pub radius_m: f32,
+    /// `m_beamSpeed`: how fast the end of a beam that follows its target walks.
+    pub speed_mps: f32,
+    /// `m_startDelayMs`.
+    pub delay_ms: u32,
+    /// Its collision filter meets the walls and the ground.
+    pub stopped_by_walls: bool,
+    /// What it does to a player it touches; `None`: it does not hurt.
+    pub hit: Option<BeamHit>,
+}
+
+/// Where a beam starts, in the creature's root space at model scale 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BeamSource {
+    /// The place, metres.
+    pub at: [f32; 3],
+    /// The way straight ahead of the thing it starts from; its length is that thing's scale.
+    pub ahead: [f32; 3],
+}
+
+/// The hit of a beam (`OffenseDamageData`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BeamHit {
+    /// `m_damageDataTable`.
+    pub table: NameId,
+    /// `m_damageDataEntry`.
+    pub row: NameId,
+    /// `m_damageRate`: the seconds between two hits on one that stays in it.
+    pub every_s: f32,
+    /// `m_blockStaminaDamage`.
+    pub block_stamina: f32,
 }
 
 /// A procedural clip of a fragment entry (`CAGE-Damage`, `Homing`): when it runs (seconds after
@@ -1689,6 +1868,9 @@ mod tests {
                 abilities: Vec::new(),
                 grit_uses_stamina: false,
                 large_status_effects_fx: false,
+                beams: Vec::new(),
+                launcher: None,
+                own_launchers: Vec::new(),
             }],
             grids: vec![Grid {
                 path: 0,

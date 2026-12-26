@@ -16,6 +16,7 @@ use nw_ai::data::FragmentLength;
 use nw_content::player_attacks::ShapePath;
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{AnimClip, AnimDatabase, Fragment, ProcClip};
+use nw_formats::rigid::Rigid;
 use nw_formats::skeleton::Skeleton;
 
 use super::{ClipLengths, RootClips};
@@ -107,6 +108,18 @@ pub(super) struct HitBody<'a> {
     weapon: Option<WeaponBody<'a>>,
 }
 
+impl HitBody<'_> {
+    /// Where the shape of `clip` starts in the bind pose, in the creature's root space.
+    pub(super) fn at_rest(&self, clip: &ProcClip) -> Option<Rigid> {
+        let moment = (clip, clip.start_s);
+        shape_path(self.caster, None, &[], None, moment, ClipContext::Character)
+            .ok()??
+            .poses
+            .first()
+            .copied()
+    }
+}
+
 /// The names of the fragments that hold a damage clip in one of `databases`.
 pub(super) fn damage_fragments<'a>(
     databases: impl Iterator<Item = &'a AnimDatabase>,
@@ -145,6 +158,17 @@ impl HitShapes<'_> {
         }
         let context = ClipContext::Character;
         vec![self.path(body, Some((fragment, length)), None, clip, context)]
+    }
+
+    /// The path of a beam's bone, `clip` ([`crate::melee_shapes::joint_clip`]), over the body's
+    /// entry `fragment` of length `length`, on `body`.
+    pub(super) fn of_bone(
+        &mut self,
+        body: Option<&HitBody<'_>>,
+        entry: (&Fragment, &FragmentLength),
+        clip: &ProcClip,
+    ) -> Vec<Option<Arc<ShapePath>>> {
+        vec![self.path(body, Some(entry), None, clip, ClipContext::Character)]
     }
 
     /// The paths of the shape of `clip`, a clip of the weapon's entry `fragment`, on `body`: one
