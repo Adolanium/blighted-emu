@@ -9601,6 +9601,7 @@ pub(super) mod tests {
                 category_id: 0,
                 level: 0,
                 asset: None,
+                target: None,
             }),
             player: None,
         }

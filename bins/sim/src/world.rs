@@ -53,9 +53,8 @@ use nw_messages::{
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
     LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError,
     OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OwnMigration, OwnTurn, PlayerExtras, PlayerIdentity,
-    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
-    SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg, TeleportStep,
-    TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
+    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags, ServerMessage,
+    ShownItem, TUTORIAL_LEVEL, TeleportStep, TimeSynchMsg, VitalsData, WorldPosition, facet_entity,
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, TriggerAddress};
@@ -160,6 +159,7 @@ mod mob_copies;
 mod mob_effects;
 mod mob_reaction;
 mod mob_shot;
+mod mob_targets;
 mod mob_timeline;
 mod mob_trail;
 mod mount;
@@ -1220,6 +1220,8 @@ struct Player {
     /// When its client left (server ms): its body stays [`LINGER_MS`] for the others, flagged
     /// as not connected.
     left_ms: Option<u64>,
+    /// The mobs that its client knows as targeting it.
+    targeted_by: mob_targets::TargetedBy,
     /// The public parts of its own states, which the other players near it get
     /// ([`PublicStates`]): taken from each own bundle.
     public_states: PublicStates,
@@ -1958,6 +1960,8 @@ struct Arrival {
     list_versions: ListVersions,
     /// The sequence of the next fishing step its client expects (0 for a join).
     fishing_sequence: u16,
+    /// The mobs that its client knows as targeting it (none for a join).
+    targeted_by: mob_targets::TargetedBy,
     /// Whether its account has the game master rank.
     game_master: bool,
     /// Whether a game master turned its god mode on (only a handoff carries it).
@@ -2300,6 +2304,7 @@ impl SimWorld {
             attribute_version: 0,
             list_versions: ListVersions::default(),
             fishing_sequence: 0,
+            targeted_by: mob_targets::TargetedBy::default(),
             game_master: admit.game_master,
             god_mode: false,
             account_in_probation: admit.account_in_probation,
@@ -2472,6 +2477,7 @@ impl SimWorld {
             attribute_version: offer.attribute_version,
             list_versions: offer.list_versions,
             fishing_sequence: offer.fishing_sequence,
+            targeted_by: mob_targets::TargetedBy::of(&offer.targeted_by),
             game_master: offer.game_master,
             god_mode: offer.god_mode,
             account_in_probation: offer.account_in_probation,
@@ -3403,6 +3409,7 @@ impl SimWorld {
         let mut player_attacks = self.player_swings_due(now_ms);
         groups.play(PlayGroup::Swings);
         self.tick_tutorials(now_ms);
+        self.tick_mob_targets();
         self.tick_territories(now_ms);
         self.tick_quests(now_ms);
         self.detect_quest_objects(now_ms);
@@ -4550,14 +4557,18 @@ impl SimWorld {
                         player.extra_members.push(tracked);
                     }
                     Order::Targeted { mob, tutorial_ai } => {
-                        let messages = targeted(number, mob, tutorial_ai);
+                        let mut messages = Vec::from_iter(player.targeted_by.pick(number, mob));
+                        messages.extend(tutorial_pick(number, mob, tutorial_ai));
                         send_now(&mut self.combat_messages, &player.connection, &messages);
                     }
                     Order::BossPhase { mob, phase } => {
                         self.boss_phases.insert(mob, phase);
                     }
                     Order::Died { mob, collision } => {
-                        let messages = died(number, mob, collision);
+                        let mut messages = Vec::from_iter(player.targeted_by.unpick(number, mob));
+                        messages.push(ServerMessage::DisableCollision(DisableCollisionMsg {
+                            header: nw_messages::FacetHeader::of(collision, mob),
+                        }));
                         send_now(&mut self.combat_messages, &player.connection, &messages);
                     }
                     Order::LockAchievement(id) => {
@@ -6113,6 +6124,7 @@ impl SimWorld {
                     prone_sent: false,
                     stealthed: false,
                     left_ms: None,
+                    targeted_by: arrival.targeted_by,
                     public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
                         tracing::warn!(%error, "first public states do not read");
                         PublicStates::default()
@@ -6406,17 +6418,13 @@ pub(crate) fn send_now(
     }
 }
 
-/// The messages when mob `mob` picks player `number` as its target (2415); a sailor's tutorial
-/// AI also saw the player (955; live-tutorial note, section 7).
-fn targeted(number: u64, mob: u64, tutorial_ai: bool) -> Vec<ServerMessage> {
+/// What goes with a pick of player `number` by the tutorial mob `mob`: the homing override clears
+/// (1790), and a sailor's tutorial AI saw the player (955; live-tutorial note, section 7).
+fn tutorial_pick(number: u64, mob: u64, tutorial_ai: bool) -> Vec<ServerMessage> {
     use nw_messages::facet::component;
-    let mut messages = vec![
-        ServerMessage::SelectedAsTarget(SelectedAsTargetMsg(TargetMsg {
-            header: nw_messages::FacetHeader::of(component::AI_TARGETABLE, number),
-            creature: facet_entity(mob),
-        })),
-        ServerMessage::HomingOverride(nw_messages::HomingOverrideMsg::clear(number)),
-    ];
+    let mut messages = vec![ServerMessage::HomingOverride(
+        nw_messages::HomingOverrideMsg::clear(number),
+    )];
     if tutorial_ai {
         messages.push(ServerMessage::PlayerSeenByAi(PlayerSeenByAiMsg {
             header: nw_messages::FacetHeader::of_child(
@@ -6427,21 +6435,6 @@ fn targeted(number: u64, mob: u64, tutorial_ai: bool) -> Vec<ServerMessage> {
         }));
     }
     messages
-}
-
-/// The messages when mob `mob`, whose `CharacterComponent` is `collision`, dies near player
-/// `number`: it drops the player as its target (3916) and stops colliding (1793).
-fn died(number: u64, mob: u64, collision: u64) -> [ServerMessage; 2] {
-    use nw_messages::facet::component;
-    [
-        ServerMessage::UnselectedAsTarget(UnselectedAsTargetMsg(TargetMsg {
-            header: nw_messages::FacetHeader::of(component::AI_TARGETABLE, number),
-            creature: facet_entity(mob),
-        })),
-        ServerMessage::DisableCollision(DisableCollisionMsg {
-            header: nw_messages::FacetHeader::of(collision, mob),
-        }),
-    ]
 }
 
 /// The display name string id of the ruin chest (the retail answer).
@@ -7788,6 +7781,7 @@ fn handoff_offer(
         attribute_version: player.attributes.version(),
         list_versions: player.list_versions(),
         fishing_sequence: player.fishing.next_sequence(),
+        targeted_by: player.targeted_by.carried(),
         game_master: player.game_master,
         god_mode,
         account_in_probation: player.account_in_probation,
@@ -17614,6 +17608,7 @@ pub(crate) mod tests {
                 category_id: 2,
                 level: 3,
                 asset: None,
+                target: None,
             }),
             player: None,
         };

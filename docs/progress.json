@@ -3771,6 +3771,10 @@
           "proof": "tests",
           "checks": [
             {
+              "check": "Each mob that targets a player tells that player's client so, and tells it again when it stops (2026-12-26, tests only; 24,923 picks and 24,153 drops of 1,015 retail recordings). The client starts the fight music by it and makes that mob's sounds louder. Before, only the mobs of the tutorial did. Not heard in the game yet.",
+              "proof": "tests"
+            },
+            {
               "check": "1,075 behavior trees from Server.pak.",
               "proof": "live"
             },

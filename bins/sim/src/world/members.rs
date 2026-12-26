@@ -1713,6 +1713,7 @@ mod tests {
             category_id: 2,
             level: 60,
             asset: None,
+            target: None,
         };
         let card = card_of(MOB, at(), state, None);
         let carded = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), true)
@@ -1811,6 +1812,7 @@ mod tests {
                 category_id,
                 level: 17,
                 asset: None,
+                target: None,
             };
             let card = card_of(MOB, at(), state, None);
             let group = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), true)
@@ -1869,6 +1871,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let group = mob_group(
             FIRST_REMOTE_INTEREST,
@@ -1934,6 +1937,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let flags_of = |first_damage| {
             let card = MobCard {
@@ -1984,6 +1988,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let entries = vec![(HEX_KEY, RemoteEffect::of(3, 1.0))];
         let card = |changed: bool| MobCard {
@@ -2039,6 +2044,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let flags = |card: &MobCard, carded: bool| {
             mob_group(FIRST_REMOTE_INTEREST, card, Some(&look), carded)
@@ -2114,6 +2120,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let changed = MobCard {
             health_changed: false,
@@ -2196,6 +2203,7 @@ mod tests {
                     category_id: 2,
                     level: 1,
                     asset: None,
+                    target: None,
                 },
                 None,
             )
@@ -2265,6 +2273,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let stamp = nw_messages::AlcStamp {
             id: 7,
@@ -2493,6 +2502,7 @@ mod tests {
             category_id: 2,
             level: 1,
             asset: None,
+            target: None,
         };
         let frame = |step| MobFrame {
             stamp,
