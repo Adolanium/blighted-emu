@@ -40,7 +40,7 @@ use crate::brain::distance;
 use crate::diary::Diary;
 use crate::dungeon::WayIn;
 use crate::errand::{
-    Counter, Errands, KILL_ROUNDS, ObjectUse, RoundRule, Rounds, Scene, object_raw_id,
+    Approach, Counter, Errands, KILL_ROUNDS, ObjectUse, RoundRule, Rounds, Scene, object_raw_id,
 };
 use crate::events::{place_of_reward, work_at};
 use crate::fish::Fisher;
@@ -286,6 +286,9 @@ pub struct Quester {
     since_ms: u64,
     /// The task the bot plays, its progress, and since when that progress holds, ms.
     progress: Option<(u32, u32, u64)>,
+    /// Its approach to the place of that task: the wait for progress starts over as it comes
+    /// nearer.
+    approach: Option<Approach>,
     /// The rounds of the current task's places.
     rounds: Rounds,
     /// The tasks of the objective in hand (CRC-32) that made no progress for [`TASK_STALL_MS`].
@@ -301,10 +304,10 @@ pub struct Quester {
     handed_in: Option<(u64, u64)>,
     errands: Errands,
     gates: GateKeeper,
+    wall_cannon: WallCannon,
     fisher: Fisher,
     musician: Musician,
     /// The tour of the systems no quest needs, when the bot does one.
-    wall_cannon: WallCannon,
     tour: Option<Tour>,
     /// Whether the bot played the key lesson of the tutorial.
     lesson_done: bool,
@@ -329,6 +332,7 @@ impl Quester {
             stage: Stage::Start,
             since_ms: 0,
             progress: None,
+            approach: None,
             rounds: Rounds::default(),
             stalled: Vec::new(),
             acted: None,
@@ -337,11 +341,11 @@ impl Quester {
             handed_in: None,
             errands: Errands::new(Arc::clone(&guide), seed),
             gates: GateKeeper::default(),
+            wall_cannon: WallCannon::default(),
             fisher: Fisher::default(),
             musician: Musician::default(),
             tour: None,
             lesson_done: false,
-            wall_cannon: WallCannon::default(),
             lines: Vec::new(),
             last: None,
             stand: None,
@@ -500,10 +504,6 @@ impl Quester {
             .step(guide.gates_of(mode)?, &mut self.errands, &scene, ahead)
     }
 
-    /// What the bot tries for the gates of the game mode it plays.
-    pub const fn gates(&self) -> &GateKeeper {
-        &self.gates
-    }
     /// The step that opens the wall the bot's `way` stopped at ([`WallCannon`]); `None` when it
     /// stopped at none.
     pub fn open_wall(
@@ -527,6 +527,10 @@ impl Quester {
             .step(&guide, &mut self.errands, &scene, way)
     }
 
+    /// What the bot tries for the gates of the game mode it plays.
+    pub const fn gates(&self) -> &GateKeeper {
+        &self.gates
+    }
 
     /// The bot is in no game mode: the next one's gates start over.
     pub fn leave_gates(&mut self) {
@@ -1003,6 +1007,11 @@ impl Quester {
             }
             match self.play(world, here, task, (record, progress), now_ms) {
                 Ok(next) => {
+                    if Approach::nears(&mut self.approach, &next, here)
+                        && let Some((_, _, since_ms)) = &mut self.progress
+                    {
+                        *since_ms = now_ms;
+                    }
                     if acts_once(&task.kind)
                         && matches!(next, QuestNext::Play { .. } | QuestNext::Item { .. })
                     {

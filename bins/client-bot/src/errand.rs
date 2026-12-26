@@ -355,15 +355,49 @@ impl ObjectUse<'_> {
     }
 }
 
+/// How much nearer a bot must come to the place it walks to for its walk to count as progress, m.
+pub const APPROACH_M: f32 = 25.0;
+
+/// The walk of a bot to one place, for a wait that does not run while the bot still comes nearer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Approach {
+    /// The place, east and north, m.
+    to: [f32; 2],
+    /// The least distance to it that counted, m.
+    best_m: f32,
+}
+
+impl Approach {
+    /// Whether the bot at `here`, whose next step is `next`, came [`APPROACH_M`] nearer to the
+    /// place of the walk `kept` since the last time this was so; `kept` follows the walk.
+    pub fn nears(kept: &mut Option<Self>, next: &QuestNext, here: [f32; 2]) -> bool {
+        let QuestNext::Walk { to, .. } = next else {
+            return false;
+        };
+        let away_m = distance(here, to.place);
+        let same = kept.filter(|walk| walk.to == to.place);
+        if same.is_some_and(|walk| away_m > walk.best_m - APPROACH_M) {
+            return false;
+        }
+        *kept = Some(Self {
+            to: to.place,
+            best_m: away_m,
+        });
+        same.is_some()
+    }
+}
+
 /// What the bot tries for one item or step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Attempt {
     /// The index of the source it tries.
     source: usize,
     /// How many of the item it had when the source gave some last.
     have: u32,
-    /// Since when, ms.
+    /// Since when, ms; the bot's approach to its place starts it over.
     since_ms: u64,
+    /// That approach.
+    approach: Option<Approach>,
 }
 
 /// Something a player opens in the world and works in until it closes it.
@@ -1440,6 +1474,7 @@ impl Errands {
                 source: index,
                 have,
                 since_ms: scene.now_ms,
+                approach: None,
             };
             let attempt = self
                 .attempts
@@ -1458,7 +1493,14 @@ impl Errands {
                 self.work(scene, source, count, depth)
             };
             match worked {
-                Ok(next) => return Ok(next),
+                Ok(next) => {
+                    if let Some(attempt) = self.attempts.get_mut(key)
+                        && Approach::nears(&mut attempt.approach, &next, scene.here)
+                    {
+                        attempt.since_ms = scene.now_ms;
+                    }
+                    return Ok(next);
+                }
                 Err(reason) => {
                     why = reason;
                     self.dry.insert(dry_key, scene.now_ms + SOURCE_AGAIN_MS);
@@ -1725,29 +1767,34 @@ impl Errands {
     }
 }
 
-/// `sources` in their order, but the gathers with no object near `places` last when another one has
-/// one there (the two cannons of `12A_MSQ_08_DestroyRune`: 5 m and 670 m from its place).
+/// `sources` in their order, but the gathers and notes with no object near `places` last when
+/// another one has one there (the two cannons of `12A_MSQ_08_DestroyRune`: 5 m and 670 m from its
+/// place).
 fn near_first<'s>(
     guide: &QuestGuide,
     places: &[[f32; 2]],
     sources: &'s [GuideSource],
 ) -> Vec<&'s GuideSource> {
+    let is_there = |object: &GuideObject| {
+        places
+            .iter()
+            .any(|place| distance(*place, flat(object.place)) <= TASK_AREA_M)
+    };
     let is_near = |source: &GuideSource| match source {
-        GuideSource::Gather { gatherable, .. } => {
-            guide.gatherable(gatherable).is_some_and(|gatherable| {
-                gatherable.objects.iter().any(|object| {
-                    places
-                        .iter()
-                        .any(|place| distance(*place, flat(object.place)) <= TASK_AREA_M)
-                })
-            })
-        }
+        GuideSource::Gather { gatherable, .. } => guide
+            .gatherable(gatherable)
+            .is_some_and(|gatherable| gatherable.objects.iter().any(is_there)),
+        GuideSource::Lore { object, .. } => is_there(object),
         _ => false,
     };
     let mut ordered: Vec<_> = sources.iter().collect();
     if sources.iter().any(is_near) {
-        ordered
-            .sort_by_key(|source| matches!(source, GuideSource::Gather { .. }) && !is_near(source));
+        ordered.sort_by_key(|source| {
+            matches!(
+                source,
+                GuideSource::Gather { .. } | GuideSource::Lore { .. }
+            ) && !is_near(source)
+        });
     }
     ordered
 }
@@ -2023,6 +2070,27 @@ mod tests {
 
     fn obtain(errands: &mut Errands, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
         errands.obtain(scene, INGOT, 2, &[], 0)
+    }
+
+    #[test]
+    fn a_source_the_bot_still_walks_to_is_not_given_up() {
+        const FAR_M: f32 = 2_000.0;
+        const STEP_MS: u64 = SOURCE_WAIT_MS / 2;
+        let empty = world(0);
+        let mut errands = Errands::new(guide(), 1);
+        let mut from = |away_m: f32, now_ms| {
+            let place = [VEIN_PLACE[0] + away_m, VEIN_PLACE[1], VEIN_PLACE[2]];
+            errands.obtain(&scene(&empty, place, now_ms), ORE, 1, &[], FIRST_DEPTH)
+        };
+        for step in 0..4_u8 {
+            let next = from(
+                FAR_M - APPROACH_M * f32::from(step),
+                STEP_MS * u64::from(step),
+            );
+            assert!(matches!(next, Ok(Some(QuestNext::Walk { .. }))), "{next:?}");
+        }
+        let held_m = FAR_M - APPROACH_M * 3.0;
+        assert!(from(held_m, STEP_MS * 3 + SOURCE_WAIT_MS).is_err());
     }
 
     #[test]
