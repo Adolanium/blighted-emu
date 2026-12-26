@@ -544,8 +544,8 @@ fn each_weapon(play: impl Fn(&str, &str) -> Vec<String> + Sync) -> Vec<String> {
     })
 }
 
-/// The active points of the weapon tree of `item`.
-fn ability_points(item: &str) -> Vec<&'static PointRule> {
+/// The points of the weapon tree of `item`.
+fn tree_points(item: &str) -> impl Iterator<Item = &'static PointRule> {
     let content = &installed().content;
     let tree = content
         .kill_rewards
@@ -556,8 +556,12 @@ fn ability_points(item: &str) -> Vec<&'static PointRule> {
         .progression
         .points
         .points()
-        .filter(|point| point.active && point.pool == tree.crc)
-        .collect()
+        .filter(|point| point.pool == tree.crc)
+}
+
+/// The active points of the weapon tree of `item`.
+fn ability_points(item: &str) -> Vec<&'static PointRule> {
+    tree_points(item).filter(|point| point.active).collect()
 }
 
 /// Each active ability of each weapon tree plays, and an attack after it.
@@ -1010,9 +1014,7 @@ fn weapon_with(id: &str) -> (&'static str, &'static PointRule) {
         .weapons
         .iter()
         .find_map(|(item, _)| {
-            let point = ability_points(item)
-                .into_iter()
-                .find(|point| point.id.eq_ignore_ascii_case(id))?;
+            let point = tree_points(item).find(|point| point.id.eq_ignore_ascii_case(id))?;
             Some((item.as_str(), point))
         })
         .expect("a weapon with the ability")
@@ -1105,6 +1107,80 @@ fn a_flail_blast_sends_its_cooldown_with_the_changed_list() {
     };
     assert_eq!(blast_after(true), Some(false));
     assert_eq!(blast_after(false), None);
+}
+
+/// The script ends the hit count of a passive that shortens cooldowns as its attack ends (ctx
+/// `0xf98`), and that of an active ability with the ability (ctx `0xf90`). In 264 retail
+/// recordings both went with the start of the next play of the body, in 270 of 270 and in 183 of
+/// 183.
+#[test]
+fn a_hit_count_ends_with_its_attack() {
+    const LIGHTS: [ClientKey; 2] = [ClientKey::Attack; 2];
+    const BETWEEN: usize = 14;
+    const FULL_BODY: u8 = 0;
+    const LATE: usize = 1;
+    for (id, keys) in [
+        ("Ability_Spear_CDROnLight", &LIGHTS[..]),
+        ("PassiveRapier02", &LIGHTS[..]),
+        ("Ability_Sword_WhirlingBlade", &[ClientKey::Ability1][..]),
+    ] {
+        let (weapon, counts) = weapon_with(id);
+        let mut drive = Drive::new(&[weapon], true);
+        drive.learns(&[counts]);
+        drive.tap(ClientKey::Weapon1, REST);
+        let records = keys
+            .iter()
+            .flat_map(|key| {
+                let key = std::slice::from_ref(key);
+                std::iter::repeat_n(key, TAP).chain(std::iter::repeat_n(&[][..], BETWEEN))
+            })
+            .chain(std::iter::repeat_n(&[][..], REST));
+        let (mut counted, mut next_play, mut ended) = (None, None, None);
+        for (record, held) in records.enumerate() {
+            drive.started.clear();
+            drive.hold(held, 1);
+            let has = drive
+                .player()
+                .plays
+                .hits_in_a_row()
+                .contains_key(&counts.crc);
+            let starts = drive.started.iter().any(|(layer, _)| *layer == FULL_BODY);
+            if has {
+                counted.get_or_insert(record);
+            } else if counted.is_some() {
+                ended.get_or_insert(record);
+            }
+            if starts && counted.is_some_and(|counted| counted < record) {
+                next_play.get_or_insert(record);
+            }
+        }
+        let next_play = next_play.expect("a play after the hit");
+        let ended = ended.unwrap_or_else(|| panic!("{id}: counted {counted:?}, no end"));
+        assert!(
+            (next_play..=next_play + LATE).contains(&ended),
+            "{id}: counted {counted:?}, next play {next_play}, ended {ended}"
+        );
+        assert_no_error(&drive.errors);
+    }
+}
+
+/// The hits counted for a passive of the hatchet stay while its holder stands with it in the hand,
+/// and go once it is put away (retail: 169 of 171).
+#[test]
+fn a_put_away_weapon_loses_its_hit_counts() {
+    let (hatchet, counts) = weapon_with("Passive_Hatchet_Berserk_3LightsToHeavyDMG");
+    let mut drive = Drive::new(&[hatchet], true);
+    drive.learns(&[counts]);
+    drive.tap(ClientKey::Weapon1, REST);
+    drive.tap(ClientKey::Attack, REST);
+    let has = |drive: &Drive| {
+        let hits = drive.player().plays.hits_in_a_row();
+        hits.contains_key(&counts.crc)
+    };
+    assert!(has(&drive), "a light counts");
+    drive.tap(ClientKey::Sheathe, REST);
+    assert!(!has(&drive), "no hatchet in the hand");
+    assert_no_error(&drive.errors);
 }
 
 /// A dodge breaks out of a stagger from the second one in a row on, and only while it plays

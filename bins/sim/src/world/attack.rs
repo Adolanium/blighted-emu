@@ -3107,6 +3107,7 @@ impl SimWorld {
         {
             gear.put_away(time_ns);
         }
+        self.end_lost_counts(entity, now_ms);
         if let Some(departure) = self.departure(entity) {
             self.deaths.push(departure);
         }

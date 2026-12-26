@@ -1010,8 +1010,8 @@ pub struct PassiveAbility {
     pub equip_effects: Vec<String>,
     /// The holder's own spell areas its effect holds in, for a row whose text says so.
     pub ground: Option<Ground>,
-    /// The sequences whose start ends its count ([`PassiveAbility::ends_count`]).
-    count_ends: CountEnds,
+    /// Its hit count stays with its weapon out of the hand (`IsGlobalAbility`).
+    pub global: bool,
     /// The condition columns its row fills that the engine does not check.
     pub unread_conditions: Vec<&'static str>,
     /// The effect columns its row fills that the engine does not carry out.
@@ -1125,7 +1125,7 @@ impl PassiveAbility {
                 .map(|_| list_of(row.on_equip_status_effect.as_deref()))
                 .unwrap_or_default(),
             ground: Ground::of(&row.ability_id),
-            count_ends: CountEnds::of(row),
+            global: row.is_global_ability == Some(true),
             unread_conditions: unread(row, UNREAD_CONDITIONS),
             unread_effects: unread(row, UNREAD_EFFECTS),
         })
@@ -1211,19 +1211,40 @@ impl PassiveAbility {
             })
     }
 
-    /// Whether the start of a play of the fragment `fragment` (CRC-32 of the lowercase name)
-    /// ends the count of its hits. Observed (`FUN_1467a6c50`) for a row that names sequences: one
-    /// of `InSequence` does, and one that is not of `AfterSequence`. Observed (30 retail
-    /// recordings): any does for a row that tracks the hits of an attack and names no sequence
-    /// (`Ability_Spear_CDROnLight` in 115 of 116), but not for one whose count only the script
-    /// reads, which ends it itself. A row of one ability's hits (`Rapier_Slash_Mod2`) keeps its
-    /// count to the next attack there; no hit counts for it until then.
-    pub fn ends_count(&self, fragment: u32) -> bool {
-        match &self.count_ends {
-            CountEnds::OtherThan(fragments) => !fragments.contains(&fragment),
-            CountEnds::Any => !self.effects.is_empty(),
-            CountEnds::Never => false,
-        }
+    /// Whether the start of the holder's next play ends the count of its hits: for a row with a
+    /// timed `InSequence`. Observed (264 retail recordings):
+    /// `Ability_Spear_Cyclone_BonusStaminaOnMultiHit` in 185 of 185,
+    /// `Upgrade_WarHammer_PathOfDestiny_CDRPerHit` in 149 of 150.
+    pub fn count_ends_with_play(&self) -> bool {
+        self.counted_hits.is_some()
+            && self
+                .conditions
+                .iter()
+                .any(|condition| matches!(condition, Condition::PlaysFor { ms, .. } if *ms > 0))
+    }
+
+    /// Whether an attack of the holder with the damage row `row` (CRC-32 of its lowercase id) ends
+    /// the count of its hits as it starts, hit or miss: for a row that asks for a number of
+    /// tracked hits, an attack it does not name. Observed (264 retail recordings, the only proof): 73
+    /// of 79 such attacks that hit nothing ended the count, and 6 of 40 for the rows that ask for
+    /// no number.
+    pub fn count_ends_with_attack(&self, row: u32) -> bool {
+        matches!(self.hit_rule(), Some(HitRule::Tracked(..)))
+            && self.conditions.iter().any(
+                |condition| matches!(condition, Condition::DamageRows(rows) if !rows.contains(&row)),
+            )
+    }
+
+    /// Whether its hit count stays while the weapon in the hand has the stance tags `drawn` (none
+    /// for a sheathed one). Observed (264 retail recordings, the only proof): a put-away ended the
+    /// count of a row with a `WeaponTag` in 368 of 399, of one without in 7 of 318, and never that
+    /// of `Rapier_Slash_Mod2`, the one row with `IsGlobalAbility` that counts.
+    pub fn keeps_count_with(&self, drawn: &[String]) -> bool {
+        self.global
+            || self.conditions.iter().all(|condition| match condition {
+                Condition::WeaponTag(tag) => drawn.iter().any(|own| own.eq_ignore_ascii_case(tag)),
+                _ => true,
+            })
     }
 
     /// The conditions that a hit must meet to count for it: all but those on the count and on
@@ -1337,36 +1358,6 @@ impl CrowdVolume {
                 effects: list_of(row.status_effects.as_deref()),
             },
         ))
-    }
-}
-
-/// The plays whose start ends the count of a row's hits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CountEnds {
-    /// Any but these.
-    OtherThan(Vec<u32>),
-    /// Any.
-    Any,
-    /// None.
-    Never,
-}
-
-impl CountEnds {
-    fn of(row: &AbilityData) -> Self {
-        let within = crcs_of(row.in_sequence.as_deref());
-        let after = crcs_of(row.after_sequence.as_deref());
-        if !after.is_empty() || !within.is_empty() && nonzero(row.in_sequence_time).is_some() {
-            Self::OtherThan(
-                after
-                    .into_iter()
-                    .filter(|fragment| !within.contains(fragment))
-                    .collect(),
-            )
-        } else if row.track_hit_count == Some(true) {
-            Self::Any
-        } else {
-            Self::Never
-        }
     }
 }
 
@@ -2412,13 +2403,12 @@ mod tests {
         );
     }
 
-    /// Rows of build 25810808: a play of its `AfterSequence` keeps a count, the start of any other
-    /// ends it, and that of its own `InSequence` too (`FUN_1467a6c50`).
+    /// Rows of build 25810808: the start of the next play ends the count of a row with a timed
+    /// `InSequence` only.
     #[test]
-    fn the_start_of_a_play_ends_the_count_of_a_row() {
+    fn the_next_play_ends_the_count_of_a_row_in_a_play() {
         const SLASH: &str = "Ability_Rapier_Slash";
         const PATH: &str = "Ability_WarHammer_PathOfDestiny";
-        const LIGHT: &str = "Attack_Primary";
         let tracks = |fields: serde_json::Value| {
             let mut cells = serde_json::json!({
                 "ability_id": "Counts",
@@ -2430,22 +2420,68 @@ mod tests {
             columns.extend(fields.as_object().expect("fields").clone());
             PassiveAbility::of_row(&row(cells)).expect("a passive")
         };
-        for (ability, ending, keeping) in [
+        for (fields, ends) in [
+            (serde_json::json!({"after_sequence": SLASH}), false),
             (
-                tracks(serde_json::json!({"after_sequence": SLASH})),
-                vec![LIGHT, PATH],
-                vec![SLASH],
+                serde_json::json!({"in_sequence": PATH, "in_sequence_time": 0.1}),
+                true,
             ),
-            (
-                tracks(serde_json::json!({"in_sequence": PATH, "in_sequence_time": 0.1})),
-                vec![PATH, LIGHT],
-                vec![],
-            ),
-            (tracks(serde_json::json!({})), vec![LIGHT, SLASH], vec![]),
+            (serde_json::json!({}), false),
         ] {
-            let ends = |fragment: &&str| ability.ends_count(lowercase_crc32(fragment));
-            assert!(ending.iter().all(ends), "{:?}", ability.count_ends);
-            assert!(!keeping.iter().any(ends), "{:?}", ability.count_ends);
+            assert_eq!(
+                tracks(fields.clone()).count_ends_with_play(),
+                ends,
+                "{fields}"
+            );
+        }
+    }
+
+    /// Rows of build 25810808: an attack with another damage row ends the count of
+    /// `Passive_WarHammer_CrowdCrusher_HPOnCCHit`, which asks for a number, and leaves that of
+    /// `GlobalPerk_Ability_Hatchet_RagingTorrent`. Its weapon out of the hand ends the first one,
+    /// and not that of a row with no weapon or of `Rapier_Slash_Mod2`.
+    #[test]
+    fn another_attack_and_a_put_away_end_counts() {
+        const SHOCKWAVE: &str = "Warhammer_Damage_Shockwave";
+        const TORRENT: &str = "Hatchet_Damage_RapidStrikes";
+        const SLASH: &str = "1H_Rapier_Slash";
+        const LIGHT: &str = "Warhammer_Light1";
+        let hammer = ["Warhammer".to_owned()];
+        for (cells, own, by_light, by_put_away) in [
+            (
+                serde_json::json!({"weapon_tag": "Warhammer", "damage_table_row": SHOCKWAVE,
+                    "number_of_tracked_hits": 3}),
+                SHOCKWAVE,
+                true,
+                true,
+            ),
+            (
+                serde_json::json!({"damage_table_row": TORRENT}),
+                TORRENT,
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"weapon_tag": "Rapier", "damage_table_row": SLASH,
+                    "number_of_tracked_hits": 1, "is_global_ability": true}),
+                SLASH,
+                true,
+                false,
+            ),
+        ] {
+            let mut fields = serde_json::json!({
+                "ability_id": "Counts",
+                "on_hit": true,
+                "track_hit_count": true,
+                "base_damage": 0.1
+            });
+            let columns = fields.as_object_mut().expect("columns");
+            columns.extend(cells.as_object().expect("cells").clone());
+            let ability = PassiveAbility::of_row(&row(fields)).expect("a passive");
+            let ends = |attack| ability.count_ends_with_attack(lowercase_crc32(attack));
+            assert_eq!((ends(own), ends(LIGHT)), (false, by_light), "{own}");
+            assert_eq!(!ability.keeps_count_with(&[]), by_put_away, "{own}");
+            assert!(own != SHOCKWAVE || ability.keeps_count_with(&hammer));
         }
     }
 
