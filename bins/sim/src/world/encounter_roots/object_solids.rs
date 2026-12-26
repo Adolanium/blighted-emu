@@ -2,15 +2,17 @@
 //! The solids of the start objects that stand (the explosive barrels, altars, rubble piles): the
 //! client stands against the body of each object it shows, so the players' ground has it too.
 //!
-//! Observed (VM trace 2026-12-25 03:38, a barrel of a pirate camp of Monarch's Bluffs): the
-//! client climbed onto the barrel from 13.03 s while the server walked through it, which is the
-//! first pull; the barrel broke at 13.435 s and the client fell off it about 0.1 s later. So the
-//! body stands from the object's card and goes when the object breaks, before its card goes.
+//! The body stands from the object's card. A kind with `solid_when_broken` (the explosive barrels,
+//! the scorpion nest) keeps it after its break until its card goes; the others lose it earlier.
 //!
-//! A scorpion nest keeps its body until its card goes (`solid_when_broken`). Observed (a retail
-//! capture of a Brimstone Sands hunt): a player stood 0.66 to 0.69 m high on a nest 1.0 to 1.4 s after
-//! its break, and one 0.44 m high 2.7 s after a break. Observed (game paks): its death timeline moves
-//! only the entity `Art`, and no event turns its body off.
+//! Observed (client traces of two plays of 2026-12-25, barrels of a pirate camp of Monarch's
+//! Bluffs): the client stood on a broken barrel for 3.66 s and 3.62 s after its break, until its
+//! card went, which the last delayed event of its break ends after 3.5 s. Inferred: the other
+//! barrel slice, with the same events and as many bodies, does the same.
+//!
+//! Observed (a retail capture of a Brimstone Sands hunt): a player stood 0.66 to 0.69 m high on a
+//! nest 1.0 to 1.4 s after its break, and one 0.44 m high 2.7 s after a break. Observed (game paks):
+//! its death timeline moves only the entity `Art`, and no event turns its body off.
 //!
 //! The solids of a slice are those the open world's collision keeps at its own origin
 //! ([`super::super::town_stations::card_solids`]), by the object's gatherable state. A slice
@@ -193,6 +195,9 @@ mod tests {
     /// Health no test barrel has: one hit breaks it.
     const HEAVY_HIT: u32 = 1_000_000;
     const PLAYER: u64 = 1;
+    const TICK_MS: u64 = 50;
+    /// When a barrel's card goes after its break.
+    const BARREL_GOES_MS: u64 = 3_500;
     /// The holdout door's asset, and its row of the encounter objects table.
     const DOOR_ASSET: &str = "6ab34715226a58ceb7e3f58ceb6c4871";
     const DOOR_MEMBERS: &str = r#"["010d010300000000000000000c3107",
@@ -267,12 +272,14 @@ mod tests {
             .position()
     }
 
+    /// The client stood on a broken barrel until its card went (module doc).
     #[test]
-    fn a_barrel_is_solid_until_it_breaks_and_again_when_it_comes_back() {
+    fn a_barrel_is_solid_until_its_card_goes_and_again_when_it_comes_back() {
         const EAST_M: f32 = 5.0;
         let mut world = world();
         let mut at = player_at(&mut world);
         at.x += EAST_M;
+        world.encounter_objects.tick(NOW_MS, 0);
         assert_eq!(floor_over(&mut world, at), None);
         let spawn = |world: &mut SimWorld| {
             let barrel = world
@@ -286,13 +293,19 @@ mod tests {
         let on_top = floor_over(&mut world, at).expect("the barrel's top");
         assert!((on_top - BARREL_HEIGHT_M).abs() < TOLERANCE_M, "{on_top}");
         assert!(world.encounter_objects.hurt(barrel, HEAVY_HIT, NOW_MS));
-        world.tick_object_solids(NOW_MS);
-        assert!(world.encounter_objects.stands(barrel), "its card is there");
-        assert_eq!(
-            floor_over(&mut world, at),
-            None,
-            "a broken barrel has no body"
-        );
+        let mut solid_and_stands = |after_ms: u64| {
+            let now_ms = NOW_MS + after_ms;
+            world.encounter_objects.tick(now_ms, 0);
+            world.tick_object_solids(now_ms);
+            (
+                floor_over(&mut world, at) == Some(on_top),
+                world.encounter_objects.stands(barrel),
+            )
+        };
+        assert_eq!(solid_and_stands(0), (true, true));
+        assert_eq!(solid_and_stands(BARREL_GOES_MS), (true, true));
+        assert_eq!(solid_and_stands(BARREL_GOES_MS + TICK_MS), (false, false));
+        assert_eq!(floor_over(&mut world, at), None);
         spawn(&mut world);
         assert_eq!(floor_over(&mut world, at), Some(on_top));
     }
@@ -301,7 +314,6 @@ mod tests {
     #[test]
     fn a_nest_stays_solid_after_its_break_until_it_goes() {
         const EAST_M: f32 = 5.0;
-        const TICK_MS: u64 = 50;
         const NEST_GOES_MS: u64 = 4_000;
         const NEST_ASSET: &str = "6d3d3eb94f35588f83cb3a637aef830e";
         const NEST_MEMBERS: &str = r#"["010f01ff41d8000000000000000bbacade137df7220000000000000000ff0041d8000000003f8000004b00000429e2f90000003f001b",
@@ -343,7 +355,6 @@ mod tests {
     #[test]
     fn the_holdout_door_is_solid_until_it_opens() {
         const EAST_M: f32 = 5.0;
-        const TICK_MS: u64 = 50;
         let table = TownProps::parse(&format!(
             r#"{{"props": [{{"asset": "{DOOR_ASSET}", "slice": "{HOLDOUT_DOOR}",
             "members": {DOOR_MEMBERS}}}]}}"#
@@ -375,7 +386,6 @@ mod tests {
     #[test]
     fn the_powder_keg_loses_its_body_when_it_explodes_and_then_goes() {
         const EAST_M: f32 = 5.0;
-        const TICK_MS: u64 = 50;
         let table = TownProps::parse(&format!(
             r#"{{"props": [{{"asset": "{KEG_ASSET}", "slice": "{POWDER_KEG}",
             "members": {KEG_MEMBERS}}}]}}"#
@@ -411,13 +421,19 @@ mod tests {
         let at = player_at(&mut broken);
         let place = [at.x + 5.0, at.y, at.z];
         for world in [&mut broken, &mut whole] {
+            world.encounter_objects.tick(NOW_MS, 0);
             let barrel = world.encounter_objects.spawn(BARREL_SLICE, place, 0.0);
             assert!(barrel.is_some());
             world.tick_object_solids(NOW_MS);
         }
         let barrel = super::super::ENCOUNTER_OBJECT_ENTITY_BASE;
         assert!(broken.encounter_objects.hurt(barrel, HEAVY_HIT, NOW_MS));
-        broken.tick_object_solids(NOW_MS);
+        for after_ms in [BARREL_GOES_MS, BARREL_GOES_MS + TICK_MS] {
+            for world in [&mut broken, &mut whole] {
+                world.encounter_objects.tick(NOW_MS + after_ms, 0);
+                world.tick_object_solids(NOW_MS + after_ms);
+            }
+        }
         assert!(broken.encounter_objects.solids().is_none());
         assert!(whole.encounter_objects.solids().is_some());
     }
