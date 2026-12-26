@@ -24,6 +24,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::{BusId, ConnectionRef, Hit};
 use nw_common::logging::PLAY_TARGET;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::combat::{
@@ -950,9 +951,6 @@ struct TargetView {
     owner: Option<BusId>,
 }
 
-/// A player that an attack may meet: its number and where it is.
-pub(super) type FoePlace = (Entity, u64, Position);
-
 impl SimWorld {
     /// The player of `attacker` attacks `target` with its weapon's attack `damage_id`.
     ///
@@ -1043,30 +1041,12 @@ impl SimWorld {
     /// The PvP foes of player `entity` ([`SimWorld::pvp_foes`]) that an attack can meet, alive or
     /// on death's door, by their numbers, with their bodies.
     pub(super) fn foe_places(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
-        let candidates = self.foe_candidates();
-        self.foes_among(entity, &candidates)
-    }
-
-    /// The players that an attack can meet, alive or on death's door.
-    pub(super) fn foe_candidates(&mut self) -> Vec<FoePlace> {
         let mut query = self.world.query::<(Entity, &Player, &Body, &Vitals)>();
         query
             .iter(&self.world)
             .filter(|(_, _, _, vitals)| !vitals.health.is_dead() || vitals.downed())
-            .map(|(other, player, body, _)| (other, player.number, body.motion.position()))
-            .collect()
-    }
-
-    /// Those of `candidates` that are PvP foes of player `entity`, as [`Self::foe_places`].
-    pub(super) fn foes_among(
-        &self,
-        entity: Entity,
-        candidates: &[FoePlace],
-    ) -> Vec<(u64, Position, Capsule)> {
-        candidates
-            .iter()
-            .filter(|(other, _, _)| self.pvp_foes(entity, *other))
-            .map(|(_, number, at)| (*number, *at, PLAYER_CAPSULE))
+            .filter(|(other, _, _, _)| self.pvp_foes(entity, *other))
+            .map(|(_, player, body, _)| (player.number, body.motion.position(), PLAYER_CAPSULE))
             .collect()
     }
 
@@ -2604,7 +2584,7 @@ impl SimWorld {
             .collect()
     }
 
-    /// The capsules of the living mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at`
+    /// The capsules of the mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at`
     /// on the ground plane, each around its body's middle ([`crate::mobs::Mobs::body_centre`]):
     /// the player's body does not walk, lunge or follow its camera through
     /// one ([`nw_sim_core::AmongCharacters`]). Observed: the client's capsule stops at a mob's
@@ -2612,39 +2592,37 @@ impl SimWorld {
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
     /// swings along the client's view swept the air behind the mob. Each body stands where the
-    /// player's client shows the mob ([`super::mob_trail::MobTrails::shown`]).
-    pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<(u64, CharacterBody)> {
+    /// client of the player, of round trip `round_trip`, shows the mob at `now_ms`
+    /// ([`super::mob_trail::MobTrails::shown`]); a mob in a clip without collision has none.
+    pub(super) fn character_bodies_near(
+        &mut self,
+        at: Position,
+        now_ms: u64,
+        round_trip: Duration,
+    ) -> Vec<CharacterBody> {
         // The mobs of [`Self::mob_states`] in its order: the ghosts, then the awake mobs near
         // `at` from the place grid (not every awake mob).
-        let mut living: Vec<(u64, Position)> = self
+        let mut near: Vec<(u64, Position, bool)> = self
             .ghost_mob_states()
-            .filter(|(_, _, state)| state.health > 0)
-            .map(|(mob, place, _)| (mob, place))
+            .map(|(mob, place, state)| (mob, place, state.health > 0))
             .collect();
-        living.extend(self.mobs.living_awake_near(at));
-        living
-            .into_iter()
-            .map(|(mob, place)| {
-                let shown = self.mob_trails.shown(mob);
-                (mob, shown.map_or(place, |(_, shown_at)| shown_at))
-            })
-            .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
-            .map(|(mob, place)| {
-                let body = self
-                    .mobs
-                    .capsule(mob)
-                    .body_at(self.mobs.body_centre(mob, place));
-                (mob, body)
+        near.extend(self.mobs.awake_near(at));
+        near.into_iter()
+            .filter_map(|(mob, place, alive)| {
+                // A mob of this tick has no trail yet.
+                let (shown_ms, shown_at, yaw) = self
+                    .mob_trails
+                    .shown(mob, now_ms, round_trip)
+                    .or_else(|| alive.then(|| (now_ms, place, self.mobs.facing(mob))))?;
+                (shown_at.horizontal_distance(at) < CHARACTER_SEARCH_M
+                    && !self.mobs.passed_bodies(mob, shown_ms))
+                .then(|| {
+                    self.mobs
+                        .capsule_facing(mob, yaw)
+                        .body_at(self.mobs.centre_facing(mob, shown_at, yaw))
+                })
             })
             .collect()
-    }
-
-    /// whether mob `mob` goes through the players' bodies where their clients show it: a clip has its
-    /// collision off
-    pub(super) fn passes_bodies(&self, mob: u64) -> bool {
-        self.mob_trails
-            .shown(mob)
-            .is_some_and(|(shown_ms, _)| self.mobs.passed_bodies(mob, shown_ms))
     }
 
     /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
@@ -4357,6 +4335,7 @@ pub(super) mod tests {
     use crate::world::duel::tests::{statuses, winner};
     use crate::world::game_mode_entity::PLAYING_STATUS;
     use crate::world::gear::{self, Gear, HandMove};
+    use crate::world::mob_trail::MobPlace;
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, camera_record, connection,
         hold_block, join, messages_to, settings, slot, standing, states_of, table, test_spawn,
@@ -8950,13 +8929,19 @@ pub(super) mod tests {
         };
         let mut met = |trail: &[Position]| {
             world.mob_trails = Default::default();
-            for (at, tick) in trail.iter().zip(0..) {
-                world
-                    .mob_trails
-                    .record(NOW + tick * TICK_MS, std::iter::once((mob, *at)));
+            let mut now_ms = NOW;
+            for at in trail {
+                now_ms += TICK_MS;
+                let place = MobPlace {
+                    mob,
+                    at: *at,
+                    yaw: None,
+                    fighting: false,
+                    alive: true,
+                };
+                world.mob_trails.record(now_ms, std::iter::once(place));
             }
-            let (_, body) = world.character_bodies_near(now)[0];
-            body.x
+            world.character_bodies_near(now, now_ms, Duration::ZERO)[0].x
         };
         assert!((met(&[before, now]) - before.x).abs() < f32::EPSILON);
         assert!((met(&[now; 10]) - now.x).abs() < f32::EPSILON, "it came");

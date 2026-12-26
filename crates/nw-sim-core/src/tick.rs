@@ -80,6 +80,13 @@ impl TickClock {
         half.is_some()
     }
 
+    /// When the next work is due: the half tick when it still waits, else the next tick.
+    pub fn next_due_us(&self) -> u64 {
+        self.half_deadline_us()
+            .filter(|half| self.half_ran_us != Some(*half))
+            .unwrap_or_else(|| self.next_deadline_us())
+    }
+
     /// The ticks due at `now_us`; they count as run.
     pub fn due(&mut self, now_us: u64) -> DueTicks {
         let first = self.next_deadline_us();
@@ -124,6 +131,29 @@ mod tests {
         }
         assert_eq!(total, TICKS_PER_SECOND + 1);
         assert_eq!(clock.next_deadline_us(), START + ONE_SECOND + 33_333);
+    }
+
+    #[test]
+    fn a_caller_that_wakes_when_work_is_due_runs_each_tick_and_half_tick_on_time() {
+        let mut clock = TickClock::new(START);
+        let mut ran = Vec::new();
+        for _ in 0..5 {
+            let now = clock.next_due_us();
+            let due = clock.due(now);
+            assert_eq!(due.late_us, 0);
+            let half = due.count == 0 && clock.half_due(now);
+            ran.push((now - START, due.count, half));
+        }
+        assert_eq!(
+            ran,
+            [
+                (0, 1, false),
+                (16_666, 0, true),
+                (33_333, 1, false),
+                (49_999, 0, true),
+                (66_666, 1, false),
+            ]
+        );
     }
 
     #[test]

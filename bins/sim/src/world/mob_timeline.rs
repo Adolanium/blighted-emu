@@ -970,6 +970,8 @@ pub(super) struct MobFrame {
     /// It has sent no state yet: a card shows it as retail shows a fresh spawn
     /// ([`nw_messages::alc::AlcState::mob_spawn_card`]).
     pub(super) fresh: bool,
+    /// It fights.
+    pub(super) fighting: bool,
     /// The new state of this tick is one of its first [`DRAW_STATES`]: its draw goes with it.
     pub(super) drawing: bool,
 }
@@ -1013,6 +1015,8 @@ struct MobTimeline {
     /// Until when its reaction limiter keeps it from reeling, once one started.
     limited_until_ms: Option<u64>,
     alert: bool,
+    /// Its newest state says that it fights.
+    fighting: bool,
     /// Its facing in its newest state; `None` until it first turns (its first state keeps the
     /// prefab's).
     yaw: Option<f32>,
@@ -1059,6 +1063,7 @@ impl MobTimeline {
             chain_until_ms: now_ms,
             limited_until_ms: None,
             alert: false,
+            fighting: false,
             yaw: None,
             alerted: false,
             alert_until_ms: now_ms,
@@ -1323,6 +1328,7 @@ impl MobTimeline {
             || turn.is_some()
             || changed
             || switching
+            || (self.started && self.fights(pose) != self.fighting)
             || now_ms.saturating_sub(self.last_state_ms) >= period_ms;
         let step = due.then(|| self.next_state(now_ms, pose, fragment, moved, turn, animations));
         let drawing = step.is_some() && self.states <= DRAW_STATES;
@@ -1336,6 +1342,7 @@ impl MobTimeline {
             step,
             alert_started,
             fresh: !self.started,
+            fighting: self.fighting,
             drawing,
         }
     }
@@ -1380,6 +1387,16 @@ impl MobTimeline {
         let now = self.yaw?;
         let wanted = yaw_toward(pose.position, pose.target?);
         Some(yaw_gap(now, wanted))
+    }
+
+    /// What its fight flag says ([`MobStep::fighting`]). A dead mob keeps the one it died with
+    /// (retail: 23,128 of 23,129 deaths in a fight).
+    fn fights(&self, pose: &MobPose) -> bool {
+        if pose.dead {
+            self.fighting
+        } else {
+            pose.fighting
+        }
     }
 
     fn next_state(
@@ -1466,6 +1483,8 @@ impl MobTimeline {
         });
         self.ticks = ticks;
         self.last_state_ms = now_ms;
+        let fights = self.fights(pose);
+        let fight_changed = std::mem::replace(&mut self.fighting, fights) != fights;
         // Only a place that goes out is the place the clients have: a state sent for a turn
         // while the mob moved less than [`MOVE_EPSILON_M`] kept that small move, and many of
         // them in a row were never sent.
@@ -1492,6 +1511,7 @@ impl MobTimeline {
             facing: turn,
             scope,
             awake: first,
+            fighting: (first || fight_changed).then_some(fights),
             // The guard's segments come from the mob's guard, not its timeline
             // ([`super::members::mob_group`]).
             stamina_segments: None,
@@ -2024,6 +2044,38 @@ mod tests {
         };
         let after = changed(&mut track, now, &phase_two);
         assert_eq!(Some(after.tags), thorpe.phase_two_tags);
+    }
+
+    /// The fight flag goes out at once when a fight starts and ends, and only then: the client
+    /// draws a mob up to 350 ms late without it (retail sends `33`, then `13`).
+    #[test]
+    fn a_mob_says_at_once_that_it_fights_and_that_it_stops() {
+        const DEATH_AFTER_TICKS: u64 = 3;
+        let mut track = MobTrack::default();
+        let calm = pose(1.0, false);
+        let fighting = pose(1.0, true);
+        let first = track.advance(START, &calm, None);
+        assert_eq!(first.step, None);
+        let mut now = START + FIRST_STATE_DELAY_MS;
+        let first = track
+            .advance(now, &calm, None)
+            .step
+            .expect("its first state");
+        assert_eq!(first.fighting, Some(false));
+        now += TICK_MS;
+        let mut said = |pose: &MobPose| {
+            let frame = track.advance(now, pose, None);
+            now += TICK_MS;
+            (frame.step.and_then(|step| step.fighting), frame.fighting)
+        };
+        assert_eq!(said(&fighting), (Some(true), true));
+        for _ in 0..DEATH_AFTER_TICKS {
+            assert_eq!(said(&fighting), (None, true), "a new viewer's card has it");
+        }
+        assert_eq!(said(&calm), (Some(false), false));
+        assert_eq!(said(&fighting), (Some(true), true));
+        let dead = MobPose { dead: true, ..calm };
+        assert_eq!(said(&dead), (None, true), "a dead mob keeps it");
     }
 
     #[test]

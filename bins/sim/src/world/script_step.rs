@@ -22,8 +22,7 @@ use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameMode
 use nw_sim_core::slayer_script::components::{
     ComponentTables, GatheringWork, InteractionPlace, PlayerHit, SpellPlace,
 };
-use nw_sim_core::slayer_script::facets::attacks_face_with_body;
-use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, LONGEST_RADIUS_M, Target};
+use nw_sim_core::slayer_script::homing::{HomingAim, HomingRun};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
@@ -402,7 +401,7 @@ impl RoundTrip {
 
     /// The client's own number, or the edge of the range that is nearest to it. The range goes
     /// from [`UNDER_MEASURED`] under the least measure to [`OVER_MEASURED`] over the most.
-    fn held(&self) -> Duration {
+    pub(super) fn held(&self) -> Duration {
         let (least, most) = (self.measured.iter().min(), self.measured.iter().max());
         let (Some(least), Some(most)) = (least, most) else {
             return self.said.min(USUAL_ROUND_TRIP);
@@ -553,22 +552,6 @@ impl PlayerScript {
     /// Whether a homing moves the player.
     pub(super) const fn homes(&self) -> bool {
         self.homing.is_some()
-    }
-
-    /// Whether its homing may read where player `number` stands when that is `at` or at most
-    /// `more_m` from there. With none running, the next record may start the longest one.
-    pub(super) fn may_home_to(
-        &self,
-        own_at: Position,
-        number: u64,
-        at: Position,
-        more_m: f32,
-    ) -> bool {
-        own_at.horizontal_distance(at) <= LONGEST_RADIUS_M + more_m
-            || self
-                .homing
-                .as_ref()
-                .is_some_and(|homing| homing.may_read(number, [at.x, at.y], more_m))
     }
 
     /// Whether the player has a runner at `now_ms` or may get one ([`RUNNER_GAP_MS`]).
@@ -1131,15 +1114,6 @@ pub(super) struct BodyRun {
     pub(super) batch: Option<ScriptBatch>,
 }
 
-/// The way the keys or the stick of `input` ask for, rad; `None` with none.
-fn input_way(input: CharacterInput) -> Option<f32> {
-    let intent = input.intent;
-    let (forward, right) = yaw_axes(input.yaw);
-    let (ahead, aside) = (f32::from(intent.forward), f32::from(intent.right));
-    let along = [0, 1].map(|axis| forward[axis] * ahead + right[axis] * aside);
-    (along != [0.0; 2]).then(|| (-along[0]).atan2(along[1]))
-}
-
 /// Drops the runner that stopped with `error` for `player` in `record`, and notes the error: its
 /// first time in full, with the client function and the field it stopped at, the record and what
 /// the layers played.
@@ -1218,15 +1192,15 @@ fn layer_went_s(before: Option<Layer>, now: Option<Layer>, frame_s: f32) -> f32 
         .map_or(frame_s, |(before, now)| now.time_s - before.time_s)
 }
 
-/// Runs one input record of `player` on its script and moves its body by it, among the homing
-/// targets `targets`. A script that stops leaves the body and its layers as they are for the
-/// record; a new runner takes its place at the next one ([`RUNNER_GAP_MS`]).
+/// Runs one input record of `player` on its script and moves its body by it. A script that stops
+/// leaves the body and its layers as they are for the record; a new runner takes its place at the
+/// next one ([`RUNNER_GAP_MS`]).
 pub(super) fn run_body(
     (scripts, data, content): (&PlayerScripts, &CombatData, &PlayerContent),
     (entity, player): (Entity, &mut Player),
     ground: &AmongCharacters<'_, dyn Ground + '_>,
     facts: RecordFacts<'_>,
-    (mut input, targets): (CharacterInput, &[Target]),
+    mut input: CharacterInput,
 ) -> BodyRun {
     let cooldowns = player.abilities.running_cooldowns();
     let ran = if player.script.may_run(facts.at_ms.0) {
@@ -1303,16 +1277,16 @@ pub(super) fn run_body(
     } = run.motion.body_step(run.clip_step, run.body_s);
     input.dt_s = run.body_s;
     player.tracked.set_fall(fall_mps);
-    let homing_body = HomingBody {
-        at: [from.x, from.y, from.z],
-        input_way_rad: input_way(input)
-            .filter(|_| !attacks_face_with_body(player.slayer.settings())),
-    };
+    let own_at = [from.x, from.y, from.z];
+    let homing_aim = facts.record.homing_target().map(|target| HomingAim {
+        at: [target.at.x, target.at.y, target.at.z()],
+        only_turns: target.along_keys,
+    });
     let mut events = Vec::new();
     for event in run.events {
         match event.action {
             StepAction::Homing(step) => {
-                player.script.homing = Some(HomingRun::new(*step, homing_body, asked.yaw));
+                player.script.homing = Some(HomingRun::new(*step, own_at, asked.yaw, homing_aim));
             }
             StepAction::HomingEnds => player.script.homing = None,
             StepAction::HaltArc(degrees) => player.tracked.set_halt_arc(degrees),
@@ -1320,12 +1294,7 @@ pub(super) fn run_body(
         }
     }
     let step = match player.script.homing.as_mut() {
-        Some(homing) => homing.drive(
-            asked,
-            homing_body,
-            (facts.record.lock_target(), targets),
-            homing_s,
-        ),
+        Some(homing) => homing.drive(asked, own_at, homing_aim, homing_s),
         None => asked,
     };
     // A script that ignores the other characters walks through them.
@@ -2072,7 +2041,7 @@ mod local_data_tests {
                     (entity, &mut player),
                     &among,
                     facts,
-                    (input, &[]),
+                    input,
                 );
                 let through = matches!(player.script.level_pass, LevelPass::Open(_));
                 (ran.tracked.position, through)

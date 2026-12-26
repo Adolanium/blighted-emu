@@ -230,6 +230,11 @@ impl PlayerExtras {
 /// The high flag byte of a retail mob after its card (newchar-retail-2026-09-18: `13` in 373 mob
 /// states, `33` in 94; a fresh card sends `10`).
 const MOB_DATA_BITS_HIGH: u8 = 0x13;
+/// Bit 5 of the high flag byte: the mob has a target (retail: the same as the target messages 2415
+/// and 3916 at 105,319 of 105,611 moments). When it goes on, the client drops the time it draws
+/// the mob behind its states from about 350 ms to 100 ms (`FUN_144872440`, config
+/// `javelin.alc-interpolation.delay-reduction.*`).
+const MOB_FIGHTS_BIT: u8 = 0x20;
 /// The high flag byte (child 42) of the client's own first state: `0x53` (own player flag word
 /// `0x53d3`, client-lock note section 3).
 const OWN_DATA_BITS_HIGH: u8 = 0x53;
@@ -256,11 +261,16 @@ pub const DATA_BITS_THROTTLED: u8 = DATA_BITS_ACTIVE | INPUT_THROTTLE_BIT;
 /// `10` only in the 167 fresh cards). 980 of the 2,808 recorded first states are fresh cards
 /// (`10 10`, among them the tutorial `Boar_StarterBeach`), so [`AlcState::mob_first`] writes these
 /// over them.
-fn awake_data_bits() -> [(usize, Vec<u8>); 2] {
+fn awake_data_bits(fighting: bool) -> [(usize, Vec<u8>); 2] {
     [
         (DATA_BITS_CHILD, vec![DATA_BITS_ACTIVE]),
-        (DATA_BITS_HIGH_CHILD, vec![MOB_DATA_BITS_HIGH]),
+        fighting_child(fighting),
     ]
+}
+/// The high flag byte of a mob past its card that fights or not.
+fn fighting_child(fighting: bool) -> (usize, Vec<u8>) {
+    let fights = if fighting { MOB_FIGHTS_BIT } else { 0 };
+    (DATA_BITS_HIGH_CHILD, vec![MOB_DATA_BITS_HIGH | fights])
 }
 /// A `worldPosRel` that puts the entity at its `pos10`.
 const AT_ANCHOR: [u8; POS3_LEN] = [0xff; POS3_LEN];
@@ -671,6 +681,8 @@ pub struct MobStep {
     /// the card's `10` kept every mob out of the lock). Retail sends `c3` or `d3` about 100 ms
     /// after the card (16,319 ms card, 16,421 ms state).
     pub awake: bool,
+    /// Whether it fights ([`MOB_FIGHTS_BIT`]), in the first state and in each state that changes it.
+    pub fighting: Option<bool>,
     /// Its guard stamina in whole segments ([`stamina_segments`]), when it changed since the
     /// last state that carried it: the client draws the mob's guard bar from it.
     pub stamina_segments: Option<u8>,
@@ -1783,7 +1795,7 @@ impl AlcState {
             .collect();
         children.extend(position_children(origin));
         children.extend(scope_time_children(0, true));
-        children.extend(awake_data_bits());
+        children.extend(awake_data_bits(false));
         children.extend([
             (ROTATION_CHILD, rotation_bytes(NORTH)),
             (SHAPE_CAST_FILTER_CHILD, MOB_SHAPE_CAST_FILTER.to_vec()),
@@ -1807,6 +1819,7 @@ impl AlcState {
         place: CardPlace,
         facing: Option<f32>,
         animation: Option<&MobAnimation>,
+        fighting: bool,
     ) -> Result<Option<Self>, MessageError> {
         let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
             return Ok(None);
@@ -1824,7 +1837,7 @@ impl AlcState {
         if let Some(animation) = animation {
             values.extend(animation.children()?);
         }
-        values.extend(awake_data_bits());
+        values.extend(awake_data_bits(fighting));
         Ok(Some(Self {
             bytes: self.with_children(walked, &values),
             pos10: Some(pos10),
@@ -1939,7 +1952,10 @@ impl AlcState {
             ));
         }
         if step.awake {
-            children.extend(awake_data_bits());
+            children.push((DATA_BITS_CHILD, vec![DATA_BITS_ACTIVE]));
+        }
+        if let Some(fighting) = step.fighting {
+            children.push(fighting_child(fighting));
         }
         if let Some(segments) = step.stamina_segments {
             children.push((STAMINA_SEGMENTS_CHILD, vec![segments]));
@@ -4351,6 +4367,7 @@ mod tests {
                 },
                 None,
                 None,
+                false,
             )
             .expect("encode")
             .expect("moved");
@@ -4387,7 +4404,8 @@ mod tests {
                         at: to
                     },
                     None,
-                    None
+                    None,
+                    false,
                 )
                 .expect("encode")
                 .map(|alc| alc.pos10),
@@ -4418,6 +4436,7 @@ mod tests {
                 },
                 None,
                 None,
+                false,
             )
             .expect("encode")
             .expect("card");
@@ -4432,6 +4451,40 @@ mod tests {
             child(&card, DATA_BITS_HIGH_CHILD),
             Some(vec![MOB_DATA_BITS_HIGH])
         );
+    }
+
+    #[test]
+    fn a_mob_that_fights_says_so_in_its_card_and_in_one_later_state() {
+        // Retail: `33` from the alert to the reset, `13` else.
+        const FIGHTS: u8 = 0x33;
+        let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
+        let place = CardPlace {
+            anchor: None,
+            at: InputPosition::from_metres(468.734, 847.221, 89.99).expect("position"),
+        };
+        let card = fresh
+            .mob_first(STAMP, place, None, None, true)
+            .expect("encode")
+            .expect("card");
+        assert_eq!(child(&card, DATA_BITS_HIGH_CHILD), Some(vec![FIGHTS]));
+        let step = |fighting| {
+            AlcState::mob_step(&MobStep {
+                stamp: STAMP,
+                anchored: false,
+                position: None,
+                facing: None,
+                scope: None,
+                awake: false,
+                fighting,
+                stamina_segments: None,
+            })
+            .expect("step")
+        };
+        let high = |fighting| child(&step(fighting), DATA_BITS_HIGH_CHILD);
+        assert_eq!(high(Some(true)), Some(vec![FIGHTS]));
+        assert_eq!(high(Some(false)), Some(vec![MOB_DATA_BITS_HIGH]));
+        assert_eq!(high(None), None);
+        assert_eq!(child(&step(Some(true)), DATA_BITS_CHILD), None);
     }
 
     #[test]
@@ -4527,6 +4580,7 @@ mod tests {
                 },
                 None,
                 Some(&animation),
+                false,
             )
             .expect("encode")
             .expect("first");
@@ -4581,6 +4635,7 @@ mod tests {
             facing: None,
             scope: Some(StepScope::Changed(alert)),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -4602,6 +4657,7 @@ mod tests {
                 look_pose_seconds: Some(0.367),
             }),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -4704,6 +4760,7 @@ mod tests {
                 look_pose_seconds: None,
             }),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -4726,6 +4783,7 @@ mod tests {
                 facing_gap: None,
             })),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -4739,6 +4797,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -4757,6 +4816,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: true,
+            fighting: Some(false),
             stamina_segments: None,
         })
         .expect("step");
@@ -4851,6 +4911,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: Some(SEGMENTS),
         };
         let state = AlcState::mob_step(&step).expect("step");

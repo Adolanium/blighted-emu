@@ -33,8 +33,8 @@
 
 use std::time::Duration;
 
-pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::ClientControls;
+pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::entity_ids::facet_of_raw_id;
 use crate::position::{height_from_raw, height_to_raw};
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
@@ -74,6 +74,10 @@ pub const ELEMENT_LENS: [usize; 3] = [104, 192, 96];
 const ROW_11_VALUES: usize = 3;
 /// The emote id of row 15 that names no emote (a full record carries it).
 pub const NO_EMOTE: u32 = 0;
+/// Row 4 of a record whose homing has no target.
+const NO_HOMING_TARGET: u8 = 0;
+/// Row 4 of a record whose homing found nobody and turns to the way of the keys.
+const HOMING_TO_KEYS: u8 = 3;
 /// The cursor of the rows after bit 8.
 const FIRST_CURSOR: u32 = 9;
 /// The cursor after row 2.
@@ -714,6 +718,15 @@ impl Bit8 {
     }
 }
 
+/// Where the homing of the attack goes in a record ([`InputRecord::homing_target`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomingTarget {
+    /// The place.
+    pub at: InputPosition,
+    /// Nobody was in reach: the place is ahead along the keys, and the body only turns to it.
+    pub along_keys: bool,
+}
+
 /// The item and the action a bit-8 body names ([`Bit8::interaction_action`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractionAction {
@@ -765,11 +778,13 @@ pub struct InputRecord {
     pub row_3_position: Option<InputPosition>,
     /// Row 3: 16 raw bytes and a `u64` (prefix bit 8, next cursor bit).
     pub row_3_id: Option<([u8; ROW_3_RAW_LEN], u64)>,
-    /// Row 4: the gate byte (cursor bit).
+    /// Row 4: the gate byte (cursor bit), the kind of the homing's target
+    /// ([`InputRecord::homing_target`]).
     pub row_4: Option<u8>,
-    /// Row 5: a position (gate byte not 0, cursor bit).
+    /// Row 5: the place of the homing's target (gate byte not 0, cursor bit).
     pub row_5_position: Option<InputPosition>,
-    /// Row 5: the 32-byte block (gate byte not 0, next cursor bit).
+    /// Row 5: the 32-byte block, the reference of the homing's target (gate byte not 0, next
+    /// cursor bit).
     pub row_5_block: Option<[u8; ROW_5_BLOCK_LEN]>,
     /// Row 6: 8 raw bytes (prefix bit 14, cursor bit).
     pub row_6: Option<[u8; ROW_6_LEN]>,
@@ -1175,6 +1190,18 @@ impl InputRecord {
     /// sent it only while locked on a target).
     pub fn lock_target(&self) -> Option<u64> {
         entity_of_raw_id(&self.row_3_id?.0)
+    }
+
+    /// Where the attack's homing goes in this record (rows 4 and 5), as the client found it.
+    /// Observed: `FUN_144604070` writes the kind (1 the lock's target, 2 the one it found, 3 the
+    /// way of the keys), the place and the target's reference; 5,770 inputs of five retail
+    /// recordings hold one, all of kind 2, and the place follows the creature in each record.
+    pub fn homing_target(&self) -> Option<HomingTarget> {
+        let kind = self.row_4.filter(|kind| *kind != NO_HOMING_TARGET)?;
+        Some(HomingTarget {
+            at: self.row_5_position?,
+            along_keys: kind == HOMING_TO_KEYS,
+        })
     }
 
     /// The slayer action the client starts in this record (row 1), when it starts one.
@@ -2795,6 +2822,27 @@ mod tests {
         };
         assert_eq!(locked.lock_target(), Some(MOB));
         assert_eq!(InputRecord::default().lock_target(), None);
+    }
+
+    #[test]
+    fn the_homing_rows_name_the_place_the_attack_goes_to() {
+        const FOUND: u8 = 2;
+        let at = InputPosition::from_metres(11_368.0, 5_187.3, 52.2).expect("a finite place");
+        let homes = |kind: u8| InputRecord {
+            row_4: Some(kind),
+            row_5_position: Some(at),
+            ..InputRecord::default()
+        };
+        for (kind, along_keys) in [(FOUND, false), (HOMING_TO_KEYS, true)] {
+            let target = HomingTarget { at, along_keys };
+            assert_eq!(homes(kind).homing_target(), Some(target));
+        }
+        assert_eq!(homes(NO_HOMING_TARGET).homing_target(), None);
+        let no_place = InputRecord {
+            row_5_position: None,
+            ..homes(FOUND)
+        };
+        assert_eq!(no_place.homing_target(), None);
     }
 
     #[test]

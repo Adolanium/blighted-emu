@@ -20,19 +20,24 @@
 //! absolute part only when the first had it), in 162,911 of 162,976 pairs of one ledger. Ours
 //! sent the own state 30 times a second. Inferred: only a plain own step is copied; whether
 //! retail copies a spawn or a teleport state is Unknown.
+//!
+//! A record that came since the tick is answered here with a new own state, not a tick later.
+//! Observed (two retail ledgers whose clients keep no beat of their own, `newchar-retail-2026-09-18`
+//! and `target-lock-test`, 833 own starts of an action): the answers leave on a beat of 16.7 ms, on
+//! either half of the 33 ms one, 28 to 43 ms after their record: a spread of one 16.7 ms beat.
 
 use nw_messages::{AlcState, BundleGroup, BundleMember, MemberState, MessageError};
 
-use super::members::{log_mob_group, log_player_state};
+use super::members::{log_mob_group, log_player_state, own_step_group};
 use super::{
-    Outgoing, Player, SimWorld, Vitals, others_held, positions_only, reliable_bundles,
-    replication_outgoing, sequenced_bundles,
+    Body, Outgoing, Player, SimWorld, Vitals, others_held, positions_only, reliable_bundles,
+    replication_outgoing, sequenced_bundles, server_time_of,
 };
 
 impl SimWorld {
     /// The copies of the states of the last tick, at the half tick `now_ms`: for each viewer,
-    /// its own state of the tick, every remote player state it got at the tick and the mobs'
-    /// state copies, in one bundle.
+    /// its own state of the tick (or a new one when its client sent a record since), every remote
+    /// player state it got at the tick and the mobs' state copies, in one bundle.
     ///
     /// # Errors
     ///
@@ -52,9 +57,12 @@ impl SimWorld {
         }
         let replicas = &self.tick_replicas;
         let tick_ms = self.last_now_ms;
+        let server_time = server_time_of(now_ms, (tick_ms, self.server_ms));
+        let lead = self.settings.own_state_lead;
+        let input_throttled = self.throttle_window.throttled(now_ms);
         let mut outgoing = Vec::new();
-        let mut query = self.world.query::<(&mut Player, &Vitals)>();
-        for (mut viewer, vitals) in query.iter_mut(&mut self.world) {
+        let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
+        for (mut viewer, body, vitals) in query.iter_mut(&mut self.world) {
             let copies = viewer.remote_plan.take_copies();
             let own_copy = viewer
                 .own_copy
@@ -64,7 +72,19 @@ impl SimWorld {
             if viewer.frozen {
                 continue;
             }
-            let mut groups: Vec<BundleGroup> = own_copy.into_iter().collect();
+            let own_state = if viewer.answers_before_tick(vitals.spawned, lead) {
+                let viewer = &mut *viewer;
+                let place = body.motion.position();
+                Self::step_state(viewer, place, server_time, lead);
+                let clock = Self::alc_clock(viewer, server_time);
+                let breaks = vitals.grit.breaks();
+                let step = viewer.take_own_tick(clock, true, input_throttled, breaks, now_ms);
+                viewer.footing_sent = viewer.footing;
+                Some(own_step_group(place, step, &mut viewer.own_places)?)
+            } else {
+                own_copy
+            };
+            let mut groups: Vec<BundleGroup> = own_state.into_iter().collect();
             if others_held(vitals.spawned, viewer.others_due_ms, now_ms) {
                 outgoing.extend(Self::remote_bundles(&mut viewer, groups)?);
                 continue;

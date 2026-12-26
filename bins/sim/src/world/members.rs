@@ -491,6 +491,7 @@ pub(super) fn mob_group(
                             },
                             frame.facing,
                             frame.animation.as_ref(),
+                            frame.fighting,
                         )?,
                         _ => None,
                     }
@@ -1069,25 +1070,7 @@ pub(super) fn own_group(
             tick.slayer.time,
         ));
     } else if let Some(alc) = group.members.last_mut() {
-        let place = InputPosition::from_metres(position.x, position.y, position.z)
-            .filter(|_| tick.with_position)
-            .and_then(|at| places.next(at));
-        let (ground_distance, water_depth) = tick.footing;
-        alc.state = MemberState::Alc(
-            AlcState::own_step(
-                tick.clock.stamp(),
-                place,
-                tick.data_bits,
-                tick.clock.anchored(),
-                tick.slayer.state,
-                tick.turn,
-                tick.slayer.time,
-            )?
-            .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
-            .with_upper_times(tick.slayer.upper_times)?
-            .with_extras(tick.extras)?
-            .with_footing(ground_distance, water_depth),
-        );
+        alc.state = own_step_state(position, tick, places)?;
     }
     if let Some(MemberState::Alc(alc)) = group.members.last().map(|alc| &alc.state)
         && let Some(pos10) = alc.pos10
@@ -1105,6 +1088,56 @@ pub(super) fn own_group(
             .splice(before_position..before_position, changes);
     }
     Ok(Some(group))
+}
+
+/// The state `tick` of the client's own player at `position`, which neither spawns nor moves it.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when the state cannot be encoded.
+fn own_step_state(
+    position: Position,
+    tick: OwnTick,
+    places: &mut OwnPlaces,
+) -> Result<MemberState, MessageError> {
+    let place = InputPosition::from_metres(position.x, position.y, position.z)
+        .filter(|_| tick.with_position)
+        .and_then(|at| places.next(at));
+    let (ground_distance, water_depth) = tick.footing;
+    Ok(MemberState::Alc(
+        AlcState::own_step(
+            tick.clock.stamp(),
+            place,
+            tick.data_bits,
+            tick.clock.anchored(),
+            tick.slayer.state,
+            tick.turn,
+            tick.slayer.time,
+        )?
+        .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
+        .with_upper_times(tick.slayer.upper_times)?
+        .with_extras(tick.extras)?
+        .with_footing(ground_distance, water_depth),
+    ))
+}
+
+/// The group of the client's own player with only its state `tick` at `position`.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when the state cannot be encoded.
+pub(super) fn own_step_group(
+    position: Position,
+    tick: OwnTick,
+    places: &mut OwnPlaces,
+) -> Result<BundleGroup, MessageError> {
+    Ok(BundleGroup {
+        interest: u64::from(LOCAL_PLAYER_INTEREST),
+        members: vec![BundleMember {
+            component: PLAYER_ALC_COMPONENT,
+            state: own_step_state(position, tick, places)?,
+        }],
+    })
 }
 
 /// The bundle envelopes of `groups`, in order, split by bytes, with the pending stops of `slots`
@@ -2279,6 +2312,7 @@ mod tests {
             step,
             alert_started: false,
             fresh: false,
+            fighting: false,
             drawing: false,
         };
         const CARD_SERVER_MS: u64 = 845_730_278_206;
@@ -2382,6 +2416,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         };
         let moving = MobCard {
@@ -2502,6 +2537,7 @@ mod tests {
             step,
             alert_started: false,
             fresh: false,
+            fighting: false,
             drawing: false,
         };
         let step = MobStep {
@@ -2511,6 +2547,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         };
         let guarded = |step, changed| MobCard {

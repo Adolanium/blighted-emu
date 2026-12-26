@@ -1032,6 +1032,76 @@ impl Player {
         self.action_shields.and(cutscene)
     }
 
+    /// What its next own state carries at `now_ms`, once: its state clock `clock`, and its
+    /// changes since the last one. A state that spawns or moves it is not `plain`: the changes
+    /// that such a state cannot carry wait.
+    fn take_own_tick(
+        &mut self,
+        clock: OwnClock,
+        plain: bool,
+        input_throttled: bool,
+        grit_breaks: u8,
+        now_ms: u64,
+    ) -> OwnTick {
+        let slayer = self.slayer.take_due();
+        if slayer.state.is_some() || slayer.slots.is_some() {
+            tracing::debug!(
+                player = self.number,
+                state = ?slayer.state,
+                time = ?slayer.time,
+                slots = ?slayer.slots,
+                "own slayer state"
+            );
+        }
+        let throttle_bits = self.throttle.data_bits(plain, input_throttled, now_ms);
+        let on_floor = self.stands_on_floor();
+        // The own client's teleport number goes with its own teleport states.
+        let extras = if plain {
+            let now = PlayerExtras {
+                teleport_id: None,
+                ..self.extras(grit_breaks, self.slayer.stance_accuracy())
+            };
+            let (had, sent) = self.own_extras.send(now);
+            self.own_extras = had;
+            sent
+        } else {
+            PlayerExtras::NONE
+        };
+        let tick = OwnTick {
+            clock,
+            with_position: self.refused_since_ms.is_none() || self.push.is_some(),
+            data_bits: self.own_floor.data_bits(plain, throttle_bits, on_floor),
+            slayer,
+            // Retail sent `rotation` and `lookDir` in most own states; the lock holds only while
+            // the client has a current look (lock-on note, section 15.2).
+            turn: self.turn_change(now_ms),
+            // Retail's server moves carry no slot 1: a change waits for a plain state.
+            footing: if plain {
+                self.footing.change_since(self.footing_sent)
+            } else {
+                (None, None)
+            },
+            extras,
+        };
+        self.turn_sent(tick.turn);
+        tick
+    }
+
+    /// Whether its client sent a record that no own state answered yet, and a plain own state may
+    /// answer it before the next tick: its client is in the world, and no card or server move is
+    /// due.
+    fn answers_before_tick(&self, spawned: bool, lead: u16) -> bool {
+        let answered = self.state_number.map(|state| state.number);
+        spawned
+            && self.own_card_sent
+            && self.left_ms.is_none()
+            && !self.moved
+            && self.teleport_step.is_none()
+            && self
+                .input_counter
+                .is_some_and(|counter| answered != Some(own_state_counter(lead, counter)))
+    }
+
     fn extras(&self, grit_breaks: u8, stance_accuracy: f32) -> PlayerExtras {
         replica::player_extras(
             teleport_and_migration_id(self.teleports, self.migrations),
@@ -3395,8 +3465,16 @@ impl SimWorld {
         let mob_seconds = mobs_started.elapsed().as_secs_f64();
         let gameplay_started = Instant::now();
         let mut groups = PartClock::new();
-        let places: Vec<(u64, Position)> =
-            self.mob_states().map(|(mob, at, _)| (mob, at)).collect();
+        let places: Vec<mob_trail::MobPlace> = self
+            .mob_states()
+            .map(|(mob, at, state)| mob_trail::MobPlace {
+                mob,
+                at,
+                yaw: self.mobs.facing(mob),
+                fighting: self.mobs.fighting(mob).unwrap_or(false),
+                alive: state.health > 0,
+            })
+            .collect();
         self.mob_trails.record(now_ms, places.into_iter());
         groups.play(PlayGroup::Trails);
         let mut player_attacks = self.player_swings_due(now_ms);
@@ -7232,52 +7310,13 @@ impl Neighbourhood<'_> {
                 // (`scripts/patch-client.py`, own-movement correction): every correction pulled the
                 // client and moved the camera the estimate follows (run 21).
                 let plain_tick = !own_card.carded() && teleport.is_none();
-                let slayer = player.slayer.take_due();
-                if slayer.state.is_some() || slayer.slots.is_some() {
-                    tracing::debug!(
-                        player = player.number,
-                        state = ?slayer.state,
-                        time = ?slayer.time,
-                        slots = ?slayer.slots,
-                        "own slayer state"
-                    );
-                }
-                let throttle_bits =
-                    player
-                        .throttle
-                        .data_bits(plain_tick, self.input_throttled, self.now_ms);
-                let on_floor = player.stands_on_floor();
-                // The own client's teleport number goes with its own teleport states.
-                let extras = if plain_tick {
-                    let now = PlayerExtras {
-                        teleport_id: None,
-                        ..player.extras(vitals.grit.breaks(), player.slayer.stance_accuracy())
-                    };
-                    let (had, sent) = player.own_extras.send(now);
-                    player.own_extras = had;
-                    sent
-                } else {
-                    PlayerExtras::NONE
-                };
-                let tick = OwnTick {
+                let tick = player.take_own_tick(
                     clock,
-                    with_position: player.refused_since_ms.is_none() || player.push.is_some(),
-                    data_bits: player
-                        .own_floor
-                        .data_bits(plain_tick, throttle_bits, on_floor),
-                    slayer,
-                    // Retail sent `rotation` and `lookDir` in most own states; the lock holds
-                    // only while the client has a current look (lock-on note, section 15.2).
-                    turn: player.turn_change(self.now_ms),
-                    // Retail's server moves carry no slot 1: a change waits for a plain state.
-                    footing: if plain_tick {
-                        player.footing.change_since(player.footing_sent)
-                    } else {
-                        (None, None)
-                    },
-                    extras,
-                };
-                player.turn_sent(tick.turn);
+                    plain_tick,
+                    self.input_throttled,
+                    vitals.grit.breaks(),
+                    self.now_ms,
+                );
                 let plain_step = own_card == OwnCard::Without && teleport.is_none();
                 if let Some(mut group) = own_group(
                     own,
@@ -8218,6 +8257,7 @@ pub(crate) mod tests {
     }
 
     /// The content whose starter kit gives a player its sword, and the backstory of the kit.
+    #[cfg(feature = "infra")]
     pub(crate) fn content_with_a_sword() -> (Arc<PlayerContent>, &'static str) {
         let content = PlayerContent {
             kits: gear::tests::kits(),
@@ -13369,19 +13409,18 @@ pub(crate) mod tests {
     /// again 16 ms later whether or not its player sent new input (2026-11-18 timing study,
     /// 2026-12-07 capture read). Ours made a new state at the half tick when new input came, and
     /// sent nothing for a player without new input. The player's own state goes again too, the
-    /// same bytes (10 retail ledgers, fix plan 2026-12-10 step 1).
+    /// same bytes (10 retail ledgers, fix plan 2026-12-10 step 1), but a record that came since
+    /// the tick is answered at once ([`remote_now`]).
     #[test]
-    fn the_half_tick_sends_the_ticks_player_state_again_and_makes_no_new_one() {
+    fn the_half_tick_answers_new_input_and_copies_the_ticks_state_for_the_others() {
         const COUNTER: u16 = 40;
         const HALF_TICK_MS: u64 = 16;
+        /// The tick of the own card: a client gets no answer before it.
+        const CARD_MS: u64 = NOW + OWN_CARD_DELAY_MS;
         let mut world = two_players();
-        let first = tick(&mut world, NOW + 33);
-        input_between_ticks(&mut world, COUNTER, NOW + 40);
-        let half = world.states_now(NOW + 49).expect("states");
+        tick(&mut world, CARD_MS);
+        let first = tick(&mut world, CARD_MS + 33);
         let [_, low] = own_state_counter(TEST_OWN_STATE_LEAD, COUNTER).to_be_bytes();
-        let before_input = remote_ids(&world, &half, &connection(2));
-        assert_eq!(before_input.len(), 1, "the copy of the tick's state");
-        assert_ne!(before_input, vec![low], "no new state at the half tick");
         let own_alc = |states: Vec<MemberState>| -> Vec<Vec<(usize, Vec<u8>)>> {
             states
                 .iter()
@@ -13391,24 +13430,40 @@ pub(crate) mod tests {
         };
         let tick_own = own_alc(states_of(&world, &first.messages, &connection(1), 1));
         assert_eq!(tick_own.len(), 1, "one own state at the tick");
+        let half = world.states_now(CARD_MS + 49).expect("states");
         assert_eq!(
             own_alc(states_of(&world, &half, &connection(1), 1)),
             tick_own,
-            "the own state of the tick again, the same children and bytes"
+            "without new input the own state of the tick again, the same children and bytes"
         );
-        let next = tick(&mut world, NOW + 66);
-        let own: Vec<u8> = alc_children(&states_of(&world, &next.messages, &connection(1), 1))
-            .into_iter()
-            .filter(|(child, _)| *child == 0)
-            .map(|(_, bytes)| bytes[0])
-            .collect();
-        assert_eq!(own, vec![low], "the own state's number");
+        let own_ids = |world: &SimWorld, sent: &[Outgoing]| -> Vec<u8> {
+            alc_children(&states_of(world, sent, &connection(1), 1))
+                .into_iter()
+                .filter(|(child, _)| *child == 0)
+                .map(|(_, bytes)| bytes[0])
+                .collect()
+        };
+        tick(&mut world, CARD_MS + 66);
+        input_between_ticks(&mut world, COUNTER, CARD_MS + 73);
+        let half = world.states_now(CARD_MS + 82).expect("states");
+        assert_eq!(own_ids(&world, &half), vec![low], "the answer");
+        let before_input = remote_ids(&world, &half, &connection(2));
+        assert_eq!(before_input.len(), 1, "the copy of the tick's state");
+        assert_ne!(before_input, vec![low], "no new state for the others");
+        let next = tick(&mut world, CARD_MS + 99);
+        assert_eq!(
+            own_ids(&world, &next.messages),
+            vec![low],
+            "the own state's number"
+        );
         assert_eq!(
             remote_ids(&world, &next.messages, &connection(2)),
             vec![low],
             "the tick makes the new state"
         );
-        let copy = world.states_now(NOW + 66 + HALF_TICK_MS).expect("states");
+        let copy = world
+            .states_now(CARD_MS + 99 + HALF_TICK_MS)
+            .expect("states");
         assert_eq!(
             remote_ids(&world, &copy, &connection(2)),
             vec![low],
@@ -13416,7 +13471,7 @@ pub(crate) mod tests {
         );
         assert!(
             world
-                .states_now(NOW + 66 + HALF_TICK_MS + 1)
+                .states_now(CARD_MS + 99 + HALF_TICK_MS + 1)
                 .expect("states")
                 .is_empty(),
             "one copy a tick"
