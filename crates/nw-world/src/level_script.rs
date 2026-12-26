@@ -1237,6 +1237,22 @@ impl ScriptEntity {
         self.stays_inactive
             || (spawner.on_trigger && !spawner.on_initialize && !spawns_when_enabled)
     }
+
+    /// The events of its timers that start as it does (`m_startDelayOnInit`): (delay in seconds,
+    /// target, event).
+    fn started_timers(&self) -> impl Iterator<Item = (f32, u64, TriggerEvent)> + '_ {
+        self.replicated
+            .iter()
+            .filter_map(|component| match &component.kind {
+                ReplicatedKind::DelayedEvent {
+                    delay_s,
+                    event: Some((target, event)),
+                    starts_on_init: true,
+                    ..
+                } => Some((*delay_s, *target, *event)),
+                _ => None,
+            })
+    }
 }
 
 /// The entities of one script slice, in stream order.
@@ -1283,33 +1299,92 @@ impl SliceScript {
         self.entities.iter().find(|entity| entity.id == id)
     }
 
+    /// Whether entity `id` is `ancestor` or lies under it (its `m_parentId` chain).
+    pub fn is_under(&self, id: u64, ancestor: u64) -> bool {
+        let mut at = Some(id);
+        for _ in 0..=self.entities.len() {
+            match at {
+                Some(current) if current == ancestor => return true,
+                Some(current) => at = self.entity(current).and_then(|entity| entity.parent),
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The events its delayed event components send on their own after the slice starts
-    /// (`m_startDelayOnInit`): (delay in seconds, entity, event), in stream order.
+    /// (`m_startDelayOnInit`): (delay in seconds, entity, event), in stream order. The timers of an
+    /// entity that is off at the load ([`ScriptEntity::inactive_at_load`]) start when one of these
+    /// events turns it or an entity above it on.
+    ///
+    /// Observed (`io_switch_yonascave_core`): its `BossWipe` entity, off at the load, holds a
+    /// timer of 0.1 s that would take the whole slice away, and the core of retail (recordings
+    /// 440, 754, 944, 1028) stands and shoots for the whole fight.
     pub fn timed_events(&self) -> impl Iterator<Item = (f32, u64, TriggerEvent)> + '_ {
-        self.entities
+        let mut waiting: Vec<(f32, &ScriptEntity)> = self
+            .entities
             .iter()
-            .flat_map(|entity| &entity.replicated)
-            .filter_map(|component| match &component.kind {
-                ReplicatedKind::DelayedEvent {
-                    delay_s,
-                    event: Some((entity, event)),
-                    starts_on_init: true,
-                    ..
-                } => Some((*delay_s, *entity, *event)),
-                _ => None,
-            })
+            .filter(|entity| !entity.inactive_at_load && entity.started_timers().next().is_some())
+            .map(|entity| (0.0, entity))
+            .collect();
+        let mut started: HashSet<u64> = waiting.iter().map(|(_, entity)| entity.id).collect();
+        let mut events = Vec::new();
+        // the earliest first, so an entity that two events turn on starts at the first
+        while let Some(next) = (0..waiting.len()).min_by(|a, b| {
+            let on_at = |index: &usize| waiting[*index].0;
+            on_at(a).total_cmp(&on_at(b))
+        }) {
+            let (on_s, entity) = waiting.remove(next);
+            if entity.inactive_at_load && !started.insert(entity.id) {
+                continue;
+            }
+            for (delay_s, target, event) in entity.started_timers() {
+                let at_s = on_s + delay_s;
+                events.push((at_s, target, event));
+                if event == TriggerEvent::Activate {
+                    waiting.extend(
+                        self.entities
+                            .iter()
+                            .filter(|entity| {
+                                entity.inactive_at_load
+                                    && entity.started_timers().next().is_some()
+                                    && self.is_under(entity.id, target)
+                            })
+                            .map(|entity| (at_s, entity)),
+                    );
+                }
+            }
+        }
+        events.into_iter()
     }
 
     /// The events that the slice's projectile sets off where it hits, by their delay from then
     /// (seconds): its collision event, and what each entity that this triggers sends on, at once
     /// or by a delayed event (`m_startDelayOnTrigger`). An entity sends on its first trigger only.
     pub fn collision_events(&self) -> Vec<(f32, u64, TriggerEvent)> {
-        let mut events: Vec<(f32, u64, TriggerEvent)> = self
+        let events = self
             .entities
             .iter()
             .filter_map(|entity| entity.collision)
             .map(|(entity, event)| (0.0, entity, event))
             .collect();
+        self.sent_on(events)
+    }
+
+    /// How long the slice stands by [`Self::own_events`]; `None` for one that stays.
+    pub fn removal_s(&self) -> Option<f32> {
+        self.removed_by(self.own_events().into_iter())
+    }
+
+    /// The events that the slice sends on its own ([`Self::timed_events`]), with what each
+    /// entity that these trigger sends on, as those of a collision do
+    /// ([`Self::collision_events`]).
+    pub fn own_events(&self) -> Vec<(f32, u64, TriggerEvent)> {
+        self.sent_on(self.timed_events().collect())
+    }
+
+    /// `events` and what each entity that they trigger sends on.
+    fn sent_on(&self, mut events: Vec<(f32, u64, TriggerEvent)>) -> Vec<(f32, u64, TriggerEvent)> {
         let mut triggered = Vec::new();
         let mut next = 0;
         while let Some(&(at_s, id, event)) = events.get(next) {
@@ -1343,7 +1418,12 @@ impl SliceScript {
     /// How long the slice stands: the first of its own events that triggers a [`DESTROY_GDE_TYPE`]
     /// entity; `None` for one that stays.
     pub fn lifetime_s(&self) -> Option<f32> {
-        self.timed_events()
+        self.removed_by(self.timed_events())
+    }
+
+    /// The first of `events` that triggers a [`DESTROY_GDE_TYPE`] entity.
+    fn removed_by(&self, events: impl Iterator<Item = (f32, u64, TriggerEvent)>) -> Option<f32> {
+        events
             .filter(|(_, id, event)| {
                 *event == TriggerEvent::Trigger
                     && self.entity(*id).is_some_and(|entity| entity.destroys_slice)
@@ -4383,6 +4463,68 @@ pub(crate) mod tests {
             script.timed_events().collect::<Vec<_>>(),
             [(DELAY_S, DESTROYER, TriggerEvent::Trigger)]
         );
+    }
+
+    /// The core of Yonas (`io_switch_yonascave_core`): the timer that would take the slice away is
+    /// on an entity that is off at the load. Its time runs once an event turns that entity, or one
+    /// above it, on.
+    #[test]
+    fn a_timer_on_an_entity_that_is_off_waits_until_it_is_on() {
+        const CORE: u64 = 1;
+        const GROUP: u64 = 2;
+        const WIPE: u64 = 3;
+        const DESTROYER: u64 = 4;
+        const WIPE_S: f32 = 0.5;
+        const FIRST_ON_S: f32 = 2.0;
+        let timers = |events: &[(f32, u64, TriggerEvent)]| {
+            events
+                .iter()
+                .map(|&(delay_s, target, event)| ReplicatedComponent {
+                    index: 1,
+                    kind: ReplicatedKind::DelayedEvent {
+                        delay_s,
+                        event: Some((target, event)),
+                        starts_on_init: true,
+                        starts_on_trigger: false,
+                    },
+                })
+                .collect()
+        };
+        let core = |events: &[(f32, u64, TriggerEvent)]| SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: CORE,
+                    replicated: timers(events),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: GROUP,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: WIPE,
+                    parent: Some(GROUP),
+                    inactive_at_load: true,
+                    replicated: timers(&[(WIPE_S, DESTROYER, TriggerEvent::Trigger)]),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DESTROYER,
+                    destroys_slice: true,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        let off = (FIRST_ON_S, WIPE, TriggerEvent::Deactivate);
+        let stays = core(&[off]);
+        assert_eq!(stays.lifetime_s(), None);
+        assert_eq!(stays.timed_events().collect::<Vec<_>>(), [off]);
+        let ends = core(&[
+            (FIRST_ON_S * 2.0, WIPE, TriggerEvent::Activate),
+            (FIRST_ON_S, GROUP, TriggerEvent::Activate),
+        ]);
+        assert_eq!(ends.lifetime_s(), Some(FIRST_ON_S + WIPE_S));
+        assert_eq!(ends.timed_events().count(), 3, "it starts once");
     }
 
     #[test]
