@@ -21,8 +21,8 @@ use nw_messages::alc::LookDir;
 use nw_messages::mount::MountClientMsg;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
-    BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, FacetHeader,
-    InputDevice, MOUNT_FACET, MemberState, ReplicatedList,
+    BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, EntitySlots,
+    FacetHeader, InputDevice, MOUNT_FACET, MemberState, ReplicatedList, SlotRead, SlotUpdate,
 };
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
@@ -34,10 +34,13 @@ use super::members::own_state_counter;
 use super::progression::Masteries;
 use super::status_effects::{OwnRecord, PLAIN_POTENCY};
 use super::tests::{
-    CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, own_members, settings, table,
-    test_spawn, world_with_combat,
+    CELL_M, MANY, MAX_PLAYERS, NOW, bundle_in, camera_record, connection, join, own_members,
+    settings, table, test_spawn, world_with_combat,
 };
-use super::{Body, HandoffStart, Player, SimWorld, Vitals, WorldSettings, gear};
+use super::{
+    Body, HandoffStart, Outgoing, Player, REPLICATION_CHANNEL, SimWorld, Vitals, WorldSettings,
+    gear,
+};
 use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
@@ -108,6 +111,24 @@ impl Ground for Floor {
 
     fn blocked(&self, _: Position, _: Position) -> bool {
         false
+    }
+}
+
+/// A floor that rises along x.
+#[derive(Clone, Copy)]
+struct Slope {
+    rise: f32,
+}
+
+impl Slope {
+    fn height_m(self, x: f32) -> f32 {
+        FLOOR_M + self.rise * (x - PLAYER_X)
+    }
+}
+
+impl Ground for Slope {
+    fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+        Some(self.height_m(x))
     }
 }
 
@@ -239,6 +260,8 @@ struct Drive {
     own_groups: Vec<Vec<BundleMember>>,
     /// Half a tick after each input, the sim answers it, as the server's loop does.
     half_ticks: bool,
+    /// The messages of the last tick.
+    messages: Vec<Outgoing>,
     /// What the layers started since [`Drive::ends`]: the layer and its fragment.
     started: Vec<(u8, String)>,
     /// The script errors so far, each with what the player did then.
@@ -267,6 +290,7 @@ impl Drive {
             handoffs: Vec::new(),
             own_groups: Vec::new(),
             half_ticks: false,
+            messages: Vec::new(),
             started: Vec::new(),
             errors: Vec::new(),
         }
@@ -352,6 +376,7 @@ impl Drive {
         self.handoffs.extend(output.handoffs);
         self.own_groups
             .push(own_members(&output.messages, &connection(PLAYER)));
+        self.messages = output.messages;
         let data = Arc::clone(&self.world.combat.data);
         let slayer = data.player_slayer();
         for layer in self.player().slayer.layers().to_vec() {
@@ -636,6 +661,143 @@ fn an_ability_works_again_after_its_cooldown() {
     assert_no_error(&drive.errors);
 }
 
+/// After each chain of attacks and each ability in a chain, the player rests, then runs and
+/// attacks as after a rest: no attack holds it until a dodge or a weapon swap. An ability that
+/// waits for an attack (a readied arrow) may take the first one, and the void blade stays out and
+/// strikes: up to 59 s in retail (30 uses). Four abilities hold the player until it ends them, and
+/// the test ends them as the retail player does. The ice tomb and the flame thrower end at a
+/// second press of the key (5 of 7 tombs, after 5 to 10 s; 1 of 17 flame throwers, 8 end at a
+/// dodge), the shooter's stance at its fifth shot (2 of 2). No recording has the mortar: that it
+/// ends at its third shot is from the client's data.
+#[test]
+fn no_chain_of_moves_holds_the_player() {
+    use ClientKey as Key;
+    const KEYS: [Key; 3] = [Key::Ability1, Key::Ability2, Key::Ability3];
+    const RUN: usize = 30;
+    const RAN_M: f32 = 1.0;
+    const REACTION_LAYER: u8 = 3;
+    const BLADE_ATTACK: &str = "Ability_VoidGauntlet_Blade_Attack_Charge";
+    enum Ending {
+        SecondPress,
+        Shots(usize),
+    }
+    const HOLDING: [(&str, Ending); 4] = [
+        ("IceMagic_Entombed", Ending::SecondPress),
+        ("Ability_Firestaff_FlameThrower", Ending::SecondPress),
+        ("Ability_Musket_ShootersStance", Ending::Shots(5)),
+        ("Ability_Blunderbuss_MortarShot", Ending::Shots(3)),
+    ];
+    const GAPS: [usize; 2] = [2, 10];
+    const LONGEST: usize = 4;
+    type Chain = Vec<(Vec<Key>, usize)>;
+    let tap = |keys: &[Key], rest: usize| -> Chain { vec![(keys.to_vec(), TAP), (vec![], rest)] };
+    let (mut chains, mut ability_chains) =
+        (Vec::<(String, Option<usize>, Chain)>::new(), Vec::new());
+    for gap in GAPS {
+        for hits in 1..=LONGEST {
+            let chain = vec![tap(&[Key::Attack], gap); hits].concat();
+            chains.push((format!("{hits} light, {gap} between"), None, chain));
+        }
+        for (name, key) in [
+            ("block", Key::Block),
+            ("jump", Key::Jump),
+            ("dodge", Key::Dodge),
+        ] {
+            let chain = [tap(&[key], gap), tap(&[Key::Attack], gap)].concat();
+            chains.push((format!("{name}, {gap}, light"), None, chain));
+        }
+        let heavy = vec![(vec![Key::Attack], HOLD), (vec![], gap)];
+        chains.push((
+            format!("heavy, {gap}, light"),
+            None,
+            [heavy.clone(), tap(&[Key::Attack], gap)].concat(),
+        ));
+        chains.push((
+            format!("light, {gap}, heavy"),
+            None,
+            [tap(&[Key::Attack], gap), heavy].concat(),
+        ));
+        for (number, key) in KEYS.into_iter().enumerate() {
+            let light = tap(&[Key::Attack], gap);
+            ability_chains.push((
+                format!("ability {number}, {gap}, light"),
+                Some(number),
+                [tap(&[key], gap), light.clone()].concat(),
+            ));
+            ability_chains.push((
+                format!("light, {gap}, ability {number}"),
+                Some(number),
+                [light, tap(&[key], gap)].concat(),
+            ));
+        }
+    }
+    let held = each_weapon(|item, class| {
+        let mut held = Vec::new();
+        for (group, points) in ability_points(item).chunks(KEYS.len()).enumerate() {
+            let drawn = || {
+                let mut drive = Drive::new(&[item], true);
+                drive.learns(points);
+                drive.tap(Key::Weapon1, REST);
+                drive
+            };
+            let attack = |drive: &mut Drive| {
+                drive.started.clear();
+                drive.tap(Key::Attack, REST);
+                drive
+                    .started
+                    .iter()
+                    .find(|(layer, fragment)| *layer != REACTION_LAYER && fragment != "-")
+                    .cloned()
+            };
+            let rested = attack(&mut drawn());
+            assert!(rested.is_some(), "{class} attacks");
+            let held_after = |drive: &mut Drive| {
+                let from = drive.at();
+                drive.hold(&[Key::Right], RUN);
+                let ran_m = drive.at().horizontal_distance(from);
+                drive.hold(&[], RUN);
+                let again = [attack(drive), attack(drive)];
+                let as_rested = again.iter().any(|attack| {
+                    let blade = |(_, fragment): &(u8, String)| fragment == BLADE_ATTACK;
+                    *attack == rested || attack.as_ref().is_some_and(blade)
+                });
+                (ran_m < RAN_M || !as_rested).then(|| format!("ran {ran_m} m, then {again:?}"))
+            };
+            let plain = if group == 0 { &chains[..] } else { &[] };
+            for (name, ability, chain) in plain.iter().chain(&ability_chains) {
+                let mut drive = drawn();
+                for (keys, records) in chain {
+                    drive.hold(keys, *records);
+                }
+                drive.hold(&[], 2 * REST);
+                let ending = ability.and_then(|number| {
+                    let (_, ending) = HOLDING.iter().find(|(id, _)| *id == points[number].id)?;
+                    Some((KEYS[number], ending))
+                });
+                match ending {
+                    Some((key, Ending::SecondPress)) => drive.tap(key, REST),
+                    Some((_, Ending::Shots(shots))) => {
+                        for _ in 0..*shots {
+                            drive.tap(Key::Attack, REST);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(how) = held_after(&mut drive) {
+                    held.push(format!(
+                        "{class} {:?} {name}: {how}, rested {rested:?}",
+                        points.iter().map(|point| &point.id).collect::<Vec<_>>()
+                    ));
+                }
+                drive.ends(name);
+                held.append(&mut drive.errors);
+            }
+        }
+        held
+    });
+    assert!(held.is_empty(), "{} held:\n{}", held.len(), held.join("\n"));
+}
+
 /// A hit of each power level shakes the player with no script error, met by a block or not;
 /// one that no block meets plays a reaction of the full body from level 3 on
 /// ([`super::hit_reaction`]).
@@ -766,6 +928,85 @@ fn the_autorun_runs_turns_and_stops() {
             "drawn {draws}: {after_m} m after the stop"
         );
         drive.ends("autorun");
+        assert_no_error(&drive.errors);
+    }
+}
+
+/// Another player gets the height of the body in each state, off its floor in a jump and on it from
+/// the landing on: a client draws another player at the height that the server sends while the
+/// floor bit is on (`FUN_142a256a0`), so a body over its floor would float there. Retail: the body
+/// of another player sinks 0.03 m or less after the bit in 90 % of 871 landings.
+#[test]
+fn another_player_sees_the_body_on_its_floor_on_a_slope() {
+    const VIEWER: u64 = 2;
+    const DATA_BITS: usize = 41;
+    const ON_FLOOR: u8 = 0x10;
+    const RISES: [f32; 4] = [0.0, 0.4, -0.4, 0.8];
+    /// A height on the wire goes in steps of 0.032 m.
+    const HEIGHT_STEP_M: f32 = 0.033;
+    const ON_FLOOR_M: f32 = 0.01;
+    let viewer = connection(VIEWER);
+    for (rise, runs) in RISES
+        .into_iter()
+        .flat_map(|rise| [(rise, false), (rise, true)])
+    {
+        let mut drive = Drive::new(&[], false);
+        let slope = Slope { rise };
+        drive.world.ground = Arc::new(slope);
+        join(&mut drive.world, VIEWER, PLAYER_X);
+        let keys: &[ClientKey] = if runs { &[ClientKey::Forward] } else { &[] };
+        let mut slots = EntitySlots::default();
+        let mut seen_after = |drive: &mut Drive, keys: &[ClientKey]| -> Option<SlotUpdate> {
+            drive.hold(keys, 1);
+            drive
+                .messages
+                .iter()
+                .filter(|out| out.connection == viewer && out.channel == REPLICATION_CHANNEL)
+                .flat_map(|out| &out.envelopes)
+                .flat_map(|bytes| {
+                    let mut read = SlotRead::of(&bundle_in(bytes)).expect("read");
+                    slots.resolve(&mut read);
+                    read.updates
+                })
+                .filter(|update| update.entity == Some(PLAYER))
+                .last()
+        };
+        for _ in 0..HOLD {
+            seen_after(&mut drive, keys);
+        }
+        let (mut on_floor, mut left, mut landed) = (true, false, false);
+        for record in 0..REST {
+            let mut held = keys.to_vec();
+            held.extend((record < TAP).then_some(ClientKey::Jump));
+            let seen = seen_after(&mut drive, &held).expect("a state of the player");
+            let body = drive.at();
+            let height = seen.position.expect("a place").z();
+            assert!(
+                (height - body.z).abs() < HEIGHT_STEP_M,
+                "rise {rise}, runs {runs}, record {record}: sent {height}, the body {}",
+                body.z
+            );
+            let bits = seen.members.iter().find_map(|member| match &member.state {
+                MemberState::Alc(alc) => alc
+                    .slot0_children()
+                    .ok()?
+                    .into_iter()
+                    .find(|(child, _)| *child == DATA_BITS),
+                _ => None,
+            });
+            if let Some((_, bits)) = bits {
+                on_floor = bits[0] & ON_FLOOR != 0;
+                left |= !on_floor;
+                landed |= left && on_floor;
+            }
+            let over_m = body.z - slope.height_m(body.x);
+            assert!(
+                !landed || !on_floor || over_m < ON_FLOOR_M,
+                "rise {rise}, runs {runs}, record {record}: {over_m} m over its floor"
+            );
+        }
+        assert!(landed, "rise {rise}, runs {runs}: no landing");
+        drive.ends("slope");
         assert_no_error(&drive.errors);
     }
 }
@@ -1160,6 +1401,44 @@ fn a_hit_count_ends_with_its_attack() {
             (next_play..=next_play + LATE).contains(&ended),
             "{id}: counted {counted:?}, next play {next_play}, ended {ended}"
         );
+        assert_no_error(&drive.errors);
+    }
+}
+
+/// A hit of another damage row of the same move ends the hit count of a row that does not name it:
+/// retail's counts of these two went 16 to 104 ms after their own hit, in 73 of 74 and in 10 of 14.
+#[test]
+fn another_damage_row_of_the_move_ends_its_hit_count() {
+    const LATEST: usize = 4;
+    const PLAY: usize = 60;
+    for (ability, id) in [
+        ("Ability_Flail_Slam", "Upgrade_Flail_Slam_Upgrade1"),
+        ("Ability_Greataxe_Reap", "Upgrade_Greataxe_Reap_Lifesteal"),
+    ] {
+        let (weapon, counts) = weapon_with(id);
+        let (_, move_point) = weapon_with(ability);
+        let mut drive = Drive::new(&[weapon], true);
+        drive.learns(&[move_point, counts]);
+        drive.tap(ClientKey::Weapon1, REST);
+        let counted: Vec<bool> = (0..PLAY)
+            .map(|record| {
+                let held: &[ClientKey] = if record < TAP {
+                    &[ClientKey::Ability1]
+                } else {
+                    &[]
+                };
+                drive.hold(held, 1);
+                let hits = drive.player().plays.hits_in_a_row();
+                hits.contains_key(&counts.crc)
+            })
+            .collect();
+        let first = counted.iter().position(|counted| *counted);
+        let first = first.unwrap_or_else(|| panic!("{id}: no hit counted"));
+        let records = counted[first..]
+            .iter()
+            .take_while(|counted| **counted)
+            .count();
+        assert!(records <= LATEST, "{id}: counted for {records} records");
         assert_no_error(&drive.errors);
     }
 }

@@ -1263,6 +1263,23 @@ impl StatusEffects {
         self.add_follow_ups(rules, follow_ups, now_ms);
     }
 
+    /// Takes effect `crc` off at server time `now_ms`, as the area of its spell does with a
+    /// holder that leaves it. One without a time of its own ends there: its `OnEndStatusEffect`s
+    /// follow. Observed (retail, one change each): `IceMagic_QuickShower` off with its `_Dur2` on
+    /// (two walls), `IceMagic_Frostbite_Rend` off with its `_Dur3_Rend` on. Unknown for one with a
+    /// time of its own: nothing follows.
+    pub(super) fn clear(&mut self, rules: &StatusEffectRules, crc: u32, now_ms: u64) {
+        if rules
+            .get(crc)
+            .is_some_and(|rule| rule.duration_ms.is_none())
+        {
+            let follow_ups = self.take_ended(rules, |held| held.crc == crc);
+            self.add_follow_ups(rules, follow_ups, now_ms);
+        } else {
+            self.remove(crc);
+        }
+    }
+
     /// Takes off the effects that are `over`; what their ends add (`OnEndStatusEffect`) comes
     /// back.
     fn take_ended(

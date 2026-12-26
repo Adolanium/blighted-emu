@@ -1604,22 +1604,26 @@ impl SimWorld {
         }
     }
 
-    /// Takes the spell `effects` off player `entity`.
+    /// Takes the spell `effects` off player `entity` ([`StatusEffects::clear`]).
     pub(super) fn clear_spell_effects_on_player(&mut self, entity: Entity, effects: &[String]) {
         let content = Arc::clone(&self.content);
+        let server_ms = self.server_ms;
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             for crc in effect_crcs(&content.status_effects, effects) {
-                player.status_effects.remove(crc);
+                player
+                    .status_effects
+                    .clear(&content.status_effects, crc, server_ms);
             }
         }
     }
 
-    /// Takes the spell `effects` off mob `mob`.
+    /// Takes the spell `effects` off mob `mob` ([`StatusEffects::clear`]).
     pub(super) fn clear_spell_effects_on_mob(&mut self, mob: u64, effects: &[String]) {
         let content = Arc::clone(&self.content);
+        let server_ms = self.server_ms;
         if let Some(held) = self.mob_effects.get_mut(&mob) {
             for crc in effect_crcs(&content.status_effects, effects) {
-                held.remove(crc);
+                held.clear(&content.status_effects, crc, server_ms);
             }
         }
     }
@@ -2124,6 +2128,71 @@ mod tests {
         assert_eq!(world.spell_areas.len(), 3, "open through its life");
         world.tick_spell_areas(NOW + LASTING_MS);
         assert!(world.spell_areas.is_empty(), "closed at its end");
+    }
+
+    /// Retail (`20261010-110909-222`, two walls): the haste of an Ice Shower (`BaseDuration` -1)
+    /// goes off as its holder leaves the wall, and its remnant of 2 s goes on in the same change.
+    /// Before, the haste never went off.
+    #[test]
+    fn the_haste_of_an_ice_shower_ends_as_its_holder_leaves_the_wall() {
+        const HASTE: &str = "IceMagic_QuickShower";
+        const REMNANT: &str = "IceMagic_QuickShower_Dur2";
+        const REMNANT_S: f64 = 2.0;
+        const WALL_MS: u64 = 7_000;
+        const NO_END_S: f64 = -1.0;
+        let (mut world, caster) = spell_fight(&[]);
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    EffectSourceRow {
+                        status_id: HASTE.to_owned(),
+                        base_duration_s: Some(NO_END_S),
+                        on_end: Some(REMNANT.to_owned()),
+                        ..EffectSourceRow::default()
+                    },
+                    EffectSourceRow {
+                        status_id: REMNANT.to_owned(),
+                        base_duration_s: Some(REMNANT_S),
+                        ..EffectSourceRow::default()
+                    },
+                ],
+                ..StatusEffectSource::default()
+            });
+        let wall = SpellRow {
+            cast_distance_m: Some(0.0),
+            duration_ms: Some(-1),
+            target_types: Some("All".to_owned()),
+            slice_lasting_ms: Some(WALL_MS),
+            clear_on_exit: true,
+            clear_on_end: true,
+            tertiary: Some(Box::new(SpellRow {
+                shape: None,
+                radius_m: None,
+                duration_ms: Some(-1),
+                status_effects: vec![HASTE.to_owned()],
+                target_types: Some("Friend".to_owned()),
+                ..spell()
+            })),
+            ..spell()
+        };
+        let held = |world: &SimWorld| {
+            let player = world.world.get::<Player>(caster).expect("player");
+            [HASTE, REMNANT]
+                .map(|id| holds_effect(&player.status_effects, &world.content.status_effects, id))
+        };
+        world.cast_ability_spell(caster, "Test", &wall, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        assert_eq!(held(&world), [true, false], "in the wall");
+        let limits = world.settings.limits;
+        let mut body = world.world.get_mut::<Body>(caster).expect("body");
+        let from = body.motion.position();
+        let outside = Position {
+            x: from.x + FAR_M,
+            ..from
+        };
+        body.motion = Motion::new(outside, NOW, &limits);
+        world.tick_spell_areas(NOW + TICK_MS);
+        assert_eq!(held(&world), [false, true], "out of it");
     }
 
     /// No mana comes back while one stop of the script runs, nor for that time after it.

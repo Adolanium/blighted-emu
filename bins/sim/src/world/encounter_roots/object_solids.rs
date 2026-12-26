@@ -7,8 +7,8 @@
 //!
 //! Observed (client traces of two plays of 2026-12-25, barrels of a pirate camp of Monarch's
 //! Bluffs): the client stood on a broken barrel for 3.66 s and 3.62 s after its break, until its
-//! card went, which the last delayed event of its break ends after 3.5 s. Inferred: the other
-//! barrel slice, with the same events and as many bodies, does the same.
+//! card went, which the last delayed event of its break ends after 3.5 s. Observed (game files):
+//! the other barrel slice has the same body, events and delays.
 //!
 //! Observed (a retail capture of a Brimstone Sands hunt): a player stood 0.66 to 0.69 m high on a
 //! nest 1.0 to 1.4 s after its break, and one 0.44 m high 2.7 s after a break. Observed (game paks):

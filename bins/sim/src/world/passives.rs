@@ -197,6 +197,8 @@ struct HitCount {
     succeeded: bool,
     /// The target of the newest of them.
     target: u64,
+    /// The body started another play after the newest of them.
+    earlier: bool,
 }
 
 /// Since when a player plays a fragment of each `InSequence` list
@@ -263,6 +265,9 @@ impl PlayWindows {
     /// The body of the holder of the abilities `held` starts a play, which ends counts.
     pub(super) fn play_starts(&mut self, held: &[&PassiveAbility]) {
         self.keep_counts(held, |ability| !ability.count_ends_with_play());
+        for count in self.counts.values_mut() {
+            count.earlier = true;
+        }
     }
 
     /// The player holds the abilities `held`: no other has a count. Observed (`FUN_146867360`,
@@ -273,9 +278,10 @@ impl PlayWindows {
 
     /// An attack with the damage row `row` (CRC-32 of its lowercase id) starts.
     pub(super) fn attack_starts(&mut self, book: &PassiveAbilities, row: u32) {
-        self.counts.retain(|id, _| {
+        self.counts.retain(|id, count| {
+            let earlier = count.earlier.then_some(count.hits);
             book.get(id)
-                .is_none_or(|ability| !ability.count_ends_with_attack(row))
+                .is_none_or(|ability| !ability.count_ends_with_attack(row, earlier))
         });
     }
 
@@ -347,6 +353,7 @@ impl PlayWindows {
                 .min(ability.counted_hits.unwrap_or(u8::MAX)),
             succeeded: false,
             target,
+            earlier: false,
         }
     }
 
@@ -2979,6 +2986,44 @@ pub(super) mod tests {
         }
     }
 
+    /// `Rapier_Slash_Mod2` (build 25810808) counts for its next slash from 1 again, hit or miss,
+    /// and a second hit of one slash counts on.
+    #[test]
+    fn a_new_play_of_its_attack_starts_a_full_count_again() {
+        const SLASH_COUNT: &str = "Rapier_Slash_Mod2";
+        const SLASH: &str = "1H_Rapier_Slash";
+        const TARGET: u64 = 2;
+        let book = PassiveAbilities::build(
+            &[row(serde_json::json!({
+                "ability_id": SLASH_COUNT,
+                "base_damage": 0.1,
+                "damage_table_row": SLASH,
+                "number_of_hits_comparison_type": "Equal",
+                "number_of_tracked_hits": 1,
+                "on_hit": true,
+                "track_hit_count": true
+            }))],
+            [],
+        );
+        let ability = book.get(SLASH_COUNT).expect("the row");
+        let mut plays = PlayWindows::default();
+        let mut attack = |new_play: bool, hits: bool| {
+            if new_play {
+                plays.play_starts(&[ability]);
+            }
+            plays.attack_starts(&book, lowercase_crc32(SLASH));
+            if hits {
+                let count = plays.next_hit(ability, TARGET);
+                plays.counts.insert(SLASH_COUNT.to_lowercase(), count);
+            }
+            plays.hits(ability)
+        };
+        assert_eq!(attack(true, true), 1);
+        assert_eq!(attack(false, true), 2);
+        assert_eq!(attack(true, true), 1);
+        assert_eq!(attack(true, false), 0);
+    }
+
     /// The client's list of the counts: whole at a change, without the ids when only a count
     /// changed, and none for the same counts.
     #[test]
@@ -2995,6 +3040,7 @@ pub(super) mod tests {
                 hits,
                 succeeded: false,
                 target: 2,
+                earlier: false,
             };
             plays.counts.insert(COUNTED.to_owned(), count);
             plays.with_hit_change(None, false)
