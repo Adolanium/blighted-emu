@@ -6096,6 +6096,7 @@ mod tests {
             attribute_version: 0,
             list_versions: nw_bus::ListVersions::default(),
             fishing_sequence: 0,
+            targeted_by: Vec::new(),
             game_master: false,
             god_mode: false,
             account_in_probation: false,

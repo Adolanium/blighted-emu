@@ -645,6 +645,9 @@ pub struct HandoffOffer {
     /// one it expects, so the taker's steps go on from it.
     #[serde(default)]
     pub fishing_sequence: u16,
+    /// The mobs that the client knows as targeting the player (their 2415 with no 3916 yet).
+    #[serde(default)]
+    pub targeted_by: Vec<u64>,
     /// Whether the account has the game master rank, as in [`Admit::game_master`].
     #[serde(default)]
     pub game_master: bool,
@@ -2081,6 +2084,9 @@ pub struct MobGhost {
     /// The slice asset of its look, when it has its own (an alias spawner's mob, a personal,
     /// summoned or GM mob spawned with one); `None`: its vitals id's most seen look.
     pub asset: Option<[u8; GDE_ID_LEN]>,
+    /// The entity number of its target.
+    #[serde(default)]
+    pub target: Option<u64>,
 }
 
 /// The public part of one own state of a player ghost
@@ -2975,6 +2981,7 @@ mod tests {
                 fishing: 9,
             },
             fishing_sequence: 4,
+            targeted_by: vec![7, 9],
             game_master: true,
             god_mode: true,
             account_in_probation: true,
@@ -3239,6 +3246,7 @@ mod tests {
                 category_id: u32::MAX,
                 level: u32::MAX,
                 asset: None,
+                target: None,
             }),
             player: None,
         };

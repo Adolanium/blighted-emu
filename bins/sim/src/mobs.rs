@@ -2204,6 +2204,17 @@ impl Mobs {
         self.live.get(&spawn_index(entity)?)?.target()
     }
 
+    /// The living awake mobs that have a target, with it.
+    pub fn targets(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.awake.iter().filter_map(|index| {
+            let mob = self
+                .live
+                .get(index)
+                .filter(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())?;
+            Some((mob_entity(*index), mob.target()?))
+        })
+    }
+
     /// The health of mob `entity`, when it lives here.
     pub fn health(&self, entity: u64) -> Option<u32> {
         self.live
@@ -3321,6 +3332,7 @@ impl Mobs {
                     category_id: spawn.category_id,
                     level: spawn.level,
                     asset: self.asset(mob_entity(*index)),
+                    target: mob.target(),
                 },
             ))
         })

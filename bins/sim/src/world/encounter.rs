@@ -997,6 +997,13 @@ impl Tutorial {
         self.respawn_at
     }
 
+    /// The living mobs of the script, and whether each told its pick of the player.
+    pub(super) fn picks(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.fighters
+            .iter()
+            .map(|fighter| (fighter.entity, fighter.announced))
+    }
+
     /// Whether the player lives: a dead player is no target of the script.
     pub(super) const fn player_alive(&mut self, alive: bool) {
         self.player_dead = !alive;

@@ -432,6 +432,7 @@ mod tests {
         category_id: 0,
         level: 1,
         asset: None,
+        target: None,
     };
     const STEP: MobStep = MobStep {
         stamp: nw_messages::AlcStamp {
