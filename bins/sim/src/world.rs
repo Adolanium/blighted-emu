@@ -59,7 +59,6 @@ use nw_messages::{
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, TriggerAddress};
-use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::slayer_script::facets::stick_strafes;
 use nw_sim_core::{
     CellBounds, Dice, Footing, Ground, GroundCheck, Health, Interest, LevelGround, MobState,

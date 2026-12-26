@@ -26,10 +26,10 @@ use super::hit_reaction::ReactionCount;
 use super::script_events::ScriptBatch;
 use super::script_step::{self, BodyRun, RecordFacts, WorldFacts};
 use super::{
-    Body, EQUIP_LOAD_SLOTS, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S,
-    MoveError, OWN_STATE_LEAD_RETAIL, Placement, Player, SimWorld, WorldSettings, anti_cheat,
-    attack, facing, input_clock_after, may_hold_camera, opens_before_its_records,
-    own_state_counter, passives, server_time_of, stick_strafes,
+    Body, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S, MoveError,
+    OWN_STATE_LEAD_RETAIL, Placement, Player, SimWorld, WorldSettings, anti_cheat, attack, facing,
+    input_clock_after, may_hold_camera, opens_before_its_records, own_state_counter, passives,
+    server_time_of, stick_strafes,
 };
 use crate::camera::{RecordView, RightClick, record_views};
 use crate::player_content::PlayerContent;
@@ -572,7 +572,7 @@ fn run_move(
     if let Some(load) = player
         .gear
         .as_ref()
-        .and_then(|gear| shared.content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)))
+        .and_then(|gear| shared.content.equip_load(gear.equip_load_items()))
     {
         player.tracked.set_equip_load(load);
     }

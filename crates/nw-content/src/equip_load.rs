@@ -17,8 +17,12 @@
 //! rows of its perks' `Affix` (`PerkData`): `PerkID_Artifact_Set1_LightChest` (-1, "This armor is
 //! weightless"), `PerkID_Artifact_Set1_HeavyHead` (-0.06, "This helm's weight is reduced by 6%")
 //! and `PerkID_Artifact_Set1_HeavyChest` (0.1, "equip weight is increased by 10%"), the only
-//! perks of build 25810808 whose affix has one. Inferred, as in the bag: the shares add up and a
-//! weight is never below 0.
+//! perks of build 25810808 whose affix has one. Inferred, as in the bag: the shares add up.
+//!
+//! Observed (`FUN_145c5e540`): a weight is a whole number. The client reads both weight cells as
+//! integers (`FUN_145bf7e80` in `FUN_14442ee60`, `FUN_145bb7d90` and `FUN_145bc3b00`), and cuts a
+//! weight with a share to a whole number of at least 1. Live 2026-12-26: medium armor and a kite
+//! shield are 229 of 500, a normal load; with the fractions (232.8) they were slow.
 
 use std::collections::HashMap;
 
@@ -29,6 +33,9 @@ use crate::carry_bonus::whole;
 const CLASS_SEPARATOR: char = '+';
 /// The weight multiple of an item without a weight share.
 const FULL_WEIGHT: f64 = 1.0;
+
+/// The least weight of a worn item with a weight share.
+const LEAST_SHARED_WEIGHT: f64 = 1.0;
 
 /// The `ContainerTypeID` of the player's row of `EncumbranceData`.
 pub const PLAYER_CONTAINER: &str = "Player";
@@ -67,7 +74,7 @@ pub struct EquipLoadDamage {
 /// The item weights and the limits.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EquipLoads {
-    /// The weight of each item, by its lowercase id.
+    /// The weight of each item, a whole number, by its lowercase id.
     weights: HashMap<String, f64>,
     /// The lowercase `ItemClass` entries of each item, by its lowercase id.
     classes: HashMap<String, Vec<String>>,
@@ -95,7 +102,7 @@ impl EquipLoads {
                 let weight = stats
                     .and_then(|stats| overrides.get(&stats.to_lowercase()).copied())
                     .or(weight)?;
-                Some((id.to_lowercase(), weight))
+                Some((id.to_lowercase(), weight.trunc()))
             })
             .collect();
         Self {
@@ -259,7 +266,14 @@ impl EquipLoads {
             .iter()
             .filter_map(|perk| self.perk_weights.get(&perk.to_lowercase()))
             .sum();
-        self.weight(item_id) * (FULL_WEIGHT + share).max(0.0)
+        let weight = self.weight(item_id);
+        if share == 0.0 || weight == 0.0 {
+            weight
+        } else {
+            (weight * (FULL_WEIGHT + share))
+                .trunc()
+                .max(LEAST_SHARED_WEIGHT)
+        }
     }
 
     /// The equip load of the equipped `items` (item id and its perks): the sum of their worn
@@ -307,8 +321,8 @@ mod tests {
     #[test]
     fn an_item_weighs_its_override_else_its_master_weight() {
         let loads = swordsman();
-        assert!((loads.weight("SwordsmanArchetypeChest") - 110.555_807_775).abs() < CLOSE);
-        assert!((loads.weight("swordsmanarchetypehands") - 47.381_060_475).abs() < CLOSE);
+        assert!((loads.weight("SwordsmanArchetypeChest") - 110.0).abs() < CLOSE);
+        assert!((loads.weight("swordsmanarchetypehands") - 47.0).abs() < CLOSE);
         assert!((loads.weight("1hSwordT2_FTUE") - 36.0).abs() < CLOSE);
         assert!(loads.weight("NoWeight").abs() < CLOSE);
         assert!(loads.weight("Unknown").abs() < CLOSE);
@@ -316,16 +330,15 @@ mod tests {
             ("SwordsmanArchetypeChest", &[][..]),
             ("1hSwordT2_FTUE", &[][..]),
         ]);
-        assert!((load - 146.555_807_775).abs() < CLOSE);
+        assert!((load - 146.0).abs() < CLOSE);
     }
 
     /// The set 1 artifacts' perks (`PerkData` `Affix`, `AffixStatData` `WeightMultiplier`): the
-    /// light chest weighs nothing, the heavy helm 6% less, the heavy chest 10% more; a perk
+    /// light chest weighs the least, the heavy helm 6% less, the heavy chest 10% more; a perk
     /// without a share changes nothing.
     #[test]
     fn a_worn_item_weighs_more_or_less_by_the_shares_of_its_perks() {
         const CHEST: &str = "SwordsmanArchetypeChest";
-        const CHEST_WEIGHT: f64 = 110.555_807_775;
         let loads = swordsman().with_perk_weights([
             ("PerkID_Artifact_Set1_LightChest", -1.0),
             ("PerkID_Artifact_Set1_HeavyHead", -0.06),
@@ -334,21 +347,21 @@ mod tests {
         let perks =
             |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
         let weightless = perks(&["perkid_artifact_set1_lightchest"]);
-        assert!(loads.worn_weight(CHEST, &weightless).abs() < CLOSE);
+        assert!((loads.worn_weight(CHEST, &weightless) - LEAST_SHARED_WEIGHT).abs() < CLOSE);
         let lighter = perks(&["PerkID_Artifact_Set1_HeavyHead"]);
-        assert!((loads.worn_weight(CHEST, &lighter) - CHEST_WEIGHT * 0.94).abs() < CLOSE);
+        assert!((loads.worn_weight(CHEST, &lighter) - 103.0).abs() < CLOSE);
         let heavier = perks(&["PerkID_Artifact_Set1_HeavyChest", "PerkID_Stamina"]);
-        assert!((loads.worn_weight(CHEST, &heavier) - CHEST_WEIGHT * 1.1).abs() < CLOSE);
+        assert!((loads.worn_weight(CHEST, &heavier) - 121.0).abs() < CLOSE);
         let both = perks(&[
             "PerkID_Artifact_Set1_LightChest",
             "PerkID_Artifact_Set1_LightChest",
         ]);
         assert!(
-            loads.worn_weight(CHEST, &both).abs() < CLOSE,
-            "never below 0"
+            (loads.worn_weight(CHEST, &both) - LEAST_SHARED_WEIGHT).abs() < CLOSE,
+            "never below the least"
         );
         let load = loads.load([(CHEST, weightless.as_slice()), ("1hSwordT2_FTUE", &[][..])]);
-        assert!((load - 36.0).abs() < CLOSE);
+        assert!((load - 37.0).abs() < CLOSE);
     }
 
     /// The tables give each set 1 artifact's own perk (`Perk1`) its affix's `WeightMultiplier`.
@@ -376,7 +389,8 @@ mod tests {
             let weight = loads.weight(item);
             assert!(weight > 0.0, "{item}");
             let worn = loads.worn_weight(item, &[perk.to_owned()]);
-            assert!((worn - weight * share).abs() < CLOSE, "{item}: {worn}");
+            let shared = (weight * share).trunc().max(LEAST_SHARED_WEIGHT);
+            assert!((worn - shared).abs() < CLOSE, "{item}: {worn}");
         }
         assert!(
             (loads.worn_weight(
@@ -389,7 +403,7 @@ mod tests {
     }
 
     /// Retail `Playthrough_Part_19`: 34 then 100 `PotionHealthT5` (`Weight` 5) took the storage
-    /// from 6538 to 6708 and 7208; an override's fraction is rounded down.
+    /// from 6538 to 6708 and 7208; an override's fraction does not count.
     #[test]
     fn a_storage_weighs_its_stacks_in_the_table_unit() {
         const POTION: &str = "PotionHealthT5";

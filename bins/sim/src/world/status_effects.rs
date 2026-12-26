@@ -45,7 +45,7 @@ use super::mob_effects::Stepped;
 use super::passives::EventCause;
 use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
-use super::{EQUIP_LOAD_SLOTS, MAX_INPUT_CLOCK_LAG_MS, Player, SimWorld, send_now};
+use super::{MAX_INPUT_CLOCK_LAG_MS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
 use crate::mob_ai::HeldEffects;
 use crate::objectives::Event;
@@ -2301,7 +2301,7 @@ impl SimWorld {
             let load = player
                 .gear
                 .as_ref()
-                .and_then(|gear| content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)));
+                .and_then(|gear| content.equip_load(gear.equip_load_items()));
             if let Some(load) = load {
                 let number = player.number;
                 player
