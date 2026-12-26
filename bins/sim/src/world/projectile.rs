@@ -56,7 +56,7 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// The radius of the crosshair's look: a line (Inferred: the client's camera ray; no retail
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
-/// The top share of a body's height that is its head (Inferred: a 1.8 m body's head is about
+/// The top share of the height of a body without hit volumes that is its head (Inferred: a 1.8 m body's head is about
 /// 0.27 m; the retail head volumes hang on the skeleton's head joint, which the server does not
 /// animate).
 const HEAD_SHARE: f32 = 0.15;
@@ -143,7 +143,7 @@ pub(super) struct ShotHit<'a> {
     /// The status effects it puts on a mob it hurts, with the number of the player they come
     /// from (an ability spell's `StatusEffects`).
     pub(super) effects: Option<(&'a [String], u64)>,
-    /// It meets the head of the mob it flies to ([`meets_head`]).
+    /// It meets the head of the mob it flies to ([`SimWorld::met_part`]).
     pub(super) headshot: bool,
     /// The hit volume of the mob it flies to that its line meets.
     pub(super) volume: Option<MetVolume>,
@@ -414,10 +414,10 @@ pub(super) fn first_on_line(
         .map(|(mob, _, time_s)| (mob, time_s))
 }
 
-/// Whether `shot` from `from` along `aim` meets mob `target` of `bodies` on its head: its
-/// line, which leaves the middle of the shooter's body, passes in the top [`HEAD_SHARE`] of the
-/// body.
-pub(super) fn meets_head(
+/// Whether `shot` from `from` along `aim` meets `target` of `bodies`, a body without hit volumes,
+/// on its head: its line, which leaves the middle of the shooter's body, passes in the top
+/// [`HEAD_SHARE`] of the body.
+fn meets_head(
     shot: &Shot,
     (from, aim): (Position, AimLine),
     target: u64,
@@ -459,6 +459,24 @@ impl SimWorld {
         self.met_volume(target, *at, |volume| volume.gap_to_segment(ends))
     }
 
+    /// Whether `shot` from `line` meets `target` of `bodies` on the head, and the hit volume it
+    /// meets. The volume says whether it is a head: 4,562 of 4,563 retail head shots on creatures
+    /// were on a volume whose slice says `m_isHeadshot`.
+    pub(super) fn met_part(
+        &self,
+        shot: &Shot,
+        line: (Position, AimLine),
+        target: u64,
+        bodies: &[(u64, Position, Capsule)],
+    ) -> (bool, Option<MetVolume>) {
+        let volume = self.line_volume(shot, line, target, bodies);
+        let headshot = volume.map_or_else(
+            || meets_head(shot, line, target, bodies),
+            |volume| volume.headshot,
+        );
+        (headshot, volume)
+    }
+
     /// The player of `attacker` at `position` fires `shot` of the attack whose hit is `hit` at
     /// `now_ms`, along `aim`. The mob it meets of `places` is hit when the shot gets there
     /// ([`SimWorld::projectile_flights_due`]). Gives the outcomes and where the shot ends.
@@ -481,8 +499,7 @@ impl SimWorld {
         let entity = self.shot_entity_of(attacker, &shot, &hit, (position, aim), now_ms);
         match end {
             ShotEnd::Body { target, flight_s } => {
-                let headshot = meets_head(&shot, (position, aim), target, places);
-                let volume = self.line_volume(&shot, (position, aim), target, places);
+                let (headshot, volume) = self.met_part(&shot, (position, aim), target, places);
                 self.launch(
                     attacker,
                     (
@@ -835,7 +852,7 @@ impl SimWorld {
                             z: at.z + PLAYER_CAPSULE.height_m * HALF,
                             ..at
                         };
-                        self.shot_entity_hit(entity, target, impact, now_ms);
+                        self.shot_entity_hit(entity, (target, flight.volume), impact, now_ms);
                     }
                     (Some(target), at)
                 }
@@ -1055,6 +1072,57 @@ pub(super) mod tests {
         let level = [(1, at(0.0, 20.0), BODY)];
         assert!(!meets_head(&BOLT, (FROM, NORTH), 1, &level));
         assert!(!meets_head(&BOLT, (FROM, NORTH), 2, &head), "no such mob");
+    }
+
+    /// Retail: 4,562 of 4,563 head shots on creatures named a volume of `m_isHeadshot`.
+    #[test]
+    fn a_head_shot_is_a_shot_on_the_head_of_the_creature() {
+        use std::sync::Arc;
+
+        use nw_content::creature_animations::HitVolume;
+
+        use crate::combat::test_support::TEST_MOB;
+        use crate::mob_ai::test_support::test_ai_data;
+
+        // a creature that holds its head low, as a boar
+        const HEAD_MM: i32 = 900;
+        const BACK_MM: i32 = 1_700;
+        let ball = |name: &str, height_mm: i32, headshot: bool| HitVolume {
+            name: name.to_owned(),
+            from_mm: [0, 0, height_mm],
+            to_mm: [0, 0, height_mm],
+            radius_mm: 200,
+            headshot,
+            legshot: false,
+        };
+        let mob = crate::mobs::mob_entity(0);
+        let mut world = super::super::mob_shot::tests::range_with(test_ai_data());
+        let (place, _) = world.mobs.places(mob).expect("a mob");
+        let shot_at = |world: &SimWorld, height_mm: i32| {
+            let from = Position {
+                y: place.y - 10.0,
+                z: place.z + height_mm as f32 / 1_000.0 - PLAYER_CAPSULE.height_m * HALF,
+                ..place
+            };
+            let (headshot, met) = world.met_part(&BOLT, (from, NORTH), mob, &[(mob, place, BODY)]);
+            (headshot, met.map(|volume| volume.index))
+        };
+        assert_eq!(shot_at(&world, HEAD_MM), (false, None), "no volumes known");
+        world.mobs.set_bodies(Arc::new(
+            crate::mobs::MobBodies::new([], []).with_hit_volumes(
+                [],
+                [(
+                    nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                    Arc::from([ball("Back", BACK_MM, false), ball("Head", HEAD_MM, true)]),
+                )],
+            ),
+        ));
+        assert_eq!(shot_at(&world, HEAD_MM), (true, Some(1)));
+        assert_eq!(
+            shot_at(&world, BACK_MM),
+            (false, Some(0)),
+            "its top is its back"
+        );
     }
 
     #[test]
