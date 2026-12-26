@@ -746,6 +746,7 @@ pub(crate) mod tests {
             row,
             at: spawns[0].position,
             places: vec![spawns[1].position],
+            yaws_rad: Vec::new(),
             members: Vec::new(),
             slice: AssetRef::default(),
             goes_with: Some(row),

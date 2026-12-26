@@ -91,6 +91,9 @@ pub struct SceneMob {
     pub takes_area_postfix: bool,
     /// Its world place.
     pub position: Position,
+    /// The way it faces ([`crate::level_script::Transform::facing_rad`]).
+    #[serde(default)]
+    pub yaw_rad: f32,
     /// The chance, percent, that its spawner spawns it
     /// ([`crate::level_script::LUCK_CONSTRAINT_TYPE`]); `None` for always.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +331,7 @@ impl RandomEncounters {
                     },
                     level,
                     position: mob.position,
+                    yaw_rad: mob.yaw_rad,
                     is_encounter: false,
                     territory_ids: territory_ids.clone(),
                     respawn: mob.respawn.clone(),
@@ -1030,6 +1034,7 @@ mod tests {
                 category_id: lowercase_crc32(CATEGORY),
                 level: 60,
                 position: FIRST,
+                yaw_rad: 0.0,
                 is_encounter: false,
                 territory_ids: vec![TERRITORY],
                 respawn: None,

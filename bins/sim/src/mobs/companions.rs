@@ -116,6 +116,7 @@ mod tests {
             row: lowercase_crc32(TEST_MOB),
             at: place(MAGE),
             places: members.iter().map(|index| place(*index)).collect(),
+            yaws_rad: Vec::new(),
             members: Vec::new(),
             slice: AssetRef::default(),
             goes_with,

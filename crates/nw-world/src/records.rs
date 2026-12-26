@@ -223,6 +223,9 @@ pub struct VitalsSpawn {
     pub level: u32,
     /// World position.
     pub position: Position,
+    /// The way its spawner faces ([`crate::level_script::Transform::facing_rad`]); 0 when no
+    /// spawner entity was found on its place.
+    pub yaw_rad: f32,
     /// True when the spawn belongs to an encounter.
     pub is_encounter: bool,
     /// Territory ids that contain the point.

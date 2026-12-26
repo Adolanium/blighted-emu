@@ -2475,6 +2475,7 @@ impl SimWorld {
                                 .first()
                                 .copied()
                                 .unwrap_or(encounter.position),
+                            yaw_rad: 0.0,
                             is_encounter: true,
                             territory_ids: Vec::new(),
                             respawn: None,

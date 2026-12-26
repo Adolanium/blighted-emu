@@ -1661,7 +1661,7 @@ struct MindState {
     body_radius_m: f32,
     spawn: Position,
     yaw: f32,
-    /// Its facing is its own: it turned or moved since its spawn.
+    /// Its facing is not north: its spawner faces another way, or it turned or moved.
     turned: bool,
     speed_mps: f32,
     motion: Option<Motion>,
@@ -3542,7 +3542,7 @@ impl TreeMind {
                 body_radius_m: ai.body_radius_m(archetype),
                 spawn,
                 yaw,
-                turned: false,
+                turned: yaw.abs() > f32::EPSILON,
                 speed_mps: 0.0,
                 motion: None,
                 shown: None,
@@ -4178,8 +4178,8 @@ impl TreeMind {
         self.state.turned = true;
     }
 
-    /// Whether its facing is its own: it turned or moved since its spawn (the spawn's facing is
-    /// the prefab's, which the world file does not keep).
+    /// Whether it faces another way than north: its spawner does, or it turned or moved since its
+    /// spawn.
     pub const fn turned(&self) -> bool {
         self.state.turned
     }

@@ -482,7 +482,9 @@ pub(super) fn mob_group(
                     );
                     match (&look.alc, pos) {
                         // A fresh spawn's card carries no state: its first state follows.
-                        (Some(first), Some(at)) if frame.fresh => first.mob_spawn_card(at),
+                        (Some(first), Some(at)) if frame.fresh => {
+                            first.mob_spawn_card(at, frame.facing)
+                        }
                         (Some(first), Some(at)) => first.mob_first(
                             frame.stamp,
                             CardPlace {

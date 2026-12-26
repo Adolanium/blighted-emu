@@ -9,11 +9,13 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
 use crate::area_levels::AreaLevels;
+use crate::child_slices::position_of;
 use crate::level_script::{ScriptEntity, SliceScript, SpawnerKind, Transform};
 use crate::records::{Position, SpawnerRespawn, VitalsSpawn};
 use crate::refresh_zones::{ZoneUse, zone_uses};
 
-/// a mob that a spawner entity names, at a place in its slice or in the world
+/// a mob that a spawner entity names, at a place in its slice (a [`Transform`]) or in the world
+/// (a [`WorldPlace`])
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnerMob<P> {
     /// its vitals row
@@ -26,12 +28,25 @@ pub struct SpawnerMob<P> {
     pub respawn: Option<SpawnerRespawn>,
 }
 
-impl<P> SpawnerMob<P> {
-    /// this mob at `at`
-    pub fn placed_at<Q>(&self, at: Q) -> SpawnerMob<Q> {
+/// where a mob stands in the world and the way it faces ([`Transform::facing_rad`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldPlace {
+    /// its place
+    pub position: Position,
+    /// its facing
+    pub yaw_rad: f32,
+}
+
+impl SpawnerMob<Transform> {
+    /// this mob in its slice placed at `placed`
+    pub fn placed_at(&self, placed: &Transform) -> SpawnerMob<WorldPlace> {
+        let at = placed.then(&self.at);
         SpawnerMob {
             row: self.row,
-            at,
+            at: WorldPlace {
+                position: position_of(&at),
+                yaw_rad: at.facing_rad(),
+            },
             takes_area_level: self.takes_area_level,
             respawn: self.respawn.clone(),
         }
@@ -85,17 +100,17 @@ pub fn respawn_of(
 }
 
 /// gives each spawn of `vitals` what the spawner of a mob of `mobs` of its row on its place says:
-/// the level of its area (`levels`) and the respawn times. two spawners on one place: the one
-/// with the greater most time
+/// the way it faces, the level of its area (`levels`) and the respawn times. two spawners on one
+/// place: the facing of the first and the times of the one with the greater most time
 pub fn set_spawner_rules(
     vitals: &mut [VitalsSpawn],
-    mobs: &[SpawnerMob<Position>],
+    mobs: &[SpawnerMob<WorldPlace>],
     levels: &AreaLevels,
 ) {
-    let mut by_cell: HashMap<(u32, [i32; 2]), Vec<&SpawnerMob<Position>>> = HashMap::new();
+    let mut by_cell: HashMap<(u32, [i32; 2]), Vec<&SpawnerMob<WorldPlace>>> = HashMap::new();
     for mob in mobs {
         by_cell
-            .entry((mob.row, cell_of(&mob.at)))
+            .entry((mob.row, cell_of(&mob.at.position)))
             .or_default()
             .push(mob);
     }
@@ -106,8 +121,11 @@ pub fn set_spawner_rules(
             .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
             .filter_map(|cell| by_cell.get(&(spawn.vitals_id, cell)))
             .flatten()
-            .filter(|mob| on_place(&spawn.position, &mob.at))
+            .filter(|mob| on_place(&spawn.position, &mob.at.position))
             .collect();
+        if let Some(first) = on_spawn.first() {
+            spawn.yaw_rad = first.at.yaw_rad;
+        }
         if on_spawn.iter().any(|mob| mob.takes_area_level)
             && let Some(level) = levels.level(&spawn.territory_ids)
         {
@@ -132,6 +150,7 @@ mod tests {
     const AREA: u16 = 9178;
     const AREA_LEVEL: u32 = 63;
     const PLACE: Position = [5510.0, 7707.0, 40.0];
+    const YAW_RAD: f32 = 1.5;
     const LONG: SpawnerRespawn = SpawnerRespawn {
         kind: SpawnerKind::Point,
         range_s: [15.0, 360.0],
@@ -155,13 +174,37 @@ mod tests {
         }
     }
 
-    fn mob(takes_area_level: bool, respawn: Option<SpawnerRespawn>) -> SpawnerMob<Position> {
+    fn mob(takes_area_level: bool, respawn: Option<SpawnerRespawn>) -> SpawnerMob<WorldPlace> {
         SpawnerMob {
             row: ROW,
-            at: PLACE,
+            at: WorldPlace {
+                position: PLACE,
+                yaw_rad: YAW_RAD,
+            },
             takes_area_level,
             respawn,
         }
+    }
+
+    /// the facing of a retail mob: 0 looks north, a turn to the left is positive
+    #[test]
+    fn a_placed_mob_faces_the_way_of_its_slice_and_its_spawner() {
+        const HALF_TURN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let quarter = Transform::placed([1.0, 2.0, 3.0], [0.0, 0.0, HALF_TURN, HALF_TURN], 1.0);
+        let in_slice = |at| SpawnerMob {
+            row: ROW,
+            at,
+            takes_area_level: false,
+            respawn: None,
+        };
+        let yaw_of = |mob: SpawnerMob<Transform>| mob.placed_at(&quarter).at.yaw_rad;
+        let near = |yaw: f32, wanted: f32| (yaw.abs() - wanted).abs() < 0.001;
+        let west = yaw_of(in_slice(Transform::default()));
+        assert!(
+            west > 0.0 && near(west, std::f32::consts::FRAC_PI_2),
+            "{west}"
+        );
+        assert!(near(yaw_of(in_slice(quarter)), std::f32::consts::PI));
     }
 
     #[test]
@@ -184,6 +227,7 @@ mod tests {
             vitals[0],
             VitalsSpawn {
                 level: AREA_LEVEL,
+                yaw_rad: YAW_RAD,
                 respawn: Some(LONG),
                 ..start[0].clone()
             }
@@ -192,7 +236,15 @@ mod tests {
 
         let mut vitals = start.clone();
         set_spawner_rules(&mut vitals, &[mob(false, None)], &levels);
-        assert_eq!(vitals, start, "a spawner with no switch and no times");
+        assert_eq!(
+            vitals[0],
+            VitalsSpawn {
+                yaw_rad: YAW_RAD,
+                ..start[0].clone()
+            },
+            "a spawner with no switch and no times"
+        );
+        assert_eq!(vitals[1..], start[1..]);
     }
 
     #[test]

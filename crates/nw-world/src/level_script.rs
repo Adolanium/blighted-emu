@@ -912,6 +912,13 @@ impl Transform {
         self.basis[1][0].atan2(self.basis[0][0]).to_degrees()
     }
 
+    /// The way a mob or a player placed by it faces, radians: 0 looks along the y axis (north)
+    /// and a positive one turns west, as the yaw of a body does.
+    #[allow(clippy::cast_possible_truncation, reason = "an angle")]
+    pub fn facing_rad(&self) -> f32 {
+        (-self.basis[0][1]).atan2(self.basis[1][1]) as f32
+    }
+
     /// The length of each axis: its scale.
     pub fn scale(&self) -> [f64; 3] {
         std::array::from_fn(|column| {

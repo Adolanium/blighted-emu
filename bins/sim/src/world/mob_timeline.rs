@@ -1017,8 +1017,8 @@ struct MobTimeline {
     /// Until when its reaction limiter keeps it from reeling, once one started.
     limited_until_ms: Option<u64>,
     alert: bool,
-    /// Its facing in its newest state; `None` until it first turns (its first state keeps the
-    /// prefab's).
+    /// Its facing in its newest state; its card carries its spawner's. `None` until it turns
+    /// when its spawner faces north or it runs no tree.
     yaw: Option<f32>,
     /// It saw a target once: the alert played.
     alerted: bool,
@@ -1039,7 +1039,7 @@ struct MobTimeline {
 impl MobTimeline {
     /// A mob that spawns at `now_ms`: its card carries no state; its first state starts the
     /// spawn fragment ([`FIRST_STATE_DELAY_MS`]).
-    fn new(now_ms: u64, position: Position) -> Self {
+    fn new(now_ms: u64, position: Position, yaw: Option<f32>) -> Self {
         Self {
             anchor_ms: now_ms,
             id: CARD_STATE_ID,
@@ -1063,7 +1063,7 @@ impl MobTimeline {
             chain_until_ms: now_ms,
             limited_until_ms: None,
             alert: false,
-            yaw: None,
+            yaw,
             alerted: false,
             alert_until_ms: now_ms,
             look_pose_start: None,
@@ -1559,16 +1559,17 @@ impl MobTrack {
         pose: &MobPose,
         animations: Option<&Animations>,
     ) -> MobFrame {
+        let faces = pose.tree.and_then(|tree| tree.facing);
         let timeline = self
             .timeline
-            .get_or_insert_with(|| MobTimeline::new(now_ms, pose.position));
+            .get_or_insert_with(|| MobTimeline::new(now_ms, pose.position, faces));
         if std::mem::take(&mut self.attacked) {
             timeline.attack_until_ms = now_ms + ATTACK_MS;
         }
         if let Some((fragment, length_ms)) = self.played.take() {
             timeline.play = Some((fragment, now_ms + length_ms));
         }
-        let facing = pose.tree.and_then(|tree| tree.facing).or(timeline.yaw);
+        let facing = faces.or(timeline.yaw);
         if pose.dead {
             self.push = None;
         }
@@ -2662,6 +2663,21 @@ mod tests {
         }
     }
 
+    /// Retail: a mob stands in the facing of its spawner from its card on (28,362 of 28,362
+    /// spawn cards), and does not turn to it.
+    #[test]
+    fn the_card_of_a_tree_mob_shows_the_facing_of_its_spawner() {
+        const SPAWNER_RAD: f32 = 1.5;
+        let legion = legionnaire();
+        let mut track = MobTrack::default();
+        let pose = tree_pose(None, legion.calm_tags, Some(SPAWNER_RAD));
+        let card = track.advance(START, &pose, Some(&legion));
+        assert!(card.fresh && card.step.is_none());
+        assert_eq!(card.facing, Some(SPAWNER_RAD));
+        let first = track.advance(START + FIRST_STATE_DELAY_MS, &pose, Some(&legion));
+        assert_eq!(first.step.expect("the first state").facing, None);
+    }
+
     /// Retail: `35=` holds the angle at the start of a turn, and 0 at the next fragment.
     #[test]
     fn a_turn_of_a_tree_says_how_far_it_goes() {
@@ -2710,7 +2726,7 @@ mod tests {
         for (stood_up, shown) in [(false, Fragment::Spawn), (true, Fragment::Tree(CHARGE))] {
             let mut pose = tree_pose(Some(CHARGE), [0; FRAG_TAGS_LEN], None);
             pose.tree.as_mut().expect("a tree").stood_up = stood_up;
-            let timeline = MobTimeline::new(START, pose.position);
+            let timeline = MobTimeline::new(START, pose.position, None);
             assert_eq!(timeline.fragment_at(&pose, START + STANDS_UP_MS), shown);
         }
     }
