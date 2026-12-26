@@ -678,7 +678,7 @@ pub fn melee_shape(
 ///
 /// # Errors
 ///
-/// Returns why when the attachment, a joint or a parameter is missing.
+/// Returns why when the weapon, a joint or a parameter is missing.
 pub fn shape_path(
     caster: Caster<'_>,
     weapon: Option<&WeaponBody<'_>>,
@@ -716,14 +716,25 @@ pub fn shape_path(
         },
         Character(Option<usize>),
     }
-    let hang = match context {
+    let weapon_on = match context {
         ClipContext::Weapon => {
             let weapon =
                 weapon.ok_or_else(|| "weapon clip of a stance without a weapon".to_owned())?;
-            let attachment = caster
+            // A character without the attachment holds no weapon there, and the cast starts from
+            // the character itself. Observed (client, `FUN_144837220`): it starts at the
+            // character's own place and moves to the attachment only when it finds one. 1,122
+            // clips are so, of the models with no attachment at all (`upyr_meatbag.cdf`,
+            // `isabella_t2.cdf`, `apophis.cdf`); the thrall meatbag's name joints of its own body
+            // (`MidArm_left`), and its swings hit retail players 0.8 to 1.5 m in front of it.
+            caster
                 .definition
                 .bone_attachment(weapon.attachment)
-                .ok_or_else(|| format!("attachment {}: not in the character", weapon.attachment))?;
+                .map(|attachment| (weapon, attachment))
+        }
+        ClipContext::Character => None,
+    };
+    let hang = match weapon_on {
+        Some((weapon, attachment)) => {
             let bone_name = attachment.bone.as_deref().unwrap_or_default();
             let bone = caster
                 .skeleton
@@ -746,7 +757,7 @@ pub fn shape_path(
                 joint,
             }
         }
-        ClipContext::Character => Hang::Character(
+        None => Hang::Character(
             caster
                 .skeleton
                 .joint(joint_name)
@@ -982,6 +993,43 @@ mod tests {
                 radius_m: 0.3,
                 half_height_m: 0.4
             }
+        );
+    }
+
+    /// the thrall meatbag: a weapon item, and a model with nothing to hold it
+    #[test]
+    fn a_weapon_shape_of_a_body_without_the_attachment_hangs_on_the_body() {
+        const FOREARM: &str = "right_hand_attach";
+        let mut bodies = bodies();
+        bodies.player_definition.attachments.clear();
+        let skeletons = vec![&bodies.skeletons[SWORD_SKELETON]];
+        let weapon = WeaponBody {
+            attachment: "righthandattach",
+            skeletons,
+        };
+        let start_of = |joint: &str| {
+            let mut params = CAPSULE;
+            params[9].1 = joint;
+            let clip = damage(&params, 0.0, 0.1);
+            melee_shape(
+                &bodies,
+                Some(&weapon),
+                &swing(),
+                None,
+                &clip,
+                ClipContext::Weapon,
+            )
+            .expect("a path")
+            .expect("a shape")
+            .poses[0]
+                .translation
+        };
+        // the offset is 0.5 m up its joint
+        let near = |a: [f32; 3], b: [f32; 3]| length(sub(a, b)) < 1e-3;
+        assert!(near(start_of(FOREARM), [0.5, 0.0, 1.5]), "its own joint");
+        assert!(
+            near(start_of("master_root"), [0.0, 0.0, 0.5]),
+            "else its root"
         );
     }
 
