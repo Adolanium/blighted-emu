@@ -8,7 +8,8 @@ use crate::data::{
 };
 use crate::node::{
     ActionTarget, CageParams, Children, CooldownOverride, CooldownSpec, Gates, Motion, NavRayCast,
-    NavigationParams, Node, NodeId, NodeKind, PositionType, SelectPositionParams, TargetLimits,
+    NavigationParams, Node, NodeId, NodeKind, PositionType, SelectPositionParams, StrafeParams,
+    TargetLimits,
 };
 use crate::value::{CompareOp, Condition, ConditionGroup, KeyId, NameId, Param, Value};
 
@@ -216,16 +217,14 @@ impl Build {
         self.navigation_with(task, config, Some(pick))
     }
 
-    fn navigation_with(
+    /// The motion fields with only the slice navigation config named `config` and a position set.
+    fn motion(
         &mut self,
-        task: &str,
         config: Option<&str>,
         select_position: Option<SelectPositionParams>,
-    ) -> NodeId {
-        self.action(task, FragmentLength::Loops, Vec::new(), Vec::new());
-        let cage = self.cage_params(task);
+    ) -> Motion {
         let nav_config = config.map(|config| self.name(config));
-        let motion = Motion {
+        Motion {
             nav_config,
             max_speed: Param::UNSET,
             sets_max_speed: false,
@@ -238,7 +237,67 @@ impl Build {
             allowed_stuck_resolutions: Param::UNSET,
             give_up_behavior: Param::UNSET,
             select_position,
-        };
+        }
+    }
+
+    /// A strafe leaf playing `task` until something ends it.
+    pub fn strafe(&mut self, task: &str) -> NodeId {
+        self.action(task, FragmentLength::Loops, Vec::new(), Vec::new());
+        let cage = self.cage_params(task);
+        let motion = self.motion(None, None);
+        self.node(NodeKind::Strafe(Box::new(StrafeParams {
+            cage,
+            motion,
+            ideal_distance_min: Param::UNSET,
+            ideal_distance_max: Param::UNSET,
+            approach_distance_ratio: Param::UNSET,
+            retreat_distance_ratio: Param::UNSET,
+            lateral_frequency_min: Param::UNSET,
+            lateral_frequency_max: Param::UNSET,
+            lateral_angle_min: Param::UNSET,
+            lateral_angle_max: Param::UNSET,
+            direct_frequency_min: Param::UNSET,
+            direct_frequency_max: Param::UNSET,
+            allow_standing_still: Param::UNSET,
+            stand_still_frequency_min: Param::UNSET,
+            stand_still_frequency_max: Param::UNSET,
+            stand_still_duration_min: Param::UNSET,
+            stand_still_duration_max: Param::UNSET,
+            reposition_keep_away_distance: Param::UNSET,
+            facing_convergence_rate: Param::UNSET,
+            direction_change_rate: Param::UNSET,
+        })))
+    }
+
+    /// A sub-tree whose root is `root`.
+    pub fn sub_tree(&mut self, root: NodeId) -> NodeId {
+        let path = self.name("SubTree");
+        self.node(NodeKind::SubTree {
+            path,
+            root: Some(root),
+        })
+    }
+
+    /// A timer of `seconds` on `child` that succeeds at its end.
+    pub fn timer(&mut self, seconds: f32, child: NodeId) -> NodeId {
+        let time = Param::literal(Value::Float(seconds));
+        self.node(NodeKind::Timer {
+            child: Some(child),
+            min: time,
+            max: time,
+            succeed_on_timeout: true,
+        })
+    }
+
+    fn navigation_with(
+        &mut self,
+        task: &str,
+        config: Option<&str>,
+        select_position: Option<SelectPositionParams>,
+    ) -> NodeId {
+        self.action(task, FragmentLength::Loops, Vec::new(), Vec::new());
+        let cage = self.cage_params(task);
+        let motion = self.motion(config, select_position);
         self.node(NodeKind::Navigation(Box::new(NavigationParams {
             cage,
             motion,

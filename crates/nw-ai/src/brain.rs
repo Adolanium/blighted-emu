@@ -251,6 +251,8 @@ pub trait World {
     fn has_patrol(&self) -> bool;
     /// Whether nothing blocks the line from `from` to `to`.
     fn line_of_sight(&self, from: [f32; 3], to: [f32; 3]) -> bool;
+    /// Whether nothing blocks the way straight up from `from`, for `height_m`.
+    fn open_above(&self, from: [f32; 3], height_m: f32) -> bool;
     /// Whether the navmesh has room for an action that moves `distance` metres at `direction`
     /// degrees from the facing, `from_wall` metres from walls.
     fn nav_clearance(&self, direction_deg: f64, distance: f64, from_wall: f64) -> bool;
@@ -403,8 +405,10 @@ enum State {
     Index(u32),
     /// Parallel: children finished and children failed (bits).
     Parallel { finished: u64, failed: u64 },
-    /// Timer or Delay: the end.
+    /// Delay: the end.
     Until(u64),
+    /// Timer: the end, and the tick that counted last.
+    Timer { until: u64, counted: u64 },
     /// Repeater: runs left and the end of the time limit.
     Repeat { left: i32, until: Deadline },
     /// VariableMonitor: the value when it started.
@@ -1527,13 +1531,18 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             NodeKind::VisibilityRaycast {
                 start, end, offset, ..
             } => {
-                let (Some(from), Some(mut to)) =
-                    (self.world.position(*start), self.world.position(*end))
-                else {
+                let Some(from) = self.world.position(*start) else {
                     return false;
                 };
-                to[2] += self.number(offset).unwrap_or(0.0) as f32;
-                self.world.line_of_sight(from, to)
+                // The client reads `OffsetLength` for this end alone (`FUN_14265bdb0`).
+                if *end == PositionType::AboveStartPosition {
+                    return self
+                        .number(offset)
+                        .is_some_and(|height| self.world.open_above(from, height as f32));
+                }
+                self.world
+                    .position(*end)
+                    .is_some_and(|to| self.world.line_of_sight(from, to))
             }
             NodeKind::ManualTargeting { key, .. } => self
                 .resolve(&Param::of_key(*key))
@@ -1894,9 +1903,57 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             }
         }
         if status == Status::Running {
+            self.count_strafe(slot, id, child);
             return Status::Running;
         }
         self.leave(slot, id, status, false)
+    }
+
+    /// Counts the time since the last tick once more for a Timer whose child strafes: such a timer
+    /// ends at half its time.
+    ///
+    /// Observed on 79 kinds of retail mobs: the longest strafes last 0.41 to 0.47 of the timer's
+    /// maximum, those of a timer of one second 0.5 s; idle and navigation under a timer last its
+    /// whole time. Observed in the client: a Timer adds the tick's time each time a node below it
+    /// reports that it still runs (`FUN_14265c5e0`), so two reports in one tick count twice.
+    /// Inferred: a `StrafeAction` reports for its CAGE base and for its own motion.
+    fn count_strafe(&mut self, slot: Slot, id: NodeId, child: NodeId) {
+        let Some(State::Timer { until, counted }) = self.state(slot) else {
+            return;
+        };
+        let again = if self.strafes(slot_of(slot, 0), child) {
+            self.now.saturating_sub(counted)
+        } else {
+            0
+        };
+        let state = State::Timer {
+            until: until.saturating_sub(again),
+            counted: self.now,
+        };
+        self.set_state(slot, id, state);
+    }
+
+    /// Whether the leaf that executes below node `id` at `slot` is a strafe.
+    fn strafes(&self, slot: Slot, id: NodeId) -> bool {
+        let data = self.rt.data();
+        let (mut slot, mut id) = (slot, id);
+        loop {
+            let kind = &data.node(id).kind;
+            let (index, child) = match (kind, self.state(slot)) {
+                (NodeKind::Strafe(_), _) => return true,
+                (NodeKind::SubTree { root, .. }, _) => (0, *root),
+                (kind, _) if kind.is_decorator() => (0, kind.child()),
+                (_, Some(State::Index(index))) => {
+                    let index = index as usize;
+                    (index, data.children(id).get(index).copied())
+                }
+                _ => return false,
+            };
+            let Some(child) = child else {
+                return false;
+            };
+            (slot, id) = (slot_of(slot, index), child);
+        }
     }
 
     /// The state a decorator starts with, and its start effects.
@@ -1908,7 +1965,10 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             }
             NodeKind::Timer { min, max, .. } => {
                 let until = self.random_end(min, max).unwrap_or(self.now);
-                State::Until(until)
+                State::Timer {
+                    until,
+                    counted: self.now,
+                }
             }
             NodeKind::Repeater {
                 count_min,
@@ -2000,11 +2060,13 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             NodeKind::Timer {
                 succeed_on_timeout, ..
             } => match self.state(slot) {
-                Some(State::Until(until)) if self.now >= until => Some(if *succeed_on_timeout {
-                    Status::Success
-                } else {
-                    Status::Failure
-                }),
+                Some(State::Timer { until, .. }) if self.now >= until => {
+                    Some(if *succeed_on_timeout {
+                        Status::Success
+                    } else {
+                        Status::Failure
+                    })
+                }
                 _ => None,
             },
             NodeKind::VariableMonitor { key, .. } => {
@@ -2544,6 +2606,7 @@ mod tests {
     const SEED: u64 = 7;
     const TICK_MS: u64 = 33;
     const NEAR_M: f32 = 3.0;
+    const TIMER_S: f32 = 1.0;
     /// The evaluation clock in ticks of [`TICK_MS`]: the first one a second or more after the last.
     const PERIOD_MS: u64 = 1_000_u64.div_ceil(TICK_MS) * TICK_MS;
 
@@ -2554,6 +2617,8 @@ mod tests {
         effects: Vec<String>,
         /// The sim runs no action leaf.
         refuses_actions: bool,
+        /// The height of the roof over the mob.
+        roof_m: Option<f32>,
     }
 
     impl TestWorld {
@@ -2612,6 +2677,10 @@ mod tests {
 
         fn line_of_sight(&self, _from: [f32; 3], _to: [f32; 3]) -> bool {
             true
+        }
+
+        fn open_above(&self, _from: [f32; 3], height_m: f32) -> bool {
+            self.roof_m.is_none_or(|roof_m| height_m < roof_m)
         }
 
         fn nav_clearance(&self, _direction_deg: f64, _distance: f64, _from_wall: f64) -> bool {
@@ -3303,6 +3372,40 @@ mod tests {
         assert_eq!(played(&out, &data), ["Idle"]);
     }
 
+    #[test]
+    fn a_timer_ends_a_strafe_at_half_its_time() {
+        let mut build = Build::default();
+        let strafe = build.strafe("Strafe");
+        let subtree = build.sub_tree(strafe);
+        let timer = build.timer(TIMER_S, subtree);
+        let after = build.idle("After");
+        let root = build.sequence(&[timer, after]);
+        let data = build.finish(root);
+        let half_ms = ms_of(TIMER_S.into()) / 2;
+        let mut world = TestWorld::default();
+        let mut brain = brain(&data);
+        let before = half_ms - 2 * TICK_MS;
+        assert!(run(&data, &mut brain, &mut world, before).is_empty());
+        let end = half_ms + 2 * TICK_MS;
+        assert_eq!(run(&data, &mut brain, &mut world, end), ["After"]);
+    }
+
+    #[test]
+    fn a_timer_gives_an_idle_its_whole_time() {
+        let mut build = Build::default();
+        let idle = build.idle("Wait");
+        let timer = build.timer(TIMER_S, idle);
+        let after = build.idle("After");
+        let root = build.sequence(&[timer, after]);
+        let data = build.finish(root);
+        let mut world = TestWorld::default();
+        let mut brain = brain(&data);
+        let before = ms_of(TIMER_S.into()) - TICK_MS;
+        assert_eq!(run(&data, &mut brain, &mut world, before), ["Wait"]);
+        let end = ms_of(TIMER_S.into()) + 2 * TICK_MS;
+        assert_eq!(run(&data, &mut brain, &mut world, end), ["After"]);
+    }
+
     /// An attack that cannot be cut plays to its end when the continuation of its gate fails;
     /// one that can be cut stops ([`a_continuation_holds_a_running_child_and_does_not_gate_its_start`]).
     #[test]
@@ -3705,6 +3808,35 @@ mod tests {
     }
 
     #[test]
+    fn a_move_into_the_air_needs_free_air_above() {
+        const FLIGHT_M: f32 = 5.0;
+        let mut build = Build::default();
+        let take_flight = build.gore("Take_Flight");
+        let fly = build.node(NodeKind::VisibilityRaycast {
+            child: Some(take_flight),
+            start: PositionType::Own,
+            end: PositionType::AboveStartPosition,
+            offset: Param::literal(Value::Float(FLIGHT_M)),
+        });
+        let swipe = build.gore("Swipe");
+        let root = build.selector(&[fly, swipe]);
+        let data = build.finish(root);
+        for (roof_m, first) in [
+            (None, "Take_Flight"),
+            (Some(FLIGHT_M * 2.0), "Take_Flight"),
+            (Some(FLIGHT_M / 2.0), "Swipe"),
+        ] {
+            let mut world = TestWorld {
+                roof_m,
+                ..TestWorld::default()
+            };
+            let mut mob = brain(&data);
+            let tasks = run(&data, &mut mob, &mut world, TICK_MS);
+            assert_eq!(tasks[0], first, "a roof at {roof_m:?}");
+        }
+    }
+
+    #[test]
     fn permissive_sequences_parallels_and_always_succeed_finish_as_the_client_logs() {
         let mut build = Build::default();
         let never = build.gore("Never");
@@ -3988,6 +4120,10 @@ mod scale_tests {
         }
 
         fn line_of_sight(&self, _from: [f32; 3], _to: [f32; 3]) -> bool {
+            true
+        }
+
+        fn open_above(&self, _from: [f32; 3], _height_m: f32) -> bool {
             true
         }
 
