@@ -74,7 +74,8 @@ pub(super) struct MobPlace {
 /// that ends with a state cuts the delay (`FUN_144872440`). The server cannot know in which frame a
 /// client's windows end. Against a copy of the client's code this is 36 ms off in the mean in the
 /// first 4 s of a walk from a long rest, 8 ms of it too early; two clients of equal streams are
-/// 28 ms apart.
+/// 28 ms apart. A gap that still runs counts too (`FUN_144872840` in each frame): without it a mob
+/// that stops was 46 ms off in place of 27 ms.
 #[derive(Debug)]
 struct DrawDelay {
     drawn_ms: u64,
@@ -105,20 +106,8 @@ impl Default for DrawDelay {
 impl DrawDelay {
     /// The tick at `now_ms`, with the mob's newest state of `sent_ms`; gives the delay, ms.
     fn tick(&mut self, now_ms: u64, sent_ms: Option<u64>, fights: bool) -> u64 {
-        let new = sent_ms.filter(|_| sent_ms != self.newest_ms);
-        let released = self
-            .cut_ms
-            .take_if(|cut_ms| now_ms.saturating_sub(*cut_ms) >= CUT_HOLDS_MS)
-            .is_some();
-        let changed = new.is_some_and(|sent_ms| self.arrives(sent_ms, fights));
-        let over = released || now_ms.saturating_sub(self.window_ms) > WINDOW_MS;
-        if let Some(newest_ms) = self.newest_ms.filter(|_| changed || over) {
-            let with_state = now_ms.saturating_sub(newest_ms) <= COPIES_MS;
-            if !changed && with_state && self.longest_ms + SHORTER_MS < self.target_ms {
-                self.target_ms = self.longest_ms;
-            }
-            self.window_ms = now_ms;
-            self.longest_ms = 0;
+        if let Some(sent_ms) = sent_ms {
+            self.look(now_ms, sent_ms, fights);
         }
         self.drawn_ms = if self.drawn_ms > self.target_ms {
             self.drawn_ms.saturating_sub(FALLS_MS).max(self.target_ms)
@@ -128,16 +117,24 @@ impl DrawDelay {
         self.drawn_ms
     }
 
-    /// A state of `now_ms`; gives whether it changed the delay to come.
-    fn arrives(&mut self, now_ms: u64, fights: bool) -> bool {
-        let starts = fights && !self.fights;
-        self.fights = fights;
-        let Some(before_ms) = self.newest_ms.replace(now_ms) else {
+    /// Looks at the gap to the newest state, or at the one that still runs after it, and sets the
+    /// delay to come.
+    fn look(&mut self, now_ms: u64, sent_ms: u64, fights: bool) {
+        let new = self.newest_ms != Some(sent_ms);
+        let starts = new && fights && !self.fights;
+        if new {
+            self.fights = fights;
+        }
+        let Some(before_ms) = self.newest_ms.replace(sent_ms) else {
             self.window_ms = now_ms;
-            return false;
+            return;
         };
-        let gap_ms = now_ms.saturating_sub(before_ms);
-        self.longest_ms = self.longest_ms.max(gap_ms);
+        let until_ms = if new { sent_ms } else { now_ms };
+        self.longest_ms = self.longest_ms.max(until_ms.saturating_sub(before_ms));
+        let released = self
+            .cut_ms
+            .take_if(|cut_ms| now_ms.saturating_sub(*cut_ms) >= CUT_HOLDS_MS)
+            .is_some();
         if starts && self.target_ms >= CUT_FROM_MS {
             self.drawn_ms = CUT_TO_MS;
             self.target_ms = CUT_TARGET_MS;
@@ -147,10 +144,16 @@ impl DrawDelay {
             && self.cut_ms.is_none()
         {
             self.target_ms = self.longest_ms.min(MOST_DELAY_MS);
+        } else if released || now_ms.saturating_sub(self.window_ms) > WINDOW_MS {
+            let with_state = now_ms.saturating_sub(sent_ms) <= COPIES_MS;
+            if with_state && self.longest_ms + SHORTER_MS < self.target_ms {
+                self.target_ms = self.longest_ms;
+            }
         } else {
-            return false;
+            return;
         }
-        true
+        self.window_ms = now_ms;
+        self.longest_ms = 0;
     }
 }
 
@@ -347,7 +350,10 @@ mod tests {
         assert_eq!(delays(200, |_| (false, false))[199], REST_DELAY_MS);
         assert_eq!(delays(200, |_| (true, false))[199], TICK_MS);
         let stops = delays(300, |tick| (tick < 200, false));
-        assert!(stops[215] > TICK_MS, "the delay grows");
+        assert!(
+            stops[202] > TICK_MS,
+            "the delay grows with the gap, before the next state"
+        );
         assert_eq!(stops[299], REST_DELAY_MS);
     }
 
