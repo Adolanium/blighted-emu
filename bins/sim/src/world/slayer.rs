@@ -491,7 +491,7 @@ impl SlayerTrack {
             } else {
                 clip_seconds(before, now, self.script.clip_s[layer], frame_s)
             };
-            if fresh {
+            if fresh || (now.is_none() && before.is_some()) {
                 self.script.started[layer] = counter;
             }
             if layer == BODY_LAYER {
@@ -632,7 +632,7 @@ impl SlayerTrack {
                 }
                 None if sent.is_some() => Some(SlotChange {
                     state: Some(CLEARED_SLOT),
-                    started: Some(self.newest_counter),
+                    started: Some(self.script.started[layer]),
                     sequence: Some(CLEARED_SLOT),
                 }),
                 _ => None,
@@ -1247,6 +1247,34 @@ mod tests {
             SlotChange {
                 state: Some(CLEARED_SLOT),
                 started: Some(FIRST + 7),
+                sequence: Some(CLEARED_SLOT),
+            }
+        );
+    }
+
+    /// two records in one tick: the end of a flinch went out with the second one's number in 8 of
+    /// the 79 full flinches of the play of 2026-12-26, retail's ends in 16 records of 1/30 s
+    #[test]
+    fn an_upper_layer_ends_in_its_own_record_and_not_in_the_newest() {
+        const FLINCH_LAYER: u8 = 3;
+        const FLINCH: u32 = 31;
+        const FLINCH_SEQUENCE: u32 = 3316;
+        let mut track = spawned();
+        let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
+        let flinch = [
+            stand,
+            play(FLINCH_LAYER, FLINCH, Some(FLINCH_SEQUENCE), FIRST),
+        ];
+        let _ = tick(&mut track, &flinch, FIRST);
+        track.took(&[stand], ScriptTags::default(), (FIRST + 1, FRAME_S));
+        let ended = tick(&mut track, &[stand], FIRST + 2)
+            .slots
+            .expect("the end");
+        assert_eq!(
+            ended.fourth,
+            SlotChange {
+                state: Some(CLEARED_SLOT),
+                started: Some(FIRST + 1),
                 sequence: Some(CLEARED_SLOT),
             }
         );
