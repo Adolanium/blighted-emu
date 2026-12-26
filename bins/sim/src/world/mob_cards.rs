@@ -250,9 +250,7 @@ impl SimWorld {
             .hit_box(entity)
             .map(|hit_box| hit_box.spawn_rotation());
         card.server_ms = facts.server_time;
-        // Only the tutorial's own mobs: every retail tutorial creature has its look target on
-        // component 4; other prefabs use that component for other states.
-        if let Some(target) = self.mobs.target(entity).filter(|_| owner.is_some()) {
+        if let Some(target) = self.mobs.target(entity) {
             card.look_target_changed = view.look_target.replace(target) != Some(target);
         }
         card.look_target = view.look_target.map(facet_entity);

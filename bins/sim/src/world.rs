@@ -8942,14 +8942,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_open_world_mob_sends_no_look_target() {
+    fn an_open_world_mob_sends_its_look_target() {
         const TICKS: u64 = 10;
         let x = CELL_M / 2.0;
-        // A prefab look, so its groups go the prefab way.
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "drawn_members":[]}}]"#,
+                "alc_component":5,"vitals_component":9,"look_component":6,"first_members":[],
+                "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB)
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -8980,10 +8979,10 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(world.mobs.target(mob), Some(1), "it fights the player");
-        assert!(
-            !classes.contains(&nw_messages::LOOK_TARGETING_TYPE_INDEX),
-            "its prefab's component 4 may hold another state: {classes:?}"
-        );
+        let looks = classes
+            .iter()
+            .filter(|class| **class == nw_messages::LOOK_TARGETING_TYPE_INDEX);
+        assert_eq!(looks.count(), 1, "one time for its one pick: {classes:?}");
     }
 
     #[test]

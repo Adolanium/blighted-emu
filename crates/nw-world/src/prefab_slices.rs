@@ -28,6 +28,8 @@ pub const PROJECTILE_SPAWNER: [u8; UUID_LEN] = uuid(0x8067_684d_6238_4cf7_b7ef_3
 
 /// The status effects (member class 4236).
 pub const STATUS_EFFECTS: [u8; UUID_LEN] = uuid(0x5c82_2d39_e3ca_73f0_7ab5_9224_57e9_cc9c);
+/// what a creature looks at (`LookTargetingComponent`, member class 2443)
+pub const LOOK_TARGETING: [u8; UUID_LEN] = uuid(0x1e84_749a_ae32_4ac1_8391_0395_5663_f3ea);
 /// The effects a creature starts with, a field of its status effects component.
 const START_EFFECTS_FIELD: &str = "m_initialStatusEffects";
 /// The id of one of them.

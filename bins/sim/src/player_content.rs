@@ -753,6 +753,8 @@ pub struct MobLook {
     pub vitals_component: u64,
     /// The component of its status effects state, when it shows effects.
     pub effects_component: Option<u64>,
+    /// the component of its look target, when it looks at anybody
+    pub look_component: Option<u64>,
     /// Its first `ALCReplicatedState`, moved to each spawn point; `None` when the table
     /// has none.
     pub alc: Option<AlcState>,
@@ -836,6 +838,7 @@ impl MobLooks {
                     place: prefab.place,
                     vitals_component: prefab.vitals_component,
                     effects_component: prefab.effects_component,
+                    look_component: prefab.look_component,
                     alc,
                     vitals,
                     first,
