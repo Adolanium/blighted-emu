@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The event feed of the Outpost Rush match (Outpost Rush study 2026-11-12, item 5 of
-//! `local-data/notes/2026-11-12-big-systems-plan.md`): the events of the game mode state
+//! The event feed of the Outpost Rush match (Outpost Rush study 2026-11-12,
+//! `local-data/findings/2026-11-12-outpost-rush.md`): the events of the game mode state
 //! (`Event1` to `Event10`, [`nw_messages::game_mode_state::GameModeEvent`]), their names and
 //! their numbers.
 //!

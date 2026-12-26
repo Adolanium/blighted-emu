@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The darkness of the territories and the invasions it brings (invasion study 2026-11-12, plan
-//! `local-data/notes/2026-11-12-big-systems-plan.md` item 6). The director is the one writer: at
-//! each war read ([`crate::instance_loop`]) it steps the darkness of every owned territory whose
+//! The darkness of the territories and the invasions it brings (invasion study 2026-11-12,
+//! `local-data/findings/2026-11-15-wars-and-game-modes.md` section 10). The director is the
+//! one writer: at each war read ([`crate::instance_loop`]) it steps the darkness of every owned territory whose
 //! fort has an invasion ([`nw_content::invasion_forts`]), schedules the invasions, and fills the
 //! roster of each invasion whose instance is open or about to open.
 //!
