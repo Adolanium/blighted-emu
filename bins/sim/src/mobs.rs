@@ -42,7 +42,7 @@ use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
-    walk_within, weighted,
+    step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::records::SpawnerRespawn;
@@ -2024,20 +2024,13 @@ impl Mobs {
             .and_then(|pace| pace.reach)
     }
 
-    /// Mob `entity` lunges up to `max_m` toward `to` in its swing, inside its leash; where it is
-    /// then.
+    /// Mob `entity` lunges up to `max_m` toward `to` in its swing; where it is then. Its leash
+    /// does not hold it: its tree walks it home once it is too far out. Held in the leash circle,
+    /// even a lunge of 0 m put an alligator that fought 100 m from its spawn 30 m back in one
+    /// step (live 2026-12-26 05:55).
     pub fn lunge(&mut self, entity: u64, to: Position, max_m: f32) -> Option<Position> {
-        let index = spawn_index(entity)?;
-        let (spawn, leash_m) = match self.personal.get(&index) {
-            Some(personal) => (position_of(&personal.spawn), personal.leash_m),
-            None => {
-                let spawn = self.spawn_of(index)?;
-                let leash = self.leash_of(spawn, None);
-                (position_of(spawn), leash)
-            }
-        };
-        let mob = self.live.get_mut(&index)?;
-        mob.position = walk_within(mob.position, to, max_m, spawn, leash_m);
+        let mob = self.live.get_mut(&spawn_index(entity)?)?;
+        mob.position = step_toward(mob.position, to, max_m);
         Some(mob.position)
     }
 
@@ -4074,6 +4067,22 @@ mod tests {
 
     impl Ground for WallEast {
         fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+    /// Live 2026-12-26 05:55: an alligator that fought 100 m from its spawn went 30 m back in one
+    /// step at each swing, though it had nothing to lunge.
+    #[test]
+    fn a_swing_leaves_a_mob_out_of_its_leash_where_it_stands() {
+        const FROM_SPAWN_M: f32 = 100.0;
+        const LUNGE_M: f32 = 1.0;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let far = player_at(SPAWN_X + FROM_SPAWN_M).position;
+        mobs.get_mut(mob_entity(0)).expect("a mob").position = far;
+        let target = player_at(SPAWN_X + FROM_SPAWN_M + 2.0 * LUNGE_M).position;
+        assert_eq!(mobs.lunge(mob_entity(0), target, 0.0), Some(far));
+        let lunged = mobs.lunge(mob_entity(0), target, LUNGE_M).expect("lunged");
+        assert!((lunged.x - far.x - LUNGE_M).abs() < 1e-3, "{lunged:?}");
+    }
+
             Some(HEIGHT)
         }
 
