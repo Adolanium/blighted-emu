@@ -2395,23 +2395,22 @@ impl SimWorld {
         let rules = &content.status_effects;
         let mobs = &self.mobs;
         self.mob_effects.retain(|mob, effects| {
-            let alive = mobs.get(*mob).is_some_and(|mob| !mob.health.is_dead());
+            let alive = mobs.get(mob).is_some_and(|mob| !mob.health.is_dead());
             alive && !effects.held.is_empty()
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
-        for (mob, effects) in &mut self.mob_effects {
+        self.mob_effects.step_each(|mob, effects| {
             // No ability of a mob runs on an effect that was put on it.
             effects.take_applied();
-            let max_health = self
-                .mobs
-                .get(*mob)
-                .map_or(0.0, |mob| f64::from(mob.health.max()));
+            let max_health = mobs.get(mob).map_or(0.0, |mob| f64::from(mob.health.max()));
             for tick in effects.tick(rules, server_ms, max_health) {
-                due.push((*mob, tick));
+                due.push((mob, tick));
             }
-        }
+            // no state goes out from here, so only this reads the flag of a mob
+            std::mem::take(&mut effects.changed)
+        });
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
         }

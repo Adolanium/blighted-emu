@@ -2011,23 +2011,25 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let holders: Vec<u64> = self
             .mob_effects
+            .event_holders(&content.status_effects)
             .iter()
-            .filter(|(_, effects)| {
-                effects
-                    .equip_abilities(&content.status_effects)
-                    .into_iter()
-                    .any(runs_on_mob_events)
-            })
-            .map(|(mob, _)| *mob)
+            .copied()
             .collect();
         for mob in holders {
             let Some(dead) = self.mobs.get(mob).map(|state| state.health.is_dead()) else {
                 continue;
             };
             let fights = !dead && self.mobs.target(mob).is_some();
-            let ready = self.mob_passives.entry(mob).or_default();
-            let starts = fights && !ready.in_fight;
-            ready.in_fight = fights;
+            // most holders sleep: they need no entry
+            let starts = if fights {
+                let ready = self.mob_passives.entry(mob).or_default();
+                !std::mem::replace(&mut ready.in_fight, true)
+            } else {
+                if let Some(ready) = self.mob_passives.get_mut(&mob) {
+                    ready.in_fight = false;
+                }
+                false
+            };
             let triggers: &[Trigger] = if dead {
                 &[Trigger::HasDied, Trigger::Death]
             } else if starts {

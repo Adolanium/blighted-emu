@@ -157,6 +157,7 @@ mod missions;
 mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
+mod mob_effects;
 mod mob_reaction;
 mod mob_shot;
 mod mob_timeline;
@@ -1846,8 +1847,8 @@ pub struct SimWorld {
     live_stats: live_stats::LiveStats,
     /// The trading post calls, deliveries and player trades of this sim's players.
     economy: economy::Economy,
-    /// The status effects of the mobs that have any, by entity number.
-    mob_effects: HashMap<u64, status_effects::StatusEffects>,
+    /// The status effects of the mobs that have any.
+    mob_effects: mob_effects::MobEffects,
     /// When the abilities of each mob's status effects fire again ([`passives`]), by entity
     /// number of the mobs that hold effects.
     mob_passives: HashMap<u64, passives::PassiveReady>,
@@ -2103,7 +2104,7 @@ impl SimWorld {
             anti_cheat: anti_cheat::AntiCheat::default(),
             live_stats: live_stats::LiveStats::default(),
             economy: economy::Economy::default(),
-            mob_effects: HashMap::new(),
+            mob_effects: mob_effects::MobEffects::default(),
             mob_passives: HashMap::new(),
             server_ms: 0,
             server_ms_at: 0,
