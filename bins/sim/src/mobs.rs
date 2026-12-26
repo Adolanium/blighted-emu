@@ -910,6 +910,9 @@ pub struct Mobs {
     status_changes: Vec<(u64, String, bool)>,
     /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
     casts: Vec<(u64, SpellCast)>,
+    /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
+    /// table, row))
+    self_hits: Vec<(u64, (String, String))>,
     /// The beams the mobs' trees switched since the last [`Mobs::take_beam_orders`].
     beam_orders: Vec<(u64, BeamOrder)>,
     /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
@@ -1091,6 +1094,8 @@ impl MobChanges {
 struct Step {
     index: u32,
     hits: Vec<MobAttackIntent>,
+    /// its hits on itself: (damage table, row)
+    self_hits: Vec<(String, String)>,
     acquired: Option<u64>,
     sleeps: bool,
     /// Its tree ran.
@@ -1178,6 +1183,7 @@ impl TickView<'_> {
             calls: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            self_hits: Vec::new(),
             beams: Vec::new(),
         };
         if let Mind::Tree(mind) = &mob.mind
@@ -1233,6 +1239,7 @@ impl TickView<'_> {
         step.calls = thought.calls;
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
+        step.self_hits = thought.self_hits;
         step.beams = thought.beams;
         step.hits = thought
             .hits
@@ -1299,6 +1306,7 @@ impl Mobs {
             stealthed: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            self_hits: Vec::new(),
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
             paths: None,
@@ -2605,6 +2613,8 @@ impl Mobs {
                 let effect = self.ai.name(effect).to_owned();
                 self.status_changes.push((mob, effect, on));
             }
+            self.self_hits
+                .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
             self.beam_orders
@@ -2738,6 +2748,11 @@ impl Mobs {
     pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
         let arch = self.ai.arch(self.tree(entity)?.archetype())?;
         arch.beams.iter().find(|beam| beam.name == name)
+    }
+
+    /// the hits of mobs on themselves since the last call: (mob, (damage table, row))
+    pub fn take_self_hits(&mut self) -> Vec<(u64, (String, String))> {
+        std::mem::take(&mut self.self_hits)
     }
 
     /// The spells the mobs' `CAGE-CastSpell` clips cast since the last call: (mob, cast).
@@ -6228,7 +6243,7 @@ mod retail_tests {
 
     /// Each kind of invasion mob crosses the way from a wave's place to a fort structure with no
     /// player near and strikes it (the wave places of the fort slices are up to 130 m from the
-    /// claim).
+    /// claim); the bomber's strike is the blast it casts there, and its own clip kills it.
     #[test]
     fn the_retail_invasion_mobs_cross_their_lane_and_strike_the_structure() {
         const MOBS: [(&str, &str); 4] = [
@@ -6241,6 +6256,8 @@ mod retail_tests {
         const SNIPER: &str = "936368471f2d589baf1fd1183bb716a9";
         const BRUTE: &str = "865b3626b83c54c49a78767ddd7f94b7";
         const BOMBER: &str = "5f24f91f8a5b5d1e84bde2f404d2bc33";
+        const BLAST: &str = "Invasion_Bomber_SelfDestruct";
+        const BLAST_M: f32 = 5.0;
         const STRUCTURE: u64 = 1 << 44;
         const LANE_M: f32 = 130.0;
         const RUN_MS: u64 = 120_000;
@@ -6262,9 +6279,26 @@ mod retail_tests {
                 .expect("a tree")
                 .set_attack_objective(Some((STRUCTURE, ObjectivePlace::at(place))));
             let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
+            let (mut blasts, mut self_hits) = (Vec::new(), Vec::new());
             for now in (0..RUN_MS).step_by(TICK_MS as usize) {
                 strikes.extend(mobs.tick(&[], now, &Flat, 1));
                 played(&mobs, mob, &mut serial, &mut fragments);
+                let at = mobs.places(mob).expect("its place").0;
+                blasts.extend(
+                    mobs.take_casts()
+                        .into_iter()
+                        .map(|(_, cast)| (cast.spell, at)),
+                );
+                self_hits.extend(mobs.take_self_hits());
+            }
+            if id == "Invasion_Bomber" {
+                assert!(strikes.is_empty(), "{strikes:?}");
+                let (spell, at) = blasts.first().expect("a blast");
+                assert_eq!(spell, BLAST);
+                let away = at.horizontal_distance(place);
+                assert!(away <= BLAST_M, "{away} m from the structure");
+                assert!(!self_hits.is_empty(), "its own hit");
+                continue;
             }
             let first = strikes.first().unwrap_or_else(|| {
                 panic!("{id}: no strike at {:?}: {fragments:?}", mobs.places(mob))

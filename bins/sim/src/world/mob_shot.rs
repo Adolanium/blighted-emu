@@ -56,6 +56,7 @@
 
 use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::{Flight, ShapeKind};
+use nw_content::status_effects::RowKey;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Rigid, Vec3, add, length, scale, sub};
 use nw_messages::facet::facet_entity;
@@ -64,7 +65,7 @@ use nw_messages::{
     BundleMember, DelayedEventState, MemberState, PositionInTheWorldReplicatedState, Rotation,
     WorldPosition,
 };
-use nw_sim_core::Position;
+use nw_sim_core::{Damage, Position};
 
 use super::Body;
 use super::Player;
@@ -712,6 +713,57 @@ impl SimWorld {
         self.mob_row_hit(mob, target, RowHit::of(row.0, row.1), now_ms)
     }
 
+    /// the hit of the damage row `(table, row)` of mob `mob` on itself, with the effects of the row
+    pub(super) fn mob_self_hit(
+        &mut self,
+        mob: u64,
+        (table, row): (&str, &str),
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        let at = self.mobs.get(mob)?.position;
+        let intent = RowHit::of(table, row).intent(mob, mob, at);
+        let (amount, _, _) = self.mob_intent_hit(&intent, None, None)?;
+        let added = self.combat.data.mob_attack(table, row);
+        // `Kill_Self` adds more than any health
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "it saturates"
+        )]
+        let added = added.map_or(0, |row| row.added_damage.round() as u32);
+        let amount = amount.saturating_add(added);
+        let state = self.mobs.get_mut(mob)?;
+        let damage = state.health.take(amount);
+        let left = state.health.current();
+        tracing::debug!(mob, amount, left, "mob hurt itself");
+        match damage {
+            Damage::Killed => {
+                self.mobs.died(mob, now_ms);
+                if let Some(killer) = self.last_credited(mob) {
+                    self.mob_killed(mob, killer, now_ms);
+                }
+                Some(AttackOutcome::Killed { target: mob })
+            }
+            Damage::AlreadyDead => None,
+            Damage::Hurt => {
+                self.player_hit_effects(mob, mob, (RowKey::of(table, row), None), amount);
+                Some(AttackOutcome::Hit {
+                    target: mob,
+                    amount,
+                })
+            }
+        }
+    }
+
+    /// the hits of mobs on themselves whose windows came
+    pub(super) fn mob_self_hits(&mut self, now_ms: u64) -> Vec<AttackOutcome> {
+        self.mobs
+            .take_self_hits()
+            .into_iter()
+            .filter_map(|(mob, (table, row))| self.mob_self_hit(mob, (&table, &row), now_ms))
+            .collect()
+    }
+
     /// The hit `row` of mob `mob` on player `target`, who stands at `at`.
     pub(super) fn mob_row_hit(
         &mut self,
@@ -1043,6 +1095,7 @@ pub(super) mod tests {
         AttackRow {
             damage_id: damage_id.to_owned(),
             coefficient,
+            added_damage: 0.0,
             can_crit: false,
             threat: 0,
             threat_multiplier: 1.0,

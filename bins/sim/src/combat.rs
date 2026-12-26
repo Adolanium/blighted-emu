@@ -390,6 +390,7 @@ pub mod test_support {
         AttackRow {
             damage_id: crate::mob_ai::test_support::TEST_MOB_ROW.to_owned(),
             coefficient: 1.0,
+            added_damage: 0.0,
             can_crit: false,
             threat: 0,
             threat_multiplier: 1.0,
@@ -432,6 +433,7 @@ pub mod test_support {
             .map(|damage_id| AttackRow {
                 damage_id,
                 coefficient: 1.0,
+                added_damage: 0.0,
                 // The test sword never crits by its chance (0); a hit from behind does.
                 can_crit: true,
                 threat: 0,

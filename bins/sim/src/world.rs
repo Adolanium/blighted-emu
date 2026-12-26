@@ -3421,6 +3421,8 @@ impl SimWorld {
         swings.append(&mut self.scripted_swings);
         let intents = self.swings_landing(swings, now_ms, server_time);
         let mut mob_hits = self.mob_hits(intents, now_ms);
+        // after its swings of the same moment: a dead mob hits nobody
+        mob_hits.extend(self.mob_self_hits(now_ms));
         mob_hits.extend(self.mob_shots_due(now_ms));
         mob_hits.extend(self.tick_mob_beams(now_ms));
         mob_hits.extend(self.tick_launchers(now_ms));

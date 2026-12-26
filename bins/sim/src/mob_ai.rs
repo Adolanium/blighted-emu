@@ -260,6 +260,9 @@ const COLLISION_OFF_CLIP: &str = "DisableCollision";
 const ACTOR_COLLISION_PARAM: &str = "ModifyActorCollision";
 /// The `CAGE-Damage` parameter that names a clip's hit: the clips of one key are one hit.
 const DAMAGE_KEY_PARAM: &str = "DamageKey";
+/// the clip hits the mob that plays it, and nobody else. retail: 250 fiends lost their last health
+/// 966 ms into their self destruct, its clip starts at 933 ms
+const DAMAGE_SELF_PARAM: &str = "DamageSelf";
 /// A ranged attack clip and its parameters (Observed: Janszoon's `Officer_AnchorToss` in
 /// `npc_damned_anims.adb`).
 const RANGED_CLIP: &str = "CAGE-RangedAttack";
@@ -403,6 +406,7 @@ struct Names {
     actor_collision: Option<NameId>,
     damage_row: Option<NameId>,
     damage_key: Option<NameId>,
+    damage_self: Option<NameId>,
     ranged_clip: Option<NameId>,
     ranged_attack: Option<NameId>,
     slice_override: Option<NameId>,
@@ -526,6 +530,7 @@ impl MobAi {
             actor_collision: name(ACTOR_COLLISION_PARAM),
             damage_row: name(DAMAGE_ROW_PARAM),
             damage_key: name(DAMAGE_KEY_PARAM),
+            damage_self: name(DAMAGE_SELF_PARAM),
             ranged_clip: name(RANGED_CLIP),
             ranged_attack: name(RANGED_ATTACK_PARAM),
             slice_override: name(SLICE_OVERRIDE_PARAM),
@@ -1363,6 +1368,8 @@ struct Window {
 /// What a [`Window`] does when it comes.
 #[derive(Debug, Clone, PartialEq)]
 enum WindowAct {
+    /// it hits itself with its damage row ([`DAMAGE_SELF_PARAM`])
+    StrikeSelf(NameId),
     /// It strikes the target with its damage row.
     Strike {
         row: NameId,
@@ -1513,6 +1520,8 @@ pub struct WindowHit {
 /// What a mob's think step did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Thought {
+    /// the hits on itself whose windows came: (damage table, row)
+    pub self_hits: Vec<(String, String)>,
     /// The hits whose damage windows came.
     pub hits: Vec<WindowHit>,
     /// The spells whose clips came.
@@ -2871,6 +2880,9 @@ impl MindState {
         for window in due {
             match window.act {
                 WindowAct::Call(order) => thought.calls.push(order),
+                WindowAct::StrikeSelf(row) => thought
+                    .self_hits
+                    .extend(table.clone().map(|table| (table, ai.name(row).to_owned()))),
                 WindowAct::Cast(cast) => {
                     let spell = |target| SpellCast {
                         spell: ai.name(cast.spell).to_owned(),
@@ -3122,6 +3134,15 @@ impl MindState {
                 continue;
             };
             let opens_ms = at_ms(window.start_s);
+            if param_of(window, ai.names.damage_self)
+                .is_some_and(|value| ai.name(value) == PARAM_TRUE)
+            {
+                self.windows.push(Window {
+                    at_ms: opens_ms,
+                    act: WindowAct::StrikeSelf(row),
+                });
+                continue;
+            }
             let key = param_of(window, ai.names.damage_key)
                 .map(|key| ai.name(key).to_lowercase())
                 .filter(|key| !key.is_empty());
@@ -6640,7 +6661,8 @@ mod tests {
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
-        TEST_ASSET, TEST_ATTACK_TASK, nearest_ally_in, test_ai, test_ai_data, test_launcher,
+        TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in, test_ai,
+        test_ai_data, test_launcher,
     };
     use super::*;
 
@@ -9686,6 +9708,42 @@ mod tests {
             .filter(|window| matches!(window.act, WindowAct::Strike { .. }))
             .count();
         assert_eq!(strikes, 1);
+    }
+
+    /// a clip that damages itself hits its mob, target or not, and nobody else
+    #[test]
+    fn a_self_hit_clip_hits_its_own_mob_at_its_start() {
+        let mut data = test_ai_data();
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack task");
+        let action = data.grids[0].action(task).expect("its action");
+        let mut name = |text: &str| {
+            data.names.push(text.to_owned());
+            NameId::try_from(data.names.len() - 1).expect("a name")
+        };
+        let on_self = (name(super::DAMAGE_SELF_PARAM), name(super::PARAM_TRUE));
+        let kinds = data.names.clone();
+        for window in &mut data.cage_actions[action as usize].variants[0].windows {
+            if kinds[window.kind as usize] == DAMAGE_CLIP {
+                window.params.push(on_self);
+            }
+        }
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let cage = ai.cage_action(action).expect("the attack");
+        mind.state.open_windows(&ai, &[], cage, 0, None, false);
+        let opens_ms = (TEST_HIT_S * super::MS_PER_SECOND_F32) as u64;
+        let mut strike = |now_ms| {
+            let mut thought = Thought::default();
+            mind.state.fire_windows(&ai, 0, now_ms, None, &mut thought);
+            (thought.self_hits, thought.hits.len())
+        };
+        assert_eq!(strike(opens_ms - 1), (Vec::new(), 0), "before its start");
+        let (own, others) = strike(opens_ms);
+        assert_eq!(others, 0);
+        assert_eq!(
+            own.iter().map(|(_, row)| row.as_str()).collect::<Vec<_>>(),
+            [TEST_MOB_ROW]
+        );
     }
 
     /// A move to where the mob stands is done at once and shows no move (live 2026-11-12: a

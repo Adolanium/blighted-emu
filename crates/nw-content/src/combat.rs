@@ -825,6 +825,9 @@ pub struct AttackRow {
     pub damage_id: String,
     /// Damage coefficient.
     pub coefficient: f64,
+    /// `AddDmg`, the points it adds to a hit; 0 for an empty cell. only a mob's hit on itself takes
+    /// them: retail Isabella lost her last 1,557,129 health to one `Kill_Self`
+    pub added_damage: f64,
     /// Whether it can crit (an empty cell allows it).
     pub can_crit: bool,
     /// Threat it adds besides its damage.
@@ -1606,6 +1609,7 @@ impl CombatSource {
                 .map(|(table, index, row)| AttackRow {
                     damage_id: row.damage_id.clone(),
                     coefficient: row.dmg_coef.unwrap_or(PLAIN_MOD),
+                    added_damage: row.add_dmg.unwrap_or_default(),
                     can_crit: row.can_crit.unwrap_or(true),
                     threat: row
                         .add_threat
@@ -3244,6 +3248,7 @@ mod tests {
                 .map(|(id, coefficient, threat)| AttackRow {
                     damage_id: id.to_owned(),
                     coefficient,
+                    added_damage: 0.0,
                     can_crit: true,
                     threat,
                     threat_multiplier: 1.0,

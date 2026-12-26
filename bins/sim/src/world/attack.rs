@@ -2924,7 +2924,7 @@ impl SimWorld {
     /// player the kill credits ([`SimWorld::kill_credit_takers`]; `TaskKillContribution`; the
     /// tutorial counts its kills in its encounter); a player of another sim gets it with the
     /// kill's [`nw_bus::KillCredit`] ([`SimWorld::remote_kill_credit`]).
-    fn quest_kill(&mut self, mob: u64, killer: u64, now_ms: u64) {
+    pub(super) fn quest_kill(&mut self, mob: u64, killer: u64, now_ms: u64) {
         let content = Arc::clone(&self.content);
         let Some((vitals_id, categories)) = self
             .mobs
@@ -2990,10 +2990,7 @@ impl SimWorld {
                 self.wear_weapon(attacker);
             }
             if matches!(outcome, AttackOutcome::Killed { .. }) {
-                self.drop_loot(target, attacker, now_ms);
-                self.quest_kill(target, attacker, now_ms);
-                self.note_kill(target, attacker);
-                self.reward_kill(target, attacker);
+                self.mob_killed(target, attacker, now_ms);
             }
             return Some(outcome);
         }
@@ -7310,6 +7307,29 @@ pub(super) mod tests {
         );
     }
 
+    /// retail: 248 of 250 fiends died of the hit of their own self destruct
+    #[test]
+    fn a_mob_dies_of_its_own_hit_and_the_player_takes_none() {
+        const MAX_HITS: usize = 10_000;
+        let mut world = fight();
+        let (player, full) = (health_of(&mut world, 1), mob_health(&mut world));
+        let strike = test_strike();
+        let mut own_hit = || {
+            let row = (strike.table.as_str(), strike.row.as_str());
+            let outcome = world.mob_self_hit(mob(), row, NOW);
+            (outcome, mob_health(&mut world), health_of(&mut world, 1))
+        };
+        let (outcome, left, _) = own_hit();
+        assert!(matches!(outcome, Some(AttackOutcome::Hit { target, .. }) if target == mob()));
+        assert!(left.current() < full.current());
+        let killed = (0..MAX_HITS).map(|_| own_hit()).find(|(outcome, ..)| {
+            matches!(outcome, Some(AttackOutcome::Killed { target }) if *target == mob())
+        });
+        let (_, left, unhurt) = killed.expect("it dies");
+        assert!(left.is_dead());
+        assert_eq!(unhurt, player);
+    }
+
     /// Retail: 880 of 11,322 swing hits came from a mob that looked at another player.
     #[test]
     fn a_swing_hits_each_player_it_touches_one_time() {
@@ -7713,6 +7733,7 @@ pub(super) mod tests {
             source.attacks.push(nw_content::combat::AttackRow {
                 damage_id: row.to_owned(),
                 coefficient,
+                added_damage: 0.0,
                 can_crit: false,
                 threat: 0,
                 threat_multiplier: 1.0,
