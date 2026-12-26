@@ -5755,7 +5755,8 @@ pub mod test_support {
     use nw_ai::build::{Build, run_config};
     use nw_ai::data::{
         AiData, BlockActivity, BlockEffect, CageAction, CageCondition, Creature, FragmentLength,
-        FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity, TagEffect, Vision,
+        FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity, TagCase,
+        TagEffect, Vision,
     };
     use nw_ai::node::PositionType;
     use nw_ai::targeting::{
@@ -6043,6 +6044,7 @@ pub mod test_support {
         let (block, broken, broken_guard) = (
             name("Block"),
             name("BlockBroken"),
+            end_offset_s: None,
             name(super::BROKEN_GUARD_ACTION),
         );
         let list = name("damned_block.actionlist");
@@ -6074,10 +6076,15 @@ pub mod test_support {
         };
         let tag = |tag: u32, on_enter, on_exit, delay_s| TagActivity {
             condition: CageCondition::True,
-            tag,
-            on_enter,
-            on_exit,
-            delay_s,
+            cases: vec![(
+                CageCondition::True,
+                TagCase {
+                    tag,
+                    on_enter,
+                    on_exit,
+                    delay_s,
+                },
+            )],
         };
         let actions = [
             (
@@ -6144,6 +6151,7 @@ pub mod test_support {
             name("r_Stagger"),
             name(super::ENABLE_STAGGER_EFFECT),
             name("Stunned"),
+            end_offset_s: None,
         );
         name(super::STAGGER_TRACKER_EFFECT);
         let list = name("baseai_stagger.actionlist");
@@ -6192,10 +6200,15 @@ pub mod test_support {
                 CageAction {
                     tags: vec![TagActivity {
                         condition: CageCondition::True,
-                        tag: stunned,
-                        on_enter: TagEffect::Set,
-                        on_exit: TagEffect::Clear,
-                        delay_s: 0.0,
+                        cases: vec![(
+                            CageCondition::True,
+                            TagCase {
+                                tag: stunned,
+                                on_enter: TagEffect::Set,
+                                on_exit: TagEffect::Clear,
+                                delay_s: 0.0,
+                            },
+                        )],
                     }],
                     ..plain(stagger, fragment, FragmentLength::Seconds(TEST_STAGGER_S))
                 },

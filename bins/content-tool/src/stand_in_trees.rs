@@ -1446,6 +1446,7 @@ mod unit_tests {
             blocks: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
             regen_off: None,
             stamina_reset: None,
             grit_on: None,

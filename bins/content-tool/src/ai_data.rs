@@ -30,7 +30,7 @@ use nw_ai::data::{
     Completion, Creature, DamageTableRows, DelayedEvent, EntityTrigger, FacingLength, FacingMode,
     FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig, ProcWindow, ProjectileEntity,
     ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream, SliceTriggerRef,
-    TagActivity, TagEffect, TreeRef, Vision,
+    TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
@@ -44,8 +44,8 @@ use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
     Condition, EntityTrigger as NwEntityTrigger, Fragment, FragmentCase as NwFragmentCase,
-    GridList, MannequinError, Node as XmlNode, StaminaActivities, StatusTest, TagCase, TagChange,
-    parse_tree, same_condition_name,
+    GridList, MannequinError, Node as XmlNode, ProcClip, StaminaActivities, StatusTest,
+    TagActivity as NwTagActivity, TagChange, parse_tree, same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
@@ -681,10 +681,9 @@ struct ListAction {
     fragment: String,
     tasks: Vec<String>,
     completion: Option<(f32, Vec<(String, f32)>)>,
-    /// The `<Default>` case of each `SetMannequinTag` activity, with the conditions of the
-    /// branches it is in (read by `nw_formats::mannequin`, which knows `Unset`: the mob lists
-    /// write it, never `Clear`).
-    tags: Vec<(Condition, TagCase)>,
+    /// Its `SetMannequinTag` activities (read by `nw_formats::mannequin`, which knows `Unset`:
+    /// the mob lists write it, never `Clear`).
+    tags: Vec<NwTagActivity>,
     triggers: Vec<NwEntityTrigger>,
     motion_multiplier: Option<f32>,
     facing: Option<FacingMode>,
@@ -833,13 +832,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
     for action in &mut out {
         if let Some(list_action) = parsed.action(&action.name) {
             action.triggers.clone_from(&list_action.triggers);
-            action.tags = list_action
-                .tag_activities
-                .iter()
-                .filter_map(|activity| {
-                    Some((activity.condition.clone(), activity.default.clone()?))
-                })
-                .collect();
+            action.tags.clone_from(&list_action.tag_activities);
             action.activation.clone_from(&list_action.activation);
             action.deactivation.clone_from(&list_action.deactivation);
             action.blocks.clone_from(&list_action.block_activities);
@@ -868,6 +861,51 @@ fn grid_lists(text: &str) -> Result<GridLists, MannequinError> {
         lists,
     })
 }
+/// The tag activity `activity` with its names interned: its cases, then its default.
+fn tag_activity(decoder: &mut TreeDecoder, activity: &NwTagActivity) -> TagActivity {
+    let default = activity
+        .default
+        .as_ref()
+        .map(|case| (&Condition::True, case));
+    let cases = activity
+        .cases
+        .iter()
+        .map(|(condition, case)| (condition, case))
+        .chain(default);
+    TagActivity {
+        condition: cage_condition(decoder, &activity.condition),
+        cases: cases
+            .map(|(condition, case)| {
+                let case = TagCase {
+                    tag: decoder.intern(&case.tag),
+                    on_enter: tag_effect(case.on_enter),
+                    on_exit: tag_effect(case.on_exit),
+                    // A delay of a few seconds.
+                    delay_s: case.delay_ms as f32 / MS_PER_SECOND,
+                };
+                (cage_condition(decoder, condition), case)
+            })
+            .collect(),
+    }
+}
+
+/// How long before its fragment's end an action with the deactivation `condition` ends by
+/// itself, seconds: the `ExitOffsetSeconds` of the `IfFragmentDone` that is enough to end it.
+fn end_offset_s(condition: &Condition) -> Option<f32> {
+    match condition {
+        Condition::FragmentDone {
+            fragment: None,
+            exit_offset_ms,
+        } => Some(*exit_offset_ms as f32 / MS_PER_SECOND),
+        Condition::All(parts) => match parts.as_slice() {
+            [part] => end_offset_s(part),
+            _ => None,
+        },
+        Condition::Any(parts) => parts.iter().filter_map(end_offset_s).reduce(f32::max),
+        _ => None,
+    }
+}
+
 
 /// What a grid names: its action lists (with the actions each list's `<AliasMap>` names) and
 /// the alias of each action.
@@ -2508,14 +2546,7 @@ impl CageBuilder<'_> {
             tags: action
                 .tags
                 .iter()
-                .map(|(condition, case)| TagActivity {
-                    condition: cage_condition(decoder, condition),
-                    tag: decoder.intern(&case.tag),
-                    on_enter: tag_effect(case.on_enter),
-                    on_exit: tag_effect(case.on_exit),
-                    // A delay of a few seconds.
-                    delay_s: case.delay_ms as f32 / MS_PER_SECOND,
-                })
+                .map(|activity| tag_activity(decoder, activity))
                 .collect(),
             triggers: action
                 .triggers
@@ -2614,6 +2645,7 @@ impl CageBuilder<'_> {
                                 .map(|(name, value)| (decoder.intern(name), decoder.intern(value)))
                                 .collect(),
                         })
+            end_offset_s: action.deactivation.as_ref().and_then(end_offset_s),
                         .collect(),
                     root_motion,
                 });
@@ -2923,7 +2955,12 @@ pub(crate) mod tests {
         let [block_on, block] = &parsed.actions[..] else {
             panic!("two actions: {:?}", parsed.actions);
         };
-        assert_eq!(tag_effect(block.tags[0].1.on_exit), TagEffect::Clear);
+        assert_eq!(
+            tag_activity(&mut TreeDecoder::default(), &block.tags[0]).cases[0]
+                .1
+                .on_exit,
+            TagEffect::Clear
+        );
         assert_eq!(block_on.blocks.len(), 1);
         assert_eq!(
             block_effect(block_on.blocks[0].on_enter),
@@ -3155,16 +3192,19 @@ pub(crate) mod tests {
         assert_eq!(gore.facing, Some(FacingMode::AngleToTarget));
         assert_eq!(parsed.actions[1].facing, None);
         assert_eq!(
-            gore.tags,
-            [(
-                Condition::True,
-                TagCase {
-                    tag: "Alerted".to_owned(),
-                    on_enter: TagChange::Set,
-                    on_exit: TagChange::Keep,
-                    delay_ms: 100,
-                }
-            )]
+            tag_activity(&mut decoder, &gore.tags[0]),
+            TagActivity {
+                condition: CageCondition::True,
+                cases: vec![(
+                    CageCondition::True,
+                    TagCase {
+                        tag: decoder.intern("Alerted"),
+                        on_enter: TagEffect::Set,
+                        on_exit: TagEffect::NoEffect,
+                        delay_s: 0.1,
+                    }
+                )],
+            }
         );
         assert!(
             parsed.actions[1].tasks.is_empty(),

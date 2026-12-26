@@ -148,6 +148,7 @@ impl Build {
             weapon_variants: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,

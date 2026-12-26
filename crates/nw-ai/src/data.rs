@@ -392,6 +392,23 @@ pub struct TagActivity {
     /// hold, the activity is on.
     pub condition: CageCondition,
     /// `TagName`.
+    /// Its `Conditional` cases in file order, then its `Default` (which always holds).
+    pub cases: Vec<(CageCondition, TagCase)>,
+}
+
+impl TagActivity {
+    /// The first case whose condition `holds`.
+    pub fn case(&self, holds: impl Fn(&CageCondition) -> bool) -> Option<&TagCase> {
+        self.cases
+            .iter()
+            .find(|(condition, _)| holds(condition))
+            .map(|(_, case)| case)
+    }
+}
+
+/// One case of a `SetMannequinTag` activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagCase {
     pub tag: NameId,
     /// `OnEnter`.
     pub on_enter: TagEffect,
@@ -702,6 +719,9 @@ impl CageAction {
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
     }
 
+    /// It ends by itself this many seconds before its fragment does (the `ExitOffsetSeconds` of
+    /// the `IfFragmentDone` in its `<DeactivationCondition>`); `None`: it names no such end.
+    pub end_offset_s: Option<f32>,
     /// The fragment it plays as it starts for the mob `mob` tells of, with that fragment's
     /// entries: the first of its [`CageAction::fragment_cases`] whose condition holds, else its
     /// own fragment.
@@ -736,7 +756,9 @@ impl CageAction {
     /// its fragment; the undead berserker's `Berserker_Sword_Swing_Straight_Close` has none, and
     /// without an end the Quartermaster of "A Most Mysterious Tablet" stabbed once and then stood
     /// in its stab, sim test 2026-11-12, while the retail one hit a player beside it eight times
-    /// in 21 s, `12a_msq_08_destroyrune` ledger 108,777 to 130,076 ms). `None` when the fragment
+    /// in 21 s, `12a_msq_08_destroyrune` ledger 108,777 to 130,076 ms). It is over at the earlier
+    /// of that time and its own end (`end_offset_s`; Observed: of 83 retail moves whose own end
+    /// comes first 73 have that length, 9 the other; a lynx hop 0.57 s, not 0.8 s). `None` when the fragment
     /// loops or its length is Unknown. `facing_rad` is the turn the action plays its
     /// `DesiredFacing` blend space with ([`FragmentLength::seconds_at`]).
     pub fn done_after_s(&self, has_tag: &impl Fn(NameId) -> bool, facing_rad: f32) -> Option<f32> {
@@ -819,6 +841,7 @@ pub struct RangedAttack {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ProjectileSlice {
     /// The slice (lower-case pak path).
+        let offset = self.end_offset_s.map_or(offset, |end| end.max(offset));
     pub slice: NameId,
     /// Its projectile component.
     pub flight: Flight,
@@ -1388,6 +1411,7 @@ mod tests {
     }
 
     /// A turn blend space plays the blend of its examples around the turn (the skeletons'
+            end_offset_s: None,
     /// `Alert_Turn`: an idle at 0, the 90 and 180 degree turns of each side).
     #[test]
     fn a_facing_blend_plays_the_blend_of_its_examples_around_the_turn() {
@@ -1413,6 +1437,24 @@ mod tests {
                     example(PI, HALF_LEFT_S),
                 ]),
                 windows: Vec::new(),
+    /// `Hop_Left` of `lion_attack.actionlist`: its own end comes 0.25 s before the time at which
+    /// it tells the tree, and retail lions hop that long.
+    #[test]
+    fn a_move_is_over_at_its_own_end_when_that_comes_first() {
+        const LATE_S: f32 = 0.8;
+        let hop = |end_offset_s| CageAction {
+            end_offset_s,
+            ..gore()
+        };
+        let done = |end_offset_s| {
+            hop(end_offset_s)
+                .done_after_s(&|_| false, NO_FACING_RAD)
+                .expect("done")
+        };
+        assert!((done(None) - done(Some(0.0))).abs() < f32::EPSILON);
+        assert!(done(Some(LATE_S)) < done(None));
+    }
+
                 root_motion: None,
             }],
             ..gore()

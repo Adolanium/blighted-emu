@@ -34,8 +34,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::data::{
-    AiData, Archetype, CageAction, FacingMode, FragmentLength, NAMED_CLIP, NAMED_CLIP_NAME,
-    NO_FACING_RAD, TagEffect, markers_of,
+    AiData, Archetype, CageAction, CageCondition, FacingMode, FragmentLength, NAMED_CLIP,
+    NAMED_CLIP_NAME, NO_FACING_RAD, TagActivity, TagCase, TagEffect, markers_of,
 };
 use crate::keys::{
     CAGE_TASK_PREFIX, CAGE_TASK_SUFFIX, EngineKey, KeySource, PLAYING_TASK_STATE,
@@ -123,6 +123,8 @@ pub enum Command {
         action: u32,
         /// When the tree moves on.
         done_at_ms: Option<u64>,
+        /// How far the mob must turn as the action starts, radians (`DesiredFacing`).
+        turn_rad: f32,
     },
     /// The task of `slot` was cancelled before its end.
     EndTask {
@@ -446,6 +448,24 @@ struct DelayedTag {
     marked_by: Option<Marked>,
 }
 
+/// What runs an action with tag activities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagOwner {
+    /// A node of the tree.
+    Leaf(Slot),
+    /// The engine (index in [`AiData::cage_actions`]).
+    Engine(u32),
+}
+
+/// The tag that a running tag activity took as it started ([`Ctx::tag_activity`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EnteredTag {
+    owner: TagOwner,
+    /// Its place in [`CageAction::tags`].
+    activity: usize,
+    tag: NameId,
+}
+
 /// The node that a marker's tag change belongs to: the change is gone with it, but a branch
 /// that is on then ends ([`Ctx::end_marked_tags`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +503,7 @@ pub struct Brain {
     plan: Vec<(Slot, u16)>,
     active: Vec<Active>,
     delayed_tags: Vec<DelayedTag>,
+    entered_tags: Vec<EnteredTag>,
     motion: Option<(Slot, MotionOutcome)>,
     /// Cooldown times that replace the tree's (seconds): an override of the mob's spawn.
     cooldown_times: Vec<(NameId, f64, f64)>,
@@ -528,6 +549,7 @@ impl Brain {
             plan: Vec::new(),
             active: Vec::new(),
             delayed_tags: Vec::new(),
+            entered_tags: Vec::new(),
             motion: None,
             cooldown_times: Vec::new(),
         })
@@ -648,21 +670,10 @@ impl Brain {
         }
         let tags = ctx.brain.tags.clone();
         let has_tag = |tag: NameId| tags.contains(&tag);
-        for activity in cage
-            .tags
-            .iter()
-            .filter(|activity| activity.condition.holds(&has_tag))
-        {
-            let effect = if enter {
-                activity.on_enter
-            } else {
-                activity.on_exit
-            };
-            ctx.tag_effect(
-                activity.tag,
-                effect,
-                if enter { activity.delay_s } else { 0.0 },
-            );
+        for (index, activity) in cage.tags.iter().enumerate() {
+            if activity.condition.holds(&has_tag) {
+                ctx.tag_activity(TagOwner::Engine(action), index, activity, enter);
+            }
         }
     }
 
@@ -678,7 +689,7 @@ impl Brain {
         out: &mut Vec<Command>,
     ) {
         let data = runtime.data();
-        let (Some(arch), Some(activity)) = (
+        let (Some(arch), Some(tags)) = (
             data.archetypes.get(self.archetype as usize),
             data.cage_actions
                 .get(action as usize)
@@ -694,11 +705,7 @@ impl Brain {
             brain: self,
             out,
         };
-        if enter {
-            ctx.tag_effect(activity.tag, activity.on_enter, activity.delay_s);
-        } else {
-            ctx.tag_effect(activity.tag, activity.on_exit, 0.0);
-        }
+        ctx.tag_activity(TagOwner::Engine(action), activity, tags, enter);
     }
 
     /// The sim reports the end of the move of `slot`, or of a task of `slot` that has no end of
@@ -745,6 +752,7 @@ impl Brain {
             + self.plan.capacity() * size_of::<(Slot, u16)>()
             + self.active.capacity() * size_of::<Active>()
             + self.delayed_tags.capacity() * size_of::<DelayedTag>()
+            + self.entered_tags.capacity() * size_of::<EnteredTag>()
             + self.cooldown_times.capacity() * size_of::<(NameId, f64, f64)>()
     }
 
@@ -1002,6 +1010,38 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         }
     }
 
+    /// Tag activity `index` of the action `owner` plays starts (`enter`) or ends. Observed (the
+    /// client's `SetMannequinTag`): the start (`FUN_142b9ff30`) keeps the tag of the case that
+    /// holds then and applies its `OnEnter`; the end (`FUN_142b9f380`) applies the `OnExit` of
+    /// the case that holds at the end to that same tag. The cases read the tags as they are now,
+    /// so an activity sees what the one before it set (Inferred: a boss `Reaction` sets `Phase2`,
+    /// and its next activity clears `Phase1` only while the mob has `Phase2`).
+    fn tag_activity(&mut self, owner: TagOwner, index: usize, activity: &TagActivity, enter: bool) {
+        let tags = &self.brain.tags;
+        let Some(case) = activity
+            .case(|condition| condition.holds(&|tag| tags.contains(&tag)))
+            .cloned()
+        else {
+            return;
+        };
+        let known = |entered: &EnteredTag| entered.owner == owner && entered.activity == index;
+        if enter {
+            self.brain.entered_tags.retain(|entered| !known(entered));
+            let ends = |(_, case): &(CageCondition, TagCase)| case.on_exit != TagEffect::NoEffect;
+            if activity.cases.iter().any(ends) {
+                self.brain.entered_tags.push(EnteredTag {
+                    owner,
+                    activity: index,
+                    tag: case.tag,
+                });
+            }
+            self.tag_effect(case.tag, case.on_enter, case.delay_s);
+        } else if let Some(at) = self.brain.entered_tags.iter().position(known) {
+            let tag = self.brain.entered_tags.swap_remove(at).tag;
+            self.tag_effect(tag, case.on_exit, 0.0);
+        }
+    }
+
     /// Lines up the tag activities of `action` in branches that wait for a marker of the
     /// fragment that node `slot` starts now: each turns on with its marker and off at the
     /// marker's end (`Light_Fuse` of `risen_combat.actionlist`: `LitFuse` at
@@ -1024,20 +1064,22 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 activity.condition.holds_marked(&has_tag, &has_marker)
             });
             for window in branches {
+                let has_marker = |marker: NameId| data.same_text(marker, window.marker);
+                let Some(case) =
+                    activity.case(|condition| condition.holds_marked(&has_tag, &has_marker))
+                else {
+                    continue;
+                };
                 let begin_ms = after(window.start_s);
                 let changes = [
-                    (
-                        activity.on_enter,
-                        Some(window.start_s + activity.delay_s),
-                        None,
-                    ),
-                    (activity.on_exit, window.end_s, Some(begin_ms)),
+                    (case.on_enter, Some(window.start_s + case.delay_s), None),
+                    (case.on_exit, window.end_s, Some(begin_ms)),
                 ];
                 waiting.extend(changes.into_iter().filter_map(
                     |(effect, at_s, ends_branch_of_ms)| {
                         Some(DelayedTag {
                             at_ms: at_s.map_or(u64::MAX, after),
-                            tag: activity.tag,
+                            tag: case.tag,
                             set: effect.sets()?,
                             marked_by: Some(Marked {
                                 slot,
@@ -1172,6 +1214,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     ) -> Option<f32> {
         let children = self.rt.data().children(id);
         let mut best: f32 = 0.0;
+        let mut planned = !permissive;
         for (index, child) in children.iter().enumerate() {
             let mark = choices.len();
             match self.plan(slot_of(slot, index), *child, choices) {
@@ -1217,7 +1260,6 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         let NodeKind::UtilitySelector {
             method,
             top_n,
-        let mut planned = !permissive;
             preserve_if_no_change,
             always_preserve,
             ..
@@ -2017,17 +2059,21 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     && cage_action
                         .variant(&has_tag)
                         .is_some_and(|variant| variant.length == FragmentLength::Unknown);
+                for (index, activity) in cage_action.tags.iter().enumerate() {
+                    if activity.condition.holds(&has_tag) {
+                        self.tag_activity(TagOwner::Leaf(slot), index, activity, true);
+                    }
+                }
+                // The end goes by the tags the action itself just set. The wolf's last bite clears
+                // `ChainAttack` as it starts; read before that it ended after 0.2 s, ahead of its
+                // damage clip at 0.5 s. Observed: 1,094 retail `Attack_Bite_Combo` that no hit cut
+                // short, half of them 1,070 ms long, 9 under 300 ms.
+                let own_tags = self.brain.tags.clone();
+                let turn_rad = self.facing_rad(cage_action.facing);
                 let done_at = cage_action
-                    .done_after_s(&has_tag, self.facing_rad(cage_action.facing))
+                    .done_after_s(&|tag| own_tags.contains(&tag), turn_rad)
                     .or(unknown.then_some(UNKNOWN_LENGTH_S))
                     .map(|seconds| self.now + ms_of(f64::from(seconds)));
-                for activity in cage_action
-                    .tags
-                    .iter()
-                    .filter(|activity| activity.condition.holds(&has_tag))
-                {
-                    self.tag_effect(activity.tag, activity.on_enter, activity.delay_s);
-                }
                 if cage.wait_for_completion {
                     self.mark_tags(slot, cage_action);
                 }
@@ -2037,6 +2083,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     task,
                     action,
                     done_at_ms: done_at,
+                    turn_rad,
                 });
                 self.task_running(task, cage.wait_for_completion);
                 // An action with no entry for the mob's tags plays no fragment, so no
@@ -2289,15 +2336,14 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 {
                     let tags = self.brain.tags.clone();
                     let has_tag = |tag: NameId| tags.contains(&tag);
-                    let exits: Vec<_> = action
-                        .tags
-                        .iter()
-                        .filter(|activity| activity.condition.holds(&has_tag))
-                        .map(|activity| (activity.tag, activity.on_exit))
-                        .collect();
-                    for (tag, effect) in exits {
-                        self.tag_effect(tag, effect, 0.0);
+                    for (index, activity) in action.tags.iter().enumerate() {
+                        if activity.condition.holds(&has_tag) {
+                            self.tag_activity(TagOwner::Leaf(slot), index, activity, false);
+                        }
                     }
+                    self.brain
+                        .entered_tags
+                        .retain(|entered| entered.owner != TagOwner::Leaf(slot));
                     self.end_marked_tags(slot);
                 }
                 if cancelled {
@@ -3102,10 +3148,15 @@ mod tests {
             FragmentLength::Seconds(GORE_S),
             vec![TagActivity {
                 condition: CageCondition::True,
-                tag: alerted,
-                on_enter: TagEffect::Set,
-                on_exit: TagEffect::NoEffect,
-                delay_s: 0.0,
+                cases: vec![(
+                    CageCondition::True,
+                    TagCase {
+                        tag: alerted,
+                        on_enter: TagEffect::Set,
+                        on_exit: TagEffect::NoEffect,
+                        delay_s: 0.0,
+                    },
+                )],
             }],
         );
         let chain = build.name("ChainAttack");
@@ -3140,6 +3191,109 @@ mod tests {
         );
     }
 
+    /// The case of a tag activity that holds while the mob has `when`.
+    fn case_of(
+        when: NameId,
+        tag: NameId,
+        on_enter: TagEffect,
+        on_exit: TagEffect,
+    ) -> (CageCondition, TagCase) {
+        let case = TagCase {
+            tag,
+            on_enter,
+            on_exit,
+            delay_s: 0.0,
+        };
+        (CageCondition::Tag(when), case)
+    }
+
+    /// `wolf_combat.actionlist`, `Attack_Bite_Combo`: its case `StopChainAttack` clears
+    /// `ChainAttack` as it starts, so the last bite of a chain plays to its own end, not to the
+    /// short one of a chained bite (retail: 1,070 ms).
+    #[test]
+    fn the_last_bite_of_a_chain_ends_by_the_tags_it_sets_as_it_starts() {
+        const CHAINED_OFFSET_S: f32 = 1.6;
+        let done_at = |last: bool| {
+            let mut build = Build::default();
+            let (chain, stop) = (build.name("ChainAttack"), build.name("StopChainAttack"));
+            let bite = build.cage(
+                "Bite",
+                FragmentLength::Seconds(GORE_S),
+                vec![TagActivity {
+                    condition: CageCondition::True,
+                    cases: vec![case_of(stop, chain, TagEffect::Clear, TagEffect::NoEffect)],
+                }],
+            );
+            build.data.cage_actions[0]
+                .completion
+                .as_mut()
+                .expect("a completion")
+                .conditional = vec![(CageCondition::Tag(chain), CHAINED_OFFSET_S)];
+            let mut child = build.node(NodeKind::SetMannequinTag {
+                child: Some(bite),
+                tag: chain,
+            });
+            if last {
+                child = build.node(NodeKind::SetMannequinTag {
+                    child: Some(child),
+                    tag: stop,
+                });
+            }
+            let root = build.sequence(&[child]);
+            let data = build.finish(root);
+            let mut out = Vec::new();
+            brain(&data).tick(&Runtime::new(data.clone()), &TestWorld::default(), &mut out);
+            out.iter().find_map(|command| match command {
+                Command::PlayTask { done_at_ms, .. } => *done_at_ms,
+                _ => None,
+            })
+        };
+        let after = |offset_s: f32| Some(ms_of(f64::from(GORE_S - offset_s)));
+        assert_eq!(done_at(false), after(CHAINED_OFFSET_S));
+        assert_eq!(done_at(true), after(GORE_OFFSET_S));
+    }
+
+    /// `catacombs_icegolem_reaction.actionlist`, `Reaction`: each one takes the boss on by one
+    /// phase, and the phase before it goes as the reaction ends.
+    #[test]
+    fn a_boss_reaction_moves_the_boss_to_its_next_phase() {
+        use TagEffect::{Clear, NoEffect, Set};
+        let mut build = Build::default();
+        let phases = ["Phase1", "Phase2", "Phase3"].map(|phase| build.name(phase));
+        let [first, second, third] = phases;
+        let on = |cases| TagActivity {
+            condition: CageCondition::True,
+            cases,
+        };
+        let reaction = build.cage(
+            "Reaction",
+            FragmentLength::Seconds(GORE_S),
+            vec![
+                on(vec![
+                    case_of(second, third, Set, NoEffect),
+                    case_of(first, second, Set, NoEffect),
+                ]),
+                on(vec![
+                    case_of(third, second, NoEffect, Clear),
+                    case_of(second, first, NoEffect, Clear),
+                ]),
+            ],
+        );
+        let root = build.sequence(&[reaction]);
+        let data = build.finish(root);
+        let (runtime, world) = (Runtime::new(data.clone()), TestWorld::default());
+        let mut boss = brain(&data);
+        boss.tags = vec![first];
+        let has = |boss: &Brain| phases.map(|phase| boss.has_tag(phase));
+        let react = |boss: &mut Brain| {
+            boss.engine_action(&runtime, &world, 0, &mut Vec::new());
+            boss.engine_action_end(&runtime, &world, 0, &mut Vec::new());
+            has(boss)
+        };
+        assert_eq!(react(&mut boss), [false, true, false]);
+        assert_eq!(react(&mut boss), [false, false, true]);
+    }
+
     /// The action lists' `IfThenElse` on `IfMannequinMarker`: `Light_Fuse` of
     /// `risen_combat.actionlist` sets `LitFuse` at its marker, and the bomber's tree lights its
     /// fuse again and again without it.
@@ -3152,10 +3306,15 @@ mod tests {
         let marker = build.name("LightFuseMarker");
         let tag = |tag, on_exit| TagActivity {
             condition: CageCondition::Marker(marker),
-            tag,
-            on_enter: TagEffect::Set,
-            on_exit,
-            delay_s: 0.0,
+            cases: vec![(
+                CageCondition::True,
+                TagCase {
+                    tag,
+                    on_enter: TagEffect::Set,
+                    on_exit,
+                    delay_s: 0.0,
+                },
+            )],
         };
         let fuse = build.cage(
             "Light_Fuse",
@@ -3171,6 +3330,7 @@ mod tests {
                 start_s: MARKER_S.0,
                 end_s: Some(MARKER_S.1),
                 params: vec![(param, shown)],
+                shapes: Vec::new(),
             });
         let root = build.sequence(&[fuse]);
         let data = build.finish(root);
@@ -3353,6 +3513,38 @@ mod tests {
         );
     }
 
+    /// Observed (client): `FUN_142635b20` fails a permissive sequence whose child fails while it
+    /// runs, and `FUN_142635340` one of which no child plans.
+    #[test]
+    fn a_permissive_sequence_fails_with_a_running_child_or_with_no_child_planned() {
+        let mut build = Build::default();
+        let missing = build.cage_params("NotInGrid");
+        let failing = build.node(NodeKind::Cage(Box::new(missing)));
+        let never = build.gore("Never");
+        let children = build.children(&[failing, never]);
+        let stops = build.node(NodeKind::PermissiveSequencer(children));
+        let forced = build.node(NodeKind::AlwaysSucceed {
+            child: Some(stops),
+            during_evaluation: false,
+            during_execution: true,
+        });
+        let unlikely = build.gore("Unlikely");
+        let chance = build.node(NodeKind::RandomChance {
+            child: Some(unlikely),
+            rate: Param::literal(Value::Float(0.0)),
+        });
+        let children = build.children(&[chance]);
+        let empty = build.node(NodeKind::PermissiveSequencer(children));
+        let idle = build.idle("Idle");
+        let next = build.selector(&[empty, idle]);
+        let root = build.sequence(&[forced, next]);
+        let data = build.finish(root);
+        assert_eq!(
+            run(&data, &mut brain(&data), &mut TestWorld::default(), 0),
+            ["Idle"]
+        );
+    }
+
     #[test]
     fn a_random_chance_of_zero_never_plans_and_of_one_always() {
         for (rate, expected) in [(0.0, "Idle"), (1.0, "Gore")] {
@@ -3513,38 +3705,6 @@ mod scale_tests {
         distance: f32,
         angle: f32,
         has_target: bool,
-    /// Observed (client): `FUN_142635b20` fails a permissive sequence whose child fails while it
-    /// runs, and `FUN_142635340` one of which no child plans.
-    #[test]
-    fn a_permissive_sequence_fails_with_a_running_child_or_with_no_child_planned() {
-        let mut build = Build::default();
-        let missing = build.cage_params("NotInGrid");
-        let failing = build.node(NodeKind::Cage(Box::new(missing)));
-        let never = build.gore("Never");
-        let children = build.children(&[failing, never]);
-        let stops = build.node(NodeKind::PermissiveSequencer(children));
-        let forced = build.node(NodeKind::AlwaysSucceed {
-            child: Some(stops),
-            during_evaluation: false,
-            during_execution: true,
-        });
-        let unlikely = build.gore("Unlikely");
-        let chance = build.node(NodeKind::RandomChance {
-            child: Some(unlikely),
-            rate: Param::literal(Value::Float(0.0)),
-        });
-        let children = build.children(&[chance]);
-        let empty = build.node(NodeKind::PermissiveSequencer(children));
-        let idle = build.idle("Idle");
-        let next = build.selector(&[empty, idle]);
-        let root = build.sequence(&[forced, next]);
-        let data = build.finish(root);
-        assert_eq!(
-            run(&data, &mut brain(&data), &mut TestWorld::default(), 0),
-            ["Idle"]
-        );
-    }
-
     }
 
     impl World for MobWorld {
