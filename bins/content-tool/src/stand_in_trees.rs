@@ -69,9 +69,9 @@ const CLOSE_RANGE: &str = "CloseMeleeRange";
 /// The selector of [`CLOSE_RANGE`].
 const CLOSE_SELECTOR: &str = "CloseAttackSel";
 
-const NAME: &str = "Name";
+pub(crate) const NAME: &str = "Name";
 const ROOT: &str = "Root";
-const CHILDREN: &str = "Children";
+pub(crate) const CHILDREN: &str = "Children";
 const CHILD: &str = "Child";
 const ENTRY_CONDITIONS: &str = "EntryConditions";
 const CONDITIONS: &str = "Conditions";
@@ -262,7 +262,7 @@ fn source(entries: &[(String, Vec<u8>)], path: &'static str) -> Result<Element, 
 }
 
 /// The field `name` of `element`, its base classes included.
-fn field<'a>(element: &'a Element, name: &str) -> Option<&'a Element> {
+pub(crate) fn field<'a>(element: &'a Element, name: &str) -> Option<&'a Element> {
     let crc = lowercase_crc32(name);
     let base = lowercase_crc32(BASE_CLASS);
     element
@@ -276,7 +276,7 @@ fn field<'a>(element: &'a Element, name: &str) -> Option<&'a Element> {
 }
 
 /// The field `name` of `element`, its base classes included, to change.
-fn field_mut<'a>(element: &'a mut Element, name: &str) -> Option<&'a mut Element> {
+pub(crate) fn field_mut<'a>(element: &'a mut Element, name: &str) -> Option<&'a mut Element> {
     let crc = lowercase_crc32(name);
     let base = lowercase_crc32(BASE_CLASS);
     let index = element.children.iter().position(|child| {
@@ -292,14 +292,14 @@ fn field_mut<'a>(element: &'a mut Element, name: &str) -> Option<&'a mut Element
 }
 
 /// The text of a string element.
-fn text(element: &Element) -> Option<&str> {
+pub(crate) fn text(element: &Element) -> Option<&str> {
     (class_of(&element.type_id) == Some(Class::String))
         .then(|| std::str::from_utf8(&element.value).ok())
         .flatten()
 }
 
 /// The `Name` of a node class element; `None` for the base class parts inside one.
-fn node_name(node: &Element) -> Option<&str> {
+pub(crate) fn node_name(node: &Element) -> Option<&str> {
     if node.name_crc == Some(lowercase_crc32(BASE_CLASS)) {
         return None;
     }
@@ -307,7 +307,7 @@ fn node_name(node: &Element) -> Option<&str> {
 }
 
 /// Whether a string element under `element` holds `wanted`.
-fn holds_text(element: &Element, wanted: &str) -> bool {
+pub(crate) fn holds_text(element: &Element, wanted: &str) -> bool {
     text(element) == Some(wanted)
         || element
             .children
@@ -324,7 +324,7 @@ fn find<'a>(element: &'a Element, test: &dyn Fn(&Element) -> bool) -> Option<&'a
 }
 
 /// Calls `visit` on `element` and every element under it, parents first.
-fn for_each_mut(element: &mut Element, visit: &mut dyn FnMut(&mut Element)) {
+pub(crate) fn for_each_mut(element: &mut Element, visit: &mut dyn FnMut(&mut Element)) {
     visit(element);
     for child in &mut element.children {
         for_each_mut(child, visit);
@@ -1698,7 +1698,7 @@ mod unit_tests {
 }
 
 #[cfg(all(test, feature = "local-data"))]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use nw_ai::decode::server_pak_entries;
@@ -1707,7 +1707,7 @@ mod tests {
     use super::*;
     use crate::ai_data::DEFAULT_SERVER_PAK;
 
-    fn entries() -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn entries() -> Vec<(String, Vec<u8>)> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         server_pak_entries(&repo.join(DEFAULT_SERVER_PAK), &KrakenDecompressor).expect("Server.pak")
     }

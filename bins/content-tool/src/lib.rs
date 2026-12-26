@@ -40,6 +40,7 @@ pub mod interaction_animations;
 pub mod invasion_forts;
 pub mod item_icons;
 pub mod judge;
+pub mod later_tree_changes;
 pub mod leaderboards;
 pub mod level_doors;
 pub mod loot_locks;

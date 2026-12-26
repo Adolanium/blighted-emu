@@ -4185,6 +4185,10 @@
             {
               "check": "A mob's move finds its animation in every spelling of its name (2026-12-26, tests, not played). The skeletons' two-hand whirlwind is spelled in two ways in the game's files, so they almost never did it. In play against the recorded fights it now comes about as often as on retail.",
               "proof": "tests"
+            },
+            {
+              "check": "Mobs no longer play eight attacks that the live game took out of their fights after the server files we read (2026-12-26, tests): the second close and the third far sword swing of the damned swordsmen and the beach sailors, the flurry of the greatsword skeletons, and the mist spell of the swamp dryad shamans. In the replays of the recorded retail fights 9 of 283 kinds of mobs came nearer to retail, 3 went a little farther and 271 stayed the same.",
+              "proof": "tests"
             }
           ]
         },

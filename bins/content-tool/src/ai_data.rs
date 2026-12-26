@@ -65,6 +65,7 @@ use crate::creature_animations::{
     WeaponLook, ammo_item, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
+use crate::later_tree_changes::{LaterChangeError, remove_moves};
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
 use crate::player_attacks::{
@@ -274,6 +275,9 @@ pub enum AiDataError {
     /// A stand-in tree cannot be built.
     #[error(transparent)]
     StandIn(#[from] StandInError),
+    /// A later change of a tree does not fit.
+    #[error(transparent)]
+    LaterChange(#[from] LaterChangeError),
     /// The collision filter file is not in the paks, or cannot be read.
     #[error("{COLLISION_FILTERS_ENTRY}: {0}")]
     CollisionFilters(String),
@@ -1642,8 +1646,9 @@ pub fn build_ai_data(
     let mut report = AiDataReport::default();
     let mut decoder = TreeDecoder::default();
     {
-        let entries =
+        let mut entries =
             server_pak_entries(server_pak, &KrakenDecompressor).map_err(AiDataError::from)?;
+        remove_moves(&mut entries).map_err(AiDataError::from)?;
         decode_entries(&mut decoder, &entries).map_err(AiDataError::from)?;
         for (path, root) in stand_in_trees(&entries).map_err(AiDataError::from)? {
             decoder
