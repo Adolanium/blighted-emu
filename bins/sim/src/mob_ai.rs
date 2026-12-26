@@ -40,6 +40,7 @@
 mod action_targets;
 mod aimed_shot;
 mod called_beetle;
+mod walk_start;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -80,6 +81,7 @@ use serde::Deserialize;
 use self::action_targets::{ActedOn, Aim, NodePick, picking_node};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
 use crate::mobs::{
+use self::walk_start::{WalkStart, WalkStep};
     DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, MobReach, body_centre, to_world,
 };
 use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
@@ -739,6 +741,16 @@ impl MobAi {
             .find(|(name, _)| grid.alias(*name) == Some(alias))
             .map(|(_, action)| *action)
     }
+    /// The action that task `task` plays for a mob of archetype `archetype`, and its index.
+    fn action_of_task(&self, archetype: u32, task: NameId) -> Option<(u32, &CageAction)> {
+        let grid = self
+            .data()
+            .grids
+            .get(self.arch(archetype)?.grid? as usize)?;
+        let action = grid.action(task)?;
+        Some((action, self.cage_action(action)?))
+    }
+
 
     /// The CAGE action `action`.
     pub fn cage_action(&self, action: u32) -> Option<&CageAction> {
@@ -1249,6 +1261,8 @@ fn ahead(from: Position, yaw: f32, distance: f32) -> Position {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Motion {
     slot: Slot,
+    /// The turn and start moves that come before it.
+    start: Option<WalkStart>,
     kind: MotionKind,
     steering: Steering,
     /// A move to the point of its route: a navigation whose select position starts at the
@@ -1327,6 +1341,8 @@ impl Around {
 /// The CAGE action a mob plays, as its replicated animation shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shown {
+    /// How far a facing action turns the mob, radians; `None` for any other.
+    pub turn_rad: Option<f32>,
     /// The CAGE action (index in the data's `cage_actions`).
     pub action: u32,
     /// When it started (sim ms).
@@ -1999,7 +2015,13 @@ impl MindState {
     }
 
     fn stop_moving(&mut self) {
-        self.motion = None;
+        let motion = self.motion.take();
+        if motion.is_some_and(|motion| motion.start.is_some_and(|start| start.plays())) {
+            self.turn = None;
+            self.root = None;
+        }
+        // A move's action ends with the move.
+        self.open_swing = self.open_swing.filter(|swing| !swing.moving);
         self.speed_mps = 0.0;
         self.stall = None;
     }
@@ -2339,7 +2361,8 @@ impl MindState {
         now_ms: u64,
         rooted: bool,
     ) {
-        if self.motion.is_some() {
+        // The start of a walk moves by its root ([`walk_start`]).
+        if self.motion.is_some_and(|motion| motion.start.is_none()) {
             // The steps that the move takes pass by the root.
             if let Some(run) = self.root.as_mut() {
                 run.step(now_ms, self.yaw);
@@ -2831,12 +2854,7 @@ impl MindState {
     /// The task `task` of `slot` starts playing: the root motion of the action before it ends.
     fn show(&mut self, ai: &MobAi, slot: Slot, task: NameId, now_ms: u64) {
         self.root = None;
-        let data = ai.data();
-        let Some(action) = ai
-            .arch(self.archetype)
-            .and_then(|arch| data.grids.get(arch.grid? as usize))
-            .and_then(|grid| grid.action(task))
-        else {
+        let Some((action, _)) = ai.action_of_task(self.archetype, task) else {
             return;
         };
         self.serial = self.serial.wrapping_add(1);
@@ -2856,6 +2874,7 @@ impl MindState {
         reason = "the fields of a PlayTask command"
     )]
     fn play(
+            turn_rad: None,
         &mut self,
         ai: &MobAi,
         tags: &[NameId],
@@ -2875,6 +2894,7 @@ impl MindState {
             // Inferred: the animation turns the body over the action (retail `Combat_Turn` 1632
             // and 1683 ms for 77 to 107 degrees, trace finding a).
             self.turn = done_at_ms.map(|end| (now_ms, end, self.yaw));
+        turn_rad: f32,
         }
         self.open_windows(ai, tags, cage, now_ms, done_at_ms, false);
         // The body entry it plays, as its windows ([`Self::open_windows`]).
@@ -2887,6 +2907,9 @@ impl MindState {
         });
     }
 
+            if let Some(shown) = &mut self.shown {
+                shown.turn_rad = Some(turn_rad);
+            }
     /// The damage windows, ranged clips and homing clips of `cage`, which starts at `now_ms`
     /// and ends at `ends_ms` (`None`: Unknown), for a mob with the tags `tags`. An action that a
     /// move plays (`moving`, a `NavigationAction`: the boar's `Attack_Charge`) keeps a damage
@@ -3117,13 +3140,7 @@ impl MindState {
                 .shown
                 .and_then(|shown| ai.cage_action(shown.action))
                 .and_then(|action| action.facing);
-            let toward = match (facing, target_at) {
-                (Some(FacingMode::AngleToTarget), Some(target_at)) => {
-                    Some(yaw_toward(*at, target_at))
-                }
-                _ => self.motion_goal().map(|goal| yaw_toward(*at, goal)),
-            };
-            if let Some(toward) = toward {
+            if let Some(toward) = self.faces(facing, *at, target_at) {
                 // A share of a turn of a second or two.
                 #[allow(clippy::cast_precision_loss, reason = "a turn of a second or two")]
                 let share = (now_ms.saturating_sub(start_ms) as f32
@@ -3144,6 +3161,36 @@ impl MindState {
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         let flight = self.flight_goal(ai, *at, target_at);
         // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
+        self.pick_goal(ai, &mut motion.kind, *at, target_at, around.ground);
+        let flight = self.flight_goal(ai, *at, target_at);
+        let goal = match motion.kind {
+            MotionKind::To(goal) => Some(goal),
+            MotionKind::Follow { goal, .. } => {
+                goal.filter(|_| target_at.is_some()).map(|(point, _)| point)
+            }
+            MotionKind::Flight { goal, .. } => goal.filter(|_| target_at.is_some()),
+            MotionKind::Strafe { .. } => None,
+            MotionKind::Away => flight,
+        };
+        if let Some(goal) = goal {
+            let tags = brain.tags();
+            let step =
+                self.step_walk_start(ai, tags, &mut motion, *at, goal, target_at, now_ms, dt_s);
+            match step {
+                WalkStep::Starts => {
+                    self.motion = Some(motion);
+                    return;
+                }
+                WalkStep::Arrived => {
+                    if let Some(route) = self.route.as_mut().filter(|_| motion.to_waypoint) {
+                        route.reached = Some(*at);
+                    }
+                    self.end_motion(brain, motion.slot, MotionOutcome::Arrived);
+                    return;
+                }
+                WalkStep::Walks => {}
+            }
+        }
         let mut short_of_point = false;
         let outcome = match &mut motion.kind {
             MotionKind::To(goal) => {
@@ -3319,6 +3366,50 @@ impl MindState {
                     step_x = mover.position.x,
                     step_y = mover.position.y,
                     "mob move failed: no floor ahead"
+    /// The motion of node `slot` ends with `outcome`; the tree learns of it at once.
+    fn end_motion(&mut self, brain: &mut Brain, slot: Slot, outcome: MotionOutcome) {
+        brain.report_motion(slot, outcome);
+        self.stop_moving();
+        self.next_tick_ms = 0;
+    }
+
+    /// Picks the point that `kind`, a move of the mob at `at`, goes to around its target at
+    /// `target_at`: a move to the target again when the target has moved on, a flight once.
+    fn pick_goal(
+        &mut self,
+        ai: &MobAi,
+        kind: &mut MotionKind,
+        at: Position,
+        target_at: Option<Position>,
+        ground: &(dyn Ground + Sync),
+    ) {
+        let Some(target_at) = target_at else {
+            return;
+        };
+        match kind {
+            MotionKind::Follow {
+                goal,
+                repath_m,
+                around,
+            } if goal.is_none_or(|(_, picked_at)| {
+                picked_at.horizontal_distance(target_at) > *repath_m
+            }) =>
+            {
+                let picked = around
+                    .and_then(|around| around.params(ai, self.archetype))
+                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground))
+                    .unwrap_or(target_at);
+                *goal = Some((picked, target_at));
+            }
+            MotionKind::Flight { goal, around } if goal.is_none() => {
+                *goal = around
+                    .params(ai, self.archetype)
+                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground));
+            }
+            _ => {}
+        }
+    }
+
                 );
                 Some(MotionOutcome::Failed)
             }
@@ -3358,10 +3449,7 @@ impl MindState {
                 {
                     route.reached = Some(*at);
                 }
-                brain.report_motion(motion.slot, outcome);
-                self.stop_moving();
-                // The tree learns of it at once.
-                self.next_tick_ms = 0;
+                self.end_motion(brain, motion.slot, outcome);
             }
             None => self.motion = Some(motion),
         }
@@ -3742,6 +3830,7 @@ impl TreeMind {
     /// shows (Observed: retail Blind Seraph cards played `r_Stagger_F`), with its `Stunned`
     /// tag; the tree's plan stops, it holds `AI_Staggered_Tracker`, and its end
     /// ([`STAGGER_EXIT_OFFSET_MS`] before the fragment's) fills the stamina. Whether it started.
+                turn_rad: None,
     fn stagger(
         &mut self,
         ai: &MobAi,
@@ -4616,6 +4705,7 @@ impl TreeMind {
                 min_speed_mps: config.min_speed * speed_scale,
                 acceleration_mps2: config.linear_acceleration * scale,
                 deceleration_mps2: config.linear_deceleration * scale,
+                    turn_rad,
                 turn_rate_deg_s: config.turn_rate_deg,
                 arrival_m: own_arrival_m.unwrap_or(config.arrival_threshold),
             };
@@ -4658,7 +4748,7 @@ impl TreeMind {
                     let tags = self.brain.tags();
                     self.state.start_aim(ai.data(), slot, node);
                     self.state
-                        .play(ai, tags, slot, task, action, done_at_ms, now_ms);
+                        .play(ai, tags, slot, task, action, done_at_ms, turn_rad, now_ms);
                     let turn = || self.state.picks.unit();
                     thought
                         .summons
@@ -4764,7 +4854,8 @@ impl TreeMind {
                         kind,
                         steering,
                         to_waypoint,
-                    });
+                        start: None,
+                    };
                     // A point around the target (`PositionType::Target`) follows the mob's own.
                     if around_target {
                         self.state.aim = None;
@@ -4772,14 +4863,12 @@ impl TreeMind {
                         self.state.start_aim(ai.data(), slot, node);
                     }
                     self.log_decision(ai, others.entity, at, node, task);
-                    self.state.show(ai, slot, task, now_ms);
-                    let moved = self
-                        .state
-                        .shown
-                        .and_then(|shown| ai.cage_action(shown.action));
-                    if let Some(cage) = moved {
-                        self.state
-                            .open_windows(ai, self.brain.tags(), cage, now_ms, None, true);
+                    let tags = self.brain.tags();
+                    self.state.turn = None;
+                    motion.start =
+                        WalkStart::of(ai, self.state.archetype, tags, node, config, task);
+                    if motion.start.is_none() {
+                        self.state.show_walk(ai, tags, &motion, task, now_ms);
                     }
                 }
                 Command::Strafe {
@@ -4813,6 +4902,7 @@ impl TreeMind {
                             number(&strafe.lateral_frequency_min, LATERAL_MIN_FIELD)
                                 .zip(number(&strafe.lateral_frequency_max, LATERAL_MAX_FIELD)),
                             number(&strafe.facing_convergence_rate, FACING_CONVERGENCE_FIELD),
+                        start: None,
                         )
                     };
                     // Seconds of the node.
@@ -5094,34 +5184,6 @@ fn param_of(window: &ProcWindow, name: Option<NameId>) -> Option<NameId> {
         .iter()
         .find(|(known, _)| *known == name)
         .map(|(_, value)| *value)
-}
-
-/// The reach `reach` of a damage window for a model `scale` times its slice's size
-/// ([`TreeMind::set_scale`]).
-fn scaled(reach: MobReach, scale: f32) -> MobReach {
-    MobReach {
-        reach_m: reach.reach_m * scale,
-        ..reach
-    }
-}
-
-/// How the swing of a damage window reaches (Inferred: the joint the shape hangs on is Unknown
-/// without the creature's skeleton): the shape reaches its radius plus its length (twice the
-/// capsule's half height) in front of the body. The body itself moves in by the entry's
-/// `Homing` clips ([`mob_homing`]), so the swing does not lunge at the hit; it faces a target
-/// within the clip's `MaxAngle` (Observed: the boar's gore homing angle 180). Without a homing
-/// clip it faces where it aimed.
-fn window_reach(ai: &MobAi, window: &ProcWindow, homing: Option<&HomingClip>) -> MobReach {
-    let number = |name: Option<NameId>| {
-        param_of(window, name).and_then(|value| ai.name(value).trim().parse::<f32>().ok())
-    };
-    let radius = number(ai.names.shape_radius).unwrap_or(0.0);
-    let half_height = number(ai.names.shape_half_height).unwrap_or(0.0);
-    MobReach {
-        lunge_max_m: 0.0,
-        lunge_turn_rad: homing.map_or(0.0, |clip| clip.max_angle_rad),
-        reach_m: radius + CAPSULE_ENDS * half_height,
-    }
 }
 
 /// The `m_strafeActionParams` fields of a slice's navigation config that a strafe node leaves
@@ -6687,6 +6749,27 @@ mod tests {
             last_ms = now_ms;
             let end = mind
                 .state
+        let mut end_of_walk = |kind| {
+            mind.state.motion = Some(Motion {
+                slot: 1,
+                kind,
+                steering: STANDING,
+                to_waypoint: false,
+                start: None,
+            });
+            mind.state
+                .clear_of(START, through, Some(player), &[], 0.0, END_MS)
+        };
+        assert_ne!(
+            end_of_walk(MotionKind::To(through)),
+            through,
+            "a walk stops"
+        );
+        let flight = MotionKind::Flight {
+            goal: Some(through),
+            around: Around::Config(0),
+        };
+        assert_eq!(end_of_walk(flight), through, "a flight goes on");
                 .clear_of(START, through, Some(player), &[], 0.0, now_ms);
             let off = (500..1_000).contains(&now_ms);
             assert_eq!(end == through, off, "at {now_ms}");
@@ -6749,27 +6832,6 @@ mod tests {
         let through = Position {
             y: START.y + 5.0,
             ..START
-        let mut end_of_walk = |kind| {
-            mind.state.motion = Some(Motion {
-                slot: 1,
-                kind,
-                steering: STANDING,
-                to_waypoint: false,
-                start: None,
-            });
-            mind.state
-                .clear_of(START, through, Some(player), &[], 0.0, END_MS)
-        };
-        assert_ne!(
-            end_of_walk(MotionKind::To(through)),
-            through,
-            "a walk stops"
-        );
-        let flight = MotionKind::Flight {
-            goal: Some(through),
-            around: Around::Config(0),
-        };
-        assert_eq!(end_of_walk(flight), through, "a flight goes on");
         };
         let near = |position| {
             [Seen {
@@ -7296,6 +7358,7 @@ mod tests {
                     tasks: Vec::new(),
                 }),
                 next: 0,
+                start: None,
                 backwards: false,
                 task_s: 0.0,
                 reached: None,
@@ -7441,19 +7504,6 @@ mod tests {
                 .hears(START, &at(HEARING_M + 1.0), HEARING_SAMPLE_MS)
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn a_bigger_model_reaches_farther_by_its_scale() {
-        const SCALE: f32 = 1.45;
-        const REACH_M: f32 = 2.0;
-        let reach = MobReach {
-            lunge_max_m: 0.0,
-            lunge_turn_rad: 0.0,
-            reach_m: REACH_M,
-        };
-        assert_eq!(scaled(reach, SCALE).reach_m, REACH_M * SCALE);
-        assert_eq!(scaled(reach, PLAIN_SCALE), reach);
     }
 
     #[test]
@@ -7742,14 +7792,11 @@ mod tests {
             ],
         );
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
-        // The boar gore's clips (`npc_boar_anims.adb`): radius 0.4, half height 0.2, homing
-        // radius 5 and angle 180. Its body moves in by the homing, so the hit does not lunge.
-        let reach = window_reach(&ai, &damage, Some(&homing));
-        assert!((reach.reach_m - 0.8).abs() < 1e-6);
-        assert!(reach.lunge_max_m.abs() < f32::EPSILON);
-        assert!((reach.lunge_turn_rad - std::f32::consts::PI).abs() < 1e-6);
-        let still = window_reach(&ai, &damage, None);
-        assert_eq!((still.lunge_max_m, still.lunge_turn_rad), (0.0, 0.0));
+        for (entry, path) in [(0, &first), (1, &second)] {
+            assert_eq!(shape_of_clip(&ai, &weapon[0], &weapon, entry), Some(path));
+            assert_eq!(shape_of_clip(&ai, &body, &weapon, entry), Some(path));
+        }
+        assert_eq!(shape_of_clip(&ai, &body, &[], 0), None);
     }
 
     /// The test attack's homing clip draws the mob in to 1 m of its target before its damage
