@@ -1302,12 +1302,15 @@ fn build_grid_tree(
         combat_children.push(strafe_node);
         expanded += 1;
     } else if let Some(idle_id) = combat_idle_task {
+        // The tree waits for it, as each idle of a retail tree is waited for (Observed: of 3,148
+        // moves in the trees only the `Alert` of small animals is not). Without the wait it was
+        // done at once, so the mob started its idle again in each tick.
         let idle_name = decoder.intern("CombatIdle");
         let idle_node = decoder.intern_node(Node {
             name: idle_name,
             utility: 0.0,
             interruptable: true,
-            kind: NodeKind::Cage(Box::new(cage_params(idle_id, false, empty))),
+            kind: NodeKind::Cage(Box::new(cage_params(idle_id, true, empty))),
         })?;
         combat_children.push(idle_node);
         expanded += 1;
@@ -1886,13 +1889,24 @@ mod unit_tests {
             (decoder.intern(TASK_RESET_IDLE), 3),
         ];
         tasks.sort_by_key(|(id, _)| *id);
-        let grids = vec![Grid {
-            path: decoder.intern("spider/spider.grid"),
+        let mut standing: Vec<(NameId, u32)> = tasks
+            .iter()
+            .copied()
+            .filter(|(id, _)| decoder.name(*id) != TASK_STRAFE)
+            .collect();
+        standing.push((decoder.intern(TASK_COMBAT_IDLE), 3));
+        standing.sort_by_key(|(id, _)| *id);
+        let mut grid = |path: &str, tasks| Grid {
+            path: decoder.intern(path),
             animation_database: None,
             tasks,
             actions: Vec::new(),
             aliases: Vec::new(),
-        }];
+        };
+        let grids = vec![
+            grid("spider/spider.grid", tasks),
+            grid("spider/spider_standing.grid", standing),
+        ];
 
         let mut archetypes = vec![
             empty_archetype(
@@ -1916,11 +1930,18 @@ mod unit_tests {
                 Some(0),
                 &["Spider"],
             ),
+            empty_archetype(
+                &mut decoder,
+                "slices/characters/spider_standing.dynamicslice",
+                "sharedassets/ai/behaviortrees/spider/spider_standing_base_overrides.behaviortree",
+                Some(1),
+                &["Spider"],
+            ),
         ];
 
         let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions, &[])
             .expect("fill missing trees");
-        assert_eq!(filled, 2);
+        assert_eq!(filled, 3);
         assert!(
             archetypes[0].trees[0].tree.is_none(),
             "FTUE tutorial tree must stay unbound"
@@ -1935,6 +1956,22 @@ mod unit_tests {
         assert!(
             archetypes[2].trees[0].tree.is_some(),
             "spider receives a grid-built stand-in tree"
+        );
+        let trees = decoder.finish();
+        let idles: Vec<bool> = trees
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Cage(cage) if trees.names[node.name as usize] == "CombatIdle" => {
+                    Some(cage.wait_for_completion)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            idles,
+            [true],
+            "the one that cannot strafe waits for its idle"
         );
     }
 
