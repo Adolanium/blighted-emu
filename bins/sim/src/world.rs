@@ -7046,6 +7046,15 @@ impl Neighbourhood<'_> {
                 };
                 for (key, cooldown) in player.abilities.take_cooldown_changes() {
                     player.list_version += 1;
+                    tracing::debug!(
+                        player = own,
+                        key,
+                        ability = cooldown.ability,
+                        start_us = cooldown.start_us,
+                        end_us = cooldown.end_us,
+                        server_ms = self.server_time,
+                        "cooldown sent"
+                    );
                     let change = CooldownChange {
                         cooldown,
                         version: player.list_version,
