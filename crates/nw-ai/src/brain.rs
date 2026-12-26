@@ -14,7 +14,8 @@
 //! highest of its own and its planned children's.
 //!
 //! Re-planning (Inferred from the retail capture `newchar-retail-2026-09-18`): the plan is made
-//! again every tick; when it differs from the executing plan and every executing node is
+//! again every tick (the gates of the nodes that execute by their continuation conditions, not
+//! their entry); when it differs from the executing plan and every executing node is
 //! `Interruptable`, the executing plan is cancelled and the new one starts. The plans differ when
 //! a selector that executes would take another child; the choice of a selector that does not
 //! execute yet is no difference (retail `12-5_survivors`: an idle sailor's `Move` is followed by
@@ -42,7 +43,7 @@ use crate::keys::{
     STATUS_CATEGORY_PREFIX, STATUS_EFFECT_PREFIX,
 };
 use crate::node::{
-    EntityQueryParams, FactOp, NodeId, NodeKind, PositionType, SelectPositionParams,
+    EntityQueryParams, FactOp, Gates, NodeId, NodeKind, PositionType, SelectPositionParams,
     SelectionMethod,
 };
 use crate::rng::Rng48;
@@ -507,6 +508,10 @@ pub struct Brain {
     motion: Option<(Slot, MotionOutcome)>,
     /// Cooldown times that replace the tree's (seconds): an override of the mob's spawn.
     cooldown_times: Vec<(NameId, f64, f64)>,
+    /// The auto-evaluated facts of the last plan ([`Ctx::watch`]).
+    watched: Vec<Option<Value>>,
+    /// The plan made now reads the entry conditions of running nodes too: a watched fact changed.
+    anew: bool,
 }
 
 /// A mob that cannot get a brain.
@@ -552,6 +557,8 @@ impl Brain {
             entered_tags: Vec::new(),
             motion: None,
             cooldown_times: Vec::new(),
+            watched: Vec::new(),
+            anew: false,
         })
     }
 
@@ -754,6 +761,7 @@ impl Brain {
             + self.delayed_tags.capacity() * size_of::<DelayedTag>()
             + self.entered_tags.capacity() * size_of::<EnteredTag>()
             + self.cooldown_times.capacity() * size_of::<(NameId, f64, f64)>()
+            + self.watched.capacity() * size_of::<Option<Value>>()
     }
 
     /// One AI tick: plan, then execute; commands go to `out`. `true` when a plan that sent a
@@ -786,6 +794,7 @@ impl Brain {
             // example, the boar's Turn still runs).
             let idle = ctx.brain.active.is_empty();
             if idle || ctx.interruptable() {
+                ctx.watch();
                 let mut fresh = Vec::new();
                 let planned = ctx.plan(ROOT_SLOT, root, &mut fresh).is_some();
                 if idle {
@@ -882,6 +891,20 @@ fn board<'a, W: World>(
 impl<'a, W: World> Ctx<'a, '_, W> {
     fn data(&self) -> &'a AiData {
         self.rt.data()
+    }
+
+    /// Reads the facts whose change starts a plan from zero: `Has_Target`, and the slice's own
+    /// (`m_autoEvaluateBlackboardVariables`). Inferred: without it a mob that lost its target
+    /// stays in its fight, whose gate has no continuation. Observed: 2,322 of 3,308 retail mobs
+    /// that got a target started the next action within 0.1 s, so this waits for no
+    /// `m_autoEvaluationFrequency` (1 s; its use is Unknown).
+    fn watch(&mut self) {
+        let board = board(self.rt, self.arch, self.world, &self.brain.facts);
+        let facts = std::iter::once(self.world.engine_value(EngineKey::HasTarget))
+            .chain(self.arch.auto_evaluate.iter().map(|key| board.value(*key)));
+        let watched: Vec<Option<Value>> = facts.collect();
+        self.brain.anew = watched != self.brain.watched;
+        self.brain.watched = watched;
     }
 
     fn holds(&self, group: &ConditionGroup) -> bool {
@@ -1338,7 +1361,8 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// The UtilitySelector pick (Observed, `FUN_1426355b0`): candidates sorted by utility;
     /// `Top1` takes the highest; `WeightedRandom` draws `r` in `[0, 1)` and walks down from the
     /// highest of the top `n`, adding utilities, until the sum passes `r` times their total.
-    /// Equal utilities keep child order (the client's sort order for ties is **Unknown**).
+    /// Equal utilities keep child order, so the last child wins a tie of `Top1`: the client sorts
+    /// up to 32 candidates by insertion (Observed, `FUN_1426322f0`).
     fn draw(&mut self, candidates: &[Candidate], method: SelectionMethod, top_n: u64) -> u16 {
         let mut sorted: Vec<(u16, f32)> = candidates
             .iter()
@@ -1366,8 +1390,54 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         }
     }
 
+    /// Whether the conditions `group` picks from condition decorator `kind` hold; `None` when it
+    /// has none.
+    fn group_holds(&self, kind: &NodeKind, group: fn(&Gates) -> &ConditionGroup) -> Option<bool> {
+        match kind {
+            NodeKind::BlackboardCondition { gates, .. } => {
+                let group = group(gates);
+                (!group.is_empty()).then(|| self.holds(group))
+            }
+            NodeKind::EntityQuery { params, .. } => {
+                let group = group(&params.gates);
+                (!group.is_empty()).then(|| self.holds(group))
+            }
+            NodeKind::DistanceCondition {
+                gates,
+                vertical_offset,
+                vertical_threshold,
+                allow_dynamic_scaling,
+                ..
+            } => {
+                let group = group(gates);
+                (!group.is_empty()).then(|| {
+                    self.distance_holds(
+                        group,
+                        vertical_offset,
+                        vertical_threshold,
+                        *allow_dynamic_scaling,
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a running condition decorator goes on: its continuation conditions hold.
+    fn continues(&self, kind: &NodeKind) -> bool {
+        self.group_holds(kind, |gates| &gates.continuation)
+            .unwrap_or(true)
+    }
+
     /// The plan-time check of a decorator or leaf class at `slot`.
     fn gate_passes(&mut self, slot: Slot, kind: &NodeKind) -> bool {
+        // a condition that runs is planned again by its continuation, not its entry. Observed:
+        // the client's plan check of all three condition nodes (`FUN_14264df10`) reads the entry
+        // group (0x1c0) only when the node is not in the executing plan, else 0x1e8. a plan
+        // from zero has no executing plan ([`Self::watch`])
+        if is_condition(kind) && !self.brain.anew && self.state(slot).is_some() {
+            return self.continues(kind);
+        }
         match kind {
             NodeKind::BlackboardCondition { gates, .. } => self.holds(&gates.entry),
             NodeKind::DistanceCondition {
@@ -1736,7 +1806,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         let data = self.rt.data();
         let node = data.node(id);
         let kind = &node.kind;
-        let recorded = !node.interruptable || has_execution_state(kind) || has_continuation(kind);
+        let recorded = !node.interruptable || has_execution_state(kind) || is_condition(kind);
         let fresh = self.state(slot).is_none();
         if fresh {
             let state = self.enter(id, kind);
@@ -1877,42 +1947,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// the gate cut each throw on the tick after its start, and the mob of archetype 26 started
     /// 213 throws in 25 s and hit with one).
     fn stop_check(&mut self, slot: Slot, kind: &NodeKind, held: bool) -> Option<Status> {
-        let gates = match kind {
-            NodeKind::BlackboardCondition { gates, .. } => Some(gates.as_ref()),
-            NodeKind::EntityQuery { params, .. } => Some(&params.gates),
-            _ => None,
-        };
-        if let Some(gates) = gates {
-            let continues =
-                held || gates.continuation.is_empty() || self.holds(&gates.continuation);
-            let interrupted = !gates.interrupt.is_empty() && self.holds(&gates.interrupt);
-            return (!continues || interrupted).then_some(Status::Failure);
+        if is_condition(kind) {
+            let interrupted = self.group_holds(kind, |gates| &gates.interrupt) == Some(true);
+            let stops = interrupted || !(held || self.continues(kind));
+            return stops.then_some(Status::Failure);
         }
         match kind {
-            NodeKind::DistanceCondition {
-                gates,
-                vertical_offset,
-                vertical_threshold,
-                allow_dynamic_scaling,
-                ..
-            } => {
-                let continues = held
-                    || gates.continuation.is_empty()
-                    || self.distance_holds(
-                        &gates.continuation,
-                        vertical_offset,
-                        vertical_threshold,
-                        *allow_dynamic_scaling,
-                    );
-                let interrupted = !gates.interrupt.is_empty()
-                    && self.distance_holds(
-                        &gates.interrupt,
-                        vertical_offset,
-                        vertical_threshold,
-                        *allow_dynamic_scaling,
-                    );
-                (!continues || interrupted).then_some(Status::Failure)
-            }
             NodeKind::Timer {
                 succeed_on_timeout, ..
             } => match self.state(slot) {
@@ -2430,16 +2470,15 @@ fn has_execution_state(kind: &NodeKind) -> bool {
     )
 }
 
-/// Whether a condition decorator has continuation conditions: it keeps a state while its child
-/// runs, so that they are checked from its second tick on.
-fn has_continuation(kind: &NodeKind) -> bool {
-    match kind {
-        NodeKind::BlackboardCondition { gates, .. } | NodeKind::DistanceCondition { gates, .. } => {
-            !gates.continuation.is_empty()
-        }
-        NodeKind::EntityQuery { params, .. } => !params.gates.continuation.is_empty(),
-        _ => false,
-    }
+/// Whether a decorator is a condition: it keeps a state while its child runs, so that its
+/// continuation conditions are read then and not its entry conditions.
+fn is_condition(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::BlackboardCondition { .. }
+            | NodeKind::DistanceCondition { .. }
+            | NodeKind::EntityQuery { .. }
+    )
 }
 
 /// How a leaf starts.
@@ -3071,6 +3110,59 @@ mod tests {
                 .any(|command| matches!(command, Command::EndTask { .. })),
             "its continuation stops it on the next tick: {out:?}"
         );
+    }
+
+    /// The cats' `FarCombatRangeBehavior`: over 8 m run, then swipe; under 8 m, leap. the run goes on
+    /// under 8 m and ends in the swipe
+    #[test]
+    fn a_running_branch_goes_on_when_its_entry_no_longer_holds() {
+        let mut build = Build::default();
+        let run = build.idle("Run");
+        let swipe = build.gore("Swipe");
+        let run_then_swipe = build.sequence(&[run, swipe]);
+        let far = build.gate(
+            "Target_Dist",
+            CompareOp::GreaterThan,
+            NEAR_M,
+            run_then_swipe,
+        );
+        let leap = build.gore("Leap");
+        let root = build.selector(&[far, leap]);
+        let data = build.finish(root);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::TargetDist, Value::Float(2.0 * NEAR_M));
+        let mut mob = brain(&data);
+        let runtime = Runtime::new(data.clone());
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        assert_eq!(played(&out, &data), ["Run"]);
+        world.set(EngineKey::TargetDist, Value::Float(NEAR_M / 2.0));
+        world.now += TICK_MS;
+        out.clear();
+        mob.tick(&runtime, &world, &mut out);
+        assert!(out.is_empty(), "it runs on: {out:?}");
+    }
+
+    #[test]
+    fn a_mob_that_loses_its_target_leaves_its_fight() {
+        let mut build = Build::default();
+        let fight = build.idle("Combat_Idle");
+        let fight = build.gate("Has_Target", CompareOp::Equal, 1.0, fight);
+        let rest = build.idle("Idle");
+        let root = build.selector(&[fight, rest]);
+        let data = build.finish(root);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::HasTarget, Value::Bool(true));
+        let mut mob = brain(&data);
+        let runtime = Runtime::new(data.clone());
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        assert_eq!(played(&out, &data), ["Combat_Idle"]);
+        world.set(EngineKey::HasTarget, Value::Bool(false));
+        world.now += TICK_MS;
+        out.clear();
+        mob.tick(&runtime, &world, &mut out);
+        assert_eq!(played(&out, &data), ["Idle"]);
     }
 
     /// An attack that cannot be cut plays to its end when the continuation of its gate fails;
