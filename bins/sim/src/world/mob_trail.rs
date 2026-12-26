@@ -396,7 +396,7 @@ mod tests {
         let mut shown_x = |tick: u64| {
             let now_ms = tick * TICK_MS;
             let pulled = tick >= PULL_TICK;
-            if tick % REST_TICKS == 0 {
+            if tick.is_multiple_of(REST_TICKS) {
                 sent_ms = now_ms;
             }
             let place = MobPlace {
