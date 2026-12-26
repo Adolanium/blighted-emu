@@ -852,6 +852,14 @@
             {
               "check": "Coverage and Record next show where retail saw each message type: the recording player's place at each type, once per minute, on the map of the last level message, or, before the first one, on the level whose floors carry the player's path; open-world pins on the world map and instance pins on the instance's floor plan drawn from its collision file, each pin opening the recording in the replay at that time; built once per capture index version and cached (2026-12-20, place lookup and floor tests on made-up ledgers and slabs, a measure of the map rule on the recordings whose level message names their map, and a browser check on the 1,252 real retail recordings).",
               "proof": "tests"
+            },
+            {
+              "check": "The Gear page shows a picture, the perks and the numbers of a weapon or armour piece, marks an item that has no name in the game, asks again before it fills more than a few bag slots, and can take all of an item back (2026-12-26, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The gear up command gives only items that have a name in the game, and rolls their perks as a drop does (2026-12-26, tests, not played). Before, it could pick a mob's weapon, and jewellery came with no perk.",
+              "proof": "tests"
             }
           ]
         },
@@ -2712,6 +2720,10 @@
             {
               "check": "With block bound apart from aim, only the weapon's own key draws a sheathed weapon (2026-12-16, tests with keyboard and controller). A live test found that the aim key alone drew a sheathed sword and shield in an odd pose, and the next block played the wrong animation. The server drew the weapon with no block action, so the hand had no weapon stance. Now a melee weapon draws only by the block key, and a bow or gun only by the aim key. Not played live again yet.",
               "proof": "tests"
+            },
+            {
+              "check": "A block of a mob's ranged attack takes the ranged numbers of the blocking weapon (2026-12-26, tests, not played): a great sword pays 0.7 of the stamina, as 4 of 5 retail blocks show. That a share of the health passes is Inferred from the game data.",
+              "proof": "tests"
             }
           ]
         },
@@ -3216,11 +3228,23 @@
               "proof": "tests"
             },
             {
-              "check": "A bow shot at a mob loses damage from 30 m on, by the game's own numbers (2026-12-25, tests). Of 66 retail shots from more than 32 m this rule fits 33 and full damage fits 5; about half fit neither, and the cause is not known. Shots at players and the splash of the explosive arrow keep all damage.",
+              "check": "A bow shot at a mob loses damage from 30 m on, by the game's own numbers (2026-12-26, tests). The way counts through the air: of 58 far retail shots 42 to 43 fit that, 32 fit the way over the ground, which the server took before. Shots at players and the splash of the explosive arrow keep all damage.",
               "proof": "tests"
             },
             {
               "check": "Penetrating Shot and Evade Shot of the bow take the factor 1.2 of the ammo too (2026-12-25, tests): in a retail capture they hit 1.5 and 0.9 times as hard as a normal shot.",
+              "proof": "tests"
+            },
+            {
+              "check": "The Claw Shot and the draining tether tie only the one target their shot met (2026-12-26, tests, not played), as in 24 retail recordings. Before, the Claw Shot pulled every mob in 100 m.",
+              "proof": "tests"
+            },
+            {
+              "check": "The mortar and the grenade launcher of the blunderbuss hurt by the blast where the shot lands (2026-12-26, tests, not played); a hit whose row has a damage of 0 does 0. Before, the shell did 1 damage and the blast did not come.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's arrow aims at the middle of the player's body and hits the whole body down to the feet (2026-12-26, tests, not played). Before, arrows that came in a few centimetres low missed.",
               "proof": "tests"
             }
           ]
@@ -3339,6 +3363,10 @@
             },
             {
               "check": "Status effect areas work in the tutorial, more expeditions and Outpost Rush too (2026-12-24, tests): the content step reads every level that places some. Before, it read three levels.",
+              "proof": "tests"
+            },
+            {
+              "check": "The effect of the Stifling amulet and shoes is there only while the player is silenced, and the haste of the ice gauntlet's frost only in the frost (2026-12-26, tests, not played), as the player's script says. Before, the server and the script both ran the effect, so its icon blinked.",
               "proof": "tests"
             }
           ]
@@ -3763,6 +3791,10 @@
             {
               "check": "The mobs of an area get the buffs that their own spawner names (2026-12-25, tests): of 4,965 mobs in 249 retail captures the new way is wrong for 18, the old way for 4,616. Other players see only the effects that have a text, an icon or a look, as on the retail cards.",
               "proof": "tests"
+            },
+            {
+              "check": "The mobs of the season 1 and 2 events and of the world bosses stand only while their event runs (2026-12-26, tests, not played). No retail recording near these places shows one. Before, all their waves stood there at all times, and a boss could wipe the place with nobody dead.",
+              "proof": "tests"
             }
           ]
         },
@@ -4089,6 +4121,46 @@
             {
               "check": "2,145 of 2,753 action numbers of the creatures are right (2026-12-25, tests), 783 before, and none got worse. Not known: the other 608.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob's close hit lands where the attack itself is (2026-12-26, tests, not played): the hit shape of the attack's clip follows its bone, weapon or body through the swing, at the size of the mob, and must touch the player's body. Before, the server checked a distance and a wedge in front of the mob. Against 16,101 retail hits the new shapes touch the player within 0.2 m in 79 % of cases; the old wedge held 34 % of the hits of simple swings.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob that swings outside its home circle stays where it stands (2026-12-26, tests, not played). Before, its swing put it back into the circle in one step, up to 30 m.",
+              "proof": "tests"
+            },
+            {
+              "check": "Animals run away again (2026-12-26, tests, not played): a number that the game data marks as not set was read as 0, so a fleeing bison was at its goal at once and stood still.",
+              "proof": "tests"
+            },
+            {
+              "check": "A wolf's last bite of a chain plays to its end (2026-12-26, tests, not played; retail: half of the bites take 1,070 ms). Before, it stopped after 0.2 s, before its hit.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's move ends at the earlier of its two end times, and its tags change by all the cases that the move lists (2026-12-26, tests, not played; retail: of 83 moves whose own end comes first, 73 have that length). Before, only the default case counted: a wolf attacked about twice as often as in retail, and a boss could go past a phase.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob with a turn and a start move plays them before it walks (2026-12-26, tests, not played): it turns when its way is 90 degrees or more behind, then it starts, then it runs. In retail 17,253 of 17,267 such walks have the start move. Before, it slid off at once in its run.",
+              "proof": "tests"
+            },
+            {
+              "check": "The client gets the angle of each turn move of a mob (2026-12-26, tests, not played), as in 1,457 of 1,460 retail turns, so the turn that shows is the turn the mob makes. Before, only the first alert had it.",
+              "proof": "tests"
+            },
+            {
+              "check": "A step list that may leave out steps stops when a step fails while it runs, as in the client (2026-12-26, tests, not played). Before, the mob went on with the next step.",
+              "proof": "tests"
+            },
+            {
+              "check": "A boss goes on after the beam step of its behaviour tree (2026-12-26, tests, not played), as in retail: 25 `Bloodshot_Single` after 24 `Bloodshot_Intro`. Before, the step failed, so the lists of the 32 beam steps ended there. The beam itself still does not show and does not hurt.",
+              "proof": "tests"
+            },
+            {
+              "check": "An animal that flees does not stop at a player's body (2026-12-26, tests, not played). In retail most walks go on, and an elk ran straight through a player. Before, a bison that picked a place behind the player stood against them.",
+              "proof": "tests"
             }
           ]
         },
@@ -4103,6 +4175,10 @@
             {
               "check": "11 assets.",
               "proof": "none"
+            },
+            {
+              "check": "A mob plays only the moves that its own animation grid names (2026-12-26, tests, not played); a move without a name there fails and the mob picks another, as the client does it. Before, such a mob slid over the ground in its idle pose.",
+              "proof": "tests"
             }
           ]
         },
@@ -4302,7 +4378,7 @@
               "proof": "none"
             },
             {
-              "check": "A dead mob comes back by the game's own refresh zones (2026-12-25, tests): the level places about 1,550 zones, each with its own times. A mob in a zone comes back when no player was in the zone for its time (most often 120 s), and at the latest after the zone's full time (most often 300 s). A mob outside all zones takes the time of its own spawner (most often 360 s), and a nest mob the time of its nest. In four zone kinds that no capture shows well the rule of before stays. Of 421 returns in the retail captures the rule gives 316 within 2 s and is too early in 14; the rule of before gives 163 and is too early in 50. Not known: whether the retail server uses the zones in just this way, the times in those four zone kinds, and what other players near a camp did to a return in a capture.",
+              "check": "A dead mob comes back by the game's own refresh zones (2026-12-25, tests): the level places about 1,550 zones, each with its own times. A mob in a zone comes back when no player was in the zone for its time (most often 120 s), and at the latest after the zone's full time (most often 300 s). A mob outside all zones takes the time of its own spawner (most often 360 s), and a nest mob the time of its nest. In four zone kinds that no capture shows well the rule of before stays. Of 421 returns in the retail captures the rule gives 316 within 2 s and is too early in 14; the rule of before gives 163 and is too early in 50. Not known: whether the retail server uses the zones in just this way, the times in those four zone kinds, and what other players near a camp did to a return in a capture. Since 2026-12-26 (tests) the empty time runs from the last player in the zone, not from the death (466 of 780 retail returns fit, 448 before), and a mob belongs to every zone above and below it that ignores height.",
               "proof": "tests"
             },
             {
@@ -5062,6 +5138,10 @@
             {
               "check": "Gemstone dusts and oakflesh balms (`MannequinTag` `Boost`) take effect from a quick slot (2026-12-19, tests only; needs `content-tool player-attacks`): `player.adb` has no `Boost` use entry, so the client plays the default `Use` entry, whose `UsePaperdollItem` starts at 0 s. Before, the content had no use time for `Boost` and the use did nothing.",
               "proof": "tests"
+            },
+            {
+              "check": "A quick slot whose last item was used stays in the list as an empty slot (2026-12-26, tests, not played), as in the retail recordings, so the bar shows it empty and the next stack fills it. Before, the old item stayed on the bar and could not be removed.",
+              "proof": "tests"
             }
           ]
         },
@@ -5277,6 +5357,10 @@
             },
             {
               "check": "One gather plays one animation start, as retail (2026-12-19, tests only): the interaction request keeps the gather running and its animation plays again from the same start, so a large chest's loot no longer stands up and crouches again every 1.9 s, and a pick still swings once a swing. Retail: a large chest held 5.1 s, a vein and a skinning 7.7 s, each one start.",
+              "proof": "tests"
+            },
+            {
+              "check": "Locked chests have their lid (2026-12-26, tests, not played): glyph chests, tombs, tarot chests and buried treasures get the lock that the server must place on them; it opens with its animation, is solid while it is closed, and closes again after its time. Before, such a chest was not there at all. The lock does not yet stop a player who opens the chest without the glyph.",
               "proof": "tests"
             }
           ]
@@ -7507,6 +7591,7 @@
     }
   ],
   "nextSteps": [
+    "**Play check of the mob fight fixes (2026-12-26, not played).** The content tables must be built again first.\n\n- Fight wolves, bison, an alligator and a dryad soldier: hits land when the swing touches you, no jump back, no slide in an idle pose, animals run away.\n- Walk behind a risen, a boar or a swamp fiend: it turns first, then it starts to walk, then it runs.\n- Use the Claw Shot in a group of mobs: only the one it hits is pulled. Use the mortar and the grenade: the blast hurts.\n- Use up the last potion of a quick slot: the slot is empty, and a new stack works.\n- Walk to a glyph chest: the lid is there and solid.",
     "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: press Q for the void blade, do light and heavy attacks, press Q again. The normal gauntlet attacks must come back at once. Do light chains with two other weapons too.\n- Solo dungeons: set `allowed = true` in `[solo_dungeons]`, start the servers and the game again. Go alone into one expedition, one raid and one season trial, and come out again. Then open a raid door, walk away without entering, and see that the raid of one ends.",
     "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
     "**Live check of the mobs that had lost their look (2026-12-24, tests only).** Build the content again, then start the servers. See the Ancient Guardian mage summon its skeletons, an elite undead pirate brute and a named undead shaman at a siren cage, and the briar tangles of the Cutlass Keys raid. Fight a boss: its marker, its helpers and its ice bridges should be as on retail. The new tables are proven by tests only, not by live play.\n\nThe light bots of this version are proven live in the tutorial only. Their other systems (quests, gear, trade, houses, dungeons, player fights, wars) are not proven live.",
@@ -8063,6 +8148,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "lastCommit": "8d42783b"
 }
