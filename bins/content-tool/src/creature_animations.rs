@@ -1337,6 +1337,7 @@ pub fn build_rows(
             reaction_paces,
             grit_windows,
             reactions,
+            falls: reaction_tables.falls_of(files.lists(mannequin)),
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,

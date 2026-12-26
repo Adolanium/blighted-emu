@@ -1762,15 +1762,18 @@ impl SimWorld {
             #[allow(clippy::cast_possible_truncation, reason = "charge points up to 100")]
             player.abilities.charge.gain(points as f32);
         }
+        if matches!(
+            outcome,
+            AttackOutcome::Hit { .. } | AttackOutcome::Killed { .. }
+        ) && let Some(from) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        {
+            let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
+            self.mob_timelines.hurt(target, blow);
+        }
         if matches!(outcome, AttackOutcome::Hit { .. }) {
-            if let Some(from) = self
-                .world
-                .get::<Body>(entity)
-                .map(|body| body.motion.position())
-            {
-                let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
-                self.mob_timelines.hurt(target, blow);
-            }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
                 self.player_hit_effects(

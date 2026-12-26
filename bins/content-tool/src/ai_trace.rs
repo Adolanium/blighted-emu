@@ -1232,6 +1232,7 @@ pub(crate) mod tests {
             fragment_ticks: BTreeMap::new(),
             reaction_paces: BTreeMap::new(),
             reactions: None,
+            falls: Vec::new(),
             grit_windows: BTreeMap::new(),
             collider_radius_mm: None,
             collider_offset_mm: None,

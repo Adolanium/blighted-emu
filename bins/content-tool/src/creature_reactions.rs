@@ -19,6 +19,9 @@ use crate::source::GameSource;
 
 /// The action of a full-body reaction.
 const REACTION_ACTION: &str = "Reaction";
+/// The actions of a death. All start at the death; the first that the grid holds plays (retail:
+/// 1,770 of 1,780 deaths of creatures with the first two played `Death`).
+const DEATH_ACTIONS: [&str; 2] = ["Death", "Death_FB"];
 /// The extension a list writes for its reaction table, and the one the paks hold.
 const TABLE_SUFFIX: &str = ".sbs";
 const TABLE_PAK_SUFFIX: &str = ".actionlist";
@@ -108,10 +111,10 @@ impl CageWorld for ProbeHit<'_> {
     }
 }
 
-/// The full-body reaction of `list`: its action that plays a reaction table's row, and the
-/// table's path in the paks.
-fn reaction_of(list: &ActionList) -> Option<(&Action, String)> {
-    let action = list.action(REACTION_ACTION)?;
+/// The action `name` of `list` when it plays a reaction table's row, and the table's path in the
+/// paks.
+fn table_action<'a>(list: &'a ActionList, name: &str) -> Option<(&'a Action, String)> {
+    let action = list.action(name)?;
     let table = action.state_activities.iter().find_map(|activity| {
         activity
             .default
@@ -251,7 +254,8 @@ pub(crate) struct ReactionTables {
 }
 
 impl ReactionTables {
-    /// The tables that `lists` (by pak path) name; a missing or unreadable one is left out.
+    /// The tables that the reactions and deaths of `lists` (by pak path) name; a missing or
+    /// unreadable one is left out.
     ///
     /// # Errors
     ///
@@ -262,9 +266,15 @@ impl ReactionTables {
     ) -> Result<Self, ToolError> {
         let named: HashMap<&String, String> = lists
             .iter()
-            .filter_map(|(path, list)| Some((path, reaction_of(list)?.1)))
+            .filter_map(|(path, list)| Some((path, table_action(list, REACTION_ACTION)?.1)))
             .collect();
-        let tables = read_entries(source, &named.values().cloned().collect::<HashSet<_>>())?
+        let of_deaths = lists.values().flat_map(|list| {
+            DEATH_ACTIONS
+                .iter()
+                .filter_map(|name| Some(table_action(list, name)?.1))
+        });
+        let paths: HashSet<String> = named.values().cloned().chain(of_deaths).collect();
+        let tables = read_entries(source, &paths)?
             .into_iter()
             .filter_map(|(path, bytes)| {
                 Some((
@@ -302,7 +312,9 @@ impl ReactionTables {
         let (path, (action, table)) = lists
             .into_iter()
             .filter(|(list, _)| list.names(REACTION_ACTION))
-            .find_map(|(list, actions)| Some((list.pak_path(), reaction_of(actions)?)))?;
+            .find_map(|(list, actions)| {
+                Some((list.pak_path(), table_action(actions, REACTION_ACTION)?))
+            })?;
         let rows = self
             .tables
             .get(&table)
@@ -317,6 +329,24 @@ impl ReactionTables {
             push_permille: shares.of_levels(tags, false),
             elite_push_permille: shares.of_levels(tags, true),
         })
+    }
+
+    /// The rows of the table that the death of a creature whose grid has `lists` plays; none for
+    /// a death without a table.
+    pub(crate) fn falls_of<'a>(
+        &self,
+        lists: impl IntoIterator<Item = (&'a GridList, &'a ActionList)>,
+    ) -> Vec<ReactionRow> {
+        let lists: Vec<_> = lists.into_iter().collect();
+        DEATH_ACTIONS
+            .iter()
+            .find_map(|name| {
+                let (_, actions) = lists.iter().find(|(list, _)| list.names(name))?;
+                Some(table_action(actions, name).and_then(|(_, table)| self.tables.get(&table)))
+            })
+            .flatten()
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -442,6 +472,39 @@ mod tests {
             level(&reactions.blocked_fragments, 1).as_deref(),
             Some("r_B1_F")
         );
+    }
+
+    /// `baseai_death.actionlist` and `baseai_deathtableharness.actionlist`: the first death action
+    /// of the grid gives the rows, and one without a table gives none.
+    #[test]
+    fn a_death_gives_the_rows_of_its_table() {
+        let rows = reaction_table(
+            r#"<ActionList><Reactions>
+ <ReactionTableData PowerLevel="3" Reaction="r_Death_R4_F" AlignToDirection="true" AlignOffsetAngle="0"/>
+ <ReactionTableData PowerLevel="*" Reaction="r_Death_B" AlignToDirection="true" AlignOffsetAngle="180"/>
+</Reactions></ActionList>"#,
+        )
+        .expect("table");
+        let deaths = ActionList::parse(
+            r#"<ActionList><Actions>
+ <Action Name="Death" FragmentName="r_Death"><Activities><SetReactionFragment>
+  <Default ReactionTablePath="Characters\Test\TestReactionTableHarness.sbs"/>
+ </SetReactionFragment></Activities></Action>
+ <Action Name="Death_FB" FragmentName="r_Death_F"/>
+</Actions></ActionList>"#,
+        )
+        .expect("list");
+        let tables = ReactionTables {
+            tables: HashMap::from([(TABLE_PATH.to_owned(), rows.clone())]),
+            push_shares: HashMap::new(),
+        };
+        assert_eq!(rows[1].align_offset_deg, Some(180));
+        let [first, second] = DEATH_ACTIONS.map(grid_list);
+        assert_eq!(
+            tables.falls_of([(&second, &deaths), (&first, &deaths)]),
+            rows
+        );
+        assert_eq!(tables.falls_of([(&second, &deaths)]), []);
     }
 
     /// The entries of `thorpe_reaction.actionlist` (0.8 by 0.5, a promoted elite 0.6 by 0.2) and

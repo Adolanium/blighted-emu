@@ -29,8 +29,11 @@ use nw_messages::{
 pub(super) use nw_sim_core::yaw_toward;
 use nw_sim_core::{Position, yaw_gap};
 
+use self::falls::{Dying, Fall, Falls};
 use super::mob_reaction::{KNOCKDOWN_LEVEL, MobHit, ReactionPush};
 use crate::mobs::MoveFragment;
+
+mod falls;
 
 /// The number a fresh mob's spawn card carries: none (retail: all 119 fresh spawn cards of
 /// newchar-retail-2026-09-18 carry number 0, no clock and no scope).
@@ -460,7 +463,10 @@ pub(super) struct Animations {
     /// The swing of a paced mob: its retail attack, else its combat idle (a creature without a
     /// tree and without a retail attack never swings: it stands, `Mind::Still`).
     attack: FragmentEntry,
+    /// The death of a creature without a table of falls.
     death: FragmentEntry,
+    /// The table its death reads.
+    falls: Option<Falls>,
     /// The full-body reactions; `None` when it has none.
     reactions: Option<CreatureReels>,
     /// When its grit is on in each fragment, ms after the fragment starts (from, until), by
@@ -482,7 +488,7 @@ pub(super) struct Animations {
     alert_after_hurt: bool,
     /// Its fighting tags in a boss's second phase (retail Thorpe from 503682: `08 81 13`).
     phase_two_tags: Option<[u8; FRAG_TAGS_LEN]>,
-    /// The last scope tick of its death fragment: the length of the option its entry's tail
+    /// The last scope tick of [`Self::death`]: the length of the option its entry's tail
     /// picks, in whole ticks (`CreatureAnimation::fragment_ticks`). Its dead states carry the
     /// ticks until then; `None` when the length is Unknown (the table has none): they carry
     /// them on.
@@ -631,6 +637,7 @@ impl Animations {
             chase: chase.or(walk).unwrap_or(combat_idle),
             attack: pick(Role::Attack).unwrap_or(combat_idle),
             death,
+            falls: Falls::of(creature),
             reactions,
             grit_windows: creature
                 .fragments()
@@ -694,10 +701,10 @@ impl Role {
             Self::CombatIdle => (&["Combat_Idle"], &["Combat_Idle"]),
             Self::Walk => (&["Move"], &["Move"]),
             Self::Chase => (&["Move_Combat"], &["Move_Combat"]),
-            // A death plays the hit's direction in retail (Inferred); the plain one is ours.
+            // The clip of the action, for a creature without a table of falls.
             Self::Death => (
                 &["r_Death", "r_Death_F", "r_Death_R4_F"],
-                &["Death", "Death_FB"],
+                &["Death", "Death_FB", "Death_KillMinions"],
             ),
             Self::Alert => (&["Alert_Turn", "Alert"], &["Alert_Turn", "Alert"]),
             Self::LookPose => (&[LOOK_POSE], &[LOOK_POSE]),
@@ -1028,6 +1035,8 @@ struct MobTimeline {
     look_pose_start: Option<(u16, u64)>,
     /// Its last fragment change sent an angle to turn: the next one sends 0 (retail).
     facing_gap_sent: bool,
+    /// How it falls, once it died.
+    fall: Option<Fall>,
     /// The tag state of its tree, when it runs one.
     tree_tags: Option<[u8; FRAG_TAGS_LEN]>,
     /// It sent its first state: before it, a card shows it fresh, with no number and no scope.
@@ -1068,6 +1077,7 @@ impl MobTimeline {
             alert_until_ms: now_ms,
             look_pose_start: None,
             facing_gap_sent: false,
+            fall: None,
             tree_tags: None,
             started: false,
             states: 0,
@@ -1124,7 +1134,11 @@ impl MobTimeline {
         facing_gap: Option<f32>,
     ) -> MobAnimation {
         // The timeline only takes fragments the creature has; the idle is the fallback.
-        let entry = animations.entry(self.fragment).unwrap_or(animations.idle);
+        let entry = self
+            .fall_clip()
+            .map(|(clip, _)| clip)
+            .or_else(|| animations.entry(self.fragment))
+            .unwrap_or(animations.idle);
         let look_pose = match (animations.look_pose, self.look_pose_start) {
             (Some((scope_bit, layer)), Some((start_id, _))) => Some(LayerEntry {
                 scope_bit,
@@ -1163,12 +1177,47 @@ impl MobTimeline {
         }
     }
 
+    /// The clip of its fall and its last scope tick, when its creature's table gave one.
+    fn fall_clip(&self) -> Option<(FragmentEntry, Option<u32>)> {
+        self.fall?.clip
+    }
+
+    /// The last scope tick of its death: that of its fall, else [`Animations::death_ticks`].
+    fn death_ticks(&self, animations: &Animations) -> Option<u32> {
+        self.fall_clip()
+            .map_or(animations.death_ticks, |(_, ticks)| ticks)
+    }
+
+    /// It died at `now_ms` in `pose`, of the player hit `hit` or of something else: how it falls.
+    /// The time picks the option of its clip.
+    fn fall_at(
+        &self,
+        now_ms: u64,
+        pose: &MobPose,
+        animations: &Animations,
+        (facing, hit): (Option<f32>, Option<&MobHit>),
+    ) -> Fall {
+        let dying = Dying {
+            at: pose.position,
+            yaw: facing.unwrap_or_default(),
+            tags: self.tree_tags.unwrap_or(animations.calm_tags),
+            hit,
+        };
+        let [tail, ..] = now_ms.to_le_bytes();
+        animations
+            .falls
+            .as_ref()
+            .map_or_else(Fall::default, |falls| {
+                falls.fall(&dying, animations.death.action, tail)
+            })
+    }
+
     /// [`Self::ticks_at`], for a dead mob at most the last tick of its death
-    /// ([`Animations::death_ticks`]).
+    /// ([`Self::death_ticks`]).
     fn shown_ticks(&self, now_ms: u64, animations: Option<&Animations>) -> u32 {
         let end = animations
             .filter(|_| self.fragment == Fragment::Death)
-            .and_then(|animations| animations.death_ticks);
+            .and_then(|animations| self.death_ticks(animations));
         let ticks = self.ticks_at(now_ms);
         end.map_or(ticks, |end| ticks.min(end))
     }
@@ -1352,18 +1401,20 @@ impl MobTimeline {
 
     /// The facing of the next state when the mob turns: toward where it walks, else toward its
     /// target while it fights, at most [`TURN_PER_STATE_RAD`] per state (retail; rotation note,
-    /// section 3). `None` when it does not turn.
+    /// section 3); of a dead mob the facing of its fall. `None` when it does not turn.
     fn turn(&self, pose: &MobPose, moved: bool) -> Option<f32> {
+        let news = |facing: f32| {
+            self.yaw
+                .is_none_or(|now| yaw_gap(now, facing).abs() > TURN_EPSILON_RAD)
+                .then_some(facing)
+        };
         if pose.dead {
-            return None;
+            // Its fall turns it to its killer or away.
+            return news(self.fall?.yaw?);
         }
         if let Some(tree) = pose.tree {
             // A tree turns its mob at its own rates: the state carries its facing.
-            let facing = tree.facing?;
-            return self
-                .yaw
-                .is_none_or(|now| yaw_gap(now, facing).abs() > TURN_EPSILON_RAD)
-                .then_some(facing);
+            return news(tree.facing?);
         }
         let toward = |to: Position| yaw_toward(pose.position, to);
         let wanted = if moved {
@@ -1460,8 +1511,10 @@ impl MobTimeline {
                     self.animation(animations, now_ms, facing_gap),
                 ))
             } else {
-                let playing =
-                    !pose.dead || animations.death_ticks.is_none_or(|end| self.ticks < end);
+                let playing = !pose.dead
+                    || self
+                        .death_ticks(animations)
+                        .is_none_or(|end| self.ticks < end);
                 playing.then_some(StepScope::Ticks {
                     ticks,
                     high_changed,
@@ -1523,8 +1576,9 @@ pub(super) struct MobTrack {
     played: Option<(MoveFragment, u64)>,
     /// When it last started a reaction (server ms).
     reeled_ms: Option<u64>,
-    /// The length of the reaction that started in the last frame, until taken.
-    reaction: Option<u64>,
+    /// The length of the reaction that started in the last frame and the power level of its hit,
+    /// until taken.
+    reaction: Option<(u64, u32)>,
     /// The push of the reaction it plays.
     push: Option<ReactionPush>,
 }
@@ -1572,10 +1626,22 @@ impl MobTrack {
         let facing = faces.or(timeline.yaw);
         if pose.dead {
             self.push = None;
+            let hit = self.hurt.take();
+            if timeline.fall.is_none()
+                && let Some(animations) = animations
+            {
+                let fall = timeline.fall_at(now_ms, pose, animations, (facing, hit.as_ref()));
+                timeline.fall = Some(fall);
+            }
+        } else {
+            timeline.fall = None;
+        }
+        if pose.tree.is_some_and(|tree| tree.stunned) {
+            timeline.reaction = None;
+            timeline.speed_switch = None;
         }
         if let Some(hit) = self.hurt.take()
             && let Some(animations) = animations
-            && !pose.dead
             && let Some(length_ms) = timeline.hurt(
                 now_ms,
                 animations,
@@ -1624,6 +1690,7 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
 
     use nw_content::combat::HitKind;
+    use nw_content::creature_animations::option_of;
 
     use super::super::mob_reaction::{CreatureClass, test_support::light_hit};
     use super::*;
@@ -1703,6 +1770,20 @@ mod tests {
         creature(&FTUE_SAILOR)
     }
 
+    /// The last scope tick of each option of the fall that a sailor plays after no hit.
+    fn sailor_fall_ticks() -> Vec<Option<u32>> {
+        const FALL: &str = "r_Death_F";
+        let table = table();
+        let row = table.get(&FTUE_SAILOR.asset).expect("a row");
+        row.option_ticks(FALL).to_vec()
+    }
+
+    /// The last scope tick of a death at `died_at_ms`, whose time picks the option of the fall.
+    fn last_tick(options: &[Option<u32>], died_at_ms: u64) -> u32 {
+        let [tail, ..] = died_at_ms.to_le_bytes();
+        option_of(options, tail).expect("an option")
+    }
+
     fn legionnaire() -> Animations {
         creature(&FTUE_LEGIONNAIRE)
     }
@@ -1741,6 +1822,7 @@ mod tests {
             reaction_paces: std::collections::BTreeMap::new(),
             grit_windows: std::collections::BTreeMap::new(),
             reactions: None,
+            falls: Vec::new(),
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,
@@ -2590,7 +2672,8 @@ mod tests {
             matches!(dying.scope, Some(StepScope::Ticks { .. })),
             "the death fragment's ticks go on"
         );
-        let death_ms = u64::from(SAILOR_DEATH_TICKS) * MS_PER_SECOND / TICKS_PER_SECOND;
+        let death_ticks = last_tick(&sailor_fall_ticks(), later + TICK_MS);
+        let death_ms = u64::from(death_ticks) * MS_PER_SECOND / TICKS_PER_SECOND;
         let mut scope_at = |now_ms: u64| {
             let step = track.advance(now_ms, &dead, Some(&sailor)).step;
             step.expect("due").scope
@@ -2599,7 +2682,7 @@ mod tests {
         assert!(
             matches!(
                 scope_at(ended),
-                Some(StepScope::Ticks { ticks, .. }) if ticks == SAILOR_DEATH_TICKS
+                Some(StepScope::Ticks { ticks, .. }) if ticks == death_ticks
             ),
             "the last tick"
         );
@@ -2618,9 +2701,11 @@ mod tests {
     /// falls again (live 2026-12-23, wolves).
     #[test]
     fn a_dead_mob_s_last_death_tick_always_goes_out() {
-        const FRAMES: u64 = 200;
+        // 8.25 s and more: its longest fall is 7.1 s
+        const FRAMES: u64 = 250;
         const FRAME_STEPS_MS: [u64; 3] = [33, 34, 50];
         let sailor = sailor();
+        let options = sailor_fall_ticks();
         let dead = MobPose {
             dead: true,
             ..pose(1.0, false)
@@ -2629,16 +2714,18 @@ mod tests {
             for died_ms in 0..DEAD_STATE_MS {
                 let mut track = MobTrack::default();
                 track.advance(START, &pose(1.0, false), Some(&sailor));
+                let died_at_ms = START + SPAWN_MS + died_ms;
                 let sent: Vec<u32> = (0..FRAMES)
                     .filter_map(|frame| {
-                        let now_ms = START + SPAWN_MS + died_ms + frame * frame_ms;
+                        let now_ms = died_at_ms + frame * frame_ms;
                         match track.advance(now_ms, &dead, Some(&sailor)).step?.scope? {
                             StepScope::Ticks { ticks, .. } => Some(ticks),
                             StepScope::Changed(_) => None,
                         }
                     })
                     .collect();
-                assert_eq!(sent.last(), Some(&SAILOR_DEATH_TICKS), "{frame_ms} ms");
+                let last = last_tick(&options, died_at_ms);
+                assert_eq!(sent.last(), Some(&last), "{frame_ms} ms");
                 assert!(sent.is_sorted_by(|one, next| one < next), "once: {sent:?}");
             }
         }

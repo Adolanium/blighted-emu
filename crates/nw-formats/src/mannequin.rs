@@ -285,6 +285,8 @@ const MS_PER_SECOND: f64 = 1_000.0;
 const REACTION_ROW_ELEMENT: &str = "ReactionTableData";
 const POWER_LEVEL_ATTRIBUTE: &str = "PowerLevel";
 const REACTION_ATTRIBUTE: &str = "Reaction";
+const ALIGN_ATTRIBUTE: &str = "AlignToDirection";
+const ALIGN_OFFSET_ATTRIBUTE: &str = "AlignOffsetAngle";
 /// The power level of a row for every hit.
 const ANY_POWER_LEVEL: &str = "*";
 /// How deep named conditions may name others (a named condition that names itself stops there).
@@ -918,6 +920,27 @@ impl TagDefinition {
             state[usize::from(bits.byte)] |= bits.value << bits.shift;
         }
         state
+    }
+
+    /// whether tag `name` (any case) is on in `state`
+    pub fn is_on(&self, state: &[u8; TAG_STATE_LEN], name: &str) -> bool {
+        let Some(bits) = self
+            .tags
+            .iter()
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(_, bits)| *bits)
+        else {
+            return false;
+        };
+        // the bits of its group: those of the greatest value there
+        let greatest = self
+            .tags
+            .values()
+            .filter(|own| (own.byte, own.shift) == (bits.byte, bits.shift))
+            .map(|own| own.value)
+            .fold(bits.value, u8::max);
+        let mask = u8::MAX >> greatest.leading_zeros();
+        (state[usize::from(bits.byte)] >> bits.shift) & mask == bits.value
     }
 }
 
@@ -4530,6 +4553,11 @@ pub struct ReactionRow {
     pub power_level: Option<u32>,
     /// `Reaction`: the fragment it plays (`r_R2_F`).
     pub fragment: String,
+    /// `AlignOffsetAngle`, degrees, of a row with `AlignToDirection`: the body turns until the
+    /// attacker is this far to its left; `None` for a row that does not turn it (Observed,
+    /// `FUN_142ba0170`: it turns by the offset less the angle of the hit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_offset_deg: Option<i32>,
     /// Its tests, all of which must hold (`True` when it has none).
     pub condition: Condition,
 }
@@ -4562,6 +4590,10 @@ pub fn reaction_table(text: &str) -> Result<Vec<ReactionRow>, MannequinError> {
             Some(ReactionRow {
                 power_level,
                 fragment: row.attribute(REACTION_ATTRIBUTE)?.to_owned(),
+                align_offset_deg: row
+                    .attribute(ALIGN_ATTRIBUTE)
+                    .filter(|align| align.eq_ignore_ascii_case(TRUE_VALUE))
+                    .and_then(|_| row.attribute(ALIGN_OFFSET_ATTRIBUTE)?.parse().ok()),
                 condition,
             })
         })
@@ -7239,7 +7271,7 @@ mod tests {
  <ReactionTableData PowerLevel="*" Reaction="r_B0_Break"><And>
   <IfExternalCondition ConditionName="blocked"/>
   <IfExternalCondition ConditionName="last_hit_depleted_stamina"/></And></ReactionTableData>
- <ReactionTableData PowerLevel="0" Reaction="r_R2_F"><IfExternalCondition ConditionName="unknown_fact"/></ReactionTableData>
+ <ReactionTableData PowerLevel="0" Reaction="r_R2_F" AlignToDirection="true" AlignOffsetAngle="-90"><IfExternalCondition ConditionName="unknown_fact"/></ReactionTableData>
 </Reactions><Conditions>
  <And Name="blocked"><IfDamaged RequireDamageWasBlocked="true" RequireDamageDepletedStamina="false"/></And>
  <IfDamaged Name="last_hit_depleted_stamina" RequireDamageDepletedStamina="true"/>
@@ -7268,6 +7300,10 @@ mod tests {
             rows[1].condition,
             Condition::All(vec![Condition::External("unknown_fact".to_owned())]),
             "a name the table does not hold stays a name"
+        );
+        assert_eq!(
+            [rows[0].align_offset_deg, rows[1].align_offset_deg],
+            [None, Some(-90)]
         );
     }
 
