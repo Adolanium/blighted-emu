@@ -52,11 +52,13 @@ use nw_formats::pak::{PakArchive, PakError, find_paks};
 use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
 use nw_world::level_script::{
-    AssetRef, DELAYED_EVENT_TYPE, NETWORK_POSITION_TYPE, asset as level_asset,
+    AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
+    asset as level_asset,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
 
+use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::creature_animations::{ammo_item, read_databases, read_entries, text_of, weapon_item};
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
@@ -134,6 +136,16 @@ const VISION_ANGLE: &str = "m_visionAngle";
 const VISION_DISTANCE: &str = "m_visionDistance";
 const GROUP_AGGRO_DISTANCE: &str = "m_groupAggroDistance";
 const GROUP_AGGRO_CAP: &str = "m_groupAggroShareCap";
+/// The `PerceptionComponentServerFacet` field that names the collision filter of its call for help.
+const CALL_FILTER: &str = "m_targetSelectionSharingFilter";
+/// `CharacterComponent` (the client's class table).
+pub(crate) const CHARACTER_COMPONENT_TYPE: [u8; 16] =
+    0x1540_7caa_4970_4d06_8b5c_612f_ba11_bb45_u128.to_be_bytes();
+/// The components that give a creature a body that a call finds. Observed: each of the 1,261 AI
+/// slices has one or both; on 1,023 pairs of retail captures the first alone gives the same answer.
+const BODY_COMPONENT_TYPES: [[u8; 16]; 2] = [CHARACTER_COMPONENT_TYPE, DETECTABLE_OBJECT_TYPE];
+/// Their field that names the body's collision filter.
+const BODY_FILTER: &str = "m_strFilter";
 const TARGETING_PROFILE: &str = "m_targetingProfile";
 const OVERRIDE_AGGRO_DELAY: &str = "m_overrideAggroDelay";
 const AGGRO_DELAY: &str = "m_aggroDelayOverrideSec";
@@ -265,6 +277,9 @@ pub enum AiDataError {
     /// A stand-in tree cannot be built.
     #[error(transparent)]
     StandIn(#[from] StandInError),
+    /// The collision filter file is not in the paks, or cannot be read.
+    #[error("{COLLISION_FILTERS_ENTRY}: {0}")]
+    CollisionFilters(String),
     /// The creature animation table has a bad asset id.
     #[error("creature animation table: bad asset {0}")]
     Asset(String),
@@ -328,6 +343,10 @@ struct SliceAi {
     combat_vision: Option<Vision>,
     group_aggro_distance: Option<f32>,
     group_aggro_cap: Option<u32>,
+    /// `m_targetSelectionSharingFilter`.
+    call_filter: Option<String>,
+    /// The collision filters of its bodies ([`BODY_COMPONENT_TYPES`]).
+    body_filters: Vec<String>,
     targeting_profile: Option<AiAssetRef>,
     aggro_delay_override_s: Option<f32>,
     nav_configs: Vec<NavConfig>,
@@ -416,6 +435,22 @@ fn text_value(decoder: &TreeDecoder, value: Value) -> Option<String> {
 }
 
 impl SliceAi {
+    /// The collision categories that its call for help reaches ([`Archetype::call_classes`]).
+    fn call_classes(&self, filters: &CollisionFilters) -> BTreeSet<String> {
+        self.call_filter
+            .as_ref()
+            .map(|filter| filters.collides(filter))
+            .unwrap_or_default()
+    }
+
+    /// The collision categories of its bodies ([`Archetype::classes`]).
+    fn classes(&self, filters: &CollisionFilters) -> BTreeSet<String> {
+        self.body_filters
+            .iter()
+            .flat_map(|filter| filters.categories(filter))
+            .collect()
+    }
+
     fn read(root: &Element, decoder: &mut TreeDecoder, path: &str) -> Result<Self, AiDataError> {
         let err = decode_err(path);
         let mut slice = Self::default();
@@ -487,6 +522,12 @@ impl SliceAi {
         }
         slice.group_aggro_distance = float(decoder, root, GROUP_AGGRO_DISTANCE)?;
         slice.group_aggro_cap = float(decoder, root, GROUP_AGGRO_CAP)?.map(|cap| cap as u32);
+        slice.call_filter = first(root, CALL_FILTER).and_then(text_leaf);
+        slice.body_filters = BODY_COMPONENT_TYPES
+            .iter()
+            .flat_map(|type_id| components_of(root, type_id))
+            .filter_map(|component| text_leaf(child(component, BODY_FILTER)?))
+            .collect();
         slice.max_slope_deg = float(decoder, root, MAX_SLOPE)?;
         if let Some(effects) = first(root, INITIAL_STATUS_EFFECTS) {
             // Each entry holds the effect id as its one text value (Observed in the bear slice).
@@ -1521,6 +1562,17 @@ fn slice_root(bytes: &[u8]) -> Result<Element, String> {
     parse_object_stream(&stream).map_err(|error| error.to_string())
 }
 
+/// The collision filters of the paks of `source`.
+fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataError> {
+    let entry = HashSet::from([COLLISION_FILTERS_ENTRY.to_owned()]);
+    let failed = |reason: String| AiDataError::CollisionFilters(reason);
+    let bytes = read_entries(source, &entry)
+        .map_err(|error| failed(error.to_string()))?
+        .remove(COLLISION_FILTERS_ENTRY)
+        .ok_or_else(|| failed("not in the paks".to_owned()))?;
+    Ok(CollisionFilters::of(&slice_root(&bytes).map_err(failed)?))
+}
+
 /// Builds the AI data from `source` (the install at `game_dir`), the Server.pak at
 /// `server_pak` and the creature animation table `creatures`.
 ///
@@ -1591,6 +1643,7 @@ pub fn build_ai_data(
         }
     }
     drop(slice_bytes);
+    let filters = collision_filters(source)?;
     let tables = damage_tables(source, &slices, &mut report)?;
     let grid_paths: HashSet<String> = slices
         .values()
@@ -1780,6 +1833,16 @@ pub fn build_ai_data(
             combat_vision: slice.combat_vision,
             group_aggro_distance: slice.group_aggro_distance,
             group_aggro_cap: slice.group_aggro_cap,
+            call_classes: slice
+                .call_classes(&filters)
+                .iter()
+                .map(|class| decoder.intern(class))
+                .collect(),
+            classes: slice
+                .classes(&filters)
+                .iter()
+                .map(|class| decoder.intern(class))
+                .collect(),
             targeting_profile: slice.targeting_profile.map(|profile| profile.guid),
             aggro_delay_override_s: slice.aggro_delay_override_s,
             nav_configs: slice.nav_configs.clone(),
@@ -3544,6 +3607,79 @@ pub(crate) mod tests {
             value,
             children,
         }
+    }
+
+    /// Cuts of `boar.dynamicslice`, `desert_coyote.dynamicslice` and
+    /// `corrupted_legion_signifer_male.dynamicslice`, with the filters they name of
+    /// `default.collisionfilters` (build 25810808).
+    #[test]
+    fn a_call_reaches_the_classes_of_its_filter() {
+        let filters = CollisionFilters::of(&crate::collision::filter_file(
+            &[
+                "AI",
+                "Character",
+                "Corrupted",
+                "DungeonScripted",
+                "Human",
+                "Predator",
+            ],
+            &[
+                (
+                    "AICharacterCollider",
+                    &[],
+                    &["AI", "Character"],
+                    &["Character"],
+                ),
+                (
+                    "AICharacterCollider_Predator",
+                    &["AICharacterCollider"],
+                    &["Predator"],
+                    &[],
+                ),
+                (
+                    "AICharacterCollider_Corrupted",
+                    &["AICharacterCollider"],
+                    &["Corrupted"],
+                    &[],
+                ),
+                ("AIAggroShareCast", &[], &[], &["AI"]),
+                ("PredatorAggroShareCast", &[], &[], &["Predator"]),
+                ("Empty", &[], &[], &[]),
+            ],
+        ));
+        let mut decoder = TreeDecoder::default();
+        let mut slice = |call: &str, body: &str| {
+            let filter = |name: &str, filter: &str| field_of(name, filter.into(), Vec::new());
+            let perception = field_of(
+                "m_serverFacetPtr",
+                Vec::new(),
+                vec![filter(CALL_FILTER, call)],
+            );
+            let character = Element {
+                type_id: CHARACTER_COMPONENT_TYPE,
+                ..field_of("element", Vec::new(), vec![filter(BODY_FILTER, body)])
+            };
+            let root = field_of("root", Vec::new(), vec![perception, character]);
+            SliceAi::read(&root, &mut decoder, "slice").expect("slice")
+        };
+        let boar = slice("Empty", "AICharacterCollider_Predator");
+        let coyote = slice("PredatorAggroShareCast", "AICharacterCollider_Predator");
+        let signifer = slice("AIAggroShareCast", "AICharacterCollider_Corrupted");
+        let boss = slice("DungeonScripted", "Human");
+        let hears = |caller: &SliceAi, other: &SliceAi| {
+            !caller
+                .call_classes(&filters)
+                .is_disjoint(&other.classes(&filters))
+        };
+        assert!(!hears(&boar, &boar), "a boar calls nobody");
+        assert!(hears(&coyote, &coyote) && hears(&coyote, &boar));
+        assert!(!hears(&coyote, &signifer));
+        assert!(hears(&signifer, &coyote) && hears(&signifer, &signifer));
+        assert!(
+            boss.call_classes(&filters).is_empty(),
+            "a category's own filter collides with nothing"
+        );
+        assert_eq!(boss.classes(&filters), BTreeSet::from(["Human".to_owned()]));
     }
 
     /// A component of type `type_id` whose base class holds its replica index `replica`.

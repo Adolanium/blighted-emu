@@ -2873,9 +2873,9 @@ impl Mobs {
     }
 
     /// The mobs that took a target this tick share it with the mobs of their slice's group aggro
-    /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`: the boar's 20 m and 5;
-    /// Inferred: awake tree mobs without a target within that distance take the same target, up
-    /// to the cap).
+    /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`; Inferred: awake tree mobs
+    /// without a target within that distance take the same target, up to the cap), of the classes
+    /// that its call reaches ([`nw_ai::data::Archetype::calls`]).
     fn share_aggro(&mut self, acquired: &[(u32, u64)], now_ms: u64) {
         if acquired.is_empty() {
             return;
@@ -2906,7 +2906,7 @@ impl Mobs {
             return;
         };
         for &(index, target) in acquired {
-            let Some((at, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
+            let Some((at, caller, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
                 let arch = self.ai.arch(mob.tree()?.archetype())?;
                 Some((
                     mob.position,
@@ -2923,7 +2923,11 @@ impl Mobs {
                 .filter_map(|(other, _)| {
                     let mob = self.live.get(&other).filter(|mob| mob.awake)?;
                     let distance = mob.position.horizontal_distance(at);
-                    (distance <= distance_m).then_some((other, distance))
+                    let hears = || {
+                        let arch = self.ai.arch(mob.tree()?.archetype())?;
+                        Some(caller.calls(arch))
+                    };
+                    (distance <= distance_m && hears() == Some(true)).then_some((other, distance))
                 })
                 .collect();
             // The nearest first.
@@ -4432,6 +4436,81 @@ mod tests {
             mobs.comeback_of(0),
             Comeback::Quiet(test_combat().mob_respawn_ms)
         );
+    }
+
+    /// The first mob sees the player; the second is passive, in its group distance. `change`
+    /// changes the AI data of both. Gives the target of the second.
+    fn target_of_a_called_mob(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Option<u64> {
+        let mut data = crate::mob_ai::test_support::test_ai_data();
+        change(&mut data);
+        let looks = [(
+            lowercase_crc32(TEST_MOB),
+            crate::mob_ai::test_support::TEST_ASSET,
+        )];
+        let combat = crate::combat::CombatSettings {
+            ai: Arc::new(crate::mob_ai::MobAi::new(
+                data,
+                crate::mob_ai::AiRates::default(),
+                looks.into_iter().collect(),
+            )),
+            ..test_combat()
+        };
+        let spawns = vec![
+            spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+            spawn_at(SPAWN_X - TEST_GROUP_AGGRO_M / 2.0, TEST_MOB, TEST_LEVEL),
+        ];
+        let mut mobs = Mobs::new(spawns.into(), &combat);
+        let world = WorldFile {
+            ai_profiles: BTreeMap::from([(
+                "passive".to_owned(),
+                AiProfile {
+                    behaviour: AiBehaviour::Idle,
+                    ..AiProfile::default()
+                },
+            )]),
+            vitals_ai: vec![
+                DesignSpawn::default(),
+                DesignSpawn {
+                    profile: Some("passive".to_owned()),
+                    path: None,
+                },
+            ],
+            ..WorldFile::default()
+        };
+        mobs.set_ai(resolve_ai(&world, mobs.ai()));
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + TEST_SIGHT_M / 2.0);
+        run(&mut mobs, &[player], 0, 3 * TICK_MS);
+        assert_eq!(
+            mobs.target(mob_entity(0)),
+            Some(PLAYER),
+            "it sees the player"
+        );
+        mobs.target(mob_entity(1))
+    }
+
+    #[test]
+    fn a_call_reaches_only_the_classes_of_the_callers_filter() {
+        // Retail captures (10,000 first wakes): a boar's filter `Empty` hits no class, and none of
+        // the 16 idle mobs near a boar that woke joined it; a coyote's `PredatorAggroShareCast`
+        // hits predators only; `AIAggroShareCast` hits each creature.
+        const PREDATOR: &str = "Predator";
+        const CORRUPTED: &str = "Corrupted";
+        assert_eq!(target_of_a_called_mob(|_| ()), Some(PLAYER), "every AI");
+        assert_eq!(
+            target_of_a_called_mob(|data| data.archetypes[0].call_classes.clear()),
+            None,
+            "a boar"
+        );
+        let of_classes = |call: &'static str, own: &'static str| {
+            target_of_a_called_mob(move |data| {
+                let (call, own) = (data.intern(call), data.intern(own));
+                data.archetypes[0].call_classes = vec![call];
+                data.archetypes[0].classes = vec![own];
+            })
+        };
+        assert_eq!(of_classes(PREDATOR, PREDATOR), Some(PLAYER));
+        assert_eq!(of_classes(PREDATOR, CORRUPTED), None);
     }
 
     #[test]
