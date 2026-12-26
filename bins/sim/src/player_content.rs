@@ -60,6 +60,7 @@ use nw_protocol::store_api::StoreTable;
 use nw_sim_core::{EquipLoad, Position};
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::camps::CampSlices;
+use nw_world::child_slices::PlacedGroup;
 use nw_world::claim_plots::PlacedClaimPlot;
 use nw_world::cocoons::Cocoon;
 use nw_world::collision::QuestVolume;
@@ -1242,6 +1243,9 @@ pub struct PlayerContent {
     /// The hit boxes of the open world's damageable structures; empty until the sim loads their
     /// file.
     pub structure_boxes: nw_world::structure_boxes::StructureBoxes,
+    /// The mobs that the creatures of the level keep around them; empty until the sim loads the
+    /// alias spawners.
+    pub mob_groups: Vec<PlacedGroup>,
     /// The catacombs tiles, for the tile entities of a run; empty until the sim loads the
     /// catacombs tile file.
     pub catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles,
@@ -2240,6 +2244,7 @@ impl PlayerContent {
             buff_buckets: BuffBuckets::from_tables(tables),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
+            mob_groups: Vec::new(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
             catacomb_solids: nw_world::catacomb_tiles::CatacombSolids::default(),
             claim_plots: Vec::new(),

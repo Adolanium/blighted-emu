@@ -20,16 +20,30 @@
 //! the spawner's own place ([`MobGroup`]). Observed (data): the 12 rat nests of the open world
 //! (`totem_rat_nest*`) keep 3 rats at 3 locations. Observed (retail captures): 3 rats at once,
 //! each time at the same points.
+//!
+//! A creature slice may keep such a group around its creature ([`Companions`]): its area spawner
+//! places a point spawner slice at each location. Observed (data): one creature slice of the open
+//! world spawners does, `ancientguardian_mage_named_09fl06`, with 3 panthers; the level lists one
+//! panther at each of its 5 places. Observed (retail captures): 3 panthers lay around each of the 4
+//! mages that were passed, at the turned offsets times the mage's `CharacterScale` (12 places). The
+//! spawners say whether the group goes with its creature ([`Companions::go_with_creature`]).
 
 use std::collections::{HashMap, HashSet};
 
-use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::objectstream::{Element, lowercase_crc32};
+use serde::{Deserialize, Serialize};
 
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
-use crate::level_script::{AssetRef, DYNAMIC_SLICE_SUFFIX, SliceScript, SpawnerKind, Transform};
-use crate::records::{Capital, ChildSlice, Position, SpawnAi, VitalsSpawn, WorldFile};
+use crate::level_script::{
+    AssetRef, DYNAMIC_SLICE_SUFFIX, ScriptEntity, SliceScript, SpawnerKind, Transform,
+};
+use crate::records::{
+    Capital, ChildSlice, PatrolPath, Position, SpawnAi, SpawnerRespawn, VitalsSpawn, WorldFile,
+};
+use crate::refresh_zones::set_refresh_zones;
 use crate::slice_data::MAX_SPAWN_DEPTH;
-use crate::spawner_mobs::SpawnerMob;
+use crate::spawner_mobs::{SpawnerMob, spawner_mobs};
+use crate::spawner_slices::SpawnerSlice;
 
 /// The folder of the flat copies.
 const FLAT_COPY_FOLDER: &str = "coatgen/";
@@ -38,6 +52,8 @@ const COPY_SUFFIX_SEPARATOR: char = '_';
 /// The hex digits of a flat copy's GUID suffix: a GUID's 32, less the leading zeros left out
 /// (Observed: 29 to 32).
 const HEX_SUFFIX_DIGITS: std::ops::RangeInclusive<usize> = 29..=32;
+/// The id of the path of a group's mob: this prefix, then the numbers of the group and the mob.
+const GROUP_PATH_PREFIX: &str = "group:";
 /// The scale of a capital without one.
 const UNIT_SCALE: f32 = 1.0;
 
@@ -120,10 +136,42 @@ pub struct MobGroup {
     pub at: Transform,
     /// Its locations in the slice.
     pub places: Vec<Transform>,
+    /// The point spawner that places the mob at each of `places`, its path in the slice; empty
+    /// when the group's own spawner places its mobs.
+    pub members: Vec<MemberSpawner>,
+}
+
+/// The point spawner of one mob of a group: the mob takes these in place of what the level lists at
+/// the group's spawner.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemberSpawner {
+    /// Its respawn times.
+    pub respawn: Option<SpawnerRespawn>,
+    /// The path of its waypoints.
+    pub path: Option<PatrolPath>,
+}
+
+impl MemberSpawner {
+    /// This spawner with its path, which is in the frame of `placed`, one frame out.
+    fn placed_at(&self, placed: &Transform) -> Self {
+        let out = |point: &Position| {
+            position_of(&placed.then(&Transform {
+                translation: point.map(f64::from),
+                ..Transform::default()
+            }))
+        };
+        Self {
+            respawn: self.respawn.clone(),
+            path: self.path.as_ref().map(|path| PatrolPath {
+                points: path.points.iter().map(out).collect(),
+                ..path.clone()
+            }),
+        }
+    }
 }
 
 /// A [`MobGroup`] of a slice placed in the level.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacedGroup {
     /// Its vitals row.
     pub row: u32,
@@ -131,8 +179,80 @@ pub struct PlacedGroup {
     pub at: Position,
     /// The world places of its mobs.
     pub places: Vec<Position>,
+    /// The point spawner of each of its mobs ([`MobGroup::members`]), its path in the world.
+    pub members: Vec<MemberSpawner>,
     /// The slice that holds its spawner.
     pub slice: AssetRef,
+    /// The vitals row of the creature at `at` that it goes and comes back with
+    /// ([`Companions::go_with_creature`]); `None` for a group on its own (a rat nest) and in a file
+    /// written before this was read.
+    #[serde(default)]
+    pub goes_with: Option<u32>,
+}
+
+/// A group that goes with its creature, by the indexes of a list of spawns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatureGroup {
+    /// The creature's spawn; `None` when the list does not hold it.
+    pub creature: Option<u32>,
+    /// The spawns of the group's mobs.
+    pub members: Vec<u32>,
+}
+
+/// The indexes of the spawns of `spawns` of vitals row `row` on `place`.
+fn spawns_on(spawns: &[VitalsSpawn], row: u32, place: Position) -> impl Iterator<Item = u32> + '_ {
+    (0_u32..)
+        .zip(spawns)
+        .filter(move |(_, spawn)| spawn.vitals_id == row && on_place(&spawn.position, &place))
+        .map(|(index, _)| index)
+}
+
+impl PlacedGroup {
+    /// This group and its creature in `spawns`; `None` for a group that does not go with one.
+    pub fn with_creature(&self, spawns: &[VitalsSpawn]) -> Option<CreatureGroup> {
+        let creature_row = self.goes_with?;
+        Some(CreatureGroup {
+            creature: spawns_on(spawns, creature_row, self.at).next(),
+            members: self
+                .places
+                .iter()
+                .flat_map(|place| spawns_on(spawns, self.row, *place))
+                .collect(),
+        })
+    }
+}
+
+impl MobGroup {
+    /// This group of slice `slice` placed at `placed`, on its own.
+    pub fn placed_at(&self, placed: &Transform, slice: AssetRef) -> PlacedGroup {
+        PlacedGroup {
+            row: self.row,
+            at: position_of(&placed.then(&self.at)),
+            places: self
+                .places
+                .iter()
+                .map(|place| position_of(&placed.then(place)))
+                .collect(),
+            members: self
+                .members
+                .iter()
+                .map(|member| member.placed_at(placed))
+                .collect(),
+            slice,
+            goes_with: None,
+        }
+    }
+}
+
+/// The locations of the spawner of `entity`, when it is an area spawner with two or more and a
+/// live count that fills them.
+fn filled_locations(entity: &ScriptEntity) -> Option<&[u64]> {
+    let locations = &entity.spawner.as_ref()?.locations;
+    let rules = entity
+        .rules
+        .filter(|rules| rules.kind == SpawnerKind::Area)?;
+    let live = usize::try_from(rules.live_count).ok()?;
+    (locations.len() > 1 && live >= locations.len()).then_some(locations.as_slice())
 }
 
 /// The mob groups of `script`: its area spawners with a vitals row, two locations or more and a
@@ -142,12 +262,7 @@ pub fn mob_groups(script: &SliceScript) -> Vec<MobGroup> {
         .entities
         .iter()
         .filter_map(|entity| {
-            let locations = &entity.spawner.as_ref()?.locations;
-            let rules = entity
-                .rules
-                .filter(|rules| rules.kind == SpawnerKind::Area)?;
-            let live = usize::try_from(rules.live_count).ok()?;
-            (locations.len() > 1 && live >= locations.len()).then_some(())?;
+            let locations = filled_locations(entity)?;
             Some(MobGroup {
                 row: lowercase_crc32(&entity.variant.as_ref()?.vitals_id),
                 at: script.placement_of(entity.id),
@@ -155,15 +270,125 @@ pub fn mob_groups(script: &SliceScript) -> Vec<MobGroup> {
                     .iter()
                     .map(|id| script.placement_of(*id))
                     .collect(),
+                members: Vec::new(),
             })
         })
         .collect()
 }
 
+/// An area spawner of a creature slice that keeps a point spawner slice at each of its locations
+/// from the moment the creature stands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Companions {
+    /// The spawner's place in the creature slice.
+    at: Transform,
+    /// Its locations in the creature slice.
+    places: Vec<Transform>,
+    /// The slice it places (`m_sliceAsset`).
+    pub slice: AssetRef,
+    /// What it placed goes when its own entity, the creature, goes.
+    ends_its_spawns: bool,
+}
+
+impl Companions {
+    /// The companion spawners of creature slice `script`: its area spawners without a vitals row
+    /// that fill two locations or more with a slice, active at load (`IsRuntimeActive`) and
+    /// spawning at once (`m_spawnOnEnable`). The other creature slices of the open world spawners
+    /// with such a spawner (`bear_elemental`, `wolf_alpha`) name no slice (build 25810808).
+    pub fn of(script: &SliceScript) -> Vec<Self> {
+        script
+            .entities
+            .iter()
+            .filter(|entity| entity.variant.is_none() && !entity.inactive_at_load)
+            .filter(|entity| entity.rules.is_some_and(|rules| rules.spawn_on_enable))
+            .filter_map(|entity| {
+                let spawner = entity.spawner.as_ref()?;
+                Some(Self {
+                    at: script.placement_of(entity.id),
+                    places: filled_locations(entity)?
+                        .iter()
+                        .map(|id| script.placement_of(*id))
+                        .collect(),
+                    slice: spawner.slice.clone()?,
+                    ends_its_spawns: spawner.destroys_spawns_on_destroyed,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether these companions, each the mob of `spawner`, go when the creature's body goes: both
+    /// spawners in the chain have [`crate::level_script::Spawner::destroys_spawns_on_destroyed`].
+    /// Observed (a retail capture): the body of a mage and the three point spawners around her
+    /// went in one tick, 10.06 s after her death. Inferred from the point spawner's own field: a
+    /// panther that lives then goes too.
+    pub const fn go_with_creature(&self, spawner: &NestedSpawner) -> bool {
+        self.ends_its_spawns && spawner.ends_its_spawns
+    }
+
+    /// The group of these companions, each the mob of `spawner`, which the slice they name holds.
+    pub fn group(&self, spawner: &NestedSpawner) -> MobGroup {
+        MobGroup {
+            row: spawner.row,
+            at: self.at,
+            places: self
+                .places
+                .iter()
+                .map(|place| place.then(&spawner.at))
+                .collect(),
+            members: self
+                .places
+                .iter()
+                .map(|place| spawner.member.placed_at(place))
+                .collect(),
+        }
+    }
+}
+
+/// The one point spawner of a slice, with the mob it names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NestedSpawner {
+    /// The vitals row of its mob.
+    row: u32,
+    /// Its place in the slice.
+    at: Transform,
+    /// Its respawn times and its path, in the slice.
+    member: MemberSpawner,
+    /// Its mob goes when the spawner goes.
+    ends_its_spawns: bool,
+}
+
+impl NestedSpawner {
+    /// The point spawner of `script`, the slice whose root is `root`; `None` for a slice that
+    /// names another number of mobs than one, or whose spawner is no point spawner.
+    pub fn of(script: &SliceScript, root: &Element) -> Option<Self> {
+        let [mob]: [SpawnerMob<Transform>; 1] = spawner_mobs(script, root).try_into().ok()?;
+        let entity = script.entities.iter().find(|entity| {
+            entity.variant.is_some()
+                && entity
+                    .rules
+                    .is_some_and(|rules| rules.kind == SpawnerKind::Point)
+        })?;
+        Some(Self {
+            row: mob.row,
+            at: mob.at,
+            member: MemberSpawner {
+                respawn: mob.respawn,
+                path: SpawnerSlice::of(root)
+                    .and_then(|slice| slice.path_of(|_| true, Position::default())),
+            },
+            ends_its_spawns: entity
+                .spawner
+                .as_ref()
+                .is_some_and(|spawner| spawner.destroys_spawns_on_destroyed),
+        })
+    }
+}
+
 /// Stands a mob of each of `groups` at each of its places: the one spawn that `world` lists at the
-/// spawner's place goes to the first, and a copy of it to each other.
+/// spawner's place goes to the first, and a copy of it to each other. A mob with a point spawner of
+/// its own ([`PlacedGroup::members`]) takes that one's respawn times and path.
 pub fn stand_groups(world: &mut WorldFile, groups: &[PlacedGroup]) {
-    for group in groups {
+    for (number, group) in groups.iter().enumerate() {
         let Some(index) = world
             .vitals
             .iter()
@@ -171,19 +396,32 @@ pub fn stand_groups(world: &mut WorldFile, groups: &[PlacedGroup]) {
         else {
             continue;
         };
-        let Some((first, others)) = group.places.split_first() else {
-            continue;
-        };
         world
             .vitals_ai
             .resize(world.vitals.len(), SpawnAi::default());
-        world.vitals[index].position = *first;
-        for place in others {
-            world.vitals.push(VitalsSpawn {
+        let (listed, listed_ai) = (world.vitals[index].clone(), world.vitals_ai[index].clone());
+        for (member, place) in group.places.iter().enumerate() {
+            let mut spawn = VitalsSpawn {
                 position: *place,
-                ..world.vitals[index].clone()
-            });
-            world.vitals_ai.push(world.vitals_ai[index].clone());
+                ..listed.clone()
+            };
+            let mut ai = listed_ai.clone();
+            if let Some(spawner) = group.members.get(member) {
+                spawn.respawn.clone_from(&spawner.respawn);
+                set_refresh_zones(std::slice::from_mut(&mut spawn), &world.refresh_zones);
+                ai.path = spawner.path.as_ref().map(|path| {
+                    let id = format!("{GROUP_PATH_PREFIX}{number}:{member}");
+                    world.paths.insert(id.clone(), path.clone());
+                    id
+                });
+            }
+            if member == 0 {
+                world.vitals[index] = spawn;
+                world.vitals_ai[index] = ai;
+            } else {
+                world.vitals.push(spawn);
+                world.vitals_ai.push(ai);
+            }
         }
     }
 }
@@ -259,18 +497,7 @@ impl SliceChildren {
         let mut found = Vec::new();
         self.walk(slice, placed, MAX_SPAWN_DEPTH, &mut |asset, at| {
             let groups = self.mob_groups.get(&asset.path).into_iter().flatten();
-            found.extend(groups.map(|group| {
-                PlacedGroup {
-                    row: group.row,
-                    at: position_of(&at.then(&group.at)),
-                    places: group
-                        .places
-                        .iter()
-                        .map(|place| position_of(&at.then(place)))
-                        .collect(),
-                    slice: asset.clone(),
-                }
-            }));
+            found.extend(groups.map(|group| group.placed_at(at, asset.clone())));
         });
         found
     }
@@ -343,6 +570,8 @@ mod tests {
     use crate::level_script::{
         EncounterStage, ScriptEntity, SpawnDefinition, Spawner, SpawnerRules, VitalsVariant,
     };
+    use crate::records::WaypointTask;
+    use crate::refresh_zones::ZoneUse;
     use crate::slice_data::GUID_LEN;
 
     const RIG: &str = "slices/catacombs/axe_rig.dynamicslice";
@@ -485,6 +714,7 @@ mod tests {
     fn nest(live_count: u32) -> SliceScript {
         let mut nest = script(Spawner {
             locations: vec![LOCATION, OTHER_LOCATION],
+            destroys_spawns_on_destroyed: true,
             ..Spawner::default()
         });
         nest.entities[0].variant = Some(VitalsVariant {
@@ -504,6 +734,326 @@ mod tests {
             ..ScriptEntity::default()
         });
         nest
+    }
+
+    const PANTHER: &str = "FL_AnubianGuardian_Panther_Small";
+    const PANTHER_SLICE: &str = "slices/pointspawner_anubian_panther.dynamicslice";
+    const LIE_DOWN: &str = "POI_LayDown_Loop";
+    /// `CharacterScale` of the mages' row.
+    const MAGE_SCALE: f32 = 1.3;
+    /// `Front`, `Front_Left` and `Front_Right` of `ancientguardian_mage_named_09fl06`.
+    const PANTHER_OFFSETS: [[f64; 3]; 3] = [
+        [0.049_8, -0.810_3, 0.0],
+        [0.903_3, -0.809_8, 0.0],
+        [-0.865_2, -0.852_3, 0.0],
+    ];
+
+    /// The mage's slice: an area spawner without a row that keeps a panther spawner at each of
+    /// its three locations.
+    fn mage() -> SliceScript {
+        let location = |number: usize| LOCATION + number as u64;
+        let mut entities = vec![ScriptEntity {
+            id: SPAWNER,
+            spawner: Some(Spawner {
+                slice: Some(asset(PANTHER_SLICE, 4)),
+                locations: (0..PANTHER_OFFSETS.len()).map(location).collect(),
+                destroys_spawns_on_destroyed: true,
+                ..Spawner::default()
+            }),
+            rules: Some(SpawnerRules {
+                kind: SpawnerKind::Area,
+                live_count: 3,
+                respawn_s: [5.0, 5.0],
+                spawn_on_enable: true,
+                respawn_after_death: true,
+                maintain_population: true,
+            }),
+            ..ScriptEntity::default()
+        }];
+        entities.extend(
+            PANTHER_OFFSETS
+                .iter()
+                .enumerate()
+                .map(|(number, offset)| ScriptEntity {
+                    id: location(number),
+                    local: moved(*offset),
+                    ..ScriptEntity::default()
+                }),
+        );
+        SliceScript { entities }
+    }
+
+    fn panther_respawn() -> SpawnerRespawn {
+        SpawnerRespawn {
+            kind: SpawnerKind::Point,
+            range_s: [360.0, 360.0],
+            zone_use: ZoneUse::None,
+            zones: Vec::new(),
+        }
+    }
+
+    /// The panthers' point spawner: it lies its mob down at its own place.
+    fn panther_spawner() -> NestedSpawner {
+        NestedSpawner {
+            row: lowercase_crc32(PANTHER),
+            at: Transform::default(),
+            member: MemberSpawner {
+                respawn: Some(panther_respawn()),
+                path: Some(PatrolPath {
+                    points: vec![Position::default()],
+                    tasks: vec![Some(WaypointTask {
+                        task: LIE_DOWN.to_owned(),
+                        ..WaypointTask::default()
+                    })],
+                    ..PatrolPath::default()
+                }),
+            },
+            ends_its_spawns: true,
+        }
+    }
+
+    /// The panthers of a mage placed at `position` with the turn `z`, `w`.
+    fn panthers(position: Position, z: f32, w: f32) -> PlacedGroup {
+        let companions = Companions::of(&mage());
+        assert_eq!(companions.len(), 1);
+        companions[0].group(&panther_spawner()).placed_at(
+            &Transform::placed(position, [0.0, 0.0, z, w], MAGE_SCALE),
+            companions[0].slice.clone(),
+        )
+    }
+
+    /// Retail captures: the 12 panthers that lay around the 4 mages players passed on the elite
+    /// island; the capitals of build 25810808.
+    #[test]
+    fn three_panthers_lie_where_retail_showed_them_around_each_mage() {
+        /// The widest gap: on the 10 degree slope of the third mage two bodies lay 0.16 to 0.35 m
+        /// straight downhill of their point spawners, which stood on the locations.
+        const NEAR_M: f64 = 0.36;
+        /// The gap of the panthers that lay on their location.
+        const ON_LOCATION_M: f64 = 0.05;
+        const ON_LOCATION: usize = 10;
+        type Mage = (Position, f32, f32, [[f64; 2]; 3]);
+        const MAGES: [Mage; 4] = [
+            (
+                [9649.774, 952.203, 103.458],
+                0.965_925_8,
+                0.258_819_07,
+                [[9649.25, 953.72], [9650.25, 953.15], [9651.30, 952.60]],
+            ),
+            (
+                [9609.864, 954.144_5, 91.766_6],
+                0.675_59,
+                0.737_277_5,
+                [[9610.87, 952.93], [9610.92, 954.15], [9611.02, 955.25]],
+            ),
+            (
+                [9670.194, 918.175_4, 92.161_6],
+                0.422_618_36,
+                0.906_307_76,
+                [[9671.57, 918.37], [9670.70, 917.49], [9670.32, 916.60]],
+            ),
+            (
+                [9606.879, 878.748, 88.497_6],
+                -0.258_819_13,
+                0.965_925_8,
+                [[9606.41, 877.80], [9607.37, 877.25], [9605.35, 878.35]],
+            ),
+        ];
+        let mut on_location = 0;
+        for (position, z, w, seen) in MAGES {
+            let group = panthers(position, z, w);
+            assert_eq!(group.at, position);
+            assert_eq!(group.places.len(), seen.len());
+            for [x, y] in seen {
+                let gap =
+                    |place: &Position| (f64::from(place[0]) - x).hypot(f64::from(place[1]) - y);
+                let nearest = group.places.iter().map(gap).fold(f64::MAX, f64::min);
+                assert!(nearest <= NEAR_M, "({x}, {y}): {nearest} m");
+                on_location += usize::from(nearest <= ON_LOCATION_M);
+            }
+        }
+        assert!(
+            on_location >= ON_LOCATION,
+            "{on_location} on their location"
+        );
+    }
+
+    #[test]
+    fn companions_take_their_own_spawner_s_times_and_path_and_the_creature_stays() {
+        const MAGE_PATH: &str = "spawner:mage";
+        let place = [100.0, 200.0, 10.0];
+        let group = panthers(place, 0.0, 1.0);
+        let spawn = |vitals_id, position| VitalsSpawn {
+            vitals_id,
+            level: 65,
+            position,
+            ..VitalsSpawn::default()
+        };
+        // The level puts the path of the mage's spawner on the panther it lists first there.
+        let mut world = WorldFile {
+            vitals: vec![spawn(group.row, place), spawn(ROW, place)],
+            vitals_ai: vec![
+                SpawnAi {
+                    path: Some(MAGE_PATH.to_owned()),
+                    ..SpawnAi::default()
+                },
+                SpawnAi::default(),
+            ],
+            ..WorldFile::default()
+        };
+
+        stand_groups(&mut world, std::slice::from_ref(&group));
+
+        assert_eq!(world.vitals[1], spawn(ROW, place), "the mage");
+        let panthers = [0, 2, 3];
+        assert_eq!(world.vitals.len(), panthers.len() + 1);
+        for (index, member) in panthers.into_iter().zip(&group.places) {
+            assert_eq!(
+                world.vitals[index],
+                VitalsSpawn {
+                    respawn: Some(panther_respawn()),
+                    ..spawn(group.row, *member)
+                }
+            );
+            let id = world.vitals_ai[index].path.as_ref().expect("a path");
+            let path = &world.paths[id];
+            assert_eq!(path.points.len(), 1);
+            assert!(
+                on_place(&path.points[0], member),
+                "it lies down on its own place"
+            );
+            assert_eq!(
+                path.tasks[0].as_ref().map(|task| task.task.as_str()),
+                Some(LIE_DOWN)
+            );
+        }
+        assert_eq!(world.paths.len(), panthers.len());
+    }
+
+    /// `m_destroySpawnsOnDestroyed` is 1 on the mage's area spawner and on the panthers' point
+    /// spawner.
+    #[test]
+    fn companions_go_with_their_creature_when_both_spawners_say_so() {
+        let mut script = mage();
+        let on = Companions::of(&script).remove(0);
+        script.entities[0]
+            .spawner
+            .as_mut()
+            .expect("spawner")
+            .destroys_spawns_on_destroyed = false;
+        let off = Companions::of(&script).remove(0);
+        let keeps_its_mob = NestedSpawner {
+            ends_its_spawns: false,
+            ..panther_spawner()
+        };
+        assert!(on.go_with_creature(&panther_spawner()));
+        assert!(!off.go_with_creature(&panther_spawner()));
+        assert!(!on.go_with_creature(&keeps_its_mob));
+    }
+
+    #[test]
+    fn a_group_that_goes_with_its_creature_finds_both_in_the_spawns() {
+        const MAGE: u32 = 8;
+        let place = [100.0, 200.0, 10.0];
+        let alone = panthers(place, 0.0, 1.0);
+        let group = PlacedGroup {
+            goes_with: Some(MAGE),
+            ..alone.clone()
+        };
+        let spawn = |vitals_id, position| VitalsSpawn {
+            vitals_id,
+            position,
+            ..VitalsSpawn::default()
+        };
+        let mut spawns = vec![
+            spawn(MAGE, [0.0; 3]),
+            spawn(group.row, group.places[0]),
+            spawn(MAGE, place),
+            spawn(group.row, group.places[1]),
+            spawn(ROW, group.places[2]),
+            spawn(group.row, group.places[2]),
+        ];
+        let members = vec![1, 3, 5];
+        assert_eq!(
+            group.with_creature(&spawns),
+            Some(CreatureGroup {
+                creature: Some(2),
+                members: members.clone(),
+            })
+        );
+        spawns[2] = spawn(ROW, place);
+        assert_eq!(
+            group.with_creature(&spawns),
+            Some(CreatureGroup {
+                creature: None,
+                members,
+            }),
+            "a creature that is left out"
+        );
+        assert_eq!(alone.with_creature(&spawns), None);
+    }
+
+    #[test]
+    fn a_creature_without_a_filled_spawner_of_a_slice_has_no_companions() {
+        let changed = |change: fn(&mut ScriptEntity)| {
+            let mut script = mage();
+            change(&mut script.entities[0]);
+            Companions::of(&script).len()
+        };
+        assert_eq!(changed(|_| ()), 1);
+        assert_eq!(
+            changed(|entity| entity.spawner.as_mut().expect("spawner").slice = None),
+            0,
+            "no slice: an ability names it"
+        );
+        assert_eq!(changed(|entity| entity.inactive_at_load = true), 0);
+        assert_eq!(
+            changed(|entity| entity.rules.as_mut().expect("rules").spawn_on_enable = false),
+            0
+        );
+        assert_eq!(
+            changed(|entity| entity.rules.as_mut().expect("rules").live_count = 1),
+            0
+        );
+        assert!(Companions::of(&nest(2)).is_empty(), "a nest names its row");
+    }
+
+    #[test]
+    fn a_slice_of_one_point_spawner_names_a_companion() {
+        let spawner = |kind| ScriptEntity {
+            id: SPAWNER,
+            variant: Some(VitalsVariant {
+                vitals_id: PANTHER.to_owned(),
+                ..VitalsVariant::default()
+            }),
+            spawner: Some(Spawner {
+                destroys_spawns_on_destroyed: true,
+                ..Spawner::default()
+            }),
+            rules: Some(SpawnerRules {
+                kind,
+                live_count: 0,
+                respawn_s: [360.0, 360.0],
+                spawn_on_enable: true,
+                respawn_after_death: true,
+                maintain_population: false,
+            }),
+            ..ScriptEntity::default()
+        };
+        let of = |entities| NestedSpawner::of(&SliceScript { entities }, &Element::default());
+        assert_eq!(
+            of(vec![spawner(SpawnerKind::Point)]),
+            Some(NestedSpawner {
+                member: MemberSpawner {
+                    respawn: Some(panther_respawn()),
+                    path: None,
+                },
+                ..panther_spawner()
+            })
+        );
+        assert_eq!(of(vec![spawner(SpawnerKind::Area)]), None);
+        assert_eq!(of(vec![spawner(SpawnerKind::Point); 2]), None);
+        assert_eq!(of(Vec::new()), None, "a plain creature slice");
     }
 
     #[test]
@@ -538,6 +1088,11 @@ mod tests {
         stand_groups(&mut world, &groups);
 
         assert_eq!(groups[0].slice, asset(NEST, 1));
+        assert_eq!(
+            groups[0].with_creature(&world.vitals),
+            None,
+            "a nest keeps no creature, also when its spawner ends its spawns"
+        );
         assert_eq!(
             world.vitals,
             [

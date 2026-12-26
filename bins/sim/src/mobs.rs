@@ -63,6 +63,7 @@ use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 
 mod comeback;
+mod companions;
 mod handover;
 mod live;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
@@ -908,6 +909,8 @@ pub struct Mobs {
     standing_by: BTreeSet<u64>,
     /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
     structures: FxHashMap<u32, StructureSpawn>,
+    /// The groups that go and come back with a creature ([`Mobs::set_creature_groups`]).
+    creature_groups: companions::CreatureGroups,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -1266,6 +1269,7 @@ impl Mobs {
             invulnerable: FxHashMap::default(),
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
+            creature_groups: companions::CreatureGroups::default(),
         }
     }
 
@@ -5556,6 +5560,7 @@ mod tests {
 mod retail_tests {
     mod called_beetle;
     mod comeback_replay;
+    mod mage_panthers;
 
     use std::time::{Duration, Instant};
 

@@ -531,7 +531,9 @@ pub(crate) mod tests {
         use std::collections::BTreeSet;
 
         use crate::config::SimRole;
-        use crate::run::{level_sim_spawns, level_spawn_looks, world_with_encounters};
+        use crate::run::{
+            SpawnedWorld, level_sim_spawns, level_spawn_looks, world_with_encounters,
+        };
 
         let (config, level, _) = retail_config_and_world("looks");
         let (_, combat, _) = world_parts(&config, &level).expect("parts");
@@ -548,10 +550,20 @@ pub(crate) mod tests {
             .filter(|folder| *folder != config.level)
             .collect();
         for folder in folders {
-            let Ok((world_file, encounters)) = world_with_encounters(&layout, folder) else {
+            let Ok(SpawnedWorld {
+                world_file,
+                random_encounters,
+                alias_spawners,
+            }) = world_with_encounters(&layout, folder)
+            else {
                 continue;
             };
-            let spawn_looks = level_spawn_looks(&layout, &world_file, encounters.as_ref(), looks);
+            let spawn_looks = level_spawn_looks(
+                alias_spawners.as_ref(),
+                &world_file,
+                random_encounters.as_ref(),
+                looks,
+            );
             let spawns = level_sim_spawns(
                 folder,
                 SimRole::Instance,

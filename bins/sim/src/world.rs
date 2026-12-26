@@ -2010,6 +2010,7 @@ impl SimWorld {
         level_doors::add_to(&mut stations, &content.level_doors);
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
+        mobs.set_creature_groups(&content.mob_groups);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
         mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
         mobs.set_refresh_zones(Arc::clone(&content.refresh_zones));

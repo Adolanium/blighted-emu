@@ -5,16 +5,26 @@
 //! its `m_aliasAsset` (slice, asset, `Percent`). A slice that is no creature but a spawner of its
 //! own gives the slice that it spawns (Observed, build 25810808: `worldevent_ai_memora_panther_01`
 //! spawns `pounce_lion_anubianpanther_memora`). An alias the paks do not hold is listed.
+//!
+//! The file also holds the mobs that a creature slice keeps around its creature
+//! ([`nw_world::child_slices::Companions`]), each at its world place: the offsets of the slice turn
+//! with the capital and grow with the `CharacterScale` of the creature's vitals row, not with the
+//! capital's own scale. Observed (retail captures): 12 panthers of 4 mages of `CharacterScale` 1.3
+//! whose capitals have the scale 1.1.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
+use nw_content::ContentBundle;
+use nw_content::combat::{CombatSource, PLAIN_SCALE};
 use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, OPEN_WORLD_LEVEL};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetKey, paths_of};
+use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::WorldFile;
 use nw_world::alias_spawners::{AliasSpawner, AliasSpawners, RowSpawner, SpawnLook};
 use nw_world::capitals::capital_asset;
-use nw_world::level_script::{AssetRef, alias_slices};
+use nw_world::child_slices::{Companions, NestedSpawner, PlacedGroup};
+use nw_world::level_script::{AssetRef, SliceScript, Transform, alias_slices, slice_script};
 use nw_world::prefab_slices::PrefabSlice;
 use nw_world::records::Capital;
 use nw_world::spawner_slices::SpawnerCreature;
@@ -38,6 +48,8 @@ pub struct AliasSpawnersReport {
     pub entries: usize,
     /// The spawners that name their row.
     pub row_spawners: usize,
+    /// The groups of mobs that creatures keep around them.
+    pub groups: usize,
     /// The aliases the paks do not hold.
     pub missing_aliases: Vec<String>,
 }
@@ -62,21 +74,28 @@ fn looks_of(
     }
 }
 
-/// The spawners of `capitals` whose slice (by asset, in `creatures`) names a vitals row, with
-/// their looks ([`looks_of`]), in capital order.
+/// The capitals of `capitals` whose slice (by asset, in `creatures`) is a spawner that names a
+/// vitals row, with that spawner, in capital order.
+fn named_spawners<'a>(
+    capitals: &'a [Capital],
+    creatures: &'a HashMap<AssetKey, SpawnerCreature>,
+) -> impl Iterator<Item = (&'a Capital, &'a SpawnerCreature)> {
+    capitals.iter().filter_map(move |capital| {
+        let creature = creatures.get(&capital_asset(&capital.slice_asset_id)?)?;
+        (!creature.vitals_id.is_empty()).then_some((capital, creature))
+    })
+}
+
+/// The spawners of `capitals` that name a vitals row ([`named_spawners`]), with their looks
+/// ([`looks_of`]).
 fn alias_spawners_of(
     capitals: &[Capital],
     creatures: &HashMap<AssetKey, SpawnerCreature>,
     nested: &HashMap<String, AssetRef>,
     aliases: &HashMap<String, Vec<SpawnLook>>,
 ) -> Vec<AliasSpawner> {
-    capitals
-        .iter()
-        .filter_map(|capital| {
-            let creature = creatures.get(&capital_asset(&capital.slice_asset_id)?)?;
-            if creature.vitals_id.is_empty() {
-                return None;
-            }
+    named_spawners(capitals, creatures)
+        .filter_map(|(capital, creature)| {
             Some(AliasSpawner {
                 capital: capital.position,
                 vitals_id: creature.vitals_id.clone(),
@@ -86,22 +105,134 @@ fn alias_spawners_of(
         .collect()
 }
 
-/// The spawners of `capitals` whose slice (by asset, in `creatures`) names a vitals row, in
-/// capital order.
+/// The spawners of `capitals` that name a vitals row ([`named_spawners`]).
 fn row_spawners_of(
     capitals: &[Capital],
     creatures: &HashMap<AssetKey, SpawnerCreature>,
 ) -> Vec<RowSpawner> {
-    capitals
-        .iter()
-        .filter_map(|capital| {
-            let creature = creatures.get(&capital_asset(&capital.slice_asset_id)?)?;
-            (!creature.vitals_id.is_empty()).then(|| RowSpawner {
-                capital: capital.position,
-                vitals_id: creature.vitals_id.clone(),
+    named_spawners(capitals, creatures)
+        .map(|(capital, creature)| RowSpawner {
+            capital: capital.position,
+            vitals_id: creature.vitals_id.clone(),
+        })
+        .collect()
+}
+
+/// A creature of a spawner capital that always shows one slice.
+#[derive(Debug, Clone, PartialEq)]
+struct PlacedCreature {
+    /// The pak path of the slice.
+    slice: String,
+    /// Its vitals row.
+    row: u32,
+    /// Its place, scaled by its row's `CharacterScale`.
+    placed: Transform,
+}
+
+/// The creatures of the spawners of `capitals` with one look: a group stays with its creature, so
+/// a spawner that picks among looks has none. `scales`: the `CharacterScale` of each vitals row,
+/// by its CRC.
+fn placed_creatures(
+    capitals: &[Capital],
+    creatures: &HashMap<AssetKey, SpawnerCreature>,
+    nested: &HashMap<String, AssetRef>,
+    aliases: &HashMap<String, Vec<SpawnLook>>,
+    scales: &HashMap<u32, f32>,
+) -> Vec<PlacedCreature> {
+    named_spawners(capitals, creatures)
+        .filter_map(|(capital, creature)| {
+            let [look]: [SpawnLook; 1] = looks_of(creature, nested, aliases)?.try_into().ok()?;
+            let row = lowercase_crc32(&creature.vitals_id);
+            let scale = scales.get(&row).copied().unwrap_or(PLAIN_SCALE);
+            Some(PlacedCreature {
+                slice: look.slice,
+                row,
+                placed: Transform::placed(capital.position, capital.rotation, scale),
             })
         })
         .collect()
+}
+
+/// The `CharacterScale` of each vitals row of `source`, by the CRC of its id; a level row has the
+/// one of its base row.
+fn character_scales(source: &CombatSource) -> HashMap<u32, f32> {
+    let base: HashMap<u32, f32> = source
+        .base_types
+        .iter()
+        .map(|(id, kind)| (lowercase_crc32(id), kind.scale))
+        .collect();
+    let of_level_rows = source.variants.iter().filter_map(|(id, base_id)| {
+        let scale = base.get(&lowercase_crc32(base_id))?;
+        Some((lowercase_crc32(id), *scale))
+    });
+    base.iter()
+        .map(|(id, scale)| (*id, *scale))
+        .chain(of_level_rows)
+        .collect()
+}
+
+/// What `read` makes of each slice of `paths` in `source`, by path.
+fn read_scripts<T>(
+    source: &GameSource,
+    paths: &HashSet<String>,
+    read: impl Fn(&SliceScript, &Element) -> T,
+) -> Result<HashMap<String, T>, ToolError> {
+    read_entries(source, paths)?
+        .into_iter()
+        .map(|(path, bytes)| {
+            let root = stream_of(&path, &bytes)?;
+            let script = slice_script(&root).map_err(|source| WorldBuildError::PlacedSlice {
+                path: path.clone(),
+                source,
+            })?;
+            Ok((path, read(&script, &root)))
+        })
+        .collect()
+}
+
+/// The groups of mobs that the slices of `placed` keep around their creatures: `companions` by
+/// creature slice, `spawners` by the slice the companions name.
+fn groups_around(
+    placed: &[PlacedCreature],
+    companions: &HashMap<String, Vec<Companions>>,
+    spawners: &HashMap<String, Option<NestedSpawner>>,
+) -> Vec<PlacedGroup> {
+    placed
+        .iter()
+        .flat_map(|creature| {
+            companions
+                .get(&creature.slice)
+                .into_iter()
+                .flatten()
+                .filter_map(move |companions| {
+                    let spawner = spawners.get(&companions.slice.path)?.as_ref()?;
+                    let group = companions.group(spawner);
+                    Some(PlacedGroup {
+                        goes_with: companions.go_with_creature(spawner).then_some(creature.row),
+                        ..group.placed_at(&creature.placed, companions.slice.clone())
+                    })
+                })
+        })
+        .collect()
+}
+
+/// The groups of mobs around the creatures `placed`, from the slices of `source`.
+fn companion_groups(
+    source: &GameSource,
+    placed: &[PlacedCreature],
+) -> Result<Vec<PlacedGroup>, ToolError> {
+    let creature_paths: HashSet<String> = placed
+        .iter()
+        .map(|creature| creature.slice.clone())
+        .collect();
+    let companions = read_scripts(source, &creature_paths, |script, _| Companions::of(script))?;
+    let spawner_paths: HashSet<String> = companions
+        .values()
+        .flatten()
+        .map(|companions| companions.slice.path.clone())
+        .collect();
+    let spawners = read_scripts(source, &spawner_paths, NestedSpawner::of)?;
+    Ok(groups_around(placed, &companions, &spawners))
 }
 
 /// The point spawners of the capital slices of `world` in `source`, by the capitals' asset.
@@ -182,12 +313,12 @@ fn alias_looks(
         .collect()
 }
 
-/// Writes the alias spawner file of `layout` from `source` and the open world file.
+/// Writes the alias spawner file of `layout` from `source`, the open world file and the bundle.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError`] when the paks hold no asset catalog, when the paks, the catalog, a
-/// slice, an alias or the world file cannot be read, or the file cannot be written.
+/// slice, an alias, the world file or the bundle cannot be read, or the file cannot be written.
 pub fn build_alias_spawners(
     source: &GameSource,
     layout: &ContentLayout,
@@ -209,10 +340,15 @@ pub fn build_alias_spawners(
         .into_iter()
         .filter(|path| !aliases.contains_key(path))
         .collect();
+    let scales = character_scales(&CombatSource::from_tables(
+        &ContentBundle::load(layout)?.tables,
+    ));
+    let placed = placed_creatures(&world.capitals, &creatures, &nested, &aliases, &scales);
     let table = AliasSpawners {
         level: OPEN_WORLD_LEVEL.to_owned(),
         spawners: alias_spawners_of(&world.capitals, &creatures, &nested, &aliases),
         row_spawners: row_spawners_of(&world.capitals, &creatures),
+        groups: companion_groups(source, &placed)?,
     };
     let path = layout.file(ALIAS_SPAWNERS);
     table.write(&path)?;
@@ -225,12 +361,16 @@ pub fn build_alias_spawners(
             .map(|spawner| spawner.looks.len())
             .sum(),
         row_spawners: table.row_spawners.len(),
+        groups: table.groups.len(),
         missing_aliases: missing_aliases.into_iter().collect(),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use nw_content::combat::MobType;
+    use nw_world::level_script::{ScriptEntity, Spawner, SpawnerKind, SpawnerRules, VitalsVariant};
+
     use super::*;
 
     const ALIAS: &str =
@@ -333,6 +473,137 @@ mod tests {
         )]);
         let spawners = alias_spawners_of(&capitals[..1], &creatures, &nested, &aliases);
         assert_eq!(spawners[0].looks[0].slice, NESTED);
+    }
+
+    /// A mage of `CharacterScale` 1.3 on a capital of scale 1.1, turned a quarter to the left:
+    /// retail showed her panthers at 1.3 times their offsets.
+    #[test]
+    fn a_group_stands_around_a_creature_with_one_look_by_the_scale_of_its_row() {
+        const MAGE: &str = "FL_AncientGuardian_Mage_09FL06";
+        const MAGE_BASE: &str = "Test_Mage_Base";
+        const MAGE_SLICE: &str = "slices/mage.dynamicslice";
+        const PANTHERS: &str = "slices/pointspawner_panther.dynamicslice";
+        const PANTHER: &str = "FL_AnubianGuardian_Panther_Small";
+        const SCALE: f32 = 1.3;
+        const QUARTER_TURN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const SPAWNER: u64 = 1;
+        const FRONT: u64 = 2;
+        const LEFT: u64 = 3;
+        let by_slice = "{3D51B368-7E53-5FF9-AF51-58FD8602F34B}:2";
+        let by_alias = "{4E62C479-8F64-6AA0-B062-69AE9713A45C}:2";
+        let creature = |slice: Option<&str>| SpawnerCreature {
+            buckets: None,
+            vitals_id: MAGE.to_owned(),
+            slice: slice.map(reference),
+            alias: Some(reference(ALIAS)),
+        };
+        let key = |asset: &str| capital_asset(asset).expect("asset");
+        let creatures = HashMap::from([
+            (key(by_slice), creature(Some(MAGE_SLICE))),
+            (key(by_alias), creature(None)),
+        ]);
+        let aliases = HashMap::from([(
+            ALIAS.to_owned(),
+            vec![look(MAGE_SLICE), look("slices/other_mage.dynamicslice")],
+        )]);
+        let place = [100.0, 200.0, 30.0];
+        let turned = |asset: &str| Capital {
+            rotation: [0.0, 0.0, QUARTER_TURN, QUARTER_TURN],
+            scale: Some(1.1),
+            ..capital(asset, place)
+        };
+        let scales = character_scales(&CombatSource {
+            base_types: vec![(
+                MAGE_BASE.to_owned(),
+                MobType {
+                    scale: SCALE,
+                    ..MobType::PLAIN
+                },
+            )],
+            variants: vec![(MAGE.to_owned(), MAGE_BASE.to_owned())],
+            ..CombatSource::default()
+        });
+        let placed = placed_creatures(
+            &[turned(by_slice), turned(by_alias)],
+            &creatures,
+            &HashMap::new(),
+            &aliases,
+            &scales,
+        );
+        assert_eq!(placed.len(), 1, "a spawner that picks its look has none");
+
+        let location = |id, translation| ScriptEntity {
+            id,
+            local: Transform {
+                translation,
+                ..Transform::default()
+            },
+            ..ScriptEntity::default()
+        };
+        let rules = |kind, live_count| {
+            Some(SpawnerRules {
+                kind,
+                live_count,
+                respawn_s: [360.0, 360.0],
+                spawn_on_enable: true,
+                respawn_after_death: true,
+                maintain_population: false,
+            })
+        };
+        let mage = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: SPAWNER,
+                    spawner: Some(Spawner {
+                        slice: Some(reference(PANTHERS)),
+                        locations: vec![FRONT, LEFT],
+                        destroys_spawns_on_destroyed: true,
+                        ..Spawner::default()
+                    }),
+                    rules: rules(SpawnerKind::Area, 2),
+                    ..ScriptEntity::default()
+                },
+                location(FRONT, [0.0, -1.0, 0.0]),
+                location(LEFT, [1.0, 0.0, 0.0]),
+            ],
+        };
+        let panther = SliceScript {
+            entities: vec![ScriptEntity {
+                id: SPAWNER,
+                variant: Some(VitalsVariant {
+                    vitals_id: PANTHER.to_owned(),
+                    ..VitalsVariant::default()
+                }),
+                spawner: Some(Spawner {
+                    destroys_spawns_on_destroyed: true,
+                    ..Spawner::default()
+                }),
+                rules: rules(SpawnerKind::Point, 0),
+                ..ScriptEntity::default()
+            }],
+        };
+        let companions = HashMap::from([(MAGE_SLICE.to_owned(), Companions::of(&mage))]);
+        let spawner = NestedSpawner::of(&panther, &Element::default());
+        assert!(spawner.is_some());
+        let spawners = HashMap::from([(PANTHERS.to_owned(), spawner)]);
+
+        let groups = groups_around(&placed, &companions, &spawners);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].row, lowercase_crc32(PANTHER));
+        assert_eq!(groups[0].at, place);
+        assert_eq!(groups[0].goes_with, Some(lowercase_crc32(MAGE)));
+        let expected = [
+            [place[0] + SCALE, place[1], place[2]],
+            [place[0], place[1] + SCALE, place[2]],
+        ];
+        for (found, expected) in groups[0].places.iter().zip(expected) {
+            for (a, b) in found.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-3, "{found:?}");
+            }
+        }
+        let plain_slice = HashMap::from([(PANTHERS.to_owned(), None)]);
+        assert!(groups_around(&placed, &companions, &plain_slice).is_empty());
     }
 
     #[test]
