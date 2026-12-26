@@ -33,6 +33,9 @@
 //! - `Spawn_Pos`, `Last_Damage_Pos`, `Full_Body_Reaction`, `Waypoint_Pos`, `Waypoint_Duration`.
 //! - `Passive`: the slice's `Is_Passive` (Inferred: the boar's `IsPassive?` branch reads
 //!   `Passive`, its slice sets `Is_Passive`).
+//! - `Orientation_Delta`: the turn from the mob's facing to the target's, in degrees (0: both face
+//!   the same way).
+//! - `Minion_Count`: the living mobs that its own tree called.
 //! - Every other engine key is not set: its value is Unknown, and the trees then read their
 //!   fallback or the slice config (for example `Leash_Time_Limit`: the cvar values are Unknown,
 //!   so the leash takes the branch without a time limit).
@@ -1662,6 +1665,8 @@ pub struct TreeMind {
 #[derive(Debug, Clone)]
 struct MindState {
     archetype: u32,
+    /// How many of the mobs its tree spawned still live.
+    minions: u32,
     /// The body radius of its walk map ([`MobAi::body_radius_m`]).
     body_radius_m: f32,
     spawn: Position,
@@ -3546,6 +3551,7 @@ impl TreeMind {
             brain,
             state: MindState {
                 archetype,
+                minions: 0,
                 body_radius_m: ai.body_radius_m(archetype),
                 spawn,
                 yaw,
@@ -4465,6 +4471,11 @@ impl TreeMind {
     /// then looks at the way to its target ([`reaches`]) and moves over the floors.
     pub fn fights_now(&self, now_ms: u64) -> bool {
         self.due(now_ms) && (self.state.target.is_some() || self.state.threat.top(now_ms).is_some())
+    }
+
+    /// `minions` of the mobs its tree spawned still live.
+    pub fn count_minions(&mut self, minions: u32) {
+        self.state.minions = minions;
     }
 
     /// One step at `around.now_ms` of the mob at `at`: it perceives, its damage windows hit,
@@ -5466,6 +5477,9 @@ impl World for View<'_> {
                 Value::Float(since as f32 / MS_PER_S)
             }
             EngineKey::HealthPercent => Value::Float(self.health_share * PERCENT),
+            // Observed: retail swamp shamans play `Shaman_Swamp_Summon_Minion_Single`, in the
+            // branch that wants a count of exactly 1.
+            EngineKey::MinionCount => Value::Int(i64::from(state.minions)),
             EngineKey::SpawnPos => vec3(state.spawn),
             EngineKey::LastDamagePos => vec3(state.last_damage?),
             EngineKey::FullBodyReaction => Value::Bool(state.reaction_until_ms.is_some()),
@@ -9272,6 +9286,30 @@ mod tests {
             Some(wait_action)
         );
         assert_eq!(at, START);
+    }
+
+    /// A tree that calls helpers while it has none calls no more while one lives.
+    #[test]
+    fn a_mob_with_a_living_helper_calls_no_other() {
+        const CALL_TASK: &str = "Summon_CAGE_Task";
+        const FIGHT_TASK: &str = "Attack_Swipe_CAGE_Task";
+        let mut build = nw_ai::build::Build::default();
+        let call = build.gore(CALL_TASK);
+        let alone = build.gate("Minion_Count", nw_ai::value::CompareOp::LessThan, 1.0, call);
+        let swipe = build.gore(FIGHT_TASK);
+        let root = build.selector(&[alone, swipe]);
+        let ai = MobAi::new(build.finish(root), AiRates::default(), LookAssets::new());
+        let shown = |minions: u32| {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.count_minions(minions);
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &[], &FlatGround(GROUND_Z)));
+            let action = mind.state.shown.expect("a move").action;
+            ai.name(ai.cage_action(action).expect("its action").action)
+                .to_owned()
+        };
+        assert_eq!(shown(0), CALL_TASK);
+        assert_eq!(shown(1), FIGHT_TASK);
     }
 
     /// A player that runs away in front of the mob faces as the mob does; one that fights it

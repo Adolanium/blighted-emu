@@ -1120,6 +1120,8 @@ struct Step {
 /// A mob that a tree spawned.
 #[derive(Debug, Clone, PartialEq)]
 struct Summoned {
+    /// The mob whose tree spawned it.
+    owner: u32,
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
@@ -1139,6 +1141,8 @@ struct TickView<'a> {
     now_ms: u64,
     /// The living mobs that are awake.
     near: &'a [NearMob],
+    /// How many of the mobs it called still live, by mob.
+    minions: &'a FxHashMap<u32, u32>,
     /// The status effects on the mobs.
     held: &'a FxHashMap<u64, HeldEffects>,
     /// The way searches off the tick.
@@ -1225,6 +1229,7 @@ impl TickView<'_> {
             held: self.held.get(&mob_entity(index)),
             paths: self.paths,
         };
+        mind.count_minions(self.minions.get(&index).copied().unwrap_or(0));
         let thought = mind.step(self.ai, &mut mob.position, &around);
         step.sleeps &= mind.target().is_none();
         if thought.healed {
@@ -2300,6 +2305,7 @@ impl Mobs {
             self.summoned.insert(
                 index,
                 Summoned {
+                    owner,
                     spawn,
                     asset: summon.asset,
                     stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
@@ -2334,6 +2340,21 @@ impl Mobs {
         for index in gone {
             self.unsummon(index);
         }
+    }
+
+    /// How many of the mobs that each tree spawned still live, by summoner.
+    fn living_minions(&self) -> FxHashMap<u32, u32> {
+        let mut minions = FxHashMap::default();
+        for (index, summoned) in &self.summoned {
+            if self
+                .live
+                .get(index)
+                .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+            {
+                *minions.entry(summoned.owner).or_insert(0) += 1;
+            }
+        }
+        minions
     }
 
     /// Removes summoned mob `index` for good.
@@ -2517,6 +2538,7 @@ impl Mobs {
         self.take_path_answers();
         clock.mob(MobPart::Answers);
         let near = self.near_mobs();
+        let minions = self.living_minions();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
@@ -2566,6 +2588,7 @@ impl Mobs {
                 wake_m,
                 now_ms,
                 near: &near,
+                minions: &minions,
                 held: &self.held,
                 paths: self.paths.as_ref(),
             };
@@ -4069,10 +4092,16 @@ mod tests {
             );
             assert!(mobs.awake.contains(&index));
         }
+        assert_eq!(mobs.living_minions().get(&0), Some(&ADDS));
         let add = adds[0];
         let mob = mobs.get_mut(add).expect("add");
         mob.health.take(mob.health.max());
         mobs.died(add, 1);
+        assert_eq!(
+            mobs.living_minions().get(&0),
+            Some(&(ADDS - 1)),
+            "a dead one does not count"
+        );
         let nobody = SpatialGrid::new(comeback::NEAR_M).expect("grid");
         mobs.respawn_due(&[], &nobody, u64::MAX);
         assert!(
