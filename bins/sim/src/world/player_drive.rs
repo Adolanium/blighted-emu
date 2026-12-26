@@ -636,6 +636,143 @@ fn an_ability_works_again_after_its_cooldown() {
     assert_no_error(&drive.errors);
 }
 
+/// After each chain of attacks and each ability in a chain, the player rests, then runs and
+/// attacks as after a rest: no attack holds it until a dodge or a weapon swap. An ability that
+/// waits for an attack (a readied arrow) may take the first one, and the void blade stays out and
+/// strikes: up to 59 s in retail (30 uses). Four abilities hold the player until it ends them, and
+/// the test ends them as the retail player does. The ice tomb and the flame thrower end at a
+/// second press of the key (5 of 7 tombs, after 5 to 10 s; 1 of 17 flame throwers, 8 end at a
+/// dodge), the shooter's stance at its fifth shot (2 of 2). No recording has the mortar: that it
+/// ends at its third shot is from the client's data.
+#[test]
+fn no_chain_of_moves_holds_the_player() {
+    use ClientKey as Key;
+    const KEYS: [Key; 3] = [Key::Ability1, Key::Ability2, Key::Ability3];
+    const RUN: usize = 30;
+    const RAN_M: f32 = 1.0;
+    const REACTION_LAYER: u8 = 3;
+    const BLADE_ATTACK: &str = "Ability_VoidGauntlet_Blade_Attack_Charge";
+    enum Ending {
+        SecondPress,
+        Shots(usize),
+    }
+    const HOLDING: [(&str, Ending); 4] = [
+        ("IceMagic_Entombed", Ending::SecondPress),
+        ("Ability_Firestaff_FlameThrower", Ending::SecondPress),
+        ("Ability_Musket_ShootersStance", Ending::Shots(5)),
+        ("Ability_Blunderbuss_MortarShot", Ending::Shots(3)),
+    ];
+    const GAPS: [usize; 2] = [2, 10];
+    const LONGEST: usize = 4;
+    type Chain = Vec<(Vec<Key>, usize)>;
+    let tap = |keys: &[Key], rest: usize| -> Chain { vec![(keys.to_vec(), TAP), (vec![], rest)] };
+    let (mut chains, mut ability_chains) =
+        (Vec::<(String, Option<usize>, Chain)>::new(), Vec::new());
+    for gap in GAPS {
+        for hits in 1..=LONGEST {
+            let chain = vec![tap(&[Key::Attack], gap); hits].concat();
+            chains.push((format!("{hits} light, {gap} between"), None, chain));
+        }
+        for (name, key) in [
+            ("block", Key::Block),
+            ("jump", Key::Jump),
+            ("dodge", Key::Dodge),
+        ] {
+            let chain = [tap(&[key], gap), tap(&[Key::Attack], gap)].concat();
+            chains.push((format!("{name}, {gap}, light"), None, chain));
+        }
+        let heavy = vec![(vec![Key::Attack], HOLD), (vec![], gap)];
+        chains.push((
+            format!("heavy, {gap}, light"),
+            None,
+            [heavy.clone(), tap(&[Key::Attack], gap)].concat(),
+        ));
+        chains.push((
+            format!("light, {gap}, heavy"),
+            None,
+            [tap(&[Key::Attack], gap), heavy].concat(),
+        ));
+        for (number, key) in KEYS.into_iter().enumerate() {
+            let light = tap(&[Key::Attack], gap);
+            ability_chains.push((
+                format!("ability {number}, {gap}, light"),
+                Some(number),
+                [tap(&[key], gap), light.clone()].concat(),
+            ));
+            ability_chains.push((
+                format!("light, {gap}, ability {number}"),
+                Some(number),
+                [light, tap(&[key], gap)].concat(),
+            ));
+        }
+    }
+    let held = each_weapon(|item, class| {
+        let mut held = Vec::new();
+        for (group, points) in ability_points(item).chunks(KEYS.len()).enumerate() {
+            let drawn = || {
+                let mut drive = Drive::new(&[item], true);
+                drive.learns(points);
+                drive.tap(Key::Weapon1, REST);
+                drive
+            };
+            let attack = |drive: &mut Drive| {
+                drive.started.clear();
+                drive.tap(Key::Attack, REST);
+                drive
+                    .started
+                    .iter()
+                    .find(|(layer, fragment)| *layer != REACTION_LAYER && fragment != "-")
+                    .cloned()
+            };
+            let rested = attack(&mut drawn());
+            assert!(rested.is_some(), "{class} attacks");
+            let held_after = |drive: &mut Drive| {
+                let from = drive.at();
+                drive.hold(&[Key::Right], RUN);
+                let ran_m = drive.at().horizontal_distance(from);
+                drive.hold(&[], RUN);
+                let again = [attack(drive), attack(drive)];
+                let as_rested = again.iter().any(|attack| {
+                    let blade = |(_, fragment): &(u8, String)| fragment == BLADE_ATTACK;
+                    *attack == rested || attack.as_ref().is_some_and(blade)
+                });
+                (ran_m < RAN_M || !as_rested).then(|| format!("ran {ran_m} m, then {again:?}"))
+            };
+            let plain = if group == 0 { &chains[..] } else { &[] };
+            for (name, ability, chain) in plain.iter().chain(&ability_chains) {
+                let mut drive = drawn();
+                for (keys, records) in chain {
+                    drive.hold(keys, *records);
+                }
+                drive.hold(&[], 2 * REST);
+                let ending = ability.and_then(|number| {
+                    let (_, ending) = HOLDING.iter().find(|(id, _)| *id == points[number].id)?;
+                    Some((KEYS[number], ending))
+                });
+                match ending {
+                    Some((key, Ending::SecondPress)) => drive.tap(key, REST),
+                    Some((_, Ending::Shots(shots))) => {
+                        for _ in 0..*shots {
+                            drive.tap(Key::Attack, REST);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(how) = held_after(&mut drive) {
+                    held.push(format!(
+                        "{class} {:?} {name}: {how}, rested {rested:?}",
+                        points.iter().map(|point| &point.id).collect::<Vec<_>>()
+                    ));
+                }
+                drive.ends(name);
+                held.append(&mut drive.errors);
+            }
+        }
+        held
+    });
+    assert!(held.is_empty(), "{} held:\n{}", held.len(), held.join("\n"));
+}
+
 /// A hit of each power level shakes the player with no script error, met by a block or not;
 /// one that no block meets plays a reaction of the full body from level 3 on
 /// ([`super::hit_reaction`]).
