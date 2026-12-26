@@ -27,7 +27,7 @@ use nw_formats::asset_catalog::{
 use nw_formats::azcs::AzcsError;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::PakError;
-use nw_world::area_levels::AreaLevels;
+use nw_world::area_levels::{AreaLevels, AreaPostfixes};
 use nw_world::capitals::{capital_id, parse_capitals};
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
@@ -54,7 +54,7 @@ use crate::collision::{PakIndex, detector_volume};
 use crate::dungeon_gates::listed_encounters;
 use crate::object_scripts::object_encounters;
 use crate::roads::without_azcs;
-use crate::world::area_levels;
+use crate::world::{area_levels, area_postfixes};
 
 /// The pak folder of the catacombs gameplay tiles.
 const CATACOMB_TILE_FOLDER: &str = "slices/catacombs/gameplay/tiles/";
@@ -1246,6 +1246,9 @@ pub struct MobTables {
     /// ([`crate::plant_gatherables::variation_gatherables`]): a slice's selected variant names
     /// its gatherable before its own controller does.
     pub variants: HashMap<(String, String), String>,
+    /// The vitals categories that there are: a mob whose category is not one of them has none
+    /// ([`AreaPostfixes::has`]).
+    pub categories: AreaPostfixes,
 }
 
 impl MobTables {
@@ -1256,6 +1259,7 @@ impl MobTables {
             families: &self.families,
             creatures: &self.creatures,
             variants: &self.variants,
+            categories: &self.categories,
         }
     }
 }
@@ -1282,6 +1286,7 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
                 )
             })
             .collect(),
+        categories: area_postfixes(tables),
     }
 }
 
@@ -1577,6 +1582,7 @@ fn build_encounter(
     encounter.spawner = entity.rules;
     encounter.schedule.clone_from(&entity.schedule);
     encounter.time_of_day = entity.time_of_day;
+    encounter.luck = entity.spawn_luck();
     if entity.schedule.is_some() {
         report.encounters_with_schedule += 1;
     }
@@ -1875,6 +1881,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,
             time_of_day: None,
+            luck: None,
             arena: None,
             given: None,
         })
@@ -2077,6 +2084,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             })
             .collect();
         let area_level = self.area_level;
+        let categories = self.mobs.categories;
         // Observed (retail captures): the two loot goblins whose spawner takes the level of its
         // area came with it (8 at 7487.8 3876.3 and 46 at 12889.4 7151.3; the row's level is 25).
         let mut target_mob = |variant: VitalsVariant| {
@@ -2091,7 +2099,9 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             }
             TargetMob {
                 vitals_id: variant.vitals_id,
-                category_id: variant.category_id,
+                category_id: Some(variant.category_id)
+                    .filter(|category| categories.has(category))
+                    .unwrap_or_default(),
                 level,
                 buckets: variant.buckets,
             }
@@ -2925,6 +2935,8 @@ pub struct MobSources<'a> {
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`MobTables::variants`]).
     pub variants: &'a HashMap<(String, String), String>,
+    /// The vitals categories that there are ([`MobTables::categories`]).
+    pub categories: &'a AreaPostfixes,
 }
 
 /// `asset` when it names a pak path.
@@ -3072,6 +3084,9 @@ mod tests {
     /// No variation rows: the slices' own gatherables.
     static NO_VARIANTS: std::sync::LazyLock<HashMap<(String, String), String>> =
         std::sync::LazyLock::new(HashMap::new);
+    /// The vitals categories of the tests' tables.
+    static CATEGORIES: std::sync::LazyLock<AreaPostfixes> =
+        std::sync::LazyLock::new(|| AreaPostfixes::of([], [VITALS]));
 
     const SCRIPT: &str = "slices/dungeon/levelscripts/testdungeon.dynamicslice";
     const ENCOUNTER: &str = "slices/dungeon_eventmanager/encounters/dg_enc_test_boss.dynamicslice";
@@ -3490,6 +3505,7 @@ mod tests {
                 families: &HashMap::new(),
                 creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &points,
             &mut report,
@@ -3600,6 +3616,7 @@ mod tests {
                 families: &HashMap::new(),
                 creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &[],
             &mut DungeonScriptsReport::default(),
@@ -3639,6 +3656,7 @@ mod tests {
                 families: &HashMap::new(),
                 creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &[],
             &mut report,
@@ -3698,6 +3716,7 @@ mod tests {
                 families: &HashMap::new(),
                 creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &[],
             &mut report,
@@ -3724,6 +3743,7 @@ mod tests {
                 families: &HashMap::new(),
                 creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &[],
             &mut report,
@@ -3829,6 +3849,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -3869,6 +3890,7 @@ mod tests {
                 families: &families,
                 creatures: &no_creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -3959,6 +3981,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -3987,6 +4010,12 @@ mod tests {
                 (SUMMONER, LEVEL, SUMMONER_AT, SUMMONER_SLICE),
                 (SWARMER, LEVEL, [4.0, 1.0, 0.0], SWARMER_SLICE),
             ]
+        );
+        assert!(
+            cave.members
+                .iter()
+                .all(|member| member.mob.category_id.is_empty()),
+            "a category name that is in no table is no category"
         );
         let pack = AssetRef {
             path: PACK.to_owned(),
@@ -4083,6 +4112,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &variants,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -4164,6 +4194,7 @@ mod tests {
                     families: &families,
                     creatures,
                     variants: &NO_VARIANTS,
+                    categories: &CATEGORIES,
                 },
                 &mut report,
             );
@@ -4257,6 +4288,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -4322,6 +4354,7 @@ mod tests {
                     families: &families,
                     creatures: &creatures,
                     variants: &NO_VARIANTS,
+                    categories: &CATEGORIES,
                 },
                 &mut report,
             );
@@ -4475,6 +4508,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -4598,6 +4632,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -4799,6 +4834,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -4833,6 +4869,7 @@ mod tests {
             families: &HashMap::new(),
             creatures: &CreatureRows::new(),
             variants: &NO_VARIANTS,
+            categories: &CATEGORIES,
         };
         let mut report = DungeonScriptsReport::default();
         let encounter = retail_placed_encounter(&mut source, &placement, mobs, &[], &mut report)
@@ -5012,6 +5049,7 @@ mod tests {
                 families: &HashMap::new(),
                 creatures: &CreatureRows::new(),
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &[],
             &mut DungeonScriptsReport::default(),
@@ -5549,6 +5587,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -5642,6 +5681,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );
@@ -5683,6 +5723,7 @@ mod tests {
                 families: &families,
                 creatures: &creatures,
                 variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
             },
             &mut report,
         );

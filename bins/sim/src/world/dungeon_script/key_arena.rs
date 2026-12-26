@@ -41,7 +41,7 @@ const INTERACT_REACH_M: f32 = 100.0;
 
 /// Whether a player at `at` is in `volume`: with its feet or the middle of its body, as for an
 /// encounter's own volume ([`super::detects`]).
-pub(super) fn holds(volume: &Detector, at: Position) -> bool {
+pub(in crate::world) fn holds(volume: &Detector, at: Position) -> bool {
     volume.contains([at.x, at.y, at.z]) || volume.contains([at.x, at.y, at.z + BODY_MIDDLE_M])
 }
 

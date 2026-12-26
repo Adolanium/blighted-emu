@@ -6,15 +6,19 @@
 //!
 //! Inferred: every sim of the open world rolls the same choices, so a choice whose mobs stand in
 //! the cells of two sims stands whole. The dice take the day ([`day_seed`]): a sim started
-//! another day rolls anew. Unknown: when a retail spawner whose luck failed rolls again (its
-//! `m_cooldownAfterConstraintFail` is set).
+//! another day rolls anew. Unknown: when a retail spawner of a scene whose luck failed rolls again
+//! (its `m_cooldownAfterConstraintFail` is set). A spawner that the level places itself throws again
+//! after its cooldown ([`throw_succeeds`]).
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nw_sim_core::{Dice, weighted};
 use nw_world::alias_spawners::SpawnLooks;
+use nw_world::level_script::SpawnLuck;
 use nw_world::random_encounters::{ChoiceSpawns, EncounterSpawns};
+
+use crate::mobs::ms_of_s;
 
 /// Seconds in one day.
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -74,6 +78,17 @@ pub fn keep_picked_choices(
     count
 }
 
+/// Whether the throw of spawner `spawner` (its index in the level's list) with luck `luck`
+/// succeeds at `now_ms`. It throws one time in each cooldown ([`SpawnLuck::again_s`]), so every
+/// look within one cooldown sees the same throw.
+///
+/// Observed (retail captures): no ghost scare in 41 passes within 4 m, so a lucky throw does not
+/// wait for a player.
+pub fn throw_succeeds(luck: SpawnLuck, spawner: u64, now_ms: u64) -> bool {
+    let throw = now_ms / ms_of_s(luck.again_s).max(1);
+    Dice::new((spawner << u32::BITS) ^ throw).chance(f64::from(luck.percent / CERTAIN_PERCENT))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +96,27 @@ mod tests {
     use nw_world::random_encounters::MobSpawn;
 
     const SEED: u64 = 7;
+
+    /// The ghost scares' masters: 1 % and 300 s.
+    #[test]
+    fn a_spawner_with_a_luck_throws_one_time_in_each_cooldown() {
+        const COOLDOWN_MS: u64 = 300_000;
+        const THROWS: u64 = 20_000;
+        const GHOST: SpawnLuck = SpawnLuck {
+            percent: 1.0,
+            again_s: 300.0,
+        };
+        for spawner in [0, 1, 77] {
+            let lucky: Vec<u64> = (0..THROWS)
+                .filter(|throw| throw_succeeds(GHOST, spawner, throw * COOLDOWN_MS))
+                .collect();
+            assert!((150..=250).contains(&lucky.len()), "{}", lucky.len());
+            for throw in lucky {
+                let last_ms = (throw + 1) * COOLDOWN_MS - 1;
+                assert!(throw_succeeds(GHOST, spawner, last_ms), "one throw");
+            }
+        }
+    }
 
     fn always(index: usize) -> MobSpawn {
         MobSpawn {
@@ -122,8 +158,7 @@ mod tests {
         );
     }
 
-    /// The master of Ebonscale Reach (`WorldEvent_RandomEncounter_Spawner_15EC`): ten scenes, seven
-    /// locations, `m_liveCount` 5.
+    /// A master of ten scenes, seven locations and `m_liveCount` 5.
     #[test]
     fn a_master_of_live_count_five_keeps_five_scenes_at_five_locations() {
         const SCENES: usize = 10;

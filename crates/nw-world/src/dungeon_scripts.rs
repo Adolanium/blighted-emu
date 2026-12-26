@@ -19,7 +19,9 @@ use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::collision::{Affine, Geometry, shape_contains};
-use crate::level_script::{BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnerRules};
+use crate::level_script::{
+    BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnLuck, SpawnerRules,
+};
 use crate::records::PatrolPath;
 use crate::slice_data::GUID_LEN;
 
@@ -672,6 +674,12 @@ pub struct Encounter {
     /// by day and the other by night.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_of_day: Option<crate::time_of_day::TimeOfDay>,
+    /// The luck of its spawner; `None` when it always spawns, or in an older table. Observed
+    /// (data, build 25810808): the masters of the 125 ghost scares of Brightwood and Weaver's Fen
+    /// (`WorldEvent_SpawnGroup_Single_Master_JumpScareGhost_00`) have 1 %, and 300 s to the next
+    /// throw. Observed (retail captures): no ghost in 41 passes within 4 m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luck: Option<SpawnLuck>,
     /// Its key arena part; `None` for another encounter, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arena: Option<Arena>,

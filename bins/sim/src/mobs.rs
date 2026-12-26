@@ -57,6 +57,7 @@ use crate::mob_ai::{
     Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
+use crate::random_encounters::throw_succeeds;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
@@ -532,7 +533,7 @@ const HALF: f32 = 0.5;
     clippy::cast_sign_loss,
     reason = "ms"
 )]
-fn ms_of_s(seconds: f32) -> u64 {
+pub(crate) fn ms_of_s(seconds: f32) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
 
@@ -2297,7 +2298,8 @@ impl Mobs {
                 if !self.owned.insert(index) {
                     continue;
                 }
-                if self.in_area_group(spawn) {
+                // A spawn with a luck comes by its throw (`SimWorld::hold_timed_spawns`).
+                if self.in_area_group(spawn) || spawn.luck.is_some() {
                     continue;
                 }
                 match self.make_world(index, spawn) {
@@ -2361,13 +2363,19 @@ impl Mobs {
         }
     }
 
-    /// Takes each owned spawn's mob out while `holds` (the spawn, whether its mob is in the
-    /// world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
-    /// only at some times of day ([`crate::world::day_night::TimedPlaces`]). Observed (ledger
+    /// The level's vitals spawns this sim's mobs come from, by spawn index.
+    pub fn spawns(&self) -> &[VitalsSpawn] {
+        &self.spawns
+    }
+
+    /// Takes each owned spawn's mob out while `holds` (the spawn's index, whether its mob is in
+    /// the world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
+    /// only at some times of day ([`crate::world::day_night::TimedPlaces`]) and those of a scene
+    /// that waits for a player. Observed (ledger
     /// `Playthrough_Part_18`, night at 2,040,836 ms): the mobs of day-only spawners sent their
     /// last groups 15 to 284 ms before the night's `SyncDayPhase`, and the mobs of night-only
     /// spawners came 18 and 35 ms after it.
-    pub fn hold_time_of_day(&mut self, holds: impl Fn(&VitalsSpawn, bool) -> bool) {
+    pub fn hold_spawns(&mut self, holds: impl Fn(u32, bool) -> bool) {
         let spawns = Arc::clone(&self.spawns);
         for index in self.owned.iter().copied().collect::<Vec<u32>>() {
             let Some(spawn) = spawns.get(index as usize) else {
@@ -2375,7 +2383,7 @@ impl Mobs {
             };
             let live = self.live.contains_key(&index);
             let [x, y, _] = spawn.position;
-            if live && !holds(spawn, true) {
+            if live && !holds(index, true) {
                 // live 2026-12-13: a night haven boss left at dawn with no line
                 tracing::info!(
                     mob = mob_entity(index),
@@ -2383,13 +2391,13 @@ impl Mobs {
                     level = spawn.level,
                     x,
                     y,
-                    "time of day spawn left"
+                    "held spawn left"
                 );
                 self.live.remove(&index);
                 self.awake.remove(&index);
                 self.left.push(mob_entity(index));
             } else if !live
-                && holds(spawn, false)
+                && holds(index, false)
                 && !self.in_area_group(spawn)
                 && let Some(mob) = self.make_world(index, spawn)
             {
@@ -2405,7 +2413,7 @@ impl Mobs {
                     level = spawn.level,
                     x,
                     y,
-                    "time of day spawn came"
+                    "held spawn came"
                 );
                 self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
@@ -2707,6 +2715,12 @@ impl Mobs {
             let Some(spawn) = self.spawn_of(index).cloned() else {
                 continue;
             };
+            if spawn
+                .luck
+                .is_some_and(|luck| !throw_succeeds(luck, index.into(), now_ms))
+            {
+                continue;
+            }
             if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
                 self.enter(index, mob);
@@ -2716,7 +2730,11 @@ impl Mobs {
     }
 
     /// What spawn `index` waits for when it is dead: its design override's time, else its
-    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the rule of its spawner.
+    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the time to its next throw when it
+    /// has a luck, else the rule of its spawner.
+    ///
+    /// An emptied zone does not shorten the time to a throw: the mirage elk's spawner has
+    /// `m_ignoreCooldownOverride` (Observed, its slice; that it means this is Inferred from the name).
     fn comeback_of(&self, index: u32) -> Comeback {
         let own_ms = self
             .overrides
@@ -2726,6 +2744,9 @@ impl Mobs {
             .or_else(|| self.structures.get(&index)?.respawn_ms);
         if let Some(own_ms) = own_ms {
             return Comeback::After(own_ms);
+        }
+        if let Some(luck) = self.spawn_of(index).and_then(|spawn| spawn.luck) {
+            return Comeback::After(ms_of_s(luck.again_s));
         }
         let creature_type = self
             .spawn_of(index)
@@ -2889,6 +2910,7 @@ impl Mobs {
                 let arch = self.ai.arch(mob.tree()?.archetype())?;
                 Some((
                     mob.position,
+                    arch,
                     arch.group_aggro_distance?,
                     arch.group_aggro_cap?,
                 ))
@@ -3393,6 +3415,7 @@ mod tests {
     use nw_formats::objectstream::lowercase_crc32;
     use nw_sim_core::{Ground, MobState};
     use nw_world::WorldFile;
+    use nw_world::level_script::SpawnLuck;
     use nw_world::records::{AiBehaviour, AiProfile, SpawnAi as DesignSpawn};
 
     use super::*;
@@ -4886,6 +4909,35 @@ mod tests {
         assert_eq!(at(&mobs, 0).x, SPAWN_X);
         let mob = mobs.get(entity).expect("mob");
         assert_eq!(mob.health.current(), mob.health.max());
+    }
+
+    /// The mirage elk (`randomencounter_actor_1wp_stand_mirageelemental`, luck 1 %): it does not
+    /// stand as its cell comes, and a dead one comes back only by a throw that succeeds.
+    #[test]
+    fn a_mob_with_a_luck_comes_only_by_its_throw() {
+        const COOLDOWN_S: f32 = 3_600.0;
+        let elk = |percent| VitalsSpawn {
+            luck: Some(SpawnLuck {
+                percent,
+                again_s: COOLDOWN_S,
+            }),
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        };
+        let cooldown_ms = ms_of_s(COOLDOWN_S);
+        for (percent, back) in [(0.0, vec![]), (100.0, vec![mob_entity(0)])] {
+            let mut mobs = mobs(vec![elk(percent)]);
+            mobs.set_cells(every);
+            assert!(mobs.live_entities().is_empty(), "its cell brings no elk");
+            let mob = mobs.make_world(0, &elk(percent)).expect("mob");
+            mobs.enter(0, mob);
+            let mob = mobs.get_mut(mob_entity(0)).expect("mob");
+            mob.health.take(mob.health.max());
+            mobs.died(mob_entity(0), 0);
+            tick(&mut mobs, &[], cooldown_ms - RESPAWN_LOOK_MS);
+            assert!(mobs.take_respawned().is_empty(), "before its cooldown");
+            tick(&mut mobs, &[], cooldown_ms);
+            assert_eq!(mobs.take_respawned(), back, "luck {percent} %");
+        }
     }
 
     #[test]

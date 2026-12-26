@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::instanced_loot::InstancedGather;
 use crate::interact_tags::InteractTagged;
-use crate::level_script::SpawnerKind;
+use crate::level_script::{SpawnLuck, SpawnerKind};
 use crate::refresh_zones::{RefreshZone, ZoneUse};
 use crate::slice_data::{GUID_LEN, SpawnedSlice};
 use crate::stations::CraftingStation;
@@ -229,6 +229,9 @@ pub struct VitalsSpawn {
     pub territory_ids: Vec<u16>,
     /// the respawn times of its spawner; `None`: no spawner entity found on its place
     pub respawn: Option<SpawnerRespawn>,
+    /// The luck of its spawner; `None`: it always stands, or its luck is its scene's
+    /// ([`crate::random_encounters`]).
+    pub luck: Option<SpawnLuck>,
 }
 
 /// The respawn times of the spawner of a vitals spawn.
