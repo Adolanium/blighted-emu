@@ -36,13 +36,14 @@ use super::tests::{
     CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, settings, table, test_spawn,
     world_with_combat,
 };
-use super::{Body, HandoffStart, Player, SimWorld, Vitals, gear};
+use super::{Body, HandoffStart, Player, SimWorld, Vitals, WorldSettings, gear};
 use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
 
 mod cut_input;
 mod horse;
+mod side_by_side;
 mod sim_line;
 mod trial_floor;
 
@@ -174,6 +175,53 @@ fn installed() -> &'static Installed {
     })
 }
 
+/// A world of the installed content with a floor and no player, with a mob at each x of `mobs`,
+/// and with the settings that `set` changes.
+fn installed_world(mobs: &[f32], set: impl FnOnce(&mut WorldSettings)) -> SimWorld {
+    let installed = installed();
+    let config = crate::config::tests::committed();
+    let mut combat = config.combat_settings(
+        Arc::clone(&installed.data),
+        Arc::from([]),
+        Arc::new(crate::mob_ai::test_support::test_ai(&[MOB])),
+        Arc::clone(&installed.scripts),
+    );
+    combat.spawns = mobs
+        .iter()
+        .map(|x| VitalsSpawn {
+            vitals_id: lowercase_crc32(MOB),
+            level: MOB_LEVEL,
+            ..test_spawn(*x)
+        })
+        .collect();
+    let mut settings = settings(MANY, MAX_PLAYERS);
+    settings.limits = config.move_limits().expect("the server's limits");
+    set(&mut settings);
+    let mut world = world_with_combat(settings, combat);
+    world.content = Arc::clone(&installed.content);
+    world.ground = Arc::new(Floor::at(FLOOR_M));
+    world.set_table(&table(&["sim-a"])).expect("table");
+    world
+}
+
+/// Player `number` joins `world` at `x` with `items` in its main hand options.
+fn join_with(world: &mut SimWorld, (number, x): (u64, f32), items: &[&str]) -> Entity {
+    join(world, number, x);
+    let entity = world.player_by_number(number).expect("player");
+    let kits = &installed().content.kits;
+    let mut worn = gear::Gear::starter(kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+        .expect("kit");
+    for (item, slot_id) in items
+        .iter()
+        .zip([slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2])
+    {
+        let item = kits.item(item).expect("weapon");
+        worn.wear_new(item, slot_id).expect("worn");
+    }
+    world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+    entity
+}
+
 /// A world with one player of the installed content.
 struct Drive {
     world: SimWorld,
@@ -196,42 +244,8 @@ impl Drive {
     /// The player holds `items` in its main hand options, the first drawn, and a mob stands in
     /// its reach when `mob`.
     fn new(items: &[&str], mob: bool) -> Self {
-        let installed = installed();
-        let config = crate::config::tests::committed();
-        let mut combat = config.combat_settings(
-            Arc::clone(&installed.data),
-            Arc::from([]),
-            Arc::new(crate::mob_ai::test_support::test_ai(&[MOB])),
-            Arc::clone(&installed.scripts),
-        );
-        combat.spawns = mob
-            .then(|| VitalsSpawn {
-                vitals_id: lowercase_crc32(MOB),
-                level: MOB_LEVEL,
-                ..test_spawn(MOB_X)
-            })
-            .into_iter()
-            .collect();
-        let mut settings = settings(MANY, MAX_PLAYERS);
-        settings.limits = config.move_limits().expect("the server's limits");
-        let mut world = world_with_combat(settings, combat);
-        world.content = Arc::clone(&installed.content);
-        world.ground = Arc::new(Floor::at(FLOOR_M));
-        world.set_table(&table(&["sim-a"])).expect("table");
-        join(&mut world, PLAYER, PLAYER_X);
-        let entity = world.player_by_number(PLAYER).expect("player");
-        let kits = &installed.content.kits;
-        let mut worn =
-            gear::Gear::starter(kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
-                .expect("kit");
-        for (item, slot_id) in items
-            .iter()
-            .zip([slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2])
-        {
-            let item = kits.item(item).expect("weapon");
-            worn.wear_new(item, slot_id).expect("worn");
-        }
-        world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+        let mut world = installed_world(if mob { &[MOB_X] } else { &[] }, |_| {});
+        let entity = join_with(&mut world, (PLAYER, PLAYER_X), items);
         Self::of(world, entity)
     }
 

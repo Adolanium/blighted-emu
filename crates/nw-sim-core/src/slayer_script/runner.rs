@@ -316,6 +316,7 @@ mod local_data_tests {
         ComponentTables, Gauge, PlayerVitals, PredictedEffect, StatMultipliers,
     };
     use super::super::hands::local_data_tests::has;
+    use super::super::homing::LONGEST_RADIUS_M;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
     use super::super::motion::BodyStep;
@@ -2148,6 +2149,16 @@ mod local_data_tests {
                             })
                             .contains(&lowercase_crc32(&node.id));
                             reaches |= records.iter().any(|record| reaches_the_world(&record.step));
+                            let homings = asked(&records, |action| match action {
+                                StepAction::Homing(step) => Some(step.radius_m),
+                                _ => None,
+                            });
+                            if let Some(radius_m) = homings
+                                .into_iter()
+                                .find(|radius| *radius > LONGEST_RADIUS_M)
+                            {
+                                wrong.push(format!("{} homes over {radius_m} m", node.id));
+                            }
                             played.push(base(&records));
                         }
                     }

@@ -185,7 +185,8 @@ pub enum InputPart {
     /// The script of each record ([`crate::world`]'s `script_step`, a part of
     /// [`Self::Move`]).
     MoveActions,
-    /// The body physics of each record (a part of [`Self::Move`]).
+    /// The script and the body physics of each record (a part of [`Self::Move`]). The tick threads
+    /// add their times together: the sum is thread time, not wall time.
     MoveBody,
     /// The check of the new place and its footing (a part of [`Self::Move`]).
     MovePlace,
@@ -394,6 +395,8 @@ impl BundleEntity {
 /// A place where the loop thread waits for the tick threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinSite {
+    /// The moves of the players' inputs.
+    Inputs,
     /// The mob trees.
     Think,
     /// The cards of the players and mobs.
@@ -404,7 +407,7 @@ pub enum JoinSite {
 
 impl JoinSite {
     /// Every site, in [`Self::index`] order.
-    pub const ALL: [Self; 3] = [Self::Think, Self::Cards, Self::Bundles];
+    pub const ALL: [Self; 4] = [Self::Inputs, Self::Think, Self::Cards, Self::Bundles];
 
     /// The place of the site in [`Self::ALL`].
     #[must_use]
@@ -416,6 +419,7 @@ impl JoinSite {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Inputs => "inputs",
             Self::Think => "think",
             Self::Cards => "cards",
             Self::Bundles => "bundles",

@@ -24,6 +24,11 @@ const CLOSE: f32 = 1e-3;
 /// Half, for the width of the cone on each side.
 const HALF: f32 = 0.5;
 
+/// The longest `m_radius` of the 229 homings of the player's script (step table of 2026-12-20,
+/// build 25810808: 20 m in one, at most 8 m in 220; the 8 that set none keep the 7 m of the step's
+/// constructor `FUN_1445fe860`), m.
+pub const LONGEST_RADIUS_M: f32 = 20.0;
+
 /// A body it can go to, with its number.
 pub type Target = (u64, CharacterBody);
 
@@ -75,6 +80,14 @@ impl HomingRun {
     #[must_use]
     pub fn yaw(&self) -> Option<f32> {
         self.target.map(|_| self.yaw)
+    }
+
+    /// Whether it follows the body `number`, or that body at `at` on the ground plane is at most
+    /// `more_m` out of its reach.
+    #[must_use]
+    pub fn may_read(&self, number: u64, at: [f32; 2], more_m: f32) -> bool {
+        self.target.is_some_and(|(held, _)| held == number)
+            || (at[0] - self.start[0]).hypot(at[1] - self.start[1]) <= self.step.radius_m + more_m
     }
 
     /// How well `body` fits as its target; `None` when it is out of reach.
@@ -492,6 +505,19 @@ mod tests {
             };
             assert_eq!(run.drive(clip, body, (None, bodies), FRAME_S), clip);
         }
+    }
+
+    /// It reads the bodies in its reach from its start and, wherever that is, the one it follows.
+    #[test]
+    fn it_reads_the_bodies_in_reach_and_the_one_it_follows() {
+        const MORE_M: f32 = 1.0;
+        const FAR: [f32; 2] = [0.0, 100.0];
+        let mut run = from_rest(step());
+        assert!(run.may_read(1, [0.0, REACH_M + MORE_M], MORE_M));
+        assert!(!run.may_read(1, [0.0, REACH_M + MORE_M + 0.1], MORE_M));
+        run.follow(None, &[(1, foe(0.0, 2.0))]);
+        assert!(run.may_read(1, FAR, MORE_M));
+        assert!(!run.may_read(2, FAR, MORE_M));
     }
 
     /// The nearer of two targets on one line wins; the lock wins over both.

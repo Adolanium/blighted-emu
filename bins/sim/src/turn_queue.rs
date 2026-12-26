@@ -41,6 +41,12 @@ impl<K: PartialEq + Clone, T> TurnQueue<K, T> {
         }
     }
 
+    /// The client whose turn it is.
+    #[must_use]
+    pub fn next_client(&self) -> Option<&K> {
+        self.clients.front().map(|(client, _)| client)
+    }
+
     /// The oldest work of the client whose turn it is.
     pub fn next_turn(&mut self) -> Option<(K, T)> {
         let (client, mut waiting) = self.clients.pop_front()?;
@@ -71,10 +77,31 @@ mod tests {
             queue.push(&'a', work);
         }
         queue.push(&'b', 10);
+        assert_eq!(queue.next_client(), Some(&'a'));
         assert_eq!(queue.next_turn(), Some(('a', 1)));
+        assert_eq!(queue.next_client(), Some(&'b'));
         queue.put_first(&'a', vec![7, 8]);
         let rest: Vec<(char, i32)> = std::iter::from_fn(|| queue.next_turn()).collect();
         assert_eq!(rest, [('b', 10), ('a', 7), ('a', 8), ('a', 2), ('a', 3)]);
         assert!(queue.is_empty());
+        assert_eq!(queue.next_client(), None);
+    }
+
+    /// With more clients than a batch holds, each batch starts with the client after the last one
+    /// of the batch before: no client is the first of each.
+    #[test]
+    fn a_batch_starts_where_the_last_one_ended() {
+        const BATCH: usize = 3;
+        let mut queue = TurnQueue::default();
+        for work in 1..=3 {
+            for client in ['a', 'b', 'c', 'd'] {
+                queue.push(&client, work);
+            }
+        }
+        let turns: Vec<char> = std::iter::from_fn(|| queue.next_turn())
+            .map(|(client, _)| client)
+            .collect();
+        let firsts: Vec<char> = turns.chunks(BATCH).map(|batch| batch[0]).collect();
+        assert_eq!(firsts, ['a', 'd', 'c', 'b']);
     }
 }

@@ -862,8 +862,8 @@ impl SimConfig {
         self.combat.seed.unwrap_or_else(random_seed)
     }
 
-    /// Threads of the kept tick pool (mob trees and bundles): `tick_threads`, or every core when it
-    /// is 0.
+    /// Threads of the kept tick pool (player inputs, mob trees and bundles): `tick_threads`, or
+    /// every core when it is 0.
     pub fn tick_threads(&self) -> usize {
         if self.tick_threads == ALL_CORES {
             std::thread::available_parallelism().map_or(1, NonZeroUsize::get)

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use nw_bus::{CellTable, ConnectionRef};
 use nw_common::logging::init_logging;
+use nw_messages::client_input::ClientInputMsg;
 use nw_messages::{ClientControls, ClientKey, InputDevice, InputPosition, InputRecord};
 use nw_sim_core::way_search::pool_threads;
 use nw_sim_core::{CellGrid, Ground, MobState, Position, level_bounds};
@@ -301,7 +302,7 @@ fn measure(
         let measured = tick > WARM_UP_TICKS;
         // The input counter of the client wraps, as the game's 16-bit one does.
         let counter = tick as u16;
-        let inputs_started = Instant::now();
+        let mut sent = Vec::with_capacity(clients.len());
         for client in clients.iter_mut() {
             let camera = InputPosition::from_metres(
                 client.at.x,
@@ -315,14 +316,30 @@ fn measure(
                 &still
             };
             let record = InputRecord::frame(counter, frame_s, VIEW, camera, &forward, before);
-            let sent: Vec<InputRecord> = std::iter::once(record.clone())
+            let records: Vec<InputRecord> = std::iter::once(record.clone())
                 .chain(client.last.replace(record))
                 .collect();
-            if let Some((_, next)) = world.move_from_input(&client.connection, &sent, now_ms) {
-                client.at = next;
+            sent.push(ClientInputMsg {
+                records,
+                ..ClientInputMsg::default()
+            });
+        }
+        let at_once = world.inputs_at_once();
+        let inputs_started = Instant::now();
+        for (clients, sent) in clients.chunks_mut(at_once).zip(sent.chunks(at_once)) {
+            let inputs: Vec<_> = clients
+                .iter()
+                .zip(sent)
+                .map(|(client, input)| (&client.connection, input))
+                .collect();
+            let outcomes = world.client_inputs(&inputs, now_ms);
+            for (client, outcome) in clients.iter_mut().zip(outcomes) {
+                if let Some((_, next)) = outcome.moved {
+                    client.at = next;
+                }
             }
             if !measured {
-                check_memory(&format!("an input of tick {tick}"))?;
+                check_memory(&format!("the inputs of tick {tick}"))?;
             }
         }
         let inputs = inputs_started.elapsed();

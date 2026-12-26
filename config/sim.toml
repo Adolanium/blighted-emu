@@ -116,8 +116,8 @@ forward_ttl_ms = 10000
 # A copy of a player or mob of a neighbour sim goes away when the neighbour has not renewed it
 # for this many milliseconds.
 ghost_ttl_ms = 1000
-# The threads that build the network updates. 0 uses every CPU core. Give each sim fewer
-# threads when several sims share one machine.
+# The threads that move the players, run the mobs and build the network updates. 0 uses every
+# CPU core. Give each sim fewer threads when several sims share one machine.
 tick_threads = 0
 # How often, in milliseconds, the sim saves its players to the world database.
 save_interval_ms = 10000
