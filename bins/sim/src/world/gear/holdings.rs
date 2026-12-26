@@ -216,6 +216,11 @@ fn take_out(
 }
 
 impl Stack {
+    /// Whether it is an unlocked stack of item `item_id` (any case).
+    fn is_free(&self, item_id: &str) -> bool {
+        !self.item.locked && self.item_id.eq_ignore_ascii_case(item_id)
+    }
+
     /// What it keeps over a save and a handoff.
     pub(super) fn state(&self) -> ItemState {
         ItemState {
@@ -1054,6 +1059,54 @@ impl Gear {
                 })
             })
             .collect()
+    }
+
+    /// How many of `item_id` (any case) the bag holds, `with_storage` also all the storage chests:
+    /// their locked stacks count not, as in the client's crafting list.
+    pub(in crate::world) fn held_count(&self, item_id: &str, with_storage: bool) -> u32 {
+        let stored = self
+            .holdings
+            .storages
+            .values()
+            .flatten()
+            .flatten()
+            .filter(|stack| with_storage && stack.is_free(item_id))
+            .map(|stack| stack.item.quantity)
+            .fold(0_u32, u32::saturating_add);
+        self.bag_count(item_id).saturating_add(stored)
+    }
+
+    /// Takes up to `quantity` of `item_id` (any case) out of the storage chests in a change of sync
+    /// reason `sync`, emptying the slots of the stacks it uses up.
+    pub(in crate::world) fn take_stored(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) {
+        let mut left = quantity;
+        for (storage, slots) in &mut self.holdings.storages {
+            for slot in slots.iter_mut() {
+                let Some(stack) = slot
+                    .as_mut()
+                    .filter(|stack| left > 0 && stack.is_free(item_id))
+                else {
+                    continue;
+                };
+                let taken = left.min(stack.item.quantity);
+                stack.item.quantity -= taken;
+                stack.reason = sync;
+                left -= taken;
+                if stack.item.quantity == 0 {
+                    *slot = None;
+                }
+                self.holdings.storages_changed.insert(*storage);
+            }
+        }
+        if left < quantity {
+            self.touched();
+            self.note_items(why, item_id, -i64::from(quantity - left));
+        }
     }
 
     /// The total quantity of each item over every storage chest of the player, by item id.
