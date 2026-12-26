@@ -1058,7 +1058,7 @@ const LORE_ACHIEVEMENT_PREFIX: &str = "Lore_unlock_";
 
 /// The key of a lore title in [`LoreNotes`]: lowercase, without the localized mark `@` the
 /// client and `LoreData` start it with.
-fn lore_title_key(title: &str) -> String {
+pub(crate) fn lore_title_key(title: &str) -> String {
     title.trim_start_matches(LOCALIZED_MARK).to_lowercase()
 }
 

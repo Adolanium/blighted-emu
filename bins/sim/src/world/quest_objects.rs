@@ -338,8 +338,9 @@ impl SimWorld {
     /// retail) and the note's achievement ([`crate::player_content::LoreNote::achievement`]) is
     /// set, an event of its quest; the first read also
     /// fires the achievement's game event. A title that is no
-    /// `LoreData` title, or whose lore point is not within reach of the player, is refused
-    /// (status 2, Inferred as for a busy gather): a client cannot read lore from anywhere.
+    /// `LoreData` title, or whose note is not within reach of the player, on the level or on an
+    /// encounter's object, is refused (status 2, Inferred as for a busy gather): a client cannot
+    /// read lore from anywhere.
     pub(super) fn read_lore(
         &mut self,
         entity: Entity,
@@ -360,6 +361,9 @@ impl SimWorld {
                     .lore_points
                     .within(note.id, at, LORE_REACH_M)
                     .is_empty()
+                    || self
+                        .encounter_objects
+                        .has_lore(&note.title, at, LORE_REACH_M)
             })
         });
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {

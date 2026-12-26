@@ -48,13 +48,16 @@ use nw_world::level_script::{SPAWNER_SETTINGS_TYPE, VARIATION_DATA_TYPE};
 use nw_world::prefab_slices::ALC;
 use nw_world::random_encounters::RandomEncounters;
 use nw_world::seasonal_spawns::{ROW_LEVEL, SeasonalSpawns};
-use nw_world::slice_components::{ReplicatedComponent, replicated_components};
+use nw_world::slice_components::{ReplicatedComponent, replicated_components, slice_parts};
+use nw_world::stations::INTERACT_NAME;
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;
 use crate::slice_spawns::SliceSpawns;
-use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state, variation};
+use crate::slice_states::{
+    ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
+};
 use crate::war_forts::Slice;
 
 /// A quaternion that turns nothing.
@@ -212,6 +215,8 @@ pub fn build_encounter_slices(
                     .iter()
                     .map(|member| Ok(hex::encode(member.encode()?)))
                     .collect::<Result<_, ToolError>>()?,
+                lore_title: lore_title(&slice),
+                nw_tags: nw_tags(&slice.root),
                 ..TownPropRow::default()
             });
         }
@@ -249,6 +254,20 @@ pub fn build_encounter_slices(
         service_table::write(&table, &report.paths[place])?;
     }
     Ok(report)
+}
+
+/// The title of the lore note that a player reads on `slice`: its name, as `LoreData` and the
+/// client's read request write it.
+fn lore_title(slice: &Slice) -> Option<String> {
+    let parts = slice_parts(&slice.root);
+    parts
+        .iter()
+        .find(|part| part.class == READING_INTERACTION)?;
+    parts
+        .iter()
+        .filter(|part| part.class == INTERACT_NAME)
+        .find_map(|part| part.text("m_name"))
+        .map(str::to_owned)
 }
 
 /// The first members of a slice; `None` for a slice the table leaves out.
@@ -535,5 +554,22 @@ mod tests {
             Vec::new(),
         );
         assert!(object_members(&nested, &spawner_rows).is_some());
+    }
+
+    /// The note of tarot card 10, which only an encounter leaves.
+    #[test]
+    fn a_slice_with_a_reading_interaction_names_its_lore_note() {
+        const TITLE: &str = "@Topic_17_Nighthaven_Title_03_10";
+        let name = || {
+            let title = Element::with_value(lowercase_crc32("m_name"), TITLE.as_bytes().to_vec());
+            component(INTERACT_NAME, 0, vec![title])
+        };
+        let note = read(
+            vec![name(), component(READING_INTERACTION, 0, Vec::new())],
+            Vec::new(),
+        );
+        assert_eq!(lore_title(&note).as_deref(), Some(TITLE));
+        let chest = read(vec![name()], Vec::new());
+        assert_eq!(lore_title(&chest), None);
     }
 }

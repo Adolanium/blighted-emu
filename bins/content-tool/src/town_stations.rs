@@ -264,6 +264,8 @@ impl Maker<'_> {
             slice: Some(slice.to_owned()),
             station,
             members,
+            lore_title: None,
+            nw_tags: Vec::new(),
         });
         Ok(())
     }
