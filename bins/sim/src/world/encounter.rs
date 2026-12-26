@@ -1620,6 +1620,7 @@ pub(crate) mod tests {
         let at = |metres: f32| nw_sim_core::Seen {
             entity: OWNER,
             position: point(RUIN_AT[0] + metres, RUIN_AT[1], RUIN_AT[2]),
+            facing: None,
         };
         let ground = nw_sim_core::test_support::NoGround;
         mobs.tick(&[at(15.0)], legion_at + 1, &ground, 1);
@@ -2029,6 +2030,7 @@ pub(crate) mod tests {
                 x: place.x + metres,
                 ..place
             },
+            facing: None,
         }
     }
 

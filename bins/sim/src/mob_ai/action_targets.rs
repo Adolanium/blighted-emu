@@ -345,6 +345,7 @@ mod tests {
                 x: START.x + metres,
                 ..START
             },
+            facing: None,
         }
     }
 

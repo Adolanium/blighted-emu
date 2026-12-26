@@ -1132,7 +1132,7 @@ struct Summoned {
 /// What every mind reads in a tick.
 struct TickView<'a> {
     ai: &'a MobAi,
-    players: &'a SpatialGrid<u64>,
+    players: &'a PlayerGrid,
     personal: &'a FxHashMap<u32, Personal>,
     ground: &'a (dyn Ground + Sync),
     wake_m: f32,
@@ -1153,6 +1153,18 @@ fn health_share(mob: &Mob) -> f32 {
     share
 }
 
+/// The players of a tick by place: entity number and facing.
+type PlayerGrid = SpatialGrid<(u64, Option<f32>)>;
+
+/// The player of an entry of a [`PlayerGrid`].
+fn seen_of(((entity, facing), position): ((u64, Option<f32>), Position)) -> Seen {
+    Seen {
+        entity,
+        position,
+        facing,
+    }
+}
+
 impl TickView<'_> {
     /// The players mob `index` at `at` may take as targets: those within the wake radius; a
     /// personal mob's owner only, once it is not held.
@@ -1161,8 +1173,8 @@ impl TickView<'_> {
         self.players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= self.wake_m)
-            .filter(|(entity, _)| personal.is_none_or(|mob| !mob.held && mob.owner == *entity))
-            .map(|(entity, position)| Seen { entity, position })
+            .map(seen_of)
+            .filter(|seen| personal.is_none_or(|mob| !mob.held && mob.owner == seen.entity))
             .collect()
     }
 
@@ -2493,7 +2505,7 @@ impl Mobs {
             return Vec::new();
         };
         for player in players {
-            player_grid.insert(player.entity, player.position);
+            player_grid.insert((player.entity, player.facing), player.position);
         }
         let mut clock = PartClock::new();
         self.respawn_due(players, &player_grid, now_ms);
@@ -2715,7 +2727,7 @@ impl Mobs {
     /// `players` (`player_grid` holds them by place), but no held one ([`Mobs::hold_gm`]); on a
     /// sim whose world mobs do not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs
     /// only. Looks one time in each [`RESPAWN_LOOK_MS`].
-    fn respawn_due(&mut self, players: &[Seen], player_grid: &SpatialGrid<u64>, now_ms: u64) {
+    fn respawn_due(&mut self, players: &[Seen], player_grid: &PlayerGrid, now_ms: u64) {
         let look = Some(now_ms / RESPAWN_LOOK_MS);
         if std::mem::replace(&mut self.respawn_look, look) == look {
             return;
@@ -3005,7 +3017,7 @@ impl Mobs {
     fn chase(
         &mut self,
         index: u32,
-        players: &SpatialGrid<u64>,
+        players: &PlayerGrid,
         wake_m: f32,
         now_ms: u64,
         ground: &dyn Ground,
@@ -3024,8 +3036,8 @@ impl Mobs {
         let seen: Vec<Seen> = players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= wake_m)
-            .filter(|(entity, _)| !personal.held && personal.owner == *entity)
-            .map(|(entity, position)| Seen { entity, position })
+            .map(seen_of)
+            .filter(|seen| !personal.held && personal.owner == seen.entity)
             .collect();
         let Mind::Chase(brain) = &mut mob.mind else {
             return None;
@@ -3533,6 +3545,7 @@ mod tests {
                 y: ROW_Y,
                 z: HEIGHT,
             },
+            facing: None,
         }
     }
 
@@ -4790,6 +4803,7 @@ mod tests {
                 y: SPAWN_PLACE.y + north * distance_m,
                 ..SPAWN_PLACE
             },
+            facing: None,
         }
     }
 
@@ -6273,6 +6287,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 4.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut strikes: Vec<(u64, MobAttackIntent)> = Vec::new();
         let mut fragments = [Vec::new(), Vec::new()];
@@ -6388,6 +6403,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut rows: Vec<String> = Vec::new();
         let mut fragments = Vec::new();
@@ -6453,6 +6469,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + FAR_M,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -6538,6 +6555,7 @@ mod retail_tests {
                 y: spawn.position[1],
                 z: spawn.position[2],
             },
+            facing: None,
         };
         let [east_m, north_m, up_m] = NEAR_OFFSET_M;
         let near = Seen {
@@ -6676,6 +6694,7 @@ mod retail_tests {
                 y: spawn.position[1],
                 z: spawn.position[2],
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -6955,6 +6974,7 @@ mod retail_tests {
                     Seen {
                         entity: PLAYER + u64::from(boar),
                         position,
+                        facing: None,
                     }
                 })
                 .collect();
@@ -7116,6 +7136,7 @@ mod retail_tests {
                         y: home.y + ahead_m,
                         ..*home
                     },
+                    facing: None,
                 })
                 .collect();
             struck += mobs
@@ -7159,6 +7180,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         // His damage table's rows of the great axe attacks and of the anchor slam
         // (`javelindata_damagetable_damned_firstmate`).
@@ -7206,6 +7228,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7268,6 +7291,7 @@ mod retail_tests {
                     y: centre.y + CIRCLE_M * angle.cos(),
                     ..centre
                 },
+                facing: None,
             };
             let close = fragments
                 .last()
@@ -7403,6 +7427,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let moves = fragment_moves(&mut mobs, mob_entity(0), (player, &Flat), FIGHT_MS, DODGE);
         assert!(!moves.is_empty(), "he dodges back");
@@ -7436,6 +7461,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let moves = fragment_moves(&mut mobs, mob_entity(0), (player, &Flat), FIGHT_MS, DASH);
         assert!(!moves.is_empty(), "it dashes back");
@@ -7483,6 +7509,7 @@ mod retail_tests {
                     y,
                     z: ground.height_at(x, y).unwrap_or(place[2]),
                 },
+                facing: None,
             };
             mobs.tick(&[player], now, &ground, 1);
             let Some((shown, action, fragment)) = mobs.shown(mob_entity(0)) else {
@@ -7562,6 +7589,7 @@ mod retail_tests {
                 y: JAVELINEER_SPAWN[1],
                 z: JAVELINEER_SPAWN[2],
             },
+            facing: None,
         };
         let dashes = fragment_moves(
             &mut mobs,
@@ -7605,6 +7633,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 z: HEIGHT,
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7653,6 +7682,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 z: HEIGHT,
             },
+            facing: None,
         };
         let mut farthest: f32 = 0.0;
         let mut nearest: f32 = 0.0;
@@ -7714,6 +7744,7 @@ mod retail_tests {
                     y: super::tests::ROW_Y + 2.0,
                     z: HEIGHT,
                 },
+                facing: None,
             };
             let seen: &[Seen] = if now < RUN_UNTIL_MS { &[player] } else { &[] };
             mobs.tick(seen, now, &Flat, 1);
@@ -7859,6 +7890,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(JANSZOON_SPAWN[2]),
             },
+            facing: None,
         }
     }
 
@@ -8069,6 +8101,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(home.z),
                     },
+                    facing: None,
                 };
                 mobs.tick(&[player], now, &ground, 1);
                 played(&mobs, mob_entity(0), &mut trace.0, &mut trace.1);
@@ -8092,6 +8125,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(out.z),
                     },
+                    facing: None,
                 }
             };
             for later in (now..now + AFTER_MS).step_by(TICK_MS as usize) {
@@ -8215,6 +8249,7 @@ mod retail_tests {
                 x: STOOD.x + 1.0,
                 ..STOOD
             },
+            facing: None,
         };
         let watcher = Seen {
             entity: WATCHER,
@@ -8222,6 +8257,7 @@ mod retail_tests {
                 x: STOOD.x + WATCHER_M,
                 ..STOOD
             },
+            facing: None,
         };
         let mut resets = 0;
         let mut was_returning = false;
@@ -8369,6 +8405,7 @@ mod retail_tests {
                                 y: home.y,
                                 z: ground.height_at(x, home.y).unwrap_or(home.z),
                             },
+                            facing: None,
                         }
                     })
                     .collect()
@@ -8436,6 +8473,7 @@ mod retail_tests {
                     y: home.y,
                     z: ground.height_at(x, home.y).unwrap_or(home.z),
                 },
+                facing: None,
             }
         };
         mobs.provoke(mob, PLAYER, 0);
@@ -8541,6 +8579,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(home.z),
                     },
+                    facing: None,
                 };
                 mobs.provoke(mob_entity(0), PLAYER, 0);
                 let mut trace = (None, Vec::new());
@@ -8589,6 +8628,7 @@ mod retail_tests {
                     y,
                     z: ground.height_at(x, y).unwrap_or(home.z),
                 },
+                facing: None,
             };
             mobs.provoke(mob_entity(0), PLAYER, 0);
             let mut trace = (None, Vec::new());
@@ -8641,6 +8681,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(home.z),
             },
+            facing: None,
         };
         mobs.provoke(mob_entity(0), PLAYER, 0);
         let mut trace = (None, Vec::new());
@@ -8672,6 +8713,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(here.z),
             },
+            facing: None,
         }
     }
 
@@ -8900,6 +8942,7 @@ mod retail_tests {
                         y,
                         z: HEIGHT,
                     },
+                    facing: None,
                 }
             })
             .collect();
@@ -8991,6 +9034,7 @@ mod retail_tests {
                     y: position[1],
                     z: position[2],
                 },
+                facing: None,
             };
             let mut visited = vec![false; points.len()];
             for now in (0..WALK_MS).step_by(TICK_MS as usize) {
@@ -9097,6 +9141,7 @@ mod retail_tests {
             let player = Seen {
                 entity: PLAYER,
                 position: Position { x, y, z },
+                facing: None,
             };
             let mut mobs = retail_mobs(Vec::new(), &[(JAVELINEER_ID, asset(JAVELINEER))]);
             let entity = mobs
@@ -9485,6 +9530,7 @@ mod retail_tests {
                         y: spawn.position[1],
                         z: spawn.position[2],
                     },
+                    facing: None,
                 });
             }
             let mut visited: Vec<Vec<bool>> = entities
@@ -9699,6 +9745,7 @@ mod retail_tests {
                 y: watcher_y,
                 z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
             },
+            facing: None,
         };
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
@@ -9797,6 +9844,7 @@ mod retail_tests {
                 y: watcher_y,
                 z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
             },
+            facing: None,
         };
         let mut off_since = None;
         let mut moved: f32 = 0.0;
@@ -9892,6 +9940,7 @@ mod retail_tests {
                     y: watcher_y,
                     z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
                 },
+                facing: None,
             };
             // Each stand: its place, its first tick and its last.
             let mut stands: Vec<(Position, u64, u64)> = Vec::new();

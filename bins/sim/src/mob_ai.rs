@@ -1915,6 +1915,8 @@ struct TargetView {
     angle_deg: f32,
     visible: bool,
     reachable: bool,
+    /// Where it faces (yaw), when known.
+    facing: Option<f32>,
 }
 
 /// The step of the search for the place of the walk map nearest a point (the map's own cell).
@@ -2697,6 +2699,7 @@ impl MindState {
                 angle_deg: gap.to_degrees(),
                 visible: combat.is_none_or(|(_, distance)| distance_m <= distance),
                 reachable,
+                facing: player.facing,
             }
         });
         self.target_at = target.map(|target| target.position);
@@ -3470,6 +3473,7 @@ impl MindState {
                 angle_deg: 0.0,
                 visible: true,
                 reachable: true,
+                facing: None,
             });
             let picked = view.select_position(params, &NoBoard).map(position_of);
             (picked, view.picks.get())
@@ -5435,6 +5439,13 @@ impl World for View<'_> {
             }
             EngineKey::TargetDist => Value::Float(target?.distance_m),
             EngineKey::TargetAngle => Value::Float(target?.angle_deg),
+            // Where the target faces against the mob: near 0 when it runs away in front of it.
+            // Observed (`chasemoves.py`): the bears' `Attack_Lunge_Chase`, in the branch that
+            // wants this within 45 degrees, played with the player running within 34 degrees of
+            // the bear's facing in 8 of 8 plays of the plain bear.
+            EngineKey::OrientationDelta => {
+                Value::Float(yaw_gap(state.yaw, target?.facing?).to_degrees())
+            }
             EngineKey::TargetPos | EngineKey::TargetLastKnownPos => vec3(target?.position),
             EngineKey::TargetVisible => Value::Bool(target.is_some_and(|target| target.visible)),
             EngineKey::TargetReachable | EngineKey::TargetDirectlyReachable => {
@@ -6775,6 +6786,7 @@ mod tests {
         let near = [Seen {
             entity: OTHER_ENTITY,
             position: ahead(AWAY_M),
+            facing: None,
         }];
         for (target, seen, turned_rad) in [
             (ahead(AWAY_M), &[][..], 1.0),
@@ -6925,6 +6937,7 @@ mod tests {
             [Seen {
                 entity: PLAYER_ENTITY,
                 position,
+                facing: None,
             }]
         };
         let stop = mind
@@ -7121,6 +7134,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let around = |now_ms| Surroundings {
             now_ms,
@@ -7167,6 +7181,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let pool = PathPool::new(std::sync::Arc::new(TwoWalls), 1, PATH_ASK_LIFE).expect("a pool");
         let around = |now_ms| Surroundings {
@@ -7232,6 +7247,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(14.0),
+            facing: None,
         }];
         let pool = PathPool::new(std::sync::Arc::new(Walled), 1, life).expect("a pool");
         let around = |now_ms| Surroundings {
@@ -7574,6 +7590,7 @@ mod tests {
             [Seen {
                 entity: RUNNER,
                 position: east(metres),
+                facing: None,
             }]
         };
         let near = HEARING_M - 1.0;
@@ -7911,6 +7928,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let around = |now_ms| Surroundings {
             now_ms,
@@ -8146,6 +8164,7 @@ mod tests {
                     x: START.x + distance_m,
                     ..START
                 },
+                facing: None,
             }]
         };
         let passes = |seen: &[Seen], radius: f32| {
@@ -8917,6 +8936,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(1.0),
+            facing: None,
         }];
         let around = |held| Surroundings {
             now_ms: 0,
@@ -9065,6 +9085,7 @@ mod tests {
             angle_deg: 0.0,
             visible: true,
             reachable: true,
+            facing: None,
         });
         let score = view
             .engine_value(EngineKey::TargetScore)
@@ -9082,6 +9103,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(5.0),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9105,6 +9127,7 @@ mod tests {
         let close = [Seen {
             entity: 7,
             position: east(1.0),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9115,6 +9138,7 @@ mod tests {
         let far = [Seen {
             entity: 7,
             position: east(CLOSE_TARGET_M + 2.0),
+            facing: None,
         }];
         let mut behind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut there = START;
@@ -9133,6 +9157,7 @@ mod tests {
         let own = [Seen {
             entity: OWN,
             position: east(5.0),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9149,6 +9174,7 @@ mod tests {
             Seen {
                 entity: FOE,
                 position: east(6.0),
+                facing: None,
             },
         ];
         mind.step(&ai, &mut at, &alone_with(3 * NOW_MS, &both, &Wall));
@@ -9248,6 +9274,51 @@ mod tests {
         assert_eq!(at, START);
     }
 
+    /// A player that runs away in front of the mob faces as the mob does; one that fights it
+    /// faces against it.
+    #[test]
+    fn a_player_that_runs_away_is_chased() {
+        const CHASE_TASK: &str = "Attack_Chase_CAGE_Task";
+        const FIGHT_TASK: &str = "Attack_Swipe_CAGE_Task";
+        const PLAYER_M: f32 = 2.0;
+        /// The angle under which the wolves', risen's and hounds' trees call it a chase.
+        const CHASE_DEG: f32 = 45.0;
+        let mut build = nw_ai::build::Build::default();
+        let bite = build.gore(CHASE_TASK);
+        let behind = build.gate(
+            "Orientation_Delta",
+            nw_ai::value::CompareOp::LessThan,
+            CHASE_DEG,
+            bite,
+        );
+        let swipe = build.gore(FIGHT_TASK);
+        let fight = build.selector(&[behind, swipe]);
+        let root = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, fight);
+        let mut data = build.finish(root);
+        data.archetypes[0].ambient_vision = Some(nw_ai::data::Vision {
+            angle_deg: 360.0,
+            distance_m: super::test_support::TEST_SIGHT_M,
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let away = yaw_toward(START, east(PLAYER_M));
+        let shown = |facing: f32| {
+            let seen = [Seen {
+                entity: 7,
+                position: east(PLAYER_M),
+                facing: Some(facing),
+            }];
+            let mut mind = TreeMind::new(&ai, 0, START, away, 1, None).expect("a tree");
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &FlatGround(GROUND_Z)));
+            let action = mind.state.shown.expect("a move").action;
+            ai.name(ai.cage_action(action).expect("its action").action)
+                .to_owned()
+        };
+        assert_eq!(shown(away), CHASE_TASK, "its back to the mob");
+        let against = away + std::f32::consts::PI;
+        assert_eq!(shown(against), FIGHT_TASK, "its face to the mob");
+    }
+
     /// A run to a player already in the distances where the run ends is done at once and shows no
     /// move, as on retail; a run to a player farther off shows.
     #[test]
@@ -9287,6 +9358,7 @@ mod tests {
             let seen = [Seen {
                 entity: 7,
                 position: east(player_m),
+                facing: None,
             }];
             let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
             let mut at = START;
@@ -9339,6 +9411,7 @@ mod tests {
             [Seen {
                 entity: 7,
                 position,
+                facing: None,
             }]
         };
         let first = east(PLAYER_M);
@@ -9390,6 +9463,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(PLAYER_M),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9483,6 +9557,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9539,6 +9614,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9591,6 +9667,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(PLAYER_M),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -9668,6 +9745,7 @@ mod tests {
             let seen = [Seen {
                 entity: 7,
                 position: east(out_m + PLAYER_AHEAD_M),
+                facing: None,
             }];
             (0..STEPS).any(|step| {
                 mind.step(&ai, &mut at, &alone_with(step * STEP_MS, &seen, &ground));

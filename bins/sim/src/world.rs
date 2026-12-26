@@ -3609,6 +3609,7 @@ impl SimWorld {
             seen.push(Seen {
                 entity: player.number,
                 position: body.motion.position(),
+                facing: player.body_facing(),
             });
         }
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
@@ -3619,6 +3620,7 @@ impl SimWorld {
             seen.push(Seen {
                 entity: ghost.entity,
                 position: ghost.position,
+                facing: ghost.player.as_ref().and_then(|player| player.facing),
             });
         }
         self.share_mob_effects();

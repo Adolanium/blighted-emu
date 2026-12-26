@@ -187,6 +187,10 @@ impl World for ReplayWorld {
         true
     }
 
+    fn open_above(&self, _from: [f32; 3], _height_m: f32) -> bool {
+        true
+    }
+
     fn nav_clearance(&self, _direction_deg: f64, _distance: f64, _from_wall: f64) -> bool {
         true
     }
@@ -537,6 +541,7 @@ pub fn sim_replay(
                 y: py,
                 z: pz,
             },
+            facing: None,
         };
         for (at, length_ms) in reactions
             .iter()
