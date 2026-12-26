@@ -23,6 +23,7 @@
 mod beams;
 mod hearing;
 mod hit_shapes;
+pub(crate) mod launchers;
 mod targeting;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -39,6 +40,7 @@ use nw_ai::data::{
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
 use nw_ai::value::{NameId, Param, Value};
+use nw_content::Tables;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
@@ -80,6 +82,9 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 
 use self::beams::{SliceBeam, slice_beams};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments};
+use self::launchers::{
+    LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
+};
 use self::targeting::targeting_profiles;
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
@@ -558,11 +563,15 @@ impl SliceAi {
             // Each entry holds the effect id as its one text value (Observed in the bear slice).
             slice.initial_effects = effects.children.iter().filter_map(text_leaf).collect();
         }
-        slice.nw_tags = components_of(root, &NW_TAG_COMPONENT_TYPE)
-            .into_iter()
-            .filter_map(|component| child(component, NW_TAGS))
-            .flat_map(|tags| tags.children.iter().filter_map(text_leaf))
-            .collect();
+        if let Some(abilities) = first(root, INITIAL_ABILITIES) {
+            slice.abilities = abilities
+                .children
+                .iter()
+                .filter_map(|entry| text_leaf(child(entry, ABILITY_ID)?))
+                .collect();
+        }
+        slice.nw_tags = nw_tags(root);
+        slice.own_spawns = own_spawns(root);
         slice.grit_uses_stamina = first(root, GRIT_USES_STAMINA)
             .and_then(|element| element.as_bool().ok())
             .unwrap_or(false);
@@ -619,6 +628,15 @@ impl SliceAi {
         }
         Ok(slice)
     }
+}
+
+/// The networked tags of the slice `root`: those of its `NWTagComponent`s, in stream order.
+pub(crate) fn nw_tags(root: &Element) -> Vec<String> {
+    components_of(root, &NW_TAG_COMPONENT_TYPE)
+        .into_iter()
+        .filter_map(|component| child(component, NW_TAGS))
+        .flat_map(|tags| tags.children.iter().filter_map(text_leaf))
+        .collect()
 }
 
 fn nav_config(
@@ -1675,10 +1693,11 @@ pub fn build_ai_data(
     game_dir: &Path,
     server_pak: &Path,
     creatures: &[CreatureRow],
-    weapons: &HashMap<String, WeaponLook>,
+    content: &Tables,
 ) -> Result<(AiData, AiDataReport), ToolError> {
     let mut report = AiDataReport::default();
     let mut decoder = TreeDecoder::default();
+    let weapons = item_weapons(content);
     {
         let entries =
             server_pak_entries(server_pak, &KrakenDecompressor).map_err(AiDataError::from)?;
@@ -1697,6 +1716,7 @@ pub fn build_ai_data(
     let slice_paths: BTreeSet<String> = creatures
         .iter()
         .map(|row| row.slice.to_lowercase())
+        .chain(LAUNCHER_SLICES.map(str::to_owned))
         .collect();
     let slice_bytes = read_entries(source, &slice_paths.iter().cloned().collect())?;
     let mut slices: BTreeMap<String, SliceAi> = BTreeMap::new();
@@ -1873,6 +1893,7 @@ pub fn build_ai_data(
     let mut grids: Vec<Grid> = Vec::new();
     let mut grid_index: HashMap<GridKey, u32> = HashMap::new();
     let mut archetypes: Vec<Archetype> = Vec::new();
+    let mut spawns_of: Vec<Vec<OwnSpawn>> = Vec::new();
     let mut archetype_of_slice: HashMap<String, u32> = HashMap::new();
     for (path, slice) in &slices {
         let weapon_adb = weapon_adbs.get(path);
@@ -2044,8 +2065,18 @@ pub fn build_ai_data(
             u32::try_from(archetypes.len()).unwrap_or(u32::MAX),
         );
         archetypes.push(archetype);
+        spawns_of.push(slice.own_spawns.clone());
     }
     let shots = ranged_shots(source, &mut decoder, &builder.actions, &mut report)?;
+    let names = ShotNames {
+        tables: content,
+        attacks: &shots.attacks,
+        streams: &shots.streams,
+    };
+    let launchers = launchers(source, &names, &filters, &mut decoder, &mut report)?;
+    for (archetype, spawns) in archetypes.iter_mut().zip(&spawns_of) {
+        archetype.own_launchers = own_launchers(spawns, &launchers, &mut decoder);
+    }
     let damage_table_rows = table_rows(&mut decoder, tables.into_values());
     for archetype in &mut archetypes {
         for reference in &mut archetype.trees {
@@ -2100,6 +2131,20 @@ pub fn build_ai_data(
         }
     }
     let mut creature_list = Vec::new();
+    for SliceLauncher {
+        path,
+        asset,
+        launcher,
+    } in launchers
+    {
+        if let Some(archetype) = archetype_of_slice.get(&path) {
+            creature_list.push(Creature {
+                asset,
+                archetype: *archetype,
+            });
+            archetypes[*archetype as usize].launcher = Some(launcher);
+        }
+    }
     for row in creatures {
         if let Some(archetype) = archetype_of_slice.get(&row.slice.to_lowercase()) {
             creature_list.push(Creature {
@@ -2249,7 +2294,7 @@ fn replicated(root: &Element, type_id: &[u8; 16]) -> Option<u64> {
 
 /// The projectile component of the slice `root`: its replica index, its `m_stuckLifetime` and
 /// the impact slice it spawns where it hits (`m_spawnOnHitAsset`), when it names one.
-fn projectile_component(root: &Element) -> Option<(u64, f32, Option<AssetRef>)> {
+pub(crate) fn projectile_component(root: &Element) -> Option<(u64, f32, Option<AssetRef>)> {
     let component = components_of(root, &PROJECTILE_COMPONENT_TYPE)
         .into_iter()
         .find(|component| replica_index(component).is_some_and(|index| index > 0))?;

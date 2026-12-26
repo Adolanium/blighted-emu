@@ -721,6 +721,16 @@ pub(crate) fn slice_path(prefab: &str) -> String {
     format!("{SLICE_PREFIX}{prefab}{SLICE_SUFFIX}")
 }
 
+/// The slice of the ammunition `ammo`.
+pub(crate) fn ammo_slice(tables: &Tables, ammo: &str) -> Option<String> {
+    tables
+        .ammo_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .find(|row| row.ammo_id.eq_ignore_ascii_case(ammo))
+        .map(|row| slice_path(&row.ammo_prefab_path))
+}
+
 /// What the player weapon rows of one `MannequinTag` cell say of their stance: the attach
 /// database, ranged profile and ammo prefab of the last row, the equip types and character
 /// definitions of all.

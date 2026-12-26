@@ -24,7 +24,7 @@ use crate::source::GameSource;
 
 /// The filter of the hit volume components of the player (Observed: `m_strFilter` on the ten volumes
 /// of `slices/player.dynamicslice`).
-const PLAYER_HIT_VOLUME_FILTER: &str = "HitVolumePlayer";
+pub(crate) const PLAYER_HIT_VOLUME_FILTER: &str = "HitVolumePlayer";
 
 /// What `hit-volumes` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
