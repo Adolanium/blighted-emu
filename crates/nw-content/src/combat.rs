@@ -2328,7 +2328,8 @@ impl CombatData {
 
     /// This data with the player's ability table `abilities`. A creature's spell of
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
-    /// it, and each its volume with a beat ([`SpellRow::pulse`]); the rest of it stays as its
+    /// it, and each its volume with a beat ([`SpellRow::pulse`]) and whether it meets a fort's
+    /// structures ([`SpellRow::structures`]); the rest of it stays as its
     /// `SpellData` row makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
@@ -2336,7 +2337,7 @@ impl CombatData {
         let mut mob_spells = self.mob_spells;
         for row in &abilities.spells {
             let hits_by_slice = hits_in_own_volume(&row.id);
-            if !hits_by_slice && row.pulse.is_none() {
+            if !hits_by_slice && row.pulse.is_none() && !row.structures {
                 continue;
             }
             if let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase()) {
@@ -2344,6 +2345,7 @@ impl CombatData {
                     spell.row.blasts.clone_from(&row.blasts);
                 }
                 spell.row.pulse.clone_from(&row.pulse);
+                spell.row.structures = row.structures;
             }
         }
         Self {
@@ -3136,6 +3138,7 @@ mod tests {
                 .map(|id| SpellRow {
                     blasts: vec![volume.clone()],
                     pulse: Some(pulse.clone()),
+                    structures: true,
                     ..named(id).row
                 })
                 .to_vec(),
@@ -3146,6 +3149,7 @@ mod tests {
         assert_eq!(blasts(MOB_SPELL), []);
         let spell = data.spell_by_id(MOB_SPELL).expect("spell");
         assert_eq!(spell.row.pulse, Some(pulse));
+        assert!(spell.row.structures);
     }
 
     #[test]

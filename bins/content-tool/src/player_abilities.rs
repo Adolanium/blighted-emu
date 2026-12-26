@@ -170,13 +170,16 @@ impl<'a> AbilityRows<'a> {
             }
             _ => None,
         };
-        Some(SpellRow::of_data(
-            row,
-            row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
-            projectile,
-            inner_spells,
-            (slice_lasting_ms, blasts, pulse),
-        ))
+        Some(SpellRow {
+            structures: prefab.is_some_and(|prefab| sources.structure_slices.contains(&prefab)),
+            ..SpellRow::of_data(
+                row,
+                row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
+                projectile,
+                inner_spells,
+                (slice_lasting_ms, blasts, pulse),
+            )
+        })
     }
 
     /// Every spell of the game data by id: a player's script can cast any of them, also ones no
@@ -914,6 +917,7 @@ mod tests {
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
+            structure_slices: BTreeSet::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }
@@ -1227,11 +1231,13 @@ mod tests {
         sources
             .slice_lastings
             .insert(PREFAB.to_lowercase(), LASTING_MS);
+        sources.structure_slices.insert(PREFAB.to_lowercase());
         let mut skipped = Vec::new();
         let spell = data
             .spell(AREA, &sources, &mut skipped, true)
             .expect("spell");
         assert_eq!(spell.lasting_ms(), Some(LASTING_MS));
+        assert!(spell.structures);
         assert_eq!(
             spell.secondary.as_ref().map(|own| own.id.as_str()),
             Some(ENEMIES)

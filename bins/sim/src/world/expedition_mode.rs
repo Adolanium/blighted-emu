@@ -2158,6 +2158,7 @@ pub(super) mod tests {
                 blasts: Vec::new(),
                 ahead_box: None,
                 pulse: None,
+                structures: false,
             },
             flies: false,
             table: None,

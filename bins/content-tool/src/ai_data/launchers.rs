@@ -42,8 +42,6 @@ pub(super) const LAUNCHER_SLICES: [&str; 4] = [
     "slices/structures/siege/invasion/invasion_cowlauncher.dynamicslice",
     "slices/structures/siege/invasion/invasion_firecannon.dynamicslice",
 ];
-/// The collision category of the structures of a fort.
-const STRUCTURE_CLASS: &str = "Structure";
 /// The angle of a spawner that stores none: the core of Yonas shoots level.
 const LEVEL_DEG: f32 = 0.0;
 /// How long an egg stands after it hatched. Observed: half of the 118 retail eggs of the cow
@@ -281,7 +279,7 @@ fn hit(
         every_s,
         from_s,
         until_s: until_s.unwrap_or(lasts_s),
-        structures: filters.collides(filter).contains(STRUCTURE_CLASS),
+        structures: filters.meets_structures(filter),
     })
 }
 

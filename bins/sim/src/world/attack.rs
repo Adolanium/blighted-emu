@@ -45,7 +45,7 @@ use nw_messages::{
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
-    mob_hit, player_hit, weapon_damage_scale,
+    mob_hit, player_hit, structure_armor_share, weapon_damage_scale,
 };
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY};
@@ -127,6 +127,9 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
 
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
+/// the armor of a fort structure (`PhysicalArmorRatingOverride` and `ElementalArmorRatingOverride`
+/// of every `SiegeWeapon` row of `VitalsData`)
+const STRUCTURE_ARMOR: f64 = 1_162.0;
 /// A blocked hit that breaks the guard takes half its health (newchar-retail 422387: 17.025 of
 /// the same attack's 34.05 unblocked).
 const BROKEN_GUARD_DAMAGE_DIVISOR: u32 = 2;
@@ -4374,8 +4377,9 @@ impl SimWorld {
     }
 
     /// The hit of `intent` on the fort structure `held` it targets (an invasion mob's objective,
-    /// [`super::invasions`]): its row's hit with no armor, as a player's weapon hit on it. It
-    /// lands as a hit on a defended object does ([`Self::mob_hit_on_object`]).
+    /// [`super::invasions`]): its row's hit after the structure's armor
+    /// ([`structure_armor_share`]). It lands as a hit on a defended object does
+    /// ([`Self::mob_hit_on_object`]).
     pub(super) fn mob_hit_on_structure(
         &mut self,
         intent: &MobAttackIntent,
@@ -4383,7 +4387,12 @@ impl SimWorld {
         held: HeldHit,
     ) {
         let style = self.mob_hit_style(intent, move_hit, None);
-        let Some((amount, _)) = self.mob_hit_through(intent, &style, &ArmorShares::NONE) else {
+        let share = structure_armor_share(STRUCTURE_ARMOR, self.attacker_gear_score(intent.mob));
+        let armor = ArmorShares {
+            physical: share,
+            elemental: share,
+        };
+        let Some((amount, _)) = self.mob_hit_through(intent, &style, &armor) else {
             return;
         };
         self.hurt_held(held, amount, intent.mob);
@@ -6015,6 +6024,7 @@ pub(super) mod tests {
                 blasts: Vec::new(),
                 ahead_box: None,
                 pulse: None,
+                structures: false,
             },
             flies: false,
             table: None,

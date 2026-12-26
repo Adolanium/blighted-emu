@@ -49,6 +49,7 @@ use nw_sim_core::{Position, mob_hit};
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
 use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
+use super::mob_shot::RowHit;
 use super::status_effects::SpellGiver;
 use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
@@ -1466,6 +1467,7 @@ impl SimWorld {
         let targets = area.spell.target_types.clone().unwrap_or_default();
         let effects = area.spell.status_effects.clone();
         if ENEMY_TARGETS.contains(&targets.as_str()) {
+            self.mob_area_on_structures(area, table, radius);
             let inside = self.players_within(area.centre, radius);
             for player in &inside {
                 let Some(number) = self
@@ -1522,6 +1524,23 @@ impl SimWorld {
             if area.spell.clear_on_exit {
                 self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
                 area.mobs_in.retain(|mob| inside.contains(mob));
+            }
+        }
+    }
+
+    /// the damage row of the mob area `area` on each fort structure within `radius_m` that it did
+    /// not hit yet, when its volume meets them. Retail: a bomber's blast took 21,907 of a siege
+    /// weapon's health 1.8 to 2.1 s after its clip began, in 32 of 43 such hits
+    fn mob_area_on_structures(&mut self, area: &mut SpellArea, table: Option<&str>, radius_m: f32) {
+        let row = area.spell.damage_row.clone().zip(table);
+        let Some((row, table)) = row.filter(|_| area.spell.structures) else {
+            return;
+        };
+        for held in self.fort_structures_within(area.centre, radius_m) {
+            if !area.hit.contains(&held.0) {
+                area.hit.push(held.0);
+                let place = (held, area.centre);
+                self.mob_row_on_structure(area.source, place, RowHit::of(table, &row));
             }
         }
     }
@@ -1628,6 +1647,7 @@ mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             pulse: None,
+            structures: false,
         }
     }
 

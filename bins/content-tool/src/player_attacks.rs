@@ -50,6 +50,7 @@ use nw_formats::skeleton::Skeleton;
 use nw_world::level_script::{SliceScript, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
+use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::error::ToolError;
 use crate::melee_shapes::{
     ANIMATION_LIST_SUFFIX, BLEND_SPACE_SUFFIX, Bodies, CLIP_SUFFIX, ClipContext, DEFINITION_SUFFIX,
@@ -268,6 +269,8 @@ pub struct AnimationSources {
     pub slice_blasts: HashMap<String, Vec<SpellBlast>>,
     /// The volume with a beat of the spell slices, by lowercase prefab path ([`slice_pulse`]).
     pub slice_pulses: HashMap<String, PulseVolume>,
+    /// the spell slices whose volume meets the structures of a fort, by lowercase prefab path
+    pub structure_slices: BTreeSet<String>,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
@@ -506,6 +509,20 @@ fn area_lasting_ms(script: &SliceScript) -> Option<u64> {
         .map(|(delay_s, _, _)| delay_s)
         .min_by(f32::total_cmp)
         .map(delay_ms)
+}
+
+/// the collision filters of the detection volumes of the spell slice `root`
+fn slice_filters(root: &Element) -> Vec<String> {
+    slice_script(root)
+        .map(|script| {
+            script
+                .entities
+                .into_iter()
+                .filter(|entity| entity.detects)
+                .map(|entity| entity.detection_filter)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The damage volumes of the spell slice `root` ([`slice_script_blasts`]).
@@ -788,6 +805,8 @@ pub struct BundleRows {
     /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read. The spells of
     /// [`hits_in_own_volume`] are read too: their slice says when they hit.
     area_spell_prefabs: BTreeSet<String>,
+    /// the prefabs of all `SpellData` rows: only their volumes are read
+    spell_prefabs: BTreeSet<String>,
 }
 
 impl BundleRows {
@@ -883,6 +902,13 @@ impl BundleRows {
             .filter_map(|row| row.spell_prefab_path.clone())
             .filter(|prefab| !prefab.trim().is_empty())
             .collect();
+        let spell_prefabs = tables
+            .spell_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| row.spell_prefab_path.clone())
+            .filter(|prefab| !prefab.trim().is_empty())
+            .collect();
         let mut weapon_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for item in tables
             .master_item_definitions
@@ -911,6 +937,7 @@ impl BundleRows {
             weapon_classes,
             ranged_spell_prefabs,
             area_spell_prefabs,
+            spell_prefabs,
         }
     }
 
@@ -923,6 +950,7 @@ impl BundleRows {
             weapon_classes,
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
+            spell_prefabs: BTreeSet::new(),
         }
     }
 
@@ -1911,6 +1939,11 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         .into_iter()
         .map(|prefab| (slice_path(&prefab), prefab.to_lowercase()))
         .collect();
+    let spell_slices: HashMap<String, String> = rows
+        .spell_prefabs
+        .iter()
+        .map(|prefab| (slice_path(prefab), prefab.to_lowercase()))
+        .collect();
     let mut sources = AnimationSources {
         player: Vec::new(),
         attach: HashMap::new(),
@@ -1924,11 +1957,14 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         slice_lastings: HashMap::new(),
         slice_blasts: HashMap::new(),
         slice_pulses: HashMap::new(),
+        structure_slices: BTreeSet::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
+    let mut volume_filters: HashMap<String, Vec<String>> = HashMap::new();
+    let mut filters = CollisionFilters::default();
     source.for_each_entry(
         |path| {
             (path.starts_with(PLAYER_ADB_PREFIX) && path.ends_with(ADB_SUFFIX))
@@ -1939,8 +1975,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                 || (path.starts_with(INPUT_PROFILE_FOLDER) && path.ends_with(INPUT_PROFILE_SUFFIX))
                 || path == RANGED_ATTACK_DATABASE
                 || prefab_slices.contains_key(path)
+                || spell_slices.contains_key(path)
                 || path == PLAYER_DEFINITION
                 || path == EQUIP_TYPES
+                || path == COLLISION_FILTERS_ENTRY
                 || definitions.contains(path)
                 || (path.starts_with(PLAYER_ANIMATION_LIST_FOLDER)
                     && path.ends_with(ANIMATION_LIST_SUFFIX))
@@ -1955,31 +1993,40 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                 if let Some(root) = stream_root(&bytes) {
                     sources.ranged = ranged_attacks(&root);
                 }
+            } else if path == COLLISION_FILTERS_ENTRY {
+                if let Some(root) = stream_root(&bytes) {
+                    filters = CollisionFilters::of(&root);
+                }
             } else if path == EQUIP_TYPES {
                 if let Some(root) = stream_root(&bytes) {
                     sources.bodies.equip_attachments = equip_attachments(&root);
                 }
-            } else if let Some(prefab) = prefab_slices.get(path) {
+            } else if prefab_slices.contains_key(path) || spell_slices.contains_key(path) {
                 if let Some(root) = stream_root(&bytes) {
-                    if let Some(flight) = slice_flight(&root) {
-                        sources.flights.insert(prefab.clone(), flight);
+                    if let Some(prefab) = prefab_slices.get(path) {
+                        if let Some(flight) = slice_flight(&root) {
+                            sources.flights.insert(prefab.clone(), flight);
+                        }
+                        if let Some(lasting_ms) = slice_lasting_ms(&root) {
+                            sources.slice_lastings.insert(prefab.clone(), lasting_ms);
+                        }
+                        let blasts = slice_blasts(&root);
+                        if !blasts.is_empty() {
+                            sources.slice_blasts.insert(prefab.clone(), blasts);
+                        }
+                        if let Some(pulse) = slice_script(&root)
+                            .ok()
+                            .and_then(|script| slice_pulse(&script))
+                        {
+                            sources.slice_pulses.insert(prefab.clone(), pulse);
+                        }
+                        let spawns = slice_spawns(&root);
+                        if !spawns.is_empty() {
+                            prefab_spawns.insert(prefab.clone(), spawns);
+                        }
                     }
-                    if let Some(lasting_ms) = slice_lasting_ms(&root) {
-                        sources.slice_lastings.insert(prefab.clone(), lasting_ms);
-                    }
-                    let blasts = slice_blasts(&root);
-                    if !blasts.is_empty() {
-                        sources.slice_blasts.insert(prefab.clone(), blasts);
-                    }
-                    if let Some(pulse) = slice_script(&root)
-                        .ok()
-                        .and_then(|script| slice_pulse(&script))
-                    {
-                        sources.slice_pulses.insert(prefab.clone(), pulse);
-                    }
-                    let spawns = slice_spawns(&root);
-                    if !spawns.is_empty() {
-                        prefab_spawns.insert(prefab.clone(), spawns);
+                    if let Some(prefab) = spell_slices.get(path) {
+                        volume_filters.insert(prefab.clone(), slice_filters(&root));
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -2027,6 +2074,11 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
+    sources.structure_slices = volume_filters
+        .into_iter()
+        .filter(|(_, own)| own.iter().any(|filter| filters.meets_structures(filter)))
+        .map(|(prefab, _)| prefab)
+        .collect();
     let spawned = read_spawned_slices(source, prefab_spawns.values().flatten())?;
     for (prefab, spawns) in &prefab_spawns {
         let own = sources.slice_blasts.remove(prefab).unwrap_or_default();
@@ -2195,6 +2247,7 @@ mod tests {
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
+            structure_slices: BTreeSet::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }
@@ -2217,6 +2270,7 @@ mod tests {
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
+            spell_prefabs: BTreeSet::new(),
         }
     }
 
@@ -2491,6 +2545,7 @@ mod tests {
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
+            structure_slices: BTreeSet::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         };
@@ -2503,6 +2558,7 @@ mod tests {
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
+            spell_prefabs: BTreeSet::new(),
         };
         let (stances, _) = build_stances(&sources, &rows, &Tables::default());
         let of = |tags: &str| {
@@ -2737,6 +2793,7 @@ mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             pulse: None,
+            structures: false,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {
@@ -3331,10 +3388,12 @@ mod tests {
             }],
             ..Tables::default()
         };
+        let rows = BundleRows::of(&tables);
         assert_eq!(
-            BundleRows::of(&tables).area_spell_prefabs,
+            rows.area_spell_prefabs,
             BTreeSet::from([AREA.to_owned(), BLAST.to_owned(), SELF_DESTRUCT.to_owned()])
         );
+        assert_eq!(rows.spell_prefabs.len(), 6, "the volumes of all are read");
     }
 
     #[test]

@@ -1853,4 +1853,91 @@ mod tests {
         assert!(run.ended.is_some_and(|ended| !ended.won));
         assert_eq!(run.manager, STATUS_FAILED);
     }
+
+    /// client data: the volume of `invasion_bomber_self_destruct` has the filter
+    /// `InvasionDetectionVolume`, which meets `Structure`; its clip kills the bomber as it casts
+    #[test]
+    fn the_blast_of_a_dead_bomber_hurts_the_claim_once_through_its_armor() {
+        use nw_content::combat::MobSpell;
+        use nw_content::generated::SpellData;
+        use nw_content::player_abilities::SpellRow;
+        use nw_sim_core::{mob_hit, structure_armor_share};
+
+        use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, test_data_of, test_source};
+        use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
+        const CLAIM_ARMOR: f64 = 1_162.0;
+        const GEAR_SCORE: u32 = 500;
+        const NEAR: [f32; 3] = [13_658.0, 6_298.0, 50.0];
+        const FAR: [f32; 3] = [13_756.0, 6_298.0, 50.0];
+        const BLAST_MS: i64 = 5_000;
+        let lost_to = |structures: bool, place: [f32; 3]| {
+            let mut world = invasion_world();
+            let mut source = test_source();
+            for (_, level) in &mut source.levels {
+                level.gear_score = GEAR_SCORE;
+            }
+            world.combat.data = Arc::new(test_data_of(source));
+            start_war(&mut world);
+            world.tick_invasion();
+            let (claim, _) = claim_body(&world);
+            let mut run = world.invasion.take().expect("a run");
+            let bomber = GroupMob {
+                vitals: nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                level: TEST_LEVEL,
+                percent: 100,
+                ..GroupMob::default()
+            };
+            let before = run.mobs.len();
+            world.spawn_wave_mob(&mut run, (0, LANE_A), &[bomber], place);
+            let mob = run.mobs[before].entity;
+            world.invasion = Some(run);
+            let now_ms = world.last_now_ms;
+            let state = world.mobs.get_mut(mob).expect("a mob");
+            state.health.take(u32::MAX);
+            let whole = mob_hit(&state.attack, 0.0).amount;
+            world.mobs.died(mob, now_ms);
+            let row: SpellData = serde_json::from_value(serde_json::json!({
+                "spell_id": "Invasion_Bomber_SelfDestruct",
+                "radius": 5.0,
+                "duration": BLAST_MS,
+                "target_types": "Enemy",
+                "damage_table_row": TEST_MOB_ROW,
+            }))
+            .expect("a row");
+            let plain = SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None));
+            let spell = MobSpell {
+                row: SpellRow {
+                    structures,
+                    ..plain
+                },
+                flies: false,
+                table: None,
+                channel_s: None,
+            };
+            let at = Position {
+                x: place[0],
+                y: place[1],
+                z: place[2],
+            };
+            world.cast_mob_spell(mob, &spell, Some(TEST_MOB_TABLE), (at, now_ms));
+            for tick in 0..3 {
+                world.tick_spell_areas(now_ms + tick);
+            }
+            let left = world.structure_health(claim).expect("the claim");
+            let lost = f64::from(CLAIM_HEALTH) * (1.0 - left);
+            let kept = 1.0 - structure_armor_share(CLAIM_ARMOR, GEAR_SCORE);
+            (lost, f64::from(whole) * kept)
+        };
+        let (lost, wanted) = lost_to(true, NEAR);
+        assert!(
+            lost > 0.0 && (lost - wanted).abs() <= 1.0,
+            "{lost} for {wanted}"
+        );
+        assert_eq!(lost_to(true, FAR).0, 0.0, "out of its reach");
+        assert_eq!(
+            lost_to(false, NEAR).0,
+            0.0,
+            "a volume that meets no structure"
+        );
+    }
 }

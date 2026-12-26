@@ -47,7 +47,7 @@ pub enum PlayerAbilitiesError {
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m.
-const TABLE_VERSION: u32 = 4;
+const TABLE_VERSION: u32 = 5;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -121,6 +121,9 @@ pub struct SpellRow {
     /// The volume of its slice that hits again and again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pulse: Option<PulseVolume>,
+    /// the volume of its slice meets the structures of a fort too, by its collision filter
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structures: bool,
 }
 
 /// A damage volume of a spell's slice that hits the targets in it at a beat: a prism ahead of its
@@ -291,6 +294,7 @@ impl SpellRow {
             blasts,
             ahead_box: AheadBox::of(row),
             pulse,
+            structures: false,
         }
     }
 

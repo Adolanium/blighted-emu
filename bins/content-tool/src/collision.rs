@@ -147,6 +147,8 @@ mod area_actions {
 
 /// The collision filter file.
 pub(crate) const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
+/// The collision category of the structures of a fort.
+const STRUCTURE_CATEGORY: &str = "Structure";
 /// The filter of the player's character (`slices/player.dynamicslice`: the capsule shape
 /// component's `m_strFilter`).
 pub(crate) const PLAYER_FILTER: &str = "Player";
@@ -1792,6 +1794,11 @@ impl CollisionFilters {
     /// The categories that filter `name` collides with, with its base filters'.
     pub(crate) fn collides(&self, name: &str) -> BTreeSet<String> {
         self.resolved(name, |filter| &filter.collides)
+    }
+
+    /// filter `name` meets the structures of a fort
+    pub(crate) fn meets_structures(&self, name: &str) -> bool {
+        self.collides(name).contains(STRUCTURE_CATEGORY)
     }
 
     /// The list `pick` of filter `name` with those of its base filters.
