@@ -89,8 +89,8 @@ pub struct EquippedItem {
     /// removed sword's key 4, the next items 6, 7 and 8, a chest put on while key 0 was worn
     /// key 11 and the next boots the freed key 0).
     pub key: u16,
-    /// The item; `None`: a visible slot whose item was removed, or a tool slot whose tool is in
-    /// the gather hand. Retail keeps such a slot in its list with an empty record and visual 0,
+    /// The item; `None`: a slot whose item was removed, or a tool slot whose tool is in the
+    /// gather hand. Retail keeps such a slot in its list with an empty record and visual 0,
     /// out of the owned items and the loadout, until an item fills it again (retail 2026-09-18:
     /// the tutorial sword; a client given a shorter list kept the sword in the hand; `Fishing`
     /// at 1782652225355: hidden slot 37 kept its place with an empty record of sync reason 5
