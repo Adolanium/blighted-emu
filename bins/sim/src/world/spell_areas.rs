@@ -21,6 +21,10 @@
 //! clip's `ProjectileSpeed` (Inferred: the flight's own path is in the ranged attack database,
 //! which the sim does not read). Its damage row is a row of the creature's damage table, and it
 //! hits each player once, as a hit of the creature.
+//!
+//! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]).
+
+mod mob_buff_areas;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -49,6 +53,7 @@ use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
+use mob_buff_areas::BuffArea;
 
 /// The radius of a spell row without one: its target only (Inferred: a point spell hits what is
 /// on the point).
@@ -303,6 +308,8 @@ pub(super) struct SpellArea {
     blast_hits: Vec<(usize, u64)>,
     /// Its last pass ran: only its damage volumes still hit.
     ended: bool,
+    /// What it is when a buff of its mob casts it; it runs by [`mob_buff_areas`] then.
+    buff: Option<BuffArea>,
 }
 
 impl SpellArea {
@@ -338,14 +345,25 @@ impl SpellArea {
         starts_ms: u64,
         hit_amount: f64,
     ) -> Self {
-        Self::of(
+        let area = Self::of(
             AreaCaster::Mob { table },
             mob,
             spell,
             place,
             starts_ms,
             hit_amount,
-        )
+        );
+        let buff = BuffArea::of(&spell.id, starts_ms);
+        let ends_ms = match &buff {
+            // The end of the fight ends it.
+            Some(buff) if buff.stands_in_fight() => u64::MAX,
+            _ => area.ends_ms,
+        };
+        Self {
+            buff,
+            ends_ms,
+            ..area
+        }
     }
 
     /// The area of `spell` that the game mode casts at `centre` for `source` (the player it is
@@ -397,6 +415,7 @@ impl SpellArea {
             entity: None,
             blast_hits: Vec::new(),
             ended: false,
+            buff: None,
         }
     }
 
@@ -724,6 +743,12 @@ impl SimWorld {
         for mut area in std::mem::take(&mut self.spell_areas) {
             if now_ms < area.starts_ms {
                 open.push(area);
+                continue;
+            }
+            if area.buff.is_some() {
+                if self.tick_buff_area(&mut area, now_ms, &mut open) {
+                    open.push(area);
+                }
                 continue;
             }
             if !area.shown {
@@ -1074,7 +1099,10 @@ impl SimWorld {
             }
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
         };
-        let spell_state = spell_state(spell, (start, area.yaw), area.source);
+        let mut spell_state = spell_state(spell, (start, area.yaw), area.source);
+        if area.buff.as_ref().is_some_and(BuffArea::stands_in_fight) {
+            spell_state.attachment = Some(caster_ref(area.source));
+        }
         let namespace = SPELL_ENTITY_NAMESPACE ^ self.me.generation;
         let position = area.centre;
         let mut raw_id = [0; RAW_ID_LEN];
@@ -1170,7 +1198,8 @@ impl SimWorld {
     /// A pass of the damage volumes of the area of a player ([`SpellBlast`]): each volume active
     /// at `now_ms` hits each of the player's enemies inside it (the mobs, its PvP foes and the
     /// start objects that take the players' hits) once, and its pull takes a mob toward the
-    /// area's centre. A mob's or the game mode's area has none.
+    /// area's centre. The game mode's area has none, and a mob's has its own pass
+    /// ([`mob_buff_areas`]).
     fn blast_pass(
         &mut self,
         area: &mut SpellArea,

@@ -25,7 +25,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 13;
+const SCHEMA_VERSION: u32 = 14;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +114,12 @@ pub struct Archetype {
     pub group_aggro_distance: Option<f32>,
     /// `m_groupAggroShareCap`.
     pub group_aggro_cap: Option<u32>,
+    /// The collision categories that its call for help reaches: those that the filter
+    /// `m_targetSelectionSharingFilter` collides with.
+    pub call_classes: Vec<NameId>,
+    /// The collision categories of its bodies: those of the filters of its `CharacterComponent`
+    /// and its `DetectableObjectComponent`.
+    pub classes: Vec<NameId>,
     /// `m_targetingProfile`: the asset GUID of its [`TargetingProfile`]. The sim does not pick a
     /// mob's own target by it (findings `2026-12-24-mob-target-choice.md`).
     pub targeting_profile: Option<[u8; 16]>,
@@ -189,6 +195,16 @@ impl Archetype {
 }
 
 impl Archetype {
+    /// Whether a call for help of this creature reaches `other`. Observed (retail captures,
+    /// 10,000 first wakes): of the mobs in the group distance that could not see the player, 670
+    /// of 977 that the caller's filter hits joined, and 4 of 46 that it does not hit; a boar
+    /// (filter `Empty`) brought none of the 16 near it.
+    pub fn calls(&self, other: &Self) -> bool {
+        self.call_classes
+            .iter()
+            .any(|class| other.classes.contains(class))
+    }
+
     /// The index of navigation config `kind` in [`Archetype::nav_configs`].
     pub fn nav_config(&self, kind: NameId) -> Option<usize> {
         self.nav_configs
@@ -1448,6 +1464,8 @@ mod tests {
                 combat_vision: None,
                 group_aggro_distance: None,
                 group_aggro_cap: None,
+                call_classes: Vec::new(),
+                classes: Vec::new(),
                 targeting_profile: None,
                 aggro_delay_override_s: None,
                 nav_configs: Vec::new(),

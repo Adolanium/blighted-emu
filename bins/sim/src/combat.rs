@@ -713,10 +713,15 @@ pub(crate) mod tests {
             range_m,
             radius_m,
             flight,
+            falloff,
         } = attack("Bow,LongBow", AttackKind::Light).hit
         else {
             panic!("an arrow");
         };
+        assert_eq!(
+            falloff.map(|fall| (fall.start_m, fall.length_m, fall.most)),
+            Some((30.0, 80.0, 1.0))
+        );
         assert_eq!((fire_ms, range_m, radius_m), (400, 100.0, 0.15));
         assert_eq!(
             (
@@ -727,11 +732,15 @@ pub(crate) mod tests {
             (100.0, 9.8, 10.0)
         );
         let AttackHit::Projectile {
-            range_m, flight, ..
+            range_m,
+            flight,
+            falloff,
+            ..
         } = attack("2H_Ranged,Rifle", AttackKind::Light).hit
         else {
             panic!("a musket shot");
         };
+        assert_eq!(falloff, None, "the bow alone loses damage over distance");
         assert_eq!((range_m, flight.base_speed_mps), (125.0, 250.0));
         assert_eq!(
             attack("2H_Ranged,Blunderbuss", AttackKind::Light).hit,

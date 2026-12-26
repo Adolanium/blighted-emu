@@ -7,6 +7,11 @@
 //! first pull; the barrel broke at 13.435 s and the client fell off it about 0.1 s later. So the
 //! body stands from the object's card and goes when the object breaks, before its card goes.
 //!
+//! A scorpion nest keeps its body until its card goes (`solid_when_broken`). Observed (a retail
+//! capture of a Brimstone Sands hunt): a player stood 0.66 to 0.69 m high on a nest 1.0 to 1.4 s after
+//! its break, and one 0.44 m high 2.7 s after a break. Observed (game paks): its death timeline moves
+//! only the entity `Art`, and no event turns its body off.
+//!
 //! The solids of a slice are those the open world's collision keeps at its own origin
 //! ([`super::super::town_stations::card_solids`]), by the object's gatherable state. A slice
 //! whose card has a timeline moves its body with it, and the collision does not say where to:
@@ -47,7 +52,9 @@ impl StartObject {
     /// The state its solids stand in; `None` once it broke or its script took them, and for one
     /// whose timeline moves its body when no script says that they still stand.
     fn solid_state(&self) -> Option<SliceState> {
-        let broken = self.defended.is_some_and(|run| run.broken_at_ms.is_some());
+        let broken = self
+            .defended
+            .is_some_and(|run| run.broken_at_ms.is_some() && !run.rules.kind.solid_when_broken);
         let stands = self
             .script
             .as_ref()
@@ -159,6 +166,7 @@ mod tests {
     use nw_content::town_props::TownProps;
     use nw_messages::DYNAMIC_SLICE_SUB_ID;
     use nw_sim_core::Motion;
+    use nw_world::cocoons::SCORPION_NEST;
     use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
     use nw_world::dungeon_scripts::{
         DungeonScripts, Encounter, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, Spawn, Stage,
@@ -287,6 +295,47 @@ mod tests {
         );
         spawn(&mut world);
         assert_eq!(floor_over(&mut world, at), Some(on_top));
+    }
+
+    /// Retail: a player stood on a broken nest; its card goes 4 s after the break.
+    #[test]
+    fn a_nest_stays_solid_after_its_break_until_it_goes() {
+        const EAST_M: f32 = 5.0;
+        const TICK_MS: u64 = 50;
+        const NEST_GOES_MS: u64 = 4_000;
+        const NEST_ASSET: &str = "6d3d3eb94f35588f83cb3a637aef830e";
+        const NEST_MEMBERS: &str = r#"["010f01ff41d8000000000000000bbacade137df7220000000000000000ff0041d8000000003f8000004b00000429e2f90000003f001b",
+            "050d010300000000000000000c3107", "0683310103000000", "0b83310103000000",
+            "0c83310103000000", "0d83310103000000", "0e83310103000000"]"#;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{NEST_ASSET}", "slice": "{SCORPION_NEST}",
+            "members": {NEST_MEMBERS}}}]}}"#
+        ))
+        .expect("table");
+        let mut world = world_of(NEST_ASSET, &table, false);
+        let mut at = player_at(&mut world);
+        at.x += EAST_M;
+        world.encounter_objects.tick(NOW_MS, 0);
+        let nest = world
+            .encounter_objects
+            .spawn(SCORPION_NEST, [at.x, at.y, at.z], 0.0)
+            .expect("spawned");
+        world.tick_object_solids(NOW_MS);
+        assert!(floor_over(&mut world, at).is_some());
+        assert!(world.encounter_objects.hurt(nest, HEAVY_HIT, NOW_MS));
+        let mut solid_and_stands = |after_ms: u64| {
+            let now_ms = NOW_MS + after_ms;
+            world.encounter_objects.tick(now_ms, 0);
+            world.tick_object_solids(now_ms);
+            (
+                floor_over(&mut world, at).is_some(),
+                world.encounter_objects.stands(nest),
+            )
+        };
+        assert_eq!(solid_and_stands(0), (true, true));
+        assert_eq!(solid_and_stands(NEST_GOES_MS - TICK_MS), (true, true));
+        assert_eq!(solid_and_stands(NEST_GOES_MS), (true, true));
+        assert_eq!(solid_and_stands(NEST_GOES_MS + TICK_MS), (false, false));
     }
 
     /// The holdout's door holds players until its move timeline turns its collision off, and its

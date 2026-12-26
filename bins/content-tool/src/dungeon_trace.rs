@@ -28,7 +28,7 @@ use nw_messages::{
 use nw_reflect::{PING_MSG_TYPE_INDEX, TIME_SYNCH_MSG_TYPE_INDEX};
 
 use crate::ai_trace::{
-    AlcTrack, ExtraMembers, OWN_ALC_COMPONENT, ReadGroup, TraceStats, payload_groups,
+    AlcTrack, ExtraMembers, LevelLoads, OWN_ALC_COMPONENT, ReadGroup, TraceStats, payload_groups,
 };
 
 /// Messages left out of the `M` lines: input, time syncs and pings.
@@ -61,6 +61,7 @@ pub fn dungeon_trace(bytes: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut first_ms = None;
     let mut live: HashMap<Slot, Entity> = HashMap::new();
+    let mut level_loads = LevelLoads::default();
     let mut own = AlcTrack::default();
     let mut next_place_ms = 0_u64;
     let mut stats = TraceStats::default();
@@ -73,6 +74,7 @@ pub fn dungeon_trace(bytes: &[u8]) -> Vec<String> {
         if output.new_connection {
             live.retain(|(context, _), _| *context != record.context);
             own = AlcTrack::default();
+            level_loads.connected(record.context);
         }
         for delivered in &output.envelopes {
             let body = &delivered.envelope.body;
@@ -81,7 +83,7 @@ pub fn dungeon_trace(bytes: &[u8]) -> Vec<String> {
             };
             if type_index != REPLICATED_STATE_BUNDLE_TYPE_INDEX {
                 if type_index == LEVEL_INFO_CHANGED_MSG_TYPE_INDEX {
-                    live.clear();
+                    level_loads.level_info(t);
                 }
                 if !NOISE.contains(&type_index) {
                     let direction = if record.direction == CLIENT_TO_SERVER {
@@ -113,6 +115,9 @@ pub fn dungeon_trace(bytes: &[u8]) -> Vec<String> {
             }
             for group in payload_groups(&bundle.payload, ExtraMembers::Keep, &mut stats) {
                 let slot = (record.context, group.interest);
+                for ended in level_loads.group(t, slot, &group) {
+                    live.remove(&ended);
+                }
                 if group.interest == LOCAL_PLAYER_INTEREST {
                     own_objectives(&mut out, t, slot, &group, &mut live);
                     if t >= next_place_ms

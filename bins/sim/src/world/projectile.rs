@@ -38,16 +38,16 @@
 //! those retail hits, the new one 2,568.
 
 use nw_bus::ConnectionRef;
-use nw_content::player_attacks::{Flight, ShotLaunch};
+use nw_content::player_attacks::{DamageFalloff, Flight, ShotLaunch};
 use nw_content::shot_entities::ShotSource;
 use nw_sim_core::{Ground, Position};
 
-use super::SimWorld;
 use super::attack::{Aim, Pace};
 use super::hit_shape::{MetVolume, PLAYER_CAPSULE};
 use super::mob_timeline::yaw_toward;
 use super::status_effects::SpellGiver;
 use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
+use super::{Body, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::{Capsule, spawn_index};
 
@@ -75,6 +75,8 @@ pub(super) struct Shot {
     flight: Option<Flight>,
     /// The radius around the body it meets in which every mob is hit; 0: that body only.
     splash_m: f32,
+    /// how it loses damage over distance ([`Shot::with_falloff`])
+    falloff: Option<DamageFalloff>,
 }
 
 impl Shot {
@@ -86,6 +88,7 @@ impl Shot {
             radius_m,
             flight: Some(flight),
             splash_m: 0.0,
+            falloff: None,
         }
     }
 
@@ -101,6 +104,7 @@ impl Shot {
             radius_m: 0.0,
             flight: None,
             splash_m: 0.0,
+            falloff: None,
         }
     }
 
@@ -120,6 +124,11 @@ impl Shot {
     /// The shot, hitting every mob within `splash_m` of the body it meets.
     pub(super) const fn with_splash(self, splash_m: f32) -> Self {
         Self { splash_m, ..self }
+    }
+
+    /// the shot, losing damage on the mob it flies to as `falloff` says
+    pub(super) const fn with_falloff(self, falloff: Option<DamageFalloff>) -> Self {
+        Self { falloff, ..self }
     }
 }
 
@@ -196,6 +205,8 @@ pub(super) struct ProjectileFlight {
     land_ms: u64,
     /// [`Shot::with_splash`].
     splash_m: f32,
+    /// [`Shot::with_falloff`], with where its shooter stood
+    fall: Option<(DamageFalloff, Position)>,
     /// [`ShotHit::effects`].
     effects: Option<(Vec<String>, u64)>,
     /// [`ShotHit::headshot`].
@@ -675,6 +686,11 @@ impl SimWorld {
         flight_s: f32,
         now_ms: u64,
     ) {
+        let shooter = self
+            .by_connection
+            .get(attacker)
+            .and_then(|shooter| self.world.get::<Body>(*shooter))
+            .map(|body| body.motion.position());
         self.projectile_flights.push(ProjectileFlight {
             attacker: attacker.clone(),
             end,
@@ -682,6 +698,7 @@ impl SimWorld {
             damage_id: hit.damage_id.map(str::to_owned),
             land_ms: now_ms.saturating_add(flight_ms(flight_s)),
             splash_m: shot.splash_m,
+            fall: shot.falloff.zip(shooter),
             effects: hit
                 .effects
                 .map(|(effects, source)| (effects.to_vec(), source)),
@@ -836,6 +853,15 @@ impl SimWorld {
             {
                 self.place_musket_trap(&flight.attacker, land_at, now_ms);
             }
+            // from the shooter's place at the shot to the target at the hit. retail does not tell
+            // the way over the ground from the way through the air, nor the shooter's place from
+            // the muzzle: all fit the same
+            let kept = flight
+                .fall
+                .zip(centre)
+                .map_or(1.0, |((falloff, from), at)| {
+                    falloff.kept(from.horizontal_distance(at))
+                });
             let first = first.into_iter().map(|target| (target, true));
             for (target, paced) in first.chain(splashed.into_iter().map(|other| (other, false))) {
                 let Some(damage_id) = &flight.damage_id else {
@@ -851,6 +877,8 @@ impl SimWorld {
                     input: true,
                     volume: flight.volume.filter(|_| paced),
                     pull_to: None,
+                    // Unknown whether a splash loses damage over distance: it keeps all
+                    distance_scale: if paced { f64::from(kept) } else { 1.0 },
                 };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);

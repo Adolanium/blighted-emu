@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::generated::SpellData;
 use crate::layout::{ContentLayout, PLAYER_ABILITIES, write_atomic};
-use crate::player_attacks::{BasicAttack, Flight};
+use crate::player_attacks::{BasicAttack, DamageFalloff, Flight};
 
 /// A bad table file.
 #[derive(Debug, thiserror::Error)]
@@ -42,8 +42,10 @@ pub enum PlayerAbilitiesError {
 }
 
 /// The number of the table's form. Form 2 holds the hits, spells, cooldowns and accuracy by
-/// themselves; the files before it had no number.
-const TABLE_VERSION: u32 = 2;
+/// themselves; the files before it had no number. Form 3 holds the damage volumes of the
+/// [`OWN_VOLUME_SPELLS`]: without them a blast would hit at the death and not 1.7 s later. It
+/// also holds the damage fall of the bow's shots ([`DamageFalloff`]).
+const TABLE_VERSION: u32 = 3;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -162,6 +164,49 @@ pub struct SpellBlast {
     pub damage_row: String,
 }
 
+/// The spells whose slice turns a volume on for a moment that has no shape and no damage row: it
+/// hits in the spell's `Radius` with the spell's `DamageTableRow`. Observed: `Elite_Explosion` and
+/// `Elite_Corruption_Explosion` turn theirs on at 1.7 s and off at 1.9 s, and in 111 retail blasts
+/// the one hit came 1.68 s after the object. A spell that is not here keeps its hit as its area
+/// opens.
+pub const OWN_VOLUME_SPELLS: [&str; 2] = ["AI_Explosion", "AI_Corruption_Explosion"];
+
+/// Whether spell `id` is one of [`OWN_VOLUME_SPELLS`].
+pub fn hits_in_own_volume(id: &str) -> bool {
+    OWN_VOLUME_SPELLS
+        .iter()
+        .any(|spell| spell.eq_ignore_ascii_case(id))
+}
+
+impl SpellBlast {
+    /// A slice's volume with no reach and no damage row of its own ([`SpellBlast::for_spell`]).
+    pub const fn of_its_spell(after_ms: u64, until_ms: Option<u64>) -> Self {
+        Self {
+            after_ms,
+            until_ms,
+            radius_m: 0.0,
+            damage_row: String::new(),
+        }
+    }
+
+    /// This volume in the slice of the spell `row`: one of [`SpellBlast::of_its_spell`] takes the
+    /// radius and the row of an [`OWN_VOLUME_SPELLS`] spell and is none of another spell's.
+    pub fn for_spell(self, row: &SpellData) -> Option<Self> {
+        if self.radius_m > 0.0 || !self.damage_row.is_empty() {
+            return Some(self);
+        }
+        if !hits_in_own_volume(&row.spell_id) {
+            return None;
+        }
+        Some(Self {
+            // A length of metres.
+            radius_m: row.radius? as f32,
+            damage_row: row.damage_table_row.clone()?,
+            ..self
+        })
+    }
+}
+
 /// The separator of a spell row's status effects (`A,B`).
 const SPELL_EFFECT_SEPARATOR: char = ',';
 /// A text cell that is on (`ClearOnExit`).
@@ -251,6 +296,9 @@ pub struct SpellProjectile {
     pub radius_m: f32,
     /// How it flies; `None` for a hit scan (`m_isHitScan`).
     pub flight: Option<Flight>,
+    /// how it loses damage over distance; `None`: it does not
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falloff: Option<DamageFalloff>,
 }
 
 /// The hit or the shot of an ability fragment, as a basic attack's.
@@ -404,6 +452,42 @@ mod tests {
         SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new()))
     }
 
+    /// Build 25810808 `AI_Explosion` and its slice `Elite_Explosion` (on at 1.7 s, off at 1.9 s).
+    /// A volume with its own reach or row stays as it is; a spell that is not named takes none.
+    #[test]
+    fn a_volume_with_no_reach_takes_those_of_a_named_spell_only() {
+        const ON_MS: u64 = 1_700;
+        const OFF_MS: u64 = 1_900;
+        let row = |id: &str| -> SpellData {
+            serde_json::from_value(serde_json::json!({
+                "spell_id": id,
+                "radius": 5.0,
+                "damage_table_row": "Explosion",
+            }))
+            .expect("row")
+        };
+        let bare = SpellBlast::of_its_spell(ON_MS, Some(OFF_MS));
+        assert_eq!(
+            bare.clone().for_spell(&row("AI_Explosion")),
+            Some(SpellBlast {
+                after_ms: ON_MS,
+                until_ms: Some(OFF_MS),
+                radius_m: 5.0,
+                damage_row: "Explosion".to_owned(),
+            })
+        );
+        assert_eq!(bare.for_spell(&row("Dryad_Bomb")), None);
+        let own = SpellBlast {
+            after_ms: 0,
+            until_ms: None,
+            radius_m: 4.0,
+            damage_row: "GreatAxe_GravityWell_Vortex".to_owned(),
+        };
+        for id in ["AI_Explosion", "Dryad_Bomb"] {
+            assert_eq!(own.clone().for_spell(&row(id)), Some(own.clone()));
+        }
+    }
+
     #[test]
     fn an_area_lasts_its_duration_else_its_slice_when_it_does_not_fly() {
         const DURATION_MS: i64 = 8_000;
@@ -420,6 +504,7 @@ mod tests {
                 range_m: 20.0,
                 radius_m: 0.5,
                 flight: None,
+                falloff: None,
             }),
             ..slice.clone()
         };

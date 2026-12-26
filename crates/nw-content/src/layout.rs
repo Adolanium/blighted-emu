@@ -816,7 +816,7 @@ pub const STEPS: [StepSpec; 53] = [
         "alias-spawners",
         StepLevels::Named(&ALIAS_SPAWNERS_LEVELS),
         &[StepFile::Build(ALIAS_SPAWNERS)],
-        &[StepFile::Level(WORLD)],
+        &[StepFile::Build(BUNDLE), StepFile::Level(WORLD)],
     ),
     install_step(
         Step::RandomEncounters,

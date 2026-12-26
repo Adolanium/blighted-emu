@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The spider cocoons ([`nw_world::cocoons`]): each stands as a start object that the players
-//! hit. Once it broke, a rat (a wolf from a large one) or a loot container comes out at its place.
+//! The spider cocoons and the scorpion nests ([`nw_world::cocoons`]): each stands as a start object
+//! that the players hit. Once a cocoon broke, a rat (a wolf from a large one) or a loot container
+//! comes out at its place; out of a nest comes one small scorpion.
 //!
 //! Observed (game paks of build 25810808): the death of a cocoon starts its spawner 0.1 s later;
 //! the spawner picks the mob or the container, 50 each, one time. The broken cocoon goes 600 s
@@ -19,13 +20,34 @@
 //!
 //! No solid: the collision of the cocoon slices holds no body, and four retail players stood
 //! 0.49 to 0.64 m from the centre of a whole cocoon, on the ground.
+//!
+//! The nests. Observed (game paks of build 25810808): the death of a nest turns its spawner on (live
+//! count 1) at once. The slice does not take the scorpion away. The nest's own spawner brings the next
+//! nest 360 s after the broken one went (a group's area spawner); the nest of a random encounter
+//! scene has a point spawner without `m_respawnAfterDeath`, so it does not come again
+//! ([`nw_world::spawner_mobs::respawn_of`]).
+//!
+//! Observed (a retail capture of a Brimstone Sands hunt, 28 breaks): the scorpion's card came 0.12
+//! to 0.52 s after the break, 0.1 to 1.0 m from the nest, at level 1; four or five breaks show no
+//! scorpion (Unknown why). No scorpion came out of a whole nest. A hit breaks a nest, a spell area's
+//! too. A step does not: two nests stayed whole with a player on them, 0.41 m and 0.47 m from their
+//! middle, although the slice has a volume of 1 m for players (`ProximityTrigger`) that starts the
+//! same death. So that volume is left out here. Inferred: a killed scorpion stays dead, since its
+//! spawner goes with the broken nest 4 s after the break.
+//!
+//! A nest is solid. Observed (game paks): its top entity has a rigid body of filter
+//! `DamageableStructure`, which stops a player, with the shape of `hauntedmound2.rnr` (a mound of
+//! 2.2 m radius and 1.6 m height) and a stored scale of 0.4, so 0.87 m and 0.64 m. Observed (the same
+//! capture): 15 places of players within 0.7 m of 7 nests are 0.42 to 0.69 m high, 0.02 to 0.20 m over
+//! the place where a player's round foot stands on that mound; at 0.95 to 1.5 m players stood on the
+//! ground. The body stays after the break ([`super::object_solids`]).
 
 use std::sync::Arc;
 
 use nw_content::gathering::InstancedObject;
 use nw_messages::RAW_ID_LEN;
 use nw_sim_core::Position;
-use nw_world::cocoons::{container_of, is_container};
+use nw_world::cocoons::{SCORPION_NEST, container_of, is_container};
 
 use super::super::SimWorld;
 use super::super::gates::seconds_ms;
@@ -43,23 +65,61 @@ const OPENS_MS: u64 = 100;
 const MOB_STAYS_MS: u64 = 600_000;
 /// All of a chance.
 const CERTAIN_PERCENT: f64 = 100.0;
+/// The next one of an object that does not come again.
+const NEVER_MS: u64 = u64::MAX;
 
-/// One cocoon as this sim runs it.
+/// How the mob of a broken object comes and goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Opening {
+    /// The time from the break to the content.
+    after_ms: u64,
+    /// How long the mob stays; `None` for one that nothing takes away.
+    mob_stays_ms: Option<u64>,
+    /// A killed mob comes back by its spawn's respawn times.
+    mob_comes_back: bool,
+}
+
+/// The opening of a cocoon.
+const COCOON_OPENING: Opening = Opening {
+    after_ms: OPENS_MS,
+    mob_stays_ms: Some(MOB_STAYS_MS),
+    mob_comes_back: true,
+};
+/// The opening of a scorpion nest.
+const NEST_OPENING: Opening = Opening {
+    after_ms: 0,
+    mob_stays_ms: None,
+    mob_comes_back: false,
+};
+
+impl Opening {
+    /// The opening of an object of slice `slice`.
+    fn of(slice: &str) -> Self {
+        if slice == SCORPION_NEST {
+            NEST_OPENING
+        } else {
+            COCOON_OPENING
+        }
+    }
+}
+
+/// One cocoon or nest as this sim runs it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct CocoonRun {
     /// The start object of the cocoon, whole or broken.
     object: Option<u64>,
     /// Its content came out, or could not.
     opened: bool,
-    content: Option<Content>,
+    /// What came out and still stands: a scorpion that no one kills outlives its nest.
+    contents: Vec<Content>,
     /// When the next one comes.
     due_ms: u64,
 }
 
-/// What came out of a cocoon.
+/// What came out of a cocoon or a nest.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Content {
-    Mob { entity: u64, goes_ms: u64 },
+    Mob { entity: u64, goes_ms: Option<u64> },
     Container { object: u64 },
 }
 
@@ -93,7 +153,7 @@ impl EncounterObjects {
 }
 
 impl SimWorld {
-    /// The cocoons of this sim's cells at `now_ms` (module doc).
+    /// The cocoons and nests of this sim's cells at `now_ms` (module doc).
     pub(in crate::world) fn tick_cocoons(&mut self, now_ms: u64) {
         let content = Arc::clone(&self.content);
         if content.cocoons.is_empty() || !self.encounter_objects.has_kinds() {
@@ -114,26 +174,25 @@ impl SimWorld {
             self.drop_cocoon(run);
             return;
         }
-        if let Some(Content::Mob { entity, goes_ms }) = run.content
-            && now_ms >= goes_ms
-        {
-            self.remove_gm(&[entity]);
-            run.content = None;
-        }
+        run.contents
+            .retain(|content| self.keep_content(*content, now_ms));
         match run.object {
             Some(object) if self.encounter_objects.stands(object) => {
+                let after_ms = Opening::of(&cocoon.slice).after_ms;
                 let opens = self
                     .encounter_objects
                     .broken_at(object)
-                    .is_some_and(|(_, broken_ms)| now_ms >= broken_ms.saturating_add(OPENS_MS));
+                    .is_some_and(|(_, broken_ms)| now_ms >= broken_ms.saturating_add(after_ms));
                 if opens && !run.opened {
                     run.opened = true;
-                    run.content = self.open_cocoon(placed, now_ms);
+                    run.contents.extend(self.open_cocoon(placed, now_ms));
                 }
             }
             Some(_) => {
                 run.object = None;
-                run.due_ms = now_ms.saturating_add(seconds_ms(cocoon.respawn_s));
+                run.due_ms = cocoon.respawn_s.map_or(NEVER_MS, |respawn_s| {
+                    now_ms.saturating_add(seconds_ms(respawn_s))
+                });
             }
             None if now_ms >= run.due_ms => {
                 run.object = self.encounter_objects.spawn_turned(
@@ -147,19 +206,39 @@ impl SimWorld {
         }
     }
 
+    /// Whether `content` still stands at `now_ms`; a mob whose time ended goes.
+    fn keep_content(&mut self, content: Content, now_ms: u64) -> bool {
+        match content {
+            Content::Mob { entity, goes_ms } => {
+                if goes_ms.is_some_and(|goes_ms| now_ms >= goes_ms) {
+                    self.remove_gm(&[entity]);
+                }
+                self.mobs.get(entity).is_some()
+            }
+            Content::Container { object } => self.encounter_objects.stands(object),
+        }
+    }
+
     /// The content of broken cocoon `placed` comes out at `now_ms`; `None` without its rows.
     fn open_cocoon(&mut self, placed: &LevelCocoon, now_ms: u64) -> Option<Content> {
         let cocoon = &placed.cocoon;
+        let opening = Opening::of(&cocoon.slice);
         let content = if self
             .dice
             .chance(f64::from(cocoon.mob_percent) / CERTAIN_PERCENT)
         {
-            self.mobs
-                .spawn_gm(cocoon.mob.clone(), placed.mob_ai.clone(), None)
-                .map(|entity| Content::Mob {
-                    entity,
-                    goes_ms: now_ms.saturating_add(MOB_STAYS_MS),
-                })
+            let entity = self
+                .mobs
+                .spawn_gm(cocoon.mob.clone(), placed.mob_ai.clone(), None);
+            if let Some(entity) = entity.filter(|_| !opening.mob_comes_back) {
+                self.mobs.hold_gm(entity);
+            }
+            entity.map(|entity| Content::Mob {
+                entity,
+                goes_ms: opening
+                    .mob_stays_ms
+                    .map(|stays_ms| now_ms.saturating_add(stays_ms)),
+            })
         } else {
             container_of(&cocoon.slice)
                 .and_then(|container| {
@@ -183,12 +262,13 @@ impl SimWorld {
         if let Some(object) = run.object {
             self.encounter_objects.remove(object);
         }
-        match run.content {
-            Some(Content::Mob { entity, .. }) => {
-                self.remove_gm(&[entity]);
+        for content in run.contents {
+            match content {
+                Content::Mob { entity, .. } => {
+                    self.remove_gm(&[entity]);
+                }
+                Content::Container { object } => self.encounter_objects.remove(object),
             }
-            Some(Content::Container { object }) => self.encounter_objects.remove(object),
-            None => {}
         }
     }
 }
@@ -205,7 +285,7 @@ mod tests {
     use nw_world::refresh_zones::ZoneUse;
 
     use super::super::super::slots::Slot;
-    use super::super::super::tests::{CELL_M, table, test_spawn, world_with_spawns};
+    use super::super::super::tests::{CELL_M, admit_at, table, test_spawn, world_with_spawns};
     use super::*;
     use crate::mobs::RESPAWN_LOOK_MS;
 
@@ -248,6 +328,20 @@ mod tests {
         "0583310103609c00",
     ];
     const CONTAINER_INTERACT: &str = "06b22d010200000000";
+    /// The members of the scorpion nest (retail's card, with event 6 as the slice's rest state gives
+    /// it: not done).
+    const NEST_MEMBERS: [&str; 10] = [
+        "010f01ff41d8000000000000000bbacade137df7220000000000000000ff0041d8000000003f8000004b00000429e2f90000003f001b",
+        "02b81701030000000020",
+        "050d010745e7d1ed45fd4c862dbd007e577ffc97b800",
+        "0683310103000000",
+        "0aa22c010101",
+        "0b83310103000000",
+        "0c83310103000000",
+        "0d83310103000000",
+        "0e83310103000000",
+        "0f83310103000000",
+    ];
 
     fn object_table() -> TownProps {
         let row = |asset: &str, slice: &str, members: &[&str]| {
@@ -259,7 +353,7 @@ mod tests {
         let mut container = CONTAINER_MEMBERS.to_vec();
         container.push(CONTAINER_INTERACT);
         TownProps::parse(&format!(
-            r#"{{"props": [{}, {}]}}"#,
+            r#"{{"props": [{}, {}, {}]}}"#,
             row(
                 "fc16356f893b5426808f5793cc72a0d4",
                 SMALL_COCOON,
@@ -270,6 +364,11 @@ mod tests {
                 SMALL_CONTAINER,
                 &container
             ),
+            row(
+                "6d3d3eb94f35588f83cb3a637aef830e",
+                SCORPION_NEST,
+                &NEST_MEMBERS
+            ),
         ))
         .expect("table")
     }
@@ -277,20 +376,37 @@ mod tests {
     /// A world of `sim-a` with one small cocoon in its cell, whose mob comes out in
     /// `mob_percent` of the breaks.
     fn cocoon_world(mob_percent: f32) -> SimWorld {
+        world_with(Cocoon {
+            slice: SMALL_COCOON.to_owned(),
+            respawn_s: Some(RESPAWN_S),
+            mob_percent,
+            ..Cocoon::default()
+        })
+    }
+
+    /// A world of `sim-a` with one scorpion nest in its cell, which comes again after `respawn_s`.
+    fn nest_world(respawn_s: Option<f32>) -> SimWorld {
+        world_with(Cocoon {
+            slice: SCORPION_NEST.to_owned(),
+            respawn_s,
+            mob_percent: ALWAYS,
+            ..Cocoon::default()
+        })
+    }
+
+    /// A world of `sim-a` with `cocoon` at [`AT`].
+    fn world_with(cocoon: Cocoon) -> SimWorld {
         let mut world = world_with_spawns(Vec::new());
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         world.encounter_objects = EncounterObjects::build(&object_table());
         let mut content = (*world.content).clone();
         content.cocoons = vec![LevelCocoon {
             cocoon: Cocoon {
-                slice: SMALL_COCOON.to_owned(),
                 position: AT,
                 turn: TURN,
                 content_turn: CONTENT_TURN,
-                respawn_s: RESPAWN_S,
                 mob: test_spawn(AT[0]),
-                mob_percent,
-                ..Cocoon::default()
+                ..cocoon
             },
             mob_ai: None,
         }];
@@ -309,7 +425,7 @@ mod tests {
     }
 
     fn content(world: &SimWorld) -> Option<Content> {
-        world.encounter_objects.cocoons[0].content
+        world.encounter_objects.cocoons[0].contents.last().copied()
     }
 
     fn members(world: &SimWorld, number: u64, new: bool) -> Vec<BundleMember> {
@@ -505,6 +621,148 @@ mod tests {
         );
         tick(&mut world, came + LAST_ENDS_MS + TICK_MS);
         assert!(!world.encounter_objects.stands(object));
+    }
+
+    /// Retail's nest card: 27 of 27 health and event 6 done, the others not.
+    #[test]
+    fn a_nest_comes_with_retail_s_health_and_first_event() {
+        const HEALTH: u32 = 27;
+        let world = nest_world(None);
+        let nest = cocoon(&world).expect("a nest");
+        assert!(world.encounter_objects.is_player_target(nest));
+        assert_eq!(world.encounter_objects.defended_health(nest), Some(HEALTH));
+        let card = encoded(&members(&world, nest, true));
+        assert!(card.contains(&"0683310103000001".to_owned()), "{card:?}");
+        for waits in [
+            "0b83310103000000",
+            "0c83310103000000",
+            "0d83310103000000",
+            "0e83310103000000",
+            "0f83310103000000",
+        ] {
+            assert!(card.contains(&waits.to_owned()), "{waits} in {card:?}");
+        }
+    }
+
+    /// Retail (28 breaks): events 11 and 14 start 0.6 s, 12 starts 0.7 s, 13 starts 4 s, 15 does not
+    /// start; the scorpion's card came 0.12 to 0.52 s after the break.
+    #[test]
+    fn a_hit_opens_a_nest_and_brings_one_scorpion() {
+        const RETAIL_LATEST_MS: u64 = 520;
+        let mut world = nest_world(None);
+        tick(&mut world, NOW + RETAIL_LATEST_MS);
+        assert!(world.mobs.gm_mobs().is_empty(), "a whole nest gives none");
+        let broken = NOW + RETAIL_LATEST_MS;
+        let nest = break_cocoon(&mut world, broken);
+        let started: Vec<(u64, Option<f32>)> = members(&world, nest, false)
+            .iter()
+            .filter_map(|member| match &member.state {
+                MemberState::DelayedEvent(event) => Some((member.component, event.total_delay_s)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            [
+                (11, Some(0.6)),
+                (14, Some(0.6)),
+                (12, Some(0.7)),
+                (13, Some(4.0)),
+            ]
+        );
+        for later_ms in (TICK_MS..=RETAIL_LATEST_MS).step_by(33) {
+            tick(&mut world, broken + later_ms);
+            assert_eq!(world.mobs.gm_mobs().len(), 1, "{later_ms} ms");
+        }
+    }
+
+    /// Retail: two nests stayed whole with a player 0.41 m and 0.47 m from their middle.
+    #[test]
+    fn a_player_on_a_nest_does_not_open_it() {
+        const PLAYER: u64 = 42;
+        let mut world = nest_world(None);
+        world
+            .admit(&admit_at(PLAYER, AT[0], true), NOW, SERVER_MS)
+            .expect("player");
+        let nest = cocoon(&world).expect("a nest");
+        for later_ms in (TICK_MS..=1_000).step_by(33) {
+            tick(&mut world, NOW + later_ms);
+        }
+        assert!(world.encounter_objects.is_player_target(nest));
+        assert_eq!(content(&world), None);
+    }
+
+    /// The spawner goes with the broken nest, so a killed scorpion stays dead; an old spawn's
+    /// respawn time does not bring it back.
+    #[test]
+    fn a_killed_scorpion_stays_dead() {
+        const RESPAWN_S: f32 = 5.0;
+        const LONG_MS: u64 = 60_000;
+        let mut world = nest_world(None);
+        let mut player_content = (*world.content).clone();
+        player_content.cocoons[0].cocoon.mob.respawn = Some(SpawnerRespawn {
+            kind: SpawnerKind::Point,
+            range_s: [RESPAWN_S; 2],
+            zone_use: ZoneUse::None,
+            zones: Vec::new(),
+        });
+        world.content = Arc::new(player_content);
+        break_cocoon(&mut world, NOW);
+        let came = NOW + TICK_MS;
+        tick(&mut world, came);
+        let Some(Content::Mob { entity, .. }) = content(&world) else {
+            panic!("a scorpion");
+        };
+        let mob = world.mobs.get_mut(entity).expect("it stands");
+        mob.health.take(mob.health.max());
+        world.mobs.died(entity, came);
+        world.tick_mobs((came + LONG_MS).next_multiple_of(RESPAWN_LOOK_MS));
+        assert_eq!(world.mobs.health(entity), Some(0));
+    }
+
+    /// Retail: the broken nest's slot stopped a tick after event 13's 4 s. The group's
+    /// `m_minRespawnRange` and `m_maxRespawnRange` are 360. The first scorpion stands all the time.
+    #[test]
+    fn a_group_s_nest_is_whole_again_six_minutes_after_the_broken_one_went() {
+        const BROKEN_NEST_STAYS_MS: u64 = 4_000;
+        const NEST_RESPAWN_S: f32 = 360.0;
+        const NEST_RESPAWN_MS: u64 = 360_000;
+        let mut world = nest_world(Some(NEST_RESPAWN_S));
+        let nest = break_cocoon(&mut world, NOW);
+        tick(&mut world, NOW + TICK_MS);
+        let ends = NOW + BROKEN_NEST_STAYS_MS;
+        tick(&mut world, ends);
+        assert!(world.encounter_objects.stands(nest));
+        let went = ends + TICK_MS;
+        tick(&mut world, went);
+        assert_eq!(cocoon(&world), None);
+        tick(&mut world, went + NEST_RESPAWN_MS - 1);
+        assert_eq!(cocoon(&world), None);
+        let back = went + NEST_RESPAWN_MS;
+        tick(&mut world, back);
+        assert!(cocoon(&world).is_some(), "the next nest");
+        assert_eq!(world.mobs.gm_mobs().len(), 1);
+        break_cocoon(&mut world, back);
+        tick(&mut world, back + TICK_MS);
+        assert_eq!(world.mobs.gm_mobs().len(), 2, "a scorpion of its own");
+        world
+            .set_table(&table(&["sim-b", "sim-c"]))
+            .expect("a table without this sim");
+        tick(&mut world, back + TICK_MS + TICK_MS);
+        assert!(world.mobs.gm_mobs().is_empty(), "both go with the cell");
+    }
+
+    /// The nest of `randomencounter_scorplings_16bs_generic`: its spawner has no
+    /// `m_respawnAfterDeath`.
+    #[test]
+    fn a_scene_s_nest_does_not_come_again() {
+        const ONE_DAY_MS: u64 = 86_400_000;
+        let mut world = nest_world(None);
+        break_cocoon(&mut world, NOW);
+        for later_ms in [TICK_MS, 4_000, 4_000 + TICK_MS, ONE_DAY_MS] {
+            tick(&mut world, NOW + later_ms);
+        }
+        assert_eq!(cocoon(&world), None);
     }
 
     #[test]

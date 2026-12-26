@@ -608,6 +608,62 @@ struct LiveGatherable {
     gde_ref: [u8; RAW_ID_LEN],
 }
 
+/// The longest time from a level info message (1635) to the own player's card of the same level
+/// load (Observed: 1,113 of 1,381 later own cards within 1 s, 2 more within 2 s; an own card that
+/// comes later is a repeat, and the entities stay).
+const LOAD_MS: u64 = 2_000;
+
+/// Tells a real level load from a repeated level info message (1635). The server sends 1635 again
+/// about 5 s after a load, and every entity stays. So 1635 ends nothing by itself: the entities
+/// from before it end when the own player's card follows it, on the same or a new connection.
+#[derive(Debug, Default)]
+pub struct LevelLoads {
+    /// The slots that got a card, and whether that was before the last 1635.
+    cards: HashMap<(u64, u16), bool>,
+    /// The time of the last 1635, until the own card of its load.
+    level_info_ms: Option<u64>,
+}
+
+impl LevelLoads {
+    /// A new connection of `context`: its cards are gone.
+    pub fn connected(&mut self, context: u64) {
+        self.cards.retain(|(of, _), _| *of != context);
+    }
+
+    /// Message 1635.
+    pub fn level_info(&mut self, time_ms: u64) {
+        self.level_info_ms = Some(time_ms);
+        self.cards.values_mut().for_each(|before| *before = true);
+    }
+
+    /// Takes `group` of `slot`; the slots whose entity ends now, when it is the own player's
+    /// card after a level load.
+    pub fn group(&mut self, time_ms: u64, slot: (u64, u16), group: &ReadGroup) -> Vec<(u64, u16)> {
+        let has_card = group.members.iter().any(|member| {
+            matches!(&member.state, MemberState::GdeMetadata(card)
+                if card.asset.is_some() && card.gde_ref.is_some())
+        });
+        if !has_card {
+            return Vec::new();
+        }
+        let loaded = slot.1 == LOCAL_PLAYER_INTEREST
+            && self
+                .level_info_ms
+                .take()
+                .is_some_and(|at| time_ms.saturating_sub(at) <= LOAD_MS);
+        let ended = if loaded {
+            self.cards
+                .extract_if(|_, before| *before)
+                .map(|(slot, _)| slot)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.cards.insert(slot, false);
+        ended
+    }
+}
+
 /// The walk of one ledger.
 struct Tracer<'a> {
     creatures: HashMap<String, &'a CreatureRow>,
@@ -615,6 +671,7 @@ struct Tracer<'a> {
     gatherables: HashMap<(u64, u16), LiveGatherable>,
     /// The own player's ALC values, by connection context.
     own: HashMap<u64, AlcTrack>,
+    level_loads: LevelLoads,
     /// Mob index by facet entity, the newest lifetime.
     facets: HashMap<u64, usize>,
     /// The interest of the group that carries the own mount state, once a ride was sent.
@@ -632,6 +689,7 @@ impl<'a> Tracer<'a> {
             live: HashMap::new(),
             gatherables: HashMap::new(),
             own: HashMap::new(),
+            level_loads: LevelLoads::default(),
             facets: HashMap::new(),
             own_mount_interest: None,
             trace: AiTrace::default(),
@@ -657,6 +715,16 @@ impl<'a> Tracer<'a> {
     }
 
     fn group(&mut self, context: u64, time_ms: u64, group: &ReadGroup) {
+        for ended in self
+            .level_loads
+            .group(time_ms, (context, group.interest), group)
+        {
+            self.live.remove(&ended);
+            self.end_gatherable(ended, time_ms);
+            if ended.1 == LOCAL_PLAYER_INTEREST {
+                self.own.remove(&ended.0);
+            }
+        }
         self.own_mount(time_ms, group);
         if group.interest == LOCAL_PLAYER_INTEREST {
             self.own_states(context, time_ms, group);
@@ -822,12 +890,12 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// Ends at `time_ms` every gatherable lifetime of a connection context that `ends` takes.
-    fn end_gatherables(&mut self, time_ms: u64, ends: impl Fn(u64) -> bool) {
+    /// Ends at `time_ms` every gatherable lifetime of the connection `context`.
+    fn end_gatherables(&mut self, time_ms: u64, context: u64) {
         let ended: Vec<(u64, u16)> = self
             .gatherables
             .keys()
-            .filter(|(context, _)| ends(*context))
+            .filter(|(of, _)| *of == context)
             .copied()
             .collect();
         for slot in ended {
@@ -1023,8 +1091,9 @@ pub fn trace_ledger(bytes: &[u8], creatures: &[CreatureRow]) -> AiTrace {
             tracer
                 .live
                 .retain(|(context, _), _| *context != record.context);
-            tracer.end_gatherables(time_ms, |context| context == record.context);
+            tracer.end_gatherables(time_ms, record.context);
             tracer.own.remove(&record.context);
+            tracer.level_loads.connected(record.context);
         }
         for delivered in &output.envelopes {
             let body = &delivered.envelope.body;
@@ -1038,11 +1107,7 @@ pub fn trace_ledger(bytes: &[u8], creatures: &[CreatureRow]) -> AiTrace {
                 REPLICATED_STATE_BUNDLE_TYPE_INDEX => {
                     tracer.bundle(record.context, time_ms, body);
                 }
-                LEVEL_INFO_CHANGED_MSG_TYPE_INDEX => {
-                    tracer.live.clear();
-                    tracer.end_gatherables(time_ms, |_| true);
-                    tracer.own.clear();
-                }
+                LEVEL_INFO_CHANGED_MSG_TYPE_INDEX => tracer.level_loads.level_info(time_ms),
                 ON_DAMAGE_TYPE_INDEX => tracer.damage(time_ms, body),
                 _ => {}
             }
@@ -1443,6 +1508,40 @@ pub(crate) mod tests {
         );
         assert_eq!(trace.stats.unknown_attackers, 0);
         assert!(trace.stats.resyncs > 0);
+    }
+
+    /// A mob and the own player get cards, 1635 comes, then the mob moves: the mob after the 1635
+    /// alone, and the mob after the own player's new card.
+    #[test]
+    fn a_level_info_message_ends_a_mob_only_with_the_own_card_of_its_load() {
+        const AFTER_MS: u64 = MOVE_MS + 2 * LOAD_MS;
+        let trace_of = |own_card_ms: Option<u64>| {
+            let mut ledger = Ledger {
+                bytes: Vec::new(),
+                sequence: 1,
+            };
+            ledger.bundle(START_MS, Vec::new(), Vec::new());
+            let own_card = || encoded(vec![card(PLAYER_NUMBER), vitals()], LOCAL_PLAYER_INTEREST);
+            let first = alc(FIRST_ID, Some(StepPlace::Anchor(position(AT))), None);
+            let mut payload = encoded(vec![card(MOB_NUMBER), vitals(), first], MOB_INTEREST);
+            payload.extend(own_card());
+            ledger.bundle(CARD_MS, Vec::new(), payload);
+            ledger.server(MOVE_MS, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, Vec::new());
+            if let Some(own_card_ms) = own_card_ms {
+                ledger.bundle(own_card_ms, Vec::new(), own_card());
+            }
+            let moved = encoded(vec![alc(FIRST_ID + 1, None, None)], MOB_INTEREST);
+            ledger.bundle(AFTER_MS, Vec::new(), moved);
+            trace_ledger(&ledger.bytes, &creatures())
+        };
+        let times = |trace: AiTrace| -> Vec<u64> {
+            let samples = trace.mobs[0].samples.iter();
+            samples.map(|sample| sample.time_ms).collect()
+        };
+        let repeated = MOVE_MS + LOAD_MS + 1;
+        assert_eq!(times(trace_of(None)), vec![CARD_MS, AFTER_MS]);
+        assert_eq!(times(trace_of(Some(repeated))), vec![CARD_MS, AFTER_MS]);
+        assert_eq!(times(trace_of(Some(MOVE_MS))), vec![CARD_MS]);
     }
 
     #[test]

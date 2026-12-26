@@ -863,6 +863,28 @@ fn the_accuracy_of_a_gun_and_a_bow_follows_the_script() {
     }
 }
 
+/// Client data: the action list `playeractions_global`, action `Block_Stamina_Spam_Reduction`,
+/// holds `Block_Spam_Reduction_Tracker` while a block is up. a second blocked hit is cheaper
+/// through it ([`super::attack`])
+#[test]
+fn a_block_holds_the_tracker_of_a_second_blocked_hit() {
+    use ClientKey as Key;
+    let tracked = |drive: &Drive| {
+        let tracker = lowercase_crc32("Block_Spam_Reduction_Tracker");
+        drive.player().status_effects.holds(tracker)
+    };
+    let mut drive = Drive::new(&[installed().weapons[0].0.as_str()], false);
+    drive.tap(Key::Weapon1, REST);
+    assert!(!tracked(&drive), "no block yet");
+    drive.hold(&[Key::Block], HOLD);
+    assert!(tracked(&drive), "the block is up");
+    drive.hold(&[], REST);
+    assert!(!tracked(&drive), "the block is over");
+    let played = drive.ends("block");
+    assert_no_error(&drive.errors);
+    assert!(!played.is_empty());
+}
+
 /// The push of a hit moves the player its way by most of its metres, once, and a hit with no
 /// push does not.
 #[test]

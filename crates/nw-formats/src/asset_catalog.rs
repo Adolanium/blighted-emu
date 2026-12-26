@@ -27,8 +27,9 @@ const GUID_TABLE_AT: usize = 0x10;
 const DIRECTORY_NAMES_AT: usize = 0x18;
 const FILE_NAMES_AT: usize = 0x1c;
 const RECORD_COUNT_AT: usize = 0x24;
-/// Where the records start (Observed).
-const RECORDS_AT: usize = 0x78;
+/// Where the records start: right after the header (Observed, build 25810808: from here all
+/// 1,577,115 counted records have their GUID and names inside the tables).
+const RECORDS_AT: usize = 0x28;
 const RECORD_LEN: usize = 40;
 const RECORD_GUID_INDEX: usize = 0;
 const RECORD_SUB_ID: usize = 4;
@@ -172,16 +173,34 @@ pub fn slice_assets_in(
     bytes: &[u8],
     folder: &str,
 ) -> Result<HashMap<String, AssetKey>, AssetCatalogError> {
+    dynamic_slices(bytes, |(_, sub_id), directory| {
+        sub_id == SLICE_SUB_ID && directory.starts_with(folder)
+    })
+}
+
+/// The asset ids of every `.dynamicslice` file, of any sub id, by path, in the catalog `bytes`.
+/// Observed (build 25810808): the slices of one `coatgen/` folder share one GUID and differ in
+/// the sub id; 233,895 of the 249,114 slices have a sub id other than [`SLICE_SUB_ID`].
+///
+/// # Errors
+///
+/// Returns [`AssetCatalogError`] when the bytes are not a catalog or are cut short.
+pub fn all_slice_assets(bytes: &[u8]) -> Result<HashMap<String, AssetKey>, AssetCatalogError> {
+    dynamic_slices(bytes, |_, _| true)
+}
+
+/// The asset ids of the `.dynamicslice` files whose id and directory `wanted` holds for, by path.
+fn dynamic_slices(
+    bytes: &[u8],
+    wanted: impl Fn(AssetKey, &str) -> bool,
+) -> Result<HashMap<String, AssetKey>, AssetCatalogError> {
     let catalog = Catalog::open(bytes)?;
     let mut assets = HashMap::new();
     for record in 0..catalog.count {
         let at = Catalog::record_at(record);
         let key = catalog.key(at)?;
-        if key.1 != SLICE_SUB_ID {
-            continue;
-        }
         let (directory, file) = catalog.path(at)?;
-        if directory.starts_with(folder) && file.ends_with(DYNAMIC_SLICE_EXTENSION) {
+        if file.ends_with(DYNAMIC_SLICE_EXTENSION) && wanted(key, directory) {
             assets.insert(format!("{directory}{file}"), key);
         }
     }
@@ -199,8 +218,16 @@ mod tests {
 
     /// A catalog of two records of one GUID: the dynamic slice (sub 2) and another product.
     fn catalog() -> Vec<u8> {
-        let directories = b"\0slices/characters/\0";
-        let files = b"boar.dynamicslice\0boar.aislicemetadata\0";
+        catalog_of(
+            b"\0slices/characters/\0",
+            b"boar.dynamicslice\0boar.aislicemetadata\0",
+            [(0, 2), (18, 6)],
+        )
+    }
+
+    /// A catalog of two records of GUID [`BOAR`] in the directory at offset 1 of `directories`:
+    /// the offset in `files` and the sub id of each.
+    fn catalog_of(directories: &[u8], files: &[u8], records: [(usize, usize); 2]) -> Vec<u8> {
         let records_end = RECORDS_AT + 2 * RECORD_LEN;
         let guids_at = records_end;
         let directories_at = guids_at + GUID_LEN;
@@ -216,7 +243,7 @@ mod tests {
         put(DIRECTORY_NAMES_AT, directories_at);
         put(FILE_NAMES_AT, files_at);
         put(RECORD_COUNT_AT, 2);
-        for (record, (file, sub_id)) in [(0, 2), (18, 6)].into_iter().enumerate() {
+        for (record, (file, sub_id)) in records.into_iter().enumerate() {
             let at = RECORDS_AT + record * RECORD_LEN;
             put(at + RECORD_DIRECTORY, 1);
             put(at + RECORD_FILE, file);
@@ -255,6 +282,35 @@ mod tests {
             slice_assets_in(&catalog(), "slices/structures/")
                 .expect("catalog")
                 .is_empty()
+        );
+    }
+
+    /// Two generated spawner slices of one folder: one GUID, two sub ids.
+    #[test]
+    fn two_slices_of_one_guid_keep_their_sub_ids() {
+        const FIRST: u32 = 0x3b1a_5f02;
+        const SECOND: u32 = 0x7c44_0e91;
+        let bytes = catalog_of(
+            b"\0coatgen/4be42497/\0",
+            b"spawner_1.dynamicslice\0spawner_2.dynamicslice\0",
+            [(0, FIRST as usize), (23, SECOND as usize)],
+        );
+        assert_eq!(
+            all_slice_assets(&bytes).expect("catalog"),
+            HashMap::from([
+                (
+                    "coatgen/4be42497/spawner_1.dynamicslice".to_owned(),
+                    (BOAR, FIRST)
+                ),
+                (
+                    "coatgen/4be42497/spawner_2.dynamicslice".to_owned(),
+                    (BOAR, SECOND)
+                ),
+            ])
+        );
+        assert!(
+            slice_assets_in(&bytes, "").expect("catalog").is_empty(),
+            "a lookup of creature slices stays at sub id 2"
         );
     }
 

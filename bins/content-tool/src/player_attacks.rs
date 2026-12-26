@@ -32,10 +32,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
-use nw_content::player_abilities::{SpellBlast, SpellRow};
+use nw_content::player_abilities::{SpellBlast, SpellRow, hits_in_own_volume};
 use nw_content::player_attacks::{
-    AttackHit, AttackMotion, BasicAttack, ChargeStep, Flight, HitCase, HitReaction, MeleeShape,
-    ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
+    AttackHit, AttackMotion, BasicAttack, ChargeStep, DamageFalloff, Flight, HitCase, HitReaction,
+    MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
 };
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::blend_space::BlendSpace;
@@ -171,6 +171,14 @@ const HIT_SCAN_FIELD: &str = "m_ishitscan";
 const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
 const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
 const FIRE_PITCH_FIELD: &str = "m_projectilefireangleoffsetpitchdeg";
+const FALLOFF_START_FIELD: &str = "m_projectiledamagefalloffdist";
+const FALLOFF_LENGTH_FIELD: &str = "m_distforprojectiledamagefalloffmax";
+const FALLOFF_MOST_FIELD: &str = "m_projectiledamagemaxfalloff";
+/// the one profile whose shots lose damage over distance ([`DamageFalloff`]). Observed for the
+/// normal, heavy, plus and rapid shots, Inferred for its other shots (the same three cells). other
+/// profiles have the cells too, but no retail hit shows their fall: the musket's far shots have no
+/// known distance, and the blunderbuss's shots end where theirs starts
+const FALLOFF_PROFILE: &str = "Bow";
 /// The player ranged attacks (profile, attack) that fire from the character
 /// (`m_fireFromCharacterOffset`) and whose retail spawns stand at their `m_characterOffset` and
 /// leave at their `m_projectileFireAngleOffsetPitchDeg` ([`ShotLaunch`]). Observed (the own
@@ -357,6 +365,8 @@ pub struct RangedShot {
     /// Where it leaves the shooter, for an attack of [`RETAIL_LAUNCHES`] that fires from the
     /// character.
     pub launch: Option<ShotLaunch>,
+    /// how it loses damage over distance, for a shot of [`FALLOFF_PROFILE`]
+    pub falloff: Option<DamageFalloff>,
 }
 
 /// The attacks of the ranged attack database in `root`, in stream order. The index counts every
@@ -428,6 +438,15 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     })
                 })
                 .flatten();
+            let falloff = (entry.profile == FALLOFF_PROFILE)
+                .then(|| {
+                    Some(DamageFalloff {
+                        start_m: float(FALLOFF_START_FIELD)?,
+                        length_m: float(FALLOFF_LENGTH_FIELD)?,
+                        most: float(FALLOFF_MOST_FIELD)?,
+                    })
+                })
+                .flatten();
             Some((
                 (entry.profile, entry.attack),
                 RangedShot {
@@ -436,6 +455,7 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     radius_m: radius,
                     hit_scan,
                     launch,
+                    falloff,
                 },
             ))
         })
@@ -500,6 +520,9 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
 /// volume with no shape, hits nothing. Observed in the client data
 /// (`greataxe_gravitywell_vortex`): `VortexPull` 0 to 3.5 s in 4 m, `VortexRoot` 0 to 1.0 s in
 /// 0.5 m, `Burst` (inactive at load) 3.0 to 3.5 s in 4 m.
+///
+/// A detection volume with no shape that a timed event activates is one of its spell
+/// ([`SpellBlast::of_its_spell`]; `Explosion Damage` of `elite_explosion`, 1.7 to 1.9 s).
 fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
     let first_event = |id: u64, wanted: TriggerEvent| {
         script
@@ -519,14 +542,25 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
                 Some(0.0)
             };
             let until_s = first_event(entity.id, TriggerEvent::Deactivate).or(removed_s);
-            entity.explosions.iter().filter_map(move |explosion| {
-                Some(SpellBlast {
-                    after_ms: delay_ms(from_s?),
-                    until_ms: until_s.map(delay_ms),
-                    radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
-                    damage_row: explosion.row.clone(),
+            let of_its_spell = entity.inactive_at_load
+                && entity.detects
+                && entity.detection_shape.is_none()
+                && entity.shape.is_none()
+                && entity.explosions.is_empty();
+            entity
+                .explosions
+                .iter()
+                .filter_map(move |explosion| {
+                    Some(SpellBlast {
+                        after_ms: delay_ms(from_s?),
+                        until_ms: until_s.map(delay_ms),
+                        radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
+                        damage_row: explosion.row.clone(),
+                    })
                 })
-            })
+                .chain(from_s.filter(|_| of_its_spell).map(|from_s| {
+                    SpellBlast::of_its_spell(delay_ms(from_s), until_s.map(delay_ms))
+                }))
         })
         .collect()
 }
@@ -690,7 +724,8 @@ pub struct BundleRows {
     /// (`Duration` 5000, no damage row) is `Musket_StickyBomb`'s secondary, and its slice
     /// spawns the volume `Musket_StickyBomb_Explosion` at 2.9 s. The secondary areas that name a
     /// damage row (`IceMagic_Spell_Spikes_Spawn_End`, `_Reach`,
-    /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read.
+    /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read. The spells of
+    /// [`hits_in_own_volume`] are read too: their slice says when they hit.
     area_spell_prefabs: BTreeSet<String>,
 }
 
@@ -784,7 +819,9 @@ impl BundleRows {
                         .spell_prefab_path
                         .as_deref()
                         .is_some_and(|prefab| inner_prefabs.contains(&prefab.to_lowercase()));
-                row.duration.is_none_or(|ms| ms <= 0) || hurts_by_slice
+                row.duration.is_none_or(|ms| ms <= 0)
+                    || hurts_by_slice
+                    || hits_in_own_volume(&row.spell_id)
             })
             .filter_map(|row| row.spell_prefab_path.clone())
             .filter(|prefab| !prefab.trim().is_empty())
@@ -1126,6 +1163,7 @@ pub(crate) fn fragment_attack(
                 launch: shot.launch,
                 ..flight
             },
+            falloff: shot.falloff,
         })
     };
     let ranged_attack = |profile: &String, name: &str| {
@@ -2312,6 +2350,7 @@ mod tests {
             radius_m: 0.0,
             hit_scan: true,
             launch: None,
+            falloff: None,
         };
         let weapon = |profile: &str| WeaponStance {
             attach: None,
@@ -2440,6 +2479,7 @@ mod tests {
                 radius_m: 0.0,
                 hit_scan: false,
                 launch: None,
+                falloff: None,
             };
             ((PROFILE.to_owned(), name.to_owned()), shot)
         };
@@ -2482,6 +2522,7 @@ mod tests {
                 range_m,
                 radius_m: 0.0,
                 flight: FLIGHT,
+                falloff: None,
             },
             ranged_attack: Some(shot),
             spell: None,
@@ -2542,6 +2583,7 @@ mod tests {
                     radius_m: RADIUS_M,
                     hit_scan: false,
                     launch: None,
+                    falloff: None,
                 },
             )]),
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
@@ -2679,6 +2721,67 @@ mod tests {
         assert_eq!(launch("Spear", "Basic"), None);
     }
 
+    /// build 25810808: `Bow/Basic` 30, 80, 1 and `Musket/Basic` 40, 200, 1. only the bow's fall is
+    /// proven on retail
+    #[test]
+    fn only_a_bow_s_shot_gets_the_damage_fall_of_the_database() {
+        let crc = lowercase_crc32;
+        let float =
+            |field: &str, value: f32| Element::with_value(crc(field), value.to_be_bytes().to_vec());
+        let profile = |name: &str, [start, length, most]: [f32; 3]| {
+            let attack = Element::with_children(
+                0,
+                vec![
+                    Element::with_value(crc(KEY_FIELD), b"Basic".to_vec()),
+                    Element::with_children(
+                        crc(VALUE_FIELD),
+                        vec![
+                            float(MAX_RANGE_FIELD, 100.0),
+                            float(RADIUS_FIELD, 0.15),
+                            Element::with_value(crc(HIT_SCAN_FIELD), vec![0]),
+                            float(FALLOFF_START_FIELD, start),
+                            float(FALLOFF_LENGTH_FIELD, length),
+                            float(FALLOFF_MOST_FIELD, most),
+                        ],
+                    ),
+                ],
+            );
+            Element::with_children(
+                0,
+                vec![
+                    Element::with_value(crc(KEY_FIELD), name.as_bytes().to_vec()),
+                    Element::with_children(
+                        crc(VALUE_FIELD),
+                        vec![Element::with_children(crc(ATTACKS_FIELD), vec![attack])],
+                    ),
+                ],
+            )
+        };
+        let root = Element::with_children(
+            0,
+            vec![Element::with_children(
+                crc(PROFILES_FIELD),
+                vec![
+                    profile("Bow", [30.0, 80.0, 1.0]),
+                    profile("Musket", [40.0, 200.0, 1.0]),
+                    profile("Blunderbuss", [14.0, 14.0, 1.3]),
+                ],
+            )],
+        );
+        let shots = ranged_attacks(&root);
+        let falloff = |profile: &str| shots[&(profile.to_owned(), "Basic".to_owned())].falloff;
+        assert_eq!(
+            falloff("Bow"),
+            Some(DamageFalloff {
+                start_m: 30.0,
+                length_m: 80.0,
+                most: 1.0,
+            })
+        );
+        assert_eq!(falloff("Musket"), None);
+        assert_eq!(falloff("Blunderbuss"), None);
+    }
+
     #[test]
     fn a_ranged_attack_index_counts_every_attack_of_every_profile_in_stream_order() {
         let crc = lowercase_crc32;
@@ -2750,6 +2853,9 @@ mod tests {
                         Element::with_value(crc(HIT_SCAN_FIELD), vec![0]),
                         float(MAX_RANGE_FIELD, 100.0),
                         float(RADIUS_FIELD, 0.15),
+                        float(FALLOFF_START_FIELD, 30.0),
+                        float(FALLOFF_LENGTH_FIELD, 80.0),
+                        float(FALLOFF_MOST_FIELD, 1.0),
                     ],
                 ),
             ],
@@ -2778,6 +2884,11 @@ mod tests {
                 radius_m: 0.15,
                 hit_scan: false,
                 launch: None,
+                falloff: Some(DamageFalloff {
+                    start_m: 30.0,
+                    length_m: 80.0,
+                    most: 1.0,
+                }),
             })
         );
         // `basic_arrow.dynamicslice`: 100 m/s, 25 more over 1 s, `m_accel` (0, 0, -9.8), 10 s.
@@ -2934,6 +3045,7 @@ mod tests {
         const SPIKES: &str = "Items/Weapons/Ice_Spike_End";
         const TRAP: &str = "Items/Weapons/Trap_Bear";
         const AREA: &str = "Items/Weapons/Ice_Pylon";
+        const SELF_DESTRUCT: &str = "Characters/Elite_Explosion";
         let row =
             |value: serde_json::Value| -> SpellData { serde_json::from_value(value).expect("row") };
         let tables = Tables {
@@ -2970,13 +3082,19 @@ mod tests {
                         "duration": -1,
                         "spell_prefab_path": AREA,
                     })),
+                    row(serde_json::json!({
+                        "spell_id": "AI_Explosion",
+                        "duration": 5000,
+                        "damage_table_row": "Explosion",
+                        "spell_prefab_path": SELF_DESTRUCT,
+                    })),
                 ],
             }],
             ..Tables::default()
         };
         assert_eq!(
             BundleRows::of(&tables).area_spell_prefabs,
-            BTreeSet::from([AREA.to_owned(), BLAST.to_owned()])
+            BTreeSet::from([AREA.to_owned(), BLAST.to_owned(), SELF_DESTRUCT.to_owned()])
         );
     }
 
@@ -3067,6 +3185,63 @@ mod tests {
     fn a_damage_volume_capsule_does_not_end_the_area() {
         const AREA_LASTING_MS: u64 = 3_100;
         assert_eq!(area_lasting_ms(&vortex_script()), Some(AREA_LASTING_MS));
+    }
+
+    /// Client data `elite_explosion.dynamicslice`: `Explosion Damage` is inactive at load, its
+    /// detection volume has no shape, and the timers turn it on at 1.7 s and off at 1.9 s. The same
+    /// volume active at load (`elite_frostaura`) or with a shape is none.
+    #[test]
+    fn a_timed_volume_with_no_shape_is_one_of_its_spell() {
+        use nw_world::level_script::{ReplicatedComponent, ReplicatedKind, ScriptEntity};
+        const DAMAGE: u64 = 1;
+        const TIMERS: u64 = 2;
+        let delayed = |delay_s: f32, event: TriggerEvent| ReplicatedComponent {
+            kind: ReplicatedKind::DelayedEvent {
+                delay_s,
+                event: Some((DAMAGE, event)),
+                starts_on_init: true,
+            },
+            index: 1,
+        };
+        let volume = ScriptEntity {
+            id: DAMAGE,
+            detects: true,
+            inactive_at_load: true,
+            ..ScriptEntity::default()
+        };
+        let blasts_of = |volume: ScriptEntity| {
+            slice_script_blasts(&SliceScript {
+                entities: vec![
+                    volume,
+                    ScriptEntity {
+                        id: TIMERS,
+                        replicated: vec![
+                            delayed(1.7, TriggerEvent::Activate),
+                            delayed(1.9, TriggerEvent::Deactivate),
+                        ],
+                        ..ScriptEntity::default()
+                    },
+                ],
+            })
+        };
+        assert_eq!(
+            blasts_of(volume.clone()),
+            [SpellBlast::of_its_spell(1_700, Some(1_900))]
+        );
+        assert_eq!(
+            blasts_of(ScriptEntity {
+                inactive_at_load: false,
+                ..volume.clone()
+            }),
+            []
+        );
+        assert_eq!(
+            blasts_of(ScriptEntity {
+                detection_shape: Some((Element::default(), [0.0; 3])),
+                ..volume
+            }),
+            []
+        );
     }
 
     #[test]

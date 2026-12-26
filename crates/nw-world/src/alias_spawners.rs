@@ -37,11 +37,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, write_atomic};
+use nw_formats::asset_catalog::{AssetKey, SLICE_SUB_ID};
 use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
 use crate::capitals::capital_asset;
-use crate::records::{Capital, ChildSlice, Position, VitalsSpawn};
+use crate::child_slices::{PlacedGroup, stand_groups};
+use crate::records::{Capital, ChildSlice, Position, VitalsSpawn, WorldFile};
 use crate::slice_data::GUID_LEN;
 
 /// The largest difference on each axis between a spawner capital and the level's vitals spawns
@@ -91,6 +93,10 @@ pub struct AliasSpawners {
     /// ([`other_row_spawns`]); none in a file written before they were listed.
     #[serde(default)]
     pub row_spawners: Vec<RowSpawner>,
+    /// The mobs that the creatures of the spawners keep around them
+    /// ([`crate::child_slices::Companions`]); none in a file written before they were listed.
+    #[serde(default)]
+    pub groups: Vec<PlacedGroup>,
 }
 
 /// Why the file cannot be read or written.
@@ -115,6 +121,24 @@ pub enum AliasSpawnersError {
 }
 
 impl AliasSpawners {
+    /// Stands the mobs of the groups at their places in `world` ([`stand_groups`]) and gives the
+    /// number of spawns added; none in another level than the spawners'.
+    pub fn stand_groups_in(&self, world: &mut WorldFile) -> usize {
+        let listed = world.vitals.len();
+        let groups = self.groups_in(&world.level.name);
+        stand_groups(world, groups);
+        world.vitals.len() - listed
+    }
+
+    /// The groups of level `level`; none in another level than the spawners'.
+    pub fn groups_in(&self, level: &str) -> &[PlacedGroup] {
+        if self.level == level {
+            &self.groups
+        } else {
+            &[]
+        }
+    }
+
     /// Reads the file of `layout`.
     ///
     /// # Errors
@@ -162,8 +186,8 @@ const PLACED_LOOK_PERCENT: u32 = 100;
 /// may lie in the next square.
 pub(crate) const NEXT_CELLS: [i32; 3] = [-1, 0, 1];
 
-/// A placed slice: its place, pak path and asset.
-type PlacedSlice<'a> = (Position, &'a str, [u8; GUID_LEN]);
+/// A placed slice: its place, pak path and asset id.
+type PlacedSlice<'a> = (Position, &'a str, AssetKey);
 
 /// Placed slices by the metre square of their place, in their order.
 pub(crate) struct PlacedSlices<'a> {
@@ -182,26 +206,29 @@ impl<'a> PlacedSlices<'a> {
     /// The slices of `capitals`.
     pub(crate) fn of_capitals(capitals: &'a [Capital]) -> Self {
         Self::of(capitals.iter().filter_map(|capital| {
-            let (asset, _) = capital_asset(&capital.slice_asset_id)?;
+            let asset = capital_asset(&capital.slice_asset_id)?;
             Some((capital.position, capital.slice_name.as_str(), asset))
         }))
     }
 
-    /// The slices `children`, which the capitals' slices place.
+    /// The slices `children`, which the capitals' slices place: a spawner names a slice outside
+    /// `coatgen/`, whose sub id is [`SLICE_SUB_ID`].
     pub(crate) fn of_children(children: &'a [ChildSlice]) -> Self {
-        Self::of(
-            children
-                .iter()
-                .map(|child| (child.position, child.slice.as_str(), child.asset)),
-        )
+        Self::of(children.iter().map(|child| {
+            (
+                child.position,
+                child.slice.as_str(),
+                (child.asset, SLICE_SUB_ID),
+            )
+        }))
     }
 
-    /// The first slice on `place` whose asset `shows` holds for.
+    /// The first slice on `place` whose asset id `shows` holds for.
     pub(crate) fn on(
         &self,
         place: &Position,
-        shows: impl Fn([u8; GUID_LEN]) -> bool,
-    ) -> Option<(&'a str, [u8; GUID_LEN])> {
+        shows: impl Fn(AssetKey) -> bool,
+    ) -> Option<(&'a str, AssetKey)> {
         let [x, y] = cell_of(place);
         NEXT_CELLS
             .iter()
@@ -293,8 +320,11 @@ impl SpawnLooks {
             if self.dropped.contains(&index) || self.by_spawn.contains_key(&key_of(spawn)) {
                 continue;
             }
-            let shows = |asset| has_look(spawn.vitals_id, asset);
-            let Some((slice, asset)) = capital_slices
+            // A creature slice has sub id 2; a generated spawner slice shares its GUID with others.
+            let shows = |(asset, sub_id): AssetKey| {
+                sub_id == SLICE_SUB_ID && has_look(spawn.vitals_id, asset)
+            };
+            let Some((slice, (asset, _))) = capital_slices
                 .on(&spawn.position, shows)
                 .or_else(|| child_slices.on(&spawn.position, shows))
             else {
@@ -408,6 +438,8 @@ pub(crate) fn on_place(spawn: &Position, capital: &Position) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::child_slices::MemberSpawner;
+    use crate::level_script::AssetRef;
 
     const LEVEL: &str = "newworld_vitaeeterna";
     const ROW: &str = "Damned_Villager_AxeThrower_M-F_25";
@@ -647,6 +679,67 @@ mod tests {
         assert!(other_row_spawns(&coyote_spawner(), "nw_dungeon_windsward_00", &pair).is_empty());
     }
 
+    /// A mage's place: the level lists the mage and one of the three panthers around her there.
+    #[test]
+    fn a_group_stands_around_its_creature_and_no_mob_of_it_on_the_creatures_place() {
+        const MAGE: &str = "FL_AncientGuardian_Mage_09FL06";
+        const PANTHER: &str = "FL_AnubianGuardian_Panther_Small";
+        let around = [-1.0, 0.0, 1.0].map(|x| [PLACE[0] + x, PLACE[1] - 1.0, PLACE[2]]);
+        let spawners = AliasSpawners {
+            level: LEVEL.to_owned(),
+            row_spawners: vec![RowSpawner {
+                capital: PLACE,
+                vitals_id: MAGE.to_owned(),
+            }],
+            groups: vec![PlacedGroup {
+                row: lowercase_crc32(PANTHER),
+                at: PLACE,
+                places: around.to_vec(),
+                members: Vec::new(),
+                slice: AssetRef::default(),
+                goes_with: Some(lowercase_crc32(MAGE)),
+            }],
+            ..AliasSpawners::default()
+        };
+        let world = |level: &str| {
+            let mut world = WorldFile {
+                vitals: vec![spawn(MAGE, PLACE), spawn(PANTHER, PLACE)],
+                ..WorldFile::default()
+            };
+            world.level.name = level.to_owned();
+            world
+        };
+
+        let mut stood = world(LEVEL);
+        assert_eq!(spawners.stand_groups_in(&mut stood), 2);
+        let mut expected = vec![spawn(MAGE, PLACE)];
+        expected.extend(around.map(|place| spawn(PANTHER, place)));
+        assert_eq!(stood.vitals, expected);
+        assert!(other_row_spawns(&spawners, LEVEL, &stood.vitals).is_empty());
+        assert_eq!(spawners.groups_in(LEVEL), spawners.groups);
+
+        let mut other = world("nw_dungeon_windsward_00");
+        assert_eq!(spawners.stand_groups_in(&mut other), 0);
+        assert_eq!(other, world("nw_dungeon_windsward_00"));
+        assert!(spawners.groups_in("nw_dungeon_windsward_00").is_empty());
+    }
+
+    #[test]
+    fn a_file_without_groups_reads_as_none() {
+        let old = serde_json::json!({ "level": LEVEL, "spawners": [], "row_spawners": [] });
+        let read: AliasSpawners = serde_json::from_value(old).expect("an old file");
+        assert!(read.groups.is_empty());
+    }
+
+    #[test]
+    fn a_group_without_a_creature_row_does_not_go_with_one() {
+        let old = serde_json::json!({
+            "row": 7, "at": PLACE, "places": [], "members": [], "slice": AssetRef::default(),
+        });
+        let read: PlacedGroup = serde_json::from_value(old).expect("an old group");
+        assert_eq!(read.goes_with, None);
+    }
+
     #[test]
     fn the_file_round_trips_and_a_missing_file_is_an_error() {
         let dir = tempfile::tempdir().expect("dir");
@@ -655,7 +748,15 @@ mod tests {
             AliasSpawners::load(&layout),
             Err(AliasSpawnersError::Io { .. })
         ));
-        let table = axe_throwers();
+        let mut table = axe_throwers();
+        table.groups = vec![PlacedGroup {
+            row: lowercase_crc32(ROW),
+            at: PLACE,
+            places: vec![PLACE],
+            members: vec![MemberSpawner::default()],
+            slice: AssetRef::default(),
+            goes_with: Some(lowercase_crc32(ROW)),
+        }];
         table.write(&layout.file(ALIAS_SPAWNERS)).expect("write");
         assert_eq!(AliasSpawners::load(&layout).expect("read"), table);
     }

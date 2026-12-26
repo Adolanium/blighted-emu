@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The sessions under the captures folder (admin tools spec section 4.4): every `ledger.bin`
-//! and every ledger attached to a saved Discord post (`<name>ledger-<hash>.bin`), with the name and
-//! start time of its `metadata.json` and, for a shared session, the title of the saved Discord
-//! post that holds its archive or ledger.
+//! The sessions under the captures folder (admin tools spec section 4.4): every `ledger.bin`,
+//! every ledger attached to a saved Discord post (`<name>ledger-<hash>.bin`) and every other file
+//! that starts with the ledger bytes, with the name and start time of its `metadata.json` and, for
+//! a shared session, the title of the saved Discord post that holds its archive or ledger.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use nw_capture::LEDGER_MAGIC;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::inside_fence;
@@ -20,6 +23,8 @@ const ATTACHED_LEDGER_NAME_END: &str = "ledger";
 const ATTACHMENT_HASH_SEPARATOR: char = '-';
 /// End of the file name of a ledger.
 const LEDGER_END: &str = ".bin";
+/// Name ends of the many small text files of the captures, never a ledger: not opened by a search.
+const TEXT_FILE_EXTENSIONS: [&str; 3] = ["body", "json", "jsonl"];
 /// File name of the capture tool's session facts.
 pub const METADATA_FILE: &str = "metadata.json";
 /// Folder of the unpacked open-world sessions in the captures folder (one folder per archive).
@@ -201,7 +206,8 @@ fn find_ledgers(
             if find_ledgers(&path, depth + 1, fence, left, found) {
                 return true;
             }
-        } else if is_ledger_file(&entry.file_name().to_string_lossy()) {
+        } else if is_ledger_file(&entry.file_name().to_string_lossy()) || starts_as_a_ledger(&path)
+        {
             found.push(path);
         }
     }
@@ -220,6 +226,21 @@ fn is_ledger_file(name: &str) -> bool {
                     && !hash.is_empty()
                     && hash.chars().all(|letter| letter.is_ascii_hexdigit())
             })
+}
+
+/// True for a file of any name, except a [`TEXT_FILE_EXTENSIONS`] one, that starts with the
+/// ledger bytes (`windsward-ledger.bin-cc76` came out of a `.zst` file).
+fn starts_as_a_ledger(path: &Path) -> bool {
+    if path
+        .extension()
+        .is_some_and(|end| TEXT_FILE_EXTENSIONS.iter().any(|text| end == *text))
+    {
+        return false;
+    }
+    let mut head = [0; LEDGER_MAGIC.len()];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok_and(|()| head == LEDGER_MAGIC)
 }
 
 /// `metadata.json` beside the ledger, else in the folder above (sessions with a `dtls` folder).
@@ -398,6 +419,25 @@ mod tests {
             .map(|name| (format!("{folder}/{name}"), Some("Bow cap")))
             .collect();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_ledger_with_another_name_is_found_by_its_first_bytes() {
+        let root = tempfile::tempdir().expect("dir");
+        let captures = root.path().join("captures");
+        std::fs::create_dir_all(&captures).expect("dir");
+        let found_name = "windsward-ledger.bin-cc767a80";
+        for (name, bytes) in [
+            (found_name, LEDGER_BYTES),
+            ("states.jsonl", LEDGER_BYTES),
+            ("other-ledger.bin-cc767a80", b"PK\x03\x04".as_slice()),
+            ("short-ledger.bin-cc767a80", b"NW".as_slice()),
+        ] {
+            std::fs::write(captures.join(name), bytes).expect("file");
+        }
+        let sessions = scan(&captures, &root.path().join("discord"), None);
+        let found: Vec<&str> = sessions.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(found, vec![found_name]);
     }
 
     #[test]

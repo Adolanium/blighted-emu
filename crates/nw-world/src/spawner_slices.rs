@@ -359,9 +359,10 @@ impl SpawnerCreature {
             (is_vitals_table(table) && !row.is_empty()).then(|| row.to_owned())
         })?;
         let (slice, alias) = spawned_assets(spawner)?;
+        // The last component counts, as in `level_script`: 89 slices of build 25810808 hold two.
         let buckets = all
             .iter()
-            .find(|element| element.type_id == BUFF_BUCKETS_TYPE)
+            .rfind(|element| element.type_id == BUFF_BUCKETS_TYPE)
             .and_then(|component| spawner_buckets(component).ok().flatten());
         Some(Self {
             vitals_id,
@@ -566,6 +567,78 @@ mod tests {
             SpawnerCreature::of(&Element::with_children(0, vec![vitals])),
             None,
             "no point spawner component"
+        );
+    }
+
+    /// A spawner with one bucket component for each of `components`: its bucket ids and whether
+    /// they replace the row's own.
+    fn spawner_with_buckets(components: &[(&[&str], bool)]) -> Element {
+        let vitals = Element::with_children(
+            0,
+            vec![
+                Element::with_value(VITALS_TABLE_FIELD, VITALS_TABLE.as_bytes().to_vec()),
+                Element::with_value(VITALS_ROW_FIELD, b"Peacock_55".to_vec()),
+            ],
+        );
+        let spawner = typed(
+            POINT_SPAWNER_TYPE,
+            vec![reference(
+                SLICE_ASSET_FIELD,
+                [3; 16],
+                "slices/peacock.dynamicslice",
+            )],
+        );
+        let buckets = components.iter().map(|(ids, replaces_own)| {
+            let entries = ids
+                .iter()
+                .map(|id| {
+                    Element::with_children(0, vec![named("m_buffBucketId", id.as_bytes().to_vec())])
+                })
+                .collect();
+            typed(
+                BUFF_BUCKETS_TYPE,
+                vec![Element::with_children(
+                    0,
+                    vec![
+                        Element::with_children(lowercase_crc32("m_buffBucketEditorData"), entries),
+                        named("m_overrideDefaultBuckets", vec![u8::from(*replaces_own)]),
+                    ],
+                )],
+            )
+        });
+        Element::with_children(0, [vitals, spawner].into_iter().chain(buckets).collect())
+    }
+
+    /// 89 spawner slices of build 25810808 hold two bucket components.
+    #[test]
+    fn the_last_bucket_component_of_a_spawner_counts() {
+        let buckets = |components: &[(&[&str], bool)]| {
+            SpawnerCreature::of(&spawner_with_buckets(components))
+                .expect("a spawner")
+                .buckets
+        };
+        let given = |ids: &[&str], replaces_own| {
+            Some(SpawnerBuckets {
+                ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+                replaces_own,
+            })
+        };
+        let first: (&[&str], bool) = (&["AIDamageBuff"], true);
+        assert_eq!(buckets(&[]), None);
+        assert_eq!(buckets(&[first]), given(&["AIDamageBuff"], true));
+        assert_eq!(
+            buckets(&[first, (&["AIArmorBuff", "AIHealthBuff"], false)]),
+            given(&["AIArmorBuff", "AIHealthBuff"], false)
+        );
+        assert_eq!(
+            buckets(&[first, (&[], false)]),
+            None,
+            "an empty last one that adds changes nothing"
+        );
+        assert_eq!(
+            buckets(&[first, (&[], true)]),
+            given(&[], true),
+            "an empty last one that replaces takes the row's own away"
         );
     }
 

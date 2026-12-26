@@ -149,8 +149,10 @@ impl<'a> AbilityRows<'a> {
         let blasts = prefab
             .as_ref()
             .and_then(|prefab| sources.slice_blasts.get(prefab))
-            .cloned()
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter_map(|blast| blast.clone().for_spell(row))
+            .collect();
         let projectile = match (&row.ranged_attack_profile, &row.ranged_attack_name) {
             (Some(profile), Some(name)) => {
                 let projectile = spell_projectile(sources, profile, name, row);
@@ -215,6 +217,7 @@ fn spell_projectile(
         range_m: shot.range_m,
         radius_m: shot.radius_m,
         flight,
+        falloff: shot.falloff,
     })
 }
 
@@ -843,7 +846,7 @@ fn input_names(sources: &AnimationSources, skipped: &mut Vec<(String, String)>) 
 
 #[cfg(test)]
 mod tests {
-    use nw_content::player_attacks::Flight;
+    use nw_content::player_attacks::{DamageFalloff, Flight};
 
     use super::*;
 
@@ -856,6 +859,11 @@ mod tests {
     /// The test shots' flat indexes in the ranged attack database.
     const SIEGE_SHOT: u64 = 0;
     const BEAM_SHOT: u64 = 1;
+    const FALLOFF: DamageFalloff = DamageFalloff {
+        start_m: 30.0,
+        length_m: 80.0,
+        most: 1.0,
+    };
     const FLIGHT: Flight = Flight {
         base_speed_mps: 25.0,
         extra_speed_mps: 0.0,
@@ -883,6 +891,7 @@ mod tests {
                         radius_m: RADIUS_M,
                         hit_scan: false,
                         launch: None,
+                        falloff: Some(FALLOFF),
                     },
                 ),
                 (
@@ -893,6 +902,7 @@ mod tests {
                         radius_m: 0.0,
                         hit_scan: true,
                         launch: None,
+                        falloff: None,
                     },
                 ),
             ]),
@@ -1112,6 +1122,7 @@ mod tests {
                 range_m: RANGE_M,
                 radius_m: RADIUS_M,
                 flight: Some(FLIGHT),
+                falloff: Some(FALLOFF),
             }),
         );
         let beam = spell_projectile(&sources, PROFILE, BEAM, &row(BEAM, "Items/None"));

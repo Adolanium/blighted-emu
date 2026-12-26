@@ -5724,6 +5724,9 @@ pub mod test_support {
     pub const TEST_GROUP_AGGRO_M: f32 = 10.0;
     /// The most mobs it shares a target with.
     pub const TEST_GROUP_AGGRO_CAP: u32 = 2;
+    /// The class of the test mob, which its own call reaches (the category that
+    /// `AIAggroShareCast`, the filter of 1,161 of the 1,261 slices, hits).
+    const TEST_CLASS: &str = "AI";
     /// Its attack: the task, the length, the cooldown after it and its damage window.
     pub const TEST_ATTACK_TASK: &str = "Attack_Task";
     /// The length of its attack.
@@ -5908,6 +5911,7 @@ pub mod test_support {
         aliases.sort_unstable();
         data.grids[0].aliases = aliases;
         add_guard_actions(&mut data);
+        let class = data.intern(TEST_CLASS);
         let arch = &mut data.archetypes[0];
         let vision = Vision {
             angle_deg: FULL_CIRCLE_DEG,
@@ -5919,6 +5923,8 @@ pub mod test_support {
         arch.damage_table_id = Some(table);
         arch.group_aggro_distance = Some(TEST_GROUP_AGGRO_M);
         arch.group_aggro_cap = Some(TEST_GROUP_AGGRO_CAP);
+        arch.call_classes = vec![class];
+        arch.classes = vec![class];
         data.creatures.push(Creature {
             asset: TEST_ASSET,
             archetype: 0,
