@@ -374,9 +374,16 @@ impl SimWorld {
     ) -> Option<BeforeMove<'a>> {
         let entity = *self.by_connection.get(connection)?;
         let server_at = self.world.get::<Body>(entity)?.motion.position();
-        let round_trip = self.world.get::<Player>(entity)?.script.round_trip.held();
-        // The other players it fights stop no body.
-        let characters = self.character_bodies_near(server_at, now_ms, round_trip);
+        let player = self.world.get::<Player>(entity)?;
+        let round_trip = player.script.round_trip.held();
+        // The other players it fights stop no body. In a sanctuary no mob does: the client skips
+        // each touch of a body whose `hasSanctuary` is set (Observed: `FUN_141682ec0`, flag 2,
+        // which `FUN_14484ccd0` sets from the `FactionComponent`).
+        let characters = if player.pvp_wait.in_sanctuary() {
+            Vec::new()
+        } else {
+            self.character_bodies_near(server_at, now_ms, round_trip)
+        };
         // A pull beside a mob is read against these bodies (live 2026-12-26: the newest place of a
         // mob in the log was up to 1.5 s old).
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -901,8 +908,12 @@ mod tests {
     use nw_messages::alc::LookDir;
     use nw_messages::{ClientControls, ClientKey, InputDevice, InputPosition};
 
-    use super::super::tests::{MANY, NOW, camera_record, connection, join, settings, world_of};
+    use super::super::tests::{
+        CELL_M, MANY, NOW, camera_record, connection, join, settings, table, test_spawn, tick,
+        world_of, world_with_spawns,
+    };
     use super::*;
+    use crate::trading_post::{Settlement, Settlements};
 
     const THREADS: usize = 4;
     const VIEW: LookDir = LookDir {
@@ -942,6 +953,31 @@ mod tests {
             records: vec![camera_record(counter, at, VIEW, [0.0; 2], &forward, &still)],
             ..ClientInputMsg::default()
         }
+    }
+
+    /// A mob stops the player's body in the open world and not in a sanctuary, as on the client.
+    #[test]
+    fn no_mob_stops_a_body_in_a_sanctuary() {
+        const MOB_X: f32 = CELL_M / 2.0;
+        const SETTLEMENT: u64 = 1;
+        let bodies = |settlements: Vec<Settlement>| {
+            let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
+            world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+            join(&mut world, 1, MOB_X + 2.0);
+            Arc::make_mut(&mut world.content).settlements = Settlements::of(settlements);
+            tick(&mut world, NOW);
+            world.tick_pvp_flags(NOW);
+            let input = input(&world, 1, 1);
+            let before = world.before_move(0, &connection(1), &input.records, NOW);
+            before.expect("the player").characters.len()
+        };
+        let town = Settlement {
+            id: SETTLEMENT,
+            x: MOB_X,
+            y: 0.0,
+        };
+        assert_eq!(bodies(Vec::new()), 1, "in the open world");
+        assert_eq!(bodies(vec![town]), 0, "in a sanctuary");
     }
 
     /// Each input of a batch gets its own answer, in the order of the batch: a frozen player, a

@@ -1773,6 +1773,10 @@
               "proof": "tests"
             },
             {
+              "check": "In a sanctuary (a town, an outpost, a spirit shrine) no mob's body stops or pushes the player, as on the client (2026-12-26, tests only): the client skips each touch of a body whose sanctuary flag is set, and the server sends that flag.",
+              "proof": "tests"
+            },
+            {
               "check": "The body of a four-legged creature lies along it, as the client's: 150 of 925 creature capsules lie along the body (`m_axis`, `m_height`), and the player's stop, the mob's own step stop, the swing reach and the hit tests now meet it along its whole middle line, not only a circle at its centre. Live 2026-12-12: the client stopped a mount 1.91 m from a standing earth wolf that faced it (head on 1.97 m with the lying capsule) and the server, which met only the circle (1.47 m), pulled the client back up to 1.5 m (tests; needs the creature table rebuilt).",
               "proof": "tests"
             },
