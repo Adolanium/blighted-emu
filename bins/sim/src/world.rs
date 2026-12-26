@@ -2917,13 +2917,10 @@ impl SimWorld {
         })
     }
 
-    /// Whether player `entity` is in deep water: its body's feet are at the swim height of the
-    /// water there or under it, the rule of its body's swim
-    /// ([`nw_sim_core::character::swim_floor_at`]).
+    /// Use the same water column and swim entry depth as the body.
     fn in_deep_water(&self, entity: Entity) -> bool {
         self.over_player_ground(entity, |ground, at, sea_level_m| {
-            nw_sim_core::character::swim_floor_at(ground, at.x, at.y, sea_level_m)
-                .is_some_and(|swim_floor| at.z <= swim_floor)
+            nw_sim_core::character::swim_height_at(ground, at, sea_level_m).is_some()
         })
         .unwrap_or(false)
     }
