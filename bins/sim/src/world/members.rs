@@ -31,7 +31,8 @@ use nw_messages::{
     RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle, SPAWN_MOVEMENT, SPAWN_STATE_ID,
     SPAWN_STATE_MS, ServerMessage, StatusEffectsState, StepPlace, TeleportStep, VitalsData,
     VitalsSlot0, VitalsState, WorldPosition, boss_phase_change, change_members, offset_from,
-    player_members, raw_id_of_entity, remote_player_members, teleport_and_migration_id,
+    offset_from_metres, player_members, raw_id_of_entity, remote_player_members,
+    teleport_and_migration_id,
 };
 use nw_sim_core::Position;
 use nw_sim_core::combat::first_vitals;
@@ -920,28 +921,32 @@ pub(super) struct OwnPlaces {
 }
 
 impl OwnPlaces {
-    /// The place `at` for the next own state; `None` when the client has that place already.
-    pub(super) fn next(&mut self, at: InputPosition) -> Option<StepPlace> {
-        match StepPlace::of(self.anchor, at) {
-            StepPlace::Offset(offset) if self.sent == Some(offset) => None,
-            StepPlace::Offset(offset) => {
-                self.sent = Some(offset);
-                Some(match self.anchor.filter(|_| self.anchor_again) {
-                    Some(anchor) => {
-                        self.anchor_again = false;
-                        StepPlace::AnchorAgain { anchor, offset }
-                    }
-                    None => StepPlace::Offset(offset),
-                })
-            }
-            place => {
-                if let StepPlace::Anchor(new) = place {
-                    self.placed(new);
-                    self.anchor_again = true;
-                }
-                Some(place)
-            }
+    /// The place `xyz` for the next own state; `None` when the client has that place already.
+    pub(super) fn next(&mut self, xyz: [f32; 3]) -> Option<StepPlace> {
+        let [x, y, z] = xyz;
+        if !z.is_finite() {
+            return None;
         }
+        // Keep the absolute height limits even when we can send an offset.
+        let z = z.clamp(nw_messages::INPUT_Z_MIN, nw_messages::INPUT_Z_MAX);
+        let Some((anchor, offset)) = self
+            .anchor
+            .and_then(|a| Some((a, offset_from_metres(a, [x, y, z])?)))
+        else {
+            let new = InputPosition::from_metres(x, y, z)?;
+            self.placed(new);
+            self.anchor_again = true;
+            return Some(StepPlace::Anchor(new));
+        };
+        if self.sent == Some(offset) {
+            return None;
+        }
+        self.sent = Some(offset);
+        Some(if std::mem::take(&mut self.anchor_again) {
+            StepPlace::AnchorAgain { anchor, offset }
+        } else {
+            StepPlace::Offset(offset)
+        })
     }
 
     /// The client took `pos10` as its place (a new anchor, a spawn, a server move).
@@ -1069,9 +1074,12 @@ pub(super) fn own_group(
             tick.slayer.time,
         ));
     } else if let Some(alc) = group.members.last_mut() {
-        let place = InputPosition::from_metres(position.x, position.y, position.z)
-            .filter(|_| tick.with_position)
-            .and_then(|at| places.next(at));
+        let place = if tick.with_position {
+            let xyz = [position.x, position.y, position.z];
+            places.next(xyz)
+        } else {
+            None
+        };
         let (ground_distance, water_depth) = tick.footing;
         alc.state = MemberState::Alc(
             AlcState::own_step(
@@ -1344,18 +1352,61 @@ mod tests {
     }
 
     #[test]
+    fn own_offset_uses_the_physics_height_before_pos10_rounding() {
+        let anchor = InputPosition::from_metres(9584.184, 2293.7722, 42.867596).unwrap();
+        let mut places = OwnPlaces::default();
+        places.placed(anchor);
+        let at = [anchor.x + 0.25, anchor.y, anchor.z() - 0.007];
+        // A second pos10 round would lose this negative residual.
+        assert_eq!(
+            InputPosition::from_metres(at[0], at[1], at[2])
+                .unwrap()
+                .z_raw,
+            anchor.z_raw
+        );
+        let Some(StepPlace::Offset(offset)) = places.next(at) else {
+            panic!("relative place")
+        };
+        assert_eq!(offset[2], 127);
+        let [dx, dy, dz] = nw_messages::relative_metres(offset);
+        assert!((anchor.x + dx - at[0]).abs() < 0.008);
+        assert!(dy.abs() < 0.008);
+        assert!((anchor.z() + dz - at[2]).abs() < 0.001);
+        assert_eq!(places.next(at), None);
+        assert_eq!(
+            places.next([anchor.x, anchor.y, anchor.z()]),
+            Some(StepPlace::Offset([255; 3]))
+        );
+        assert_eq!(places.next([anchor.x, anchor.y, anchor.z() - 0.007]), None);
+    }
+
+    #[test]
+    fn a_clamped_height_does_not_trigger_idle_corrections() {
+        for z in [
+            nw_messages::INPUT_Z_MIN - 1.0,
+            nw_messages::INPUT_Z_MAX + 1.0,
+        ] {
+            let mut places = OwnPlaces::default();
+            let at = [0.0, 0.0, z];
+            assert!(matches!(places.next(at), Some(StepPlace::Anchor(_))));
+            assert_eq!(places.next(at), None);
+            let before = places;
+            assert_eq!(places.next([1.0, 0.0, f32::INFINITY]), None);
+            assert_eq!(places, before);
+        }
+    }
+
+    #[test]
     fn a_moving_own_player_gets_its_place_in_every_state_as_retail() {
         // Retail clean walking capture: a new place in every state of the walk, offsets from the
-        // own pos10 while within its 1.99 m reach; a new pos10 at zero offset when out of it
+        // own pos10 while within its 2 m reach; a new pos10 at zero offset when out of it
         // (state 61), the same pos10 again with the next offset (state 62), then offsets.
         let start = InputPosition::from_metres(4232.0, 9452.5, 342.6).expect("finite");
-        let east = |metres: f32| {
-            InputPosition::from_metres(start.x + metres, start.y, start.z()).expect("finite")
-        };
+        let east = |metres: f32| [start.x + metres, start.y, start.z()];
         let mut places = OwnPlaces::default();
         places.placed(start);
         assert_eq!(
-            places.next(start),
+            places.next(east(0.0)),
             None,
             "standing: the client has its place"
         );
@@ -1373,7 +1424,7 @@ mod tests {
                 }
             });
         }
-        // 1.99 m reach / 0.183 m: the 11th state is out of reach of the spawn's pos10.
+        // 2 m reach / 0.183 m: the 11th state is out of reach of the spawn's pos10.
         assert_eq!(kinds.iter().collect::<String>(), "ooooooooooAaoo");
         let last = east(14.0 * STEP_M);
         assert_eq!(places.next(last), None, "stopped: no place");

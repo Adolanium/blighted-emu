@@ -36,7 +36,7 @@ use std::time::Duration;
 pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::ClientControls;
 use crate::entity_ids::facet_of_raw_id;
-use crate::position::{height_from_raw, height_to_raw};
+use crate::position::height_to_raw;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
 
 /// File slot of `ReceiveInputFromClient`.
@@ -149,7 +149,9 @@ impl InputPosition {
 
     /// The height in metres.
     pub fn z(&self) -> f32 {
-        height_from_raw(self.z_raw, INPUT_Z_MIN, INPUT_Z_MAX)
+        // pos10 decode in 25810808 multiplies by the rounded reciprocal.
+        f32::from(self.z_raw) * (1.0 / f32::from(u16::MAX)) * (INPUT_Z_MAX - INPUT_Z_MIN)
+            + INPUT_Z_MIN
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
@@ -2902,6 +2904,10 @@ mod tests {
         let low = InputPosition::from_metres(0.0, 0.0, INPUT_Z_MIN).expect("finite");
         let high = InputPosition::from_metres(0.0, 0.0, INPUT_Z_MAX).expect("finite");
         assert_eq!((low.z_raw, high.z_raw), (0, u16::MAX));
+        assert_eq!((low.z(), high.z()), (INPUT_Z_MIN, INPUT_Z_MAX));
+        // Dividing by 65535 instead of multiplying by its f32 reciprocal gives 0x4231_f044.
+        let pos10 = InputPosition { z_raw: 8608, ..low };
+        assert_eq!(pos10.z().to_bits(), 0x4231_f040);
         assert!((position().z() - Z).abs() < HEIGHT_STEP_M);
         assert_eq!(InputPosition::from_metres(f32::NAN, 0.0, 0.0), None);
     }
