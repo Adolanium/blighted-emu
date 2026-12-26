@@ -236,6 +236,16 @@ pub struct RayHit {
     pub entity: Option<u64>,
 }
 
+/// The solid of the level that a contact is with, so that a question can go to that solid alone
+/// ([`CollisionIndex::body_top`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContactSolid {
+    /// How many grounds under the one asked it stands: 0 for that ground's own solid.
+    pub grounds_under: u8,
+    /// Its place among the bodies of its ground's index.
+    pub body: u32,
+}
+
 /// A solid near a capsule ([`CollisionIndex::capsule_contacts`]): the nearest point of one of
 /// its faces to the capsule's middle line.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -252,9 +262,16 @@ pub struct CapsuleContact {
     /// shape's is [`Self::normal`]): a face that faces up at least the steepest walkable slope
     /// is a floor, not a side.
     pub face: Vec3,
-    /// Whether the solid is a character's body (a player's or a mob's) rather than the
-    /// level's; the level's contacts are not.
-    pub of_character: bool,
+    /// The level's solid; `None` for a character's body (a player's or a mob's).
+    pub solid: Option<ContactSolid>,
+}
+
+impl CapsuleContact {
+    /// Whether the solid is a character's body rather than the level's.
+    #[must_use]
+    pub const fn of_character(&self) -> bool {
+        self.solid.is_none()
+    }
 }
 
 /// What a line meets in one shape: the parameter and the outward normal in the shape's space.
@@ -1457,7 +1474,7 @@ impl CollisionIndex {
         let one_cell = first_column == last_column && first_row == last_row;
         for row in first_row..=last_row {
             for column in first_column..=last_column {
-                for (_, placed) in
+                for (body, placed) in
                     self.standing_in(column, row, area, |bounds| bounds.meets(&around))
                 {
                     if !one_cell {
@@ -1467,18 +1484,18 @@ impl CollisionIndex {
                             continue;
                         }
                     }
-                    self.body_contacts(placed, [from, to], radius, &around, contacts);
+                    self.body_contacts((body, placed), [from, to], radius, &around, contacts);
                 }
             }
         }
         contacts.retain(|contact| contact.gap_m <= reach);
     }
 
-    /// The contacts of [`Self::capsule_contacts`] with the solid of `placed`, whose faces are
-    /// looked for in the box `around`.
+    /// The contacts of [`Self::capsule_contacts`] with the solid of `placed`, the body `body`,
+    /// whose faces are looked for in the box `around`.
     fn body_contacts(
         &self,
-        placed: &PlacedBody,
+        (body, placed): (u32, &PlacedBody),
         line: [Vec3; 2],
         radius: f32,
         around: &Bounds,
@@ -1491,7 +1508,7 @@ impl CollisionIndex {
         };
         let faces = |points: &[Vec3], triangle: [u32; 3]| {
             let corners = triangle.map(|corner| transform_point(place, points[corner as usize]));
-            triangle_contact(corners, line, radius)
+            triangle_contact(corners, line, radius, body)
         };
         match geometry {
             Geometry::Mesh { points, triangles } => {
@@ -1515,6 +1532,7 @@ impl CollisionIndex {
                     own * place_scale(place),
                     line,
                     radius,
+                    body,
                 ));
             }
             Geometry::Capsule {
@@ -1523,7 +1541,13 @@ impl CollisionIndex {
                 radius: own,
             } => {
                 let ends = [transform_point(place, *from), transform_point(place, *to)];
-                contacts.extend(round_contact(ends, own * place_scale(place), line, radius));
+                contacts.extend(round_contact(
+                    ends,
+                    own * place_scale(place),
+                    line,
+                    radius,
+                    body,
+                ));
             }
             Geometry::Box { .. } | Geometry::Cylinder { .. } | Geometry::Convex { .. } => {
                 let Some(Some((points, triangles))) = self.shapes.faces.get(index) else {
@@ -1536,6 +1560,37 @@ impl CollisionIndex {
                 );
             }
         }
+    }
+
+    /// The top of the body `body` alone ([`ContactSolid::body`]) under `behind`, at most `depth`
+    /// under it: `None` where the body has none there, or stands itself on the line from `over` to
+    /// `behind`. No other body counts.
+    pub fn body_top(&self, body: u32, over: Vec3, behind: Vec3, depth: f32) -> Option<RayHit> {
+        let placed = self.standing(body)?;
+        let under = sub(behind, [0.0, 0.0, depth]);
+        if self.body_hit(placed, over, behind, Faces::Both).is_some() {
+            return None;
+        }
+        self.body_hit(placed, behind, under, Faces::Entering)
+    }
+
+    /// The first surface of `faces` of the body `placed` on the line from `from` to `to`.
+    fn body_hit(&self, placed: &PlacedBody, from: Vec3, to: Vec3, faces: Faces) -> Option<RayHit> {
+        let line = sub(to, from);
+        let line_m = length(line);
+        if line_m <= f32::EPSILON {
+            return None;
+        }
+        let unit = scale(line, line_m.recip());
+        self.hits_in_body(placed, from, unit, line_m, faces, None)
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(t, normal)| RayHit {
+                point: add(from, scale(unit, t)),
+                normal,
+                share: t / line_m,
+                entity: placed.entity,
+            })
     }
 
     /// The first surface of `faces` on the line from `from` to `to`.
@@ -1913,13 +1968,15 @@ fn place_scale(place: &Affine) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// The contact of a round solid (the points within `own` of the segment `ends`) with the
-/// capsule of radius `radius` around `line`; `None` where the two middle lines meet.
+/// The contact of the round solid of the body `body` (the points within `own` of the segment
+/// `ends`) with the capsule of radius `radius` around `line`; `None` where the two middle lines
+/// meet.
 fn round_contact(
     ends: [Vec3; 2],
     own: f32,
     line: [Vec3; 2],
     radius: f32,
+    body: u32,
 ) -> Option<CapsuleContact> {
     let (on_line, on_solid) = segments_nearest(line, ends);
     let apart = sub(on_line, on_solid);
@@ -1933,15 +1990,23 @@ fn round_contact(
         normal,
         gap_m: distance - own - radius,
         face: normal,
-        of_character: false,
+        solid: Some(ContactSolid {
+            grounds_under: 0,
+            body,
+        }),
     })
 }
 
-/// The contact of the triangle `corners` (world, outward by its winding) with the capsule of
-/// radius `radius` around `line`; `None` for a triangle with no area. Where the middle line
-/// passes through the triangle, the push is the face's normal toward the side that holds more
-/// of the line.
-fn triangle_contact(corners: [Vec3; 3], line: [Vec3; 2], radius: f32) -> Option<CapsuleContact> {
+/// The contact of the triangle `corners` (world, outward by its winding) of the body `body` with
+/// the capsule of radius `radius` around `line`; `None` for a triangle with no area. Where the
+/// middle line passes through the triangle, the push is the face's normal toward the side that
+/// holds more of the line.
+fn triangle_contact(
+    corners: [Vec3; 3],
+    line: [Vec3; 2],
+    radius: f32,
+    body: u32,
+) -> Option<CapsuleContact> {
     let plane = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
     let area = length(plane);
     if area <= f32::EPSILON {
@@ -1973,7 +2038,10 @@ fn triangle_contact(corners: [Vec3; 3], line: [Vec3; 2], radius: f32) -> Option<
         normal,
         gap_m: distance - radius,
         face,
-        of_character: false,
+        solid: Some(ContactSolid {
+            grounds_under: 0,
+            body,
+        }),
     })
 }
 
@@ -3622,6 +3690,70 @@ mod tests {
             index.raycast([10.0, 0.0, 1.0], [20.0, 0.0, 1.0]).is_some(),
             "the way out is a surface either side"
         );
+    }
+
+    /// A thin rail before a floor of another body: each answers for itself, and a wall that stands
+    /// on the line has no top.
+    #[test]
+    fn a_ray_at_one_solid_meets_no_other() {
+        const RAIL_TOP_M: f32 = 0.3;
+        const FLOOR_TOP_M: f32 = 0.2;
+        const OVER_M: f32 = 0.4;
+        const RADIUS_M: f32 = 0.4;
+        const REACH_M: f32 = 0.05;
+        const RAIL: u32 = 0;
+        const FLOOR: u32 = 1;
+        const WALL: u32 = 2;
+        let slab = |half_x: f32, half_z: f32| Geometry::Box {
+            half_extents: [half_x, 5.0, half_z],
+        };
+        let at = |geometry: u32, x: f32, z: f32| Body {
+            geometry,
+            place: moved(x, 0.0, z),
+        };
+        let index = index(
+            vec![
+                slab(0.02, RAIL_TOP_M / 2.0),
+                slab(1.0, FLOOR_TOP_M / 2.0),
+                slab(0.02, 1.0),
+            ],
+            vec![
+                at(RAIL, 1.0, RAIL_TOP_M / 2.0),
+                at(FLOOR, 2.02, FLOOR_TOP_M / 2.0),
+                at(WALL, -1.0, 1.0),
+            ],
+        );
+        let (over, behind) = ([0.6, 0.0, OVER_M], [1.08, 0.0, OVER_M]);
+        assert_eq!(index.body_top(RAIL, over, behind, OVER_M), None);
+        let top = index
+            .body_top(FLOOR, over, behind, OVER_M)
+            .expect("the floor's top");
+        assert!((top.point[2] - FLOOR_TOP_M).abs() < TOLERANCE, "{top:?}");
+        let on_rail = index
+            .body_top(RAIL, over, [1.0, 0.0, OVER_M], OVER_M)
+            .expect("the rail's top");
+        assert!((on_rail.point[2] - RAIL_TOP_M).abs() < TOLERANCE);
+        assert_eq!(
+            index.body_top(WALL, [-0.6, 0.0, OVER_M], [-1.0, 0.0, OVER_M], OVER_M),
+            None,
+            "it stands on the line itself"
+        );
+
+        let mut contacts = Vec::new();
+        index.capsule_contacts(
+            [[0.6, 0.0, RADIUS_M], [0.6, 0.0, 1.4]],
+            RADIUS_M,
+            REACH_M,
+            &mut contacts,
+        );
+        assert!(!contacts.is_empty());
+        for contact in contacts {
+            let rail = ContactSolid {
+                grounds_under: 0,
+                body: RAIL,
+            };
+            assert_eq!(contact.solid, Some(rail), "{contact:?}");
+        }
     }
 
     #[test]

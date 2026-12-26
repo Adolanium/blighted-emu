@@ -8,7 +8,7 @@
 //! goes no deeper in. A body above or under the player's capsule is not met.
 
 use crate::character::PLAYER_RADIUS_M;
-use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
+use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// One character's body: its upright capsule, from its feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -228,7 +228,7 @@ impl<G: ?Sized> AmongCharacters<'_, G> {
                     normal,
                     gap_m,
                     face: normal,
-                    of_character: true,
+                    solid: None,
                 })
             })
     }
@@ -326,6 +326,16 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
         self.ground
             .capsule_contacts(line, radius_m, reach_m, contacts);
         contacts.extend(self.character_contacts(line, radius_m, reach_m));
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {

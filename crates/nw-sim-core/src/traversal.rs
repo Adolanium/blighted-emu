@@ -508,7 +508,7 @@ impl Cast {
             ground.capsule_contacts([low, high], self.radius_m, length_m - gone_m, &mut contacts);
             let (free_m, nearest) = contacts
                 .iter()
-                .filter(|contact| !contact.of_character)
+                .filter(|contact| !contact.of_character())
                 .filter_map(|contact| {
                     if step == 0 && contact.gap_m < -CAST_SKIN_M {
                         return Some((0.0, contact));

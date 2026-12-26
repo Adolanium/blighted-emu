@@ -7,7 +7,7 @@
 //! the structures and mounted alike (`nw_world::collision_index::CollisionIndex::round_floor_at`
 //! holds the numbers).
 
-use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
+use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// `ground` with its floors where a round bottom of radius `radius_m` rests, within `rise_m`
 /// ([`Ground::round_floor_at`]); every other answer is the ground's own.
@@ -73,6 +73,16 @@ impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
     ) {
         self.ground
             .capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {

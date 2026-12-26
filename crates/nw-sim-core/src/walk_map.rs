@@ -18,7 +18,7 @@ use std::sync::RwLock;
 
 use nw_content::measured::mob_body_radius_m;
 
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// The distance between the points of the ground that the rule looks at around the feet (our
 /// engineering limit: half of the common body radius of 0.5 m).
@@ -339,6 +339,16 @@ impl<G: Ground> Ground for WalkMapGround<G> {
             .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
@@ -442,6 +452,16 @@ impl Ground for OffMap<'_> {
         self.0.capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.0.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.0.road_share(x, y)
     }
@@ -512,6 +532,16 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
     ) {
         self.ground
             .capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {
