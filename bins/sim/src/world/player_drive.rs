@@ -693,6 +693,70 @@ fn a_sprint_on_a_road_is_faster() {
     );
 }
 
+/// The autorun goes like the held forward key, turns with the view and stops at its second press.
+/// Retail (`brim_runtoggle_spam`): a press of input 88 with no move key turns `ForwardNav` (14) on
+/// in the records behind it, the next press turns it off.
+#[test]
+fn the_autorun_runs_turns_and_stops() {
+    const AUTORUN_PRESS: [u32; 1] = [88];
+    const AUTORUN_ON: [u32; 1] = [14];
+    const TURN: f32 = 1.0;
+    const NEAR_M: f32 = 0.01;
+    const NEAR_RAD: f32 = 0.02;
+    let inputs = |drive: &mut Drive, inputs: &[u32], records: usize| {
+        for _ in 0..records {
+            drive.send(ClientControls::new(InputDevice::Keys).with_recorded(inputs));
+        }
+    };
+    let ran_m = |drive: &Drive, from: Position| from.horizontal_distance(drive.at());
+    let heading = |drive: &Drive, from: Position| {
+        let at = drive.at();
+        (at.y - from.y).atan2(at.x - from.x)
+    };
+    let (weapon, _) = &installed().weapons[0];
+    for draws in [false, true] {
+        let start = || {
+            let mut drive = Drive::new(&[weapon], false);
+            drive.hold(&[], REST);
+            if draws {
+                drive.tap(ClientKey::Weapon1, REST);
+            }
+            inputs(&mut drive, &AUTORUN_PRESS, 1);
+            let from = drive.at();
+            (drive, from)
+        };
+        let (mut held, from) = start();
+        held.hold(&[ClientKey::Forward], REST);
+        let held_m = ran_m(&held, from);
+        let (mut drive, from) = start();
+        inputs(&mut drive, &AUTORUN_ON, REST);
+        let autorun_m = ran_m(&drive, from);
+        assert!(
+            autorun_m > 1.0 && (autorun_m - held_m).abs() < NEAR_M,
+            "drawn {draws}: the autorun went {autorun_m} m, the key {held_m} m"
+        );
+        let before = heading(&drive, from);
+        // away from the edge of the test world
+        drive.view.yaw -= TURN;
+        inputs(&mut drive, &AUTORUN_ON, REST);
+        let from = drive.at();
+        inputs(&mut drive, &AUTORUN_ON, TAP);
+        let turned = (before - heading(&drive, from)).rem_euclid(std::f32::consts::TAU);
+        assert!((turned - TURN).abs() < NEAR_RAD, "drawn {draws}: {turned}");
+        inputs(&mut drive, &AUTORUN_PRESS, 1);
+        drive.hold(&[], REST);
+        let from = drive.at();
+        drive.hold(&[], REST);
+        let after_m = ran_m(&drive, from);
+        assert!(
+            after_m < NEAR_M,
+            "drawn {draws}: {after_m} m after the stop"
+        );
+        drive.ends("autorun");
+        assert_no_error(&drive.errors);
+    }
+}
+
 /// With the sprint delay on, a walk with a drawn weapon is slow: the client clears `IfCanSprint`
 /// for each `NoSprint` effect (`FUN_142a2e1a0`) and its walk (`FUN_1423fd8e0`) then goes at 3.25
 /// m/s (live client trace 2026-12-23, bow records 1199 to 1202, forward and left), else at 4.0
