@@ -523,6 +523,9 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
 ///
 /// A detection volume with no shape that a timed event activates is one of its spell
 /// ([`SpellBlast::of_its_spell`]; `Explosion Damage` of `elite_explosion`, 1.7 to 1.9 s).
+///
+/// A volume that the slice's projectile turns on where it hits
+/// ([`SliceScript::collision_events`]) is a blast of that hit ([`SpellBlast::on_impact`]).
 fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
     let first_event = |id: u64, wanted: TriggerEvent| {
         script
@@ -532,6 +535,23 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
             .min_by(f32::total_cmp)
     };
     let removed_s = script.lifetime_s();
+    let on_impact = script
+        .collision_events()
+        .into_iter()
+        .filter(|(_, _, event)| *event == TriggerEvent::Activate)
+        .filter_map(|(delay_s, id, _)| Some((delay_s, script.entity(id)?)))
+        .filter(|(_, entity)| entity.inactive_at_load)
+        .flat_map(|(delay_s, entity)| {
+            entity.explosions.iter().filter_map(move |explosion| {
+                Some(SpellBlast {
+                    after_ms: delay_ms(delay_s),
+                    until_ms: None,
+                    radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
+                    damage_row: explosion.row.clone(),
+                    on_impact: true,
+                })
+            })
+        });
     script
         .entities
         .iter()
@@ -556,12 +576,14 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
                         until_ms: until_s.map(delay_ms),
                         radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
                         damage_row: explosion.row.clone(),
+                        on_impact: false,
                     })
                 })
                 .chain(from_s.filter(|_| of_its_spell).map(|from_s| {
                     SpellBlast::of_its_spell(delay_ms(from_s), until_s.map(delay_ms))
                 }))
         })
+        .chain(on_impact)
         .collect()
 }
 
@@ -2624,6 +2646,7 @@ mod tests {
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {
+            siphon: false,
             attach: None,
             profile: Some(PROFILE.to_owned()),
             ammo_prefab: None,
@@ -2958,6 +2981,7 @@ mod tests {
         };
         SliceScript {
             entities: vec![
+                starts_on_trigger: false,
                 ScriptEntity {
                     id: AREA,
                     detection_radius_m: Some(VORTEX_RADIUS_M),
@@ -3010,6 +3034,85 @@ mod tests {
     /// triggers its `Delay` prefab spawner at 2.9 s, which spawns the second; the second's
     /// damage volume (3 m, `Musket_StickyBomb_Explosion`) hits from its start to its removal at
     /// 3.0 s.
+    /// The blunderbuss's `mortar_shot` as the reader keeps it (client data): its projectile
+    /// triggers `OnProjectileCollision`, which turns `Explosion` (3 m,
+    /// `Blunderbuss_Mortar_Charge`) on at once and `Destroy` 3 s later. Before, the shell had no
+    /// blast and each hit cost 1 health (live 2026-12-26 05:47 to 05:52 UTC).
+    #[test]
+    fn a_shell_s_blast_goes_off_where_it_hits() {
+        use nw_world::level_script::{
+            Explosion, ReplicatedComponent, ReplicatedKind, ScriptEntity,
+        };
+        const SHELL: u64 = 1;
+        const MESH: u64 = 2;
+        const ON_COLLISION: u64 = 3;
+        const EXPLOSION: u64 = 4;
+        const DESTROY: u64 = 5;
+        const STAYS_S: f32 = 3.0;
+        const ROW: &str = "Blunderbuss_Mortar_Charge";
+        let script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: SHELL,
+                    collision: Some((ON_COLLISION, TriggerEvent::Trigger)),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: ON_COLLISION,
+                    relayed: vec![
+                        (MESH, TriggerEvent::Deactivate),
+                        (EXPLOSION, TriggerEvent::Activate),
+                    ],
+                    replicated: vec![ReplicatedComponent {
+                        kind: ReplicatedKind::DelayedEvent {
+                            delay_s: STAYS_S,
+                            event: Some((DESTROY, TriggerEvent::Activate)),
+                            starts_on_init: false,
+                            starts_on_trigger: true,
+                        },
+                        index: 5,
+                    }],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: EXPLOSION,
+                    inactive_at_load: true,
+                    explosions: vec![Explosion {
+                        radius_m: Some(BOMB_RADIUS_M),
+                        table: "DamageTable".to_owned(),
+                        row: ROW.to_owned(),
+                    }],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DESTROY,
+                    inactive_at_load: true,
+                    destroys_slice: true,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        assert_eq!(
+            script.collision_events(),
+            [
+                (0.0, ON_COLLISION, TriggerEvent::Trigger),
+                (0.0, MESH, TriggerEvent::Deactivate),
+                (0.0, EXPLOSION, TriggerEvent::Activate),
+                (STAYS_S, DESTROY, TriggerEvent::Activate),
+            ]
+        );
+        assert_eq!(
+            slice_script_blasts(&script),
+            [SpellBlast {
+                after_ms: 0,
+                until_ms: None,
+                radius_m: BOMB_RADIUS_M,
+                damage_row: ROW.to_owned(),
+                on_impact: true,
+            }]
+        );
+    }
+
     const BOMB_BLAST_SLICE: &str = "slices/items/weapons/stickybomb_explosion2.dynamicslice";
     const BOMB_SPAWN_MS: u64 = 2_900;
     const BOMB_BLAST_MS: u64 = 3_000;
@@ -3027,6 +3130,7 @@ mod tests {
 
     fn bomb_spawn(slice: &str) -> SliceSpawn {
         SliceSpawn {
+            on_impact: false,
             after_ms: BOMB_SPAWN_MS,
             slice: slice.to_owned(),
         }
@@ -3117,6 +3221,7 @@ mod tests {
         };
         let spawner = |on_trigger: bool| Spawner {
             slice: Some(AssetRef {
+                starts_on_trigger: false,
                 guid: [0; ASSET_GUID_LEN],
                 path: BOMB_BLAST_SLICE.to_owned(),
             }),
@@ -3205,6 +3310,7 @@ mod tests {
         };
         let volume = ScriptEntity {
             id: DAMAGE,
+                starts_on_trigger: false,
             detects: true,
             inactive_at_load: true,
             ..ScriptEntity::default()

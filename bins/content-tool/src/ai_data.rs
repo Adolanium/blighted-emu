@@ -53,7 +53,7 @@ use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
-    asset as level_asset,
+    PROJECTILE_COMPONENT_TYPE, asset as level_asset,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
@@ -91,14 +91,6 @@ pub(crate) const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
 const SLICES_FOLDER: &str = "slices/";
 /// The column of a damage table's row ids.
 const DAMAGE_ID_COLUMN: &str = "DamageID";
-/// `{5637158A-9AE1-41A7-A5C0-D07A76116EAF}`: the projectile component (Observed: its
-/// `m_baseSpeed`, `m_accel` and `m_spawnOnHitAsset`; its replica index is the component of the
-/// class 16 member, 2 in `corrupted_miner_bomb.dynamicslice`, 1 in
-/// `corrupted_firstmate_anchor_projectile.dynamicslice`, as newchar-retail-2026-09-18 sent them
-/// at 802.637 s and 1247.540 s).
-pub(crate) const PROJECTILE_COMPONENT_TYPE: [u8; 16] = [
-    0x56, 0x37, 0x15, 0x8a, 0x9a, 0xe1, 0x41, 0xa7, 0xa5, 0xc0, 0xd0, 0x7a, 0x76, 0x11, 0x6e, 0xaf,
-];
 /// The projectile component's slice to spawn where it hits.
 const SPAWN_ON_HIT: &str = "m_spawnOnHitAsset";
 /// The projectile component's stay after a hit.

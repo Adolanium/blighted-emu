@@ -44,8 +44,10 @@ pub enum PlayerAbilitiesError {
 /// The number of the table's form. Form 2 holds the hits, spells, cooldowns and accuracy by
 /// themselves; the files before it had no number. Form 3 holds the damage volumes of the
 /// [`OWN_VOLUME_SPELLS`]: without them a blast would hit at the death and not 1.7 s later. It
-/// also holds the damage fall of the bow's shots ([`DamageFalloff`]).
-const TABLE_VERSION: u32 = 3;
+/// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
+/// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
+/// Shot pulls everybody in 100 m.
+const TABLE_VERSION: u32 = 4;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -102,6 +104,13 @@ pub struct SpellRow {
     /// `AttachToOwner`: its area moves with its caster.
     #[serde(default)]
     pub attach_to_owner: bool,
+    /// `Siphon`: it ties its caster to the one target its shot met, at most its radius away; it
+    /// takes no other target in that radius. Observed in 24 retail ledgers (both
+    /// `VoidGauntlet_DrainingTether`, 20 m, and `Blunderbuss_ClawShot_Tether`, 100 m): 659 own
+    /// hits on a tied target, 2 of them with a second tied target within 1 s, 113 with a hit on
+    /// a target that was not tied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub siphon: bool,
     /// The one-shot damage volumes of the slice of its `SpellPrefabPath`
     /// ([`SpellBlast`]), in slice order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -162,6 +171,13 @@ pub struct SpellBlast {
     pub radius_m: f32,
     /// Its damage row.
     pub damage_row: String,
+    /// The projectile of its slice turns it on where it hits: `after_ms` counts from there, and
+    /// it hits one time. Observed: `mortar_shot`'s 3 m `Explosion` (`Blunderbuss_Mortar_Charge`).
+    /// In 303 retail shots the shell's own hit is 0 (`Blunderbuss_ZeroDamage_Mortar`) and the
+    /// blast's hit comes with it; 790 of 820 hits on others come in that moment, though the
+    /// slice stays for 3 s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_impact: bool,
 }
 
 /// The spells whose slice turns a volume on for a moment that has no shape and no damage row: it
@@ -186,6 +202,7 @@ impl SpellBlast {
             until_ms,
             radius_m: 0.0,
             damage_row: String::new(),
+            on_impact: false,
         }
     }
 
@@ -251,9 +268,35 @@ impl SpellRow {
             tertiary: tertiary.map(Box::new),
             slice_lasting_ms,
             attach_to_owner: row.attach_to_owner == Some(true),
+            siphon: row.siphon == Some(true),
             blasts,
             ahead_box: AheadBox::of(row),
         }
+    }
+
+    /// Its blasts where its projectile lands ([`SpellBlast::on_impact`]): when each comes, ms
+    /// after that, and a spell that is that blast alone.
+    pub fn impacts(&self) -> impl Iterator<Item = (u64, Self)> + '_ {
+        self.blasts
+            .iter()
+            .filter(|blast| blast.on_impact)
+            .map(|blast| {
+                let alone = Self {
+                    damage_row: None,
+                    status_effects: Vec::new(),
+                    duration_ms: None,
+                    slice_lasting_ms: None,
+                    projectile: None,
+                    secondary: None,
+                    tertiary: None,
+                    blasts: vec![SpellBlast {
+                        after_ms: 0,
+                        ..blast.clone()
+                    }],
+                    ..self.clone()
+                };
+                (blast.after_ms, alone)
+            })
     }
 
     /// How long its area lasts: a `Duration` above 0; else, when it does not fly, as long as its
@@ -474,6 +517,7 @@ mod tests {
                 until_ms: Some(OFF_MS),
                 radius_m: 5.0,
                 damage_row: "Explosion".to_owned(),
+                on_impact: false,
             })
         );
         assert_eq!(bare.for_spell(&row("Dryad_Bomb")), None);
@@ -482,6 +526,7 @@ mod tests {
             until_ms: None,
             radius_m: 4.0,
             damage_row: "GreatAxe_GravityWell_Vortex".to_owned(),
+            on_impact: false,
         };
         for id in ["AI_Explosion", "Dryad_Bomb"] {
             assert_eq!(own.clone().for_spell(&row(id)), Some(own.clone()));

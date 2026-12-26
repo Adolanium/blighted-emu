@@ -5927,6 +5927,7 @@ pub(super) mod tests {
                 }],
                 ..StatusEffectSource::default()
             });
+                siphon: false,
         let caster: nw_content::generated::AbilityData =
             serde_json::from_value(serde_json::json!({
                 "ability_id": "Passive_Test_CastOnHit",

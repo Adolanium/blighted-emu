@@ -467,6 +467,7 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
         }
@@ -480,6 +481,7 @@ mod tests {
                 until_ms: Some(BLAST_UNTIL_MS),
                 radius_m: 5.0,
                 damage_row: TEST_MOB_ROW.to_owned(),
+                on_impact: false,
             }],
             ..spell(id, Some(5.0), BLAST_LASTING_MS, &[])
         }

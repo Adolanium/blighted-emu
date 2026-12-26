@@ -3087,6 +3087,7 @@ mod tests {
             until_ms: Some(1_900),
             radius_m: 5.0,
             damage_row: "Explosion".to_owned(),
+            on_impact: false,
         };
         let data = CombatData::build(
             CombatSource {
@@ -3210,8 +3211,8 @@ mod tests {
                     table: PLAYER_TABLE.to_owned(),
                     block_stamina_mod: 0.0,
                     blockable: true,
-                    category: DamageCategory::Physical,
                     ranged: false,
+                    category: DamageCategory::Physical,
                     affix: None,
                     backstab: true,
                     headshot: true,
