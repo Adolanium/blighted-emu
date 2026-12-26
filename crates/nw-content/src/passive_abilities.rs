@@ -158,6 +158,17 @@ const GROUND_ROWS: [(&str, &[&str], bool); 2] = [
         false,
     ),
 ];
+/// The rows whose effect on the holder the player's script puts on and takes off itself, with the
+/// effect the script asks for first, if any: the server gives that one, and never the row's own.
+/// Both of them on one effect made its icon blink (live 2026-12-26: on for 1 step, off for 2).
+/// Observed: `FUN_1423984a0` holds the two Stifling effects while the record says silenced ("Gain
+/// 10% absorb while silenced."), and `FUN_142154530` holds `IceMagic_QuickFrost` while the player
+/// holds `IceMagic_Frost`. Inferred: a frosted area gives that frost.
+const SCRIPT_ROWS: [(&str, Option<&str>); 3] = [
+    ("AbilityTable_SetBonus_Infix_Stifling_Amulet", None),
+    ("AbilityTable_SetBonus_Infix_Stifling_Feet", None),
+    ("IceConjurorPass2", Some("IceMagic_Frost")),
+];
 /// The `ShapeTypes` of a volume that is no sphere.
 const BOX_SHAPE: &str = "Box";
 /// The `TargetTypes` of a volume that holds the friends.
@@ -1786,11 +1797,15 @@ fn far_shot(row: &AbilityData) -> bool {
 /// event's effects.
 fn effects_of(row: &AbilityData, fired: bool) -> Vec<Effect> {
     let mut effects = Vec::new();
+    let script_row = SCRIPT_ROWS
+        .iter()
+        .find(|(id, _)| row.ability_id.eq_ignore_ascii_case(id));
+    let own = script_row.map_or(row.self_apply_status_effect.as_deref(), |(_, asked)| *asked);
     for (side, cell) in [
-        (Side::Holder, &row.self_apply_status_effect),
-        (Side::Other, &row.other_apply_status_effect),
+        (Side::Holder, own),
+        (Side::Other, row.other_apply_status_effect.as_deref()),
     ] {
-        let ids = list_of(cell.as_deref());
+        let ids = list_of(cell);
         if !ids.is_empty() {
             effects.push(Effect::Apply { side, ids });
         }
@@ -2844,6 +2859,45 @@ mod tests {
         assert!(ground.friends);
         assert!(ground.is_of("Spell_GreatAxe_GravityWell_Vortex_Upgrade"));
         assert!(!ground.is_of("IceMagic_Spell_Shower"));
+    }
+
+    /// Build 25810808: the script holds the effect of the Stifling amulet and shoes while the
+    /// player is silenced, and the haste of `IceConjurorPass2` while the player holds the frost.
+    #[test]
+    fn an_effect_the_script_holds_is_not_given_by_its_row() {
+        for (ability, effect) in [
+            (
+                "AbilityTable_SetBonus_Infix_Stifling_Amulet",
+                "Status_SetBonusInfix_Stifling_Resolve",
+            ),
+            (
+                "AbilityTable_SetBonus_Infix_Stifling_Feet",
+                "Status_SetBonusInfix_Stifling_Energy",
+            ),
+        ] {
+            let row = row(serde_json::json!({
+                "ability_id": ability, "self_apply_status_effect": effect,
+            }));
+            assert_eq!(PassiveAbility::of_row(&row), None, "{ability}");
+        }
+        let ice = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "IceConjurorPass2",
+            "self_apply_status_effect": "IceMagic_QuickFrost",
+            "weapon_tag": "Ice"
+        })))
+        .expect("passive");
+        assert_eq!(
+            ice.effects,
+            [Effect::Apply {
+                side: Side::Holder,
+                ids: vec!["IceMagic_Frost".to_owned()],
+            }]
+        );
+        assert!(
+            ice.ground
+                .expect("a ground row")
+                .is_of("IceMagic_Spell_Shower")
+        );
     }
 
     /// Build 25810808 `Ability_Spear_Javelin_BonusDmg_LongRng`: "Javelin deals 2.5% bonus damage
