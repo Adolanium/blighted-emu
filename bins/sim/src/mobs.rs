@@ -986,6 +986,11 @@ pub struct SpawnFilter<'a> {
 /// and wiped the place with their `Victory` as their tree says).
 const SPAWN_GROUP_M: f32 = 3.5;
 
+/// How far from its capital a level spawn of an area spawn group stands. Observed (level file):
+/// all ten stand on the five capitals; a corpse of the place itself lies 3.13 m from one of them
+/// (`CK_Undead_Bloated_Corpse_10WS03d`, 7647.1 1547.1) and stays.
+const AREA_GROUP_M: f32 = 2.0;
+
 /// Whether the encounter spawn `spawn` belongs to a spawn group at one of `places`.
 pub(crate) fn in_scripted_group(spawn: &VitalsSpawn, places: &[[f32; 3]]) -> bool {
     spawn.is_encounter
@@ -1701,7 +1706,7 @@ impl Mobs {
             || self
                 .area_groups
                 .iter()
-                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= SPAWN_GROUP_M)
+                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= AREA_GROUP_M)
     }
 
     /// Spawns a GM mob of `spawn` with the design overrides `ai` (a script mob's waypoints),
@@ -6657,7 +6662,7 @@ mod retail_tests {
             spawn.vitals_id == id
                 && spawn.level == BARREL_LEVEL
                 && (spawn.position[0] - CAPITAL[0]).hypot(spawn.position[1] - CAPITAL[1])
-                    <= SPAWN_GROUP_M
+                    <= AREA_GROUP_M
         }));
         // The slice of each gimmick group is a start object of the encounter objects table,
         // with the group's asset: retail's own card (`world::encounter_roots`).
