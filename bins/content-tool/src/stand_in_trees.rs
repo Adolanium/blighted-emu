@@ -349,7 +349,7 @@ const FTUE_SCRIPTED_TREES: [&str; 3] = [
 /// one's Hercyne attacks (its base tree waits for an elemental phase), and the elemental one
 /// only runs at the target and destroys itself. In 16 retail fights they attacked 73 times
 /// (Observed); in play with these trees they never did.
-const SIBLING_TREES: [(&str, &str); 15] = [
+const SIBLING_TREES: [(&str, &str); 14] = [
     (
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base_overrides.behaviortree",
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base.behaviortree",
@@ -401,12 +401,10 @@ const SIBLING_TREES: [(&str, &str); 15] = [
         "sharedassets/ai/behaviortrees/lostknight/lost_monarch_instance_basebehavior.behaviortree",
         "sharedassets/ai/behaviortrees/lostknight/lost_monarch_basebehavior.behaviortree",
     ),
-    // The season trial's Ice Guardian and its two turrets: Server.pak holds the files of these
-    // very names one folder deeper (Observed; the boss's grid has 27 of the 28 tasks of its tree).
-    (
-        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian_base_behavior.behaviortree",
-        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_base_behavior.behaviortree",
-    ),
+    // The two turrets of the season trial's Ice Guardian: Server.pak holds the files of these very
+    // names one folder deeper (Observed). The boss's own file lies there too, but its tree starts
+    // no attack until it finds the `RuneInteraction` object of its encounter, and trees see mobs
+    // only.
     (
         "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian_cturret.behaviortree",
         "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_cturret.behaviortree",
