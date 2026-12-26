@@ -877,7 +877,7 @@ fn tag_activity(decoder: &mut TreeDecoder, activity: &NwTagActivity) -> TagActiv
         cases: cases
             .map(|(condition, case)| {
                 let case = TagCase {
-                    tag: decoder.intern(&case.tag),
+                    tag: decoder.tag(&case.tag),
                     on_enter: tag_effect(case.on_enter),
                     on_exit: tag_effect(case.on_exit),
                     // A delay of a few seconds.
@@ -1469,7 +1469,7 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         ),
         Condition::Not(part) => CageCondition::Not(Box::new(cage_condition(decoder, part))),
         Condition::True => CageCondition::True,
-        Condition::Tag(tag) => CageCondition::Tag(decoder.intern(tag)),
+        Condition::Tag(tag) => CageCondition::Tag(decoder.tag(tag)),
         Condition::Marker(marker) => CageCondition::Marker(decoder.intern(marker)),
         // A named effect with no category, stack, owner or prediction setting.
         Condition::StatusEffect(StatusTest {
@@ -1928,10 +1928,7 @@ pub fn build_ai_data(
                 .map(|sheet| decoder.intern(&sheet.unique_id)),
             weapon_item: slice.weapon.as_ref().map(|item| decoder.intern(item)),
             ammo_item: slice.ammo.as_ref().map(|item| decoder.intern(item)),
-            default_tags: row_tags
-                .into_iter()
-                .map(|tag| decoder.intern(tag))
-                .collect(),
+            default_tags: row_tags.into_iter().map(|tag| decoder.tag(tag)).collect(),
             nw_tags: slice
                 .nw_tags
                 .iter()
@@ -2757,7 +2754,7 @@ fn entries<'a>(
 ) -> impl Iterator<Item = (&'a str, &'a Fragment)> {
     adb.into_iter()
         .flat_map(|(path, clips)| clips.fragments.iter().map(move |entry| (path, entry)))
-        .filter(move |(_, entry)| entry.name == fragment)
+        .filter(move |(_, entry)| entry.is_named(fragment))
 }
 
 /// The entry `entry` of `length` with its procedural clips `windows`.
@@ -2768,7 +2765,7 @@ fn variant(
     windows: Vec<ProcWindow>,
     root_motion: Option<AttackMotion>,
 ) -> FragmentVariant {
-    let mut names = |tags: &[String]| tags.iter().map(|tag| decoder.intern(tag)).collect();
+    let mut names = |tags: &[String]| tags.iter().map(|tag| decoder.tag(tag)).collect();
     FragmentVariant {
         tags: names(&entry.tags),
         frag_tags: names(&entry.frag_tags),
