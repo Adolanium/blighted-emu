@@ -590,7 +590,8 @@ pub(super) struct MobHitStyle {
     block_stamina_raise: f32,
     /// Its row, for the status effects it puts on the player ([`SimWorld::player_hit_effects_taken`]).
     row: Option<RowKey>,
-    /// A projectile's hit ([`SimWorld::defend`]).
+    /// A projectile's hit, or one of a row that is ranged ([`AttackRow::ranged`],
+    /// [`SimWorld::defend`]).
     ranged: bool,
     /// A block stops it ([`AttackRow::blockable`]).
     blockable: bool,
@@ -3661,7 +3662,7 @@ impl SimWorld {
                 block_stamina: block_stamina * price_scale,
                 block_stamina_raise,
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
-                ranged: false,
+                ranged: row.ranged,
                 blockable: row.blockable,
                 category: row.category,
                 power_level: incoming.power_level,
@@ -3701,7 +3702,7 @@ impl SimWorld {
             block_stamina: row.block_stamina(weapon, stability) as f32 * price_scale,
             block_stamina_raise,
             row: Some(RowKey::of(&row.table, &row.damage_id)),
-            ranged: false,
+            ranged: row.ranged,
             blockable: row.blockable,
             category: row.category,
             power_level: incoming.power_level,
@@ -3826,7 +3827,8 @@ impl SimWorld {
     /// - A projectile's hit (`blow`'s flag) is blocked only by a weapon with `CanBlockRanged`
     ///   ([`SimWorld::ranged_block_of`]): its block takes the block stamina times
     ///   `RangedBlockStaminaDamageScaling`, and `RangedBlockHealthDamageScaling` of the health
-    ///   passes it (Inferred from the data: no retail ranged block was captured).
+    ///   passes it. Observed: 4 of 5 retail great sword blocks of a mob's ranged row paid the 0.7;
+    ///   that the health share passes is Inferred from the data.
     /// - A block's price takes one sum: what the attacker's effects add ([`Blow::stamina_raise`]),
     ///   less the player's reductions and the 0.15 of a second hit within 0.5 s
     ///   ([`SimWorld::repeated_block`]), for a player's hit too (Inferred: the rows ask nothing
@@ -7573,6 +7575,7 @@ pub(super) mod tests {
             },
             length_ms: 2_800,
             hits: &HITS,
+                ranged: false,
         };
         const FIRE_HITS: [MoveHit; 1] = [MoveHit {
             at_ms: 300,

@@ -84,7 +84,7 @@ const BLOCKING_ROWS: [&str; 2] = [
     "Ability_Perk_WeaponMelee_BlockingMove",
 ];
 /// The `DamageData.IsRanged` cell of a ranged row (the others write `0` or nothing).
-const RANGED_CELL: &str = "1";
+pub(crate) const RANGED_CELL: &str = "1";
 /// The `DamageData.AttackType` of an ability's hit.
 const ABILITY_ATTACK: &str = "Ability";
 /// the ability rows that a weapon shoots with its own ammo, not a spell's projectile.

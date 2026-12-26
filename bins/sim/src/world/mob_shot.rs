@@ -983,6 +983,7 @@ mod tests {
             }),
         }
     }
+            ranged: false,
 
     /// The first mate's anchor: the projectile on 1, no ownership, no impact hit here.
     fn anchor(data: &mut AiData) -> ProjectileEntity {
