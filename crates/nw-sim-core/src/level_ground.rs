@@ -624,6 +624,7 @@ mod tests {
         const SEA_M: f32 = 40.0;
         let lake = WaterNode {
             height: LAKE_M,
+            floor_height: LAKE_M - 2.0,
             flags: LAKE,
         };
         let water = Arc::new(WaterMap {

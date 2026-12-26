@@ -19,12 +19,14 @@ use crate::roads::{region_file, without_azcs};
 const WATERQT_FILE: &str = "region.waterqt";
 /// `lowercase_crc32("regionSize")`.
 const REGION_SIZE_CRC: u32 = 0xcae6_d679;
-/// The name CRC of the node list (its name is Unknown).
+/// `lowercase_crc32("quadtreeNodes")`.
 const NODE_LIST_CRC: u32 = 0x843b_f3eb;
 /// `lowercase_crc32("element")`.
 const ELEMENT_CRC: u32 = 0x4140_5e39;
 /// `lowercase_crc32("height")`.
 const HEIGHT_CRC: u32 = 0xf54d_e50f;
+/// `lowercase_crc32("floorHeight")` (WaterNodeData +4 in client 25810808).
+const FLOOR_HEIGHT_CRC: u32 = 0xad54_70a5;
 /// `lowercase_crc32("flags")`.
 const FLAGS_CRC: u32 = 0x0b05_41ba;
 
@@ -119,6 +121,9 @@ pub fn water_tree(path: &str, bytes: &[u8]) -> Result<(f32, Vec<WaterNode>), Wat
             let value = |crc, what| element.child(crc).ok_or_else(|| tree(what));
             Ok(WaterNode {
                 height: value(HEIGHT_CRC, "a node without height")?
+                    .as_f32()
+                    .map_err(stream)?,
+                floor_height: value(FLOOR_HEIGHT_CRC, "a node without floorHeight")?
                     .as_f32()
                     .map_err(stream)?,
                 flags: value(FLAGS_CRC, "a node without flags")?
@@ -218,11 +223,12 @@ mod tests {
     const SEA: u32 = 0x0a00_0000;
     const DRY: u32 = 0;
 
-    fn node(height: f32, flags: u32) -> Element {
+    fn node(height: f32, floor_height: f32, flags: u32) -> Element {
         Element::with_children(
             ELEMENT_CRC,
             vec![
                 Element::with_value(HEIGHT_CRC, height.to_be_bytes().to_vec()),
+                Element::with_value(FLOOR_HEIGHT_CRC, floor_height.to_be_bytes().to_vec()),
                 Element::with_value(FLAGS_CRC, flags.to_be_bytes().to_vec()),
             ],
         )
@@ -231,11 +237,11 @@ mod tests {
     /// A water tree: the region split into four, the south-west quarter sea, the rest dry.
     fn tree_file() -> Vec<u8> {
         let nodes = vec![
-            node(INNER_NODE_HEIGHT, DRY),
-            node(SEA_M, SEA),
-            node(0.0, DRY),
-            node(0.0, DRY),
-            node(0.0, DRY),
+            node(INNER_NODE_HEIGHT, INNER_NODE_HEIGHT, DRY),
+            node(SEA_M, 18.25, SEA),
+            node(0.0, 0.0, DRY),
+            node(0.0, 0.0, DRY),
+            node(0.0, 0.0, DRY),
         ];
         write_object_stream(&Element {
             children: vec![
@@ -255,6 +261,8 @@ mod tests {
         assert_eq!(map.regions.len(), 1);
         assert!((map.region_size_m - 1024.0).abs() < f32::EPSILON);
         assert_eq!(map.surface_at(100.0, 100.0), Some(SEA_M));
+        assert_eq!(map.surface_at_height(100.0, 100.0, 18.24), None);
+        assert_eq!(map.surface_at_height(100.0, 100.0, 18.25), Some(SEA_M));
         assert_eq!(map.surface_at(900.0, 100.0), None);
     }
 
