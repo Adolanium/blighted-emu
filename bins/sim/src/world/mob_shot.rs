@@ -531,7 +531,7 @@ impl SimWorld {
             if let Some(entity) = shot.entity {
                 match met {
                     Some(body) => {
-                        self.shot_entity_hit(entity, shot.target, muzzle_of(body), now_ms);
+                        self.shot_entity_hit(entity, (shot.target, None), muzzle_of(body), now_ms);
                     }
                     None => self.shot_entity_impact(entity, None, shot.aim, now_ms),
                 }

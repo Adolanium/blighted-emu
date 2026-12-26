@@ -145,7 +145,7 @@ pub(super) struct ShotHit<'a> {
     pub(super) effects: Option<(&'a [String], u64)>,
     /// It meets the head of the mob it flies to ([`meets_head`]).
     pub(super) headshot: bool,
-    /// The hit volume of the mob it flies to that its line meets ([`SimWorld::line_volume`]).
+    /// The hit volume of the mob it flies to that its line meets.
     pub(super) volume: Option<MetVolume>,
 }
 
@@ -439,7 +439,7 @@ impl SimWorld {
     /// `aim` meets ([`SimWorld::met_volume`]): the volume nearest the part of the line across
     /// the mob's body, which leaves the middle of the shooter's body as [`meets_head`]'s does;
     /// `None` for a mob without hit volumes or off the line.
-    pub(super) fn line_volume(
+    fn line_volume(
         &self,
         shot: &Shot,
         (from, aim): (Position, AimLine),

@@ -54,9 +54,9 @@
 //! are no body), 1,377 an index from 0 to 9 (0 in 791, 1 in 437); one mob always gets the same
 //! index (Tempest's Heart: each target only 0 or only 1), a player gets several (Outpost Rush:
 //! 0, 1, 2, 6 and 7 on one target), a structure none (`OPR_TEST3`: three repeater shots on a
-//! built `or_turretfire`, facet entity `d08ea7b0680df518`, all `ff`). Inferred: the sim does
-//! not hold the bodies' hit volumes, so a shot on a player or a mob names [`BODY_HIT_VOLUME`];
-//! a shot on a turret, a structure as that one, names none.
+//! built `or_turretfire`, facet entity `d08ea7b0680df518`, all `ff`). A shot on a mob names the
+//! volume nearest its impact point ([`volume_index`]); a shot on a turret, a structure as that
+//! one, names none.
 //!
 //! **Shots on structures** (Observed, `OPR_TEST3` 1719.807, 1720.042 and 1720.273 s): three
 //! shots of the repeater of slot 79 (team raid 4501) met the built vat of slot 123 of the same
@@ -231,10 +231,11 @@ use nw_sim_core::{Ground, Position};
 use super::attack::Vitals;
 use super::crafting::{Station, dynamic_ref};
 use super::gear::ItemReason;
+use super::hit_shape::MetVolume;
 use super::passives::HitAim;
 use super::projectile::AimLine;
-use super::shot_entity::{BODY_HIT_VOLUME, ProjectileSpawn, velocity};
-use super::siege_areas::{AreaSource, LEVEL_SIDE, level_ownership, rotation_of};
+use super::shot_entity::{ProjectileSpawn, velocity, volume_index};
+use super::siege_areas::{AreaSource, LEVEL_SIDE, level_ownership, rotation_of, within};
 use super::siege_structures::{
     Hurt, NO_INTERACTORS, OPEN_SELECTION_KIND, StructureBody, StructureRun, built_members,
     spawn_members,
@@ -434,10 +435,10 @@ impl ShotTarget {
     }
 
     /// The 2720 result byte of a hit on it (module doc, **The 2720 result byte**): a body's
-    /// hit volume, none for a turret.
-    const fn hit_volume(self) -> u8 {
+    /// hit volume `met`, none for a turret.
+    fn hit_volume(self, met: Option<MetVolume>) -> u8 {
         match self {
-            Self::Body(_) => BODY_HIT_VOLUME,
+            Self::Body(_) => volume_index(met),
             Self::Turret { .. } => NO_HIT_VOLUME,
         }
     }
@@ -468,10 +469,18 @@ impl TurretShotTarget {
 
     /// The 2720 result byte of a hit on it: none for a structure (Observed, `OPR_TEST3`) and a
     /// capture point (`joining_defending_war_2` 1282.655 s).
-    const fn hit_volume(self) -> u8 {
+    fn hit_volume(self, met: Option<MetVolume>) -> u8 {
         match self {
-            Self::Shot(target) => target.hit_volume(),
+            Self::Shot(target) => target.hit_volume(met),
             Self::Structure { .. } | Self::Obstacle { .. } => NO_HIT_VOLUME,
+        }
+    }
+
+    /// The body it is; `None` for a structure and an obstacle.
+    const fn body(self) -> Option<u64> {
+        match self {
+            Self::Shot(ShotTarget::Body(number)) => Some(number),
+            _ => None,
         }
     }
 
@@ -1905,7 +1914,10 @@ impl SimWorld {
                 || body.map_or(NO_TARGET, |(target, _)| target.facet()),
                 |stop| stop.entity.unwrap_or(NO_TARGET),
             ),
-            result: body.map_or(NO_HIT_VOLUME, |(target, _)| target.hit_volume()),
+            result: body.map_or(NO_HIT_VOLUME, |(target, _)| {
+                let met = target.body().and_then(|number| self.volume_at(number, at));
+                target.hit_volume(met)
+            }),
         };
         self.send_to_all(&[ServerMessage::CombatEffect(result)]);
         if run.kind.uses_ammo {
@@ -1932,7 +1944,7 @@ impl SimWorld {
             return (Vec::new(), None);
         };
         let amount = self.turret_hit_amount(&run.kind, shooter);
-        if let TurretShotTarget::Shot(ShotTarget::Body(number)) = target {
+        if let Some(number) = target.body() {
             return (
                 self.turret_body_hit(number, shooter, amount, now_ms)
                     .into_iter()
@@ -2224,15 +2236,15 @@ impl SimWorld {
         for ball in landed {
             // Inferred: a ball that met a turret ends at its impact point (the hit volume of a
             // structure is Unknown).
-            let body = match ball.target {
-                Some(TurretShotTarget::Shot(ShotTarget::Body(number))) => Some(number),
-                _ => None,
-            };
+            let body = ball.target.and_then(TurretShotTarget::body);
             match ball.target {
                 Some(TurretShotTarget::Obstacle { facet }) => {
                     self.shot_entity_on_level(ball.entity, Some(facet), ball.at, now_ms);
                 }
-                _ => self.shot_entity_impact(ball.entity, body, ball.at, now_ms),
+                _ => {
+                    let met = body.map(|number| (number, self.volume_at(number, ball.at)));
+                    self.shot_entity_impact(ball.entity, met, ball.at, now_ms);
+                }
             }
             if let Some(area) = &run.kind.area {
                 let source = self.area_source(
@@ -3677,7 +3689,7 @@ pub(crate) mod tests {
         let (met, along) = body_on_line(from, line, (125.0, 0.2), &structure).expect("met");
         assert_eq!(met.facet(), cannon_facet, "the 2720 target of a turret hit");
         assert_eq!(
-            met.hit_volume(),
+            met.hit_volume(None),
             NO_HIT_VOLUME,
             "a turret has no hit volume"
         );
@@ -3719,7 +3731,7 @@ pub(crate) mod tests {
             POINT_KEY,
             "the 2720 target: the point's key"
         );
-        assert_eq!(target.hit_volume(), NO_HIT_VOLUME);
+        assert_eq!(target.hit_volume(None), NO_HIT_VOLUME);
         assert_eq!(target.held(), None, "a point takes no harm");
         assert_eq!((at.x, at.y, at.z), (13_694.4, 6_314.97, 57.7), "its place");
         assert_eq!(body, CAPTURE_POINT_BODY);
@@ -3727,14 +3739,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_body_hit_names_the_first_hit_volume_and_a_turret_hit_none() {
-        assert_eq!(ShotTarget::Body(DEFENDER).hit_volume(), BODY_HIT_VOLUME);
-        assert_eq!(BODY_HIT_VOLUME, 0, "retail's most common index");
+        assert_eq!(
+            ShotTarget::Body(DEFENDER).hit_volume(None),
+            0,
+            "retail's most common index"
+        );
         assert_eq!(
             ShotTarget::Turret {
                 index: 0,
                 facet: NO_TARGET
             }
-            .hit_volume(),
+            .hit_volume(None),
             NO_HIT_VOLUME
         );
         assert_eq!(NO_HIT_VOLUME, 0xff, "the client's none");

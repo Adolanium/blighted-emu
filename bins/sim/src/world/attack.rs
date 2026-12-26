@@ -871,7 +871,7 @@ const TAUNT_EFFECT: &str = "TauntAI";
 pub(super) struct Pace {
     /// The attack interval applies (a second target of one swing is not a second attack).
     pub(super) paced: bool,
-    /// It is a ranged shot that met the target's head ([`super::projectile::meets_head`]).
+    /// It is a ranged shot that met the target's head ([`SimWorld::met_part`]).
     pub(super) headshot: bool,
     /// It comes from the player's own attack input (a swing, a shot and its splash), and the
     /// damage rate check counts it ([`SimWorld::checked_hit`]). The server's own area hits (an
@@ -2722,6 +2722,16 @@ impl SimWorld {
     ) -> Option<MetVolume> {
         let (volumes, facing, scale) = self.mobs.hit_volumes(mob)?;
         nearest_volume(&placed_volumes(volumes, at, facing, scale), gap)
+    }
+
+    /// The hit volume of body `number` nearest the point `at`; `None` for a player and for a mob
+    /// without hit volumes.
+    pub(super) fn volume_at(&self, number: u64, at: Position) -> Option<MetVolume> {
+        let (stands, _) = self.mobs.places(number)?;
+        let point = [at.x, at.y, at.z];
+        self.met_volume(number, stands, |volume| {
+            volume.gap_to_segment([point, point])
+        })
     }
 
     /// Fires `shot` of `swing` from `position` along its aim ([`SimWorld::shot_aim`]) at

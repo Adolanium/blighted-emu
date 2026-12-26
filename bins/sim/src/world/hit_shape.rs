@@ -24,7 +24,7 @@ use nw_content::creature_animations::HitVolume;
 use nw_content::player_attacks::ShapeKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{
-    Rigid, Vec3, ZERO, add, cross, dot, quat_about_z, quat_conjugate, rotate, scale, sub,
+    Rigid, Vec3, ZERO, add, cross, dot, length, quat_about_z, quat_conjugate, rotate, scale, sub,
 };
 use nw_sim_core::Position;
 
@@ -64,11 +64,12 @@ pub(crate) fn body_frame(at: Position, facing: f32) -> Rigid {
     }
 }
 
-/// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, and its head
-/// shot and leg shot flags ([`HitVolume`]).
+/// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, its place in
+/// the creature's list, which a shot names, and its head shot and leg shot flags ([`HitVolume`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MetVolume {
     pub(super) name_crc: u32,
+    pub(super) index: u8,
     pub(super) headshot: bool,
     pub(super) legshot: bool,
 }
@@ -90,11 +91,12 @@ pub(super) fn placed_volumes(
     scale: f32,
 ) -> Vec<PlacedVolume> {
     let frame = body_frame(at, facing);
-    volumes
-        .iter()
-        .map(|volume| PlacedVolume {
+    (0..)
+        .zip(volumes)
+        .map(|(index, volume)| PlacedVolume {
             met: MetVolume {
                 name_crc: lowercase_crc32(&volume.name),
+                index,
                 headshot: volume.headshot,
                 legshot: volume.legshot,
             },
@@ -565,8 +567,12 @@ mod tests {
             ball("Snout", [0, 500, 1_800], 100, false),
         ];
         let met = |name: &str, headshot| {
+            let place = volumes
+                .iter()
+                .position(|volume| volume.name.eq_ignore_ascii_case(name));
             Some(MetVolume {
                 name_crc: lowercase_crc32(name),
+                index: u8::try_from(place.expect("a volume")).expect("a few volumes"),
                 headshot,
                 legshot: false,
             })

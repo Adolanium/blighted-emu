@@ -38,6 +38,7 @@ use nw_messages::{
 use nw_sim_core::Position;
 
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
+use super::hit_shape::MetVolume;
 use super::passives::NO_OTHER;
 use super::projectile::{AimLine, muzzle_of};
 use super::{Player, SimWorld};
@@ -49,12 +50,17 @@ const TIME_ANCHOR_MS: u64 = 66;
 /// How long after its end (a hit, or the end of its flight) the entity leaves the views
 /// (Observed: the slice's lifetime plus 1.0 s in every slice).
 pub(super) const AFTER_END_MS: u64 = 1_000;
-/// The hit volume a hit on a player or a mob names (`collidedWithHitVolumeIndex`, and the
-/// 2720 result byte of a turret shot). The sim does not know the target's hit volumes, so it
-/// sends retail's most common value (Observed: 0 in 21,158 of the 65,265 first hits of player
-/// shots on mobs, 11,018 held no volume; 791 of the 1,377 indexed 2720 results of the 12
-/// ledgers with 2720).
-pub(super) const BODY_HIT_VOLUME: u8 = 0;
+/// The hit volume a hit on a player, or on a mob without hit volumes, names: retail's most common
+/// one (Observed: 0 in 21,158 of the 65,265 first hits of player shots on mobs, 11,018 held no
+/// volume; 791 of the 1,377 indexed 2720 results of the 12 ledgers with 2720).
+const BODY_HIT_VOLUME: u8 = 0;
+
+/// The `collidedWithHitVolumeIndex` of a hit on a body whose hit volume `met` it met, and the
+/// 2720 result byte of a turret shot on it: the place of the volume in the creature's list
+/// (Observed: the index of 9,744 of 10,746 retail shots names the volume of their hit).
+pub(super) fn volume_index(met: Option<MetVolume>) -> u8 {
+    met.map_or(BODY_HIT_VOLUME, |met| met.index)
+}
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// Microseconds per millisecond.
@@ -316,8 +322,14 @@ impl SimWorld {
 
     /// The shot entity of slot key `number` hit the entity `target` (a mob's or a player's
     /// number) at `at` at `now_ms`: its state names the hit, and it stays its stuck lifetime.
-    pub(super) fn shot_entity_hit(&mut self, number: u64, target: u64, at: Position, now_ms: u64) {
-        self.shot_entity_impact(number, Some(target), at, now_ms);
+    pub(super) fn shot_entity_hit(
+        &mut self,
+        number: u64,
+        (target, volume): (u64, Option<MetVolume>),
+        at: Position,
+        now_ms: u64,
+    ) {
+        self.shot_entity_impact(number, Some((target, volume)), at, now_ms);
     }
 
     /// The shot entity of slot key `number` ended its flight at `at` at `now_ms`: on the entity
@@ -327,11 +339,12 @@ impl SimWorld {
     pub(super) fn shot_entity_impact(
         &mut self,
         number: u64,
-        target: Option<u64>,
+        target: Option<(u64, Option<MetVolume>)>,
         at: Position,
         now_ms: u64,
     ) {
-        let collided = target.map(|target| (facet_entity(target), Some(BODY_HIT_VOLUME)));
+        let collided =
+            target.map(|(target, volume)| (facet_entity(target), Some(volume_index(volume))));
         self.shot_entity_collided(number, collided, at, now_ms);
     }
 
