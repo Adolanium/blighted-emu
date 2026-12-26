@@ -2103,6 +2103,11 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     /// The executing checks of a decorator: `Some(status)` stops its child with that status.
+    /// A condition whose continuation no longer holds has finished, so a sequence goes on to its
+    /// next child. Observed in the client: `FUN_14264b0f0` reports it with the call of a child
+    /// that finished (`FUN_14263c780`, state 1), and only its other group with the call of a
+    /// child that failed (`FUN_142638f20`, state 2).
+    ///
     /// While `held`, its continuation conditions are not checked. That is on the tick it starts:
     /// they hold a running child, the entry conditions gate the start (Inferred from the risen's
     /// `AlertUntilClose`: entry `True Equal True`, continuation `Target_Dist > 4`; a check at
@@ -2115,9 +2120,10 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// 213 throws in 25 s and hit with one).
     fn stop_check(&mut self, slot: Slot, kind: &NodeKind, held: bool) -> Option<Status> {
         if is_condition(kind) {
-            let interrupted = self.group_holds(kind, |gates| &gates.interrupt) == Some(true);
-            let stops = interrupted || !(held || self.continues(kind));
-            return stops.then_some(Status::Failure);
+            if self.group_holds(kind, |gates| &gates.interrupt) == Some(true) {
+                return Some(Status::Failure);
+            }
+            return (!(held || self.continues(kind))).then_some(Status::Success);
         }
         match kind {
             NodeKind::Timer {
@@ -3355,6 +3361,34 @@ mod tests {
                 .any(|command| matches!(command, Command::EndTask { .. })),
             "{out:?}"
         );
+    }
+
+    /// A boss's `Phase 0 - Wait` goes on until its condition ends, then its sequence plays the
+    /// intro in the same tick: an ended continuation has finished, not failed.
+    #[test]
+    fn a_sequence_goes_on_when_the_continuation_of_its_step_ends() {
+        let mut build = Build::default();
+        let wait = build.idle("Wait");
+        let waits = build.condition("Target_Visible", CompareOp::Equal, 0.0);
+        let step = build.node(NodeKind::BlackboardCondition {
+            child: Some(wait),
+            gates: Box::new(Gates {
+                continuation: ConditionGroup {
+                    any: false,
+                    conditions: vec![waits],
+                },
+                ..Gates::default()
+            }),
+        });
+        let intro = build.gore("Intro");
+        let root = build.sequence(&[step, intro]);
+        let data = build.finish(root);
+        let mut mob = brain(&data);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::TargetVisible, Value::Bool(false));
+        assert_eq!(run(&data, &mut mob, &mut world, 0), ["Wait"]);
+        world.set(EngineKey::TargetVisible, Value::Bool(true));
+        assert_eq!(run(&data, &mut mob, &mut world, TICK_MS), ["Intro"]);
     }
 
     #[test]
