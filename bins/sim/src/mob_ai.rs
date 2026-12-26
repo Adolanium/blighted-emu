@@ -2064,7 +2064,12 @@ impl MindState {
     /// and a move to a place (`to_a_place`: a waypoint, its home) that stands at the end of a
     /// way that does not reach it has failed, so that its tree picks again (a move to its
     /// route's point arrives at the end of a way to the reachable place nearest the point
-    /// before that, [`RouteWalk::reached`]). Without it a move
+    /// before that, [`RouteWalk::reached`]). A move to or from its target has failed when the
+    /// searches find no whole way: each retail walk node that says so has `GiveUpBehavior`
+    /// `Fail`. Observed in the retail fights: 59 of 23,598 walks stood within 0.5 m for a second
+    /// or longer, half of them for 1.4 s at the most, and 32 of the 59 then began a new walk.
+    /// The retail server's own time is Unknown (the client has the names of its settings,
+    /// `javelin-server.ai-stuck-detection-*`, and no values). Without it a move
     /// whose every step found a free side step never searched a way and went on against the
     /// solid, and a patrol mob at the end of a partial way stood for good (live 2026-11-26
     /// 01:49:18 to 01:54:40: a patrol mob of a beach camp in `PatrolMove` for 322 s with no
@@ -2107,7 +2112,7 @@ impl MindState {
             self.next_path_ms = 0;
         }
         self.plan_way(ai, around, at, goal);
-        false
+        !to_a_place && self.path_misses > 0
     }
 
     /// A way search from `from` to `to` for `purpose`: in this step without a pool of
@@ -7213,7 +7218,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_move_searches_again_and_a_move_to_a_place_at_a_partial_way_s_end_fails() {
+    fn a_stalled_move_searches_again_and_fails_where_no_way_leads_on() {
         let ai = test_ai(&[]);
         let goal = east(14.0);
         let around = |now_ms| Surroundings {
@@ -7266,6 +7271,22 @@ mod tests {
         assert!(
             chase.state.path.is_some_and(|plan| plan.complete),
             "a new way around the walls"
+        );
+        // A chase that no way leads on fails, so that its tree picks again.
+        let mut closed = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let closed_in = |now_ms| Surroundings {
+            ground: &Walled,
+            ..around(now_ms)
+        };
+        assert!(
+            !closed
+                .state
+                .stalled(&ai, &closed_in(0), START, Some(goal), false)
+        );
+        assert!(
+            closed
+                .state
+                .stalled(&ai, &closed_in(STALL_MS), START, Some(goal), false)
         );
         // A mob that moves on has not stalled.
         let mut moving = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
