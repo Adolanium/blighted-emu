@@ -303,8 +303,8 @@ are real snapshots, never `0x00`.
 - `local-data/handoff-player-components-re.md` (not kept)
 - `docs/re/2026-09-06-build-25810808-address-map.md`, `docs/re/2026-09-04-m6-alc-state.md`,
   `docs/re/2026-09-06-m6-component-tables.md`, `docs/re/2026-09-04-m6-vitals-state.md`,
-  `docs/re/2026-09-08-world-entry-live.md`
-- `local-data/Aeternum-World-main/Catalog/uuid_to_class.json`,
+  `docs/re/2026-09-10-local-player-check.md` (section 9)
+- a shared name map (`uuid_to_class.json`),
   `local-data/packet-catalog/packets/*.json`,
   `local-data/captures/ow captures extracted/NH-MSQ-10.2-Quest-61c0a783ba281885/fragments.jsonl`
   (counts, sizes, decoder RVAs only)

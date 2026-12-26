@@ -10,7 +10,7 @@ Inputs (git-ignored, under `local-data/`):
 
 - 285 `ledger.bin` files from the archives in `local-data/captures/ow captures og/`, unpacked into `local-data/captures/`. The files hold decrypted carrier datagrams from retail sessions. They hold personal data of other players, so they stay local.
 - The client type table `typeindex.json` in the game folder (7,052 UUIDs; the list position is the type index).
-- The Aeternum-World name map `Catalog/uuid_to_class.json` (AGPL-3.0, 3,486 entries).
+- A shared name map, `uuid_to_class.json` (AGPL-3.0, 3,486 entries).
 
 Totals (`content-tool capture-check`): 7,211,869 datagrams (4,917,149 server to client, 2,294,720 client to server), 4,906,503 server envelopes, 2,317,475 client messages, 90 server message types, 102 client message types, 43 registrations. 0 decode failures with all rules below applied.
 
@@ -66,7 +66,7 @@ Totals (`content-tool capture-check`): 7,211,869 datagrams (4,917,149 server to 
 | 6 ack | both | `20 06` (no data), `00 <u16 last> 06`, `40 <u16 last> <u16 first> 06`, longer forms | 7,092,644 |
 | 7 | both | 5 bytes `00 00 xx xx 07` | 196 |
 
-**Inferred.** The value 5 in the connect payload is the carrier version. **Unknown.** The meaning of opcode 7 and of the longer ACK forms.
+**Inferred.** The value 5 in the connect payload is the carrier version. **Observed.** (corrected 2026-12-26) Opcode 7 is the connection warning: the 4 data bytes are the sender's warning count, big-endian (client `0x145de0020`, build 25810808). The longer ACK forms are in `crates/nw-carrier/src/system.rs`.
 
 ## 5. Messages
 
@@ -80,7 +80,7 @@ Totals (`content-tool capture-check`): 7,211,869 datagrams (4,917,149 server to 
 
 ## 6. Type names
 
-**Observed.** The Aeternum-World map joins to `typeindex.json` by UUID for all 3,486 entries, and every `type_idx` value equals the list position. Names used here: 3 `REPClient::RegistrationResponseMsg`, 19 `RegistrationRequestV3Msg`, 8 `Amazon::Hub::ReplicatedStateBundle`, 9 `Amazon::Hub::ReplicationControl`, 209 `PingRequestMsg`, 335 `TimeSynchMsg`, 349 `REPClient::PingMsg`, 5867 `CrossWorldReconnectNotifierTrait`.
+**Observed.** The shared name map joins to `typeindex.json` by UUID for all 3,486 entries, and every `type_idx` value equals the list position. Names used here: 3 `REPClient::RegistrationResponseMsg`, 19 `RegistrationRequestV3Msg`, 8 `Amazon::Hub::ReplicatedStateBundle`, 9 `Amazon::Hub::ReplicationControl`, 209 `PingRequestMsg`, 335 `TimeSynchMsg`, 349 `REPClient::PingMsg`, 5867 `CrossWorldReconnectNotifierTrait`.
 
 **Observed.** The protocol note constant "`PingMsg` = 5867" is wrong. `PingMsg` is 349.
 

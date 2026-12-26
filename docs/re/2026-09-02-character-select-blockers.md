@@ -150,7 +150,7 @@ Status: Resolved. The client reaches the REP connection.
 
 **Live test.** Commit `c787527` adds `WorldType: "OpenWorld"`, `TransferToRegion: ""`, `WorldSet: "live"`, and `WorldVersion: "1.0.0"` to each world in `LoginInfoList.Worlds` and `ListWorldsResponseBody.Worlds`. `WorldMetrics` is still left out. With these fields the `!` icons are gone. A click on `Create Character` opens the world type picker (`Standard`), the intro, archetype, appearance, identity, and world pages. The client then sends the validator and `CreateCharacter` requests, and the server stores the character.
 
-**Inferred.** `WorldType` is the field that fixed the empty `selectableWorldList`. The first-light archive (`local-data/first-light-main/server/auth_mock.py`) records that only the text `OpenWorld` maps to the open-world type. This build was not checked statically for that mapping. The four fields were added in one change, so the live test does not isolate one field.
+**Inferred.** `WorldType` is the field that fixed the empty `selectableWorldList`. An older outside archive records that only the text `OpenWorld` maps to the open-world type. This build was not checked statically for that mapping. The four fields were added in one change, so the live test does not isolate one field.
 
 **Live test.** The client logs `Queuing login for world () and character (<id>)`. The world id is empty right after character creation and also on `Play` with an existing character. Before commit `3101b42` the server answered 404, and the client showed `Errors::login_invalid_ticket` ("Invalid login ticket provided"). Commit `3101b42` searches the configured worlds for the account's character when `WorldId` is empty or absent.
 
@@ -161,6 +161,8 @@ Status: Resolved. The client reaches the REP connection.
 **Later finding.** A client patch fixes this hang (section 4, `2026-09-10-exit-to-desktop-patch.md`, `scripts/patch-client.py`). That note records no live test of the patch.
 
 ## Evidence
+
+These files are not kept. Their text is in the git history of the research repository.
 
 - `<re-scratch>/out-charselect/q1-button/FINDINGS.md` and `pass5/`, `pass6/`
 - `<re-scratch>/out-charselect/q2-icon/FINDINGS.md` and `native/FINDINGS.md`

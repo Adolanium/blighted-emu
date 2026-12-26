@@ -2,7 +2,7 @@
 
 Date: 2026-09-02.
 
-This note checks first-light claims against our ledger captures and our type table. It does not copy their code. The game was not run. No new traffic was recorded. Easy Anti-Cheat was not analyzed.
+This note checks the claims of an older outside archive against our ledger captures and our type table. It does not copy its code. The game was not run. No new traffic was recorded. Easy Anti-Cheat was not analyzed.
 
 Labels: **Observed** means a capture, a type table, a packet file, or a JSON file showed the fact. **Inferred** means a conclusion from those facts. **Unknown** means the files do not show it. Each open item says why.
 
@@ -10,10 +10,10 @@ Labels: **Observed** means a capture, a type table, a packet file, or a JSON fil
 
 - **Observed.** 285 `ledger.bin` files under `local-data/captures`. Two full parses and one part-count parse. Decode errors: 0. Datagrams: 7,211,869. Duplicate reliable frames dropped: 1,522.
 - **Observed.** Type table `<game-dir>/typeindex.json`. Key `typeIndex`. 7,052 UUIDs. The list position is the type index. UUIDs have no hyphens.
-- **Observed.** Name map `local-data/Aeternum-World-main/Catalog/uuid_to_class.json`. 3,486 entries. UUID keys have hyphens. Every `type_idx` equals the type-table position. Difference count: 0.
+- **Observed.** A shared name map (`uuid_to_class.json`). 3,486 entries. UUID keys have hyphens. Every `type_idx` equals the type-table position. Difference count: 0.
 - **Observed.** Packet text `local-data/packet-catalog/packets/<idx>.json`. The purpose text is the `what` field. The file has no key named `purpose`.
 - **Observed.** HTTP archives under `local-data/open world captures`. Compare note: `docs/re/2026-09-02-login-json-shapes.md`.
-- **Observed.** First-light sequence text: `local-data/first-light-main/docs/post-v3-sequence.md` and `post-v3-flow.md`. Codec size claims: files under `local-data/first-light-main/server/javelin/`. Facts only.
+- **Observed.** Sequence text and codec size claims: files of an older outside archive. Facts only.
 - **Observed.** Carrier rules: `docs/re/2026-09-02-carrier-captures.md`. LZ4 blocks were unpacked before the frame decode. Envelope flag `0x04` did not occur.
 
 **Observed.** These parses count 7,211,869 datagrams, the same total as the committed carrier note (`content-tool capture-check`). An earlier draft of that note said 7,179,741; that number came from a first pass that stopped at two decode failures.
@@ -49,7 +49,7 @@ A window starts at each server `RegistrationResponseMsg` (type 3). The next 200 
 | 164 | `ClientActorRoutingAuthorizationTrait::ClientAddEntryMsg` | 16 |
 | 1617 | `Javelin::ClientViewListenerTrait::ReceivePlayerSpawnPointMsg` | 0 |
 
-**Inferred.** Several first-light sizes match the envelope length. The envelope is 1 flag byte, 1 presence byte, the type prefix, and the body. Types 446 and 1034 use a 2-byte type prefix, so body 72 has envelope 76.
+**Inferred.** Several sizes of the outside archive match the envelope length. The envelope is 1 flag byte, 1 presence byte, the type prefix, and the body. Types 446 and 1034 use a 2-byte type prefix, so body 72 has envelope 76.
 
 **Observed.** Later server `PingMsg` gaps are about 1 s (4,665 gaps in 1,000 ms to 1,099 ms). Server `TimeSynchMsg` gaps are about 3 s (1,596 gaps in 3,000 ms to 3,099 ms).
 
@@ -57,7 +57,7 @@ A window starts at each server `RegistrationResponseMsg` (type 3). The next 200 
 
 The step text is from `post-v3-sequence.md`. Wire bytes are mapped with our prefix code. Class names are from the UUID join, except type 3051.
 
-| Step | First-light label | Our type | Class | Verdict |
+| Step | Label of the outside archive | Our type | Class | Verdict |
 |---|---|---|---|---|
 | 1 | VERSION `0x03`, 89 bytes | 3 | `REPClient::RegistrationResponseMsg` | Corrected. Body 85. Envelope 88. |
 | 2 | HEARTBEAT `0x9d`, 13 bytes, +50 ms | 349 | `REPClient::PingMsg` | Corrected. Body 8. Envelope 12. First delay median 59 ms. Later period about 1 s. |
@@ -92,7 +92,7 @@ The step text is from `post-v3-sequence.md`. Wire bytes are mapped with our pref
 | 200 | 222,931 |
 | 210 | 233,564 |
 
-The 210-part count matches the first-light segment count for the large form. The body is 233,564 bytes. One capture has this large form. It is inside the first 200 messages on 1 of 43 windows.
+The 210-part count matches the segment count of the outside archive for the large form. The body is 233,564 bytes. One capture has this large form. It is inside the first 200 messages on 1 of 43 windows.
 
 **Observed.** Type 4140 after registration. 152 messages. 100 messages are 1 part (body 181 to 483). 27 messages are 2 parts (body 186, 1,585, or 1,825). 25 messages are 3 parts (body 2,275, 2,426, or 2,433).
 
@@ -113,7 +113,7 @@ The 210-part count matches the first-light segment count for the large form. The
 
 **Unknown.** Whether a counter byte matches inside the phasing pair, and whether the contract pair shares 16 body bytes. Those checks read body bytes. Body bytes are not reported.
 
-**Unknown.** The trail byte that first-light uses to split the two `0xae` steps. That byte is a body byte. It was not read. No server body of length 22 uses that prefix.
+**Unknown.** The trail byte that the outside archive uses to split the two `0xae` steps. That byte is a body byte. It was not read. No server body of length 22 uses that prefix.
 
 ### Messages they do not mention
 

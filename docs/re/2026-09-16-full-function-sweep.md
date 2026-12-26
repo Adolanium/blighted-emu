@@ -28,6 +28,8 @@ This note tells a later reader where the finished sweep output is. It does not c
 
 ## Old progress text
 
+**Later finding.** `LEDGER.md` and `unknowns.md` of the sweep are not kept. `HANDOVER.md` and `names.tsv` hold the state now.
+
 **Observed.** `local-data/re-sweep/LEDGER.md` still shows an early checkpoint: `next_index` 5500 of 354594 at `2026-09-16T01:15:25Z`. The end section of that file says the values 5500 and 10500 are old progress points.
 
 **Observed.** `local-data/re-sweep/HANDOVER.md` now states the finished checkpoint: `next_index` 354594 of 354594, done at `2026-09-16T04:09:46Z`.

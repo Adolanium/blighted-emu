@@ -703,7 +703,7 @@ The live page (`/live`) shows the running servers. It has tiles for the sims, pl
 
 In Git Bash on Windows the script starts one gateway worker, not 12 (more need `SO_REUSEPORT`).
 
-Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs it with snapshots off, to compare tick times. `LIVE_STACK_TICK_THREADS` sets the `tick_threads` of each sim (default 4; 0 is every core). The exit test is in `docs/re/2026-09-06-admin-live-panel.md`.
+Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs it with snapshots off, to compare tick times. `LIVE_STACK_TICK_THREADS` sets the `tick_threads` of each sim (default 4; 0 is every core).
 
 ### Studio
 

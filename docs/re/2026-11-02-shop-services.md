@@ -140,8 +140,8 @@ From the retail captures under `local-data/captures` (folders `catalog` and `ent
   header names of a live run.
 - **Inferred.** `currencyCode` `USD` and `countryCode` `US`: retail answers in the player's own
   currency and country, and this server has one region.
-- **Inferred.** The last entitlement page leaves out `paginationToken`; no retail last page was
-  captured.
+- **Observed.** (corrected 2026-12-26) The last entitlement page of retail has `"paginationToken": null`: seven
+  pages with a token, then the last one (`unlock_store_content`, and a recording of the mount store).
 - The purchase service (`transaction-service`) points at `game.<domain>` too, so a purchase never
   reaches Amazon. This server has no purchase route; it answers `404` (the game buys through 898,
   section 2.1).

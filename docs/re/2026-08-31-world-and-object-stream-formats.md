@@ -225,6 +225,7 @@ Top level: `{"Capitals": [...]}`. Fields per entry (count of entries that have i
 
 - Field names come from CRC matches against candidate words. "Unknown" names did not match any candidate.
 - Crc32 IDs are crc32 of the lower-case datasheet ID. In `r_+04_+04`: `vitalsId` matches a datasheet string in 5,477 of 5,477 records, `npcId` 65 of 66, `gatherableId` 7,143 of 7,191, `loreId` 30 of 30. (Observed)
+- The whole open world, build 22469132 (Observed, `content-tool`, from an old report, not measured again): a `vitalsId` is in one of three tables, `VitalsData`, `VitalsBaseData` or `VitalsLevelVariantData`. 66 of 115,937 spawns (8 ids) are in none of them; with `VitalsData` alone 115,882 do not match. 14 of 1,626 npc ids, 1,039 of 148,069 gatherable ids and 0 of 1,235 lore ids do not match. 389 vitals spawns have `vitalsLevel` 0; the level rows run from 1 to 80. **Unknown:** what level 0 means there.
 - Example (`r_+04_+04`, first vitals record): `vitalsId` at 0x5c52 = `ae65fdc7`, `vitalsLevel` at 0x5c9d = 46, `worldPosition` at 0x5cb8 = (8537.24, 8199.65, 584.83), `isEncounter` false.
 
 ### 5.6 `region.slicedata` and `.slice.meta` (Observed)

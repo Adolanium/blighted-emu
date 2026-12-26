@@ -88,6 +88,8 @@ The Omni GetOrCreateToken call sits in the AGS session layer (session.cpp, above
 
 ## 5. `ValidateCharacter` (JSON note unknown 3)
 
+**Later finding.** `2026-09-02-login-unknowns.md`, section 6, corrects this section.
+
 **Observed.** Request side (`FUN_146419ef0` at `0x146419ef0`): path selector identical to the other routes (`/game/worlds/%s/characters/validator`, `.../jwt`, `.../jwt/omni`), world id as the `%s` argument (passed to `FUN_1463e68a0`), body `{ "ValidateCharacterBody": { "Name": "..." } }` (JSON note section 5.4).
 
 **Observed.** Response side: the shared deserializer `FUN_1463e68a0` parses no model on success. It is the same function the DeactivateCharacter builder `FUN_1464148e0` (`0x1464148e0`, path `/game/characters/%s`) uses. Its success branch copies only outcome bookkeeping (`CommandData`-tagged record, `FUN_1461b3240`), no JSON fields. **Inferred:** validity is decided by the HTTP outcome alone: HTTP success means the name is valid; a non-200 or transport failure means invalid, with no body key consulted. This also resolves why no `ValidateCharacterResponseBody` string exists (JSON note negative searches).
@@ -111,6 +113,8 @@ The Omni GetOrCreateToken call sits in the AGS session layer (session.cpp, above
 **Inferred:** format `2` (used for `Expiration` and the model date strings per JSON note sections 3 and 5.1.1) accepts RFC 822 text (for example `Wed, 21 Oct 2015 07:28:00 GMT`) or ISO 8601 text, with ISO 8601 read as UTC. **Unknown:** whether the ISO 8601 scanner accepts a trailing `Z`, a numeric UTC offset, or fractional seconds; the scanner was not walked field by field.
 
 ## 7. Character select screen
+
+**Later finding.** `2026-09-02-login-unknowns.md` corrects this section where the two differ.
 
 **Observed.** Data path. The GetLoginInfo reply is deserialized by `FUN_1463e5e30` through `FUN_1474e01e0` (envelope `LoginInfoList`) and `FUN_1474e42e0` (body). The world-selection handler `FUN_14641b020` (`0x14641b020`) then:
 

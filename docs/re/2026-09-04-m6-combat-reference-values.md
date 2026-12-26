@@ -60,6 +60,8 @@ There is no mob-max-health row. `maxHealth` is on the wire for 17,270 slot-0 bod
 
 **Unknown.** Which gap is one mob's death respawn. The offline search is finished. Remove types 566, 1517, and 1791 occur 0 times. No vitals or death-recap field joins a creature id to the replication key. The missing fact is a death event on that same key. The readers and the ledgers do not contain it.
 
+**Corrected 2026-12-26.** A dead mob comes back by its refresh zone (`sharedassets/ai/default.refreshzoneconfigs`). A mob outside the zones comes back after its spawner's time. See the corrected line of `2026-09-04-m6-spawners.md`.
+
 ## 5. Time from a player death to respawn
 
 **Observed.** Type 1938 appears in the death session (2 bodies) and the catacombs (3 bodies). The death note checks that those five bodies end on the last byte. Type 3950 was not in those sessions. All 280 type 4299 bodies in the 695 ledgers end on the last byte. Failures: 0. The death note has the reader.
@@ -74,4 +76,3 @@ There is no mob-max-health row. `maxHealth` is on the wire for 17,270 slot-0 bod
 - `docs/re/2026-09-04-m6-damage-events.md`
 - `docs/re/2026-09-04-m6-death-and-respawn.md`
 - `docs/re/2026-09-04-m6-spawners.md`
-- `docs/re/2026-09-04-m6-attack-input.md`

@@ -30,7 +30,7 @@ One member:
 
 **Observed.** The type id is one prefix-coded integer. Value `0` means the next 16 bytes are raw. Any other value is an index into a table of 16-byte ids. The stride is 16. No extra uuid follows a non-zero index.
 
-**Corrected.** Source: Aeternum-World `docs/Network/packet_system.md`. That note uses LEB128 for these integers. This binary uses the same prefix code as the outer header. That code is not LEB128.
+**Corrected.** Source: an outside note on the packet layers. That note uses LEB128 for these integers. This binary uses the same prefix code as the outer header. That code is not LEB128.
 
 **Inferred.** The capture walk treated a non-zero type id as a `typeindex.json` slot. The joined class names match the catalog. Type 13 bodies then decode. The 16-byte table entries are those class ids.
 
@@ -71,7 +71,7 @@ Common single-member sizes for type 11 are 5 (251,006) and 9 (109,905).
 
 **Observed.** Type index 13. Unmarshal is `FUN_145ce5f90` (`0x145ce5f90`). The bundle path calls virtual `+0x90` only. That function is `FUN_1417b4110` (`0x1417b4110`). The full unmarshal also has a second bitmap and one `0`/`1` flag per field. The bundle path does not read those.
 
-**Corrected.** Source: Aeternum-World. Its dataset address `0x1417B417C` sits inside `FUN_1417b4110`. The entry is `0x1417b4110`.
+**Corrected.** Source: an outside note. Its dataset address `0x1417B417C` sits inside `FUN_1417b4110`. The entry is `0x1417b4110`.
 
 The class registers three children in slot 0: `position`, `rotation`, `scale`.
 
@@ -94,11 +94,13 @@ The class registers three children in slot 0: `position`, `rotation`, `scale`.
 | 5 | z is 1, and only when bit 2 is clear. No `u16`. | Read one `u16`. |
 | 6 | `w` is negated. No bytes. | `w` stays non-negative. |
 
-**Unknown.** Mask bit 7. The table has no read for it. The bit was clear on all 1,538 reached members.
+**Unknown.** Mask bit 7. The table has no read for it. The bit was clear on all 1,538 reached members, and later on all 11,261 members of 695 ledgers.
+
+**Observed.** (added 2026-12-26; from an old report, not measured again) No mask holds both the "0" bit and the "1" bit of one component (bits 0 and 3, 1 and 4, 2 and 5). With that rule the 11,261 members encode back to the same bytes.
 
 **Observed.** Scale reader `FUN_14087b0b0` (`0x14087b0b0`). Each value is one binary16 (`u16` big-endian). Tag `0` stores four `f32` values of `1` and reads no value. Tag `1` reads one binary16 and copies it to four slots. Any other tag reads three binary16 values.
 
-**Corrected.** Source: Aeternum-World. That note requires tag `2` for three values. This reader uses three values for every tag other than `0` and `1`.
+**Corrected.** Source: an outside note. That note requires tag `2` for three values. This reader uses three values for every tag other than `0` and `1`.
 
 **Observed.** The walk reached 1,538 type 13 members. Leftover-zero count: 1,538. Fail count: 0. Of those, 1,527 have a position, 1,454 have a rotation, and 119 have a scale. Scale tag 1 occurs 62 times. Another tag occurs 57 times. Tag 0 occurs 0 times.
 
@@ -198,10 +200,10 @@ Each record starts with 3 raw mask bytes and one `u16` big-endian. Later fields 
 - `docs/re/2026-09-04-bootstrap-message-bodies.md`
 - `docs/re/2026-09-02-carrier-captures.md`
 - `docs/re/2026-09-02-post-registration-sequence.md`
-- `local-data/Aeternum-World-main/docs/Network/packet_system.md`
-- `local-data/Aeternum-World-main/Catalog/uuid_to_class.json`
+- an outside note on the packet layers
+- a shared name map (`uuid_to_class.json`)
 - `<game-dir>/typeindex.json`
-- `local-data/first-light-main/server/javelin/chunked_stream_08.py` and `action_history_635.py` for size claims only
+- two codec files of an older outside archive, for size claims only
 - `local-data/packet-catalog/packets/<type>.json` for the class purpose text
 - Ledgers under `local-data/captures/**/ledger.bin`
 - Ghidra program `NewWorld.exe` in `<re-scratch>/ghidra`, read-only
