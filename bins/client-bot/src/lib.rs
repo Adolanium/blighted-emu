@@ -72,6 +72,7 @@ pub mod tour;
 pub mod travel;
 pub mod turret_slices;
 pub mod verdict;
+pub mod wall_cannon;
 pub mod war;
 pub mod wardrobe;
 pub mod ways;

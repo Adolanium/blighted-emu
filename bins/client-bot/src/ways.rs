@@ -32,7 +32,7 @@ use crate::rng::Rng;
 use crate::run_map::{Layout, RunMap};
 
 /// The file name of the way map in a level's folder.
-const WAY_MAP_FILE: &str = "way-map.bin";
+pub const WAY_MAP_FILE: &str = "way-map.bin";
 /// The cost of a metre off the roads, in metres of road (Inferred: a player on foot follows a
 /// road that is not much longer).
 const OFF_ROAD_COST: f32 = 1.6;
@@ -746,6 +746,8 @@ pub struct Way {
     at: (usize, u64),
     /// The places where the bot came no farther on its ways to this goal.
     closed: Vec<[f32; 2]>,
+    /// The places closed from the start on the ways to the next goal.
+    carried: Vec<[f32; 2]>,
     /// When the bot used the door or tried the climb ahead last, ms.
     used_ms: Option<u64>,
     /// When the bot stepped up last, ms.
@@ -776,6 +778,7 @@ impl Way {
             points: Vec::new(),
             at: (0, 0),
             closed: Vec::new(),
+            carried: Vec::new(),
             used_ms: None,
             stepped_ms: None,
             hopped_ms: None,
@@ -792,6 +795,21 @@ impl Way {
     /// wrong.
     pub fn leads(&self) -> impl Iterator<Item = &str> {
         self.leads.iter().map(String::as_str)
+    }
+
+    /// The places where the bot came no farther on its ways to this goal, east and north, m.
+    pub fn closed(&self) -> &[[f32; 2]] {
+        if self.goal.is_some() {
+            &self.closed
+        } else {
+            &self.carried
+        }
+    }
+
+    /// Looks for a new way at the next step, around the places `closed` alone.
+    pub fn start_over(&mut self, closed: Vec<[f32; 2]>) {
+        self.goal = None;
+        self.carried = closed;
     }
 
     /// Checks the walk of the bot with its feet at `feet` in `level` at `now_ms` against the map,
@@ -897,7 +915,7 @@ impl Way {
         }
         if new_goal {
             level.clone_into(&mut self.ground.level);
-            self.closed.clear();
+            self.closed = std::mem::take(&mut self.carried);
             self.ask(feet, goal);
         }
         if let Some(search) = &self.search {

@@ -1965,7 +1965,13 @@ impl Brain {
         quester.open_gate(body.world(), moment.here, moment.now_ms, mode, &ahead)
     }
 
-    /// Carries out what the quests ask (`next`), after the gate that bars the way to it; a
+    /// The step that opens the wall the bot's way stopped at; `None` when it stopped at none.
+    fn open_wall(&mut self, body: &Body, moment: &Moment<'_>) -> Option<QuestNext> {
+        let (quester, way) = (self.quester.as_mut()?, self.way.as_mut()?);
+        quester.open_wall(body.world(), moment.here, moment.now_ms, way)
+    }
+
+    /// Carries out what the quests ask (`next`), after the gate or the wall that bars the way to it; a
     /// quest's fight is a step of `hunt` near the task's place.
     fn quest_move(
         &mut self,
@@ -1999,6 +2005,7 @@ impl Brain {
             next,
             QuestNext::Walk { .. } | QuestNext::Race { .. } | QuestNext::Stand
         ) || matches!(next, QuestNext::Fight { at } if distance(here, at) > KILL_AREA_M);
+                .or_else(|| self.open_wall(body, moment))
         if body.world().mounted() && !on_the_way {
             stop(body);
             return self.play(DISMOUNT, &Choices::default(), body, moment);

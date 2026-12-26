@@ -598,7 +598,7 @@ impl Errands {
     }
 
     /// Keeps the object at `place` out of the choice for [`OBJECT_AGAIN_MS`].
-    fn leave_alone(&mut self, place: [f32; 2], now_ms: u64) {
+    pub fn leave_alone(&mut self, place: [f32; 2], now_ms: u64) {
         self.used
             .insert(place.map(f32::to_bits), now_ms + OBJECT_AGAIN_MS);
     }

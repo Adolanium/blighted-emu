@@ -52,8 +52,9 @@ use crate::outpost;
 use crate::pick::{ARTIFACT_KIND, Pick, hunting_place};
 use crate::sends::{Choices, Fill};
 use crate::tour::Tour;
+use crate::wall_cannon::WallCannon;
 use crate::war;
-use crate::ways::Goal;
+use crate::ways::{Goal, Way};
 use crate::world::World;
 
 /// The recipe of a talk with a quest giver: the accept, the hand-in or neither.
@@ -303,6 +304,7 @@ pub struct Quester {
     fisher: Fisher,
     musician: Musician,
     /// The tour of the systems no quest needs, when the bot does one.
+    wall_cannon: WallCannon,
     tour: Option<Tour>,
     /// Whether the bot played the key lesson of the tutorial.
     lesson_done: bool,
@@ -339,6 +341,7 @@ impl Quester {
             musician: Musician::default(),
             tour: None,
             lesson_done: false,
+            wall_cannon: WallCannon::default(),
             lines: Vec::new(),
             last: None,
             stand: None,
@@ -501,6 +504,29 @@ impl Quester {
     pub const fn gates(&self) -> &GateKeeper {
         &self.gates
     }
+    /// The step that opens the wall the bot's `way` stopped at ([`WallCannon`]); `None` when it
+    /// stopped at none.
+    pub fn open_wall(
+        &mut self,
+        world: &World,
+        here: [f32; 2],
+        now_ms: u64,
+        way: &mut Way,
+    ) -> Option<QuestNext> {
+        if !self.follow_level(world) {
+            return None;
+        }
+        let guide = Arc::clone(&self.guide);
+        let scene = Scene {
+            world,
+            here,
+            now_ms,
+            near: &[],
+        };
+        self.wall_cannon
+            .step(&guide, &mut self.errands, &scene, way)
+    }
+
 
     /// The bot is in no game mode: the next one's gates start over.
     pub fn leave_gates(&mut self) {
