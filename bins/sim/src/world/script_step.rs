@@ -401,7 +401,7 @@ impl RoundTrip {
 
     /// The client's own number, or the edge of the range that is nearest to it. The range goes
     /// from [`UNDER_MEASURED`] under the least measure to [`OVER_MEASURED`] over the most.
-    fn held(&self) -> Duration {
+    pub(super) fn held(&self) -> Duration {
         let (least, most) = (self.measured.iter().min(), self.measured.iter().max());
         let (Some(least), Some(most)) = (least, most) else {
             return self.said.min(USUAL_ROUND_TRIP);

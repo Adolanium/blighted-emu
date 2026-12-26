@@ -3466,8 +3466,16 @@ impl SimWorld {
         let mob_seconds = mobs_started.elapsed().as_secs_f64();
         let gameplay_started = Instant::now();
         let mut groups = PartClock::new();
-        let places: Vec<(u64, Position)> =
-            self.mob_states().map(|(mob, at, _)| (mob, at)).collect();
+        let places: Vec<mob_trail::MobPlace> = self
+            .mob_states()
+            .map(|(mob, at, state)| mob_trail::MobPlace {
+                mob,
+                at,
+                yaw: self.mobs.facing(mob),
+                fighting: self.mobs.fighting(mob).unwrap_or(false),
+                alive: state.health > 0,
+            })
+            .collect();
         self.mob_trails.record(now_ms, places.into_iter());
         groups.play(PlayGroup::Trails);
         let mut player_attacks = self.player_swings_due(now_ms);

@@ -16,6 +16,7 @@ use nw_content::combat::CombatData;
 use nw_messages::InputRecord;
 use nw_messages::client_input::{ClientInputMsg, InteractionRequest};
 use nw_sim_core::among::AmongCharacters;
+use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::{CharacterBody, GroundCheck, LevelGround};
 use nw_world::collision_index::CollisionIndex;
@@ -45,6 +46,8 @@ const ONE_THREAD: usize = 1;
 /// longest reach of a homing is 20 m, the fastest goes 30 m/s, and the loop runs at most two
 /// records of an input at once, 0.1 s).
 pub(super) const FOES_MEET_M: f32 = 28.0;
+/// How near the side of a mob's body is to the player for the debug line of its place, m.
+const LOGGED_BODY_GAP_M: f32 = 1.0;
 
 /// The result of a move and the place checked.
 type Moved = (Result<GroundCheck, MoveError>, Position);
@@ -344,7 +347,9 @@ impl SimWorld {
         let before: Vec<BeforeMove> = moves
             .iter()
             .enumerate()
-            .filter_map(|(turn, (connection, records))| self.before_move(turn, connection, records))
+            .filter_map(|(turn, (connection, records))| {
+                self.before_move(turn, connection, records, now_ms)
+            })
             .collect();
         input_part(InputPart::Bodies, bodies_started);
         let after = self.run_moves(before, now_ms);
@@ -363,16 +368,36 @@ impl SimWorld {
         turn: usize,
         connection: &ConnectionRef,
         records: &'a [InputRecord],
+        now_ms: u64,
     ) -> Option<BeforeMove<'a>> {
         let entity = *self.by_connection.get(connection)?;
         let server_at = self.world.get::<Body>(entity)?.motion.position();
+        let round_trip = self.world.get::<Player>(entity)?.script.round_trip.held();
         // The other players it fights stop no body.
-        let characters = self
-            .character_bodies_near(server_at)
-            .into_iter()
-            .filter(|(mob, _)| !self.passes_bodies(*mob))
-            .map(|(_, body)| body)
-            .collect();
+        let characters = self.character_bodies_near(server_at, now_ms, round_trip);
+        // A pull beside a mob is read against these bodies (live 2026-12-26: the newest place of a
+        // mob in the log was up to 1.5 s old).
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let close: Vec<&CharacterBody> = characters
+                .iter()
+                .filter(|body| {
+                    (body.x - server_at.x).hypot(body.y - server_at.y) - body.radius_m
+                        < LOGGED_BODY_GAP_M
+                })
+                .collect();
+            if !close.is_empty() {
+                tracing::debug!(
+                    connection = connection.connection,
+                    counter = records.first().map(|record| record.u16_after_mask),
+                    ?round_trip,
+                    ?close,
+                    "mob bodies as the client shows them"
+                );
+            }
+        }
+        for record in records {
+            self.note_attack_target(entity, record);
+        }
         Some(BeforeMove {
             turn,
             entity,
@@ -386,6 +411,54 @@ impl SimWorld {
             // The key whose input holds the block or aim pace ([`RightClick::of`]).
             right_click: RightClick::of(self.hand_stance(entity)),
         })
+    }
+
+    /// Notes where the place that the attack of the player `entity` goes to in `record` lies
+    /// ([`Self::nearest_body`]). It refuses nothing: the place is an aim, and the server moves the
+    /// body.
+    fn note_attack_target(&mut self, entity: Entity, record: &InputRecord) {
+        let Some(target) = record.homing_target().filter(|target| !target.along_keys) else {
+            return;
+        };
+        let at = Position {
+            x: target.at.x,
+            y: target.at.y,
+            z: target.at.z(),
+        };
+        let nearest = self.nearest_body(entity, at);
+        let counter = record.u16_after_mask;
+        if nearest.is_some_and(|(_, on_body)| on_body) {
+            tracing::debug!(?entity, counter, ?at, ?nearest, "attack target on a body");
+        } else {
+            tracing::info!(?entity, counter, ?at, ?nearest, "attack target on no body");
+        }
+    }
+
+    /// How far `at` is on the map from the middle of the nearest body but the one of the player
+    /// `own`, m, and whether it lies in that body: of a mob in its places of the last moments
+    /// ([`super::mob_trail::MobTrails::recent`]), since a client sees it late, or of a player.
+    fn nearest_body(&mut self, own: Entity, at: Position) -> Option<(f32, bool)> {
+        let mut nearest: Option<(f32, bool)> = None;
+        let mut meet = |middle_m: f32, radius_m: f32| {
+            if nearest.is_none_or(|(least_m, _)| middle_m < least_m) {
+                nearest = Some((middle_m, middle_m <= radius_m));
+            }
+        };
+        for (mob, place, _) in self.mobs.awake_near(at) {
+            let yaw = self.mobs.facing(mob);
+            let capsule = self.mobs.capsule_facing(mob, yaw);
+            for stood in self.mob_trails.recent(mob).chain([place]) {
+                let body = capsule.body_at(self.mobs.centre_facing(mob, stood, yaw));
+                meet(body.middle_distance_m(at.x, at.y), body.radius_m);
+            }
+        }
+        for other in self.by_connection.values().filter(|other| **other != own) {
+            if let Some(body) = self.world.get::<Body>(*other) {
+                let middle_m = body.motion.position().horizontal_distance(at);
+                meet(middle_m, PLAYER_RADIUS_M);
+            }
+        }
+        nearest
     }
 
     /// Runs the moves `before` on their players, on the tick threads side by side when there is
@@ -877,6 +950,32 @@ mod tests {
             assert!(result.is_ok());
             assert_eq!(to, place(&world, number), "player {number}");
         }
+    }
+
+    /// The place an attack goes to is on the body of a player there, and on none beside it; the
+    /// own body does not count.
+    #[test]
+    fn an_attack_target_is_checked_against_the_other_bodies() {
+        const OTHER: u64 = 3;
+        const STEP_M: f32 = 0.1;
+        let mut world = crowd(4, THREADS);
+        let own = world.by_connection[&connection(1)];
+        let at = place(&world, OTHER);
+        let aside = |off_m: f32| Position {
+            y: at.y + off_m,
+            ..at
+        };
+        assert_eq!(world.nearest_body(own, at), Some((0.0, true)));
+        for (off_m, on_body) in [
+            (PLAYER_RADIUS_M - STEP_M, true),
+            (PLAYER_RADIUS_M + STEP_M, false),
+        ] {
+            let (middle_m, on) = world.nearest_body(own, aside(off_m)).expect("a body");
+            assert!((middle_m - off_m).abs() < 1e-3, "{middle_m}");
+            assert_eq!(on, on_body, "{off_m} m");
+        }
+        let own_at = place(&world, 1);
+        assert!(!world.nearest_body(own, own_at).expect("a body").1);
     }
 
     /// A world with a player of each faction of `crowd` at its x, each with the PvP flag, and

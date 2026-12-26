@@ -3302,10 +3302,10 @@ impl Mobs {
         })
     }
 
-    /// The living mobs of [`Self::awake_states`] near `at`, by entity number with their place,
-    /// in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
+    /// The mobs of [`Self::awake_states`] near `at`, by entity number with their place and whether
+    /// they live, in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
     /// It reads the place grid, not every awake mob.
-    pub fn living_awake_near(&mut self, at: Position) -> Vec<(u64, Position)> {
+    pub fn awake_near(&mut self, at: Position) -> Vec<(u64, Position, bool)> {
         let awake = &self.awake;
         let mut near: Vec<u32> = self
             .live
@@ -3318,7 +3318,7 @@ impl Mobs {
             .filter_map(|index| {
                 let mob = self.live.get(&index).filter(|mob| !mob.buried)?;
                 self.spawn_of(index)?;
-                (mob.health.current() > 0).then_some((mob_entity(index), mob.position))
+                Some((mob_entity(index), mob.position, mob.health.current() > 0))
             })
             .collect()
     }
@@ -3860,30 +3860,24 @@ mod tests {
         assert_eq!(at(&mobs, 0).z, HEIGHT);
     }
 
-    /// The living awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
+    /// The awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
     /// [`Mobs::awake_states`] (the search before the place grid).
-    fn living_awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position)> {
+    fn awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position, bool)> {
         mobs.awake_states()
-            .filter(|(_, place, state)| {
-                state.health > 0 && place.horizontal_distance(at) <= NEAR_REACH_M
-            })
-            .map(|(mob, place, _)| (mob, place))
+            .filter(|(_, place, _)| place.horizontal_distance(at) <= NEAR_REACH_M)
+            .map(|(mob, place, state)| (mob, place, state.health > 0))
             .collect()
     }
 
     /// Asserts that the place grid finds what the full scan finds near each of `points`.
     fn assert_grid_finds_what_a_scan_finds(mobs: &mut Mobs, points: &[Position], step: &str) {
         for &at in points {
-            let by_grid: Vec<(u64, Position)> = mobs
-                .living_awake_near(at)
+            let by_grid: Vec<(u64, Position, bool)> = mobs
+                .awake_near(at)
                 .into_iter()
-                .filter(|(_, place)| place.horizontal_distance(at) <= NEAR_REACH_M)
+                .filter(|(_, place, _)| place.horizontal_distance(at) <= NEAR_REACH_M)
                 .collect();
-            assert_eq!(
-                by_grid,
-                living_awake_within_by_scan(mobs, at),
-                "{step} at {at:?}"
-            );
+            assert_eq!(by_grid, awake_within_by_scan(mobs, at), "{step} at {at:?}");
         }
     }
 
@@ -3919,7 +3913,7 @@ mod tests {
         assert!(
             points
                 .iter()
-                .any(|at| !living_awake_within_by_scan(&mobs, *at).is_empty()),
+                .any(|at| !awake_within_by_scan(&mobs, *at).is_empty()),
             "the points meet mobs"
         );
         assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "awake");
