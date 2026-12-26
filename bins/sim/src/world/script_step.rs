@@ -35,6 +35,7 @@ use nw_sim_core::{CharacterInput, Posture};
 use crate::player_content::PlayerContent;
 use crate::player_scripts::PlayerScripts;
 use nw_content::combat::CombatData;
+use nw_content::player_slayer::PlayerSlayer;
 
 use super::abilities::{AbilityRecord, MoveMarkers, OWN_EFFECT_POTENCY, abilities_on};
 use super::accuracy::{AccuracyFacts, accuracy_after};
@@ -1194,6 +1195,32 @@ fn layer_went_s(before: Option<Layer>, now: Option<Layer>, frame_s: f32) -> f32 
         .map_or(frame_s, |(before, now)| now.time_s - before.time_s)
 }
 
+/// The layers that start a fragment from `before` to `now`, each with the CRC-32 of the lowercase
+/// name; `None` when each layer goes on with its run.
+fn fragments_started(
+    slayer: &PlayerSlayer,
+    before: &[Layer],
+    now: &[Layer],
+) -> Option<Vec<(u8, u32)>> {
+    let run_of = |layers: &[Layer], number: u8| {
+        let layer = layers.iter().find(|layer| layer.layer == number)?;
+        Some((layer.sequence?, layer.run))
+    };
+    let changed: Vec<&Layer> = now
+        .iter()
+        .filter(|layer| run_of(before, layer.layer) != run_of(now, layer.layer))
+        .collect();
+    (!changed.is_empty()).then(|| {
+        changed
+            .into_iter()
+            .filter_map(|layer| {
+                let fragment = slayer.fragment_name(layer.sequence?)?;
+                Some((layer.layer, lowercase_crc32(fragment)))
+            })
+            .collect()
+    })
+}
+
 /// Runs one input record of `player` on its script and moves its body by it. A script that stops
 /// leaves the body and its layers as they are for the record; a new runner takes its place at the
 /// next one ([`RUNNER_GAP_MS`]).
@@ -1254,6 +1281,8 @@ pub(super) fn run_body(
     // the attacks that home play on the body's layer
     let homing_s = layer_went_s(body_before, body, frame_s);
     let layers = event_layers(player.slayer.layers(), &run.layers, frame_s);
+    let plays_started =
+        fragments_started(data.player_slayer(), player.slayer.layers(), &run.layers);
     player
         .slayer
         .took(&run.layers, run.tags, (facts.counter, frame_s));
@@ -1351,13 +1380,14 @@ pub(super) fn run_body(
         .filter_map(|layer| slayer.fragment_name(layer.sequence?))
         .map(lowercase_crc32)
         .collect();
-    let batch = (!events.is_empty()).then_some(ScriptBatch {
+    let batch = (!events.is_empty() || plays_started.is_some()).then_some(ScriptBatch {
         entity,
         at: tracked.position,
         yaw: step.yaw,
         frame_s,
         layers,
         playing,
+        started: plays_started,
         events,
     });
     BodyRun {

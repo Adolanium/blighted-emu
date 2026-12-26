@@ -22,7 +22,7 @@ use nw_messages::mount::MountClientMsg;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
     BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, FacetHeader,
-    InputDevice, MOUNT_FACET, MemberState,
+    InputDevice, MOUNT_FACET, MemberState, ReplicatedList,
 };
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
@@ -702,6 +702,70 @@ fn a_sprint_on_a_road_is_faster() {
     );
 }
 
+/// The autorun goes like the held forward key, turns with the view and stops at its second press.
+/// Retail (`brim_runtoggle_spam`): a press of input 88 with no move key turns `ForwardNav` (14) on
+/// in the records behind it, the next press turns it off.
+#[test]
+fn the_autorun_runs_turns_and_stops() {
+    const AUTORUN_PRESS: [u32; 1] = [88];
+    const AUTORUN_ON: [u32; 1] = [14];
+    const TURN: f32 = 1.0;
+    const NEAR_M: f32 = 0.01;
+    const NEAR_RAD: f32 = 0.02;
+    let inputs = |drive: &mut Drive, inputs: &[u32], records: usize| {
+        for _ in 0..records {
+            drive.send(ClientControls::new(InputDevice::Keys).with_recorded(inputs));
+        }
+    };
+    let ran_m = |drive: &Drive, from: Position| from.horizontal_distance(drive.at());
+    let heading = |drive: &Drive, from: Position| {
+        let at = drive.at();
+        (at.y - from.y).atan2(at.x - from.x)
+    };
+    let (weapon, _) = &installed().weapons[0];
+    for draws in [false, true] {
+        let start = || {
+            let mut drive = Drive::new(&[weapon], false);
+            drive.hold(&[], REST);
+            if draws {
+                drive.tap(ClientKey::Weapon1, REST);
+            }
+            inputs(&mut drive, &AUTORUN_PRESS, 1);
+            let from = drive.at();
+            (drive, from)
+        };
+        let (mut held, from) = start();
+        held.hold(&[ClientKey::Forward], REST);
+        let held_m = ran_m(&held, from);
+        let (mut drive, from) = start();
+        inputs(&mut drive, &AUTORUN_ON, REST);
+        let autorun_m = ran_m(&drive, from);
+        assert!(
+            autorun_m > 1.0 && (autorun_m - held_m).abs() < NEAR_M,
+            "drawn {draws}: the autorun went {autorun_m} m, the key {held_m} m"
+        );
+        let before = heading(&drive, from);
+        // away from the edge of the test world
+        drive.view.yaw -= TURN;
+        inputs(&mut drive, &AUTORUN_ON, REST);
+        let from = drive.at();
+        inputs(&mut drive, &AUTORUN_ON, TAP);
+        let turned = (before - heading(&drive, from)).rem_euclid(std::f32::consts::TAU);
+        assert!((turned - TURN).abs() < NEAR_RAD, "drawn {draws}: {turned}");
+        inputs(&mut drive, &AUTORUN_PRESS, 1);
+        drive.hold(&[], REST);
+        let from = drive.at();
+        drive.hold(&[], REST);
+        let after_m = ran_m(&drive, from);
+        assert!(
+            after_m < NEAR_M,
+            "drawn {draws}: {after_m} m after the stop"
+        );
+        drive.ends("autorun");
+        assert_no_error(&drive.errors);
+    }
+}
+
 /// With the sprint delay on, a walk with a drawn weapon is slow: the client clears `IfCanSprint`
 /// for each `NoSprint` effect (`FUN_142a2e1a0`) and its walk (`FUN_1423fd8e0`) then goes at 3.25
 /// m/s (live client trace 2026-12-23, bow records 1199 to 1202, forward and left), else at 4.0
@@ -938,6 +1002,109 @@ fn an_own_group_goes_in_component_order() {
         );
         assert_no_error(&drive.errors);
     }
+}
+
+/// A weapon with the active point `id` on its tree, and that point.
+fn weapon_with(id: &str) -> (&'static str, &'static PointRule) {
+    installed()
+        .weapons
+        .iter()
+        .find_map(|(item, _)| {
+            let point = ability_points(item)
+                .into_iter()
+                .find(|point| point.id.eq_ignore_ascii_case(id))?;
+            Some((item.as_str(), point))
+        })
+        .expect("a weapon with the ability")
+}
+
+/// The point `id` of any tree.
+fn point(id: &str) -> &'static PointRule {
+    installed()
+        .content
+        .progression
+        .points
+        .points()
+        .find(|point| point.id.eq_ignore_ascii_case(id))
+        .expect("a point")
+}
+
+/// Whether `member` is an action list, and if it is, whether it has the ability `ability`.
+fn lists(member: &BundleMember, ability: u32) -> Option<bool> {
+    match &member.state {
+        MemberState::Abilities(state) => state
+            .action_abilities
+            .as_ref()
+            .and_then(ReplicatedList::full)
+            .map(|list| list.elements.contains(&ability)),
+        _ => None,
+    }
+}
+
+/// The passive of the orb is under way from the start of the orb's play to the next attack
+/// without it: retail lists it at that start in 35 of 35 casts, and takes it off with the first
+/// shot of another play.
+#[test]
+fn the_orb_lists_its_passive_until_the_next_shot() {
+    let (staff, orb) = weapon_with("Ability_Lifestaff_OrbofProtection");
+    let shares = point("Upgrade_Lifestaff_OrbofProtection_ShareBuffs");
+    let mut drive = Drive::new(&[staff], true);
+    drive.learns(&[orb, shares]);
+    drive.tap(ClientKey::Weapon1, REST);
+    let listed = |drive: &mut Drive, key| {
+        drive.own_groups.clear();
+        drive.tap(key, REST);
+        let groups = std::mem::take(&mut drive.own_groups);
+        groups
+            .iter()
+            .flatten()
+            .find_map(|member| lists(member, shares.crc))
+    };
+    assert_eq!(listed(&mut drive, ClientKey::Ability1), Some(true));
+    assert_eq!(listed(&mut drive, ClientKey::Attack), Some(false));
+    assert_no_error(&drive.errors);
+}
+
+/// The attack of an ability takes the passives whose cooldown is over off the action list, in the
+/// group of its own cooldown. In retail the first group of a flail cooldown has the list at each
+/// of 50 starts that change it and at none of 18 that do not.
+#[test]
+fn a_flail_blast_sends_its_cooldown_with_the_changed_list() {
+    let (flail, blast) = weapon_with("Ability_Flail_Blast");
+    let cooled = point("Passive_Flail_Eldritch_Passive4");
+    let cooldown_groups = |drive: &mut Drive| -> Vec<Option<bool>> {
+        drive.own_groups.clear();
+        drive.tap(ClientKey::Ability1, REST);
+        drive
+            .own_groups
+            .iter()
+            .filter(|group| {
+                group
+                    .iter()
+                    .any(|member| member.component == COOLDOWNS_COMPONENT)
+            })
+            .map(|group| group.iter().find_map(|member| lists(member, cooled.crc)))
+            .collect()
+    };
+    let blast_after = |fired: bool| {
+        let mut drive = Drive::new(&[flail], true);
+        drive.learns(&[blast, cooled]);
+        drive.tap(ClientKey::Weapon1, REST);
+        if fired {
+            let content = Arc::clone(&drive.world.content);
+            let ability = content
+                .passive_abilities
+                .get(&cooled.id)
+                .expect("the passive");
+            drive.player_mut().action_list.fired(ability, 0);
+        }
+        drive.hold(&[], TAP);
+        let groups = cooldown_groups(&mut drive);
+        assert_no_error(&drive.errors);
+        groups.first().copied().expect("the cooldown")
+    };
+    assert_eq!(blast_after(true), Some(false));
+    assert_eq!(blast_after(false), None);
 }
 
 /// A dodge breaks out of a stagger from the second one in a row on, and only while it plays

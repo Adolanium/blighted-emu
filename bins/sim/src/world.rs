@@ -72,6 +72,7 @@ use uuid::Uuid;
 mod abilities;
 mod ability_instances;
 mod accuracy;
+mod action_list;
 mod admin;
 mod afflictions;
 mod afk;
@@ -1439,6 +1440,8 @@ struct Player {
     passives: passives::PassiveReady,
     /// Since when it plays the fragments its passive abilities wait for.
     plays: passives::PlayWindows,
+    /// Its abilities under way, for its client.
+    action_list: action_list::ActionList,
     /// The spread shots its script fired and its client asked for ([`attack::SpreadShots`]).
     spread: attack::SpreadShots,
     /// What its abilities that stand by themselves give it ([`standing`]).
@@ -6338,6 +6341,7 @@ impl SimWorld {
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
                     plays: passives::PlayWindows::default(),
+                    action_list: action_list::ActionList::default(),
                     spread: attack::SpreadShots::default(),
                     standing: standing::StandingState::default(),
                     combo: abilities::ComboPoints::default(),
@@ -7057,6 +7061,7 @@ impl Neighbourhood<'_> {
                 // whole with the first card, then after a change.
                 let player_level = self.progression.level_of(player.experience);
                 let mapped = player.masteries.take_abilities(self.progression, first);
+                let counted = player.plays.with_hit_change(mapped, first);
                 let point_members = [
                     player
                         .attributes
@@ -7066,8 +7071,8 @@ impl Neighbourhood<'_> {
                             state: MemberState::Attributes(state),
                         }),
                     player
-                        .plays
-                        .with_hit_change(mapped, first)
+                        .action_list
+                        .with_change(counted, first)
                         .map(|state| BundleMember {
                             component: ABILITY_COMPONENT,
                             state: MemberState::Abilities(state),

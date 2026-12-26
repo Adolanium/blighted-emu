@@ -49,9 +49,8 @@ use nw_content::passive_abilities::{
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::AbilityState;
 use nw_messages::items::FIRST_VERSION;
-use nw_messages::{AdjustFxScriptsMsg, ServerMessage};
+use nw_messages::{AbilityState, AdjustFxScriptsMsg, PairVersions, ServerMessage};
 use nw_sim_core::{EquipLoad, Position, mob_hit};
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY, held_abilities};
@@ -214,19 +213,47 @@ pub(super) struct PlayWindows {
     /// The counts the last start of a play ended. The script tells of the start before it tells
     /// that the play before it is done, which the rows of [`Trigger::AfterSequence`] wait for.
     ended: BTreeMap<String, HitCount>,
-    /// The counts its client has (ability, hits), and the version of that list.
-    sent: (Vec<(u32, u8)>, u64),
+    /// The counts its client has.
+    sent: SentPairs,
+}
+
+/// A list of abilities (id) with a count of each, as the player's client has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SentPairs {
+    pub(super) pairs: Vec<(u32, u8)>,
+    /// The versions of the counts and of the ids.
+    versions: [u64; 2],
+}
+
+impl SentPairs {
+    /// The versions to send `now` with, `None` when the client has it. The client has nothing
+    /// before its `first` card.
+    pub(super) fn change(&mut self, now: &[(u32, u8)], first: bool) -> Option<PairVersions> {
+        if first {
+            self.pairs.clear();
+        }
+        if self.pairs == now {
+            return None;
+        }
+        let next = |version: &mut u64| {
+            *version = (*version + 1).max(FIRST_VERSION);
+            *version
+        };
+        let ids = |pairs: &[(u32, u8)]| pairs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let [counts_version, ids_version] = &mut self.versions;
+        let versions = PairVersions {
+            counts: next(counts_version),
+            ids: (ids(&self.pairs) != ids(now)).then(|| next(ids_version)),
+        };
+        self.pairs = now.to_vec();
+        Some(versions)
+    }
 }
 
 impl PlayWindows {
-    /// The player starts or leaves the fragment `fragment` at `now_ms`, and its layers play
-    /// `playing` then, for the lists of `book`.
-    pub(super) fn changed(
-        &mut self,
-        book: &PassiveAbilities,
-        (fragment, playing): (u32, &[u32]),
-        now_ms: u64,
-    ) {
+    /// The player's layers play the fragments `playing` from `now_ms` on, for the lists of
+    /// `book`.
+    pub(super) fn play(&mut self, book: &PassiveAbilities, playing: &[u32], now_ms: u64) {
         let plays = |list: &[u32]| list.iter().any(|fragment| playing.contains(fragment));
         self.open.retain(|list, _| plays(list));
         for list in book.play_conditions().filter(|list| plays(list)) {
@@ -234,14 +261,17 @@ impl PlayWindows {
                 self.open.insert(list.to_vec(), Some(now_ms));
             }
         }
-        if !playing.contains(&fragment) {
-            return;
-        }
-        let (kept, ended) = std::mem::take(&mut self.counts)
+    }
+
+    /// The player's body starts the fragment `fragment`, which ends counts of the abilities
+    /// `held`.
+    pub(super) fn end_counts(&mut self, held: &[&PassiveAbility], fragment: u32) {
+        let (ended, kept) = std::mem::take(&mut self.counts)
             .into_iter()
             .partition(|(id, _)| {
-                book.get(id)
-                    .is_some_and(|ability| !ability.ends_count(fragment))
+                held.iter().any(|ability| {
+                    ability.id.eq_ignore_ascii_case(id) && ability.ends_count(fragment)
+                })
             });
         self.counts = kept;
         self.ended = ended;
@@ -259,22 +289,15 @@ impl PlayWindows {
         state: Option<AbilityState>,
         first: bool,
     ) -> Option<AbilityState> {
-        let (sent, version) = &mut self.sent;
-        if first {
-            sent.clear();
-        }
         let now: Vec<(u32, u8)> = self
             .counts
             .iter()
             .map(|(id, count)| (lowercase_crc32(id), count.hits))
             .collect();
-        if *sent == now {
+        let Some(versions) = self.sent.change(&now, first) else {
             return state;
-        }
-        *version = (*version + 1).max(FIRST_VERSION);
-        let state = state.unwrap_or_default().with_hits(*version, &now);
-        *sent = now;
-        Some(state)
+        };
+        Some(state.unwrap_or_default().with_hits(versions, &now))
     }
 
     /// The hits counted for each ability, by the CRC-32 of its lowercase id: the script reads
@@ -371,7 +394,7 @@ impl PassiveReady {
         self.in_fight
     }
 
-    fn ready(&self, id: &str, now_ms: u64) -> bool {
+    pub(super) fn ready(&self, id: &str, now_ms: u64) -> bool {
         self.ready_ms
             .get(&id.to_lowercase())
             .is_none_or(|ready| *ready <= now_ms)
@@ -663,6 +686,33 @@ fn standing<'a>(
         &HeldAbilities::of(book, held),
         |ability| ability.standing || ability.effects.iter().any(Effect::lasts),
         |ability, condition| ability.lasts_by(condition, toward),
+    )
+}
+
+/// As [`fired`], for the abilities of an `AfterSequence` whose other conditions hold.
+pub(super) fn after_play<'a>(
+    book: &'a PassiveAbilities,
+    held: &[HeldAbility<'_>],
+    ready: &PassiveReady,
+    event: &PassiveEvent<'_>,
+    (rules, effects): (
+        &StatusEffectRules,
+        (Option<&StatusEffects>, Option<&StatusEffects>),
+    ),
+    now_ms: u64,
+) -> Vec<Fired<'a>> {
+    let judge = Judge {
+        book,
+        event,
+        rules,
+        effects,
+        now_ms,
+    };
+    judge.picked(
+        ready,
+        &HeldAbilities::of(book, held),
+        |ability| ability.fired_by(Trigger::AfterSequence),
+        |_, condition| !matches!(condition, Condition::PlayEnded(_)),
     )
 }
 
@@ -1448,8 +1498,9 @@ impl SimWorld {
 
     /// Carries out `effect`, a [`Effect::Cleanse`] or a [`Effect::EffectTime`] of an ability of
     /// `giver`, on the effects of `on` (a mob of this sim or a player) at `now_ms`. The damage that
-    /// the effects a cleanse burns up had left lands at once.
-    fn change_effects(&mut self, (giver, on): (u64, u64), effect: &Effect, now_ms: u64) {
+    /// the effects a cleanse burns up had left lands at once. Gives back how many effects a
+    /// cleanse took from.
+    fn change_effects(&mut self, (giver, on): (u64, u64), effect: &Effect, now_ms: u64) -> usize {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
@@ -1464,6 +1515,7 @@ impl SimWorld {
                     let source = owned.then_some(giver);
                     effects.change_time(rules, (matched, source), *share, server_ms);
                 }
+                0
             }
             Effect::Cleanse {
                 matched,
@@ -1481,18 +1533,20 @@ impl SimWorld {
                     None => self.mobs.get(on).map(|mob| mob.health.max()),
                 };
                 let Some(max_health) = max_health else {
-                    return;
+                    return 0;
                 };
-                let left = self.other_effects_mut(on).map_or_else(Vec::new, |effects| {
-                    effects.cleanse(
-                        rules,
-                        (matched, giver),
-                        (*count, *stacks),
-                        (server_ms, f64::from(max_health)),
-                    )
-                });
+                let (taken_from, left) =
+                    self.other_effects_mut(on)
+                        .map_or_else(Default::default, |effects| {
+                            effects.cleanse(
+                                rules,
+                                (matched, giver),
+                                (*count, *stacks),
+                                (server_ms, f64::from(max_health)),
+                            )
+                        });
                 let Some(burst) = burst else {
-                    return;
+                    return taken_from;
                 };
                 for tick in left {
                     let tick = VitalsTick {
@@ -1505,8 +1559,9 @@ impl SimWorld {
                         None => self.mob_vitals_tick(on, tick, now_ms),
                     }
                 }
+                taken_from
             }
-            _ => {}
+            _ => 0,
         }
     }
 
@@ -1635,6 +1690,7 @@ impl SimWorld {
             let ability = fired.ability;
             let copies_f = fired.share();
             let potency = fired.potency;
+            let mut taken_off = 0;
             let hit_amount = match &ability.applied_hit {
                 AppliedHit::Row(row) => self.row_hit(entity, row),
                 AppliedHit::Hit => None,
@@ -1708,7 +1764,8 @@ impl SimWorld {
                     Effect::RemoveOwn(ids) => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                             for id in ids {
-                                player.status_effects.remove(lowercase_crc32(id));
+                                let removed = player.status_effects.remove(lowercase_crc32(id));
+                                taken_off += u32::from(removed);
                             }
                         }
                     }
@@ -1771,7 +1828,11 @@ impl SimWorld {
                             Side::Holder => number,
                             Side::Other => mob,
                         };
-                        self.change_effects((number, on), effect, now_ms);
+                        let taken = self.change_effects((number, on), effect, now_ms);
+                        if *side == Side::Holder {
+                            // A few dozen effects.
+                            taken_off += taken as u32;
+                        }
                     }
                     Effect::ReadyCooldowns(scope) => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -1854,6 +1915,7 @@ impl SimWorld {
             let ran = ability.effects.iter().any(|effect| runs(&effect));
             if let Some(mut player) = self.world.get_mut::<Player>(entity).filter(|_| ran) {
                 player.passives.fired(ability, now_ms);
+                player.action_list.fired(ability, taken_off);
                 if triggers.contains(&Trigger::PlayedLongEnough) {
                     player.plays.spend(ability);
                 }
@@ -2830,30 +2892,39 @@ pub(super) mod tests {
         }
     }
 
-    /// The client's list of the counts: whole at a change, and none for the same counts.
+    /// The client's list of the counts: whole at a change, without the ids when only a count
+    /// changed, and none for the same counts.
     #[test]
     fn a_changed_hit_count_goes_to_the_client_once() {
         const COUNTED: &str = "passive_hatchet_berserk_3lightstoheavydmg";
         let mut plays = PlayWindows::default();
         assert_eq!(plays.with_hit_change(None, true), None);
-        plays.counts.insert(
-            COUNTED.to_owned(),
-            HitCount {
-                hits: 1,
+        let ability = lowercase_crc32(COUNTED);
+        let sent = |counts, ids, hits: &[(u32, u8)]| {
+            Some(AbilityState::default().with_hits(PairVersions { counts, ids }, hits))
+        };
+        let hit = |plays: &mut PlayWindows, hits| {
+            let count = HitCount {
+                hits,
                 succeeded: false,
                 target: 2,
-            },
-        );
-        let hits = [(lowercase_crc32(COUNTED), 1)];
+            };
+            plays.counts.insert(COUNTED.to_owned(), count);
+            plays.with_hit_change(None, false)
+        };
         assert_eq!(
-            plays.with_hit_change(None, false),
-            Some(AbilityState::default().with_hits(FIRST_VERSION, &hits))
+            hit(&mut plays, 1),
+            sent(FIRST_VERSION, Some(FIRST_VERSION), &[(ability, 1)])
         );
         assert_eq!(plays.with_hit_change(None, false), None);
-        plays.forget_hits(hits[0].0);
+        assert_eq!(
+            hit(&mut plays, 2),
+            sent(FIRST_VERSION + 1, None, &[(ability, 2)])
+        );
+        plays.forget_hits(ability);
         assert_eq!(
             plays.with_hit_change(None, false),
-            Some(AbilityState::default().with_hits(FIRST_VERSION + 1, &[]))
+            sent(FIRST_VERSION + 2, Some(FIRST_VERSION + 1), &[])
         );
     }
 
