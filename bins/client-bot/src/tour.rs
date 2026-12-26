@@ -156,8 +156,8 @@ pub(crate) struct Notes {
     pub(crate) recruit: Option<String>,
     /// The worn slot of the bot's new skin.
     skinned: Option<u32>,
-    /// The stack the bot put into the storage.
-    stored: Option<[u8; RAW_ID_LEN]>,
+    /// The item whose stack the bot put into the storage.
+    stored: Option<u32>,
     /// When the last recipe started, ms.
     pub(crate) played_ms: u64,
     /// The time before which the bot plays no recipe, ms.
@@ -380,6 +380,10 @@ const ENTERED_PLACE: [f32; 2] = [7597.62, 3897.08];
 const MOST_WAY_M: f32 = 1_500.0;
 const NEAR_PLACE_M: f32 = 25.0;
 const ARRIVE_M: f32 = 1.5;
+/// How long after its last step a stop still counts as going on, ms: longer than a recipe plays
+/// (live 2026-12-26 02:22:48 UTC: the wardrobe put a helmet on again 0.3 s after the tour took it
+/// off).
+const ACTING_MS: u64 = 5_000;
 /// The recipe that walks on straight.
 const WALK_RECIPE: &str = "walk_forward";
 /// The pool of the retail swim capture (`Swimming-53e93f2e030af49a` 83.0 to 103.0 s): its bank,
@@ -739,7 +743,7 @@ const STOPS: &[Stop] = &[
         name: "war army",
         at: At::Anywhere,
         acts: &[
-            |_, _| Ok(play("war_roster", Vec::new())),
+            |_, _| Ok(play("war_roster", vec![signup_page()])),
             army::roster_add,
             army::roster_added,
             army::roster_officer,
@@ -1767,7 +1771,7 @@ fn storage(scene: &Scene<'_>) -> Result<nw_messages::ContainerRef, String> {
 fn store(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     let (_, item) =
         bag_stack(scene, |item| item.max_durability == 0).ok_or("the bag has no stack to store")?;
-    notes.stored = Some(item.instance);
+    notes.stored = Some(item.item_index);
     let stack = Fill::MoveStack {
         container: storage(scene)?,
         instance: item.instance,
@@ -1776,18 +1780,18 @@ fn store(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(play("storage_put", vec![(GIVE_ITEM_TYPE_INDEX, stack)]))
 }
 
-/// Takes the stack back. A stack that joined another one in the storage has no own instance any
-/// more.
+/// Takes the stack back. It has another instance in the storage (Observed:
+/// `storage_open_deposit_withdraw_transfer` 19.6 s, each stack with no durability).
 fn take_back(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
-    let instance = notes.stored.ok_or("the bot stored nothing")?;
+    let index = notes.stored.ok_or("the bot stored nothing")?;
     let item = scene
         .world
         .holdings()
-        .stored(&instance)
+        .stored_of(index)
         .ok_or("the stored stack is not in the storage list")?;
     let stack = Fill::MoveStack {
         container: storage(scene)?,
-        instance,
+        instance: item.instance,
         quantity: item.quantity,
     };
     Ok(play("storage_take", vec![(TAKE_ITEM_TYPE_INDEX, stack)]))
@@ -2326,10 +2330,20 @@ fn queue_join(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     ))
 }
 
+/// Takes the next pronoun. The screen sends the title with it (`Playthrough_Part_21`
+/// 1793814810179 ms), and the bot keeps its own.
 fn pronoun(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let own = scene.world.holdings().pronoun().unwrap_or_default();
+    let held = scene.world.holdings();
+    let own = held.pronoun().unwrap_or_default();
     let next = Fill::Pronoun((own + 1) % PRONOUN_TYPE_COUNT);
-    Ok(play("pronoun", vec![(SET_PRONOUN_TYPE_INDEX, next)]))
+    let title = Fill::Title(held.title().unwrap_or_default());
+    Ok(play(
+        "pronoun",
+        vec![
+            (SET_TITLE_TYPE_INDEX, title),
+            (SET_PRONOUN_TYPE_INDEX, next),
+        ],
+    ))
 }
 
 fn ride(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
@@ -2584,9 +2598,13 @@ fn war_joined(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(result(scene, notes, joined, "the war sign-up did not come"))
 }
 
+/// The first page of the war's signup list, which each war screen asks for.
+fn signup_page() -> (u64, Fill) {
+    (REQUEST_SIGNUP_LIST_TYPE_INDEX, Fill::Page(FIRST_PAGE))
+}
+
 fn war_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let page = (REQUEST_SIGNUP_LIST_TYPE_INDEX, Fill::Page(FIRST_PAGE));
-    use_level_object(scene, "war_board", WAR_BOARD, vec![page])
+    use_level_object(scene, "war_board", WAR_BOARD, vec![signup_page()])
 }
 
 fn buy_horse(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
@@ -3180,6 +3198,8 @@ pub struct Tour {
     notes: Notes,
     /// The time before which it plays no way to a stop, ms.
     way_from_ms: u64,
+    /// When it was last between two acts of one stop, ms.
+    acting_ms: Option<u64>,
 }
 
 impl Default for Tour {
@@ -3188,6 +3208,7 @@ impl Default for Tour {
             visits: vec![Visit::default(); STOPS.len()],
             notes: Notes::default(),
             way_from_ms: 0,
+            acting_ms: None,
         }
     }
 }
@@ -3244,6 +3265,9 @@ impl Tour {
             match next {
                 Ok(next) => {
                     visit.put_off = None;
+                    self.acting_ms = (1..stop.acts.len())
+                        .contains(&visit.played)
+                        .then_some(scene.now_ms);
                     return Some(next);
                 }
                 Err(why) => visit.put_off = Some((why, scene.now_ms + AGAIN_MS)),
@@ -3256,6 +3280,12 @@ impl Tour {
         }
         self.way_from_ms = scene.now_ms + WAY_AGAIN_MS;
         Some(out)
+    }
+
+    /// Whether the bot is between two acts of a stop, which its other chores would undo.
+    pub fn acts(&self, now_ms: u64) -> bool {
+        self.acting_ms
+            .is_some_and(|acting_ms| now_ms.saturating_sub(acting_ms) <= ACTING_MS)
     }
 
     /// One report line for each stop.
@@ -3286,6 +3316,8 @@ mod tests {
     use nw_messages::travel::PlotRef;
     use nw_messages::travel_states::{CampRef, CampingState, HouseDataRef, PlayerHousingState};
     use nw_messages::war_signup::SIDE_DEFENDER;
+
+    use crate::sends::Need;
 
     use super::*;
     use crate::brain::ACTIONS;
@@ -4077,6 +4109,58 @@ mod tests {
                 (false, _) => panic!("{name} is listed more than once"),
             }
         }
+    }
+
+    /// Live 2026-12-26 02:23:41 UTC: a recipe with no value for its message ended the session.
+    #[test]
+    fn an_act_gives_each_value_that_its_recipe_needs() {
+        let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
+        let world = World::default();
+        let mut played = 0;
+        for act in STOPS.iter().flat_map(|stop| stop.acts) {
+            let Ok(Doing::Play(play)) = act_in(*act, &world, &mut Notes::default()) else {
+                continue;
+            };
+            played += 1;
+            let recipe = recipes
+                .iter()
+                .find(|recipe| recipe.name == play.recipe)
+                .expect("a recipe");
+            for (type_index, ..) in recipe.sends() {
+                let given = !play.choices.sends(type_index)
+                    || play.choices.fill(type_index).is_some()
+                    || Need::of(type_index) != Some(Need::Own);
+                assert!(given, "{}: {type_index} has no value", recipe.name);
+            }
+        }
+        assert!(played > 1);
+    }
+
+    #[test]
+    fn no_other_chore_comes_between_two_acts_of_a_stop() {
+        let world = World::default();
+        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+        let mut tour = Tour::default();
+        let mut acts = Vec::new();
+        let mut now_ms = 0;
+        while acts.len() < 2 {
+            let scene = Scene {
+                world: &world,
+                here: [0.0, 0.0],
+                now_ms,
+                near: &[],
+            };
+            if let Some(QuestNext::Play { .. }) = tour.step(&mut errands, &scene) {
+                acts.push(tour.acts(now_ms));
+            }
+            now_ms += ACT_PAUSE_MS;
+        }
+        assert_eq!(
+            acts,
+            [false, true],
+            "the emote is one act, the moves are more"
+        );
+        assert!(!tour.acts(now_ms + ACTING_MS));
     }
 
     #[test]

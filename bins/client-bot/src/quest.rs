@@ -715,6 +715,11 @@ impl Quester {
         &self.diary
     }
 
+    /// Whether the tour is between two acts of a stop.
+    pub fn tour_acts(&self, now_ms: u64) -> bool {
+        self.tour.as_ref().is_some_and(|tour| tour.acts(now_ms))
+    }
+
     /// The report lines of the tour.
     pub fn tour_lines(&self) -> Vec<String> {
         self.tour.as_ref().map(Tour::lines).unwrap_or_default()

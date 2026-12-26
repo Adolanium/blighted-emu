@@ -1416,8 +1416,14 @@ impl Brain {
             .games
             .iter()
             .any(|game| matches!(game, Game::Duet(duet) if !duet.over()));
+        let tour_acts = self.chore.is_none()
+            && self
+                .quester
+                .as_ref()
+                .is_some_and(|quester| quester.tour_acts(now_ms));
         if !fights
             && !with_partner
+            && !tour_acts
             && !body.world().mounted()
             && self.chores(body, recipes, sends, now_ms)?
         {
