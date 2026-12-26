@@ -8711,6 +8711,16 @@ pub(super) mod tests {
             .collect()
     }
 
+    /// two shots of one player that land in the same moment both hit
+    #[test]
+    fn shots_that_land_together_all_hit() {
+        let mut world = fight();
+        for shot in 1..=2 {
+            let dealt = shot_deals(&mut world, arrow(), mob());
+            assert_eq!(dealt.len(), 1, "shot {shot}");
+        }
+    }
+
     /// a test arrow
     fn arrow() -> Shot {
         Shot::projectile(

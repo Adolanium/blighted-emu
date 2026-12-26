@@ -877,7 +877,8 @@ impl SimWorld {
                 .zip(centre)
                 .map_or(1.0, |((falloff, from), at)| falloff.kept(from.distance(at)));
             let first = first.into_iter().map(|target| (target, true));
-            for (target, paced) in first.chain(splashed.into_iter().map(|other| (other, false))) {
+            for (target, flown_to) in first.chain(splashed.into_iter().map(|other| (other, false)))
+            {
                 let Some(damage_id) = &flight.damage_id else {
                     if let Some((effects, source)) = &flight.effects {
                         self.spell_effects_on_target(&flight.attacker, target, effects, *source);
@@ -886,13 +887,15 @@ impl SimWorld {
                 };
                 // Only the target it flew to takes it on the head; the splash does not.
                 let pace = Pace {
-                    paced,
-                    headshot: paced && flight.headshot,
+                    // the server fired the shot, so its hit is no attack of its own. retail hit
+                    // one creature again within 400 ms in 62,104 of 153,174 pairs of hits
+                    paced: false,
+                    headshot: flown_to && flight.headshot,
                     input: true,
-                    volume: flight.volume.filter(|_| paced),
+                    volume: flight.volume.filter(|_| flown_to),
                     pull_to: None,
                     // Unknown whether a splash loses damage over distance: it keeps all
-                    distance_scale: if paced { f64::from(kept) } else { 1.0 },
+                    distance_scale: if flown_to { f64::from(kept) } else { 1.0 },
                 };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);
