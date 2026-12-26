@@ -103,6 +103,14 @@ impl Bounds {
         max: [f32::NEG_INFINITY; AXES],
     };
 
+    /// the box around `points`; an empty box when there are none
+    #[must_use]
+    pub fn around(points: impl IntoIterator<Item = Vec3>) -> Self {
+        let mut bounds = Self::EMPTY;
+        points.into_iter().for_each(|point| bounds.grow(point));
+        bounds
+    }
+
     /// Its lowest corner.
     #[must_use]
     pub const fn min(&self) -> Vec3 {
@@ -2303,7 +2311,7 @@ fn geometry_bounds(geometry: &Geometry) -> Bounds {
     };
     match geometry {
         Geometry::Mesh { points, .. } | Geometry::Convex { points, .. } => {
-            points.iter().for_each(|&point| bounds.grow(point));
+            return Bounds::around(points.iter().copied());
         }
         Geometry::Box { half_extents } => {
             bounds.grow(scale(*half_extents, -1.0));

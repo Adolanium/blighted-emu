@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use nw_formats::objectstream::{Element, UUID_SIZE, lowercase_crc32};
 use serde::{Deserialize, Serialize};
 
+use crate::collision_index::Bounds;
 use crate::effect_areas::MIN_CORNERS;
 use crate::level_script::{LevelScriptError, SliceScript, Transform, slice_script};
 use crate::records::{Position, VitalsSpawn};
@@ -97,6 +98,15 @@ impl ZoneShape {
     pub fn holds(&self, position: Position) -> bool {
         let [x, y, z] = position;
         (self.ignores_height || self.spans(z)) && polygon_holds(&self.corners, x, y)
+    }
+
+    /// the box around it, with its own heights also when it ignores height
+    pub fn bounds(&self) -> Bounds {
+        let points = self
+            .corners
+            .iter()
+            .flat_map(|[x, y]| self.heights.map(|z| [*x, *y, z]));
+        Bounds::around(points)
     }
 }
 

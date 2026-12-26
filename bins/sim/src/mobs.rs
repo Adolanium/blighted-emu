@@ -1287,6 +1287,7 @@ impl Mobs {
     /// takes the refresh zones of the level, that the spawns name by index
     /// ([`nw_world::records::SpawnerRespawn::zones`])
     pub fn set_refresh_zones(&mut self, zones: Arc<[RefreshZone]>) {
+        self.zone_visits = ZoneVisits::of(&zones);
         self.refresh_zones = zones;
     }
 

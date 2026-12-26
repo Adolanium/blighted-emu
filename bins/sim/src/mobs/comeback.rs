@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 
 use nw_sim_core::{Position, SpatialGrid};
+use nw_world::collision_index::BoxGrid;
 use nw_world::level_script::SpawnerKind;
 use nw_world::records::SpawnerRespawn;
 use nw_world::refresh_zones::{RefreshZone, ZoneUse};
@@ -114,19 +115,35 @@ fn zones_of<'a>(
         .filter_map(|index| Some((*index, zones.get(*index as usize)?)))
 }
 
-/// when each zone last had a player in it, by the zone's index
+/// when each zone last had a player in it
 #[derive(Debug, Default)]
-pub(super) struct ZoneVisits(HashMap<u32, u64>);
+pub(super) struct ZoneVisits {
+    /// where the player detectors of the zones stand
+    grid: BoxGrid,
+    /// by the zone's index
+    visited_ms: HashMap<u32, u64>,
+}
 
 impl ZoneVisits {
+    /// no visit yet to any of `zones`
+    pub fn of(zones: &[RefreshZone]) -> Self {
+        let bounds: Vec<_> = zones.iter().map(|zone| zone.players.bounds()).collect();
+        Self {
+            grid: BoxGrid::of(&bounds, |bounds| bounds),
+            visited_ms: HashMap::new(),
+        }
+    }
+
     /// looks at `now_ms` which zones of `zones` the `players` stand in
     pub fn look(&mut self, zones: &[RefreshZone], players: &[Position], now_ms: u64) {
-        for (index, zone) in (0..).zip(zones) {
-            if players
-                .iter()
-                .any(|player| zone.players.holds([player.x, player.y, player.z]))
-            {
-                self.0.insert(index, now_ms);
+        for player in players {
+            for index in self.grid.at(player.x, player.y) {
+                if zones
+                    .get(*index as usize)
+                    .is_some_and(|zone| zone.players.holds([player.x, player.y, player.z]))
+                {
+                    self.visited_ms.insert(*index, now_ms);
+                }
             }
         }
     }
@@ -144,7 +161,7 @@ impl ZoneVisits {
         zones_of(spawner, zones).any(|(index, zone)| {
             let empty_ms = ms_of_s(zone.times.empty_s);
             let since_ms = self
-                .0
+                .visited_ms
                 .get(&index)
                 .copied()
                 .filter(|visited_ms| visited_ms.saturating_add(empty_ms) > died_ms)
@@ -394,7 +411,7 @@ mod tests {
         const LAST_DEATH_MS: u64 = 30_000;
         let zones = [zone(ZONE_F, CONFIG_F)];
         let first = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
-        let mut visits = ZoneVisits::default();
+        let mut visits = ZoneVisits::of(&zones);
         visits.look(&zones, &[INSIDE], LEFT_MS);
         let now_ms = LEFT_MS + EMPTY_MS;
         visits.look(&zones, &[], now_ms);
@@ -411,6 +428,31 @@ mod tests {
         assert_eq!(due(&both, now_ms), [1, 2]);
     }
 
+    /// zones far apart and on top of each other: a player visits those that hold it, no other
+    #[test]
+    fn a_player_visits_only_the_zones_that_hold_it() {
+        const FAR_M: f32 = 5_000.0;
+        const NOW_MS: u64 = 1_000;
+        let near = zone(ZONE_F, CONFIG_F);
+        let mut far = near.clone();
+        for corner in &mut far.players.corners {
+            *corner = corner.map(|value| value + FAR_M);
+        }
+        let zones = [near.clone(), far, near];
+        let mut visits = ZoneVisits::of(&zones);
+        visits.look(&zones, &[INSIDE], NOW_MS);
+        assert_eq!(visits.visited_ms, HashMap::from([(0, NOW_MS), (2, NOW_MS)]));
+
+        let in_far = Position {
+            x: INSIDE.x + FAR_M,
+            y: INSIDE.y + FAR_M,
+            z: INSIDE.z,
+        };
+        visits.look(&zones, &[in_far], 2 * NOW_MS);
+        assert_eq!(visits.visited_ms.get(&1), Some(&(2 * NOW_MS)));
+        assert_eq!(visits.visited_ms.get(&0), Some(&NOW_MS));
+    }
+
     /// a mob shot from outside its zone: the player left before it died, and its time runs from
     /// then. in a zone that was empty for longer it runs from the death
     #[test]
@@ -420,7 +462,7 @@ mod tests {
         const LATE_MS: u64 = 400_000;
         let zones = [zone(ZONE_F, CONFIG_F)];
         let spider = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
-        let mut visits = ZoneVisits::default();
+        let mut visits = ZoneVisits::of(&zones);
         assert!(
             !visits.emptied((&spider, LATE_MS), &zones, LATE_MS),
             "no player yet"
@@ -438,7 +480,7 @@ mod tests {
     fn a_player_in_the_zone_waits_for_its_time() {
         let zones = [zone(ZONE_F, CONFIG_F)];
         let spearman = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
-        let mut visits = ZoneVisits::default();
+        let mut visits = ZoneVisits::of(&zones);
         for now_ms in [EMPTY_MS, LONGEST_MS - 1, LONGEST_MS] {
             visits.look(&zones, &[INSIDE], now_ms);
             assert!(!visits.emptied((&spearman, 0), &zones, now_ms));
