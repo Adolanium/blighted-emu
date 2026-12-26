@@ -349,7 +349,7 @@ const FTUE_SCRIPTED_TREES: [&str; 3] = [
 /// one's Hercyne attacks (its base tree waits for an elemental phase), and the elemental one
 /// only runs at the target and destroys itself. In 16 retail fights they attacked 73 times
 /// (Observed); in play with these trees they never did.
-const SIBLING_TREES: [(&str, &str); 12] = [
+const SIBLING_TREES: [(&str, &str); 15] = [
     (
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base_overrides.behaviortree",
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base.behaviortree",
@@ -400,6 +400,20 @@ const SIBLING_TREES: [(&str, &str); 12] = [
     (
         "sharedassets/ai/behaviortrees/lostknight/lost_monarch_instance_basebehavior.behaviortree",
         "sharedassets/ai/behaviortrees/lostknight/lost_monarch_basebehavior.behaviortree",
+    ),
+    // The season trial's Ice Guardian and its two turrets: Server.pak holds the files of these
+    // very names one folder deeper (Observed; the boss's grid has 27 of the 28 tasks of its tree).
+    (
+        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian_base_behavior.behaviortree",
+        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_base_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian_cturret.behaviortree",
+        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_cturret.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian_rturret.behaviortree",
+        "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_rturret.behaviortree",
     ),
 ];
 
@@ -2060,6 +2074,16 @@ pub(crate) mod tests {
     pub(crate) fn entries() -> Vec<(String, Vec<u8>)> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         server_pak_entries(&repo.join(DEFAULT_SERVER_PAK), &KrakenDecompressor).expect("Server.pak")
+    }
+
+    #[test]
+    fn each_sibling_is_a_file_that_the_missing_tree_is_not() {
+        let entries = entries();
+        let held = |path: &str| entries.iter().any(|(known, _)| known == path);
+        for (missing, sibling) in SIBLING_TREES {
+            assert!(!held(missing), "{missing} has its own file");
+            assert!(held(sibling), "{sibling}");
+        }
     }
 
     #[test]
