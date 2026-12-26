@@ -99,6 +99,11 @@ impl MobTimelines {
         self.0.get(&mob)?.track.landed_hit()
     }
 
+    /// When the newest state of `mob` went out ([`MobTrack::newest_state_ms`]).
+    pub(super) fn newest_state_ms(&self, mob: u64) -> Option<u64> {
+        self.0.get(&mob)?.track.newest_state_ms()
+    }
+
     /// Whether mob `mob` started a reaction at or after `since_ms` ([`MobTrack::reeled_since`]).
     pub(super) fn reeled_since(&self, mob: u64, since_ms: u64) -> bool {
         self.0

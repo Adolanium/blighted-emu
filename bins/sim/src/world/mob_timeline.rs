@@ -1604,6 +1604,11 @@ impl MobTrack {
         timeline.advance(now_ms, pose, animations)
     }
 
+    /// When its newest state went out (server ms); its card when it sent none yet.
+    pub(super) fn newest_state_ms(&self) -> Option<u64> {
+        self.timeline.map(|timeline| timeline.last_state_ms)
+    }
+
     /// The length of the hit reaction the mob started in its last frame, when one started (a
     /// tree mob's tree learns of it).
     pub(super) const fn take_reaction(&mut self) -> Option<u64> {

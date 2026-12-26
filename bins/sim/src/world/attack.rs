@@ -9084,6 +9084,7 @@ pub(super) mod tests {
                     mob,
                     at: *at,
                     yaw: None,
+                    sent_ms: Some(now_ms),
                     fighting: false,
                     alive: true,
                 };

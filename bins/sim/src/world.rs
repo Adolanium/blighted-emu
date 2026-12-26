@@ -3471,6 +3471,7 @@ impl SimWorld {
                 mob,
                 at,
                 yaw: self.mobs.facing(mob),
+                sent_ms: self.mob_timelines.newest_state_ms(mob),
                 fighting: self.mobs.fighting(mob).unwrap_or(false),
                 alive: state.health > 0,
             })
