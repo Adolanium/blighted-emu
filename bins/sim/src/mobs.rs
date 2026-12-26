@@ -4315,6 +4315,51 @@ mod tests {
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
     }
 
+    /// The beach officer picked a place in a rock on its walk home and took no player again (sim
+    /// test with the walk map on, 2026-11-24): with the home itself in a rock and no free place
+    /// near it, a mob past its leash still goes to the rock, ends its reset and takes a player.
+    #[test]
+    fn a_mob_whose_home_is_in_a_rock_comes_back_to_it_and_takes_a_player_again() {
+        const ROCK_M: f32 = 3.0;
+        const BESIDE_M: f32 = 1.0;
+        const HOME_MS: u64 = 30_000;
+        const AGGRO_MS: u64 = 5_000;
+        /// Flat ground with a rock around `middle`; no walk map.
+        struct Rock {
+            middle: Position,
+        }
+        impl Ground for Rock {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(HEIGHT)
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                feet.horizontal_distance(self.middle) < ROCK_M
+            }
+        }
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let home = at(&mobs, 0);
+        let rock = Rock { middle: home };
+        mobs.get_mut(entity).expect("mob").position.x += TEST_LEASH_M + 5.0;
+        let far = player_at(SPAWN_X + 2.0 * TEST_LEASH_M);
+        for now in (0..HOME_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[far], now, &rock, 1);
+        }
+        let back = at(&mobs, 0);
+        assert!(
+            back.horizontal_distance(home) < ROCK_M + BESIDE_M,
+            "beside the rock: {back:?}"
+        );
+        assert_eq!(mobs.state(entity), Some(MobState::Idle));
+        let near = player_at(back.x + BESIDE_M);
+        for now in (HOME_MS..HOME_MS + AGGRO_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[near], now, &rock, 1);
+        }
+        assert_eq!(mobs.target(entity), Some(PLAYER));
+    }
+
     #[test]
     fn a_tree_mob_without_a_target_stands_at_its_spawn() {
         let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);

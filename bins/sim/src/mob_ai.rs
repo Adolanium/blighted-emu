@@ -70,7 +70,7 @@ use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
-    FLOOR_STEP_M, GOAL_REACH_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
+    FLOOR_STEP_M, GOAL_REACH_M, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
     WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
 };
 use nw_sim_core::{
@@ -1971,6 +1971,24 @@ pub(crate) fn on_floor(ground: &dyn Ground, at: Position) -> Position {
     Position {
         z: ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z),
         ..at
+    }
+}
+
+/// `at` on the floor nearest its height: the one under it ([`on_floor`]), or a nearer one over it
+/// where a body also stands on the lower one (a bridge that climbs from the mob's height: the
+/// lower floor is the ground under its deck). Where no body stands on the lower one, the upper
+/// one is the top of a rock.
+fn near_floor(ground: &dyn Ground, at: Position) -> Position {
+    let under = on_floor(ground, at);
+    let raised = Position {
+        z: at.z + MAX_STEP_DOWN_M,
+        ..at
+    };
+    let over = on_floor(ground, raised);
+    if over.z - at.z < at.z - under.z && !ground.no_stand(under) {
+        over
+    } else {
+        under
     }
 }
 
@@ -5671,7 +5689,7 @@ impl World for View<'_> {
             reason = "a few attempts"
         )]
         let attempts = attempts as u32;
-        for attempt in 0..attempts {
+        for attempt in 1..=attempts {
             let angle = start + f64::from(self.draw()) * span;
             let range = range_min + f64::from(self.draw()) * (range_max - range_min);
             // Metres of a pick.
@@ -5686,22 +5704,28 @@ impl World for View<'_> {
             // 152, origin its waypoint, no path check) fail 25 m out: it played
             // `Combat_Idle` and `Combat_Fidget` again and again and never walked home (retail
             // test `the_beach_sword_sailor_walks_home_from_every_side`, bearing 180 degrees).
-            // The point stands as a body moved there stands ([`height_after_move`]): on the
-            // floor near its height, else at its own height where the level has no height data,
-            // as the floor line keeps it. Requiring a floor there made every pick fail where the
-            // level has no height data: a leash reset's walk home to the spawn failed at once and
-            // the mob stood past its leash (sim test `a_returning_mob_is_refused`, 2026-11-12).
+            // The point is on the floor nearest its height ([`near_floor`]), else at its own
+            // height where the level has no height data, as the floor line keeps it. With the 3 m
+            // limit of a body's move ([`height_after_move`]) a point down a slope hung in the air
+            // at the mob's own height and no way reached it (play of 2026-12-26, armadillo at
+            // (6530.8, 8505.5): retail walks from there up 4.3 m, and other kinds down by 8 m, in
+            // one leg). Requiring a floor there made every pick fail where the level has no height
+            // data: a leash reset's walk home to the spawn failed at once and the mob stood past
+            // its leash (sim test `a_returning_mob_is_refused`, 2026-11-12).
             if !(params.check_path_to_origin || params.check_path_to_anchor) {
                 // The point is a place where a body stands: one in a rock, in deep water or off
                 // the walk map becomes the nearest such place ([`stand_near`]; play of 2026-12-26:
                 // in a test of its largest mob group, 132 of 396 failed searches in a minute went
                 // to a goal in a rock). Without such a place near, the next attempt picks again,
-                // and the last attempt keeps its point as before the map (sim test with the map
-                // on, 2026-11-24: the beach officer picked a walk-home point inside a rock, did
-                // not arrive, and took no player again).
-                let z = height_after_move(ground, point);
-                let fitted = stand_near(ground, Position { z, ..point });
-                if attempt + 1 < attempts && ground.no_stand(fitted) {
+                // and the pick fails with its last attempt (Inferred: retail picks a point of its
+                // mesh within `QueryRadius`, `MaxAttempts` times; the wander's are 0.1 m and 5).
+                // A pick at its origin itself keeps its last point: the walks home of the retail
+                // trees pick 0 to 0.5 m from the spawn or the waypoint, and a failed one ends the
+                // reset, which starts again for good out of the leash.
+                let fitted = stand_near(ground, near_floor(ground, point));
+                if ground.no_stand(fitted)
+                    && (attempt < attempts || range_max > f64::from(GOAL_REACH_M))
+                {
                     continue;
                 }
                 return Some([fitted.x, fitted.y, fitted.z]);
@@ -6295,7 +6319,8 @@ mod tests {
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
     use nw_sim_core::test_support::FlatGround;
-    use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M};
+    use nw_sim_core::way_search::ON_FLOOR_M;
+    use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
@@ -9605,6 +9630,134 @@ mod tests {
             .expect("a place");
         assert!(!Boulder.no_stand(picked), "{picked:?}");
         assert!(picked.horizontal_distance(START) <= Boulder::RADIUS_M + FIT_STEP_M);
+    }
+
+    /// Play of 2026-12-26: with every attempt inside a large rock, the mob walked toward a place
+    /// in the rock. A walk home (0 to 0.5 m from the home in the retail trees) keeps its point.
+    #[test]
+    fn a_far_pick_with_no_free_place_near_fails_and_a_walk_home_does_not() {
+        /// Flat ground where no body may stand at all.
+        struct Rock;
+        impl Ground for Rock {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn no_stand(&self, _: Position) -> bool {
+                true
+            }
+        }
+        const ATTEMPTS: i64 = 5;
+        const WANDER_M: f32 = 10.0;
+        const HOME_M: f32 = 0.5;
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut view = mind.state.view(&ai, east(5.0), 0, false);
+        view.ground = Some(&Rock);
+        let pick = |range_max: f32| {
+            let params = SelectPositionParams {
+                origin: PositionType::SpawnPosition,
+                anchor: PositionType::Own,
+                range_max_param: Param::literal(Value::Float(range_max)),
+                max_attempts_param: Param::literal(Value::Int(ATTEMPTS)),
+                ..test_support::exact_pick()
+            };
+            view.select_position(&params, &NoBoard).map(position_of)
+        };
+        assert_eq!(pick(WANDER_M), None);
+        let home = pick(HOME_M).expect("the walk home");
+        assert!(home.horizontal_distance(START) <= HOME_M + 1e-3, "{home:?}");
+    }
+
+    /// Play of 2026-12-26: a pick down a slope hung in the air at the height of its origin.
+    #[test]
+    fn a_pick_down_a_slope_is_on_its_floor() {
+        const OUT_M: f32 = 20.0;
+        /// Ground that falls by this much for each metre east.
+        const FALL: f32 = 0.3;
+        struct Slope;
+        impl Ground for Slope {
+            fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z - (x - START.x) * FALL)
+            }
+        }
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let out = Param::literal(Value::Float(OUT_M));
+        let params = SelectPositionParams {
+            origin: PositionType::SpawnPosition,
+            anchor: PositionType::Own,
+            range_min_param: out,
+            range_max_param: out,
+            ..test_support::exact_pick()
+        };
+        // Its direction is from the origin to the mob.
+        let mut view = mind.state.view(&ai, east(1.0), 0, false);
+        view.ground = Some(&Slope);
+        let picked = view
+            .select_position(&params, &NoBoard)
+            .map(position_of)
+            .expect("a place");
+        assert!((picked.x - START.x - OUT_M).abs() < 1e-3, "{picked:?}");
+        assert!(
+            (picked.z - (GROUND_Z - OUT_M * FALL)).abs() < 1e-3,
+            "{picked:?}"
+        );
+    }
+
+    /// A bridge that climbs from the mob's height: its pick is on the deck, not under it.
+    #[test]
+    fn a_pick_on_a_climbing_bridge_is_on_its_deck() {
+        const OUT_M: f32 = 20.0;
+        /// How much the deck climbs for each metre east: 2 m over the mob at the pick.
+        const CLIMB: f32 = 0.1;
+        struct Bridge {
+            /// How far the ground lies under the mob's height.
+            clear_m: f32,
+        }
+        impl Bridge {
+            fn deck(x: f32) -> f32 {
+                GROUND_Z + (x - START.x) * CLIMB
+            }
+        }
+        impl Ground for Bridge {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z - self.clear_m)
+            }
+
+            fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+                let deck = Self::deck(x);
+                Some(if deck <= z + FLOOR_SEARCH_ABOVE_M {
+                    deck
+                } else {
+                    GROUND_Z - self.clear_m
+                })
+            }
+        }
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let out = Param::literal(Value::Float(OUT_M));
+        let params = SelectPositionParams {
+            origin: PositionType::SpawnPosition,
+            anchor: PositionType::Own,
+            range_min_param: out,
+            range_max_param: out,
+            ..test_support::exact_pick()
+        };
+        for clear_m in [MAX_STEP_DOWN_M - 0.5, 4.0 * MAX_STEP_DOWN_M] {
+            let bridge = Bridge { clear_m };
+            // Its direction is from the origin to the mob.
+            let mut view = mind.state.view(&ai, east(1.0), 0, false);
+            view.ground = Some(&bridge);
+            let picked = view
+                .select_position(&params, &NoBoard)
+                .map(position_of)
+                .expect("a place");
+            assert!(
+                (picked.z - Bridge::deck(START.x + OUT_M)).abs() < 1e-3,
+                "{clear_m} m over the ground: {picked:?}"
+            );
+        }
     }
 
     /// Ground without height data anywhere.
