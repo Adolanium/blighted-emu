@@ -258,7 +258,7 @@ These commands make no table that a server reads. They check the tables or help 
 
 | Command | What it does |
 |---|---|
-| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. It still reports each `slice_areas` place of a `quest-guide.json` as `outside the map`: those places are offsets in a slice and are not wrong. Any other `ERROR` line needs a look |
+| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. In `quest-guide.json` it checks `slice_areas` as local offsets and `areas` as world positions. Each `ERROR` line needs a look |
 | `content-tool catacomb-check` | Makes the layouts of 100 catacombs runs (`--runs`) and checks their tiles against the game files |
 | `content-tool player-script-run <file>` | Runs the player script table through and writes what it asks of the server |
 | `content-tool player-script-listing <file>` | Writes the player script table as JSON |

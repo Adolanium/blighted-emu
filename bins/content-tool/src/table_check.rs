@@ -9,7 +9,7 @@
 //! - the ids of the lists in [`UNIQUE_IDS`] are there and are unique;
 //! - the links of [`check_references`] name rows or level folders that exist;
 //! - each `position` or `place` of three numbers (and the `x`/`y` of an object without `w`) lies
-//!   in the open world map, except in the tables of local offsets ([`LOCAL_OFFSET_TABLES`]);
+//!   in the open world map, with the exceptions in [`check_positions`] and [`LOCAL_OFFSET_TABLES`];
 //! - the file still has the size the manifest recorded (a warning: changed since).
 //!
 //! Observed (our folder 25810808, 2026-12-10): no list of [`UNIQUE_IDS`] has a missing or
@@ -408,7 +408,7 @@ fn positions(value: &Value, path: &mut String, out: &mut Vec<Position>) {
     }
 }
 
-/// Each position of `value`, the table `name`, lies in the open world map, but for the
+/// Check world positions and signed offsets in quest guide slices. Skip the lists in
 /// [`OFF_MAP_LISTS`].
 pub fn check_positions(name: &str, file: &str, value: &Value, report: &mut TableReport) {
     let mut found = Vec::new();
@@ -419,7 +419,12 @@ pub fn check_positions(name: &str, file: &str, value: &Value, report: &mut Table
     }
     report.positions_checked += found.len();
     for (path, [x, y, z], has_height) in found {
-        let east_north = (0.0..=OPEN_WORLD_M).contains(&x) && (0.0..=OPEN_WORLD_M).contains(&y);
+        // GuideArea::spawned turns these offsets into world positions at spawn time.
+        let local =
+            name == "quest-guide" && path.starts_with(".slice_areas.") && path.ends_with("].place");
+        let minimum = if local { -OPEN_WORLD_M } else { 0.0 };
+        let bounds = minimum..=OPEN_WORLD_M;
+        let east_north = bounds.contains(&x) && bounds.contains(&y);
         let height = !has_height || (HEIGHT_RANGE_M.0..=HEIGHT_RANGE_M.1).contains(&z);
         if !(east_north && height) {
             report.add(
@@ -550,6 +555,30 @@ mod tests {
         check_positions("level-doors", "levels/x/doors.json", &value, &mut report);
         assert_eq!(report.positions_checked, 4);
         assert_eq!(errors(&report, "position"), 3);
+    }
+
+    #[test]
+    fn quest_slice_places_are_offsets_and_placed_areas_use_world_coordinates() {
+        let mut report = TableReport::default();
+        let offset = json!({"place": [-3.0, -4.0, 2.0]});
+        let value = json!({
+            "slice_areas": {"asset": [
+                offset,
+                {"place": [-20000.0, 0.0, 0.0]},
+                {"place": [0.0, 0.0, 99999.0]}
+            ]},
+            "areas": [offset]
+        });
+        check_positions("quest-guide", "quest-guide.json", &value, &mut report);
+        assert_eq!(report.positions_checked, 4);
+        assert_eq!(errors(&report, "position"), 3);
+        for path in [
+            ".areas[0].place",
+            ".slice_areas.asset[1].place",
+            ".slice_areas.asset[2].place",
+        ] {
+            assert!(report.findings.iter().any(|f| f.text.starts_with(path)));
+        }
     }
 
     #[test]
