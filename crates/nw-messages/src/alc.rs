@@ -274,10 +274,6 @@ fn fighting_child(fighting: bool) -> (usize, Vec<u8>) {
 }
 /// A `worldPosRel` that puts the entity at its `pos10`.
 const AT_ANCHOR: [u8; POS3_LEN] = [0xff; POS3_LEN];
-/// The `worldPosRel` byte of no step on an axis.
-const POS_REL_ZERO: u8 = 0x7f;
-/// The most `worldPosRel` steps from `pos10` on one axis, either way.
-const POS_REL_MAX_STEPS: f32 = 127.0;
 /// The span of the `worldPosRel` steps of one axis, in metres: 255 steps over 4 m.
 const POS_REL_SPAN_M: f32 = 4.0;
 /// The `worldPosRel` steps of [`POS_REL_SPAN_M`].
@@ -632,34 +628,63 @@ impl CardPlace {
     }
 }
 
-/// The metres of one `worldPosRel` byte from the `pos10`: 0 for the byte that puts the axis at
-/// the `pos10`.
+/// One axis of a non-sentinel ALC offset. Slot 0 child 53 gives the half
+/// range (2 metres). Only the *whole* ff ff ff vector is special.
 pub fn offset_metres(byte: u8) -> f32 {
-    if byte == AT_ANCHOR[0] {
-        0.0
+    POS_REL_STEP_M * f32::from(byte) - POS_REL_SPAN_M * 0.5
+}
+
+/// Client 25810808, 0x142a28350 -> 0x1417171d0. Decode before adding to
+/// pos10, keeping Z in metres until the next absolute position.
+pub fn relative_metres(offset: [u8; POS3_LEN]) -> [f32; POS3_LEN] {
+    if offset == AT_ANCHOR {
+        [0.; POS3_LEN]
     } else {
-        (f32::from(byte) - f32::from(POS_REL_ZERO)) * POS_REL_STEP_M
+        offset.map(offset_metres)
     }
 }
 
-/// The `worldPosRel` that puts an entity at `at` from the `pos10` `anchor`; `None` when an axis
-/// is more than [`POS_REL_MAX_STEPS`] steps away.
+/// The offset to a position already stored as a pos10.
 pub fn offset_from(anchor: InputPosition, at: InputPosition) -> Option<[u8; POS3_LEN]> {
-    let step = |from: f32, to: f32| {
-        let steps = ((to - from) / POS_REL_STEP_M).round();
-        // Within ±127 steps, so the byte is 0 to 254 and never 255 (the anchor marker).
+    offset_from_metres(anchor, [at.x, at.y, at.z()])
+}
+
+/// Choose the nearest representable offset from the client's decoded anchor.
+/// The server still has full precision XYZ here. Rounding Z to another
+/// pos10 before taking the difference introduces a second quantization.
+/// Nearest rounding is a server choice, only the decoder is known exactly.
+pub fn offset_from_metres(
+    anchor: InputPosition,
+    [x, y, z]: [f32; POS3_LEN],
+) -> Option<[u8; POS3_LEN]> {
+    const RANGE: f32 = POS_REL_SPAN_M * 0.5;
+    let step = |d: f32| {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "checked to ±127 steps"
+            reason = "bounded to the 256 representation levels"
         )]
-        (steps.abs() <= POS_REL_MAX_STEPS).then(|| (f32::from(POS_REL_ZERO) + steps) as u8)
+        (d.abs() <= RANGE)
+            .then(|| ((d + RANGE) * (POS_REL_SPAN_STEPS / POS_REL_SPAN_M)).round() as u8)
     };
-    Some([
-        step(anchor.x, at.x)?,
-        step(anchor.y, at.y)?,
-        step(anchor.z(), at.z())?,
-    ])
+    let delta = [x - anchor.x, y - anchor.y, z - anchor.z()];
+    let offset = [step(delta[0])?, step(delta[1])?, step(delta[2])?];
+    if offset == AT_ANCHOR {
+        // The positive corner would be read as no displacement.
+        return None;
+    }
+    // Standing at the same XY after a pos10 update can still leave a
+    // sub-centimetre residual in Z. Prefer the anchor when it is closer.
+    let err = |v: [f32; POS3_LEN]| {
+        (0..POS3_LEN)
+            .map(|i| (v[i] - delta[i]).powi(2))
+            .sum::<f32>()
+    };
+    Some(if err([0.; POS3_LEN]) <= err(relative_metres(offset)) {
+        AT_ANCHOR
+    } else {
+        offset
+    })
 }
 
 /// One later state of a mob (sailor-movement note, section 5; mob-animation note, section 5).
@@ -1772,14 +1797,10 @@ impl AlcState {
             (None, Some(_)) => anchor?,
             (None, None) => return None,
         };
-        let Some([dx, dy, dz]) = offset else {
+        let Some([dx, dy, dz]) = offset.map(relative_metres) else {
             return Some(base);
         };
-        InputPosition::from_metres(
-            base.x + offset_metres(dx),
-            base.y + offset_metres(dy),
-            base.z() + offset_metres(dz),
-        )
+        InputPosition::from_metres(base.x + dx, base.y + dy, base.z() + dz)
     }
 
     /// The state of an awake mob at rest at the origin with `stamina_segments` of its guard
@@ -2708,7 +2729,7 @@ struct SpawnPlace {
     offset: [u8; POS3_LEN],
 }
 
-/// `worldPosRel` 0 on each axis (the relative part of the position; `0x7f` is the zero step).
+/// Recorded spawn and teleport confirmation bytes, one half-step below zero.
 const ZERO_POS3: [u8; POS3_LEN] = [0x7f; POS3_LEN];
 /// An empty blob: count 0.
 const EMPTY_BLOB: [u8; 1] = [0];
@@ -3573,11 +3594,10 @@ mod tests {
             offset_ms: 0x0304,
         };
         let anchor = InputPosition::from_metres(480.0, 210.0, 22.0).expect("finite");
-        let steps = |byte: u8| (f32::from(byte) - f32::from(POS_REL_ZERO)) * POS_REL_STEP_M;
         let at = InputPosition::from_metres(
-            anchor.x + steps(RETAIL_OFFSET[0]),
-            anchor.y + steps(RETAIL_OFFSET[1]),
-            anchor.z() + steps(RETAIL_OFFSET[2]),
+            anchor.x + offset_metres(RETAIL_OFFSET[0]),
+            anchor.y + offset_metres(RETAIL_OFFSET[1]),
+            anchor.z() + offset_metres(RETAIL_OFFSET[2]),
         )
         .expect("finite");
         let place = StepPlace::of(Some(anchor), at);
@@ -4191,14 +4211,10 @@ mod tests {
         let at = |dx: f32, dy: f32| {
             InputPosition::from_metres(anchor.x + dx, anchor.y + dy, anchor.z()).expect("at")
         };
-        assert_eq!(
-            offset_from(anchor, anchor),
-            Some([POS_REL_ZERO; POS3_LEN]),
-            "no step"
-        );
-        // The reach is 127 steps of 4/255 m: 1.992 m either way.
-        assert_eq!(offset_from(anchor, at(-1.99, 0.0)).map(|o| o[0]), Some(0));
-        assert_eq!(offset_from(anchor, at(1.99, 0.0)).map(|o| o[0]), Some(0xfe));
+        assert_eq!(offset_from(anchor, anchor), Some(AT_ANCHOR), "no step");
+        assert_eq!(offset_from(anchor, at(-2., 0.)).map(|o| o[0]), Some(0));
+        assert_eq!(offset_from(anchor, at(2., 0.)).map(|o| o[0]), Some(255));
+        assert_eq!(offset_from(anchor, at(1.99, 0.)).map(|o| o[0]), Some(254));
         assert_eq!(offset_from(anchor, at(2.01, 0.0)), None, "out of reach");
         assert_eq!(
             StepPlace::of(Some(anchor), at(3.0, 0.0)),
@@ -4227,11 +4243,17 @@ mod tests {
     }
 
     #[test]
-    fn an_offset_byte_is_its_steps_of_four_255ths_of_a_metre() {
-        assert_eq!(offset_metres(AT_ANCHOR[0]), 0.0, "at the pos10");
-        assert_eq!(offset_metres(POS_REL_ZERO), 0.0, "no step");
-        assert!((offset_metres(0) + 127.0 * 4.0 / 255.0).abs() < 1e-6);
-        assert!((offset_metres(0xfe) - 127.0 * 4.0 / 255.0).abs() < 1e-6);
+    fn only_a_complete_ff_vector_is_at_the_anchor() {
+        assert_eq!(relative_metres([255; 3]), [0.; 3]);
+        assert_eq!(relative_metres([255, 0, 127]), [2., -2., -0.007843018]);
+        assert!((offset_metres(128) - 2. / 255.).abs() < 1e-6);
+        let anchor = InputPosition::from_metres(0., 0., 100.).unwrap();
+        assert_eq!(offset_from_metres(anchor, [2., 2., anchor.z() + 2.]), None);
+        assert_eq!(offset_from_metres(anchor, [f32::NAN, 0., 0.]), None);
+        for b in 0..=255 {
+            let xyz = [offset_metres(b), -2., anchor.z() + offset_metres(128)];
+            assert_eq!(offset_from_metres(anchor, xyz), Some([b, 0, 128]));
+        }
     }
 
     #[test]
@@ -4242,15 +4264,21 @@ mod tests {
         const STATE_59: [u8; POS3_LEN] = [0xdb, 0xf8, 0x81];
         const STATE_60: [u8; POS3_LEN] = [0xdf, 0xfd, 0x81];
         const NEXT_ANCHOR: [f32; 3] = [4233.588, 9454.587, 342.686];
-        /// The new anchor is within this of the last offset plus one state's step.
-        const WITHIN_M: f32 = 0.025;
-        let steps = |byte: u8| f32::from(byte) - f32::from(POS_REL_ZERO);
-        for axis in 0..POS3_LEN {
-            let last = steps(STATE_60[axis]);
-            let step = last - steps(STATE_59[axis]);
-            let predicted = FIRST_ANCHOR[axis] + (last + step) * POS_REL_STEP_M;
+        // The recorded horizontal step predicts the new anchor to 25 mm.
+        // Z stays in bin 0x81 for both offsets. Its decoded displacement
+        // is 23.53 mm. The following absolute height is itself quantized
+        // at 1100/65535 m, so a constant-height extrapolation misses by
+        // 27.46 mm. Check these captured bytes and that residual explicitly.
+        assert_eq!(STATE_59[2], STATE_60[2]);
+        let last_z = FIRST_ANCHOR[2] + offset_metres(STATE_60[2]);
+        assert!((last_z - 342.65854).abs() < 0.0001);
+        assert!((NEXT_ANCHOR[2] - last_z - 0.02746).abs() < 0.0001);
+        for axis in 0..2 {
+            let last = offset_metres(STATE_60[axis]);
+            let step = last - offset_metres(STATE_59[axis]);
+            let predicted = FIRST_ANCHOR[axis] + last + step;
             assert!(
-                (predicted - NEXT_ANCHOR[axis]).abs() < WITHIN_M,
+                (predicted - NEXT_ANCHOR[axis]).abs() < 0.025,
                 "axis {axis}: {predicted} vs {}",
                 NEXT_ANCHOR[axis]
             );

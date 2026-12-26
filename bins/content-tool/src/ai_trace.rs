@@ -25,8 +25,8 @@
 //!   position note): `idAbs` (child 25) is the high byte, `idRel` (child 0) the low byte; a child
 //!   that a state does not send keeps its last value.
 //! - Position: the last `pos10` (child 27, read by [`AlcState::read`]) plus the last
-//!   `worldPosRel` (child 10) offset of [`nw_messages::offset_metres`] per axis (4/255 m per step
-//!   from `0x7f`, `0xff` being no offset). The rule is Observed to hold: see the player hits below.
+//!   `worldPosRel` (child 10) from [`nw_messages::relative_metres`] (4/255 m steps
+//!   over [-2, 2] m, with ff ff ff reserved for zero displacement).
 //! - Facing (Observed, rotation note; `nw_messages::alc::rotation_bytes` re-encodes all 3,648
 //!   retail values): the `rotation` quat (child 11) in smallest-three form; yaw 0 faces north
 //!   (+y) and a positive yaw turns to the west (counter-clockwise seen from above).
@@ -584,7 +584,7 @@ pub struct AlcTrack {
     id_abs: Option<u8>,
     id_rel: Option<u8>,
     pos10: Option<InputPosition>,
-    rel: [u8; AXES],
+    offset_metres: [f32; AXES],
     scope_mask: Option<u64>,
     full_body: Option<ScopeEntry>,
 }
@@ -1005,7 +1005,7 @@ impl AlcTrack {
                 ID_ABS_CHILD => self.id_abs = bytes.first().copied(),
                 POS_REL_CHILD => {
                     if let Ok(rel) = <[u8; AXES]>::try_from(bytes.as_slice()) {
-                        self.rel = rel;
+                        self.offset_metres = nw_messages::relative_metres(rel);
                     }
                 }
                 ROTATION_CHILD => sample.yaw = nw_messages::alc::rotation_yaw(bytes),
@@ -1025,7 +1025,7 @@ impl AlcTrack {
             sample.state_id = Some(u16::from_be_bytes([abs, rel]));
         }
         sample.position = self.pos10.map(|anchor| {
-            let [dx, dy, dz] = self.rel.map(nw_messages::offset_metres);
+            let [dx, dy, dz] = self.offset_metres;
             [anchor.x + dx, anchor.y + dy, anchor.z() + dz]
         });
         if let (Some(blob), Some(creature)) = (scope_blob, creature) {

@@ -47,17 +47,18 @@
 //! count.
 //!
 //! A member's place (member slot children 0 and 1, `groupMemberWorldPositionRelative` and
-//! `groupMemberWorldPositionAbsolute`, [`GroupPlace`]) is its world position, delta-compressed as
-//! the own player's `worldPosRel` and `worldPosAbs` (Observed, see [`GroupPlace`]).
+//! `groupMemberWorldPositionAbsolute`, [`GroupPlace`]) uses an absolute position followed by
+//! offsets from it (Observed, see [`GroupPlace`]).
 //!
 //! The leader's positions, the leader's ping, waypoints and houses are not sent by this server
 //! and read as [`MessageError::Unsized`].
 
-use crate::alc::{POS3_LEN, offset_from};
+use crate::alc::POS3_LEN;
 use crate::appearance::PlayerIconData;
-use crate::client_input::InputPosition;
+use crate::client_input::{INPUT_Z_MAX, INPUT_Z_MIN, InputPosition};
 use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
 use crate::payload::{BundleMember, MemberState};
+use crate::position::height_from_raw;
 use crate::slots::{read_children_64, read_slot_byte, write_children_64};
 use crate::social::text::{CharacterRef, read_text, write_text};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
@@ -322,14 +323,35 @@ pub struct GroupMemberPings {
 /// Retail (Observed, `raid_group_influence_race`, 17,070 group data bodies): every member slot
 /// of the player's own group, its own slot too, gets places; a member's place changes about
 /// every 0.83 s; a body with the absolute part has the relative part `7f7f7f` (no offset, 575 of
-/// 575), and else only the relative part changes, as the offset from the last absolute part in
-/// `worldPosRel` steps ([`offset_from`]). [`Self::moved_to`] keeps that rule.
+/// 575). Otherwise only the relative part changes. [`Self::moved_to`] keeps that rule.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GroupPlace {
     /// `groupMemberWorldPositionRelative`: the offset from the absolute part.
     pub relative: Option<[u8; POS3_LEN]>,
     /// `groupMemberWorldPositionAbsolute`: x, y and the raw height, as `pos10`.
     pub absolute: Option<InputPosition>,
+}
+
+/// Group member positions use 7f on each unchanged axis. Keep the group's
+/// inferred 4/255 m steps and height rounding independent of the ALC codec.
+fn group_offset(anchor: InputPosition, at: InputPosition) -> Option<[u8; POS3_LEN]> {
+    const ZERO: u8 = 0x7f;
+    const STEP_M: f32 = 4.0 / 255.0;
+    let step = |from: f32, to: f32| {
+        let steps = ((to - from) / STEP_M).round();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked to 127 steps either way"
+        )]
+        (steps.abs() <= f32::from(ZERO)).then(|| (f32::from(ZERO) + steps) as u8)
+    };
+    let height = |pos: InputPosition| height_from_raw(pos.z_raw, INPUT_Z_MIN, INPUT_Z_MAX);
+    Some([
+        step(anchor.x, at.x)?,
+        step(anchor.y, at.y)?,
+        step(height(anchor), height(at))?,
+    ])
 }
 
 impl GroupPlace {
@@ -339,12 +361,12 @@ impl GroupPlace {
     pub fn moved_to(self, at: InputPosition) -> Self {
         let kept = self.absolute.and_then(|anchor| {
             Some(Self {
-                relative: Some(offset_from(anchor, at)?),
+                relative: Some(group_offset(anchor, at)?),
                 absolute: Some(anchor),
             })
         });
         kept.unwrap_or(Self {
-            relative: offset_from(at, at),
+            relative: group_offset(at, at),
             absolute: Some(at),
         })
     }
@@ -1010,7 +1032,7 @@ mod tests {
         const FAR_M: f32 = 3.0;
         let start = test_position(100.0, 200.0);
         let first = GroupPlace::default().moved_to(start);
-        let zero = offset_from(start, start).expect("in reach");
+        let zero = [0x7f; POS3_LEN];
         assert_eq!(
             first,
             GroupPlace {
@@ -1021,8 +1043,7 @@ mod tests {
         let near = test_position(100.0 + NEAR_M, 200.0);
         let walked = first.moved_to(near);
         assert_eq!(walked.absolute, Some(start), "the same absolute part");
-        assert_eq!(walked.relative, offset_from(start, near));
-        assert_ne!(walked.relative, Some(zero));
+        assert_eq!(walked.relative, Some([0xbf, 0x7f, 0x7f]));
         let change = walked.change_from(first);
         assert_eq!(change.absolute, None, "the relative part alone");
         assert_eq!(change.relative, walked.relative);
@@ -1032,6 +1053,24 @@ mod tests {
         assert_eq!(jumped.relative, Some(zero));
         assert_eq!(jumped.change_from(walked), jumped, "both parts together");
         assert_eq!(walked.change_from(walked), GroupPlace::default());
+    }
+
+    #[test]
+    fn group_offsets_keep_their_signed_steps_and_height_rounding() {
+        let start = InputPosition {
+            x: 0.0,
+            y: 0.0,
+            z_raw: 39_552,
+        };
+        let first = GroupPlace::default().moved_to(start);
+        // The two raw heights straddle a rounding boundary for the ALC decoder.
+        let moved = first.moved_to(InputPosition {
+            x: -1.99,
+            y: 1.99,
+            z_raw: 39_659,
+        });
+        assert_eq!(moved.absolute, Some(start));
+        assert_eq!(moved.relative, Some([0x00, 0xfe, 0xf1]));
     }
 
     #[test]

@@ -20478,7 +20478,11 @@ pub(crate) mod tests {
         let outgoing = tick(&mut world, NOW).messages;
         assert_eq!(
             positions_seen_by(&world, &outgoing, &connection(1)),
-            vec![(1, 0.0), (GHOST_NUMBER, 10.0)]
+            // Remote first states carry 7f 7f 7f, half a step below the anchor.
+            vec![
+                (1, 0.0),
+                (GHOST_NUMBER, 10.0 + nw_messages::offset_metres(0x7f))
+            ]
         );
         let later = tick(&mut world, NOW + GHOST_TTL_MS + 1).messages;
         assert_eq!(seen_by(&world, &later, &connection(1)), vec![1]);
