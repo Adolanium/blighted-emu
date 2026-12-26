@@ -662,6 +662,10 @@
             {
               "check": "A save while an ability cooldown with no end runs (a Power Shot load) stores it and loads it back with no end (2026-12-17, tests). Bug (live 2026-12-17): its end did not fit the database column, so the whole progression save failed while the load ran.",
               "proof": "tests"
+            },
+            {
+              "check": "A player who logs out in a fight and whose body then dies keeps the open quests, the done quests and the cooldowns (2026-12-25, tests). Before, the death saved an empty quest list.",
+              "proof": "tests"
             }
           ]
         },
@@ -2538,6 +2542,10 @@
             {
               "check": "In a great axe whirlwind the player walks by the keys, up to 8 m/s with the speed upgrade, as in the game client (2026-12-25, tests against a record of the client). Before, the server kept the body still and pulled the player back.",
               "proof": "tests"
+            },
+            {
+              "check": "The stamina price of a block (2026-12-25, tests): it is lower against a mob of a lower level (5 % for each level, at least half; 858 of 1,075 retail blocks fit), it takes the shield's own stability (152 of 156), and a second blocked hit within half a second costs 15 % less. Not known: why 26 of 96 such great sword blocks fit neither price.",
+              "proof": "tests"
             }
           ]
         },
@@ -3206,6 +3214,14 @@
             {
               "check": "In a heavy aim of the fire staff the player walks by the keys at the speed of the game client, also with the haste of the staff's passive (2026-12-25, tests against a record of the client). Before, the server kept the body still.",
               "proof": "tests"
+            },
+            {
+              "check": "A bow shot at a mob loses damage from 30 m on, by the game's own numbers (2026-12-25, tests). Of 66 retail shots from more than 32 m this rule fits 33 and full damage fits 5; about half fit neither, and the cause is not known. Shots at players and the splash of the explosive arrow keep all damage.",
+              "proof": "tests"
+            },
+            {
+              "check": "Penetrating Shot and Evade Shot of the bow take the factor 1.2 of the ammo too (2026-12-25, tests): in a retail capture they hit 1.5 and 0.9 times as hard as a normal shot.",
+              "proof": "tests"
             }
           ]
         },
@@ -3723,6 +3739,30 @@
             {
               "check": "Event objects that go or open (2026-12-25, tests): the second door of the holdout opens after 71.3 s (the first retail player came through at 71.4 s; ours never opened), and the powder keg of the pirates explodes at 8.15 s and goes at 13.15 s (from the game data, no capture). Not done: the keg's explosion hurts nobody, because no capture shows whom it hits.",
               "proof": "tests"
+            },
+            {
+              "check": "Scorpion nests are objects (2026-12-25, tests): a nest stands with 27 health and a body; a hit opens it, one scorpion of level 1 comes out, and a lone nest is whole again after 360 s, as in the retail captures. Before, a nest was a mob. Not known: why 4 or 5 of 28 retail breaks gave no scorpion.",
+              "proof": "tests"
+            },
+            {
+              "check": "Sulfur pools that wait (2026-12-25, tests): the mobs of three of the five kinds of sulfur pool come when the first living player steps into the scene, as in the retail captures. Before, 540 mobs stood there at all times. Not known: when retail lets such a pool wait again.",
+              "proof": "tests"
+            },
+            {
+              "check": "Rare spawns (2026-12-25, tests): the 125 ghost scares of Weaver's Fen and Brightwood and the mirage elk come by the luck of their spawner (1 % at each throw), as the game data says; in 41 retail passes no ghost scare stood. Before, all stood at all times.",
+              "proof": "tests"
+            },
+            {
+              "check": "Two mobs of one place take turns by day and night, each by its own spawner (2026-12-25, tests): one coyote by day and another by night, and the same for six pairs of ghosts. Six blasts that the level file lists as mobs, and the animals of one scene that retail never shows, are gone.",
+              "proof": "tests"
+            },
+            {
+              "check": "The panthers of an ancient mage go in the moment her body goes, 10 s after her death, and come back with her (2026-12-25, tests with the five real mages; seen in one retail capture). Not known from a capture: that a panther which still lives goes too; the game data says so.",
+              "proof": "tests"
+            },
+            {
+              "check": "The mobs of an area get the buffs that their own spawner names (2026-12-25, tests): of 4,965 mobs in 249 retail captures the new way is wrong for 18, the old way for 4,616. Other players see only the effects that have a text, an icon or a look, as on the retail cards.",
+              "proof": "tests"
             }
           ]
         },
@@ -4037,6 +4077,18 @@
             {
               "check": "A mob's hit with more than one damage type (2026-12-25, tests): each part has its own armor share, and an effect that the mob holds adds its part (989 retail hits: 921 had wrong parts before, 2 now). A mob with the 25 % damage buff hits a quarter harder (217 retail hits: 5 right before, 184 now). Ward gems take their share off their own damage type. Not known: the size of a physical ward gem on retail.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob's call for help reaches only the classes that its own data names (2026-12-25, tests): boars call nobody, predators call predators only. Four bosses and a priest call nobody too; no capture proves that part.",
+              "proof": "tests"
+            },
+            {
+              "check": "The buffs of elite mobs hurt players (2026-12-25, tests): a blast 1.7 s after the mob's death, a pool that stays 7 s, an aura of 5 m, a turning beam each 10 s, a poison of 20 s and hits that cost more stamina to block. The times and sizes come from the retail captures. Not known: the exact width of the beam.",
+              "proof": "tests"
+            },
+            {
+              "check": "2,145 of 2,753 action numbers of the creatures are right (2026-12-25, tests), 783 before, and none got worse. Not known: the other 608.",
+              "proof": "tests"
             }
           ]
         },
@@ -4234,7 +4286,7 @@
               "proof": "tests"
             },
             {
-              "check": "A player's normal shot with a bow, a musket or a blunderbuss takes the factor 1.2 of the game's default ammo, as the retail captures show (2026-12-25, tests). Rapid Shot (74 of 75 retail hits), Power Shot, Powder Burn and Stopping Power take it too; the explosive arrow does not (14 of 14). Thrown weapons and magic have no ammo factor. Not known: the blunderbuss abilities, the loss of damage over distance, and the same factor on a shot at another player.",
+              "check": "A player's normal shot with a bow, a musket or a blunderbuss takes the factor 1.2 of the game's default ammo, as the retail captures show (2026-12-25, tests). Rapid Shot (74 of 75 retail hits), Power Shot, Powder Burn and Stopping Power take it too; the explosive arrow does not (14 of 14). Thrown weapons and magic have no ammo factor. Not known: the blunderbuss abilities, and the same factor on a shot at another player.",
               "proof": "tests"
             },
             {
@@ -8012,5 +8064,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-25",
-  "lastCommit": "9d1e0a6e"
+  "lastCommit": "8d42783b"
 }
