@@ -14,8 +14,9 @@
 //! targets of one swing). The script's `Homing` step turns and moves the attacker
 //! ([`super::script_step`]).
 //!
-//! A mob's swing is a wedge in front of its body ([`Wedge`]): mob-side values that its behavior
-//! tree will own.
+//! A mob's swing is the same cast: the shape of its damage clip on the server's own pose of the
+//! creature ([`swung`]). The swing of a mob that a pace moves, which has no clip, is a wedge
+//! in front of its body ([`Wedge`]).
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -28,10 +29,11 @@ use nw_formats::rigid::{
 use nw_sim_core::Position;
 
 use super::mob_timeline::yaw_toward;
+use crate::mob_ai::StrikeShape;
 use crate::mobs::{Capsule, HitBox};
 
 /// The player's body (collision note: the player slice's capsule).
-pub(super) const PLAYER_CAPSULE: Capsule = Capsule {
+pub(crate) const PLAYER_CAPSULE: Capsule = Capsule {
     radius_m: 0.4,
     height_m: 2.0,
     half_line_m: crate::mobs::UPRIGHT,
@@ -42,11 +44,10 @@ pub(super) const PLAYER_CAPSULE: Capsule = Capsule {
 /// be off by a metre.
 const STEP_SLACK_M: f32 = 1.0;
 
-/// Half the arc of a mob swing in front of its body. Best guess (run-15 combat study): the hit
-/// test of a creature is the collider of its weapon in its attack clip, which no data the
-/// emulator reads holds (the creature animation table has names only; Server.pak's trees test
-/// only the angle to start an attack); retail mob hits found the player within 18 degrees of the
-/// mob's facing on 16 of 17 hits and further off on one, so the arc keeps a margin over both.
+/// Half the arc of the swing of a mob that a pace moves, in front of its body. Best guess
+/// (run-15 combat study): its pace names no clip, so no hit shape; retail mob hits found the
+/// player within 18 degrees of the mob's facing on 16 of 17 hits and further off on one, so the
+/// arc keeps a margin over both.
 pub(super) const MOB_SWING_HALF_ARC_RAD: f32 = FRAC_PI_4;
 
 /// The turn from yaw `facing` to yaw `toward`, -π to π.
@@ -56,7 +57,7 @@ pub(super) fn turn(facing: f32, toward: f32) -> f32 {
 
 /// The world pose of a body at `at` facing yaw `facing` (0 north, positive to the west): the
 /// frame of a pose in the body's root space.
-pub(super) fn body_frame(at: Position, facing: f32) -> Rigid {
+pub(crate) fn body_frame(at: Position, facing: f32) -> Rigid {
     Rigid {
         rotation: quat_about_z(facing),
         translation: [at.x, at.y, at.z],
@@ -141,10 +142,68 @@ pub(super) fn nearest_volume(
 
 /// A melee shape at two poses (world space) and the space between them.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct SweptShape {
+pub(crate) struct SweptShape {
     pub(super) shape: ShapeKind,
     pub(super) from: Rigid,
     pub(super) to: Rigid,
+}
+
+/// Where a mob that swings is at a moment: the server time (sim ms) and the world pose of its
+/// body ([`body_frame`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SwingMoment {
+    pub(crate) at_ms: u64,
+    pub(crate) frame: Rigid,
+}
+
+/// The shape of a mob's damage window `strike` from moment `from` to moment `to`, in world
+/// space; `None` for a path without poses.
+pub(crate) fn swung(
+    strike: &StrikeShape,
+    from: SwingMoment,
+    to: SwingMoment,
+) -> Option<SweptShape> {
+    let pose = |moment: SwingMoment| {
+        // Attack times are a few seconds of milliseconds: exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        let into_ms = moment.at_ms.saturating_sub(strike.opens_ms) as f32;
+        let local = strike.path.pose_at(into_ms)?;
+        Some(moment.frame.then_local(&Rigid {
+            translation: scale(local.translation, strike.scale),
+            ..local
+        }))
+    };
+    Some(SweptShape {
+        shape: scaled(strike.path.shape, strike.scale),
+        from: pose(from)?,
+        to: pose(to)?,
+    })
+}
+
+/// `shape` at `factor` times its size.
+fn scaled(shape: ShapeKind, factor: f32) -> ShapeKind {
+    match shape {
+        ShapeKind::Sphere { radius_m } => ShapeKind::Sphere {
+            radius_m: radius_m * factor,
+        },
+        ShapeKind::Capsule {
+            radius_m,
+            half_height_m,
+        } => ShapeKind::Capsule {
+            radius_m: radius_m * factor,
+            half_height_m: half_height_m * factor,
+        },
+        ShapeKind::Box { half_extents_m } => ShapeKind::Box {
+            half_extents_m: scale(half_extents_m, factor),
+        },
+        ShapeKind::Cylinder {
+            radius_m,
+            half_height_m,
+        } => ShapeKind::Cylinder {
+            radius_m: radius_m * factor,
+            half_height_m: half_height_m * factor,
+        },
+    }
 }
 
 /// The farthest point along `direction` of the core of `shape` (the shape without its round
@@ -196,7 +255,7 @@ impl SweptShape {
     /// Whether a body of capsule `body` standing at `at` touches the shape anywhere between its
     /// two poses: its core is the upright segment of its height, drawn along its middle line
     /// when it lies along the creature.
-    pub(super) fn touches(&self, at: Position, body: Capsule) -> bool {
+    pub(crate) fn touches(&self, at: Position, body: Capsule) -> bool {
         let low = at.z + body.radius_m;
         let high = at.z + (body.height_m - body.radius_m).max(body.radius_m);
         let [half_x, half_y] = body.half_line_m;
@@ -583,6 +642,43 @@ mod tests {
             [0.0, 0.0, 1.0],
         ];
         assert_eq!(nearest_on_simplex(&around), None, "the origin inside");
+    }
+
+    /// The shape of a mob's clip goes with its body: turned by the body's facing, at the model's
+    /// scale, and along its path as the window runs.
+    #[test]
+    fn a_mob_s_shape_goes_with_its_body_and_along_its_path() {
+        const SCALE: f32 = 2.0;
+        const STEP_MS: f32 = 100.0;
+        const OPENS_MS: u64 = 5_000;
+        let strike = StrikeShape {
+            path: std::sync::Arc::new(nw_content::player_attacks::ShapePath {
+                shape: ShapeKind::Sphere { radius_m: 0.25 },
+                step_ms: STEP_MS,
+                poses: vec![
+                    Rigid::translation([0.0, 0.5, 0.5]),
+                    Rigid::translation([0.0, 1.5, 0.5]),
+                ],
+            }),
+            opens_ms: OPENS_MS,
+            scale: SCALE,
+        };
+        // Facing west: the shape reaches to -x, 0.5 m around 1 m and then 3 m from the body.
+        let moment = |at_ms| SwingMoment {
+            at_ms,
+            frame: body_frame(ORIGIN, FRAC_PI_2),
+        };
+        let touches = |from_ms, to_ms, x| {
+            swung(&strike, moment(from_ms), moment(to_ms))
+                .expect("a path")
+                .touches(at(x, 0.0), BODY)
+        };
+        assert!(touches(OPENS_MS, OPENS_MS, -1.9), "1 + 0.5 + 0.5 m");
+        assert!(!touches(OPENS_MS, OPENS_MS, -2.1));
+        assert!(!touches(OPENS_MS, OPENS_MS, 1.0), "behind it");
+        assert!(touches(OPENS_MS, OPENS_MS + 100, -3.9), "at the path's end");
+        assert!(touches(OPENS_MS, OPENS_MS + 100, -2.5), "swept on the way");
+        assert!(!touches(OPENS_MS + 100, OPENS_MS + 200, -1.5), "it went by");
     }
 
     #[test]

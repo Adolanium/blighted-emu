@@ -137,6 +137,7 @@ fn reels(
         tags: creature.tag_state(&[], &[]),
         facing: None,
         stood_up: true,
+        turn_rad: None,
     };
     let mut answers = Vec::new();
     let mut events = (0u32..).zip(&chain.events).peekable();

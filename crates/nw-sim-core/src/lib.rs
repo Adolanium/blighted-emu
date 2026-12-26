@@ -32,7 +32,9 @@ pub mod walk_map;
 pub mod way_search;
 
 pub use among::{AmongCharacters, CharacterBody};
-pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, walk_within};
+pub use brain::{
+    BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, step_toward, walk_within,
+};
 pub use camera_check::CameraView;
 pub use cells::{CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, level_bounds};
 pub use character::{

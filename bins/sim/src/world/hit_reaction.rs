@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The hit reaction (stagger) of a player that a mob hits (player hit reaction study,
-//! 2026-11-12; notes in `local-data/notes/2026-11-12-combat-left.md`).
+//! The hit reaction (stagger) of a player that a mob hits (findings
+//! `2026-11-11-package-1-combat-truth.md`, part "Player hit reaction on the wire").
 //!
 //! Observed (`playeractions_reaction.actionlist`, build 25810808), the two full-body actions the
 //! server starts:

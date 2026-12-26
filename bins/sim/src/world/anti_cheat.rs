@@ -363,9 +363,9 @@ struct DamageWindow {
     total: u64,
     /// The highest ceiling of the hits since then: the rate holds the attacker's strongest
     /// attack, not only the newest one. A row of coefficient 0 (the musket's Sticky Bomb as it
-    /// sticks, `Musket_StickyBomb_Projectile`) hits [`nw_sim_core::combat::MIN_HIT`] and has a ceiling of 2; live
-    /// 2026-12-19 04:15:19.842 (sim-3), its 1 point on a dragon the same player's bow hit for
-    /// some thousand points in the window flagged `above_rate`.
+    /// sticks, `Musket_StickyBomb_Projectile`) has a ceiling of 0; live 2026-12-19 04:15:19.842
+    /// (sim-3), its hit on a dragon the same player's bow hit for some thousand points in the
+    /// window flagged `above_rate`.
     ceiling: u32,
 }
 
@@ -865,7 +865,6 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_sim_core::Position;
-    use nw_sim_core::combat::MIN_HIT;
 
     use super::*;
     use nw_messages::{ClientControls, ClientInputMsg, InputDevice, LookDir};
@@ -1219,8 +1218,8 @@ mod tests {
 
     /// Live 2026-12-19 04:15:19.842 (sim-3): a bow hit a dragon for some thousand points in the
     /// window, then the musket's Sticky Bomb stuck to it (`Musket_StickyBomb_Projectile`:
-    /// coefficient 0, no crit) for its 1 point, and the rate check flagged `above_rate` at the
-    /// bomb's ceiling of 2.
+    /// coefficient 0, no crit), and the rate check flagged `above_rate` at the bomb's own
+    /// ceiling.
     #[test]
     fn a_weak_row_after_strong_paced_hits_is_no_damage_rate_flag() {
         /// The bow hits of the window before the bomb.
@@ -1231,7 +1230,7 @@ mod tests {
             ..ATTACK
         };
         let stick_ceiling = hit_ceiling(&stick);
-        assert_eq!(stick_ceiling, 2, "the least hit, doubled");
+        assert_eq!(stick_ceiling, 0, "a row without damage");
         let ceiling = hit_ceiling(&ATTACK);
         let mut window = DamageWindow::default();
         for hit in 0..STRONG_HITS {
@@ -1239,8 +1238,8 @@ mod tests {
         }
         let stuck_ms = START_MS + STRONG_HITS * INTERVAL_MS;
         assert!(
-            !window.add(MIN_HIT, stick_ceiling, INTERVAL_MS, stuck_ms),
-            "the bomb's 1 point"
+            !window.add(0, stick_ceiling, INTERVAL_MS, stuck_ms),
+            "the bomb as it sticks"
         );
     }
 

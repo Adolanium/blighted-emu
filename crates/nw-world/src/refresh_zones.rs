@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use nw_formats::objectstream::{Element, UUID_SIZE, lowercase_crc32};
 use serde::{Deserialize, Serialize};
 
+use crate::collision_index::Bounds;
 use crate::effect_areas::MIN_CORNERS;
 use crate::level_script::{LevelScriptError, SliceScript, Transform, slice_script};
 use crate::records::{Position, VitalsSpawn};
@@ -97,6 +98,15 @@ impl ZoneShape {
     pub fn holds(&self, position: Position) -> bool {
         let [x, y, z] = position;
         (self.ignores_height || self.spans(z)) && polygon_holds(&self.corners, x, y)
+    }
+
+    /// the box around it, with its own heights also when it ignores height
+    pub fn bounds(&self) -> Bounds {
+        let points = self
+            .corners
+            .iter()
+            .flat_map(|[x, y]| self.heights.map(|z| [*x, *y, z]));
+        Bounds::around(points)
     }
 }
 
@@ -340,18 +350,13 @@ pub fn zone_of_slice(root: &Element) -> Result<Option<SliceZone>, LevelScriptErr
     }))
 }
 
-/// the zones of `zones` that a spawner at `position` belongs to, by index. of zones on top of
-/// each other only those count that span its height too, when one does
+/// the zones of `zones` that a spawner at `position` belongs to, by index. a zone that ignores
+/// height counts on every floor (retail: 5 more of 780 returns fit than with only the zones that
+/// span the spawner's height, none fewer)
 pub fn zones_at(zones: &[RefreshZone], position: Position) -> Vec<u32> {
-    let holding: Vec<(u32, bool)> = (0..)
+    (0..)
         .zip(zones)
         .filter(|(_, zone)| zone.spawners.holds(position))
-        .map(|(index, zone)| (index, zone.spawners.spans(position[2])))
-        .collect();
-    let one_spans = holding.iter().any(|(_, spans)| *spans);
-    holding
-        .into_iter()
-        .filter(|(_, spans)| *spans || !one_spans)
         .map(|(index, _)| index)
         .collect()
 }
@@ -626,13 +631,13 @@ mod tests {
     }
 
     #[test]
-    fn a_spawner_takes_the_zone_on_its_own_floor() {
+    fn a_spawner_takes_the_zones_on_every_floor_that_ignore_height() {
         const PLACE: Position = [5.0, 5.0, 12.0];
-        let zone = |low: f32| {
+        let zone = |low: f32, ignores_height: bool| {
             let shape = ZoneShape {
                 corners: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
                 heights: [low, low + 10.0],
-                ignores_height: true,
+                ignores_height,
             };
             RefreshZone {
                 config: String::new(),
@@ -641,10 +646,9 @@ mod tests {
                 players: shape,
             }
         };
-        let (cellar, floor) = (zone(-20.0), zone(8.0));
-        let zones = [cellar.clone(), floor.clone(), zone(10.0)];
-        assert_eq!(zones_at(&zones, PLACE), [1, 2]);
-        assert_eq!(zones_at(&zones[..1], PLACE), [0], "no zone on its floor");
+        let (cellar, floor) = (zone(-20.0, true), zone(8.0, true));
+        let zones = [cellar.clone(), floor.clone(), zone(-20.0, false)];
+        assert_eq!(zones_at(&zones, PLACE), [0, 1]);
 
         let spawn = |zone_use| VitalsSpawn {
             position: PLACE,
@@ -659,6 +663,6 @@ mod tests {
         let mut vitals = [spawn(ZoneUse::Refresh), spawn(ZoneUse::None)];
         set_refresh_zones(&mut vitals, &[cellar, floor]);
         let zones = vitals.map(|spawn| spawn.respawn.expect("times").zones);
-        assert_eq!(zones, [vec![1], Vec::new()]);
+        assert_eq!(zones, [vec![0, 1], Vec::new()]);
     }
 }

@@ -6,12 +6,13 @@
 //! The file is a content container (magic `NWAI`) with a postcard body, as the content bundle.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::container::{
     ContainerError, ContainerSpec, decode_value, encode_value, read_file, write_file,
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
-use nw_content::player_attacks::{AttackMotion, Flight};
+use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -25,7 +26,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 14;
+const SCHEMA_VERSION: u32 = 15;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,12 +386,29 @@ pub struct EntityTrigger {
     pub condition: CageCondition,
 }
 
-/// The `Default` of a `SetMannequinTag` activity.
+/// A `SetMannequinTag` activity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagActivity {
     /// The conditions of the branches (`IfThenElse`) it is in; `True` for none: while they
     /// hold, the activity is on.
     pub condition: CageCondition,
+    /// Its `Conditional` cases in file order, then its `Default` (which always holds).
+    pub cases: Vec<(CageCondition, TagCase)>,
+}
+
+impl TagActivity {
+    /// The first case whose condition `holds`.
+    pub fn case(&self, holds: impl Fn(&CageCondition) -> bool) -> Option<&TagCase> {
+        self.cases
+            .iter()
+            .find(|(condition, _)| holds(condition))
+            .map(|(_, case)| case)
+    }
+}
+
+/// One case of a `SetMannequinTag` activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagCase {
     /// `TagName`.
     pub tag: NameId,
     /// `OnEnter`.
@@ -541,6 +559,76 @@ pub struct ProcWindow {
     pub end_s: Option<f32>,
     /// `<ProceduralParams>` element names and values.
     pub params: Vec<(NameId, NameId)>,
+    /// The path of a `CAGE-Damage` clip's hit shape in the creature's root space, model scale 1.
+    /// A clip of the creature's own database has one path. A clip of its weapon's database hangs
+    /// on the hand that the body's entry moves: one path per entry of
+    /// [`CageAction::variants`], in its order (one, in the bind pose, when the body has none).
+    /// `None`: a clip without a shape, or one whose attachment the creature does not have. Empty
+    /// for any other clip.
+    #[serde(with = "shape_paths_form")]
+    pub shapes: Vec<Option<Arc<ShapePath>>>,
+}
+
+/// How the file holds the shape paths: postcard has no field names, so the shape's kind, which
+/// [`nw_content::player_attacks::ShapeKind`] writes as a tag, is an enum here.
+mod shape_paths_form {
+    use std::sync::Arc;
+
+    use nw_content::player_attacks::{ShapeKind, ShapePath};
+    use nw_formats::rigid::Rigid;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "ShapeKind")]
+    enum Kind {
+        Sphere { radius_m: f32 },
+        Capsule { radius_m: f32, half_height_m: f32 },
+        Box { half_extents_m: [f32; 3] },
+        Cylinder { radius_m: f32, half_height_m: f32 },
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Path {
+        #[serde(with = "Kind")]
+        shape: ShapeKind,
+        step_ms: f32,
+        poses: Vec<Rigid>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        paths: &[Option<Arc<ShapePath>>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        paths
+            .iter()
+            .map(|path| {
+                path.as_ref().map(|path| Path {
+                    shape: path.shape,
+                    step_ms: path.step_ms,
+                    poses: path.poses.clone(),
+                })
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Option<Arc<ShapePath>>>, D::Error> {
+        let paths: Vec<Option<Path>> = Deserialize::deserialize(deserializer)?;
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                path.map(|path| {
+                    Arc::new(ShapePath {
+                        shape: path.shape,
+                        step_ms: path.step_ms,
+                        poses: path.poses,
+                    })
+                })
+            })
+            .collect())
+    }
 }
 
 /// One entry of a fragment in the creature's animation database.
@@ -631,6 +719,9 @@ pub struct CageAction {
     /// its activation stops holding (Inferred: `BlockBroken` has none, and its `ResetStamina`
     /// runs on its end).
     pub deactivation: Option<CageCondition>,
+    /// It ends by itself this many seconds before its fragment does (the `ExitOffsetSeconds` of
+    /// the `IfFragmentDone` in its `<DeactivationCondition>`); `None`: it names no such end.
+    pub end_offset_s: Option<f32>,
     /// Its `ActivateBlock` activities.
     pub blocks: Vec<BlockActivity>,
     /// `DisableStaminaRegen`: no stamina regen while this branch condition holds.
@@ -736,7 +827,9 @@ impl CageAction {
     /// its fragment; the undead berserker's `Berserker_Sword_Swing_Straight_Close` has none, and
     /// without an end the Quartermaster of "A Most Mysterious Tablet" stabbed once and then stood
     /// in its stab, sim test 2026-11-12, while the retail one hit a player beside it eight times
-    /// in 21 s, `12a_msq_08_destroyrune` ledger 108,777 to 130,076 ms). `None` when the fragment
+    /// in 21 s, `12a_msq_08_destroyrune` ledger 108,777 to 130,076 ms). It is over at the earlier
+    /// of that time and its own end (`end_offset_s`; Observed: of 83 retail moves whose own end
+    /// comes first 73 have that length, 9 the other; a lynx hop 0.57 s, not 0.8 s). `None` when the fragment
     /// loops or its length is Unknown. `facing_rad` is the turn the action plays its
     /// `DesiredFacing` blend space with ([`FragmentLength::seconds_at`]).
     pub fn done_after_s(&self, has_tag: &impl Fn(NameId) -> bool, facing_rad: f32) -> Option<f32> {
@@ -748,6 +841,7 @@ impl CageAction {
                 .find(|(condition, _)| condition.holds(has_tag))
                 .map_or(completion.default_offset_s, |(_, offset)| *offset)
         });
+        let offset = self.end_offset_s.map_or(offset, |end| end.max(offset));
         Some((length - offset).max(0.0))
     }
 }
@@ -1214,6 +1308,7 @@ mod tests {
                     start_s: 0.2,
                     end_s: Some(0.6),
                     params: vec![(1, 2)],
+                    shapes: Vec::new(),
                 }],
                 root_motion: None,
             }],
@@ -1316,6 +1411,7 @@ mod tests {
             weapon_variants: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -1339,6 +1435,24 @@ mod tests {
             None,
             "loops"
         );
+    }
+
+    /// `Hop_Left` of `lion_attack.actionlist`: its own end comes 0.25 s before the time at which
+    /// it tells the tree, and retail lions hop that long.
+    #[test]
+    fn a_move_is_over_at_its_own_end_when_that_comes_first() {
+        const LATE_S: f32 = 0.8;
+        let hop = |end_offset_s| CageAction {
+            end_offset_s,
+            ..gore()
+        };
+        let done = |end_offset_s| {
+            hop(end_offset_s)
+                .done_after_s(&|_| false, NO_FACING_RAD)
+                .expect("done")
+        };
+        assert!((done(None) - done(Some(0.0))).abs() < f32::EPSILON);
+        assert!(done(Some(LATE_S)) < done(None));
     }
 
     /// An action without a completion is done at its fragment's end (the undead berserker's

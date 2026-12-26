@@ -6,7 +6,7 @@
 //!
 //! - a point spawner in a zone: the respawn time of the zone's config (300 s, or 90 s for a
 //!   spawner with limited backfill), or sooner, once no player was in the zone for 120 s (its
-//!   dead mobs in one moment); in more than one zone the earliest (249 of 318)
+//!   dead mobs in one moment); in more than one zone the earliest
 //! - a point spawner in a zone of [`UNPROVEN_CONFIGS`]: a named mob after 90 s, an elite after its
 //!   own cooldown, when its spawner has a most cooldown; every other mob like one with no spawner
 //!   (2 of 31)
@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 
 use nw_sim_core::{Position, SpatialGrid};
+use nw_world::collision_index::BoxGrid;
 use nw_world::level_script::SpawnerKind;
 use nw_world::records::SpawnerRespawn;
 use nw_world::refresh_zones::{RefreshZone, ZoneUse};
@@ -114,47 +115,58 @@ fn zones_of<'a>(
         .filter_map(|index| Some((*index, zones.get(*index as usize)?)))
 }
 
-/// when each zone with a dead mob last had a player in it or lost a mob, by the zone's index
+/// when each zone last had a player in it
 #[derive(Debug, Default)]
-pub(super) struct ZoneVisits(HashMap<u32, u64>);
+pub(super) struct ZoneVisits {
+    /// where the player detectors of the zones stand
+    grid: BoxGrid,
+    /// by the zone's index
+    visited_ms: HashMap<u32, u64>,
+}
 
 impl ZoneVisits {
-    /// looks at `now_ms` which zones of `zones` the `players` stand in. `dead`: when each dead
-    /// mob died, and its spawner
-    pub fn look<'a>(
-        &mut self,
-        zones: &[RefreshZone],
-        dead: impl IntoIterator<Item = (u64, &'a SpawnerRespawn)>,
-        players: &[Position],
-        now_ms: u64,
-    ) {
-        let mut visits = HashMap::new();
-        for (died_ms, spawner) in dead {
-            for (index, _) in zones_of(spawner, zones) {
-                let visited = visits
-                    .entry(index)
-                    .or_insert_with(|| self.0.get(&index).copied().unwrap_or_default());
-                *visited = died_ms.max(*visited);
-            }
+    /// no visit yet to any of `zones`
+    pub fn of(zones: &[RefreshZone]) -> Self {
+        let bounds: Vec<_> = zones.iter().map(|zone| zone.players.bounds()).collect();
+        Self {
+            grid: BoxGrid::of(&bounds, |bounds| bounds),
+            visited_ms: HashMap::new(),
         }
-        for (index, visited) in &mut visits {
-            if let Some(zone) = zones.get(*index as usize)
-                && players
-                    .iter()
-                    .any(|player| zone.players.holds([player.x, player.y, player.z]))
-            {
-                *visited = now_ms;
-            }
-        }
-        self.0 = visits;
     }
 
-    /// whether a zone of `spawner` had no player for its short circuit time
-    pub fn emptied(&self, spawner: &SpawnerRespawn, zones: &[RefreshZone], now_ms: u64) -> bool {
+    /// looks at `now_ms` which zones of `zones` the `players` stand in
+    pub fn look(&mut self, zones: &[RefreshZone], players: &[Position], now_ms: u64) {
+        for player in players {
+            for index in self.grid.at(player.x, player.y) {
+                if zones
+                    .get(*index as usize)
+                    .is_some_and(|zone| zone.players.holds([player.x, player.y, player.z]))
+                {
+                    self.visited_ms.insert(*index, now_ms);
+                }
+            }
+        }
+    }
+
+    /// whether a zone of `spawner`, whose mob died at `died_ms`, had no player for its short
+    /// circuit time. the time runs from the last player in the zone, also from before the death,
+    /// and a later death does not start it again (466 of 780 retail returns fit, 448 when each
+    /// death starts it). from the death when the zone was empty that long already
+    pub fn emptied(
+        &self,
+        (spawner, died_ms): (&SpawnerRespawn, u64),
+        zones: &[RefreshZone],
+        now_ms: u64,
+    ) -> bool {
         zones_of(spawner, zones).any(|(index, zone)| {
-            self.0.get(&index).is_some_and(|visited_ms| {
-                now_ms.saturating_sub(*visited_ms) >= ms_of_s(zone.times.empty_s)
-            })
+            let empty_ms = ms_of_s(zone.times.empty_s);
+            let since_ms = self
+                .visited_ms
+                .get(&index)
+                .copied()
+                .filter(|visited_ms| visited_ms.saturating_add(empty_ms) > died_ms)
+                .unwrap_or(died_ms);
+            now_ms.saturating_sub(since_ms) >= empty_ms
         })
     }
 }
@@ -399,14 +411,14 @@ mod tests {
         const LAST_DEATH_MS: u64 = 30_000;
         let zones = [zone(ZONE_F, CONFIG_F)];
         let first = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
-        let deaths = [(0, &first), (LAST_DEATH_MS, &first)];
-        let mut visits = ZoneVisits::default();
-        visits.look(&zones, deaths, &[INSIDE], LEFT_MS);
+        let mut visits = ZoneVisits::of(&zones);
+        visits.look(&zones, &[INSIDE], LEFT_MS);
         let now_ms = LEFT_MS + EMPTY_MS;
-        visits.look(&zones, deaths, &[], now_ms - 1);
-        assert!(!visits.emptied(&first, &zones, now_ms - 1));
-        visits.look(&zones, deaths, &[], now_ms);
-        assert!(visits.emptied(&first, &zones, now_ms));
+        visits.look(&zones, &[], now_ms);
+        for died_ms in [0, LAST_DEATH_MS] {
+            assert!(!visits.emptied((&first, died_ms), &zones, now_ms - 1));
+            assert!(visits.emptied((&first, died_ms), &zones, now_ms));
+        }
 
         let both = [(1, 0), (2, LAST_DEATH_MS)].map(|(index, died_ms)| Waiting {
             zone_emptied: true,
@@ -416,22 +428,50 @@ mod tests {
         assert_eq!(due(&both, now_ms), [1, 2]);
     }
 
-    /// retail: `NH-MSQ-7.2`, three spiders of one zone back 120 s after the last of them died
+    /// zones far apart and on top of each other: a player visits those that hold it, no other
     #[test]
-    fn a_death_in_an_empty_zone_starts_its_time_again() {
-        const LAST_DEATH_MS: u64 = 60_000;
+    fn a_player_visits_only_the_zones_that_hold_it() {
+        const FAR_M: f32 = 5_000.0;
+        const NOW_MS: u64 = 1_000;
+        let near = zone(ZONE_F, CONFIG_F);
+        let mut far = near.clone();
+        for corner in &mut far.players.corners {
+            *corner = corner.map(|value| value + FAR_M);
+        }
+        let zones = [near.clone(), far, near];
+        let mut visits = ZoneVisits::of(&zones);
+        visits.look(&zones, &[INSIDE], NOW_MS);
+        assert_eq!(visits.visited_ms, HashMap::from([(0, NOW_MS), (2, NOW_MS)]));
+
+        let in_far = Position {
+            x: INSIDE.x + FAR_M,
+            y: INSIDE.y + FAR_M,
+            z: INSIDE.z,
+        };
+        visits.look(&zones, &[in_far], 2 * NOW_MS);
+        assert_eq!(visits.visited_ms.get(&1), Some(&(2 * NOW_MS)));
+        assert_eq!(visits.visited_ms.get(&0), Some(&NOW_MS));
+    }
+
+    /// a mob shot from outside its zone: the player left before it died, and its time runs from
+    /// then. in a zone that was empty for longer it runs from the death
+    #[test]
+    fn the_empty_time_of_a_zone_runs_from_its_last_player() {
+        const LEFT_MS: u64 = 1_000;
+        const SOON_MS: u64 = 61_000;
+        const LATE_MS: u64 = 400_000;
         let zones = [zone(ZONE_F, CONFIG_F)];
         let spider = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
-        let mut visits = ZoneVisits::default();
-        visits.look(&zones, [(0, &spider)], &[], 1);
-        visits.look(
-            &zones,
-            [(0, &spider), (LAST_DEATH_MS, &spider)],
-            &[],
-            EMPTY_MS,
+        let mut visits = ZoneVisits::of(&zones);
+        assert!(
+            !visits.emptied((&spider, LATE_MS), &zones, LATE_MS),
+            "no player yet"
         );
-        assert!(!visits.emptied(&spider, &zones, EMPTY_MS));
-        assert!(visits.emptied(&spider, &zones, LAST_DEATH_MS + EMPTY_MS));
+        visits.look(&zones, &[INSIDE], LEFT_MS);
+        for (died_ms, back_ms) in [(SOON_MS, LEFT_MS + EMPTY_MS), (LATE_MS, LATE_MS + EMPTY_MS)] {
+            assert!(!visits.emptied((&spider, died_ms), &zones, back_ms - 1));
+            assert!(visits.emptied((&spider, died_ms), &zones, back_ms));
+        }
     }
 
     /// retail: `99f_msq_er_meetwiseman` 114.5 s, a spearman back 300.0 s after its death with
@@ -440,10 +480,10 @@ mod tests {
     fn a_player_in_the_zone_waits_for_its_time() {
         let zones = [zone(ZONE_F, CONFIG_F)];
         let spearman = spawner([360.0, 0.0], ZoneUse::Refresh, &[0]);
-        let mut visits = ZoneVisits::default();
+        let mut visits = ZoneVisits::of(&zones);
         for now_ms in [EMPTY_MS, LONGEST_MS - 1, LONGEST_MS] {
-            visits.look(&zones, [(0, &spearman)], &[INSIDE], now_ms);
-            assert!(!visits.emptied(&spearman, &zones, now_ms));
+            visits.look(&zones, &[INSIDE], now_ms);
+            assert!(!visits.emptied((&spearman, 0), &zones, now_ms));
         }
         let mob = [Waiting {
             comeback: Comeback::Zone(LONGEST_MS),

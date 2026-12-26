@@ -42,7 +42,7 @@ use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
-    walk_within, weighted,
+    step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::records::SpawnerRespawn;
@@ -89,9 +89,10 @@ const STRANDED_MS: u64 = 120_000;
 pub const WAKE_RESCAN_M: f32 = 10.0;
 /// The starts of the vitals categories of the encounter spawns that do not stand as spawns
 /// ([`is_unrun`]): the invasion's mobs (`VitalsCategoryData` `Invasion_Bomber`,
-/// `Invasion_Grunt`, `Invasion_Sniper`, ...), which the open map does not run, and the corrupted
-/// breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
-const UNRUN_ENCOUNTER_CATEGORIES: [&str; 2] = ["Invasion_", "Darkness"];
+/// `Invasion_Grunt`, `Invasion_Sniper`, ...) and the season 1 and 2 events'
+/// (`Season_02_Event_Sulfur_Elemental_Soldier_Wave_4`, ...), which the open map does not run,
+/// and the corrupted breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
+const UNRUN_ENCOUNTER_CATEGORIES: [&str; 4] = ["Invasion_", "Darkness", "Season_01_", "Season_02_"];
 
 /// The first mob's number after [`MOB_ENTITY_BASE`]. A number whose low 32 bits are all zero
 /// gives a `GdeRef` that the client takes but never shows: in every live run the first spawned
@@ -980,8 +981,15 @@ pub struct SpawnFilter<'a> {
 
 /// How far from its group's place the level file puts an encounter spawn of a spawn group
 /// (Observed: 0 to 0.62 m at the storm priest's group, his minion spawn points; the script
-/// spawns the priest 5 m from there).
-const SPAWN_GROUP_M: f32 = 2.0;
+/// spawns the priest 5 m from there; 3.0 m for `Naga_Fire` at the five world boss groups. Live
+/// 2026-12-26 06:26 UTC two of them stood there with no world boss, could not walk to the player
+/// and wiped the place with their `Victory` as their tree says).
+const SPAWN_GROUP_M: f32 = 3.5;
+
+/// How far from its capital a level spawn of an area spawn group stands. Observed (level file):
+/// all ten stand on the five capitals; a corpse of the place itself lies 3.13 m from one of them
+/// (`CK_Undead_Bloated_Corpse_10WS03d`, 7647.1 1547.1) and stays.
+const AREA_GROUP_M: f32 = 2.0;
 
 /// Whether the encounter spawn `spawn` belongs to a spawn group at one of `places`.
 pub(crate) fn in_scripted_group(spawn: &VitalsSpawn, places: &[[f32; 3]]) -> bool {
@@ -1024,6 +1032,10 @@ pub fn sim_spawns(
 ///   `_dt1` twice in the aliases); the encounter runner spawns a breach's mobs of its own
 ///   difficulty itself (`world::dungeon_script`, breaches note 2026-11-11), so none of these
 ///   stands as a spawn.
+/// - the season 1 and 2 events' (`Season_01_Event`, `Season_02_Event_Sulfur_Elemental_*`), up to
+///   83 at one point. Retail players passed within 40 m of these spawns and of the world bosses'
+///   357 times and no recording has one of the mobs. Live 2026-12-26 06:22 UTC: all the waves of
+///   one event stood at (12940, 6766).
 ///
 /// With the categories that start so, 59,214 of the open map's 115,965 spawns are left out (sim
 /// log 2026-10-31). Awake, one fort's 2,226 ran the sim's mob tick to 175 ms (live hunt). Retail
@@ -1280,6 +1292,7 @@ impl Mobs {
     /// takes the refresh zones of the level, that the spawns name by index
     /// ([`nw_world::records::SpawnerRespawn::zones`])
     pub fn set_refresh_zones(&mut self, zones: Arc<[RefreshZone]>) {
+        self.zone_visits = ZoneVisits::of(&zones);
         self.refresh_zones = zones;
     }
 
@@ -1693,7 +1706,7 @@ impl Mobs {
             || self
                 .area_groups
                 .iter()
-                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= SPAWN_GROUP_M)
+                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= AREA_GROUP_M)
     }
 
     /// Spawns a GM mob of `spawn` with the design overrides `ai` (a script mob's waypoints),
@@ -1971,7 +1984,7 @@ impl Mobs {
 
     /// The scale of the model of mob `entity` ([`TreeMind::set_scale`]); [`PLAIN_SCALE`] for a
     /// mob without a tree.
-    fn model_scale(&self, entity: u64) -> f32 {
+    pub fn model_scale(&self, entity: u64) -> f32 {
         self.tree(entity).map_or(PLAIN_SCALE, TreeMind::scale)
     }
 
@@ -2017,20 +2030,13 @@ impl Mobs {
             .and_then(|pace| pace.reach)
     }
 
-    /// Mob `entity` lunges up to `max_m` toward `to` in its swing, inside its leash; where it is
-    /// then.
+    /// Mob `entity` lunges up to `max_m` toward `to` in its swing; where it is then. Its leash
+    /// does not hold it: its tree walks it home once it is too far out. Held in the leash circle,
+    /// even a lunge of 0 m put an alligator that fought 100 m from its spawn 30 m back in one
+    /// step (live 2026-12-26 05:55).
     pub fn lunge(&mut self, entity: u64, to: Position, max_m: f32) -> Option<Position> {
-        let index = spawn_index(entity)?;
-        let (spawn, leash_m) = match self.personal.get(&index) {
-            Some(personal) => (position_of(&personal.spawn), personal.leash_m),
-            None => {
-                let spawn = self.spawn_of(index)?;
-                let leash = self.leash_of(spawn, None);
-                (position_of(spawn), leash)
-            }
-        };
-        let mob = self.live.get_mut(&index)?;
-        mob.position = walk_within(mob.position, to, max_m, spawn, leash_m);
+        let mob = self.live.get_mut(&spawn_index(entity)?)?;
+        mob.position = step_toward(mob.position, to, max_m);
         Some(mob.position)
     }
 
@@ -2696,15 +2702,7 @@ impl Mobs {
             .filter_map(|(index, mob)| Some((*index, mob.dead_since_ms?)))
             .collect();
         let places: Vec<Position> = players.iter().map(|player| player.position).collect();
-        let mut zone_visits = std::mem::take(&mut self.zone_visits);
-        zone_visits.look(
-            &self.refresh_zones,
-            dead.iter()
-                .filter_map(|(index, died_ms)| Some((*died_ms, self.spawner_of(*index)?))),
-            &places,
-            now_ms,
-        );
-        self.zone_visits = zone_visits;
+        self.zone_visits.look(&self.refresh_zones, &places, now_ms);
         let mut waiting = Vec::with_capacity(dead.len());
         for (index, died_ms) in dead {
             let Some(place) = self.spawn_of(index).map(position_of) else {
@@ -2713,7 +2711,7 @@ impl Mobs {
             let comeback = self.comeback_of(index);
             let zone_emptied = self.spawner_of(index).is_some_and(|spawner| {
                 self.zone_visits
-                    .emptied(spawner, &self.refresh_zones, now_ms)
+                    .emptied((spawner, died_ms), &self.refresh_zones, now_ms)
             });
             let Some(mob) = self.live.get_mut(&index) else {
                 continue;
@@ -3166,6 +3164,13 @@ impl Mobs {
     /// The guard stamina mob `entity` has now, when it can block ([`TreeMind::guard_stamina`]).
     pub fn guard_stamina(&self, entity: u64) -> Option<f32> {
         self.tree(entity).and_then(TreeMind::guard_stamina)
+    }
+
+    /// Whether the action of swing `swing` of mob `entity` still plays
+    /// ([`TreeMind::plays_swing`]).
+    pub fn plays_swing(&self, entity: u64, swing: u32) -> bool {
+        self.tree(entity)
+            .is_some_and(|tree| tree.plays_swing(swing))
     }
 
     /// Where mob `entity` faces (its tree's yaw: forward is `(-sin, cos)`).
@@ -3632,6 +3637,7 @@ mod tests {
     fn the_open_map_leaves_out_the_encounters_it_does_not_run() {
         const SNIPER: &str = "invasion_sniper";
         const SWARMER: &str = "corruption_swarmer_dt1";
+        const EVENT_SOLDIER: &str = "season_02_event_sulfur_elemental_soldier_wave_4";
         let kill_types = KillTypes::build([
             (
                 SNIPER.to_owned(),
@@ -3640,6 +3646,10 @@ mod tests {
             (
                 SWARMER.to_owned(),
                 "Corruption_Swarmer_DT1,Hostile,Corrupted,darkness".to_owned(),
+            ),
+            (
+                EVENT_SOLDIER.to_owned(),
+                "Season_02_Event_Sulfur_Elemental_Soldier_Wave_4,Hostile".to_owned(),
             ),
             (TEST_MOB.to_owned(), "Boar,Hostile".to_owned()),
         ]);
@@ -3654,12 +3664,14 @@ mod tests {
             encounter(1.0, SWARMER),
             standing_swarmer.clone(),
             quest_boar.clone(),
+            encounter(4.0, EVENT_SOLDIER),
         ];
         let ai = [
             marked_ai(0.0),
             marked_ai(1.0),
             marked_ai(2.0),
             marked_ai(3.0),
+            marked_ai(4.0),
         ];
         let filter = |open_map| SpawnFilter {
             scripted: false,
@@ -3699,6 +3711,8 @@ mod tests {
         let spawns = [
             at(GROUP[0], true),
             at(GROUP[0] + 0.6, true),
+            // `Naga_Fire` of a world boss group
+            at(GROUP[0] + 3.0, true),
             at(GROUP[0] + 0.6, false),
             at(GROUP[0] + 40.0, true),
         ];
@@ -3710,7 +3724,7 @@ mod tests {
             scripted_at: &[GROUP],
         };
         let (kept, _) = sim_spawns(&spawns, &[], filter);
-        assert_eq!(&*kept, &spawns[2..]);
+        assert_eq!(&*kept, &spawns[3..]);
     }
 
     #[test]
@@ -4051,6 +4065,22 @@ mod tests {
             "on the slope: {landed:?}"
         );
         assert_eq!(at(&mobs, 0), landed);
+    }
+
+    /// Live 2026-12-26 05:55: an alligator that fought 100 m from its spawn went 30 m back in one
+    /// step at each swing, though it had nothing to lunge.
+    #[test]
+    fn a_swing_leaves_a_mob_out_of_its_leash_where_it_stands() {
+        const FROM_SPAWN_M: f32 = 100.0;
+        const LUNGE_M: f32 = 1.0;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let far = player_at(SPAWN_X + FROM_SPAWN_M).position;
+        mobs.get_mut(mob_entity(0)).expect("a mob").position = far;
+        let target = player_at(SPAWN_X + FROM_SPAWN_M + 2.0 * LUNGE_M).position;
+        assert_eq!(mobs.lunge(mob_entity(0), target, 0.0), Some(far));
+        let lunged = mobs.lunge(mob_entity(0), target, LUNGE_M).expect("lunged");
+        assert!((lunged.x - far.x - LUNGE_M).abs() < 1e-3, "{lunged:?}");
     }
 
     /// Flat ground with a wall 2 m east of [`SPAWN_X`].
@@ -6626,7 +6656,7 @@ mod retail_tests {
             spawn.vitals_id == id
                 && spawn.level == BARREL_LEVEL
                 && (spawn.position[0] - CAPITAL[0]).hypot(spawn.position[1] - CAPITAL[1])
-                    <= SPAWN_GROUP_M
+                    <= AREA_GROUP_M
         }));
         // The slice of each gimmick group is a start object of the encounter objects table,
         // with the group's asset: retail's own card (`world::encounter_roots`).
@@ -7078,13 +7108,14 @@ mod retail_tests {
     #[test]
     fn janszoon_lands_most_close_attacks_on_a_player_who_circles_him() {
         // Live 2026-11-26: the first mate missed a player who moved around him (00:21 to 00:23
-        // UTC: 13 hits, 13 `out of reach`). A close attack lands when the player stands in the
-        // reach of its damage window from his body's middle while the window is open (the sim's
-        // swing judge, `SimWorld::mob_swing_reaches`). The player walks a circle of 2.5 m around
+        // UTC: 13 hits, 13 `out of reach`). A close attack lands when the shape of its damage
+        // window meets the player's body while the window is open (the sim's swing judge,
+        // `SimWorld::mob_swing_reaches`). The player walks a circle of 2.5 m around
         // his spawn. Sim check 2026-11-26: 20 of 20 close strikes land with the strafe facing of
         // `nw_sim_core::steering::StrafeFacing::Converge`, and 23 of 23 with the config's turn
         // cap, so at a walk the facing rule does not decide it; at the default speed of 5.5 m/s
         // both land 6 of 18 (Unknown: the retail rate against a player that fast).
+        use crate::world::hit_shape::{PLAYER_CAPSULE, SwingMoment, body_frame, swung};
         const FIGHT_MS: u64 = 120_000;
         const CIRCLE_M: f32 = 2.5;
         /// how fast the player walks round, m/s
@@ -7097,11 +7128,10 @@ mod retail_tests {
             &[(JANSZOON_ID, asset(JANSZOON))],
         );
         let mob = mob_entity(0);
-        let body_m = mobs.capsule(mob).radius_m;
         let mut fragments = Vec::new();
         let mut serial = None;
-        // The open close strikes: until when each is judged, and its reach.
-        let mut open: Vec<(u64, f32)> = Vec::new();
+        // The open close strikes, each with the moment it was judged last.
+        let mut open: Vec<(crate::mob_ai::Strike, Option<SwingMoment>)> = Vec::new();
         let (mut landed, mut missed) = (0_usize, 0_usize);
         let centre = at(&mobs, 0);
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
@@ -7124,18 +7154,25 @@ mod retail_tests {
                 .filter_map(|hit| hit.strike)
                 .filter(|_| close)
             {
-                open.push((
-                    strike.open_until_ms.unwrap_or(now),
-                    strike.reach.reach_m + body_m + nw_sim_core::character::PLAYER_RADIUS_M,
-                ));
+                open.push((strike, None));
             }
             played(&mobs, mob, &mut serial, &mut fragments);
-            let distance = at(&mobs, 0).horizontal_distance(player.position);
-            open.retain(|(until_ms, reach_m)| {
-                if distance <= *reach_m {
+            let moment = SwingMoment {
+                at_ms: now,
+                frame: body_frame(at(&mobs, 0), mobs.facing(mob).expect("a tree")),
+            };
+            open.retain_mut(|(strike, judged)| {
+                let shape = strike.shape.as_ref().expect("a hit shape");
+                let from = judged.unwrap_or(SwingMoment {
+                    at_ms: shape.opens_ms,
+                    ..moment
+                });
+                *judged = Some(moment);
+                let swept = swung(shape, from, moment).expect("a path");
+                if swept.touches(player.position, PLAYER_CAPSULE) {
                     landed += 1;
                     false
-                } else if now >= *until_ms {
+                } else if strike.open_until_ms.is_none_or(|until_ms| now >= until_ms) {
                     missed += 1;
                     false
                 } else {

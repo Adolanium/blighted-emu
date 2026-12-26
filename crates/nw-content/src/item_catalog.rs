@@ -5,20 +5,34 @@
 //! keeps its first row, as the sim's index does.
 //!
 //! Each item has its English name, the trading groups the game sorts it in (`TradingCategory`,
-//! `TradingFamily`, `TradingGroup`), its tier, gear score, rarity, stack size and icon.
+//! `TradingFamily`, `TradingGroup`), its tier, gear score, rarity, stack size and icon, its fixed
+//! perks and the numbers of its stats row.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
 use crate::Tables;
 use crate::bundle::english;
-use crate::generated::{MasterItemDefinitions, VariationData};
+use crate::generated::{
+    ArmorItemDefinitions, MasterItemDefinitions, VariationData, WeaponItemDefinitions,
+};
 use crate::starter::{HOUSING_ITEM_TYPE, housing_item_rows};
+use crate::table::Table;
 
 /// The category of an item with no `TradingCategory` and no `ItemType` (our choice: the data
 /// gives such an item no group).
 pub const OTHER_CATEGORY: &str = "Other";
+/// The trading category of each `ItemType` whose rows mostly name none (Observed: 26,150 of
+/// 33,699 weapon and armor rows), so that one kind of gear is not in two groups.
+const CATEGORY_OF_TYPE: [(&str, &str); 3] = [
+    ("Weapon", "Weapons"),
+    ("Armor", "Apparel"),
+    ("Resource", "Resources"),
+];
+/// Steps a stat has in 1: the sheets hold the noise of their spreadsheet
+/// (`6.4999999999999997E-3`).
+const STAT_STEPS: f64 = 10_000.0;
 /// The highest rarity a count of fixed perks gives: legendary (our choice, as the client's item
 /// tooltips: one rarity step per fixed perk, from common at none to legendary at four).
 pub const MAX_PERK_RARITY: u32 = 4;
@@ -30,7 +44,10 @@ pub struct CatalogItem {
     pub id: String,
     /// The English text of `Name`; the id when the text has none.
     pub name: String,
-    /// `TradingCategory`; else `ItemType`; else [`OTHER_CATEGORY`].
+    /// Whether the text has its name: the client shows no name for an item without one.
+    pub named: bool,
+    /// `TradingCategory`; else that of its `ItemType` ([`CATEGORY_OF_TYPE`]); else its
+    /// `ItemType`; else [`OTHER_CATEGORY`].
     pub category: String,
     /// `TradingFamily`.
     pub family: Option<String>,
@@ -50,8 +67,12 @@ pub struct CatalogItem {
     /// `MaxStackSize`.
     pub max_stack: Option<u32>,
     /// The icon file name: the last part of `IconPath` without its extension, lower case
-    /// ([`icon_stem`]).
+    /// ([`icon_stem`]); a piece of gear without one has that of its appearance.
     pub icon: Option<String>,
+    /// The English names of its fixed perks (`Perk1` to `Perk5`), or their ids.
+    pub perks: Vec<String>,
+    /// The numbers of its weapon or armor row, as short lines.
+    pub stats: Vec<String>,
     /// A housing item (furniture and other placed items).
     pub housing: bool,
 }
@@ -65,13 +86,14 @@ pub struct ItemCatalog {
 impl ItemCatalog {
     /// The items of `tables`, named by the English `text`.
     pub fn from_tables(tables: &Tables, text: &BTreeMap<String, String>) -> Self {
+        let gear = GearRows::of(tables);
         let mut sheets: Vec<_> = tables.master_item_definitions.iter().collect();
         sheets.sort_by(|left, right| left.unique_id.as_bytes().cmp(right.unique_id.as_bytes()));
         let master = sheets
             .into_iter()
             .flat_map(|table| &table.rows)
             .filter(|row| row.item_type.as_deref() != Some(HOUSING_ITEM_TYPE))
-            .map(|row| master_item(row, text));
+            .map(|row| master_item(row, &gear, text));
         let housing = housing_item_rows(tables).filter_map(|row| housing_item(row, text));
         let mut seen = HashSet::new();
         let items = master
@@ -117,28 +139,165 @@ fn number(value: Option<i64>) -> Option<u32> {
     value.and_then(|value| u32::try_from(value).ok())
 }
 
-fn name_of(key: Option<&str>, text: &BTreeMap<String, String>, id: &str) -> String {
-    key.and_then(|key| english(text, key))
-        .map_or_else(|| id.to_owned(), str::to_owned)
+fn name_of(key: Option<&str>, text: &BTreeMap<String, String>, id: &str) -> (String, bool) {
+    let name = key.and_then(|key| english(text, key));
+    (name.unwrap_or(id).to_owned(), name.is_some())
+}
+
+/// The rows that the gear of `MasterItemDefinitions` points to, each by its lower-case id.
+struct GearRows<'a> {
+    weapons: HashMap<String, &'a WeaponItemDefinitions>,
+    armors: HashMap<String, &'a ArmorItemDefinitions>,
+    /// The icon cell of each appearance.
+    weapon_icons: HashMap<String, &'a str>,
+    armor_icons: HashMap<String, &'a str>,
+    /// The name key of each perk.
+    perks: HashMap<String, &'a str>,
+}
+
+/// The rows of `sheets`, each with the lower-case id and the value that `read` gives.
+fn rows_by_id<'a, Row, Value>(
+    sheets: &'a [Table<Row>],
+    read: impl Fn(&'a Row) -> Option<(&'a str, Value)>,
+) -> HashMap<String, Value> {
+    let mut rows = HashMap::new();
+    for (id, value) in sheets.iter().flat_map(|table| &table.rows).filter_map(read) {
+        rows.entry(id.to_lowercase()).or_insert(value);
+    }
+    rows
+}
+
+impl<'a> GearRows<'a> {
+    fn of(tables: &'a Tables) -> Self {
+        Self {
+            weapons: rows_by_id(&tables.weapon_item_definitions, |row| {
+                Some((&row.weapon_id, row))
+            }),
+            armors: rows_by_id(&tables.armor_item_definitions, |row| {
+                Some((&row.weapon_id, row))
+            }),
+            weapon_icons: rows_by_id(&tables.weapon_appearance_definitions, |row| {
+                Some((&row.weapon_appearance_id, row.icon_path.as_deref()?))
+            }),
+            armor_icons: rows_by_id(&tables.armor_appearance_definitions, |row| {
+                Some((&row.item_id, row.icon_path.as_deref()?))
+            }),
+            perks: rows_by_id(&tables.perk_data, |row| {
+                Some((&row.perk_id, row.display_name.as_deref()?))
+            }),
+        }
+    }
+
+    /// The icon of `row`: its own, else that of its appearance.
+    fn icon(&self, row: &MasterItemDefinitions) -> Option<String> {
+        let look = |icons: &HashMap<String, &str>, id: &Option<String>| {
+            icons
+                .get(&id.as_deref()?.to_lowercase())
+                .copied()
+                .and_then(icon_stem)
+        };
+        row.icon_path
+            .as_deref()
+            .and_then(icon_stem)
+            .or_else(|| look(&self.weapon_icons, &row.weapon_appearance_override))
+            .or_else(|| look(&self.armor_icons, &row.armor_appearance_m))
+    }
+
+    /// The numbers of the weapon or armor row of `row` that are not 0.
+    fn stats(&self, row: &MasterItemDefinitions) -> Vec<String> {
+        let Some(id) = row.item_stats_ref.as_deref().map(str::to_lowercase) else {
+            return Vec::new();
+        };
+        let line = |name: &str, value: Option<f64>| {
+            value
+                .filter(|value| *value != 0.0)
+                .map(|value| format!("{name} {}", (value * STAT_STEPS).round() / STAT_STEPS))
+        };
+        #[allow(clippy::cast_precision_loss, reason = "a weapon's damage")]
+        let whole = |value: Option<i64>| value.map(|value| value as f64);
+        if let Some(weapon) = self.weapons.get(&id) {
+            return [
+                line("Base damage", whole(weapon.base_damage)),
+                line("Critical chance", weapon.crit_chance),
+                line("Critical damage", weapon.crit_damage_multiplier),
+                line("Strength scaling", weapon.scaling_strength),
+                line("Dexterity scaling", weapon.scaling_dexterity),
+                line("Intelligence scaling", weapon.scaling_intelligence),
+                line("Focus scaling", weapon.scaling_focus),
+                line("Block stability", whole(weapon.block_stability)),
+                line(
+                    "Physical armor factor",
+                    weapon.physical_armor_set_scale_factor,
+                ),
+                line(
+                    "Elemental armor factor",
+                    weapon.elemental_armor_set_scale_factor,
+                ),
+                line("Weight", weapon.weight_override),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+        }
+        let Some(armor) = self.armors.get(&id) else {
+            return Vec::new();
+        };
+        armor
+            .weight_class
+            .iter()
+            .filter(|class| !class.is_empty())
+            .cloned()
+            .chain(
+                [
+                    line(
+                        "Physical armor factor",
+                        armor.physical_armor_set_scale_factor,
+                    ),
+                    line(
+                        "Elemental armor factor",
+                        armor.elemental_armor_set_scale_factor,
+                    ),
+                    line("Weight", armor.weight_override),
+                ]
+                .into_iter()
+                .flatten(),
+            )
+            .collect()
+    }
 }
 
 fn category_of(trading_category: Option<&String>, item_type: Option<&String>) -> String {
-    trading_category
-        .or(item_type)
-        .filter(|category| !category.is_empty())
-        .map_or_else(|| OTHER_CATEGORY.to_owned(), Clone::clone)
+    let given = |cell: Option<&String>| cell.filter(|text| !text.is_empty()).cloned();
+    given(trading_category)
+        .or_else(|| {
+            let item_type = given(item_type)?;
+            let category = CATEGORY_OF_TYPE.iter().find(|(own, _)| *own == item_type);
+            Some(category.map_or(item_type, |(_, category)| (*category).to_owned()))
+        })
+        .unwrap_or_else(|| OTHER_CATEGORY.to_owned())
 }
 
-fn master_item(row: &MasterItemDefinitions, text: &BTreeMap<String, String>) -> CatalogItem {
-    let fixed_perks = [&row.perk1, &row.perk2, &row.perk3, &row.perk4, &row.perk5]
+fn master_item(
+    row: &MasterItemDefinitions,
+    gear: &GearRows<'_>,
+    text: &BTreeMap<String, String>,
+) -> CatalogItem {
+    let perks: Vec<String> = [&row.perk1, &row.perk2, &row.perk3, &row.perk4, &row.perk5]
         .into_iter()
-        .filter(|perk| perk.as_deref().is_some_and(|perk| !perk.trim().is_empty()))
-        .count();
+        .filter_map(|perk| Some(perk.as_deref()?.trim()))
+        .filter(|perk| !perk.is_empty())
+        .map(|perk| {
+            let key = gear.perks.get(&perk.to_lowercase()).copied();
+            name_of(key, text, perk).0
+        })
+        .collect();
     let perk_rarity =
-        u32::try_from(fixed_perks).map_or(MAX_PERK_RARITY, |count| count.min(MAX_PERK_RARITY));
+        u32::try_from(perks.len()).map_or(MAX_PERK_RARITY, |count| count.min(MAX_PERK_RARITY));
+    let (name, named) = name_of(row.name.as_deref(), text, &row.item_id);
     CatalogItem {
         id: row.item_id.clone(),
-        name: name_of(row.name.as_deref(), text, &row.item_id),
+        name,
+        named,
         category: category_of(row.trading_category.as_ref(), row.item_type.as_ref()),
         family: row.trading_family.clone(),
         group: row.trading_group.clone(),
@@ -151,15 +310,19 @@ fn master_item(row: &MasterItemDefinitions, text: &BTreeMap<String, String>) -> 
             .max_stack_size
             .as_deref()
             .and_then(|size| size.trim().parse().ok()),
-        icon: row.icon_path.as_deref().and_then(icon_stem),
+        icon: gear.icon(row),
+        perks,
+        stats: gear.stats(row),
         housing: false,
     }
 }
 
 fn housing_item(row: &VariationData, text: &BTreeMap<String, String>) -> Option<CatalogItem> {
     let id = row.house_item_id.clone()?;
+    let (name, named) = name_of(row.name.as_deref(), text, &id);
     Some(CatalogItem {
-        name: name_of(row.name.as_deref(), text, &id),
+        name,
+        named,
         category: category_of(row.trading_category.as_ref(), row.item_type.as_ref()),
         family: row.trading_family.clone(),
         group: row.trading_group.clone(),
@@ -170,6 +333,8 @@ fn housing_item(row: &VariationData, text: &BTreeMap<String, String>) -> Option<
         rarity: number(row.force_rarity).unwrap_or_default(),
         max_stack: number(row.max_stack_size),
         icon: row.icon_path.as_deref().and_then(icon_stem),
+        perks: Vec::new(),
+        stats: Vec::new(),
         housing: true,
         id,
     })
@@ -347,6 +512,110 @@ mod tests {
             .filter(|item| item.id.eq_ignore_ascii_case(POTION))
             .count();
         assert_eq!(potions, 1);
+    }
+
+    /// Rows as the game's sheets have them: loot rows of gear name no trading category and no
+    /// icon, and the client draws the icon of their appearance.
+    #[test]
+    fn a_gear_row_without_a_category_or_icon_takes_those_of_its_type_and_look() {
+        let mut tables = tables();
+        tables.master_item_definitions[1].rows.extend([
+            master(serde_json::json!({
+                "item_id": "Shield_Drop",
+                "item_type": "Weapon",
+                "item_stats_ref": "1hShieldAT5",
+                "weapon_appearance_override": "1HSHIELD_LOOK",
+                "perk1": "PerkID_Stat_Base",
+                "perk2": "PerkID_Unknown",
+            })),
+            master(serde_json::json!({
+                "item_id": "Hat_Drop",
+                "item_type": "Armor",
+                "item_stats_ref": "HeavyHeadAT2",
+                "armor_appearance_m": "Hat_Look",
+            })),
+        ]);
+        fn sheet<T: serde::de::DeserializeOwned>(row: serde_json::Value) -> Vec<Table<T>> {
+            vec![table(
+                "Sheet",
+                vec![serde_json::from_value(row).expect("row")],
+            )]
+        }
+        tables.weapon_item_definitions = sheet(serde_json::json!({
+            "weapon_id": "1hShieldAT5",
+            "base_damage": 63,
+            "scaling_dexterity": 6.5e-3,
+            "scaling_focus": 0.0,
+            "weight_override": 27.225,
+        }));
+        tables.armor_item_definitions = sheet(serde_json::json!({
+            "weapon_id": "HeavyHeadAT2",
+            "weight_class": "Heavy",
+            "physical_armor_set_scale_factor": 1.05,
+        }));
+        tables.weapon_appearance_definitions = sheet(serde_json::json!({
+            "weapon_appearance_id": "1hShield_Look",
+            "icon_path": "lyshineui/images/icons/items/Weapon/1hRoundShieldAbyssalT4.png",
+        }));
+        tables.armor_appearance_definitions = sheet(serde_json::json!({
+            "item_id": "Hat_Look",
+            "icon_path": "lyshineui/images/icons/items/armor/Cloth_Boots_T2.png",
+            // the columns each row must have
+            "hide_facial_hair": 0,
+            "hide_hair": 0,
+            "hide_legs": 0,
+            "mask_b_dye": 0,
+            "mask_g_dye": 0,
+            "mask_r_dye": 0,
+            "mask_a_gloss_shift": 0.0,
+            "mask_a_spec": 0.0,
+            "mask_a_spec_dye": 0.0,
+            "mask_b": 0.0,
+            "mask_b_dye_override": 0.0,
+            "mask_b_override": 0.0,
+            "mask_g": 0.0,
+            "mask_g_dye_override": 0.0,
+            "mask_g_override": 0.0,
+            "mask_r": 0.0,
+            "mask_r_dye_override": 0.0,
+            "mask_r_override": 0.0,
+            "mask_a_gloss": "0",
+        }));
+        tables.perk_data = sheet(serde_json::json!({
+            "perk_id": "PerkID_Stat_Base",
+            "perk_type": "Inherent",
+            "channel": 0,
+            "condition_event": "",
+            "display_name": "@Perk_Base",
+        }));
+        let mut text = text();
+        text.insert("Perk_Base".to_owned(), "of the Soldier".to_owned());
+        let catalog = ItemCatalog::from_tables(&tables, &text);
+        let item = |id: &str| {
+            catalog
+                .items()
+                .iter()
+                .find(|item| item.id == id)
+                .expect("item")
+        };
+        let shield = item("Shield_Drop");
+        assert_eq!(shield.category, item(SWORD).category);
+        assert_eq!(shield.icon.as_deref(), Some("1hroundshieldabyssalt4"));
+        assert_eq!(shield.perks, ["of the Soldier", "PerkID_Unknown"]);
+        assert_eq!(
+            shield.stats,
+            [
+                "Base damage 63",
+                "Dexterity scaling 0.0065",
+                "Weight 27.225"
+            ]
+        );
+        assert!(!shield.named, "the client has no name for it");
+        assert!(item(SWORD).named);
+        let hat = item("Hat_Drop");
+        assert_eq!(hat.category, "Apparel");
+        assert_eq!(hat.icon.as_deref(), Some("cloth_boots_t2"));
+        assert_eq!(hat.stats, ["Heavy", "Physical armor factor 1.05"]);
     }
 
     #[test]

@@ -520,8 +520,9 @@ impl Gear {
         why: ItemReason,
     ) {
         self.remove(&item.item_id, time_ns, why);
-        self.worn
-            .retain(|(worn, stack)| *worn != slot_id || stack.is_none());
+        if let Some((_, stack)) = self.worn.iter_mut().find(|(worn, _)| *worn == slot_id) {
+            *stack = None;
+        }
         let renewed = self.new_stack(item, quantity);
         self.put_on(slot_id, renewed);
         self.changed = true;
@@ -551,13 +552,36 @@ impl Gear {
     /// Wears a new stack of one `item` in paperdoll slot `slot_id`; the item worn there goes
     /// into the bag (refused when the bag is full, or when the item does not go into that slot).
     pub(super) fn wear_new(&mut self, item: &KitItem, slot_id: u32) -> Result<(), EquipRefusal> {
-        if !fits(item.slot, slot_id) {
+        self.wear_made(item.slot, slot_id, |gear| gear.new_stack(item, 1))
+    }
+
+    /// Wears a new stack of one `item` with the own values `values` (its rolled gear score and
+    /// perks) in paperdoll slot `slot_id`, as [`Self::wear_new`] does.
+    pub(super) fn wear_rolled(
+        &mut self,
+        kits: &StarterKits,
+        (item, values): (&KitItem, &nw_bus::ItemState),
+        slot_id: u32,
+    ) -> Result<(), EquipRefusal> {
+        self.wear_made(item.slot, slot_id, |gear| {
+            gear.restored_stack(kits, item, 1, values)
+        })
+    }
+
+    /// Wears the stack that `make` makes, of an item worn in `slot`, in paperdoll slot `slot_id`.
+    fn wear_made(
+        &mut self,
+        slot: Option<EquipSlot>,
+        slot_id: u32,
+        make: impl FnOnce(&mut Self) -> Stack,
+    ) -> Result<(), EquipRefusal> {
+        if !fits(slot, slot_id) {
             return Err(EquipRefusal::WrongSlot);
         }
         if self.worn_item(slot_id).is_some() && !self.bag_has_room() {
             return Err(EquipRefusal::BagFull);
         }
-        let new = self.new_stack(item, 1);
+        let new = make(self);
         if let Some(taken_off) = self.take_off(slot_id) {
             self.bag_taken_off(taken_off, None);
         }
@@ -591,16 +615,16 @@ impl Gear {
         }
     }
 
-    /// Takes the worn entry at `index` off the list: a visible slot stays, emptied, in its place
-    /// (retail 2026-09-18); a hidden one leaves the list. Its weapon leaves the hand: the option
-    /// slot that was drawn, when it was.
+    /// Empties the worn entry at `index`: its slot stays in its place, whether it shows or not.
+    /// Its weapon leaves the hand: the option slot that was drawn, when it was.
+    ///
+    /// Observed (1,476 retail captures): 310 quick slots and 2,692 other hidden slots that lost
+    /// their item kept their place with an empty record. A shorter list came only with a new
+    /// character's reset. A client given a shorter list kept the item on its bar, and could then
+    /// neither use it nor take it off (live 2026-12-26).
     fn empty_worn(&mut self, index: usize) -> Option<u32> {
         let slot_id = self.worn[index].0;
-        if is_visible_slot(slot_id) {
-            self.worn[index].1 = None;
-        } else {
-            self.worn.remove(index);
-        }
+        self.worn[index].1 = None;
         let was_drawn = self.drawn == Some(slot_id);
         if was_drawn {
             self.drawn = None;
@@ -2408,6 +2432,43 @@ pub(crate) mod tests {
             Some(POTION.to_owned())
         );
         assert_eq!(gear.worn_item(POTION_SLOT), Some(POTION), "one left");
+    }
+
+    /// Retail, a player that used its last potion (232.069 s): quick slot 14 kept its place in
+    /// the list of 17 with an empty record of sync reason 5, and a later stack filled it there.
+    #[test]
+    fn a_used_up_quick_slot_keeps_its_place_until_a_new_stack_fills_it() {
+        const RETAIL_EMPTIED_REASON: u8 = 5;
+        const ONE: u32 = 1;
+        let kits = kits();
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
+        let potion = kits.item(POTION).expect("potion");
+        gear.renew(potion, (ONE, POTION_SLOT), 0, ItemReason::GmGive);
+        let flint = kits.item(FLINT).expect("flint");
+        gear.renew(flint, (ONE, slot::QUICK_SLOTS[1]), 0, ItemReason::GmGive);
+        let hidden = |gear: &Gear| {
+            let owner = gear.states().paperdoll.owner.expect("owner");
+            let slots = whole(owner.hidden_slots.as_ref()).to_vec();
+            let items = whole(owner.hidden_items.as_ref()).to_vec();
+            (slots, items)
+        };
+        let (slots, _) = hidden(&gear);
+        assert!(gear.use_one(POTION_SLOT, ItemReason::Use).is_some());
+        let at = slots
+            .iter()
+            .position(|slot| *slot == POTION_SLOT)
+            .expect("the potion's slot");
+        let (after, items) = hidden(&gear);
+        assert_eq!(after, slots, "no slot leaves the list");
+        assert_eq!(
+            (items[at].item_index, items[at].sync_reason),
+            (0, RETAIL_EMPTIED_REASON)
+        );
+        assert_eq!(gear.worn_item(POTION_SLOT), None);
+        gear.renew(potion, (ONE, POTION_SLOT), 0, ItemReason::GmGive);
+        let (again, items) = hidden(&gear);
+        assert_eq!(again, slots, "the new stack takes the old place");
+        assert_eq!(items[at].quantity, ONE);
     }
 
     #[test]

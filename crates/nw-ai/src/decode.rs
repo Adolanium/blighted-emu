@@ -275,7 +275,7 @@ enum Primitive {
     Text(String),
 }
 
-/// Whether the tree sets the `BehaviorParameter` `element` itself: its `IsDefaultValue` is 0. The
+/// Whether the data sets the `BehaviorParameter` `element` itself: its `IsDefaultValue` is 0. The
 /// value does not tell: the heavy sand elemental's run node sets 5.0, which is the default too.
 fn is_set(element: &Element) -> Result<bool, DecodeError> {
     const IS_DEFAULT: &str = "IsDefaultValue";
@@ -671,6 +671,18 @@ impl TreeDecoder {
         }
     }
 
+    /// The parameter `field` when the data sets it ([`is_set`]), else none.
+    fn set_param(
+        &mut self,
+        fields: &mut Fields<'_>,
+        field: &'static str,
+    ) -> Result<Param, DecodeError> {
+        match fields.take(field) {
+            Some(element) if is_set(element)? => self.param_of(field, element),
+            _ => Ok(Param::UNSET),
+        }
+    }
+
     fn param_of(&mut self, field: &'static str, element: &Element) -> Result<Param, DecodeError> {
         if class(element)? != Class::BehaviorParameter {
             return Ok(Param::literal(self.literal(field, element)?));
@@ -871,13 +883,13 @@ impl TreeDecoder {
             distance_from_wall: self.param(&mut fields, "DistanceFromWall")?,
             query_radius: self.param(&mut fields, "QueryRadius")?,
             max_attempts: self.param(&mut fields, "MaxAttempts")?,
-            start_angle_param: self.param(&mut fields, "StartAngleParam")?,
-            stop_angle_param: self.param(&mut fields, "StopAngleParam")?,
-            range_min_param: self.param(&mut fields, "RangeMinParam")?,
-            range_max_param: self.param(&mut fields, "RangeMaxParam")?,
-            distance_from_wall_param: self.param(&mut fields, "DistanceFromWallParam")?,
-            query_radius_param: self.param(&mut fields, "QueryRadiusParam")?,
-            max_attempts_param: self.param(&mut fields, "MaxAttemptsParam")?,
+            start_angle_param: self.set_param(&mut fields, "StartAngleParam")?,
+            stop_angle_param: self.set_param(&mut fields, "StopAngleParam")?,
+            range_min_param: self.set_param(&mut fields, "RangeMinParam")?,
+            range_max_param: self.set_param(&mut fields, "RangeMaxParam")?,
+            distance_from_wall_param: self.set_param(&mut fields, "DistanceFromWallParam")?,
+            query_radius_param: self.set_param(&mut fields, "QueryRadiusParam")?,
+            max_attempts_param: self.set_param(&mut fields, "MaxAttemptsParam")?,
             group_detector: self.param(&mut fields, "GroupDetector")?,
             group_range: self.param(&mut fields, "GroupRange")?,
         };
@@ -1803,6 +1815,25 @@ mod tests {
         assert!(!is_set(&param).expect("a flag"));
         param.children.remove(FLAG);
         assert!(!is_set(&param).expect("no flag"));
+    }
+
+    /// A slice's navigation config holds each number of its pick twice: `RangeMin` 40, and
+    /// `RangeMinParam` 0 with `IsDefaultValue` 1. Taken as set, the 0 put the picked point of
+    /// 8,000 configs on its origin: a scorpion that fled had arrived at once (live 2026-12-26).
+    #[test]
+    fn a_default_pick_parameter_leaves_the_plain_one() {
+        const FLAG: usize = 3;
+        let mut decoder = TreeDecoder::default();
+        let mut pick = |set: bool| {
+            let mut param = key_param("RangeMinParam", "", Some(0.0));
+            param.children[FLAG] = flag("IsDefaultValue", !set);
+            let params = field("Params", Class::Parameters, Vec::new(), vec![param]);
+            decoder
+                .set_param(&mut Fields::of(Class::Parameters, &params), "RangeMinParam")
+                .expect("a parameter")
+        };
+        assert!(pick(false).is_unset());
+        assert_eq!(pick(true), Param::literal(Value::Float(0.0)));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use nw_content::combat::CardVitals;
 use nw_messages::{VitalsData, VitalsState};
 
-/// The smallest hit: a hit that lands always costs health.
+/// The smallest hit of an attack that has damage.
 pub const MIN_HIT: u32 = 1;
 
 /// SplitMix64 increment.
@@ -223,7 +223,7 @@ fn to_whole(value: f64) -> u32 {
 /// One hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hit {
-    /// Health it takes, at least [`MIN_HIT`].
+    /// Health it takes, at least [`MIN_HIT`] for an attack that has damage.
     pub amount: u32,
     /// Whether it was a crit.
     pub crit: bool,
@@ -335,7 +335,9 @@ pub fn weapon_damage_scale(gear_score: u32) -> f64 {
 /// `CritDamageMultiplier - 1` added to the modifier. Observed (damage study 2026-11-11): the
 /// retail crit adds into the same sum as the other modifiers (the equip load, perks, attribute
 /// thresholds), it does not multiply the hit; `crit` is the roll ([`PlayerAttack::rolls_crit`]).
-/// A sum below -1 leaves the least hit.
+/// A sum below -1 leaves the least hit. A row of coefficient 0 takes no health (Observed: 303
+/// retail hits of a mortar shell or a grenade, `Blunderbuss_ZeroDamage_*`, all 0; no hit of
+/// 232,399 is 1).
 pub fn player_hit(attack: &PlayerAttack, crit: bool, modifier: f64, armor_share: f64) -> Hit {
     let crit_share = if crit {
         attack.crit_multiplier - 1.0
@@ -347,8 +349,9 @@ pub fn player_hit(attack: &PlayerAttack, crit: bool, modifier: f64, armor_share:
         * attack.scaling
         * (1.0 + modifier + crit_share).max(0.0)
         * (1.0 - armor_share);
+    let least = if attack.coefficient > 0.0 { MIN_HIT } else { 0 };
     Hit {
-        amount: to_whole(raw).max(MIN_HIT),
+        amount: to_whole(raw).max(least),
         crit,
     }
 }
@@ -625,6 +628,11 @@ mod tests {
             factor: 1.0,
         };
         assert_eq!(mob_hit(&mob, 0.0).amount, MIN_HIT);
+        let shell = PlayerAttack {
+            coefficient: 0.0,
+            ..sword(false, 0.0)
+        };
+        assert_eq!(player_hit(&shell, true, 0.0, 0.0).amount, 0, "a zero row");
     }
 
     #[test]

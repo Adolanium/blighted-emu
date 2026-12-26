@@ -107,6 +107,9 @@ pub enum ToolError {
     /// The level doors file cannot be built.
     #[error(transparent)]
     LevelDoors(#[from] LevelDoorsBuildError),
+    /// The loot locks file cannot be written.
+    #[error(transparent)]
+    LootLocks(#[from] nw_content::loot_locks::LootLocksError),
     /// The quest volume file cannot be built.
     #[error(transparent)]
     QuestVolumes(#[from] QuestVolumesBuildError),

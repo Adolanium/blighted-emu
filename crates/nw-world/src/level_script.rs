@@ -312,6 +312,26 @@ pub const DELAY_NAME: u32 = 0x63bf_7cb0;
 /// The name CRC of a delayed event's `m_startDelayOnInit` (the lower-case CRC-32 of that client
 /// string, `FUN_143075ae0`).
 pub const START_ON_INIT_NAME: u32 = 0x59e3_80bd;
+/// The name CRC of a delayed event's `m_startDelayOnTrigger`.
+pub const START_ON_TRIGGER_NAME: u32 = 0xebef_0a49;
+/// `{EA210BD0-1072-C3D6-25F0-82BBBECB0BFB}`: a trigger of its entity sends its `m_events` on at
+/// once. Observed in the game data: the `OnProjectileCollision` entity of `mortar_shot` turns its
+/// `Mesh` off and its `Explosion` on with it.
+pub const EVENT_RELAY_TYPE: [u8; UUID_SIZE] = [
+    0xea, 0x21, 0x0b, 0xd0, 0x10, 0x72, 0xc3, 0xd6, 0x25, 0xf0, 0x82, 0xbb, 0xbe, 0xcb, 0x0b, 0xfb,
+];
+/// The name CRC of an [`EVENT_RELAY_TYPE`]'s list, `m_events`.
+const RELAYED_EVENTS_NAME: &str = "m_events";
+/// `{5637158A-9AE1-41A7-A5C0-D07A76116EAF}`: the projectile component (Observed: its
+/// `m_baseSpeed`, `m_accel` and `m_spawnOnHitAsset`; its replica index is the component of the
+/// class 16 member, 2 in `corrupted_miner_bomb.dynamicslice`, 1 in
+/// `corrupted_firstmate_anchor_projectile.dynamicslice`, as newchar-retail-2026-09-18 sent them
+/// at 802.637 s and 1247.540 s).
+pub const PROJECTILE_COMPONENT_TYPE: [u8; UUID_SIZE] = [
+    0x56, 0x37, 0x15, 0x8a, 0x9a, 0xe1, 0x41, 0xa7, 0xa5, 0xc0, 0xd0, 0x7a, 0x76, 0x11, 0x6e, 0xaf,
+];
+/// The event a projectile sends where it hits.
+const COLLISION_EVENT_NAME: &str = "m_onProjectileCollisionEvent";
 /// `{28E4C1A4-B9B4-8675-59E8-A21527D9DA65}` `DestroyGDEComponent` (client `FUN_14338f3f0`): a
 /// trigger of its entity removes the slice it stands in, with what the slice spawned. Observed:
 /// the lightning hazard's `Destroy` entity, triggered 33 s after the slice started by its
@@ -980,6 +1000,8 @@ pub enum ReplicatedKind {
         event: Option<(u64, TriggerEvent)>,
         /// Its delay starts when the slice starts (`m_startDelayOnInit`, [`START_ON_INIT_NAME`]).
         starts_on_init: bool,
+        /// `m_startDelayOnTrigger`: a trigger of its entity starts it.
+        starts_on_trigger: bool,
     },
     /// A placement obstruction.
     PlacementObstruction,
@@ -1079,6 +1101,10 @@ pub struct ScriptEntity {
     /// The entity and event its gatherable controller sends when a gather starts
     /// (`m_gatheringStartEvent`); `None` when it names no entity.
     pub gathering_start: Option<(u64, TriggerEvent)>,
+    /// What the projectile of the slice sends where it hits (`m_onProjectileCollisionEvent`).
+    pub collision: Option<(u64, TriggerEvent)>,
+    /// What a trigger of the entity sends on at once ([`EVENT_RELAY_TYPE`]).
+    pub relayed: Vec<(u64, TriggerEvent)>,
     /// The layers of its timeline component (`LayerEntityAssignments`): each layer id with the
     /// entity it drives.
     pub timeline_layers: Vec<([u8; UUID_SIZE], u64)>,
@@ -1261,9 +1287,50 @@ impl SliceScript {
                     delay_s,
                     event: Some((entity, event)),
                     starts_on_init: true,
+                    ..
                 } => Some((*delay_s, *entity, *event)),
                 _ => None,
             })
+    }
+
+    /// The events that the slice's projectile sets off where it hits, by their delay from then
+    /// (seconds): its collision event, and what each entity that this triggers sends on, at once
+    /// or by a delayed event (`m_startDelayOnTrigger`). An entity sends on its first trigger only.
+    pub fn collision_events(&self) -> Vec<(f32, u64, TriggerEvent)> {
+        let mut events: Vec<(f32, u64, TriggerEvent)> = self
+            .entities
+            .iter()
+            .filter_map(|entity| entity.collision)
+            .map(|(entity, event)| (0.0, entity, event))
+            .collect();
+        let mut triggered = Vec::new();
+        let mut next = 0;
+        while let Some(&(at_s, id, event)) = events.get(next) {
+            next += 1;
+            if event != TriggerEvent::Trigger || triggered.contains(&id) {
+                continue;
+            }
+            triggered.push(id);
+            let Some(entity) = self.entity(id) else {
+                continue;
+            };
+            events.extend(entity.relayed.iter().map(|(to, event)| (at_s, *to, *event)));
+            events.extend(
+                entity
+                    .replicated
+                    .iter()
+                    .filter_map(|component| match &component.kind {
+                        ReplicatedKind::DelayedEvent {
+                            delay_s,
+                            event: Some((to, event)),
+                            starts_on_trigger: true,
+                            ..
+                        } => Some((at_s + delay_s, *to, *event)),
+                        _ => None,
+                    }),
+            );
+        }
+        events
     }
 
     /// How long the slice stands: the first of its own events that triggers a [`DESTROY_GDE_TYPE`]
@@ -1642,6 +1709,8 @@ struct Names {
     max_spawn_count: u32,
     spawn_on_startup: u32,
     gathering_start_event: u32,
+    collision_event: u32,
+    relayed_events: u32,
     apply_to_all_children: u32,
     schedule_id: u32,
     value: u32,
@@ -1746,6 +1815,8 @@ impl Names {
             max_spawn_count: lowercase_crc32("m_maxSpawnCount"),
             spawn_on_startup: lowercase_crc32("m_spawnOnStartup"),
             gathering_start_event: lowercase_crc32("m_gatheringStartEvent"),
+            collision_event: lowercase_crc32(COLLISION_EVENT_NAME),
+            relayed_events: lowercase_crc32(RELAYED_EVENTS_NAME),
             apply_to_all_children: lowercase_crc32("ApplyToAllChildren"),
             schedule_id: lowercase_crc32("m_scheduleId"),
             value: lowercase_crc32("Value"),
@@ -2393,6 +2464,7 @@ fn replicated(
             delay_s: find(component, DELAY_NAME, FIELD_DEPTH).map_or(Ok(0.0), Element::as_f32)?,
             event: delayed_event(component, names)?,
             starts_on_init: flag(component, START_ON_INIT_NAME)?,
+            starts_on_trigger: flag(component, START_ON_TRIGGER_NAME)?,
         },
         PLACEMENT_OBSTRUCTION_TYPE => ReplicatedKind::PlacementObstruction,
         INTERACT_TYPE => ReplicatedKind::Interact,
@@ -2700,6 +2772,22 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                             .unwrap_or_default();
                         (shape.clone(), offset)
                     });
+            }
+            PROJECTILE_COMPONENT_TYPE => {
+                read.collision = component
+                    .child(names.collision_event)
+                    .map(|data| entity_event(data, names))
+                    .transpose()?
+                    .flatten();
+            }
+            EVENT_RELAY_TYPE => {
+                for data in component
+                    .child(names.relayed_events)
+                    .into_iter()
+                    .flat_map(|list| &list.children)
+                {
+                    read.relayed.extend(entity_event(data, names)?);
+                }
             }
             GATHERABLE_CONTROLLER_TYPE => {
                 let table = text(component, names.loot_table, LOOT_TABLE_DEPTH)?;
@@ -4280,6 +4368,7 @@ pub(crate) mod tests {
                 delay_s: DELAY_S,
                 event: Some((DESTROYER, TriggerEvent::Trigger)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             }
         );
         assert!(script.entities[1].destroys_slice && !script.entities[0].destroys_slice);

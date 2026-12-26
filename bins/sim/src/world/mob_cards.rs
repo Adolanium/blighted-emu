@@ -408,6 +408,7 @@ fn tree_pose(
         }),
         facing: mind.turned().then_some(mind.yaw()),
         stood_up: mobs.stood_up(entity),
+        turn_rad: mind.shown().and_then(|shown| shown.turn_rad),
     })
 }
 

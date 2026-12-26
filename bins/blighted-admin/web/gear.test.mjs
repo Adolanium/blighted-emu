@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  PER_PAGE, RARITY_NAMES, familiesOf, gearFilters, givePlayers, iconUrl, itemFacts, itemsUrl, pageLabel, rarityName,
+  MANY_SLOTS, PER_PAGE, RARITY_NAMES, familiesOf, gearFilters, givePlayers, iconUrl, itemFacts, itemStats, itemsUrl, pageLabel,
+  rarityName, slotsFilled, slotsWarning,
 } from './gear.js';
 
 const SWORD = {
@@ -60,6 +61,22 @@ test('an item shows its icon, facts and rarity', () => {
   assert.equal(itemFacts({ ...SWORD, max_gear_score: 200 }).includes('Gear score 200 ·'), true);
   assert.equal(rarityName(RARITY_NAMES.length - 1), 'Legendary');
   assert.equal(rarityName(100), 'Rarity 100');
+});
+
+test('an item shows its perks and numbers, and says when the game has no name for it', () => {
+  assert.equal(itemStats({ ...SWORD, perks: ['of the Soldier'], stats: ['Base damage 63'] }), 'of the Soldier · Base damage 63');
+  assert.equal(itemStats(CHAIR), '');
+  assert.equal(itemFacts({ ...SWORD, named: true }).includes('No name'), false);
+  assert.match(itemFacts({ ...SWORD, named: false }), /No name in the game$/);
+});
+
+test('a give that fills many bag slots gets a warning first', () => {
+  assert.equal(slotsFilled(SWORD, 50), 50);
+  assert.equal(slotsFilled(CHAIR, 11), 3);
+  assert.equal(slotsFilled({ ...SWORD, max_stack: null }, 50), null);
+  assert.match(slotsWarning(SWORD, 50), /fills 50 bag slots/);
+  assert.equal(slotsWarning(SWORD, MANY_SLOTS), '');
+  assert.equal(slotsWarning(CHAIR, 25), '');
 });
 
 test('the page line counts from 1', () => {

@@ -31,7 +31,7 @@ use content_tool::content::{
     BuildLine, BuildOptions, BuildOutcome, MADE_BY, MigratePlan, MoveKind, build_content,
     content_status, made_from, migrate, plan_migration,
 };
-use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
+use content_tool::creature_animations::{CreatureAnimationsReport, build_rows, item_weapons};
 use content_tool::dungeon_entrances::build_dungeon_entrances;
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
 use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts};
@@ -46,6 +46,7 @@ use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::judge::judge;
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
+use content_tool::loot_locks::{LootLocksReport, build_loot_locks};
 use content_tool::map_cut::line_objects::{AtLine, LineObjects};
 use content_tool::map_cut::{DEFAULT_BLOCKS, MapCutReport, check_map_cut, write_map_cut};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
@@ -99,9 +100,9 @@ use nw_content::layout::{
     DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, HIT_VOLUMES,
     INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LEVEL_SCRIPTS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL,
-    OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT,
-    PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
+    LEVEL_SCRIPTS, LOOT_LOCKS, LOOT_LOCKS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS,
+    OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS,
+    PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
     RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
     SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE,
     STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS,
@@ -356,6 +357,14 @@ enum Command {
     LevelDoors {
         /// Levels to build.
         #[arg(default_values = LEVEL_DOORS_LEVELS)]
+        levels: Vec<String>,
+    },
+    /// Writes the loot locks file of each level: the lids that the server spawns on the glyph
+    /// chests, tombs, tarot chests and buried treasures, from the level's world file, the
+    /// variation tables and the game paks. Reads the world and bundle files.
+    LootLocks {
+        /// Levels to build.
+        #[arg(default_values = LOOT_LOCKS_LEVELS)]
         levels: Vec<String>,
     },
     /// Writes the quest volume file of each level: every entity with a quest trigger tag that
@@ -761,6 +770,15 @@ fn run_step(
                 print_level_doors(&build_level_doors(&index, &world, level, layout)?);
             }
             at_levels(LEVEL_DOORS)
+        }
+        Step::LootLocks => {
+            let index = paks()?;
+            let tables = ContentBundle::load(layout)?.tables;
+            for level in levels {
+                let world = WorldFile::load(layout, level)?;
+                print_loot_locks(&build_loot_locks(&index, &tables, &world, level, layout)?);
+            }
+            at_levels(LOOT_LOCKS)
         }
         Step::QuestVolumes => {
             let index = paks()?;
@@ -1214,8 +1232,14 @@ fn run_step(
         Step::AiData => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
             let dir = context.install.dir()?;
-            let (data, report) =
-                build_ai_data(&GameSource::open(dir)?, dir, context.server_pak, &creatures)?;
+            let weapons = item_weapons(&ContentBundle::load(layout)?.tables);
+            let (data, report) = build_ai_data(
+                &GameSource::open(dir)?,
+                dir,
+                context.server_pak,
+                &creatures,
+                &weapons,
+            )?;
             let path = data.save(layout)?;
             let reloaded = nw_ai::AiData::load(layout)?;
             if reloaded != data {
@@ -1297,6 +1321,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Roads { levels } => at_levels(Step::Roads, &levels)?,
         Command::Water { levels } => at_levels(Step::Water, &levels)?,
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
+        Command::LootLocks { levels } => at_levels(Step::LootLocks, &levels)?,
         Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
         Command::TerritoryAreas => with_build_levels(Step::TerritoryAreas)?,
         Command::TownStations => with_build_levels(Step::TownStations)?,
@@ -1748,6 +1773,17 @@ fn print_level_doors(report: &LevelDoorsReport) {
     );
 }
 
+fn print_loot_locks(report: &LootLocksReport) {
+    println!(
+        "{}: {} kinds of lock, {} locks, {} lock slices left out: {:?}",
+        report.path.display(),
+        report.kinds,
+        report.locks,
+        report.missing.len(),
+        report.missing
+    );
+}
+
 fn print_dungeon_gates(report: &DungeonGatesReport) {
     println!(
         "{}: {} levels, {} gates ({} blockers), {} timelines ({} without their asset), {} encounter slices with {} replicated entities",
@@ -1871,6 +1907,15 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
     );
     for (slice, tasks) in report.missing_tasks.iter().take(SHOWN_AI_GAPS) {
         println!("  {slice}: {tasks:?}");
+    }
+    println!(
+        "hit shape paths: {}, of a joint in the bind pose {}, damage clips without a path {}",
+        report.hit_shapes,
+        report.bind_posed_shapes,
+        report.shape_faults.values().sum::<usize>()
+    );
+    for (reason, clips) in report.shape_faults.iter().take(SHOWN_AI_GAPS) {
+        println!("  {reason}: {clips} clips");
     }
     println!("clips of Unknown length: {}", report.unknown_clips.len());
     for (clip, reason) in report.unknown_clips.iter().take(SHOWN_AI_GAPS) {

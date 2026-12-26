@@ -9,7 +9,7 @@
 //! whose `MannequinTag` adds tags (retail: the sailor's `1H_Melee` and `Club` come from its
 //! `1hClubT2FTUE`). The controller definitions name the tag definition.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use nw_ai::data::FragmentLength;
@@ -573,24 +573,47 @@ pub(crate) fn character_skeletons<'a>(
     source: &GameSource,
     mannequins: impl Iterator<Item = &'a SliceMannequin>,
 ) -> Result<HashMap<String, Skeleton>, ToolError> {
-    let definitions: HashSet<String> = mannequins
+    let paths = mannequins
         .filter_map(|mannequin| mannequin.character.clone())
         .collect();
-    let models: HashMap<String, String> = read_entries(source, &definitions)?
+    Ok(characters(source, &paths)?
+        .into_iter()
+        .map(|(path, (_, skeleton))| (path, skeleton))
+        .collect())
+}
+
+/// The character definitions `paths` (lowercase pak paths) with their skeletons, by path; one
+/// that does not read, or whose model is no skeleton, is left out.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the paks cannot be read.
+pub(crate) fn characters(
+    source: &GameSource,
+    paths: &HashSet<String>,
+) -> Result<HashMap<String, (CharacterDefinition, Skeleton)>, ToolError> {
+    let definitions: HashMap<String, CharacterDefinition> = read_entries(source, paths)?
         .into_iter()
         .filter_map(|(path, bytes)| {
-            let definition = CharacterDefinition::parse(text_of(Some(&bytes))?).ok()?;
-            Some((path, crate::melee_shapes::normalized(&definition.model)))
+            Some((
+                path,
+                CharacterDefinition::parse(text_of(Some(&bytes))?).ok()?,
+            ))
         })
         .collect();
+    let model =
+        |definition: &CharacterDefinition| crate::melee_shapes::normalized(&definition.model);
     let skeletons: HashMap<String, Skeleton> =
-        read_entries(source, &models.values().cloned().collect())?
+        read_entries(source, &definitions.values().map(model).collect())?
             .into_iter()
             .filter_map(|(path, bytes)| Some((path, Skeleton::parse(&bytes).ok()?)))
             .collect();
-    Ok(models
+    Ok(definitions
         .into_iter()
-        .filter_map(|(definition, model)| Some((definition, skeletons.get(&model)?.clone())))
+        .filter_map(|(path, definition)| {
+            let skeleton = skeletons.get(&model(&definition))?.clone();
+            Some((path, (definition, skeleton)))
+        })
         .collect())
 }
 
@@ -881,6 +904,13 @@ pub fn weapon_item(root: &Element) -> Option<String> {
     hand_item_in(&all, MAIN_HAND_SLOT).or_else(|| hand_item_in(&all, MOUTH_SLOT))
 }
 
+/// The character definition the creature slice `root` shows ([`shown_character`]).
+pub fn slice_character(root: &Element) -> Option<String> {
+    let mut all = Vec::new();
+    descendants(root, &mut all);
+    shown_character(&all)
+}
+
 /// the ammo item of the creature slice `root`'s paperdoll
 pub fn ammo_item(root: &Element) -> Option<String> {
     let mut all = Vec::new();
@@ -907,6 +937,11 @@ pub struct WeaponLook {
     /// The weapon row's `AnimDbPath` (lowercase): the animation database its `WeaponContext`
     /// scope plays the creature's fragments from.
     pub animation_database: Option<String>,
+    /// The weapon row's `EquipType` (lowercase): the attachment the weapon sits on
+    /// ([`crate::melee_shapes::equip_attachments`]).
+    pub equip_type: Option<String>,
+    /// The character definitions of the weapon row's `MeshOverride`.
+    pub definitions: BTreeSet<String>,
 }
 
 /// The tags of a weapon row's Mannequin tag column `column`.
@@ -956,6 +991,11 @@ pub fn item_weapons(tables: &Tables) -> HashMap<String, WeaponLook> {
                     tags,
                     off_hand_tags,
                     animation_database,
+                    equip_type: row.equip_type.as_deref().map(str::to_lowercase),
+                    definitions: crate::player_attacks::mesh_definitions(
+                        row.mesh_override.as_deref(),
+                    )
+                    .collect(),
                 },
             )
         })
@@ -1804,6 +1844,8 @@ mod tests {
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             off_hand_tags: off_hand_tags.iter().map(|tag| (*tag).to_owned()).collect(),
             animation_database: None,
+            equip_type: None,
+            definitions: BTreeSet::new(),
         };
         let weapon = look(&["1H_Ranged"], &["Unused_OH"]);
         let torch = look(&["1H_Melee", "Sword"], &["Torch_OH"]);

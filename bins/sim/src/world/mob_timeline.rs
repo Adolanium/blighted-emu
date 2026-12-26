@@ -425,6 +425,8 @@ pub(super) struct TreePose {
     pub(super) facing: Option<f32>,
     /// It was summoned and stood up: its spawn fragment is over.
     pub(super) stood_up: bool,
+    /// How far its action turns it, radians (`DesiredFacing`); `None`: it is no turn.
+    pub(super) turn_rad: Option<f32>,
 }
 
 /// One fragment of a creature: its fragment and action numbers and the last byte of its entry.
@@ -1444,12 +1446,15 @@ impl MobTimeline {
             } else if fragment != Fragment::Spawn && self.look_pose_start.is_none() {
                 self.look_pose_start = Some((self.id, now_ms));
             }
-            // The alert says how far it still has to turn; the next fragment says 0.
-            facing_gap = if fragment == Fragment::Alert {
-                self.facing_gap_to(pose)
-            } else {
-                std::mem::take(&mut self.facing_gap_sent).then_some(0.0)
-            };
+            // A turn says how far it has to turn, the next fragment says 0. Observed: 1,457 of
+            // 1,460 retail starts of the turns that a mob's tree or walk plays hold the angle;
+            // without it the client blends the turn of 0 degrees.
+            facing_gap = match fragment {
+                Fragment::Alert => self.facing_gap_to(pose),
+                Fragment::Tree(_) => pose.tree.and_then(|tree| tree.turn_rad),
+                _ => None,
+            }
+            .or_else(|| std::mem::take(&mut self.facing_gap_sent).then_some(0.0));
             self.facing_gap_sent = facing_gap.is_some_and(|gap| gap != 0.0);
         }
         // The state at or after the switch sends the entry again at its new speed.
@@ -2704,9 +2709,45 @@ mod tests {
                 tags,
                 facing,
                 stood_up: false,
+                turn_rad: None,
             }),
             ..pose(1.0, true)
         }
+    }
+
+    /// Retail: `35=` holds the angle at the start of a turn, and 0 at the next fragment.
+    #[test]
+    fn a_turn_of_a_tree_says_how_far_it_goes() {
+        const HALF_TURN_RAD: f32 = 2.8;
+        let legion = legionnaire();
+        let mut track = MobTrack::default();
+        let play = |serial, turn_rad| {
+            let entry = TreeEntry {
+                fragment: 23,
+                action: 9,
+                serial,
+            };
+            let mut pose = tree_pose(Some(entry), legion.calm_tags, Some(0.0));
+            pose.tree = pose.tree.map(|tree| TreePose {
+                turn_rad,
+                stood_up: true,
+                ..tree
+            });
+            pose
+        };
+        let gaps: Vec<Option<f32>> = [Some(HALF_TURN_RAD), None, None]
+            .into_iter()
+            .zip(1u32..)
+            .map(|(turn_rad, serial)| {
+                let now_ms = START + SPAWN_MS * u64::from(serial);
+                let step = track
+                    .advance(now_ms, &play(serial, turn_rad), Some(&legion))
+                    .step
+                    .expect("a new fragment");
+                animation_of(&step).expect("changed").facing_gap
+            })
+            .collect();
+        assert_eq!(gaps, [Some(HALF_TURN_RAD), Some(0.0), None]);
     }
 
     /// Retail's called beetle charges 0.6 s after it came (four calls in three ledgers), while our

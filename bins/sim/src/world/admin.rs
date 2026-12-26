@@ -9,12 +9,14 @@ use std::sync::Arc;
 use crate::mobs::ring;
 use bevy_ecs::component::Component;
 use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point};
+use nw_content::perks::RarityScales;
 use nw_content::starter::KitItem;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
 use super::gear::{ANY_BAG_SLOT, EquipRefusal, Gear, ItemReason, unix_ns};
+use super::rolled_loot::rolled_values;
 use super::{Placement, Player, QuestRefusal, SimWorld};
 
 /// How far above a GM teleport's asked point a floor may be and still be the one it lands on
@@ -413,7 +415,8 @@ impl SimWorld {
     /// highest gear score ([`nw_content::item_rolls::ItemRolls::best_of_kind`]): a test bot at
     /// the top of the game, so its gear never limits a kill. Of a kind that has a weapon with a
     /// light attack, only such a weapon goes; a kind with none (tools, shields) takes its best
-    /// item. So a character that wears a weapon with no attack gets one that attacks.
+    /// item. So a character that wears a weapon with no attack gets one that attacks. Each new
+    /// item rolls its perks as a drop does (live 2026-12-26: the earring had none).
     ///
     /// Bug, game VM 2026-11-28: a destroyer got `2hGreatAxeT5Damned` and
     /// `2hGreatHammerT5Damned`, the highest gear scores of the great axe and war hammer kinds.
@@ -461,11 +464,18 @@ impl SimWorld {
             else {
                 continue;
             };
-            let Some(mut item) = content.kits.item(&best.item_id).cloned() else {
+            let Some(item) = content.kits.item(&best.item_id) else {
                 continue;
             };
-            item.gear_score = content.item_rolls.clamp_gear_score(&best.item_id, u32::MAX);
-            if let Err(refusal) = gear.wear_new(&item, slot_id) {
+            let dice = &mut self.dice;
+            let rolled = rolled_values(rolls.roll(
+                &best.item_id,
+                u32::MAX,
+                &[],
+                &RarityScales::GAME_DATA,
+                &mut |below| dice.below(below),
+            ));
+            if let Err(refusal) = gear.wear_rolled(&content.kits, (item, &rolled), slot_id) {
                 return AdminReply::Failed {
                     reason: format!("{} not worn: {refusal:?}", best.item_id),
                 };
@@ -1123,6 +1133,9 @@ mod tests {
         const LONGSWORD: &str = "Infix_Enrage_1hLongsword";
         const TOP: u32 = 800;
         const KIT_SWORD_TOP: u32 = 60;
+        const PERK: &str = "PerkID_Infix_Weapon_OnCrit_LightningBolt";
+        const MOB_SWORD: &str = "MobSwordT5";
+        const MOB_SWORD_TOP: u32 = 1500;
         let sword_classes = || {
             ["EquippableMainHand", "Weapon", "Melee", "Sword"]
                 .map(str::to_owned)
@@ -1136,12 +1149,18 @@ mod tests {
                 reason: NO_BAG.to_owned()
             }
         );
-        let kits = kits_with(&[(LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee")]);
+        let kits = kits_with(&[
+            (LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee"),
+            (MOB_SWORD, "Weapon+EquippableMainHand+Sword+Melee"),
+        ]);
         // The long sword is a sword of the kit sword's row: both have the sword's attacks, so
         // the top gear score of the kind wins.
         let mut source = crate::combat::test_support::test_source();
         let sword_row = source.weapons[0].0.clone();
-        source.item_stats.push((LONGSWORD.to_owned(), sword_row));
+        source
+            .item_stats
+            .push((LONGSWORD.to_owned(), sword_row.clone()));
+        source.item_stats.push((MOB_SWORD.to_owned(), sword_row));
         world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
                 source,
@@ -1156,16 +1175,26 @@ mod tests {
                 [
                     ItemRollRow {
                         item_id: SWORD.to_owned(),
+                        named: true,
                         classes: sword_classes(),
                         max_gear_score: KIT_SWORD_TOP,
                         ..ItemRollRow::default()
                     },
                     ItemRollRow {
                         item_id: LONGSWORD.to_owned(),
+                        named: true,
                         classes: sword_classes(),
                         tier: 5,
                         min_gear_score: 726,
                         max_gear_score: TOP,
+                        fixed: vec![PERK.to_owned()],
+                        ..ItemRollRow::default()
+                    },
+                    ItemRollRow {
+                        item_id: MOB_SWORD.to_owned(),
+                        classes: sword_classes(),
+                        tier: 5,
+                        max_gear_score: MOB_SWORD_TOP,
                         ..ItemRollRow::default()
                     },
                 ],
@@ -1180,6 +1209,7 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         let gear = player.gear.as_ref().expect("gear");
         assert_eq!(gear.main_weapon(), Some((LONGSWORD, TOP)));
+        assert!(gear.worn_perks().contains(&(PERK, TOP)), "with its perks");
         assert_eq!(gear.bag_count(SWORD), 1, "the kit sword went into the bag");
         assert!(
             gear.worn_items()

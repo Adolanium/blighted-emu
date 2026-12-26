@@ -3,7 +3,8 @@
 // game through the GM give route.
 
 import {
-  familiesOf, gearFilters, givePlayers, iconUrl, itemFacts, itemsUrl, pageLabel, rarityName,
+  familiesOf, gearFilters, givePlayers, iconUrl, itemFacts, itemStats, itemsUrl, pageLabel, rarityName,
+  slotsWarning,
 } from '/web/gear.js';
 import { RANK_NAMES, itemRequest, sendGmAndSay } from '/web/gm.js';
 
@@ -11,6 +12,7 @@ const ME_URL = '/api/auth/me';
 const GROUPS_URL = '/api/gm/item-groups';
 const VIEW_URL = '/api/live/view';
 const GIVE_PATH = 'give-item';
+const TAKE_PATH = 'take-item';
 /** How often the players list is read again. */
 const PLAYERS_REFRESH_MS = 5000;
 
@@ -26,6 +28,8 @@ let filters = gearFilters({}).filters;
 let page = { page: 0, pages: 1, total: 0, items: [] };
 /** The item picked to give. */
 let pickedItem = null;
+/** The give the page warned about: the same one sent again goes out. */
+let warnedGive = '';
 let groups = { total: 0, categories: [], tiers: [], rarities: [] };
 
 function say(text) {
@@ -71,6 +75,7 @@ function showPicked() {
   }
   byId('picked-name').textContent = pickedItem.name;
   byId('picked-facts').textContent = `${pickedItem.id} · ${itemFacts(pickedItem)}`;
+  byId('picked-stats').textContent = itemStats(pickedItem);
 }
 
 function itemRow(item) {
@@ -96,6 +101,13 @@ function itemRow(item) {
   const facts = document.createElement('small');
   facts.textContent = `${item.id} · ${itemFacts(item)}`;
   text.append(name, facts);
+  const stats = itemStats(item);
+  if (stats) {
+    const line = document.createElement('small');
+    line.textContent = stats;
+    line.title = stats;
+    text.append(line);
+  }
   button.append(icon, text);
   button.addEventListener('click', () => {
     pickedItem = item;
@@ -191,19 +203,47 @@ byId('previous').addEventListener('click', () => loadItems(page.page - 1));
 byId('next').addEventListener('click', () => loadItems(page.page + 1));
 showBots.addEventListener('change', loadPlayers);
 
-byId('give').addEventListener('submit', (event) => {
-  event.preventDefault();
+/** The name of the picked player; says so and gives null when none is picked. */
+function pickedPlayer() {
   if (playerSelect.disabled || playerSelect.value === '') {
     say('Pick a player in the game first.');
+    return null;
+  }
+  return playerSelect.selectedOptions[0].textContent;
+}
+
+byId('give').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const player = pickedPlayer();
+  if (player === null) {
     return;
   }
-  const player = playerSelect.selectedOptions[0].textContent;
   const { request, error } = itemRequest(Number(playerSelect.value), pickedItem.id, byId('quantity').value);
   if (error) {
     say(error);
     return;
   }
-  sendGmAndSay(GIVE_PATH, request, (text) => say(`${request.quantity} × ${pickedItem.name} to ${player}: ${text}`));
+  const warning = slotsWarning(pickedItem, request.quantity);
+  const give = JSON.stringify(request);
+  if (warning && warnedGive !== give) {
+    warnedGive = give;
+    say(warning);
+    return;
+  }
+  warnedGive = '';
+  const { name } = pickedItem;
+  sendGmAndSay(GIVE_PATH, request, (text) => say(`${request.quantity} × ${name} to ${player}: ${text}`));
+});
+byId('take').addEventListener('click', () => {
+  const player = pickedPlayer();
+  if (player === null) {
+    return;
+  }
+  const { id, name } = pickedItem;
+  if (!window.confirm(`Take every ${name} from ${player}, worn ones too?`)) {
+    return;
+  }
+  sendGmAndSay(TAKE_PATH, { entity: Number(playerSelect.value), item: id }, (text) => say(`${name} from ${player}: ${text}`));
 });
 
 const meResponse = await fetch(ME_URL);

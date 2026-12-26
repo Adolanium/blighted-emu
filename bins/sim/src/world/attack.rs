@@ -56,8 +56,8 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, nearest_volume,
-    placed_volumes, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SwingMoment, Wedge,
+    body_frame, nearest_volume, placed_volumes, swung, turn,
 };
 use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, Fired, HitAim, HitMods, fired, space_between};
@@ -71,8 +71,7 @@ use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWor
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
 use crate::mobs::{
-    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, MobReach, MoveHit,
-    spawn_index,
+    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, MoveHit, spawn_index,
 };
 use crate::objectives::Event;
 use crate::player_content::PlayerContent;
@@ -590,7 +589,8 @@ pub(super) struct MobHitStyle {
     block_stamina_raise: f32,
     /// Its row, for the status effects it puts on the player ([`SimWorld::player_hit_effects_taken`]).
     row: Option<RowKey>,
-    /// A projectile's hit ([`SimWorld::defend`]).
+    /// A projectile's hit, or one of a row that is ranged ([`AttackRow::ranged`],
+    /// [`SimWorld::defend`]).
     ranged: bool,
     /// A block stops it ([`AttackRow::blockable`]).
     blockable: bool,
@@ -754,6 +754,8 @@ pub(super) struct OpenMobSwing {
     hit: Option<MoveHit>,
     /// The server time of its first miss: a reel of the mob after it ends the swing.
     since_ms: u64,
+    /// The moment it was judged last: the next look casts its shape from there.
+    judged: SwingMoment,
 }
 
 /// Where a player aims an attack.
@@ -3206,30 +3208,40 @@ impl SimWorld {
             .collect()
     }
 
-    /// Whether the swing `intent` of a mob at `at` reaches its target's body at `body`. A mob
-    /// with a reach (its damage window's, or its pace's) lunges first (a damage window's reach
-    /// has no lunge: its `Homing` clips moved the body in, `crate::mob_homing`), when the target is within
-    /// its lunge turn of where it aimed: toward the body, up to its longest lunge, to where it
-    /// stops or the bodies touch; then its wedge must touch the body (collision note: every
-    /// retail mob hit landed 0.79 to 1.65 m from the player). A paced mob without one hits
-    /// within its gait's swing start plus [`crate::mobs::SWING_HIT_MARGIN_M`].
+    /// Whether the swing `intent` of a mob reaches a body at `body` at `now` (it was judged last
+    /// at `judged`). A damage window casts the shape of its clip from there to here, and one
+    /// without a shape touches nobody: the mob neither turns nor steps to the body, as its
+    /// `Homing` clips did both (`crate::mob_homing`). A mob that a pace moves and that has a reach
+    /// lunges first, when the target is within its lunge turn of where it aimed: toward the body,
+    /// up to its longest lunge, to where it stops or the bodies touch; then its wedge must touch
+    /// the body (collision note: every retail mob hit landed 0.79 to 1.65 m from the player). One
+    /// without a reach hits within its gait's swing start plus
+    /// [`crate::mobs::SWING_HIT_MARGIN_M`].
     fn mob_swing_reaches(
         &mut self,
         intent: &MobAttackIntent,
-        at: Position,
+        (judged, now): (Option<SwingMoment>, SwingMoment),
         body: Position,
     ) -> bool {
+        if let Some(strike) = &intent.strike {
+            return strike.shape.as_ref().is_some_and(|shape| {
+                let opens = SwingMoment {
+                    at_ms: shape.opens_ms,
+                    ..now
+                };
+                let closes_ms = strike.open_until_ms.unwrap_or(now.at_ms);
+                let to = SwingMoment {
+                    at_ms: now.at_ms.min(closes_ms),
+                    ..now
+                };
+                swung(shape, judged.unwrap_or(opens), to)
+                    .is_some_and(|swept| swept.touches(body, PLAYER_CAPSULE))
+            });
+        }
+        let [x, y, z] = now.frame.translation;
+        let at = Position { x, y, z };
         let capsule = self.mobs.capsule(intent.mob);
-        // A damage window's shape reaches from the front of the body (`mob_ai::window_reach`);
-        // the wedge's reach starts at the body's middle.
-        let reach = intent
-            .strike
-            .as_ref()
-            .map(|strike| MobReach {
-                reach_m: strike.reach.reach_m + capsule.radius_m,
-                ..strike.reach
-            })
-            .or_else(|| self.mobs.reach(intent.mob));
+        let reach = self.mobs.reach(intent.mob);
         let Some(reach) = reach else {
             return self
                 .mobs
@@ -3631,7 +3643,7 @@ impl SimWorld {
                 block_stamina: block_stamina * price_scale,
                 block_stamina_raise,
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
-                ranged: false,
+                ranged: row.ranged,
                 blockable: row.blockable,
                 category: row.category,
                 power_level: row.power_level,
@@ -3670,7 +3682,7 @@ impl SimWorld {
             block_stamina: row.block_stamina(weapon, stability) as f32 * price_scale,
             block_stamina_raise,
             row: Some(RowKey::of(&row.table, &row.damage_id)),
-            ranged: false,
+            ranged: row.ranged,
             blockable: row.blockable,
             category: row.category,
             power_level: row.power_level,
@@ -3806,7 +3818,8 @@ impl SimWorld {
     /// - A projectile's hit (`blow`'s flag) is blocked only by a weapon with `CanBlockRanged`
     ///   ([`SimWorld::ranged_block_of`]): its block takes the block stamina times
     ///   `RangedBlockStaminaDamageScaling`, and `RangedBlockHealthDamageScaling` of the health
-    ///   passes it (Inferred from the data: no retail ranged block was captured).
+    ///   passes it. Observed: 4 of 5 retail great sword blocks of a mob's ranged row paid the 0.7;
+    ///   that the health share passes is Inferred from the data.
     /// - A block's price takes one sum: what the attacker's effects add ([`Blow::stamina_raise`]),
     ///   less the player's reductions and the 0.15 of a second hit within 0.5 s
     ///   ([`SimWorld::repeated_block`]), for a player's hit too (Inferred: the rows ask nothing
@@ -4041,13 +4054,13 @@ impl SimWorld {
                         .mob_timelines
                         .reeled_since(open.swing.mob, open.since_ms)
             })
-            .map(|open| (open.swing, open.hit, Some(open.since_ms)))
+            .map(|open| (open.swing, open.hit, Some((open.since_ms, open.judged))))
             .collect();
         intents
             .into_iter()
             .map(|(intent, move_hit)| (intent, move_hit, None))
             .chain(waiting)
-            .filter_map(|(intent, move_hit, waits_since_ms)| {
+            .filter_map(|(intent, move_hit, waits)| {
                 if EncounterObjects::is_object(intent.target) {
                     self.mob_hit_on_object(&intent, move_hit, now_ms);
                     return None;
@@ -4058,7 +4071,7 @@ impl SimWorld {
                 }
                 let defender = self.player_by_number(intent.target);
                 let (amount, style, at) = self.mob_intent_hit(&intent, move_hit, defender)?;
-                if waits_since_ms.is_none() {
+                if waits.is_none() {
                     // The row and its block stamina let a guard break be checked against the
                     // damage table (live 2026-12-12: heavy hits took 40 to 58 stamina).
                     tracing::debug!(
@@ -4081,21 +4094,34 @@ impl SimWorld {
                     self.fire_mob_shot(&intent, clip, amount, style, at, now_ms);
                     return None;
                 }
-                if waits_since_ms.is_none() {
-                    self.mob_swing_on_pylons(&intent, &style, at, now_ms);
-                }
+                let now = SwingMoment {
+                    at_ms: now_ms,
+                    frame: body_frame(
+                        at,
+                        self.mobs
+                            .facing(intent.mob)
+                            .unwrap_or_else(|| yaw_toward(at, intent.target_at)),
+                    ),
+                };
+                let moments = (waits.map(|(_, judged)| judged), now);
+                self.mob_swing_on_pylons(&intent, &style, moments, now_ms);
                 if let Some(entity) = defender {
                     // A swing at a player who moved away misses: retail sends no hit message.
                     let body = self.world.get::<Body>(entity)?.motion.position();
-                    if !self.mob_swing_reaches(&intent, at, body) {
-                        let open = intent
-                            .strike
-                            .as_ref()
-                            .and_then(|strike| strike.open_until_ms)
-                            .is_some_and(|until_ms| now_ms < until_ms);
+                    if !self.mob_swing_reaches(&intent, moments, body) {
+                        let open = intent.strike.as_ref().is_some_and(|strike| {
+                            strike
+                                .open_until_ms
+                                .is_some_and(|until_ms| now_ms < until_ms)
+                                && strike
+                                    .hit
+                                    .as_ref()
+                                    .is_some_and(|hit| self.mobs.plays_swing(intent.mob, hit.swing))
+                        });
                         if open {
                             self.open_swings.push(OpenMobSwing {
-                                since_ms: waits_since_ms.unwrap_or(self.server_ms),
+                                since_ms: waits.map_or(self.server_ms, |(since_ms, _)| since_ms),
+                                judged: now,
                                 swing: intent,
                                 hit: move_hit,
                             });
@@ -4177,18 +4203,18 @@ impl SimWorld {
             })
     }
 
-    /// The swing `intent` of a mob at `at` in `style` also lands on each pylon it reaches
-    /// ([`super::ice_pylons`]), once as it starts to hit (Observed: a retail pylon lost health
-    /// among the mobs of an expedition).
+    /// The swing `intent` of a mob in `style` also lands on each pylon it reaches between
+    /// `moments` ([`Self::mob_swing_reaches`], [`super::ice_pylons`]), once each (Observed: a
+    /// retail pylon lost health among the mobs of an expedition).
     fn mob_swing_on_pylons(
         &mut self,
         intent: &MobAttackIntent,
         style: &MobHitStyle,
-        at: Position,
+        moments: (Option<SwingMoment>, SwingMoment),
         now_ms: u64,
     ) {
         for (pylon, place) in self.standing_pylons() {
-            if self.mob_swing_reaches(intent, at, place)
+            if self.mob_swing_reaches(intent, moments, place)
                 && self.first_swing_hit(intent, pylon)
                 && let Some((amount, _)) = self.mob_hit_through(intent, style, &ArmorShares::NONE)
             {
@@ -5878,6 +5904,7 @@ pub(super) mod tests {
                 tertiary: None,
                 slice_lasting_ms: None,
                 attach_to_owner: true,
+                siphon: false,
                 blasts: Vec::new(),
                 ahead_box: None,
             },
@@ -6656,6 +6683,35 @@ pub(super) mod tests {
         assert!((taken - BLOCK_STAMINA * SWORD_SCALE as f32).abs() < 0.01);
     }
 
+    /// A mob's shot asks the block for what the blocking weapon does with a ranged hit (retail: a
+    /// great sword pays 0.7 of the price for `Dynasty_Musketeer_PowderBurn`).
+    #[test]
+    fn a_mob_s_ranged_row_makes_a_ranged_blow() {
+        for ranged in [false, true] {
+            let mut world = fight();
+            let mut source = crate::combat::test_support::test_source();
+            for row in &mut source.attacks {
+                row.ranged = ranged;
+            }
+            world.combat.data = Arc::new(test_data_of(source));
+            let swing = MobAttackIntent {
+                mob: mob(),
+                target: 1,
+                target_at: Position {
+                    x: MOB_X,
+                    y: 10.0,
+                    z: 50.0,
+                },
+                mob_move: None,
+                strike: Some(test_strike()),
+            };
+            assert_eq!(
+                world.mob_hit_style(&swing, None, None).blow().ranged,
+                ranged
+            );
+        }
+    }
+
     #[test]
     fn a_rend_lowers_the_armor_share_and_true_damage_takes_no_armor() {
         const SHARE: f64 = 0.5;
@@ -7079,21 +7135,26 @@ pub(super) mod tests {
         );
     }
 
-    /// A strike of the test tree's damage row (`mob_ai::test_support`) with a reach that lunges
-    /// up to 2 m; its shape reaches 0.8 m in front of the body.
+    /// A strike of the test tree's damage row (`mob_ai::test_support`) with a sphere around the
+    /// mob that touches a player's body 2 m away.
     fn test_strike() -> crate::mob_ai::Strike {
         use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
-        const SHAPE_REACH_M: f32 = 0.8;
-        const LUNGE_M: f32 = 2.0;
+        const SPHERE_M: f32 = 1.8;
+        const UP_M: f32 = 1.0;
+        let path = nw_content::player_attacks::ShapePath {
+            shape: nw_content::player_attacks::ShapeKind::Sphere { radius_m: SPHERE_M },
+            step_ms: 0.0,
+            poses: vec![nw_formats::rigid::Rigid::translation([0.0, 0.0, UP_M])],
+        };
         crate::mob_ai::Strike {
             table: TEST_MOB_TABLE.to_owned(),
             row: TEST_MOB_ROW.to_owned(),
             weapon: None,
-            reach: MobReach {
-                lunge_max_m: LUNGE_M,
-                lunge_turn_rad: std::f32::consts::PI,
-                reach_m: SHAPE_REACH_M,
-            },
+            shape: Some(crate::mob_ai::StrikeShape {
+                path: Arc::new(path),
+                opens_ms: NOW,
+                scale: 1.0,
+            }),
             ranged: None,
             open_until_ms: None,
             hit: None,
@@ -7238,56 +7299,82 @@ pub(super) mod tests {
         );
     }
 
+    /// A swing is judged again each tick while its window is open and its action plays.
     #[test]
     fn a_swing_reaches_a_player_who_comes_in_reach_while_its_window_is_open() {
         const OPEN_MS: u64 = 400;
         const TICK_MS: u64 = 33;
-        let swing = |x| MobAttackIntent {
+        const FAR_X: f32 = MOB_X + 10.0;
+        const STEPS: u64 = 200;
+        // The mob starts its attack on the player beside it.
+        let attacking = || {
+            let mut world = fight();
+            let mut now = NOW;
+            for _ in 0..STEPS {
+                tick(&mut world, now);
+                if let Some(swing) = (0..=1).find(|swing| world.mobs.plays_swing(mob(), *swing)) {
+                    world.open_swings.clear();
+                    return (world, now, swing);
+                }
+                now += TICK_MS;
+            }
+            panic!("the mob attacks");
+        };
+        let put = |world: &mut SimWorld, x: f32| {
+            world.teleport_player(
+                1,
+                Point {
+                    x,
+                    y: 10.0,
+                    z: 50.0,
+                },
+                NOW,
+            );
+        };
+        let strike = |now: u64, swing: u32| MobAttackIntent {
             mob: mob(),
             target: 1,
             target_at: Position {
-                x,
+                x: FAR_X,
                 y: 10.0,
                 z: 50.0,
             },
             mob_move: None,
             strike: Some(crate::mob_ai::Strike {
-                open_until_ms: Some(NOW + OPEN_MS),
+                open_until_ms: Some(now + OPEN_MS),
+                hit: Some(crate::mob_ai::SwingHit {
+                    swing,
+                    key: "open".to_owned(),
+                }),
                 ..test_strike()
             }),
         };
         // The window closes before the player is in reach: one miss.
-        let mut late = fight();
-        join(&mut late, 2, MOB_X + 10.0);
-        let far = MobAttackIntent {
-            target: 2,
-            ..swing(MOB_X + 10.0)
-        };
-        assert!(
-            late.mob_hits(vec![(far, None)], NOW).is_empty(),
-            "10 m away"
-        );
+        let (mut late, now, swing) = attacking();
+        put(&mut late, FAR_X);
+        let intents = vec![(strike(now, swing), None)];
+        assert!(late.mob_hits(intents, now).is_empty(), "10 m away");
         assert_eq!(
             late.open_swings.len(),
             1,
             "it waits while the window is open"
         );
-        assert!(late.mob_hits(Vec::new(), NOW + OPEN_MS).is_empty());
+        assert!(late.mob_hits(Vec::new(), now + OPEN_MS).is_empty());
         assert!(late.open_swings.is_empty(), "the window closed");
-        // The same swing judged again in its window, with the target in reach then.
-        let mut world = fight();
-        let waiting = OpenMobSwing {
-            swing: swing(MOB_X + 2.0),
-            hit: None,
-            since_ms: world.server_ms,
-        };
-        world.open_swings.push(waiting);
-        assert_eq!(
-            world.mob_hits(Vec::new(), NOW + TICK_MS).len(),
-            1,
-            "2 m away"
-        );
+        // The player comes in reach in time: one hit.
+        let (mut world, now, swing) = attacking();
+        put(&mut world, FAR_X);
+        let intents = vec![(strike(now, swing), None)];
+        assert!(world.mob_hits(intents, now).is_empty(), "10 m away");
+        put(&mut world, MOB_X + 1.0);
+        assert_eq!(world.mob_hits(Vec::new(), now + TICK_MS).len(), 1);
         assert!(world.open_swings.is_empty(), "it hits once");
+        // The action is over: the swing does not wait.
+        let (mut over, now, swing) = attacking();
+        put(&mut over, FAR_X);
+        let intents = vec![(strike(now, swing + 1), None)];
+        assert!(over.mob_hits(intents, now).is_empty(), "10 m away");
+        assert!(over.open_swings.is_empty(), "another action plays");
     }
 
     #[test]
@@ -7465,6 +7552,7 @@ pub(super) mod tests {
                 affix,
                 backstab: true,
                 headshot: true,
+                ranged: false,
                 rune_charge: nw_content::combat::RuneChargeRow::default(),
                 power_level: 0,
                 hit_stun: 0,

@@ -398,6 +398,7 @@ mod tests {
                 start_s: TEST_HIT_S,
                 end_s: None,
                 params,
+                shapes: Vec::new(),
             });
         MobAi::new(data, AiRates::default(), LookAssets::new())
     }

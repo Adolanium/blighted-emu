@@ -33,9 +33,10 @@ use nw_formats::asset_catalog::SLICES_FOLDER;
 use nw_formats::mannequin::Fragment;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::camps::POSITION;
+use nw_world::level_script::PROJECTILE_COMPONENT_TYPE;
 use nw_world::slice_components::replicated_components;
 
-use crate::ai_data::{PROJECTILE_COMPONENT_TYPE, SLICE_OVERRIDE_PARAM, STUCK_LIFETIME};
+use crate::ai_data::{SLICE_OVERRIDE_PARAM, STUCK_LIFETIME};
 use crate::collision::PakIndex;
 use crate::error::ToolError;
 use crate::player_attacks::{

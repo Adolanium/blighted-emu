@@ -140,8 +140,22 @@ pub struct ChaseBrain {
     last_attack_ms: Option<u64>,
 }
 
-/// Walks from `from` up to `max_m` toward `to`, inside the circle of `leash_m` around `spawn`;
-/// the point reached, at the height of `from`.
+/// The point up to `max_m` from `from` toward `to`, at the height of `from`.
+pub fn step_toward(from: Position, to: Position, max_m: f32) -> Position {
+    let distance = from.horizontal_distance(to);
+    if distance <= max_m {
+        return Position { z: from.z, ..to };
+    }
+    let share = max_m / distance;
+    Position {
+        x: from.x + (to.x - from.x) * share,
+        y: from.y + (to.y - from.y) * share,
+        z: from.z,
+    }
+}
+
+/// Walks from `from` up to `max_m` toward `to` ([`step_toward`]), inside the circle of `leash_m`
+/// around `spawn`; the point reached, at the height of `from`.
 pub fn walk_within(
     from: Position,
     to: Position,
@@ -149,17 +163,7 @@ pub fn walk_within(
     spawn: Position,
     leash_m: f32,
 ) -> Position {
-    let distance = from.horizontal_distance(to);
-    let mut next = if distance <= max_m {
-        Position { z: from.z, ..to }
-    } else {
-        let share = max_m / distance;
-        Position {
-            x: from.x + (to.x - from.x) * share,
-            y: from.y + (to.y - from.y) * share,
-            z: from.z,
-        }
-    };
+    let mut next = step_toward(from, to, max_m);
     let from_spawn = next.horizontal_distance(spawn);
     if from_spawn > leash_m {
         let share = leash_m / from_spawn;

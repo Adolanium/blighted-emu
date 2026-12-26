@@ -853,15 +853,12 @@ impl SimWorld {
             {
                 self.place_musket_trap(&flight.attacker, land_at, now_ms);
             }
-            // from the shooter's place at the shot to the target at the hit. retail does not tell
-            // the way over the ground from the way through the air, nor the shooter's place from
-            // the muzzle: all fit the same
+            // from the shooter's place at the shot to the target at the hit, through the air. of 58
+            // far retail shots 42 to 43 fit that way, 32 the way over the ground
             let kept = flight
                 .fall
                 .zip(centre)
-                .map_or(1.0, |((falloff, from), at)| {
-                    falloff.kept(from.horizontal_distance(at))
-                });
+                .map_or(1.0, |((falloff, from), at)| falloff.kept(from.distance(at)));
             let first = first.into_iter().map(|target| (target, true));
             for (target, paced) in first.chain(splashed.into_iter().map(|other| (other, false))) {
                 let Some(damage_id) = &flight.damage_id else {

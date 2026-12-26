@@ -109,7 +109,7 @@ const AIM_TAG: &str = "Aim";
 /// Clip types and parameters.
 const TRANSITION_INSTANT: &str = "CAGE-TransitionInstant";
 const TRANSITION_BUFFERED: &str = "CAGE-TransitionBuffered";
-const DAMAGE_CLIP: &str = "CAGE-Damage";
+pub(crate) const DAMAGE_CLIP: &str = "CAGE-Damage";
 /// The clip of a ranged attack (a player's or a mob's).
 pub const RANGED_CLIP: &str = "CAGE-RangedAttack";
 pub(crate) const CAST_CLIP: &str = "CAGE-CastSpell";
@@ -523,6 +523,9 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
 ///
 /// A detection volume with no shape that a timed event activates is one of its spell
 /// ([`SpellBlast::of_its_spell`]; `Explosion Damage` of `elite_explosion`, 1.7 to 1.9 s).
+///
+/// A volume that the slice's projectile turns on where it hits
+/// ([`SliceScript::collision_events`]) is a blast of that hit ([`SpellBlast::on_impact`]).
 fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
     let first_event = |id: u64, wanted: TriggerEvent| {
         script
@@ -532,6 +535,23 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
             .min_by(f32::total_cmp)
     };
     let removed_s = script.lifetime_s();
+    let on_impact = script
+        .collision_events()
+        .into_iter()
+        .filter(|(_, _, event)| *event == TriggerEvent::Activate)
+        .filter_map(|(delay_s, id, _)| Some((delay_s, script.entity(id)?)))
+        .filter(|(_, entity)| entity.inactive_at_load)
+        .flat_map(|(delay_s, entity)| {
+            entity.explosions.iter().filter_map(move |explosion| {
+                Some(SpellBlast {
+                    after_ms: delay_ms(delay_s),
+                    until_ms: None,
+                    radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
+                    damage_row: explosion.row.clone(),
+                    on_impact: true,
+                })
+            })
+        });
     script
         .entities
         .iter()
@@ -556,12 +576,14 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
                         until_ms: until_s.map(delay_ms),
                         radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
                         damage_row: explosion.row.clone(),
+                        on_impact: false,
                     })
                 })
                 .chain(from_s.filter(|_| of_its_spell).map(|from_s| {
                     SpellBlast::of_its_spell(delay_ms(from_s), until_s.map(delay_ms))
                 }))
         })
+        .chain(on_impact)
         .collect()
 }
 
@@ -691,6 +713,15 @@ pub(crate) struct WeaponStance {
     definitions: BTreeSet<String>,
 }
 
+/// The character definitions among the meshes of a weapon row's `MeshOverride` cell `meshes`.
+pub(crate) fn mesh_definitions(meshes: Option<&str>) -> impl Iterator<Item = String> + '_ {
+    meshes
+        .into_iter()
+        .flat_map(|paths| paths.split(MESH_SEPARATOR))
+        .map(normalized)
+        .filter(|path| path.ends_with(DEFINITION_SUFFIX))
+}
+
 /// A player weapon stance that shoots.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Shooter<'a> {
@@ -770,13 +801,9 @@ impl BundleRows {
             weapon
                 .equip_types
                 .extend(row.equip_type.as_deref().map(str::to_lowercase));
-            weapon.definitions.extend(
-                row.mesh_override
-                    .iter()
-                    .flat_map(|paths| paths.split(MESH_SEPARATOR))
-                    .map(normalized)
-                    .filter(|path| path.ends_with(DEFINITION_SUFFIX)),
-            );
+            weapon
+                .definitions
+                .extend(mesh_definitions(row.mesh_override.as_deref()));
         }
         let spells = tables
             .spell_data
@@ -971,8 +998,8 @@ fn attack_of(
 /// with no end, while its animation loops from 0.633 s; the ice gauntlet's
 /// `Ability_IceMagic_WindChill_Aim` (`player_magicgauntlet_ice.adb`), which loops from 0 s,
 /// strikes in eleven steps from 0.067 to 2.0 s, the last with no end, and moves on to its outro
-/// at 2.0 s. Retail struck in each step (section "Retail damage" of the findings
-/// `2026-12-01-abilities-refused.md`).
+/// at 2.0 s. Retail struck in each step (section "Hits of one attack" of the findings
+/// `2026-10-31-player-health-and-damage.md`).
 fn with_damage_end(clip: &ProcClip, length_s: f64) -> ProcClip {
     ProcClip {
         end_s: Some(clip.end_s.unwrap_or(length_s.max(clip.start_s))),
@@ -2619,6 +2646,7 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
         };
@@ -2953,6 +2981,7 @@ mod tests {
                 delay_s,
                 event: Some((entity, event)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             },
             index: 1,
         };
@@ -3005,6 +3034,85 @@ mod tests {
         }
     }
 
+    /// The blunderbuss's `mortar_shot` as the reader keeps it (client data): its projectile
+    /// triggers `OnProjectileCollision`, which turns `Explosion` (3 m,
+    /// `Blunderbuss_Mortar_Charge`) on at once and `Destroy` 3 s later. Before, the shell had no
+    /// blast and each hit cost 1 health (live 2026-12-26 05:47 to 05:52 UTC).
+    #[test]
+    fn a_shell_s_blast_goes_off_where_it_hits() {
+        use nw_world::level_script::{
+            Explosion, ReplicatedComponent, ReplicatedKind, ScriptEntity,
+        };
+        const SHELL: u64 = 1;
+        const MESH: u64 = 2;
+        const ON_COLLISION: u64 = 3;
+        const EXPLOSION: u64 = 4;
+        const DESTROY: u64 = 5;
+        const STAYS_S: f32 = 3.0;
+        const ROW: &str = "Blunderbuss_Mortar_Charge";
+        let script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: SHELL,
+                    collision: Some((ON_COLLISION, TriggerEvent::Trigger)),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: ON_COLLISION,
+                    relayed: vec![
+                        (MESH, TriggerEvent::Deactivate),
+                        (EXPLOSION, TriggerEvent::Activate),
+                    ],
+                    replicated: vec![ReplicatedComponent {
+                        kind: ReplicatedKind::DelayedEvent {
+                            delay_s: STAYS_S,
+                            event: Some((DESTROY, TriggerEvent::Activate)),
+                            starts_on_init: false,
+                            starts_on_trigger: true,
+                        },
+                        index: 5,
+                    }],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: EXPLOSION,
+                    inactive_at_load: true,
+                    explosions: vec![Explosion {
+                        radius_m: Some(BOMB_RADIUS_M),
+                        table: "DamageTable".to_owned(),
+                        row: ROW.to_owned(),
+                    }],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DESTROY,
+                    inactive_at_load: true,
+                    destroys_slice: true,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        assert_eq!(
+            script.collision_events(),
+            [
+                (0.0, ON_COLLISION, TriggerEvent::Trigger),
+                (0.0, MESH, TriggerEvent::Deactivate),
+                (0.0, EXPLOSION, TriggerEvent::Activate),
+                (STAYS_S, DESTROY, TriggerEvent::Activate),
+            ]
+        );
+        assert_eq!(
+            slice_script_blasts(&script),
+            [SpellBlast {
+                after_ms: 0,
+                until_ms: None,
+                radius_m: BOMB_RADIUS_M,
+                damage_row: ROW.to_owned(),
+                on_impact: true,
+            }]
+        );
+    }
+
     /// The musket's Sticky Bomb blast slices as the reader keeps them (client data,
     /// `stickybomb_explosion.dynamicslice` and `stickybomb_explosion2.dynamicslice`): the first
     /// triggers its `Delay` prefab spawner at 2.9 s, which spawns the second; the second's
@@ -3022,6 +3130,7 @@ mod tests {
             until_ms: Some(BOMB_BLAST_MS),
             radius_m: BOMB_RADIUS_M,
             damage_row: BOMB_ROW.to_owned(),
+            on_impact: false,
         }
     }
 
@@ -3112,6 +3221,7 @@ mod tests {
                 delay_s: 2.9,
                 event: Some((entity, event)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             },
             index: 1,
         };
@@ -3200,6 +3310,7 @@ mod tests {
                 delay_s,
                 event: Some((DAMAGE, event)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             },
             index: 1,
         };

@@ -1234,7 +1234,9 @@ impl SimWorld {
 
     /// Opens the secondary and tertiary spells of `spell` ([`SpellRow::inner_spells`]) where
     /// `shot` of `caster` along `aim` ends ([`SimWorld::shot_end`]: `stop`, or the friend it met
-    /// first), when it gets there.
+    /// first), when it gets there. A siphon spell ([`SpellRow::siphon`]) opens only when the shot
+    /// met somebody to tie. The blasts of `spell` and of those go off there too, when the shot
+    /// hit something ([`SpellRow::impacts`]).
     pub(super) fn open_inner_spells(
         &mut self,
         caster: &Caster,
@@ -1244,15 +1246,36 @@ impl SimWorld {
         now_ms: u64,
     ) {
         let inner: Vec<SpellRow> = spell.inner_spells().collect();
-        if inner.is_empty() {
+        let mut impacts: Vec<(u64, SpellRow)> = spell.impacts().collect();
+        impacts.extend(inner.iter().flat_map(SpellRow::impacts));
+        if stop == ShotEnd::Free && met_friend.is_none() {
+            impacts.clear();
+        }
+        if inner.is_empty() && impacts.is_empty() {
             return;
         }
         let (at, flight_s, holder) = self.shot_end(caster, shot, aim, stop, met_friend);
         let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
         let heal_base = self.spell_heal_base(caster.entity);
-        for inner in &inner {
+        for (after_ms, blast) in &impacts {
+            let goes_off_ms = opens_ms.saturating_add(*after_ms);
             self.open_spell_area(
-                SpellArea::new(caster, inner, at, opens_ms, heal_base)
+                SpellArea::new(caster, blast, at, goes_off_ms, heal_base).of_impact(),
+            );
+        }
+        for mut inner in inner {
+            if inner.siphon {
+                if !matches!(holder, AreaHolder::Target(_) | AreaHolder::Friend(_)) {
+                    continue;
+                }
+                // The shot dealt the row of the tie it opens: retail shows one hit for a Claw
+                // Shot and for a tether, not two.
+                if inner.damage_row == spell.damage_row {
+                    inner.damage_row = None;
+                }
+            }
+            self.open_spell_area(
+                SpellArea::new(caster, &inner, at, opens_ms, heal_base)
                     .cast_by(spell)
                     .held_by(holder),
             );
@@ -1778,7 +1801,7 @@ fn effect_crcs(rules: &StatusEffectRules, effects: &[String]) -> Vec<u32> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_content::player_abilities::AheadBox;
+    use nw_content::player_abilities::{AheadBox, SpellBlast};
     use nw_content::player_attacks::Flight;
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
     use nw_sim_core::Motion;
@@ -2025,6 +2048,7 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
         }
@@ -3502,6 +3526,116 @@ mod tests {
         world.tick_spell_areas(landed);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// A mortar shell (`Blunderbuss_Mortar_Charge`): its blast hits one time where it lands, each
+    /// mob in it, and nobody who comes later (retail: 790 of 820 hits in the first 0.1 s).
+    #[test]
+    fn a_shell_s_blast_hits_one_time_where_it_lands() {
+        const BLAST_M: f32 = 3.0;
+        const BESIDE_M: f32 = 2.5;
+        const FAR_X: f32 = MOB_X - 20.0;
+        let shell = SpellRow {
+            blasts: vec![SpellBlast {
+                after_ms: 0,
+                until_ms: None,
+                radius_m: BLAST_M,
+                damage_row: DAMAGE_ROW.to_owned(),
+                on_impact: true,
+            }],
+            ..bolt(None)
+        };
+        let (mut world, caster) = spell_fight(&[MOB_X, MOB_X - BESIDE_M, FAR_X]);
+        world.cast_ability_spell(caster, "Test", &shell, CastKind::Plain, NOW);
+        assert_eq!(world.tick_spell_areas(NOW).len(), 0, "in the air");
+        let landed = NOW + BOLT_TO_FAR_MS;
+        world.player_swings_due(landed);
+        let mut hit = hit_mobs(world.tick_spell_areas(landed));
+        hit.sort_unstable();
+        assert_eq!(hit, [mob_entity(0), mob_entity(1)]);
+        world.mobs.get_mut(mob_entity(2)).expect("mob").position =
+            world.mobs.get(mob_entity(0)).expect("mob").position;
+        assert_eq!(world.tick_spell_areas(landed + 1).len(), 0, "one time");
+    }
+
+    /// Live 2026-12-26: 5 Splitting Grenades hurt nobody. The small grenade's area lasts 0.1 s
+    /// and its slice explodes after 1 s.
+    #[test]
+    fn a_blast_after_the_end_of_its_area_still_hits_one_time() {
+        const BLAST_M: f32 = 3.0;
+        const FUSE_MS: u64 = 1_000;
+        const LASTING_MS: u64 = 100;
+        let grenade = SpellRow {
+            secondary: Some(Box::new(SpellRow {
+                damage_row: None,
+                duration_ms: Some(LASTING_MS.cast_signed()),
+                blasts: vec![SpellBlast {
+                    after_ms: FUSE_MS,
+                    until_ms: None,
+                    radius_m: BLAST_M,
+                    damage_row: DAMAGE_ROW.to_owned(),
+                    on_impact: false,
+                }],
+                ..spell()
+            })),
+            ..bolt(None)
+        };
+        let (mut world, caster) = spell_fight(&[MOB_X]);
+        world.cast_ability_spell(caster, "Test", &grenade, CastKind::Plain, NOW);
+        let landed = NOW + BOLT_TO_FAR_MS;
+        world.player_swings_due(landed);
+        for waited in [0, LASTING_MS, FUSE_MS / 2] {
+            assert_eq!(world.tick_spell_areas(landed + waited).len(), 0, "{waited}");
+        }
+        let blown = landed + FUSE_MS;
+        assert_eq!(hit_mobs(world.tick_spell_areas(blown)), [mob_entity(0)]);
+        assert_eq!(world.tick_spell_areas(blown + 1).len(), 0, "one time");
+        world.tick_spell_areas(blown + LASTING_MS);
+        assert!(world.spell_areas.is_empty());
+    }
+
+    /// Live 2026-12-26 05:49:04 UTC: one Claw Shot hurt 14 alligators up to 100 m away, because
+    /// its tether (`Siphon`, `Radius` 100) was a damage area. In 24 retail ledgers a tether holds
+    /// the one target its shot met, and the shot's hit is the only one.
+    #[test]
+    fn a_siphon_ties_only_the_target_its_shot_met() {
+        const TIE_M: f32 = 100.0;
+        /// Behind the mob that the shot meets, far inside the tie's radius.
+        const BEHIND_M: f32 = 2.5;
+        let claw = |siphon: bool| {
+            let tie = SpellRow {
+                radius_m: Some(TIE_M),
+                damage_row: Some(DAMAGE_ROW.to_owned()),
+                status_effects: vec![GROUND.to_owned()],
+                siphon,
+                ..spell()
+            };
+            SpellRow {
+                secondary: Some(Box::new(tie)),
+                ..bolt(None)
+            }
+        };
+        let landed = NOW + BOLT_TO_FAR_MS;
+        let shoot = |spell: &SpellRow, mobs: &[f32]| {
+            let (mut world, caster) = spell_fight(mobs);
+            with_ground_effect(&mut world);
+            world.cast_ability_spell(caster, "Test", spell, CastKind::Plain, NOW);
+            world.player_swings_due(landed);
+            let hits = world.tick_spell_areas(landed).len();
+            let held: Vec<bool> = (0..)
+                .zip(mobs)
+                .map(|(mob, _)| {
+                    world.mob_effects.get(&mob_entity(mob)).is_some_and(|held| {
+                        holds_effect(held, &world.content.status_effects, GROUND)
+                    })
+                })
+                .collect();
+            (hits, held)
+        };
+        let mobs = [MOB_X, MOB_X - BEHIND_M];
+        assert_eq!(shoot(&claw(false), &mobs), (2, vec![true, true]), "an area");
+        assert_eq!(shoot(&claw(true), &mobs), (0, vec![true, false]), "a tie");
+        assert_eq!(shoot(&claw(true), &[]), (0, vec![]), "nobody to tie");
     }
 
     /// Live 2026-12-12 03:27:55.356 (sim-4): an Orb of Protection cast 0.72 rad down met the

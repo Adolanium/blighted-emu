@@ -748,7 +748,15 @@ impl SimWorld {
         let object = self
             .encounter_objects
             .at(&request.target, position, GATHER_REACH_M)
-            .or_else(|| self.gate_switch_at(&request.target, position, GATHER_REACH_M));
+            .or_else(|| self.gate_switch_at(&request.target, position, GATHER_REACH_M))
+            .or_else(|| {
+                self.loot_locks.at(
+                    &request.target,
+                    request.gatherable,
+                    position,
+                    GATHER_REACH_M,
+                )
+            });
         // The node must be one of the level's gatherables of that kind (or a dead mob to skin,
         // or an encounter's start object) within reach of the player: a client cannot gather
         // from anywhere, nor a node out of its time of day ([`super::day_night`]).
@@ -972,6 +980,7 @@ impl SimWorld {
         if let Some(object) = object {
             self.gate_switch_used(object, number, false);
             self.encounter_objects.gather_started(object);
+            self.loot_lock_used(object, true);
         }
     }
 
@@ -995,7 +1004,8 @@ impl SimWorld {
         let at = self
             .encounter_objects
             .place_of(object)
-            .or_else(|| self.gate_switch_place(object))?;
+            .or_else(|| self.gate_switch_place(object))
+            .or_else(|| self.loot_locks.place_of(object))?;
         Some((at, self.content.gather_spots.of_kind(kind?)))
     }
 
@@ -1699,7 +1709,10 @@ impl SimWorld {
                 if node && gather.gatherable.tradeskill.is_some() {
                     self.expedition_node_gathered();
                 }
-                if !self.catacomb_chest_opened(object) {
+                if self.loot_locks.place_of(object).is_some() {
+                    let closed_ms = self.respawn_roll_ms(&gather.gatherable);
+                    self.loot_lock_opened(object, now_ms, closed_ms);
+                } else if !self.catacomb_chest_opened(object) {
                     self.encounter_objects.gathered(object, now_ms);
                     self.gate_switch_used(object, gather.number, true);
                 }
@@ -2324,6 +2337,7 @@ impl SimWorld {
         }
         if let Some(object) = gather.object {
             self.encounter_objects.gather_stopped(object);
+            self.loot_lock_used(object, false);
         }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             let stopped = gather.end_states(&mut player.gathers, 0);
@@ -3850,6 +3864,112 @@ pub(crate) mod tests {
             .map(|gates| gates.happened(&[], &|_| None, &|_| false, end_ms).0)
             .unwrap_or_default();
         assert!(changed(&pulled, 0), "{pulled:?}");
+    }
+
+    /// Retail `worldevent_io_beastglyphchest_01_03`, opened 38 times in 145 cards: one
+    /// interactor while a player opens it and none when it stops; at the end `Depleted`, its
+    /// interact state off and its delayed event of 3.0 s, which ends 3.0 s later; after its
+    /// respawn time `Healthy` with its interact state on.
+    #[test]
+    fn a_player_opens_the_lid_of_a_locked_chest_and_it_closes_again() {
+        use nw_content::loot_locks::{LockDelay, LockKind, LootLock, LootLocks};
+        const LID: &str = "WorldEvent_Lock_Glyph";
+        const DELAY: u64 = 5;
+        const INTERACT: u64 = 9;
+        const DELAY_S: f32 = 3.0;
+        const DELAY_MS: u64 = 3_000;
+        const REST: [&str; 2] = ["060c010104", "0583310103000001"];
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(LID, true)]);
+        world.content = Arc::new(content);
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let file = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([7; RAW_ID_LEN]),
+                place: 1,
+                members: REST.map(str::to_owned).to_vec(),
+                interact: Some(INTERACT),
+                opened: vec![LockDelay {
+                    component: DELAY,
+                    after_s: 0.0,
+                    delay_s: DELAY_S,
+                }],
+                ..LockKind::default()
+            }],
+            locks: vec![LootLock {
+                position: [at.x, at.y, at.z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                gatherable: LID.to_owned(),
+                ..LootLock::default()
+            }],
+        };
+        world.loot_locks = super::super::loot_locks::LiveLocks::build(&file, &mut world.stations);
+        let [(number, target)] = world.loot_locks.refs()[..] else {
+            panic!("one lid stands");
+        };
+        // What a viewer that has the lid gets, and what one that comes now gets, as hex.
+        let sent = |world: &mut SimWorld| {
+            let hexed = |members: &[nw_messages::BundleMember]| -> Vec<String> {
+                members
+                    .iter()
+                    .map(|member| hex::encode(member.encode().expect("member")))
+                    .collect()
+            };
+            let near = super::super::slots::Slot {
+                interest: 1,
+                new: false,
+            };
+            let changes = world
+                .stations
+                .group(number, near)
+                .map(|group| hexed(&group.members))
+                .unwrap_or_default();
+            while world.stations.group(number, near).is_some() {
+                world.stations.tick_changes();
+            }
+            let card = hexed(world.stations.members(number).expect("the lid"));
+            (changes, card.into_iter().skip(2).collect::<Vec<_>>())
+        };
+        assert_eq!(sent(&mut world), (vec![], REST.map(str::to_owned).to_vec()));
+        let open = InteractionRequest {
+            target,
+            ..request(1, 0, LID)
+        };
+        world.gather_open_world(entity, NUMBER, open, &[], NOW);
+        assert_eq!(sent(&mut world).0, ["09b22d010200000001"], "one interactor");
+        world.stop_gather(entity, NUMBER, 1, NOW);
+        assert_eq!(sent(&mut world).0, ["09b22d010200000000"], "it stopped");
+        world.gather_open_world(entity, NUMBER, open, &[], NOW);
+        let _ = sent(&mut world);
+        let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+        world.gathers_due(end_ms);
+        world.tick_loot_locks(end_ms);
+        let (opened, card) = sent(&mut world);
+        assert_eq!(
+            opened,
+            ["060c010108", "09b22d01030000000000", "05833101014200"]
+        );
+        assert_eq!(card[0], "060c010108", "a later viewer sees it open");
+        world.gather_open_world(entity, NUMBER, open, &[], end_ms);
+        assert!(
+            world.open_gathers.is_empty(),
+            "an open lid is not opened again"
+        );
+        world.tick_loot_locks(end_ms + DELAY_MS - 1);
+        assert!(sent(&mut world).0.is_empty(), "the delay still counts");
+        world.tick_loot_locks(end_ms + DELAY_MS);
+        assert_eq!(sent(&mut world).0, ["05833101010000"]);
+        world.tick_loot_locks(end_ms + RESPAWN_AT_MS);
+        let (closed, card) = sent(&mut world);
+        assert_eq!(closed, ["060c010104", "09b22d010101"]);
+        assert_eq!(card[0], "060c010104");
+        world.gather_open_world(entity, NUMBER, open, &[], end_ms + RESPAWN_AT_MS);
+        assert_eq!(world.open_gathers.len(), 1, "it opens again");
     }
 
     #[test]

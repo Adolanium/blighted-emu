@@ -31,6 +31,9 @@ pub const SOCKET_GEM: &str = "Gem";
 pub struct ItemRollRow {
     /// `ItemID`.
     pub item_id: String,
+    /// Whether `Name` is filled: a weapon that only a mob holds has no name, text or icon (344 of
+    /// the 349 rows of `MasterItemDefinitions_AI`, build 25810808).
+    pub named: bool,
     /// The parts of `ItemClass`.
     pub classes: Vec<String>,
     /// `Tier`; 0 when unset.
@@ -144,6 +147,10 @@ impl ItemRolls {
                 let min_gear_score = number(row.min_gear_score).unwrap_or_default();
                 ItemRollRow {
                     item_id: row.item_id.clone(),
+                    named: row
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| !name.trim().is_empty()),
                     classes: parts(row.item_class.as_deref()),
                     tier: number(row.tier).unwrap_or_default(),
                     min_gear_score,
@@ -231,8 +238,10 @@ impl ItemRolls {
     /// The best item of `item_id`'s kind: of the items whose `ItemClass` holds the same classes
     /// (the same slot, weapon type or armor weight) and whose gear score is not fixed (a fixed
     /// `GearScoreOverride` marks the playtest and blank items), the one with the highest
-    /// `MaxGearScore`, the lowest id first on a tie, among those `fits` takes; `None` for an
-    /// unknown item or when none fits.
+    /// `MaxGearScore`, the lowest id first on a tie, among those with a name that `fits` takes;
+    /// `None` for an unknown item or when none fits. An item with no name is a mob's: live
+    /// 2026-12-26 `Blackbone_Greataxe` (top gear score 1500, a player's great axe stops at 800)
+    /// had no name, no icon and no model on the back.
     pub fn best_of_kind(
         &self,
         item_id: &str,
@@ -241,7 +250,8 @@ impl ItemRolls {
         let kind = sorted_classes(&self.item(item_id)?.classes);
         self.items
             .values()
-            .filter(|row| row.gear_score_override.is_none() && sorted_classes(&row.classes) == kind)
+            .filter(|row| row.named && row.gear_score_override.is_none())
+            .filter(|row| sorted_classes(&row.classes) == kind)
             .filter(|row| fits(row))
             .max_by(|a, b| {
                 a.max_gear_score
@@ -529,6 +539,7 @@ mod tests {
     fn the_best_of_a_kind_has_the_highest_gear_score_of_its_classes_without_a_fixed_one() {
         let row = |item_id: &str, classes: &str, max_gear_score, fixed: Option<u32>| ItemRollRow {
             item_id: item_id.to_owned(),
+            named: true,
             classes: parts(Some(classes)),
             max_gear_score,
             gear_score_override: fixed,
@@ -567,6 +578,15 @@ mod tests {
                     900,
                     None,
                 ),
+                ItemRollRow {
+                    named: false,
+                    ..row(
+                        "MobSwordT5",
+                        "EquippableMainHand+Weapon+Melee+Sword",
+                        1500,
+                        None,
+                    )
+                },
             ],
             PerkTable::default(),
         );
@@ -575,7 +595,7 @@ mod tests {
                 .best_of_kind("1hSwordT2_FTUE", |_| true)
                 .map(|best| best.item_id.as_str()),
             Some("Infix_Enrage_1hLongsword"),
-            "same classes in any order, highest gear score, lowest id on a tie, no fixed score"
+            "same classes in any order, highest gear score, lowest id on a tie, no fixed score, a name"
         );
         assert_eq!(
             rolls

@@ -17,6 +17,7 @@ use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
+use crate::passive_abilities::RANGED_CELL;
 use crate::perk_effects::GearScoreScale;
 use crate::player_abilities::{PlayerAbilities, SpellRow, hits_in_own_volume};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
@@ -836,6 +837,8 @@ pub struct AttackRow {
     pub block_stamina_mod: f64,
     /// Whether a block stops it: not `Unblockable` and not `CanBeBlocked` false.
     pub blockable: bool,
+    /// `IsRanged`: a block takes it with the blocking weapon's [`RangedBlock`].
+    pub ranged: bool,
     /// The `Category` of its damage type (physical when the row names none).
     pub category: DamageCategory,
     /// The extra damage of its first affix with one (`Affixes`, `AffixStatData`).
@@ -1603,6 +1606,7 @@ impl CombatSource {
                     // 145 rows are `Unblockable` (boss wipes, howls, spells) and 5 not
                     // `CanBeBlocked` (the admiral's cannon storm).
                     blockable: row.unblockable != Some(true) && row.can_be_blocked != Some(false),
+                    ranged: row.is_ranged.as_deref().map(str::trim) == Some(RANGED_CELL),
                     category: row
                         .damage_type
                         .as_deref()
@@ -2629,6 +2633,7 @@ mod tests {
         let row = |mod_: f64| AttackRow {
             block_stamina_mod: mod_,
             blockable: true,
+            ranged: false,
             category: DamageCategory::Physical,
             ..source().attacks[0].clone()
         };
@@ -3057,6 +3062,7 @@ mod tests {
             until_ms: Some(1_900),
             radius_m: 5.0,
             damage_row: "Explosion".to_owned(),
+            on_impact: false,
         };
         let data = CombatData::build(
             CombatSource {
@@ -3180,6 +3186,7 @@ mod tests {
                     table: PLAYER_TABLE.to_owned(),
                     block_stamina_mod: 0.0,
                     blockable: true,
+                    ranged: false,
                     category: DamageCategory::Physical,
                     affix: None,
                     backstab: true,

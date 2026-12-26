@@ -3,9 +3,12 @@
 //! ([`crate::mob_ai::RangedClip`]) fires the attack its `RangedAttackName` names in the ranged
 //! profile of the mob's weapon (main hand, else mouth slot): the ranged attack database gives
 //! its range and radius, the clip's projectile slice its flight. The mob aims at its target,
-//! ahead of it when the clip leads (`AILeadTarget`, by at most `AILeadTargetMaxAngle`). The shot
-//! lands where it aimed once it flew there, and hits the target when the target's body is then
-//! within the projectile's radius of that point.
+//! ahead of it when the clip leads (`AILeadTarget`, by at most `AILeadTargetMaxAngle`). Once it
+//! flew as far as its aim point, it hits the target when the target's body is then on its way:
+//! the straight line on to the attack's range, or the spot where a lobbed throw comes down, both
+//! as wide as the projectile. It aims at the middle of the body. Before, the feet had to be at or
+//! over the height they had when the shot left, so a player who walked downhill was never hit:
+//! 22 of 30 misses passed within 0.6 m of the body's middle line (live 2026-12-26).
 //!
 //! Observed: retail Janszoon threw his anchor (`Officer_AnchorToss`, newchar-retail 1246273 ms,
 //! the player 8.7 m away) and the player lost 40 health 1.53 s later, his table's `Anchor_Toss`
@@ -52,8 +55,9 @@
 //! delayed event ends (the slice's `destroy`); an impact's hit needs its mob alive.
 
 use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
-use nw_content::player_attacks::Flight;
+use nw_content::player_attacks::{Flight, ShapeKind};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::rigid::{Rigid, Vec3, add, length, scale, sub};
 use nw_messages::facet::facet_entity;
 use nw_messages::projectile_state::ProjectileState;
 use nw_messages::{
@@ -67,26 +71,19 @@ use super::Player;
 use super::SimWorld;
 use super::attack::MobHitStyle;
 use super::crafting::unowned;
-use super::hit_shape::{PLAYER_CAPSULE, turn};
+use super::hit_shape::{PLAYER_CAPSULE, SweptShape, turn};
 use super::mob_timeline::yaw_toward;
 use super::projectile::{AimLine, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
 use crate::combat::AttackOutcome;
 use crate::mob_ai::{RangedClip, Strike};
-use crate::mobs::{MobAttackIntent, MobReach};
+use crate::mobs::MobAttackIntent;
 
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The 2 of a throw's rise, `v² = 2 g h`.
 const TWICE: f32 = 2.0;
-/// An area hit reaches by its radius, not by a swing.
-const AREA_REACH: MobReach = MobReach {
-    lunge_max_m: 0.0,
-    lunge_turn_rad: 0.0,
-    reach_m: 0.0,
-};
-
 /// A projectile a mob fired, on its way to where it aimed.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MobShot {
@@ -97,8 +94,8 @@ pub(super) struct MobShot {
     style: MobHitStyle,
     /// Where it lands.
     aim: Position,
-    /// `m_projectileRadius`.
-    radius_m: f32,
+    /// What it meets on its way.
+    way: SweptShape,
     /// When it lands.
     land_ms: u64,
     /// The slot key of its projectile entity, when it has one.
@@ -281,6 +278,37 @@ struct ShotWay {
     lifetime_s: f32,
 }
 
+impl ShotWay {
+    /// What a projectile of `radius_m` meets when it gets to its aim point `aim`: the line from
+    /// its muzzle through the middle of the body there and on to `range_m`; for a lobbed throw
+    /// the way down through that body.
+    fn meets(&self, aim: Position, radius_m: f32, range_m: f32) -> SweptShape {
+        let middle = point(muzzle_of(aim));
+        let (from, to) = if self.gravity_mps2.is_some() {
+            (point(aim), middle)
+        } else {
+            let from = point(self.muzzle);
+            let line = sub(middle, from);
+            let on = range_m / length(line).max(f32::EPSILON);
+            (from, add(from, scale(line, on)))
+        };
+        let pose = |translation| Rigid {
+            translation,
+            ..Rigid::IDENTITY
+        };
+        SweptShape {
+            shape: ShapeKind::Sphere { radius_m },
+            from: pose(from),
+            to: pose(to),
+        }
+    }
+}
+
+/// `at` as a vector.
+const fn point(at: Position) -> Vec3 {
+    [at.x, at.y, at.z]
+}
+
 impl SimWorld {
     /// The mob of `intent` at `from` fires the projectile of `clip` at its target at `now_ms`,
     /// to land `amount` in `style` ([`SimWorld::mob_shots_due`]); its slice's entity shows it
@@ -389,7 +417,7 @@ impl SimWorld {
             amount,
             style: style.fired(),
             aim,
-            radius_m: attack.radius_m,
+            way: way.meets(aim, attack.radius_m, attack.range_m),
             land_ms: now_ms.saturating_add(flight_ms),
             entity: spawned,
             impact: entity
@@ -400,8 +428,9 @@ impl SimWorld {
 
     /// The way of a shot of `flight` (`None`: a hit scan) from a mob at `from` to `aim`, of the
     /// attack placed by `stream`, which flies `flight_s` straight: lobbed when the attack arcs
-    /// (module doc **Arc**), else straight along the line from the middle of the mob's body
-    /// at the flight's speed.
+    /// (module doc **Arc**), else straight at the flight's speed along the line from the middle
+    /// of the mob's body to the middle of the target's. Observed: 150 straight mob shots of 62
+    /// retail recordings pass 1.18 m over the player's feet (median).
     fn shot_way(
         from: Position,
         aim: Position,
@@ -427,7 +456,7 @@ impl SimWorld {
             }
             None => {
                 let speed_mps = flight.map_or(0.0, |flight| flight.base_speed_mps);
-                let line = AimLine::of(from, Some(aim), None, None);
+                let line = AimLine::of(from, Some(muzzle_of(aim)), None, None);
                 (
                     line.map_or([0.0; 3], |line| velocity(line, speed_mps)),
                     flight_s,
@@ -524,14 +553,11 @@ impl SimWorld {
         outcomes
     }
 
-    /// Where the target of `shot` stands when its body is within the shot's radius of where it
-    /// landed and level with it; `None` when the shot missed it.
+    /// Where the target of `shot` stands when its body is on the shot's way; `None` when the
+    /// shot missed it.
     fn shot_meets(&mut self, shot: &MobShot) -> Option<Position> {
         let (body, _) = self.shot_target(shot.target)?;
-        let wide_m = shot.radius_m + PLAYER_CAPSULE.radius_m;
-        let level =
-            (shot.aim.z - shot.radius_m..=shot.aim.z + PLAYER_CAPSULE.height_m).contains(&body.z);
-        if body.horizontal_distance(shot.aim) > wide_m || !level {
+        if !shot.way.touches(body, PLAYER_CAPSULE) {
             tracing::debug!(
                 mob = shot.mob,
                 aside = body.horizontal_distance(shot.aim),
@@ -630,7 +656,7 @@ impl SimWorld {
                 table: table.to_owned(),
                 row: row.to_owned(),
                 weapon: None,
-                reach: AREA_REACH,
+                shape: None,
                 ranged: None,
                 open_until_ms: None,
                 hit: None,
@@ -697,7 +723,7 @@ mod tests {
         TEST_MOB_ROW, TEST_MOB_TABLE, TEST_RANGED_ATTACK, TEST_SHOT_RANGE_M, TEST_SHOT_SLICE,
         TEST_SHOT_SPEED_MPS,
     };
-    use crate::mobs::{MobReach, mob_entity};
+    use crate::mobs::mob_entity;
     use crate::world::Vitals;
     use crate::world::tests::{NOW, join, table, test_spawn, world_with_spawns};
 
@@ -729,11 +755,7 @@ mod tests {
                 table: TEST_MOB_TABLE.to_owned(),
                 row: TEST_MOB_ROW.to_owned(),
                 weapon: weapon.map(str::to_owned),
-                reach: MobReach {
-                    lunge_max_m: 0.0,
-                    lunge_turn_rad: 0.0,
-                    reach_m: 0.0,
-                },
+                shape: None,
                 ranged: Some(RangedClip {
                     attack: TEST_RANGED_ATTACK.to_owned(),
                     slice: slice.map(str::to_owned),
@@ -765,10 +787,14 @@ mod tests {
 
     /// Puts player 1 at `x` on the mob's line.
     fn move_player(world: &mut SimWorld, x: f32, y: f32) {
+        put_player(world, Position { x, y, z: 50.0 });
+    }
+
+    /// Puts player 1 at `at`.
+    fn put_player(world: &mut SimWorld, at: Position) {
         let entity = world.player_by_number(1).expect("player");
         let limits = world.settings.limits;
-        world.world.get_mut::<Body>(entity).expect("body").motion =
-            Motion::new(Position { x, y, z: 50.0 }, NOW, &limits);
+        world.world.get_mut::<Body>(entity).expect("body").motion = Motion::new(at, NOW, &limits);
     }
 
     #[test]
@@ -851,6 +877,40 @@ mod tests {
         assert_eq!(health_of(&mut world), full);
     }
 
+    /// Live 2026-12-26: archers missed a player who stood still on a slope or ran in their line.
+    #[test]
+    fn a_mob_shot_hits_a_player_who_went_downhill_or_along_its_line() {
+        for (east_m, height_m) in [(0.0, -0.3), (0.0, 0.3), (0.9, -0.1), (-0.9, 0.0)] {
+            let mut world = range();
+            let full = health_of(&mut world);
+            world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+            put_player(
+                &mut world,
+                Position {
+                    x: MOB_X + SHOT_M + east_m,
+                    y: 10.0,
+                    z: 50.0 + height_m,
+                },
+            );
+            world.mob_shots_due(NOW + 1_000);
+            assert!(health_of(&mut world) < full, "{east_m} {height_m}");
+        }
+        // A jump over it is a miss.
+        let mut world = range();
+        let full = health_of(&mut world);
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        put_player(
+            &mut world,
+            Position {
+                x: MOB_X + SHOT_M,
+                y: 10.0,
+                z: 53.0,
+            },
+        );
+        assert!(world.mob_shots_due(NOW + 1_000).is_empty());
+        assert_eq!(health_of(&mut world), full);
+    }
+
     #[test]
     fn a_mob_fires_no_shot_beyond_its_range_or_without_its_profile() {
         let mut world = range();
@@ -923,6 +983,7 @@ mod tests {
             affix: None,
             backstab: false,
             headshot: false,
+            ranged: false,
             rune_charge: RuneChargeRow::default(),
             power_level: 0,
             hit_stun: 0,
@@ -1184,6 +1245,19 @@ mod tests {
             hex(projectile).starts_with("01100185"),
             "{}",
             hex(projectile)
+        );
+        let MemberState::Projectile(state) =
+            &world.stations.members(number).expect("members")[1].state
+        else {
+            panic!("a projectile state");
+        };
+        let [east, north, up] = state.velocity.expect("a velocity");
+        let mob = world.mobs.get(mob_entity(0)).expect("the mob").position;
+        let flight_s = mob.horizontal_distance(shot.aim) / east.hypot(north);
+        let passes_m = muzzle_of(mob).z + up * flight_s;
+        assert!(
+            (passes_m - muzzle_of(shot.aim).z).abs() < TOLERANCE,
+            "the middle of the body, not the feet: {passes_m}"
         );
         assert_eq!(world.mob_shots_due(shot.land_ms).len(), 1);
         assert!(health_of(&mut world) < full);

@@ -1275,9 +1275,8 @@ impl Gear {
         Ok(())
     }
 
-    /// Takes the stack worn in paperdoll slot `slot_id` off: a visible slot stays, emptied, in
-    /// its place (retail newchar 2026-09-18: the chest taken off was replaced at its visible
-    /// index), a hidden one leaves the list.
+    /// Takes the stack worn in paperdoll slot `slot_id` off; its slot stays, emptied, in its
+    /// place ([`Gear::empty_worn`]).
     pub(super) fn take_off(&mut self, slot_id: u32) -> Option<Stack> {
         let index = self
             .worn

@@ -46,7 +46,9 @@ use nw_messages::{
 };
 use nw_world::camps::{POSITION, VITALS};
 use nw_world::capitals::{capital_asset, capital_id};
-use nw_world::level_script::{AssetRef, SliceScript, Transform, asset, slice_script};
+use nw_world::level_script::{
+    AssetRef, PROJECTILE_COMPONENT_TYPE, SliceScript, Transform, asset, slice_script,
+};
 use nw_world::prefab_slices::{DELAYED_EVENT, PROJECTILE_SPAWNER};
 use nw_world::records::WorldFile;
 use nw_world::slice_components::{
@@ -55,7 +57,6 @@ use nw_world::slice_components::{
 use nw_world::stations::OWNERSHIP;
 use nw_world::territory_areas::LevelTerritoryAreas;
 
-use crate::ai_data::PROJECTILE_COMPONENT_TYPE;
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
     DungeonScriptsBuildError, ScriptCapital, position_of, script_capitals, slice_root,

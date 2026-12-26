@@ -485,7 +485,8 @@ mod tests {
                 "town-props",
                 "town-stations",
                 "station-buildings",
-                "encounter-objects"
+                "encounter-objects",
+                "loot-locks/ftue_v2"
             ]
         );
         assert!(collision.made_at.ends_with('Z'), "{}", collision.made_at);

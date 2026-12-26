@@ -127,7 +127,7 @@ mod gm_elsewhere;
 mod governance;
 mod health_floors;
 mod hit_reaction;
-mod hit_shape;
+pub(crate) mod hit_shape;
 mod housing_states;
 mod ice_pylons;
 mod influence;
@@ -150,6 +150,7 @@ mod linked_bosses;
 mod live_stats;
 pub mod locked_doors;
 mod loot_bag;
+mod loot_locks;
 mod members;
 mod meta_achievements;
 mod missions;
@@ -1767,6 +1768,8 @@ pub struct SimWorld {
     encounter_roots: encounter_roots::EncounterRoots,
     /// The start objects of the open world's encounters ([`encounter_roots`]).
     encounter_objects: encounter_roots::EncounterObjects,
+    /// The lids of the locked chests ([`loot_locks`]).
+    loot_locks: loot_locks::LiveLocks,
     /// The runs of the level's dungeon entrances ([`dungeon_entrances`]).
     entrance_runs: dungeon_entrances::EntranceRuns,
     /// The expedition requests for the director since the last tick.
@@ -2078,6 +2081,7 @@ impl SimWorld {
         );
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
+        let loot_locks = loot_locks::LiveLocks::build(&content.loot_locks, &mut stations);
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_creature_groups(&content.mob_groups);
@@ -2198,6 +2202,7 @@ impl SimWorld {
             item_tables: quest_walk::ItemTables::default(),
             encounter_roots: encounter_roots::EncounterRoots::default(),
             encounter_objects: encounter_roots::EncounterObjects::default(),
+            loot_locks,
             entrance_runs: dungeon_entrances::EntranceRuns::default(),
             instance_requests: Vec::new(),
             instance_levels,
@@ -2920,6 +2925,14 @@ impl SimWorld {
             Some(ground) => ground,
             None => &*ground,
         };
+        let with_locks = self
+            .loot_locks
+            .solids()
+            .map(|solids| LevelGround::new(level, solids));
+        let level: &dyn Ground = match &with_locks {
+            Some(ground) => ground,
+            None => level,
+        };
         Some(match self.encounter_objects.solids() {
             Some(solids) => look(&LevelGround::new(level, solids), at, sea_level_m),
             None => look(level, at, sea_level_m),
@@ -3510,6 +3523,7 @@ impl SimWorld {
         self.tick_control_points();
         self.tick_town_stations();
         self.tick_object_solids(now_ms);
+        self.tick_loot_locks(now_ms);
         self.tick_seasonal_spawns(now_ms);
         self.tick_cocoons(now_ms);
         self.tick_invasion();
@@ -7110,6 +7124,15 @@ impl Neighbourhood<'_> {
                 };
                 for (key, cooldown) in player.abilities.take_cooldown_changes() {
                     player.list_version += 1;
+                    tracing::debug!(
+                        player = own,
+                        key,
+                        ability = cooldown.ability,
+                        start_us = cooldown.start_us,
+                        end_us = cooldown.end_us,
+                        server_ms = self.server_time,
+                        "cooldown sent"
+                    );
                     let change = CooldownChange {
                         cooldown,
                         version: player.list_version,

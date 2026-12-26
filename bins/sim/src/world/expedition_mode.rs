@@ -2154,6 +2154,7 @@ pub(super) mod tests {
                 tertiary: None,
                 slice_lasting_ms: None,
                 attach_to_owner: false,
+                siphon: false,
                 blasts: Vec::new(),
                 ahead_box: None,
             },

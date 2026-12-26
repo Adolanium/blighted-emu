@@ -6,6 +6,8 @@ const ITEMS_URL = '/api/gm/items';
 const ICON_PREFIX = '/api/gm/item-icons/';
 /** Items one page of the list shows. */
 export const PER_PAGE = 60;
+/** Bag slots one give fills before the page asks again. */
+export const MANY_SLOTS = 5;
 /** The name of each rarity, from 0 (the game's rarity steps). */
 export const RARITY_NAMES = Object.freeze(['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary']);
 
@@ -95,7 +97,26 @@ export function itemFacts(item) {
     rarityName(item.rarity),
     item.max_stack ? `Stack ${item.max_stack}` : '',
     item.housing ? 'Housing' : '',
+    item.named === false ? 'No name in the game' : '',
   ].filter(Boolean).join(' · ');
+}
+
+/** The perks and numbers line of `item`, '' when it has none. */
+export function itemStats(item) {
+  return [...(item.perks ?? []), ...(item.stats ?? [])].join(' · ');
+}
+
+/** The bag slots that `quantity` of `item` fills; null for an item with no stack size. */
+export function slotsFilled(item, quantity) {
+  return item.max_stack ? Math.ceil(quantity / item.max_stack) : null;
+}
+
+/** The warning for a give of `quantity` of `item` that fills many bag slots, else ''. */
+export function slotsWarning(item, quantity) {
+  const slots = slotsFilled(item, quantity);
+  return slots !== null && slots > MANY_SLOTS
+    ? `${quantity} × ${item.name} fills ${slots} bag slots (stack size ${item.max_stack}). Press Give again to do it.`
+    : '';
 }
 
 /** The page line of an items page: `Page 2 of 9 · 512 items`. */

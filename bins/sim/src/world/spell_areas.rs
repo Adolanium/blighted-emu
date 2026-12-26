@@ -308,6 +308,8 @@ pub(super) struct SpellArea {
     blast_hits: Vec<(usize, u64)>,
     /// Its last pass ran: only its damage volumes still hit.
     ended: bool,
+    /// It is a blast where a shot landed ([`SpellRow::impacts`]): it hits in one pass.
+    impact: bool,
     /// What it is when a buff of its mob casts it; it runs by [`mob_buff_areas`] then.
     buff: Option<BuffArea>,
 }
@@ -415,13 +417,35 @@ impl SpellArea {
             entity: None,
             blast_hits: Vec::new(),
             ended: false,
+            impact: false,
             buff: None,
+        }
+    }
+
+    /// The area of a blast where a shot landed. The entity of the shot's spell shows it, so it
+    /// spawns none.
+    pub(super) fn of_impact(self) -> Self {
+        Self {
+            impact: true,
+            shown: true,
+            ..self
         }
     }
 
     /// The area opened by a shot that stuck to `holder`.
     pub(super) fn held_by(self, holder: AreaHolder) -> Self {
         Self { holder, ..self }
+    }
+
+    /// Whether it can take the target of `number`: a siphon ([`SpellRow::siphon`]) that a shot
+    /// opened takes only the target that the shot met.
+    fn ties(&self, number: u64) -> bool {
+        !self.spell.siphon
+            || match self.holder {
+                AreaHolder::Caster => true,
+                AreaHolder::Target(tied) => tied == number,
+                AreaHolder::Friend(_) | AreaHolder::Level => false,
+            }
     }
 
     /// The area of an inner spell that the spell `parent` casts.
@@ -432,11 +456,23 @@ impl SpellArea {
         }
     }
 
-    /// When damage volume `blast` of its spell stops: its own end, else the area's.
+    /// When damage volume `blast` of its spell stops: its own end, else the area's. One without
+    /// an own end that starts after the area ended stays as long as the area did. Observed in
+    /// the client data: `Blunderbuss_SplittingGrenade_Mini` has a `Duration` of 0.1 s, and its
+    /// slice explodes 1 s after it starts. Before, that area was gone by then, and no small
+    /// grenade hurt a mob (live 2026-12-26).
     fn blast_until_ms(&self, blast: &SpellBlast) -> u64 {
-        blast.until_ms.map_or(self.ends_ms, |until_ms| {
-            self.starts_ms.saturating_add(until_ms)
-        })
+        blast.until_ms.map_or_else(
+            || {
+                let lasting_ms = self.ends_ms.saturating_sub(self.starts_ms);
+                self.ends_ms.max(
+                    self.starts_ms
+                        .saturating_add(blast.after_ms)
+                        .saturating_add(lasting_ms),
+                )
+            },
+            |until_ms| self.starts_ms.saturating_add(until_ms),
+        )
     }
 
     /// When the last of its damage volumes stops; its end when it has none. Observed in the
@@ -1210,8 +1246,11 @@ impl SimWorld {
         };
         let mut results = Vec::new();
         for (index, blast) in area.spell.blasts.clone().iter().enumerate() {
+            if blast.on_impact != area.impact {
+                continue;
+            }
             let from_ms = area.starts_ms.saturating_add(blast.after_ms);
-            if now_ms < from_ms || now_ms >= area.blast_until_ms(blast) {
+            if now_ms < from_ms || (!area.impact && now_ms >= area.blast_until_ms(blast)) {
                 continue;
             }
             let foes: Vec<u64> = self
@@ -1261,7 +1300,8 @@ impl SimWorld {
         if ENEMY_TARGETS.contains(&targets.as_str()) {
             let damage_base = self.spell_damage_base(caster);
             results.extend(self.foe_area_pass(area, (connection, caster), damage_base, now_ms));
-            let inside = self.living_mobs_within(area.centre, radius);
+            let mut inside = self.living_mobs_within(area.centre, radius);
+            inside.retain(|mob| area.ties(*mob));
             for mob in &inside {
                 let first = !area.hit.contains(mob);
                 if first {
@@ -1363,7 +1403,9 @@ impl SimWorld {
         let inside: Vec<(u64, Entity)> = self
             .foe_places(caster)
             .into_iter()
-            .filter(|(_, at, _)| at.horizontal_distance(area.centre) <= radius)
+            .filter(|(number, at, _)| {
+                at.horizontal_distance(area.centre) <= radius && area.ties(*number)
+            })
             .filter_map(|(number, _, _)| Some((number, self.player_by_number(number)?)))
             .collect();
         let mut results = Vec::new();
@@ -1570,6 +1612,7 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
         }
@@ -1804,6 +1847,7 @@ mod tests {
             until_ms: Some(REMOVED_MS),
             radius_m: VORTEX_RADIUS_M,
             damage_row: damage_row.to_owned(),
+            on_impact: false,
         };
         let vortex = SpellRow {
             radius_m: Some(VORTEX_RADIUS_M),

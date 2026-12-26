@@ -20,23 +20,25 @@
 //!   A length that cannot be read is Unknown and listed in the report; nothing is filled in.
 //! - Every targeting profile that a tree or a creature slice names ([`targeting`]).
 
+mod hit_shapes;
 mod targeting;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
     Completion, Creature, DamageTableRows, DelayedEvent, EntityTrigger, FacingLength, FacingMode,
     FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig, ProcWindow, ProjectileEntity,
     ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream, SliceTriggerRef,
-    TagActivity, TagEffect, TreeRef, Vision,
+    TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
 use nw_ai::value::{NameId, Param, Value};
 use nw_content::creature_animations::CreatureRow;
-use nw_content::player_attacks::AttackMotion;
+use nw_content::player_attacks::{AttackMotion, ShapePath};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::caf::Caf;
@@ -44,8 +46,8 @@ use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
     Condition, EntityTrigger as NwEntityTrigger, Fragment, FragmentCase as NwFragmentCase,
-    GridList, MannequinError, Node as XmlNode, StaminaActivities, StatusTest, TagCase, TagChange,
-    parse_tree, same_condition_name,
+    GridList, MannequinError, Node as XmlNode, ProcClip, StaminaActivities, StatusTest,
+    TagActivity as NwTagActivity, TagChange, parse_tree, same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
@@ -53,13 +55,15 @@ use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
-    asset as level_asset,
+    PROJECTILE_COMPONENT_TYPE, asset as level_asset,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
-use crate::creature_animations::{ammo_item, read_databases, read_entries, text_of, weapon_item};
+use crate::creature_animations::{
+    WeaponLook, ammo_item, read_databases, read_entries, slice_character, text_of, weapon_item,
+};
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
@@ -70,6 +74,7 @@ use crate::player_attacks::{
 use crate::source::GameSource;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 
+use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments};
 use self::targeting::targeting_profiles;
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
@@ -91,14 +96,6 @@ pub(crate) const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
 const SLICES_FOLDER: &str = "slices/";
 /// The column of a damage table's row ids.
 const DAMAGE_ID_COLUMN: &str = "DamageID";
-/// `{5637158A-9AE1-41A7-A5C0-D07A76116EAF}`: the projectile component (Observed: its
-/// `m_baseSpeed`, `m_accel` and `m_spawnOnHitAsset`; its replica index is the component of the
-/// class 16 member, 2 in `corrupted_miner_bomb.dynamicslice`, 1 in
-/// `corrupted_firstmate_anchor_projectile.dynamicslice`, as newchar-retail-2026-09-18 sent them
-/// at 802.637 s and 1247.540 s).
-pub(crate) const PROJECTILE_COMPONENT_TYPE: [u8; 16] = [
-    0x56, 0x37, 0x15, 0x8a, 0x9a, 0xe1, 0x41, 0xa7, 0xa5, 0xc0, 0xd0, 0x7a, 0x76, 0x11, 0x6e, 0xaf,
-];
 /// The projectile component's slice to spawn where it hits.
 const SPAWN_ON_HIT: &str = "m_spawnOnHitAsset";
 /// The projectile component's stay after a hit.
@@ -320,6 +317,12 @@ pub struct AiDataReport {
     pub unknown_clips: BTreeMap<String, String>,
     /// Fragment entries whose length is Unknown, by animation database.
     pub unknown_fragments: BTreeMap<String, usize>,
+    /// Hit shape paths of the damage clips.
+    pub hit_shapes: usize,
+    /// Hit shape paths of a joint in the bind pose: its animation is not read.
+    pub bind_posed_shapes: usize,
+    /// Damage clips without a path of their shape, by the reason.
+    pub shape_faults: BTreeMap<String, usize>,
     /// Attacks of the ranged attack database.
     pub ranged_attacks: usize,
     /// Projectile slices the ranged clips name, with a flight.
@@ -356,6 +359,8 @@ struct SliceAi {
     damage_table: Option<String>,
     weapon: Option<String>,
     ammo: Option<String>,
+    /// Its character definition.
+    character: Option<String>,
     /// The slice's `TriggerEntityComponent`s: name, child (main `Id` XOR owner `Id`), component.
     triggers: Vec<(String, u64, u64)>,
     /// `Tags` of its `NWTagComponent`s, in stream order.
@@ -689,10 +694,9 @@ struct ListAction {
     fragment: String,
     tasks: Vec<String>,
     completion: Option<(f32, Vec<(String, f32)>)>,
-    /// The `<Default>` case of each `SetMannequinTag` activity, with the conditions of the
-    /// branches it is in (read by `nw_formats::mannequin`, which knows `Unset`: the mob lists
-    /// write it, never `Clear`).
-    tags: Vec<(Condition, TagCase)>,
+    /// Its `SetMannequinTag` activities (read by `nw_formats::mannequin`, which knows `Unset`:
+    /// the mob lists write it, never `Clear`).
+    tags: Vec<NwTagActivity>,
     triggers: Vec<NwEntityTrigger>,
     motion_multiplier: Option<f32>,
     facing: Option<FacingMode>,
@@ -841,13 +845,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
     for action in &mut out {
         if let Some(list_action) = parsed.action(&action.name) {
             action.triggers.clone_from(&list_action.triggers);
-            action.tags = list_action
-                .tag_activities
-                .iter()
-                .filter_map(|activity| {
-                    Some((activity.condition.clone(), activity.default.clone()?))
-                })
-                .collect();
+            action.tags.clone_from(&list_action.tag_activities);
             action.activation.clone_from(&list_action.activation);
             action.deactivation.clone_from(&list_action.deactivation);
             action.blocks.clone_from(&list_action.block_activities);
@@ -861,6 +859,51 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
         actions: out,
         conditions: parsed.conditions,
     })
+}
+
+/// The tag activity `activity` with its names interned: its cases, then its default.
+fn tag_activity(decoder: &mut TreeDecoder, activity: &NwTagActivity) -> TagActivity {
+    let default = activity
+        .default
+        .as_ref()
+        .map(|case| (&Condition::True, case));
+    let cases = activity
+        .cases
+        .iter()
+        .map(|(condition, case)| (condition, case))
+        .chain(default);
+    TagActivity {
+        condition: cage_condition(decoder, &activity.condition),
+        cases: cases
+            .map(|(condition, case)| {
+                let case = TagCase {
+                    tag: decoder.intern(&case.tag),
+                    on_enter: tag_effect(case.on_enter),
+                    on_exit: tag_effect(case.on_exit),
+                    // A delay of a few seconds.
+                    delay_s: case.delay_ms as f32 / MS_PER_SECOND,
+                };
+                (cage_condition(decoder, condition), case)
+            })
+            .collect(),
+    }
+}
+
+/// How long before its fragment's end an action with the deactivation `condition` ends by
+/// itself, seconds: the `ExitOffsetSeconds` of the `IfFragmentDone` that is enough to end it.
+fn end_offset_s(condition: &Condition) -> Option<f32> {
+    match condition {
+        Condition::FragmentDone {
+            fragment: None,
+            exit_offset_ms,
+        } => Some(*exit_offset_ms as f32 / MS_PER_SECOND),
+        Condition::All(parts) => match parts.as_slice() {
+            [part] => end_offset_s(part),
+            _ => None,
+        },
+        Condition::Any(parts) => parts.iter().filter_map(end_offset_s).reduce(f32::max),
+        _ => None,
+    }
 }
 
 /// The action lists of a grid, in file order: the pak path of each and the alias of each of
@@ -1078,24 +1121,33 @@ impl RootClips {
             return None;
         };
         let length_s = f64::from(*length_s);
+        let clips = Self::main_layer(fragment, lengths)?;
+        let (main, later) = clips.split_first()?;
+        let (step_s, mut path) = self.root_path(main, length_s)?;
+        for clip in later {
+            if let Some(next) = self.root_path(clip, length_s) {
+                append_path(&mut path, next, clip.start_s);
+            }
+        }
+        root_motion((step_s, path))
+    }
+
+    /// The main animation of `fragment` and the ones after it in its layer, timed by `lengths`;
+    /// the main one alone when a length is Unknown, as nobody knows when the later ones start.
+    fn main_layer(fragment: &Fragment, lengths: &ClipLengths) -> Option<Vec<AnimClip>> {
         let main = fragment.main_animation()?;
         let layer = fragment
             .anim_layers
             .iter()
             .position(|layer| layer.iter().any(|clip| std::ptr::eq(clip, main)))?;
-        let timed = timed_layer(fragment, layer, lengths);
-        let clips = timed.anim_layers.first()?;
+        let mut timed = timed_layer(fragment, layer, lengths);
+        let mut clips = timed.anim_layers.pop()?;
         let first = clips.iter().position(|clip| clip.name == main.name)?;
-        let (step_s, mut path) = self.root_path(&clips[first], length_s)?;
-        // Without the clip lengths nobody knows when the later ones start.
-        if !timed.awaits_clip_lengths {
-            for clip in &clips[first + 1..] {
-                if let Some(next) = self.root_path(clip, length_s) {
-                    append_path(&mut path, next, clip.start_s);
-                }
-            }
+        clips.drain(..first);
+        if timed.awaits_clip_lengths {
+            clips.truncate(1);
         }
-        root_motion((step_s, path))
+        Some(clips)
     }
 
     /// The root path of `clip` over a fragment of `length_s`, still from the clip's end on.
@@ -1574,7 +1626,8 @@ fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataErro
 }
 
 /// Builds the AI data from `source` (the install at `game_dir`), the Server.pak at
-/// `server_pak` and the creature animation table `creatures`.
+/// `server_pak`, the creature animation table `creatures` and the weapon look of each item
+/// `weapons` ([`crate::creature_animations::item_weapons`]).
 ///
 /// # Errors
 ///
@@ -1584,6 +1637,7 @@ pub fn build_ai_data(
     game_dir: &Path,
     server_pak: &Path,
     creatures: &[CreatureRow],
+    weapons: &HashMap<String, WeaponLook>,
 ) -> Result<(AiData, AiDataReport), ToolError> {
     let mut report = AiDataReport::default();
     let mut decoder = TreeDecoder::default();
@@ -1620,6 +1674,7 @@ pub fn build_ai_data(
                 let mut slice = SliceAi::read(&root, &mut decoder, path)?;
                 slice.weapon = weapon_item(&root);
                 slice.ammo = ammo_item(&root);
+                slice.character = slice_character(&root);
                 // A slice without triggers, or with an unreadable one, runs none.
                 slice.triggers = slice_triggers(&root)
                     .map(|triggers| {
@@ -1723,7 +1778,8 @@ pub fn build_ai_data(
         }
     }
 
-    // The animations of the entries of the actions that the animation's root moves.
+    // The animations of the entries of the actions that the animation's root moves, and of the
+    // entries with a damage clip, whose shape hangs on a joint.
     let motion_fragments: HashSet<&str> = lists
         .values()
         .flat_map(|list| &list.actions)
@@ -1736,6 +1792,7 @@ pub fn build_ai_data(
                     .map(|case| case.fragment.as_str()),
             )
         })
+        .chain(damage_fragments(adbs.values()))
         .collect();
     let root_clip_names: BTreeSet<String> = adbs
         .values()
@@ -1745,26 +1802,31 @@ pub fn build_ai_data(
         .map(|clip| clip.name.to_lowercase())
         .collect();
     let roots = RootClips::read(source, game_dir, &root_clip_names)?;
-    let mut builder = CageBuilder {
-        lists: &lists,
-        lengths: &lengths,
-        roots: &roots,
-        actions: Vec::new(),
-        index: HashMap::new(),
-        unknown_fragments: BTreeMap::new(),
-    };
+    let (body_keys, hit_bodies) = HitBodies::read(
+        source,
+        slices.iter().map(|(path, slice)| {
+            let weapon = slice
+                .weapon
+                .as_ref()
+                .and_then(|item| weapons.get(&item.to_lowercase()));
+            (path.as_str(), slice.character.as_deref(), weapon)
+        }),
+    )?;
+    let mut builder = CageBuilder::new(&lists, &lengths, &roots);
     let mut grids: Vec<Grid> = Vec::new();
-    let mut grid_index: HashMap<(String, Option<String>, Option<String>), u32> = HashMap::new();
+    let mut grid_index: HashMap<GridKey, u32> = HashMap::new();
     let mut archetypes: Vec<Archetype> = Vec::new();
     let mut archetype_of_slice: HashMap<String, u32> = HashMap::new();
     for (path, slice) in &slices {
         let weapon_adb = weapon_adbs.get(path);
+        let body_key = body_keys.get(path).cloned().unwrap_or_default();
         let grid = match &slice.grid {
             Some(grid) if grid_lists_by_path.contains_key(grid) => {
                 let key = (
                     grid.clone(),
                     slice.animation_database.clone(),
                     weapon_adb.cloned(),
+                    body_key.clone(),
                 );
                 match grid_index.get(&key) {
                     Some(index) => Some(*index),
@@ -1773,8 +1835,11 @@ pub fn build_ai_data(
                         let GridIndex { tasks, actions } = builder.grid(
                             &mut decoder,
                             &named.lists,
-                            database(&adbs, slice.animation_database.as_deref()),
-                            database(&adbs, weapon_adb.map(String::as_str)),
+                            Animations {
+                                body: database(&adbs, slice.animation_database.as_deref()),
+                                weapon: database(&adbs, weapon_adb.map(String::as_str)),
+                                hit_body: hit_bodies.body(&body_key).as_ref(),
+                            },
                         );
                         let mut first_alias: BTreeMap<NameId, NameId> = BTreeMap::new();
                         for (action, alias) in &named.aliases {
@@ -1991,6 +2056,16 @@ pub fn build_ai_data(
         })
         .count();
     report.unknown_fragments = builder.unknown_fragments;
+    report.hit_shapes = builder
+        .actions
+        .iter()
+        .flat_map(|action| action.variants.iter().chain(&action.weapon_variants))
+        .flat_map(|variant| &variant.windows)
+        .flat_map(|window| &window.shapes)
+        .flatten()
+        .count();
+    report.bind_posed_shapes = builder.hit_shapes.bind_posed;
+    report.shape_faults = builder.hit_shapes.faults;
     let data = AiData {
         names: trees.names,
         keys: trees.keys,
@@ -2379,6 +2454,19 @@ fn database<'a>(
     Some((path, adbs.get(path)?))
 }
 
+/// What tells two creatures' grids apart: the grid's path, the animation databases of the body
+/// and of the weapon, and what their hit shapes hang on.
+type GridKey = (String, Option<String>, Option<String>, BodyKey);
+
+/// A creature's animation databases, with their paths, and its body.
+#[derive(Clone, Copy, Default)]
+struct Animations<'a> {
+    body: Option<(&'a str, &'a AnimDatabase)>,
+    /// Its main-hand weapon's database.
+    weapon: Option<(&'a str, &'a AnimDatabase)>,
+    hit_body: Option<&'a HitBody<'a>>,
+}
+
 /// The CAGE actions built so far, shared by the grids (equal actions are stored once).
 struct CageBuilder<'a> {
     lists: &'a HashMap<String, ParsedList>,
@@ -2387,14 +2475,35 @@ struct CageBuilder<'a> {
     actions: Vec<CageAction>,
     index: HashMap<Vec<u8>, u32>,
     unknown_fragments: BTreeMap<String, usize>,
+    hit_shapes: HitShapes<'a>,
 }
 
-impl CageBuilder<'_> {
+impl<'a> CageBuilder<'a> {
+    fn new(
+        lists: &'a HashMap<String, ParsedList>,
+        lengths: &'a ClipLengths,
+        roots: &'a RootClips,
+    ) -> Self {
+        Self {
+            lists,
+            lengths,
+            roots,
+            actions: Vec::new(),
+            index: HashMap::new(),
+            unknown_fragments: BTreeMap::new(),
+            hit_shapes: HitShapes {
+                lengths,
+                roots,
+                faults: BTreeMap::new(),
+                bind_posed: 0,
+            },
+        }
+    }
+
     /// The tasks and actions of one grid with the CAGE actions they resolve to, each sorted by
     /// name. A task or an action name goes to the first action, in the order of the grid's
     /// `grid_lists` and of each list's file, that the list's `<AliasMap>` names (an action the
-    /// client numbers, [`CageGrid::number`]); a task that no named action has goes to the first
-    /// action that has it, as before (the client reads the grid's lists in order).
+    /// client numbers, [`CageGrid::number`]).
     ///
     /// Observed: the knife priest's grid (archetype 932) lists `damned_nav.actionlist`, whose
     /// `Move_Combat_Blocking` names `Move_Combat_CAGE_Task`, before the list of `Move_Combat`;
@@ -2404,18 +2513,17 @@ impl CageBuilder<'_> {
     /// 2026-11-26 05:28:32 UTC on); retail `Playthrough_Part_01` (interest 52, record ms
     /// 1792338599733) sends `355/182/45`, `Move_Combat`, for the same slice's run.
     ///
-    /// Inferred, the fall-back to an action that no `<AliasMap>` names: resolved only to named
-    /// actions, 3,266 of the 25,051 grid tasks that the archetypes' trees use (build 25810808)
-    /// had no action at all (for example the legion signifer's `Dodge_L_CAGE_Task` and the evil
-    /// knights' attacks), and their CAGE leaves would end at once; with the fall-back, the named
-    /// rule changes the action of 174 used tasks (169 of them `Move_Combat_Blocking` to
-    /// `Move_Combat`).
+    /// An action that no `<AliasMap>` names gets no task: the client has no number for it, and
+    /// its leaf fails when it starts, so the tree picks a different one. Observed: retail dryad
+    /// soldiers show none of `Attack_Far_1H_Sword_03` in 340 attacks, and all of their 151 hits
+    /// on the recorded player come out of a named action. With the task, 13 of 54 attacks of our
+    /// dryad soldier were that one, and it slid at the player in its idle pose with no swing
+    /// (live 2026-12-26).
     fn grid(
         &mut self,
         decoder: &mut TreeDecoder,
         grid_lists: &[GridList],
-        adb: Option<(&str, &AnimDatabase)>,
-        weapon_adb: Option<(&str, &AnimDatabase)>,
+        animations: Animations<'_>,
     ) -> GridIndex {
         // Each action of the lists in order: whether the grid names it, its name, its tasks and
         // its CAGE action.
@@ -2431,7 +2539,7 @@ impl CageBuilder<'_> {
             };
             let list = decoder.intern(&list_path);
             for action in actions {
-                let cage = self.action(decoder, list, action, conditions, adb, weapon_adb);
+                let cage = self.action(decoder, list, action, conditions, animations);
                 let name = cage.action;
                 let key = serde_json::to_vec(&cage).unwrap_or_default();
                 let index = match self.index.get(&key) {
@@ -2456,7 +2564,7 @@ impl CageBuilder<'_> {
         for named in [true, false] {
             for (_, name, action_tasks, index) in found.iter().filter(|entry| entry.0 == named) {
                 names.entry(*name).or_insert(*index);
-                for task in action_tasks {
+                for task in action_tasks.iter().filter(|_| named) {
                     tasks.entry(*task).or_insert(*index);
                 }
             }
@@ -2473,8 +2581,7 @@ impl CageBuilder<'_> {
         list: NameId,
         action: &ListAction,
         conditions: &[(String, Condition)],
-        adb: Option<(&str, &AnimDatabase)>,
-        weapon_adb: Option<(&str, &AnimDatabase)>,
+        animations: Animations<'_>,
     ) -> CageAction {
         let completion = action
             .completion
@@ -2497,15 +2604,16 @@ impl CageBuilder<'_> {
             });
         // The animation moves the body (`AnimationDrivenMotion`); a weapon's entry moves none.
         let moves = action.motion_multiplier.is_some();
-        let variants = self.variants(decoder, &action.fragment, adb, moves);
-        let weapon_variants = self.variants(decoder, &action.fragment, weapon_adb, false);
+        let variants = self.variants(decoder, &action.fragment, animations, moves);
+        let weapon_variants =
+            self.weapon_variants(decoder, &action.fragment, animations, &variants);
         let fragment_cases = action
             .fragment_cases
             .iter()
             .map(|case| FragmentCase {
                 condition: cage_condition(decoder, &case.condition),
                 fragment: decoder.intern(&case.fragment),
-                variants: self.variants(decoder, &case.fragment, adb, moves),
+                variants: self.variants(decoder, &case.fragment, animations, moves),
             })
             .collect();
         CageAction {
@@ -2516,14 +2624,7 @@ impl CageBuilder<'_> {
             tags: action
                 .tags
                 .iter()
-                .map(|(condition, case)| TagActivity {
-                    condition: cage_condition(decoder, condition),
-                    tag: decoder.intern(&case.tag),
-                    on_enter: tag_effect(case.on_enter),
-                    on_exit: tag_effect(case.on_exit),
-                    // A delay of a few seconds.
-                    delay_s: case.delay_ms as f32 / MS_PER_SECOND,
-                })
+                .map(|activity| tag_activity(decoder, activity))
                 .collect(),
             triggers: action
                 .triggers
@@ -2544,6 +2645,7 @@ impl CageBuilder<'_> {
                 .map(|condition| cage_condition(decoder, condition)),
             deactivation: testing(action.deactivation.as_ref())
                 .map(|condition| cage_condition(decoder, condition)),
+            end_offset_s: action.deactivation.as_ref().and_then(end_offset_s),
             blocks: action
                 .blocks
                 .iter()
@@ -2572,62 +2674,126 @@ impl CageBuilder<'_> {
         }
     }
 
-    /// The entries of `fragment` in the animation database `adb`, with their procedural clips,
+    /// The entries of `fragment` in the body's animation database, with their procedural clips,
     /// and their root motion when the action's animation `moves` the body.
     fn variants(
         &mut self,
         decoder: &mut TreeDecoder,
         fragment: &str,
-        adb: Option<(&str, &AnimDatabase)>,
+        animations: Animations<'_>,
         moves: bool,
     ) -> Vec<FragmentVariant> {
-        let mut variants = Vec::new();
-        if let Some((adb_path, clips)) = adb {
-            for procedural in &clips.fragments {
-                if procedural.name != fragment {
-                    continue;
-                }
-                let length = fragment_length(procedural, self.lengths).unwrap_or_else(|_| {
-                    *self
-                        .unknown_fragments
-                        .entry(adb_path.to_owned())
-                        .or_default() += 1;
-                    FragmentLength::Unknown
-                });
+        entries(animations.body, fragment)
+            .map(|(adb_path, entry)| {
+                let length = self.length(adb_path, entry);
                 let root_motion = moves
-                    .then(|| self.roots.motion(procedural, &length, self.lengths))
+                    .then(|| self.roots.motion(entry, &length, self.lengths))
                     .flatten();
-                variants.push(FragmentVariant {
-                    tags: procedural
-                        .tags
-                        .iter()
-                        .map(|tag| decoder.intern(tag))
-                        .collect(),
-                    frag_tags: procedural
-                        .frag_tags
-                        .iter()
-                        .map(|tag| decoder.intern(tag))
-                        .collect(),
-                    length,
-                    windows: procedural
-                        .clips
-                        .iter()
-                        .map(|clip| ProcWindow {
-                            kind: decoder.intern(&clip.kind),
-                            start_s: clip.start_s as f32,
-                            end_s: clip.end_s.map(|end| end as f32),
-                            params: clip
-                                .params
-                                .iter()
-                                .map(|(name, value)| (decoder.intern(name), decoder.intern(value)))
-                                .collect(),
-                        })
-                        .collect(),
-                    root_motion,
-                });
-            }
-        }
-        variants
+                let windows = entry
+                    .clips
+                    .iter()
+                    .map(|clip| {
+                        let shapes =
+                            self.hit_shapes
+                                .of_body(animations.hit_body, (entry, &length), clip);
+                        proc_window(decoder, clip, shapes)
+                    })
+                    .collect();
+                variant(decoder, entry, length, windows, root_motion)
+            })
+            .collect()
+    }
+
+    /// The entries of `fragment` in the weapon's animation database, with their procedural
+    /// clips, played beside the body's entries `body`.
+    fn weapon_variants(
+        &mut self,
+        decoder: &mut TreeDecoder,
+        fragment: &str,
+        animations: Animations<'_>,
+        body: &[FragmentVariant],
+    ) -> Vec<FragmentVariant> {
+        let body_entries: Vec<(&Fragment, &FragmentLength)> = entries(animations.body, fragment)
+            .map(|(_, entry)| entry)
+            .zip(body.iter().map(|variant| &variant.length))
+            .collect();
+        entries(animations.weapon, fragment)
+            .map(|(adb_path, entry)| {
+                let length = self.length(adb_path, entry);
+                let windows = entry
+                    .clips
+                    .iter()
+                    .map(|clip| {
+                        let shapes = self.hit_shapes.of_weapon(
+                            animations.hit_body,
+                            &body_entries,
+                            entry,
+                            clip,
+                        );
+                        proc_window(decoder, clip, shapes)
+                    })
+                    .collect();
+                variant(decoder, entry, length, windows, None)
+            })
+            .collect()
+    }
+
+    /// The length of `entry` of the animation database at `adb_path`; an Unknown one is counted.
+    fn length(&mut self, adb_path: &str, entry: &Fragment) -> FragmentLength {
+        fragment_length(entry, self.lengths).unwrap_or_else(|_| {
+            *self
+                .unknown_fragments
+                .entry(adb_path.to_owned())
+                .or_default() += 1;
+            FragmentLength::Unknown
+        })
+    }
+}
+
+/// The entries of `fragment` in the animation database `adb`, each with the database's path.
+fn entries<'a>(
+    adb: Option<(&'a str, &'a AnimDatabase)>,
+    fragment: &str,
+) -> impl Iterator<Item = (&'a str, &'a Fragment)> {
+    adb.into_iter()
+        .flat_map(|(path, clips)| clips.fragments.iter().map(move |entry| (path, entry)))
+        .filter(move |(_, entry)| entry.name == fragment)
+}
+
+/// The entry `entry` of `length` with its procedural clips `windows`.
+fn variant(
+    decoder: &mut TreeDecoder,
+    entry: &Fragment,
+    length: FragmentLength,
+    windows: Vec<ProcWindow>,
+    root_motion: Option<AttackMotion>,
+) -> FragmentVariant {
+    let mut names = |tags: &[String]| tags.iter().map(|tag| decoder.intern(tag)).collect();
+    FragmentVariant {
+        tags: names(&entry.tags),
+        frag_tags: names(&entry.frag_tags),
+        length,
+        windows,
+        root_motion,
+    }
+}
+
+/// The procedural clip `clip` with the paths `shapes` of its hit shape.
+fn proc_window(
+    decoder: &mut TreeDecoder,
+    clip: &ProcClip,
+    shapes: Vec<Option<Arc<ShapePath>>>,
+) -> ProcWindow {
+    ProcWindow {
+        kind: decoder.intern(&clip.kind),
+        start_s: clip.start_s as f32,
+        end_s: clip.end_s.map(|end| end as f32),
+        params: clip
+            .params
+            .iter()
+            .map(|(name, value)| (decoder.intern(name), decoder.intern(value)))
+            .collect(),
+        shapes,
     }
 }
 
@@ -2931,7 +3097,12 @@ pub(crate) mod tests {
         let [block_on, block] = &parsed.actions[..] else {
             panic!("two actions: {:?}", parsed.actions);
         };
-        assert_eq!(tag_effect(block.tags[0].1.on_exit), TagEffect::Clear);
+        assert_eq!(
+            tag_activity(&mut TreeDecoder::default(), &block.tags[0]).cases[0]
+                .1
+                .on_exit,
+            TagEffect::Clear
+        );
         assert_eq!(block_on.blocks.len(), 1);
         assert_eq!(
             block_effect(block_on.blocks[0].on_enter),
@@ -3089,14 +3260,7 @@ pub(crate) mod tests {
         ]);
         let roots = root_clips();
         let lists = HashMap::new();
-        let mut builder = CageBuilder {
-            lists: &lists,
-            lengths: &known,
-            roots: &roots,
-            actions: Vec::new(),
-            index: HashMap::new(),
-            unknown_fragments: BTreeMap::new(),
-        };
+        let mut builder = CageBuilder::new(&lists, &known, &roots);
         let mut decoder = TreeDecoder::default();
         let list = decoder.intern("gore.actionlist");
         let database = Some(("gore.adb", &adb));
@@ -3105,8 +3269,11 @@ pub(crate) mod tests {
             list,
             &parsed.actions[0],
             &parsed.conditions,
-            database,
-            database,
+            Animations {
+                body: database,
+                weapon: database,
+                hit_body: None,
+            },
         );
         assert_eq!(gore.motion_multiplier, Some(1.0), "the multiplier is kept");
         let motion = gore.variants[0]
@@ -3140,8 +3307,10 @@ pub(crate) mod tests {
             list,
             &parsed.actions[1],
             &parsed.conditions,
-            database,
-            None,
+            Animations {
+                body: database,
+                ..Animations::default()
+            },
         );
         assert_eq!(reaction.motion_multiplier, None);
         assert_eq!(
@@ -3154,6 +3323,7 @@ pub(crate) mod tests {
     fn an_action_list_gives_tasks_completion_motion_and_tags() {
         let parsed = list_actions(GORE_LIST).expect("list");
         let gore = &parsed.actions[0];
+        let mut decoder = TreeDecoder::default();
         assert_eq!(gore.tasks, ["Attack_Gore_CAGE_Task"]);
         assert_eq!(
             gore.completion,
@@ -3163,23 +3333,25 @@ pub(crate) mod tests {
         assert_eq!(gore.facing, Some(FacingMode::AngleToTarget));
         assert_eq!(parsed.actions[1].facing, None);
         assert_eq!(
-            gore.tags,
-            [(
-                Condition::True,
-                TagCase {
-                    tag: "Alerted".to_owned(),
-                    on_enter: TagChange::Set,
-                    on_exit: TagChange::Keep,
-                    delay_ms: 100,
-                }
-            )]
+            tag_activity(&mut decoder, &gore.tags[0]),
+            TagActivity {
+                condition: CageCondition::True,
+                cases: vec![(
+                    CageCondition::True,
+                    TagCase {
+                        tag: decoder.intern("Alerted"),
+                        on_enter: TagEffect::Set,
+                        on_exit: TagEffect::NoEffect,
+                        delay_s: 0.1,
+                    }
+                )],
+            }
         );
         assert!(
             parsed.actions[1].tasks.is_empty(),
             "the engine starts reactions"
         );
         assert_eq!(parsed.conditions[0].0, "ChainAttack");
-        let mut decoder = TreeDecoder::default();
         let condition = cage_condition(&mut decoder, &parsed.conditions[0].1);
         assert_eq!(condition, CageCondition::Tag(decoder.intern("ChainAttack")));
     }
@@ -3202,17 +3374,10 @@ pub(crate) mod tests {
             .collect();
         let known = lengths(&[]);
         let roots = root_clips();
-        let mut builder = CageBuilder {
-            lists: &parsed,
-            lengths: &known,
-            roots: &roots,
-            actions: Vec::new(),
-            index: HashMap::new(),
-            unknown_fragments: BTreeMap::new(),
-        };
+        let mut builder = CageBuilder::new(&parsed, &known, &roots);
         let mut decoder = TreeDecoder::default();
         let grid_lists = CageGrid::lists(grid).expect("grid");
-        let index = builder.grid(&mut decoder, &grid_lists, None, None);
+        let index = builder.grid(&mut decoder, &grid_lists, Animations::default());
         index
             .tasks
             .iter()
@@ -3263,8 +3428,21 @@ pub(crate) mod tests {
             action_of("Move_Combat_Walk_CAGE_Task"),
             Some("Move_Combat_Walk")
         );
-        // No list names an action for this task: it keeps the first action that has it.
-        assert_eq!(action_of("WalkBack_CAGE_Task"), Some("WalkBack"));
+        assert_eq!(action_of("WalkBack_CAGE_Task"), None, "no list names it");
+    }
+
+    /// The dryad soldier's far sword attack: retail never shows it.
+    #[test]
+    fn a_move_the_grid_does_not_name_gets_no_task() {
+        const GRID: &str = r#"<Grid><ActionLists>
+<ActionList Path="Dryad_Combat.actionlist"><AliasMap><Action ActionName="Close"/></AliasMap></ActionList>
+</ActionLists></Grid>"#;
+        const LIST: &str = r#"<ActionList><Actions>
+<Action Name="Close" FragmentName="Close"><ActivationCondition><IfBehaviorTreeTask ActionName="Close_Task"/></ActivationCondition></Action>
+<Action Name="Far" FragmentName="Close"><ActivationCondition><IfBehaviorTreeTask ActionName="Far_Task"/></ActivationCondition></Action>
+</Actions></ActionList>"#;
+        let tasks = resolved_tasks(GRID, &[("dryad_combat.actionlist", LIST)]);
+        assert_eq!(tasks, [("Close_Task".to_owned(), "Close".to_owned())]);
     }
 
     #[test]
