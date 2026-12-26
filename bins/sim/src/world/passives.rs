@@ -562,28 +562,34 @@ impl HitMods {
     }
 }
 
-/// The abilities a side holds, with their copies.
+/// The abilities a side holds, with their copies, by their numbers in the book
+/// ([`PassiveAbilities::number`]).
 struct HeldAbilities {
-    /// The lowercase ids it holds itself.
-    own: HashSet<String>,
-    /// The potency of each copy of each, the helper abilities too, by lowercase id.
-    copies: BTreeMap<String, Vec<f64>>,
+    /// Those it holds itself, in order.
+    own: Vec<usize>,
+    /// The potency of each copy of each, the helper abilities too, in the order of the numbers.
+    copies: Vec<(usize, f64)>,
 }
 
 impl HeldAbilities {
     /// Those of `held` (a copy per entry) by `book`.
     fn of(book: &PassiveAbilities, held: &[HeldAbility<'_>]) -> Self {
-        let mut copies: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        for (id, potency) in held {
-            copies.entry(id.to_lowercase()).or_default().push(*potency);
-        }
-        let own: HashSet<String> = copies.keys().cloned().collect();
+        let mut copies: Vec<(usize, f64)> = held
+            .iter()
+            .filter_map(|(id, potency)| Some((book.number(id)?, *potency)))
+            .collect();
+        let mut own: Vec<usize> = copies.iter().map(|(number, _)| *number).collect();
+        own.sort_unstable();
+        own.dedup();
         // A helper ability comes with the ability it helps.
-        for helper in own.iter().flat_map(|id| book.helpers_of(id)) {
-            copies
-                .entry(helper.id.to_lowercase())
-                .or_insert_with(|| vec![PLAIN_ABILITY]);
-        }
+        let helpers: BTreeSet<usize> = own
+            .iter()
+            .flat_map(|number| book.helper_numbers(*number))
+            .filter(|helper| own.binary_search(helper).is_err())
+            .copied()
+            .collect();
+        copies.extend(helpers.into_iter().map(|helper| (helper, PLAIN_ABILITY)));
+        copies.sort_by_key(|(number, _)| *number);
         Self { own, copies }
     }
 
@@ -594,15 +600,17 @@ impl HeldAbilities {
         book: &'a PassiveAbilities,
     ) -> impl Iterator<Item = (&'a PassiveAbility, f64)> {
         self.copies
-            .iter()
-            .filter_map(|(id, copies)| Some((book.get(id)?, copies)))
-            .filter(|(ability, _)| {
-                ability
-                    .requires
+            .chunk_by(|(number, _), (next, _)| number == next)
+            .filter(|copies| {
+                book.required_numbers(copies[0].0)
                     .iter()
-                    .all(|required| self.own.contains(&required.to_lowercase()))
+                    .all(|required| self.own.binary_search(required).is_ok())
             })
-            .map(|(ability, copies)| (ability, ability.potency(copies)))
+            .filter_map(|copies| {
+                let potencies: Vec<f64> = copies.iter().map(|(_, potency)| *potency).collect();
+                let ability = book.numbered_ability(copies[0].0)?;
+                Some((ability, ability.potency(&potencies)))
+            })
     }
 }
 
@@ -2730,6 +2738,49 @@ pub(super) mod tests {
         .into_iter()
         .map(|fired| (fired.ability.id.clone(), fired.potency))
         .collect()
+    }
+
+    #[test]
+    fn a_side_holds_its_abilities_with_their_helpers_in_the_order_of_their_ids() {
+        const HALF_POTENCY: f64 = 0.5;
+        let of = |id: &str, required: &str, helped: &str| -> AbilityData {
+            serde_json::from_value(serde_json::json!({
+                "ability_id": id, "on_hit": true, "base_damage": 0.1,
+                "is_stackable_ability": true, "is_stackable_max": 3,
+                "required_ability_id": required, "required_equipped_ability_id": helped,
+            }))
+            .expect("row")
+        };
+        let book = PassiveAbilities::build(
+            &[
+                of("Z_Own", "", ""),
+                of("M_Helper", "", "z_own"),
+                of("A_Needs", "Point_No_Row", ""),
+            ],
+            [],
+        );
+        let usable = |held: &[HeldAbility<'_>]| -> Vec<(String, f64)> {
+            HeldAbilities::of(&book, held)
+                .usable(&book)
+                .map(|(ability, potency)| (ability.id.clone(), potency))
+                .collect()
+        };
+        let named = |id: &str, potency: f64| (id.to_owned(), potency);
+        let own = [("Z_OWN", PLAIN_ABILITY), ("z_own", HALF_POTENCY)];
+        assert_eq!(
+            usable(&own),
+            [
+                named("M_Helper", PLAIN_ABILITY),
+                named("Z_Own", PLAIN_ABILITY + HALF_POTENCY)
+            ]
+        );
+        let needs = ("A_Needs", PLAIN_ABILITY);
+        assert_eq!(usable(&[needs]), [], "without what it requires");
+        assert_eq!(
+            usable(&[needs, ("point_no_row", PLAIN_ABILITY)]),
+            [named("A_Needs", PLAIN_ABILITY)]
+        );
+        assert_eq!(usable(&[("m_helper", PLAIN_ABILITY)]), [], "a helper alone");
     }
 
     /// Build 25810808 `Ability_Spear_BonusHvyDmgConsec`: "Deal 10% increased base damage on
