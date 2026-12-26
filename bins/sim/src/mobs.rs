@@ -7141,22 +7141,30 @@ mod retail_tests {
             .map(|boar| spawn_at(SPAWN_X + APART_M * boar as f32, ID, TEST_LEVEL))
             .collect();
         let mut mobs = retail_mobs(spawns, &[(ID, asset(ASSET))]);
-        let homes: Vec<Position> = (0..BOARS).map(|boar| at(&mobs, boar)).collect();
+        let ahead = |place: Position, ahead_m| Position {
+            y: place.y + ahead_m,
+            ..place
+        };
+        let mut stands: Vec<Position> = (0..BOARS)
+            .map(|boar| ahead(at(&mobs, boar), CLOSE_M))
+            .collect();
         let stop_m = mobs.capsule(mob_entity(0)).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
         let mut nearest = f32::INFINITY;
         let mut last_m = vec![f32::INFINITY; BOARS as usize];
         let mut ran_through = false;
         let mut struck = 0;
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
-            let ahead_m = if now < CLOSE_MS { CLOSE_M } else { BACK_M };
+            if (CLOSE_MS..CLOSE_MS + TICK_MS).contains(&now) {
+                // ahead of the boar's own place: a charge can end past the player
+                stands = (0..BOARS)
+                    .map(|boar| ahead(at(&mobs, boar), BACK_M))
+                    .collect();
+            }
             let seen: Vec<Seen> = (0..BOARS)
-                .zip(&homes)
-                .map(|(boar, home)| Seen {
+                .zip(&stands)
+                .map(|(boar, &position)| Seen {
                     entity: PLAYER + u64::from(boar),
-                    position: Position {
-                        y: home.y + ahead_m,
-                        ..*home
-                    },
+                    position,
                 })
                 .collect();
             struck += mobs
