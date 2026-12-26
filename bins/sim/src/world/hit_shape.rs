@@ -180,6 +180,22 @@ pub(crate) fn swung(
     })
 }
 
+/// The radius of the ball around the middle of `shape` that holds it.
+fn ball_radius(shape: ShapeKind) -> f32 {
+    match shape {
+        ShapeKind::Sphere { radius_m } => radius_m,
+        ShapeKind::Capsule {
+            radius_m,
+            half_height_m,
+        } => radius_m + half_height_m,
+        ShapeKind::Box { half_extents_m } => length(half_extents_m),
+        ShapeKind::Cylinder {
+            radius_m,
+            half_height_m,
+        } => radius_m.hypot(half_height_m),
+    }
+}
+
 /// `shape` at `factor` times its size.
 fn scaled(shape: ShapeKind, factor: f32) -> ShapeKind {
     match shape {
@@ -259,6 +275,14 @@ impl SweptShape {
         let low = at.z + body.radius_m;
         let high = at.z + (body.height_m - body.radius_m).max(body.radius_m);
         let [half_x, half_y] = body.half_line_m;
+        // too far for the two balls around them: no need of the exact distance
+        let middle = [at.x, at.y, (low + high) / 2.0];
+        let body_ball_m = length([half_x, half_y, (high - low) / 2.0]) + body.radius_m;
+        let swept_m = length(sub(self.to.translation, self.from.translation));
+        let away_m = length(sub(middle, self.from.translation));
+        if away_m > swept_m + ball_radius(self.shape) + body_ball_m {
+            return false;
+        }
         let segment = |direction: Vec3| {
             let side = if half_x * direction[0] + half_y * direction[1] > 0.0 {
                 1.0
