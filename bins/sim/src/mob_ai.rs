@@ -1698,6 +1698,9 @@ struct MindState {
     path_misses: u32,
     /// The goal of its last way search that found no whole way.
     missed_goal: Option<Position>,
+    /// The goal of its move to which a way search ended with no whole way: only then the move
+    /// may fail for want of a way ([`Self::stalled`]).
+    no_way_to: Option<Position>,
     /// The way search it asked off the tick and waits for.
     pending_path: Option<PendingPath>,
     /// Its places of the way out of a fight, for its way home ([`TRAIL_STEP_M`]).
@@ -2052,6 +2055,7 @@ impl MindState {
         self.open_swing = self.open_swing.filter(|swing| !swing.moving);
         self.speed_mps = 0.0;
         self.stall = None;
+        self.no_way_to = None;
     }
 
     /// Whether `motion`, a move to its route's point, ends where the mob stands: at the end of
@@ -2072,7 +2076,8 @@ impl MindState {
     /// 01:49:18 to 01:54:40: a patrol mob of a beach camp in `PatrolMove` for 322 s with no
     /// waypoint reached and no failed move, seen walking in place against a tree). A move to a
     /// place without a way stays where it gets no nearer the place: a mob whose home is in a
-    /// rock walked around the rock for good, each step a free side step, and took no hits.
+    /// rock walked around the rock for good, each step a free side step, and took no hits. It
+    /// fails only when a search to this place ended with no way ([`Self::no_way_to`]).
     fn stalled(
         &mut self,
         ai: &MobAi,
@@ -2115,12 +2120,32 @@ impl MindState {
         if to_a_place && at_way_end {
             return true;
         }
+        if to_a_place && self.no_way_to == Some(goal) {
+            self.path = self
+                .resetting(ai)
+                .then(|| self.trail_back(ai, around.ground, at, goal))
+                .flatten();
+            return self.path.is_none();
+        }
         // A stall asks for a new way at once, but not while the searches find none.
         if self.path_misses == 0 {
             self.next_path_ms = 0;
         }
         let has_way = self.plan_way(ai, around, at, goal);
-        to_a_place && !has_way
+        to_a_place && !has_way && self.no_way_to == Some(goal)
+    }
+
+    /// Ends the longer wait that searches to a place far from `goal` made (a chase before the
+    /// walk home).
+    fn forget_other_goals(&mut self, goal: Position) {
+        if self
+            .missed_goal
+            .is_some_and(|missed| missed.horizontal_distance(goal) > PATH_RECHECK_M)
+        {
+            self.path_misses = 0;
+            self.missed_goal = None;
+            self.next_path_ms = 0;
+        }
     }
 
     /// A way search from `from` to `to` for `purpose`: in this step without a pool of
@@ -2143,13 +2168,7 @@ impl MindState {
         {
             self.search_ended(lost.to, false);
         }
-        if self
-            .missed_goal
-            .is_some_and(|missed| missed.horizontal_distance(to) > PATH_RECHECK_M)
-        {
-            self.path_misses = 0;
-            self.missed_goal = None;
-        }
+        self.forget_other_goals(to);
         let wait_ms = PATH_RETRY_MS << self.path_misses.min(PATH_BACKOFF_DOUBLINGS);
         self.next_path_ms = around.now_ms + wait_ms;
         let Some(paths) = around.paths else {
@@ -2243,7 +2262,7 @@ impl MindState {
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         match self.ask_path(around, PathPurpose::Way, at, goal, max_slope) {
-            Some(plan) => self.way_found(ai, at, goal, plan),
+            Some(plan) => self.way_found(ai, around.ground, at, goal, plan),
             None => true,
         }
     }
@@ -2259,6 +2278,7 @@ impl MindState {
     fn way_found(
         &mut self,
         ai: &MobAi,
+        ground: &dyn Ground,
         from: Position,
         goal: Position,
         plan: Option<PathPlan>,
@@ -2271,34 +2291,54 @@ impl MindState {
             self.path = None;
             return true;
         }
-        let plan = if complete || !self.resetting(ai) || self.trail.is_empty() {
-            plan
-        } else {
-            // once, from its place nearest the mob: a second walk of it ends no nearer
-            let trail = std::mem::take(&mut self.trail);
-            let nearest = trail
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    a.horizontal_distance(from)
-                        .total_cmp(&b.horizontal_distance(from))
-                })
-                .map_or(0, |(index, _)| index);
-            let mut points: Vec<Position> = trail[..=nearest].iter().rev().copied().collect();
-            points.push(goal);
-            Some(PathPlan {
-                goal,
-                points,
-                next: 0,
-                complete: true,
-                held_by_radius: false,
-                off_map: self.off_map,
-                narrow: false,
-            })
-        };
+        let trail = (!complete && self.resetting(ai))
+            .then(|| self.trail_back(ai, ground, from, goal))
+            .flatten();
+        self.no_way_to = (!complete).then_some(goal);
+        let plan = trail.or(plan);
         let to_waypoint = self.motion.is_some_and(|motion| motion.to_waypoint);
         self.path = plan.or_else(|| to_waypoint.then(|| PathPlan::standing(from, goal)));
         self.path.is_some()
+    }
+
+    /// The way of a mob at `from` back over its trail and on to `goal`, without the walk map. It
+    /// starts at the earliest place of the trail within [`DETOUR_LEG_M`] that a straight line
+    /// over the floors reaches at the height of the place, not at one behind a wall or on another
+    /// floor. The places it passes leave the trail ([`Self::keep_trail`]), so a walk that a body
+    /// stopped goes on where it was. With no such place it goes to the last one, once. `None`
+    /// without a trail.
+    fn trail_back(
+        &mut self,
+        ai: &MobAi,
+        ground: &dyn Ground,
+        from: Position,
+        goal: Position,
+    ) -> Option<PathPlan> {
+        let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
+        let ground = OffMap(ground);
+        let reached = |place: &Position| {
+            place.horizontal_distance(from) <= DETOUR_LEG_M
+                && floor_line(&ground, from, *place, max_slope)
+                    .is_some_and(|end| (end.z - place.z).abs() < FLOOR_STEP_M)
+        };
+        let back = if let Some(first) = self.trail.iter().position(reached) {
+            self.trail.truncate(first + 1);
+            self.trail.clone()
+        } else {
+            std::mem::take(&mut self.trail)
+        };
+        if back.is_empty() {
+            return None;
+        }
+        Some(PathPlan {
+            goal,
+            points: back.into_iter().rev().chain([goal]).collect(),
+            next: 0,
+            complete: true,
+            held_by_radius: false,
+            off_map: self.off_map,
+            narrow: false,
+        })
     }
 
     /// The players of `seen` that the mob at `at` hears at `now_ms`: those within
@@ -2334,9 +2374,19 @@ impl MindState {
         heard
     }
 
-    /// Keeps the mob's place `at` in its trail while it fights (each [`TRAIL_STEP_M`]).
+    /// Keeps the mob's place `at` in its trail while it fights (each [`TRAIL_STEP_M`]). On its
+    /// way home the trail ends before the place it stands at.
     fn keep_trail(&mut self, ai: &MobAi, at: Position) {
-        if self.target.is_none() || self.resetting(ai) {
+        if self.resetting(ai) {
+            if let Some(stands) = self.trail.iter().position(|place| {
+                place.horizontal_distance(at) <= WAYPOINT_REACHED_M
+                    && (place.z - at.z).abs() < FLOOR_STEP_M
+            }) {
+                self.trail.truncate(stands);
+            }
+            return;
+        }
+        if self.target.is_none() {
             return;
         }
         if self
@@ -3317,6 +3367,12 @@ impl MindState {
                 place.horizontal_distance(goal) <= GOAL_REACH_M && ground.closed_by_walk_map(goal)
             })
         };
+        // Not in a fight: there its searches to its target would lose their longer waits.
+        if let MotionKind::To(goal) = motion.kind
+            && (motion.to_waypoint || self.resetting(ai))
+        {
+            self.forget_other_goals(goal);
+        }
         let outcome = match floor_move(ground, *at, mover.position, max_slope) {
             Some((on_floor, straight)) => {
                 *at = stand_after_move(ground, on_floor);
@@ -3577,6 +3633,7 @@ impl TreeMind {
                 next_path_ms: 0,
                 path_misses: 0,
                 missed_goal: None,
+                no_way_to: None,
                 pending_path: None,
                 trail: Vec::new(),
                 target: None,
@@ -4234,7 +4291,7 @@ impl TreeMind {
 
     /// The answer of its way search off the tick ([`PathPool`]); an answer to an ask it gave up
     /// is dropped.
-    pub fn path_answered(&mut self, ai: &MobAi, answer: PathAnswer) {
+    pub fn path_answered(&mut self, ai: &MobAi, ground: &dyn Ground, answer: PathAnswer) {
         let state = &mut self.state;
         let Some(pending) = state
             .pending_path
@@ -4253,7 +4310,7 @@ impl TreeMind {
                 });
             }
             PathPurpose::Way => {
-                state.way_found(ai, pending.from, pending.to, answer.plan);
+                state.way_found(ai, ground, pending.from, pending.to, answer.plan);
             }
         }
     }
@@ -7167,7 +7224,7 @@ mod tests {
                     assert_eq!(at, before, "it stands while it waits");
                 }
                 // The answer comes in before the next tick.
-                mind.path_answered(&ai, first_answer(&pool));
+                mind.path_answered(&ai, &TwoWalls, first_answer(&pool));
                 assert_eq!(mind.state.pending_path, None, "the answer is taken");
             }
         }
@@ -7228,7 +7285,7 @@ mod tests {
             {
                 asks += 1;
                 if !life.is_zero() {
-                    mind.path_answered(&ai, first_answer(&pool));
+                    mind.path_answered(&ai, &Walled, first_answer(&pool));
                 }
             }
         }
@@ -7254,22 +7311,202 @@ mod tests {
         assert!(misses >= PATH_BACKOFF_DOUBLINGS);
     }
 
-    /// the home in a rock: the trail back ends beside it, and a second walk of the trail would
-    /// take the mob out to its fight again
-    #[test]
-    fn a_walk_home_takes_its_trail_once_from_the_place_nearest_the_mob() {
-        const BESIDE_M: f32 = 1.0;
-        let ai = test_ai(&[]);
-        let home = east(0.0);
-        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+    /// Ground on two floors: a floor at [`GROUND_Z`] and one [`Self::UPPER_M`] over it, and on
+    /// both a wall along the way east, north of [`START`].
+    struct TwoFloors;
+
+    impl TwoFloors {
+        const UPPER_M: f32 = 6.0;
+        /// The south and north side of the wall and its east end, from [`START`], m.
+        const WALL_M: (f32, f32) = (1.0, 2.0);
+        const WALL_END_M: f32 = 8.0;
+
+        /// A place `x` east and `y` north of [`START`] on the lower floor.
+        fn lower(x: f32, y: f32) -> Position {
+            Position {
+                x: START.x + x,
+                y: START.y + y,
+                z: GROUND_Z,
+            }
+        }
+
+        /// The place over [`Self::lower`] on the upper floor.
+        fn upper(x: f32, y: f32) -> Position {
+            Position {
+                z: GROUND_Z + Self::UPPER_M,
+                ..Self::lower(x, y)
+            }
+        }
+    }
+
+    impl Ground for TwoFloors {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
+            let upper = GROUND_Z + Self::UPPER_M;
+            Some(if z >= upper { upper } else { GROUND_Z })
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            let (south, north) = Self::WALL_M;
+            feet.x - START.x <= Self::WALL_END_M && (south..=north).contains(&(feet.y - START.y))
+        }
+    }
+
+    /// A mob in its reset with `trail`, whose search without the walk map found no way home, and
+    /// the places of its way back from `at`.
+    fn way_back(ai: &MobAi, trail: &[Position], at: Position) -> (TreeMind, Vec<Position>) {
+        let mut mind = TreeMind::new(ai, 0, START, 0.0, 1, None).expect("a tree");
         mind.state.statuses.push(ai.names.reset.expect("a reset"));
         mind.state.off_map = true;
-        mind.state.trail = vec![east(4.0), east(8.0), east(12.0)];
-        assert!(mind.state.way_found(&ai, east(8.0 + BESIDE_M), home, None));
+        mind.state.trail = trail.to_vec();
+        assert!(mind.state.way_found(ai, &TwoFloors, at, START, None));
         let way = mind.state.path.take().expect("the trail back");
-        assert_eq!(way.points, [east(8.0), east(4.0), home]);
-        assert!(!mind.state.way_found(&ai, east(4.0), home, None));
+        assert_eq!(way.points.last(), Some(&START), "and home");
+        (mind, way.points)
+    }
+
+    /// The home in a rock: the trail back ends beside it, and a second walk of the trail would
+    /// take the mob out to its fight again.
+    #[test]
+    fn a_walk_home_takes_its_trail_once_and_goes_on_where_it_was_stopped() {
+        let ai = test_ai(&[]);
+        let place = |x: f32| TwoFloors::lower(x, 0.0);
+        let trail = [place(4.0), place(8.0), place(12.0)];
+        let (mut mind, way) = way_back(&ai, &trail, place(9.0));
+        assert_eq!(way, [place(8.0), place(4.0), START]);
+        // It passes one place, a body stops it, and it takes the rest.
+        mind.state.keep_trail(&ai, place(8.0));
+        assert!(
+            mind.state
+                .way_found(&ai, &TwoFloors, place(7.0), START, None)
+        );
+        let rest = mind.state.path.take().expect("the rest");
+        assert_eq!(rest.points, [place(4.0), START]);
+        mind.state.keep_trail(&ai, place(4.0));
+        assert!(
+            !mind
+                .state
+                .way_found(&ai, &TwoFloors, place(3.0), START, None),
+            "the trail is walked"
+        );
         assert_eq!(mind.state.path, None);
+    }
+
+    #[test]
+    fn a_trail_with_a_loop_beside_a_wall_starts_on_the_mob_s_side_of_it() {
+        let ai = test_ai(&[]);
+        let trail = [
+            TwoFloors::lower(2.0, 0.0),
+            TwoFloors::lower(4.0, 0.0),
+            TwoFloors::lower(8.5, 0.0),
+            TwoFloors::lower(8.5, 3.0),
+            TwoFloors::lower(6.0, 3.0),
+        ];
+        // The two places behind the wall are nearer than the last place.
+        let (_, way) = way_back(&ai, &trail, TwoFloors::lower(3.0, 2.5));
+        assert_eq!(way[0], trail[4]);
+        assert_eq!(way.len(), trail.len() + 1);
+    }
+
+    #[test]
+    fn a_trail_that_crosses_under_itself_starts_on_the_mob_s_floor() {
+        let ai = test_ai(&[]);
+        let trail = [
+            TwoFloors::lower(2.0, 0.0),
+            TwoFloors::lower(12.0, 0.0),
+            TwoFloors::upper(8.0, 0.0),
+            TwoFloors::upper(4.0, 0.0),
+        ];
+        // The first place is under the mob.
+        let (mut mind, way) = way_back(&ai, &trail, TwoFloors::upper(2.0, 0.0));
+        assert_eq!(way, [trail[3], trail[2], trail[1], trail[0], START]);
+        mind.state.keep_trail(&ai, TwoFloors::upper(2.0, 0.0));
+        assert_eq!(mind.state.trail, trail, "it does not stand at that place");
+    }
+
+    /// A chase that found no way leaves long waits between its searches: they do not hold the
+    /// search of the way home, and the walk home does not end without it.
+    #[test]
+    fn a_mob_with_misses_from_a_chase_goes_around_an_obstacle_and_gets_home() {
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 60_000;
+        const SLOT: Slot = 1;
+        let ai = test_ai(&[]);
+        let home = east(14.0);
+        let mut mind = TreeMind::new(&ai, 0, home, 0.0, 1, None).expect("a tree");
+        mind.state.statuses.push(ai.names.reset.expect("a reset"));
+        mind.state.path_misses = PATH_BACKOFF_DOUBLINGS;
+        mind.state.missed_goal = Some(east(-30.0));
+        mind.state.next_path_ms = UNTIL_MS;
+        mind.state.motion = Some(Motion {
+            slot: SLOT,
+            kind: MotionKind::To(home),
+            steering: Steering {
+                max_speed_mps: 7.0,
+                min_speed_mps: 2.0,
+                acceleration_mps2: 30.0,
+                deceleration_mps2: 30.0,
+                turn_rate_deg_s: 720.0,
+                arrival_m: 0.5,
+            },
+            to_waypoint: false,
+            start: None,
+        });
+        let mut at = START;
+        for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+            let around = Surroundings {
+                now_ms,
+                seen: &[],
+                ground: &TwoWalls,
+                health_share: 1.0,
+                entity: 1,
+                mobs: &[],
+                held: None,
+                paths: None,
+            };
+            #[allow(clippy::cast_precision_loss, reason = "a step of a tick")]
+            let dt_s = STEP_MS as f32 / MS_PER_S;
+            mind.state
+                .move_and_turn(&ai, &mut mind.brain, &mut at, None, &around, dt_s);
+            if mind.state.motion.is_none() {
+                break;
+            }
+        }
+        assert!(at.horizontal_distance(home) <= 1.0, "home: {at:?}");
+    }
+
+    /// A move whose last search got no answer, or that asked none, does not end for want of a
+    /// way.
+    #[test]
+    fn a_stalled_move_to_a_place_goes_on_until_a_search_to_it_found_no_way() {
+        let ai = test_ai(&[]);
+        let goal = east(14.0);
+        let around = |now_ms| Surroundings {
+            now_ms,
+            seen: &[],
+            ground: &Walled,
+            health_share: 1.0,
+            entity: 1,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.path_misses = 1;
+        mind.state.missed_goal = Some(goal);
+        mind.state.next_path_ms = 2 * STALL_MS;
+        let mut stalled = |now_ms| {
+            mind.state
+                .stalled(&ai, &around(now_ms), START, Some(goal), true)
+        };
+        assert!(!stalled(0));
+        assert!(!stalled(STALL_MS), "it waits for its search");
+        // The search ends with a way to the wall at most; the next stall ends the move.
+        let ended = (2..5).any(|stalls| stalled(stalls * STALL_MS));
+        assert!(ended, "its search found no way");
     }
 
     #[test]
@@ -7595,6 +7832,7 @@ mod tests {
         assert!(plan.is_some(), "a way");
         mind.path_answered(
             &ai,
+            &TwoWalls,
             PathAnswer {
                 mob: 1,
                 id: ASK + 1,
@@ -7605,6 +7843,7 @@ mod tests {
         assert_eq!(mind.state.pending_path, Some(pending), "it still waits");
         mind.path_answered(
             &ai,
+            &TwoWalls,
             PathAnswer {
                 mob: 1,
                 id: ASK,

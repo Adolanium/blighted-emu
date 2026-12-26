@@ -1404,7 +1404,7 @@ impl Mobs {
     }
 
     /// Gives each tree mob the answers of its way searches off the tick.
-    fn take_path_answers(&mut self) {
+    fn take_path_answers(&mut self, ground: &dyn Ground) {
         let Some(paths) = &self.paths else {
             return;
         };
@@ -1415,7 +1415,7 @@ impl Mobs {
                 continue;
             };
             if let Mind::Tree(mind) = &mut mob.mind {
-                mind.path_answered(&self.ai, answer);
+                mind.path_answered(&self.ai, ground, answer);
                 given += 1;
             }
         }
@@ -2502,7 +2502,7 @@ impl Mobs {
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
         clock.mob(MobPart::Wake);
-        self.take_path_answers();
+        self.take_path_answers(ground);
         clock.mob(MobPart::Answers);
         let near = self.near_mobs();
         let mut chasers: Vec<u32> = Vec::new();
