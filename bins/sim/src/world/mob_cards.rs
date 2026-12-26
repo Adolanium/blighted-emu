@@ -438,6 +438,7 @@ mod tests {
         facing: None,
         scope: None,
         awake: false,
+        fighting: None,
         stamina_segments: None,
     };
 

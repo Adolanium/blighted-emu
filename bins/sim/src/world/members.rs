@@ -491,6 +491,7 @@ pub(super) fn mob_group(
                             },
                             frame.facing,
                             frame.animation.as_ref(),
+                            frame.fighting,
                         )?,
                         _ => None,
                     }
@@ -2311,6 +2312,7 @@ mod tests {
             step,
             alert_started: false,
             fresh: false,
+            fighting: false,
             drawing: false,
         };
         const CARD_SERVER_MS: u64 = 845_730_278_206;
@@ -2414,6 +2416,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         };
         let moving = MobCard {
@@ -2534,6 +2537,7 @@ mod tests {
             step,
             alert_started: false,
             fresh: false,
+            fighting: false,
             drawing: false,
         };
         let step = MobStep {
@@ -2543,6 +2547,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         };
         let guarded = |step, changed| MobCard {
