@@ -131,6 +131,32 @@ pub struct ShotLaunch {
     pub pitch_deg: f32,
 }
 
+/// how a shot loses damage over distance: the three cells of its row in the client's
+/// `rangedattackdatabase.radb`, read by `content-tool player-attacks`. Observed (retail bow shots
+/// at mobs): straight from `m_projectileDamageFalloffDist`, and the second cell is the length of
+/// the fall, not its end. of 66 shots over 32 m 33 fit the bow's 30 and 80, 5 fit no loss, and none
+/// of 374 other pairs of start and length fits as many
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DamageFalloff {
+    /// `m_projectileDamageFalloffDist`: full damage up to here, m
+    pub start_m: f32,
+    /// `m_distForProjectileDamageFalloffMax`: over how far it falls, m
+    pub length_m: f32,
+    /// `m_projectileDamageMaxFalloff`: the share it loses at the end of the fall
+    pub most: f32,
+}
+
+impl DamageFalloff {
+    /// the share of its damage a shot keeps that hits `distance_m` away
+    pub fn kept(&self, distance_m: f32) -> f32 {
+        if self.length_m <= 0.0 {
+            return 1.0;
+        }
+        let fallen = ((distance_m - self.start_m) / self.length_m).clamp(0.0, 1.0);
+        (1.0 - self.most * fallen).clamp(0.0, 1.0)
+    }
+}
+
 impl Flight {
     /// How far it flies in `time_s`.
     pub fn distance_at(&self, time_s: f32) -> f32 {
@@ -189,6 +215,9 @@ pub enum AttackHit {
         radius_m: f32,
         /// How it flies.
         flight: Flight,
+        /// how it loses damage over distance; `None`: it does not
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        falloff: Option<DamageFalloff>,
     },
     /// A hit scan `fire_ms` after the attack starts (`m_isHitScan`).
     HitScan {
@@ -726,6 +755,57 @@ mod tests {
                 &tags(&["Shield_OH", "1H_Melee", "TowerShield"])
             ),
             ["1H_Melee", "Sword", "Shield_OH", "TowerShield"]
+        );
+    }
+
+    /// `Bow/Basic` of build 25810808. retail pairs of one state: 44.8 m keeps 0.8148 of the near
+    /// hit, 44.6 m 0.8174, 53.4 m 0.7080
+    #[test]
+    fn a_bow_shot_loses_damage_from_30_m_on_over_80_m() {
+        const BOW: DamageFalloff = DamageFalloff {
+            start_m: 30.0,
+            length_m: 80.0,
+            most: 1.0,
+        };
+        let same = |distance_m: f32, share: f32| {
+            let kept = BOW.kept(distance_m);
+            assert!((kept - share).abs() < 1e-3, "{distance_m} m: {kept}");
+        };
+        same(0.0, 1.0);
+        same(30.0, 1.0);
+        same(50.0, 0.75);
+        same(70.0, 0.5);
+        same(110.0, 0.0);
+        same(500.0, 0.0);
+        same(44.8, 0.8148);
+        same(44.6, 0.8174);
+        same(53.4, 0.7080);
+        let none = DamageFalloff { most: 0.0, ..BOW };
+        assert_eq!(none.kept(500.0), 1.0);
+        let no_length = DamageFalloff {
+            length_m: 0.0,
+            ..BOW
+        };
+        assert_eq!(no_length.kept(500.0), 1.0);
+    }
+
+    /// a table from before the fall reads as none
+    #[test]
+    fn a_projectile_without_a_damage_fall_reads_as_none() {
+        let hit: AttackHit = serde_json::from_value(serde_json::json!({
+            "kind": "Projectile", "fire_ms": 400, "range_m": 100.0, "radius_m": 0.15,
+            "flight": ARROW,
+        }))
+        .expect("the old form");
+        assert_eq!(
+            hit,
+            AttackHit::Projectile {
+                fire_ms: 400,
+                range_m: 100.0,
+                radius_m: 0.15,
+                flight: ARROW,
+                falloff: None,
+            }
         );
     }
 
