@@ -472,6 +472,12 @@ pub const CHASE_PROGRESS_M: f32 = 5.0;
 /// A goal the bot gave up on is a goal again within this distance, m: a mob that comes round the
 /// wall to the bot gets fought.
 pub const CHASE_AGAIN_M: f32 = 6.0;
+/// A foe more than this above or under the feet is out of the swing of a hand weapon once
+/// [`SWING_GIVE_UP_MS`] of blows took no health from it (our choice; live 2026-12-26 02:55 to 03:17
+/// UTC: a bot struck for 22 minutes under a thrower that stood 3.9 m above it).
+pub const SWING_HEIGHT_M: f32 = 2.5;
+/// How long a bot strikes at such a foe before it leaves it, ms.
+pub const SWING_GIVE_UP_MS: u64 = 10_000;
 /// A bot fights only the enemies within this height of its feet, m: a player fights what stands
 /// on its own floor, not a mob on the floor of a hall far under a ledge.
 pub const FIGHT_HEIGHT_M: f32 = 5.0;
@@ -998,9 +1004,34 @@ struct Chase {
     /// The goal that no straight walk leads to.
     by_way: Option<u64>,
     given_up: BTreeSet<u64>,
+    /// The foe far above or under the feet that the bot strikes at, its health, and since when, ms.
+    swing: Option<(u64, Option<f32>, u64)>,
+    /// The foes its blows did not reach.
+    in_vain: BTreeSet<u64>,
 }
 
 impl Chase {
+    /// Whether the blows of the bot do not reach `entity`, `rise_m` above or under its feet.
+    fn is_out_of_swing(&self, entity: u64, rise_m: f32) -> bool {
+        rise_m > SWING_HEIGHT_M && self.in_vain.contains(&entity)
+    }
+
+    /// The bot strikes at `entity`, `rise_m` above or under its feet and with `health` left.
+    fn strikes_at(&mut self, entity: u64, rise_m: f32, health: Option<f32>, now_ms: u64) {
+        if rise_m <= SWING_HEIGHT_M {
+            self.swing = None;
+            return;
+        }
+        match self.swing {
+            Some((foe, before, since_ms)) if (foe, before) == (entity, health) => {
+                if now_ms.saturating_sub(since_ms) >= SWING_GIVE_UP_MS {
+                    self.in_vain.insert(entity);
+                }
+            }
+            _ => self.swing = Some((entity, health, now_ms)),
+        }
+    }
+
     /// Whether the bot passes over `entity`, `distance_m` away: it gave up on it and it is
     /// farther than [`CHASE_AGAIN_M`].
     fn skips(&self, entity: u64, distance_m: f32) -> bool {
@@ -1650,6 +1681,9 @@ impl Brain {
                 Some((entity, goal, stand))
             })
             .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, flat(*goal))))
+            .filter(|(entity, goal, _)| {
+                hands.ranged || !chase.is_out_of_swing(*entity, (goal[2] - feet[2]).abs())
+            })
             .min_by(|(_, a, _), (_, b, _)| {
                 distance(here, flat(*a)).total_cmp(&distance(here, flat(*b)))
             });
@@ -1713,6 +1747,14 @@ impl Brain {
                 });
             } else {
                 face(here, goal, body);
+                if hunt.goals.action() == LIGHT_ATTACK {
+                    let mut enemies = body.world().enemies();
+                    let health = enemies
+                        .find(|(foe, _)| *foe == entity)
+                        .and_then(|(_, seen)| seen.health);
+                    let rise_m = (target[2] - feet[2]).abs();
+                    self.chase.strikes_at(entity, rise_m, health, now_ms);
+                }
             }
             if hunt.goals.action() == LIGHT_ATTACK
                 && let Some(id) = body.world().raw_id_of(entity)
@@ -2221,6 +2263,24 @@ mod tests {
         assert!(has(way, most));
         assert!(!has(way, most + 1));
         assert!(has(Ground::Fight { at: [0.0, 0.0] }, most + 1));
+    }
+
+    #[test]
+    fn a_bot_leaves_a_foe_that_its_blows_do_not_reach() {
+        const THROWER: u64 = 7;
+        const RISE_M: f32 = 3.9;
+        let blows = |rise_m: f32, healths: [f32; 2]| {
+            let mut chase = Chase::default();
+            for (health, now_ms) in healths.into_iter().zip([0, SWING_GIVE_UP_MS]) {
+                chase.strikes_at(THROWER, rise_m, Some(health), now_ms);
+            }
+            chase
+        };
+        let in_vain = blows(RISE_M, [9.0, 9.0]);
+        assert!(in_vain.is_out_of_swing(THROWER, RISE_M));
+        assert!(!in_vain.is_out_of_swing(THROWER, 0.0), "it came down");
+        assert!(!blows(RISE_M, [9.0, 8.0]).is_out_of_swing(THROWER, RISE_M));
+        assert!(!blows(1.0, [9.0, 9.0]).is_out_of_swing(THROWER, RISE_M));
     }
 
     #[test]
