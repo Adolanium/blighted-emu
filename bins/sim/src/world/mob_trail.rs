@@ -382,6 +382,41 @@ mod tests {
         assert!((behind_m - wanted_m).abs() < 1e-3, "{behind_m} m behind");
     }
 
+    /// An ability pulls a mob that rests: the player's body still meets it at the old place until
+    /// the client can draw the pull (owner's run 2026-12-26 06:29:27: a mob hopped back and was
+    /// pulled, and the client still stood against it).
+    #[test]
+    fn a_pulled_mob_stays_where_the_client_draws_it() {
+        const PULL_TICK: u64 = 200;
+        const PULL_MS: u64 = PULL_TICK * TICK_MS;
+        const PULLED_TO_M: f32 = 3.0;
+        const CLIENT_LATE_MS: u64 = TRIP_MS + REST_DELAY_MS;
+        let mut trails = MobTrails::default();
+        let mut sent_ms = 0;
+        let mut shown_x = |tick: u64| {
+            let now_ms = tick * TICK_MS;
+            let pulled = tick >= PULL_TICK;
+            if tick % REST_TICKS == 0 {
+                sent_ms = now_ms;
+            }
+            let place = MobPlace {
+                sent_ms: Some(sent_ms),
+                ..place(if pulled { PULLED_TO_M } else { 0.0 })
+            };
+            trails.record(now_ms, std::iter::once(place));
+            trails.shown(MOB, now_ms, TRIP).expect("shown").1.x
+        };
+        for tick in 0..PULL_TICK + 2 * REST_TICKS {
+            let x = shown_x(tick);
+            let now_ms = tick * TICK_MS;
+            if now_ms + TICK_MS <= PULL_MS + CLIENT_LATE_MS {
+                assert_eq!(x, 0.0, "the client cannot show the pull at {now_ms}");
+            } else if now_ms >= PULL_MS + CLIENT_LATE_MS {
+                assert_eq!(x, PULLED_TO_M, "the client shows it at {now_ms}");
+            }
+        }
+    }
+
     #[test]
     fn a_dead_mob_s_body_stays_until_the_client_shows_the_death() {
         const DIES_MS: u64 = 10 * TICK_MS;
