@@ -42,7 +42,6 @@ use nw_messages::{
     HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, ServerMessage,
     SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
 };
-use nw_sim_core::combat::MIN_WEAPON_GEAR_SCORE;
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
@@ -1597,10 +1596,8 @@ impl SimWorld {
         } = strike;
         let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
         let plain_share = held
-            .map(|(_, gear_score)| gear_score)
-            .or_else(|| self.bare_hands_gear_score(entity))
             .zip(self.combat.data.level(view.level))
-            .map_or(self.combat.armor_share, |(gear_score, level)| {
+            .map_or(self.combat.armor_share, |((_, gear_score), level)| {
                 armor_share(mob_armor(level, row.category), gear_score)
             });
         // The mob's rend effects lower its armor (`PhysicalArmor`, `ElementalArmor`).
@@ -2567,14 +2564,6 @@ impl SimWorld {
                 .world
                 .get::<Player>(entity)
                 .is_some_and(|player| player.gear.is_some())
-    }
-
-    /// The gear score that a mob's armor meets when player `entity` holds no weapon: the lowest one
-    /// for bare hands, as for their damage (their row `Unarmed` says 0); `None` for the configured
-    /// weapon.
-    fn bare_hands_gear_score(&self, entity: Entity) -> Option<u32> {
-        self.fights_bare_handed(entity)
-            .then_some(MIN_WEAPON_GEAR_SCORE)
     }
 
     /// The weapon row of player `entity` when it holds no weapon: its bare hands (`Unarmed`),
@@ -3588,7 +3577,8 @@ impl SimWorld {
                 .main_weapon()?;
             Some(gear_score)
         });
-        mob.or(player).unwrap_or(MIN_WEAPON_GEAR_SCORE)
+        mob.or(player)
+            .unwrap_or(nw_sim_core::combat::MIN_WEAPON_GEAR_SCORE)
     }
 
     /// The armor rating of player `number` against a hit of `category`: over its worn armor
@@ -6109,11 +6099,6 @@ pub(super) mod tests {
             "no weapon row in the hand"
         );
         assert_eq!(world.bare_hands(entity).base_damage, UNARMED_DAMAGE);
-        assert_eq!(
-            world.bare_hands_gear_score(entity),
-            Some(MIN_WEAPON_GEAR_SCORE),
-            "armor meets them"
-        );
         assert_ne!(sword_damage, UNARMED_DAMAGE);
         let tags = |stance: Option<&Stance>| stance.map(|stance| stance.tags.clone());
         assert_eq!(

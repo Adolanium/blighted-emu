@@ -42,8 +42,7 @@ pub const ALL_CORES: usize = 0;
 /// One tick, rounded up to whole milliseconds: the shortest ghost lifetime.
 pub const TICK_MS: u64 = 1000_u64.div_ceil(TICKS_PER_SECOND);
 
-/// Default share of a player's damage that mob armor takes off when the tables have no row for
-/// the mob's level or the player fights with the configured weapon (nwdb, M6-A spec F7).
+/// Default share of a player's damage that mob armor takes off (nwdb, M6-A spec F7).
 pub const DEFAULT_ARMOR_SHARE: f64 = 0.35;
 /// Default quiet time before an awake mob without a target sleeps (our engineering choice: a
 /// sleeping mob costs nothing).
