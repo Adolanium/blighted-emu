@@ -105,7 +105,12 @@ fn waits(play: &Play, mut mobs: Mobs) -> HashMap<u32, u64> {
     let mut deaths = (0..).zip(&play.deaths).peekable();
     let mut way = play.way.iter().peekable();
     let mut player = None;
-    for now_ms in (first.died_ms..=last.died_ms + LONGEST_MS).step_by(STEP_MS as usize) {
+    // the empty time of a zone runs from before the first death
+    let start_ms = play
+        .way
+        .first()
+        .map_or(first.died_ms, |(at_ms, _)| first.died_ms.min(*at_ms));
+    for now_ms in (start_ms..=last.died_ms + LONGEST_MS).step_by(STEP_MS as usize) {
         while let Some((_, at)) = way.next_if(|(at_ms, _)| *at_ms <= now_ms) {
             player = Some(Seen {
                 entity: PLAYER,

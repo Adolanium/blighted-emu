@@ -2696,15 +2696,7 @@ impl Mobs {
             .filter_map(|(index, mob)| Some((*index, mob.dead_since_ms?)))
             .collect();
         let places: Vec<Position> = players.iter().map(|player| player.position).collect();
-        let mut zone_visits = std::mem::take(&mut self.zone_visits);
-        zone_visits.look(
-            &self.refresh_zones,
-            dead.iter()
-                .filter_map(|(index, died_ms)| Some((*died_ms, self.spawner_of(*index)?))),
-            &places,
-            now_ms,
-        );
-        self.zone_visits = zone_visits;
+        self.zone_visits.look(&self.refresh_zones, &places, now_ms);
         let mut waiting = Vec::with_capacity(dead.len());
         for (index, died_ms) in dead {
             let Some(place) = self.spawn_of(index).map(position_of) else {
@@ -2713,7 +2705,7 @@ impl Mobs {
             let comeback = self.comeback_of(index);
             let zone_emptied = self.spawner_of(index).is_some_and(|spawner| {
                 self.zone_visits
-                    .emptied(spawner, &self.refresh_zones, now_ms)
+                    .emptied((spawner, died_ms), &self.refresh_zones, now_ms)
             });
             let Some(mob) = self.live.get_mut(&index) else {
                 continue;
