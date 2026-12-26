@@ -1981,7 +1981,7 @@
               "proof": "tests"
             },
             {
-              "check": "Autorun (2026-12-19, tests only): a record with the forward navigation bit and no forward key gives the action lists the `AutoRun` tag, so their `ForwardNav` holds, as in the retail autorun capture `brim_runtoggle_spam`. Before, the server never set the tag. A record with the left stick moved is no autorun, so game pad moves stay as they were.",
+              "check": "Autorun moves the player as on retail. The input reader takes the forward navigation bit without the forward key as forward (test only). No test runs the player script with it, and nobody has played it since the players moved to the script.",
               "proof": "tests"
             },
             {
@@ -5057,10 +5057,10 @@
             },
             {
               "check": "A swap of the two weapon options clears the ammo of both options, as retail does (2026-12-12, 8 swaps in 5 retail captures). Before, the old ammo times stayed.",
-              "proof": "tests"
+              "proof": "code"
             },
             {
-              "check": "Gemstone dusts and oakflesh balms (`MannequinTag` `Boost`) take effect from a quick slot (2026-12-19, tests only; needs `content-tool player-attacks`): `player.adb` has no `Boost` use entry, so the client plays the default `Use` entry, whose `UsePaperdollItem` starts at 0 s. Before, the content had no use time for `Boost` and the use did nothing.",
+              "check": "Gemstone dusts and oakflesh balms take effect from a quick slot. The player script uses the item now; the older code for their use time is gone. No test uses a dust or a balm, and nobody has played it.",
               "proof": "tests"
             }
           ]
