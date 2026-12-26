@@ -418,7 +418,6 @@ impl PlayerScript {
     /// A mob pulls the player: a hit of power level [`PULL_POWER_LEVEL`] from the front.
     pub(super) fn pulled(&mut self) {
         self.hit = Some(PlayerHit {
-            reactions: 1,
             power_level: PULL_POWER_LEVEL,
             angle_deg: PULL_ANGLE_DEG,
             ..PlayerHit::default()
@@ -1655,7 +1654,7 @@ mod tests {
         let mut script = PlayerScript::default();
         script.pulled();
         let hit = script.hit.expect("the hit");
-        assert_eq!((hit.power_level, hit.reactions), (LEVEL, 1));
+        assert_eq!(hit.power_level, LEVEL);
         assert!(hit.angle_deg.abs() < f32::EPSILON);
         assert!(!hit.blocked && !hit.no_reaction);
     }

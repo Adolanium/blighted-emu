@@ -202,8 +202,7 @@ pub(super) struct Vitals {
     pub(super) deaths_door_ms: Option<u64>,
     /// Its grit ([`super::hit_reaction::Grit`]).
     pub(super) grit: Grit,
-    /// Its reaction count: the `StunBreakoutIncrement` of the hits that shook it since its last
-    /// dodge ([`super::hit_reaction::ReactionCount`]).
+    /// Its hits in a row ([`super::hit_reaction::ReactionCount`]).
     pub(super) reaction_count: ReactionCount,
 }
 
@@ -6780,7 +6779,7 @@ pub(super) mod tests {
         };
         let held = struck(shaking(LEVEL, 18), Some(Guard::Held));
         assert!(held.blocked && !held.depleted_stamina && !held.forced);
-        assert_eq!((held.power_level, held.reactions), (2, 1));
+        assert_eq!(held.power_level, 2);
         let broken = struck(shaking(LEVEL, 18), Some(Guard::Broken));
         assert!(broken.blocked && broken.depleted_stamina);
         let breaking = Blow {
@@ -6790,8 +6789,8 @@ pub(super) mod tests {
         };
         let first = struck(breaking, None);
         assert!(!first.blocked && first.forced);
-        assert_eq!(first.reactions, 1);
-        assert_eq!(struck(breaking, None).reactions, 2, "the second in a row");
+        assert_eq!(first.breakout, 1.0);
+        assert_eq!(struck(breaking, None).breakout, 2.0, "the second in a row");
     }
 
     /// Player 1's input record `number` of a still client: the at-rest inputs of every retail

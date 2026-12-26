@@ -304,7 +304,6 @@ pub(super) fn script_state(
             mount_attachments: player.mount.shows_attachments(),
             armor_dyeing: player.dyes_armor,
         },
-        reactions_in_a_row: vitals.reaction_count.count(),
         gathering_item_valid: around.gathering_item_valid,
         gathering_tag: around.gathering_tag,
         at_station: around.at_station,

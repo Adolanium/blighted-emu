@@ -226,13 +226,15 @@ const INSTANCE_ASKS: i64 = 0x470;
 const QUESTION_NAME: i64 = 0x10;
 /// Whether the attack of the player waits (`FUN_144610540`, answered by `FUN_14214cbe0`, which
 /// names its abilities): the state and the sequence asked for, none for the ones that run, then
-/// whether the body slows with its layer (`FUN_142a242b0`) and whether the attack waits for the
+/// whether the body slows with its layer and whether the script keeps the last hit (both
+/// `FUN_142a242b0`: bits 0 and 1 of the body's `+0x612`), and whether the attack waits for the
 /// camera.
 const WAITS_QUESTION: u32 = 0x336f_b11c;
 const WAITS_OBJECT: i64 = 0x20;
 const WAITS_STATE: i64 = 0x28;
 const WAITS_SEQUENCE: i64 = 0x2c;
 const SLOWS_ANSWER: i64 = 0x30;
+const KEEPS_HIT_ANSWER: i64 = 0x31;
 const WAITS_ANSWER: i64 = 0x34;
 const NONE_ASKED: u32 = u32::MAX;
 /// The sequence time while the camera turns the player (`FUN_141ff9e60`: the markers `0x21` and
@@ -713,6 +715,14 @@ pub(super) fn body_slows(
     attack_waits(machine, instance, SLOWS_ANSWER)
 }
 
+/// Whether the script instance `instance` keeps the last hit: a stagger plays.
+pub(super) fn keeps_hit(
+    machine: &mut Machine<'_, PlayerHost>,
+    instance: Address,
+) -> Result<bool, MachineError> {
+    attack_waits(machine, instance, KEEPS_HIT_ANSWER)
+}
+
 /// The byte at `answer` of [`WAITS_QUESTION`] for the state and the sequence that run.
 fn attack_waits(
     machine: &mut Machine<'_, PlayerHost>,
@@ -729,6 +739,7 @@ fn attack_waits(
             (WAITS_STATE, DWORD, none),
             (WAITS_SEQUENCE, DWORD, none),
             (SLOWS_ANSWER, BYTE, Value::Bits(0)),
+            (KEEPS_HIT_ANSWER, BYTE, Value::Bits(0)),
             (WAITS_ANSWER, BYTE, Value::Bits(0)),
         ],
         (answer, BYTE),

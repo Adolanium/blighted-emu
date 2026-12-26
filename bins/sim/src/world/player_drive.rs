@@ -641,7 +641,6 @@ fn a_hit_player_plays_its_reaction_with_no_script_error() {
                 drive.hold(keys, HOLD);
                 drive.ends("block");
                 drive.player_mut().script.hit = Some(PlayerHit {
-                    reactions: 1,
                     power_level,
                     blocked,
                     ..PlayerHit::default()
@@ -929,6 +928,38 @@ fn an_own_group_goes_in_component_order() {
     assert_no_error(&drive.errors);
 }
 
+/// A dodge breaks out of a stagger from the second one in a row on, and only while it plays
+/// (client trace 2026-12-26: records 34697 and 35526 in the stagger, 26511 and 35452 after it, where
+/// ours broke out too and went another way).
+#[test]
+fn a_dodge_breaks_out_of_the_second_stagger_in_a_row() {
+    const LEVEL: i32 = 3;
+    const BREAKS_OUT: &str = "Dodge_Stunlock";
+    let dodges = |breakout: f32, after: usize| {
+        let mut drive = Drive::new(&[], false);
+        drive.hold(&[], REST);
+        drive.player_mut().script.hit = Some(PlayerHit {
+            breakout,
+            power_level: LEVEL,
+            ..PlayerHit::default()
+        });
+        drive.hold(&[], after);
+        drive.ends("stagger");
+        drive.hold(&[ClientKey::Left, ClientKey::Dodge], TAP);
+        let played = drive.ends("dodge");
+        assert_no_error(&drive.errors);
+        played
+    };
+    assert_eq!(dodges(2.0, TAP), [BREAKS_OUT]);
+    assert!(dodges(1.0, TAP).is_empty(), "the first stagger holds it");
+    let after = dodges(2.0, REST);
+    assert!(
+        after.iter().any(|fragment| fragment.starts_with("Dodge"))
+            && !after.iter().any(|fragment| fragment == BREAKS_OUT),
+        "{after:?}"
+    );
+}
+
 /// The push of a hit moves the player its way by most of its metres, once, and a hit with no
 /// push does not.
 #[test]
@@ -943,7 +974,6 @@ fn the_push_of_a_hit_moves_the_player_once() {
         drive.hold(&[], REST);
         let from = drive.at();
         drive.player_mut().script.hit = Some(PlayerHit {
-            reactions: 1,
             power_level: LEVEL,
             way: [1.0, 0.0, 0.0],
             push_m: [0.0, along_m, 0.0],

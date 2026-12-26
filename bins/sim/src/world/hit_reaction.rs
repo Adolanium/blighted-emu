@@ -150,31 +150,35 @@ impl Grit {
     }
 }
 
-/// A player's reaction count (`IfCanBreakReaction StunToBreakout`). Observed (action lists of
-/// build 25810808): `Dodge_Stunlock` (the dodge out of a reaction) needs `StunToBreakout=2`, the
-/// only
-/// `ResetReactionCount` is the dodge's (`Reset` on its start and its end), and the damage rows'
-/// `StunBreakoutIncrement` cells are 0 to 1. Inferred: the count is the sum of the increments of
-/// the hits that started a full-body reaction, and `StunToBreakout=n` holds from a count of
-/// `n` on. Unknown: the client's test itself (the `re-sweep` holds only the readers of
-/// `StunToBreakout`, `FUN_142bfd450`, and of `ResetReactionCount`, `FUN_142b52090`).
+/// The count of a player's hits in a row (`IfCanBreakReaction StunToBreakout`): the sum of the damage
+/// rows' `StunBreakoutIncrement` cells (0 to 1). A dodge ends the row, and so does the end of the last
+/// hit reaction. Observed in 30 retail ledgers: each hit adds its row's cell, with a flinch (982
+/// hits) as with a stagger (824), and the count is 0 again in the record in which the reaction ends.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(super) struct ReactionCount(f32);
+pub(super) struct ReactionCount {
+    count: f32,
+    /// When the last reaction ends.
+    until_ms: u64,
+}
 
 impl ReactionCount {
     /// No hit since the last dodge.
-    pub(super) const NONE: Self = Self(0.0);
+    pub(super) const NONE: Self = Self {
+        count: 0.0,
+        until_ms: 0,
+    };
 
-    /// The count with a full-body reaction of a hit of `increment`.
-    fn with(self, increment: f32) -> Self {
-        Self(self.0 + increment)
+    /// The reaction of the last hit goes on until `until_ms`.
+    fn lasts_until(&mut self, until_ms: u64) {
+        self.until_ms = self.until_ms.max(until_ms);
     }
 
-    /// Whole consecutive hit reactions since the last dodge (`IfCanBreakReaction`).
-    pub(super) fn count(self) -> u8 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            self.0.floor().clamp(0.0, f32::from(u8::MAX)) as u8
+    /// The count at `now_ms`.
+    fn at(self, now_ms: u64) -> f32 {
+        if now_ms <= self.until_ms {
+            self.count
+        } else {
+            0.0
         }
     }
 }
@@ -386,9 +390,8 @@ impl SimWorld {
             reacting: tags.reacting,
         };
         let action = hit.action(blow.power_level);
-        // The hits of the reaction, this one with a full-body reaction of its own.
-        let increment = action.as_ref().map_or(0.0, |_| blow.breakout);
-        let reactions = vitals.reaction_count.with(increment).count().max(1);
+        let breakout = vitals.reaction_count.at(now_ms) + blow.breakout;
+        vitals.reaction_count.count = breakout;
         // The row of the reaction table: the first whose power level and tests hold, each test
         // with the runner's answer ([`HitAnswers`]).
         let row = {
@@ -412,7 +415,7 @@ impl SimWorld {
                 impact.decay as f32,
             );
             let taken = PlayerHit {
-                reactions,
+                breakout,
                 power_level: blow.power_level.try_into().unwrap_or(i32::MAX),
                 blocked: hit.blocked,
                 depleted_stamina: hit.depleted,
@@ -439,7 +442,7 @@ impl SimWorld {
                     damage_row: impact.index,
                     way: taken.way,
                     push_m,
-                    stun_to_breakout: f32::from(reactions),
+                    stun_to_breakout: breakout,
                     flags: taken.flags(),
                     attacker_level,
                 };
@@ -487,6 +490,9 @@ impl SimWorld {
         let Some(action) = action else {
             // `UpperBodyReaction`: its end goes out a record before the fragment is over.
             let end_after_ms = reaction_end_ms(entry.length_ms);
+            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+                vitals.reaction_count.lasts_until(now_ms + end_after_ms);
+            }
             tracing::debug!(
                 player = number,
                 fragment = row.fragment,
@@ -502,7 +508,7 @@ impl SimWorld {
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return;
         };
-        vitals.reaction_count = vitals.reaction_count.with(blow.breakout);
+        vitals.reaction_count.lasts_until(now_ms + end_after_ms);
         tracing::debug!(
             player = number,
             fragment = row.fragment,

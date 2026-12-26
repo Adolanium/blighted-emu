@@ -23,7 +23,7 @@ use super::animations::clip_step;
 use super::buses::PlayerBuses;
 use super::components::{
     ComponentTables, GatheringWork, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace,
-    set_cooldowns, set_gathering, set_hit, set_state, set_tables,
+    counts_hits, forget_hits, set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
 use super::facets;
 use super::layers::{Layer, layers, running_speed, update};
@@ -35,7 +35,7 @@ use super::player::{
     set_body, set_body_slows, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
-use super::steps::{StepEvent, body_slows, take_steps};
+use super::steps::{StepEvent, body_slows, keeps_hit, take_steps};
 use super::template::{build_template, make_sequence_times};
 use super::value::Address;
 use crate::character::CapsuleShape;
@@ -216,6 +216,9 @@ impl PlayerRunner {
         set_body_slows(machine, objects, slows)?;
         facets::place_climb(machine, objects)?;
         update(machine, objects.instance, frame_s)?;
+        if counts_hits(machine, &objects.components)? && !keeps_hit(machine, objects.instance)? {
+            forget_hits(&mut machine.host, &objects.components)?;
+        }
         let body_s = if slows {
             frame_s * running_speed(machine, objects.instance)?
         } else {
@@ -755,7 +758,6 @@ mod local_data_tests {
         const RECORDS: u16 = 40;
         const SLOW_FRAME_S: f32 = 0.05;
         let hit = |angle_deg: f32| PlayerHit {
-            reactions: 1,
             angle_deg,
             way: [0.0, 1.0, 0.0],
             ..PlayerHit::default()

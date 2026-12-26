@@ -74,6 +74,10 @@ const RECORD_SEEN: i64 = 0x10;
 /// The record's count of hits, a 32-bit number: the network's `reactionRefCount` (the client
 /// facet `FUN_14683ebe0`, the chunk `FUN_146718530`).
 const RECORD_HITS: i64 = 0x14;
+/// The record's count of the hits in a row, a float: the network's `stunToBreakout`. The dodge
+/// out of a stagger asks for 2 (ctx `0x14b0` `FUN_144896b20`, `ActionConditionIfCanBreakReaction`
+/// `FUN_142bfc6b0`).
+const RECORD_BREAKOUT: i64 = 0x40;
 /// The record's facts of the hit, a byte of bits ([`HIT_BLOCKED`] and on): the network's
 /// `reactionFlags`.
 const RECORD_FLAGS: i64 = 0x44;
@@ -356,10 +360,6 @@ pub(super) const ALC_SERVER_STATE: u64 = 0x1_4483_d550;
 /// The ALC interface's entry of its own actor state.
 const ALC_OWN_STATE_ENTRY: i64 = 0x50;
 
-/// The float of the `ReactionTrackingComponent` that counts the reactions in a row (ctx
-/// `0x14b0` `FUN_144896b20`, `ActionConditionIfCanBreakReaction` `FUN_142bfc6b0`).
-const REACTION_COUNT: i64 = 0xf0;
-
 /// The cache field of the `CooldownTimersComponent` (ctor `FUN_1466f4550`, own table
 /// `0x148540418`; ctx `0x11c0` `FUN_144897120`). It holds one map of cooldown ends per ability
 /// key (`cdmap1` to `cdmap3`, [`nw_messages::cooldowns`]).
@@ -420,9 +420,8 @@ pub struct PlayerVitals {
 /// A hit the player takes in a frame, as the client's hit record holds it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerHit {
-    /// The hits of the reaction so far, this one included (the network's `reactionRefCount`;
-    /// at least 1).
-    pub reactions: u8,
+    /// The hits in a row, this one included ([`RECORD_BREAKOUT`]).
+    pub breakout: f32,
     /// Its power level.
     pub power_level: i32,
     /// A block met it.
@@ -605,8 +604,6 @@ pub struct PlayerState {
     pub encumbrance: f32,
     /// The open windows.
     pub windows: PlayerWindows,
-    /// Its hit reactions in a row.
-    pub reactions_in_a_row: u8,
     /// Its item is valid for the thing it gathers.
     pub gathering_item_valid: bool,
     /// It moves to a target ([`StepAction::Homing`]).
@@ -655,7 +652,6 @@ impl Default for PlayerState {
             in_tutorial: false,
             encumbrance: 0.0,
             windows: PlayerWindows::default(),
-            reactions_in_a_row: 0,
             gathering_item_valid: false,
             homing: false,
             combo_points: 0,
@@ -1139,11 +1135,6 @@ pub fn set_state(
     state: PlayerState,
 ) -> Result<(), MachineError> {
     host.components.state = state;
-    host.fill(
-        objects.reactions.at(REACTION_COUNT),
-        DWORD,
-        Value::of_float(f32::from(state.reactions_in_a_row)),
-    )?;
     for (at, flag) in [
         (objects.grit.at(GRIT_ACTIVE), state.grit_active),
         (objects.player.at(PLAYER_IN_STORE), state.windows.store),
@@ -1239,6 +1230,31 @@ pub fn set_hit(
     write_hit(host, objects.reactions.at(REACTION_LIVE_RECORD), hit)
 }
 
+/// Whether the last hit left a count of hits in a row.
+pub(super) fn counts_hits(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &ComponentObjects,
+) -> Result<bool, MachineError> {
+    let count = objects
+        .reactions
+        .at(REACTION_LIVE_RECORD)
+        .at(RECORD_BREAKOUT);
+    Ok(machine.read(count, DWORD)?.float()? > 0.0)
+}
+
+/// Ends the count of hits in a row, as the client does at the end of the first update in which its
+/// script no longer keeps the hit (`0x146917860`).
+pub(super) fn forget_hits(
+    host: &mut PlayerHost,
+    objects: &ComponentObjects,
+) -> Result<(), MachineError> {
+    let count = objects
+        .reactions
+        .at(REACTION_LIVE_RECORD)
+        .at(RECORD_BREAKOUT);
+    host.fill(count, DWORD, Value::of_float(0.0))
+}
+
 /// Writes `hit` to the hit record `record`, which opens its window; with no hit, closes the
 /// window and keeps the last hit's facts, as the client's end of a frame does (`0x146917860`),
 /// for a reaction reads them while it plays.
@@ -1248,7 +1264,7 @@ fn write_hit(
     hit: Option<&PlayerHit>,
 ) -> Result<(), MachineError> {
     let dword = |value: u32| Value::Bits(u128::from(value));
-    let hits = hit.map_or(0, |hit| u32::from(hit.reactions));
+    let hits = u32::from(hit.is_some());
     host.fill(record.at(RECORD_SEEN), DWORD, dword(0))?;
     host.fill(record.at(RECORD_HITS), DWORD, dword(hits))?;
     let Some(shown) = hit else {
@@ -1266,6 +1282,7 @@ fn write_hit(
     for (at, value) in [
         (RECORD_PUSH_DECAY, push_decay),
         (RECORD_STUN, shown.stun_frames),
+        (RECORD_BREAKOUT, shown.breakout),
     ] {
         host.fill(record.at(at), DWORD, Value::of_float(value))?;
     }
@@ -2001,14 +2018,13 @@ pub(super) mod local_data_tests {
         assert!(!holds(&mut machine, &objects, CTX_LOGGED_OFF, &[]));
     }
 
-    /// The bag's weight is above a share of the limit, and the reactions in a row reach a count,
+    /// The bag's weight is above a share of the limit, and the hits in a row reach a count,
     /// as the client's own tests ask.
     #[test]
-    fn the_script_reads_the_encumbrance_and_the_reactions_in_a_row() {
+    fn the_script_reads_the_encumbrance_and_the_hits_in_a_row() {
         let (mut machine, objects) = player();
         let state = PlayerState {
             encumbrance: 0.8,
-            reactions_in_a_row: 2,
             ..PlayerState::default()
         };
         give(&mut machine, &objects, state);
@@ -2024,10 +2040,25 @@ pub(super) mod local_data_tests {
         assert!(above(0.7));
         assert!(!above(0.8));
         assert!(!above(1.0));
+        let hit = PlayerHit {
+            breakout: 2.0,
+            ..PlayerHit::default()
+        };
+        set_hit(&mut machine.host, &objects.components, Some(&hit)).unwrap();
+        set_hit(&mut machine.host, &objects.components, None).unwrap();
         let mut reached =
             |count| holds(&mut machine, &objects, CTX_REACTIONS, &[Value::Bits(count)]);
         assert!(reached(2));
         assert!(!reached(3));
+        assert!(counts_hits(&mut machine, &objects.components).unwrap());
+        forget_hits(&mut machine.host, &objects.components).unwrap();
+        assert!(!counts_hits(&mut machine, &objects.components).unwrap());
+        assert!(!holds(
+            &mut machine,
+            &objects,
+            CTX_REACTIONS,
+            &[Value::Bits(1)]
+        ));
     }
 
     /// The client's mounted test needs the ride of the input record and of the server.
@@ -2281,7 +2312,6 @@ pub(super) mod local_data_tests {
         const ALONG: i64 = 4;
         let (mut machine, objects) = player();
         let hit = PlayerHit {
-            reactions: 1,
             way: [0.0, 1.0, 0.0],
             push_m: [0.0, 1.5, 0.0],
             push_decay: 2.0,
@@ -2318,19 +2348,11 @@ pub(super) mod local_data_tests {
         let (mut machine, objects) = player();
         assert!(!holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
         let forced = PlayerHit {
-            reactions: 1,
             forced: true,
             ..PlayerHit::default()
         };
         set_hit(&mut machine.host, &objects.components, Some(&forced)).unwrap();
         assert!(holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
-        let closed = PlayerHit {
-            reactions: 0,
-            ..forced.clone()
-        };
-        set_hit(&mut machine.host, &objects.components, Some(&closed)).unwrap();
-        assert!(!holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
-        set_hit(&mut machine.host, &objects.components, Some(&forced)).unwrap();
         call(&mut machine, objects.ctx, CTX_HIT_WINDOW_CLOSES, &[], &[]);
         assert!(!holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
         set_hit(&mut machine.host, &objects.components, Some(&forced)).unwrap();

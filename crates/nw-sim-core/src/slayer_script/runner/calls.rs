@@ -664,7 +664,7 @@ pub(super) fn record(busy: bool) -> InputRecord {
 /// spell and an interaction.
 pub(super) fn facts(gear: &PlayerGear, busy: bool) -> RunnerFacts<'_> {
     static HIT: PlayerHit = PlayerHit {
-        reactions: 1,
+        breakout: 1.0,
         power_level: 1,
         blocked: false,
         depleted_stamina: false,
