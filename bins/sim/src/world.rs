@@ -6340,13 +6340,16 @@ impl SimWorld {
             .map(|(entity, _)| entity)
     }
 
-    /// The departure of `entity` with all its items (outside the tutorial).
+    /// The departure of `entity` with all its items (outside the tutorial). The leave saved the
+    /// quests of a body whose client left and took them out of this world
+    /// ([`Self::end_session`]): it has none to save.
     fn departure(&self, entity: Entity) -> Option<Departure> {
         let player = self.world.get::<Player>(entity)?;
         let body = self.world.get::<Body>(entity)?;
         let saves = !self.is_tutorial();
         let items = player.gear.as_ref().filter(|_| saves).map(Gear::carried);
-        let saved_quests = saves.then(|| quests_of(&self.quests, self.last_now_ms, player));
+        let saved_quests = (saves && player.left_ms.is_none())
+            .then(|| quests_of(&self.quests, self.last_now_ms, player));
         let progression = saves.then(|| player.progression());
         Some(departure_of(player, body, items, saved_quests, progression))
     }
@@ -16632,6 +16635,48 @@ pub(crate) mod tests {
         assert_eq!(done.done, [QUEST]);
         assert_eq!(world.start_quest(1, QUEST, NOW), Err(QuestRefusal::Done));
         assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
+    }
+
+    /// The leave saves the quests and ends them here; the body stays ([`LINGER_MS`]). Its death
+    /// saves its worn items, and the quests that the leave saved stay as they are.
+    #[test]
+    fn the_death_of_a_body_whose_client_left_keeps_its_saved_quests() {
+        const LETHAL: u32 = 100_000;
+        const COOLDOWN_ENDS_UNIX_MS: u64 = 1_781_406_000_000;
+        let mut world = quest_world();
+        let entity = world.player_by_number(1).expect("player");
+        world.start_quest(1, QUEST, NOW).expect("start");
+        let done_at = NOW + QUEST_TIMER_MS;
+        world.tick_quests(done_at);
+        world.start_quest(1, SIDE_QUEST, done_at).expect("start");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .quest_cooldowns = vec![(REPEATABLE_QUEST.to_owned(), COOLDOWN_ENDS_UNIX_MS)];
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        let left = world.leave(&connection(1)).expect("left");
+        world.apply_hit(1, crate::mobs::mob_entity(0), LETHAL, 0, done_at);
+        let death = tick(&mut world, done_at + 1).deaths.pop().expect("it died");
+        assert!(death.items.is_some(), "the death saves the items");
+        assert!(death.progression.is_some(), "and the progression");
+        let kept = [&left, &death]
+            .into_iter()
+            .filter_map(|departure| departure.quests.as_ref())
+            .next_back()
+            .expect("quests are saved");
+        let active: Vec<&str> = kept.active.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(active, [SIDE_QUEST], "the open quest is still there");
+        assert_eq!(kept.done, [QUEST], "and the done one");
+        assert_eq!(
+            kept.cooldowns,
+            [(REPEATABLE_QUEST.to_owned(), COOLDOWN_ENDS_UNIX_MS)],
+            "and the cooldown"
+        );
     }
 
     /// A `Daily` repeatable quest finished at the retail time of `0699_0101_Barkimedes_v2`

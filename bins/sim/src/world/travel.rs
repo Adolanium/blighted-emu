@@ -452,9 +452,9 @@ impl TravelState {
         self.due.camping = true;
     }
 
-    /// Its camp fell to a raid: the save and the home points forget it, and the camping state
-    /// goes out ([`super::camp_raids`]).
-    pub(super) fn camp_fell(&mut self) {
+    /// Its camp fell to a raid ([`super::camp_raids`]) or went before it was built: the save and
+    /// the home points forget it, and the camping state goes out.
+    pub(super) fn forget_placed_camp(&mut self) {
         self.saved.placed_camp = None;
         self.due.camping = true;
         self.due.homes = true;
@@ -5851,6 +5851,10 @@ mod tests {
             let travel = departure.progression.expect("saved").travel;
             assert!(travel.placed_camp.is_none());
             assert!(world.is_left(&connection(CAMPER)), "only its body stays");
+            world.apply_hit(CAMPER, crate::mobs::mob_entity(0), u32::MAX, 0, NOW);
+            let death = tick(&mut world, NOW + 1).deaths.pop().expect("it died");
+            let travel = death.progression.expect("saved").travel;
+            assert!(travel.placed_camp.is_none(), "not by its death either");
         }
 
         /// The members of the camp `camp`'s group as a new viewer gets them.
