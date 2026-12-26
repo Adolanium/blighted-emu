@@ -2157,6 +2157,7 @@ pub(super) mod tests {
                 siphon: false,
                 blasts: Vec::new(),
                 ahead_box: None,
+                pulse: None,
             },
             flies: false,
             table: None,

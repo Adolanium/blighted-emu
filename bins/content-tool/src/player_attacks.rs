@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
-use nw_content::player_abilities::{SpellBlast, SpellRow, hits_in_own_volume};
+use nw_content::player_abilities::{PulseVolume, SpellBlast, SpellRow, hits_in_own_volume};
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, DamageFalloff, Flight, HitCase, HitReaction,
     MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
@@ -266,6 +266,8 @@ pub struct AnimationSources {
     pub slice_lastings: HashMap<String, u64>,
     /// The damage volumes of the spell slices, by lowercase prefab path ([`slice_blasts`]).
     pub slice_blasts: HashMap<String, Vec<SpellBlast>>,
+    /// The volume with a beat of the spell slices, by lowercase prefab path ([`slice_pulse`]).
+    pub slice_pulses: HashMap<String, PulseVolume>,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
@@ -511,6 +513,24 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
     slice_script(root)
         .map(|script| slice_script_blasts(&script))
         .unwrap_or_default()
+}
+
+/// The volume of the spell slice `script` that hits at a beat: the one on an entity that is on from
+/// the start and has a prism for its shape.
+fn slice_pulse(script: &SliceScript) -> Option<PulseVolume> {
+    script
+        .entities
+        .iter()
+        .filter(|entity| !entity.inactive_at_load)
+        .find_map(|entity| {
+            let (pulse, prism) = (entity.pulse.as_ref()?, entity.prism.as_ref()?);
+            Some(PulseVolume {
+                every_ms: delay_ms(pulse.rate_s),
+                damage_row: pulse.row.clone(),
+                corners: prism.corners.clone(),
+                height_m: prism.height,
+            })
+        })
 }
 
 /// The damage volumes of the spell slice `script`, in stream order: each explosion cast of an
@@ -1893,6 +1913,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         flights: HashMap::new(),
         slice_lastings: HashMap::new(),
         slice_blasts: HashMap::new(),
+        slice_pulses: HashMap::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
     };
@@ -1939,6 +1960,12 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     let blasts = slice_blasts(&root);
                     if !blasts.is_empty() {
                         sources.slice_blasts.insert(prefab.clone(), blasts);
+                    }
+                    if let Some(pulse) = slice_script(&root)
+                        .ok()
+                        .and_then(|script| slice_pulse(&script))
+                    {
+                        sources.slice_pulses.insert(prefab.clone(), pulse);
                     }
                     let spawns = slice_spawns(&root);
                     if !spawns.is_empty() {
@@ -2157,6 +2184,7 @@ mod tests {
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
+            slice_pulses: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }
@@ -2452,6 +2480,7 @@ mod tests {
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
+            slice_pulses: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         };
@@ -2697,6 +2726,7 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {
@@ -3000,6 +3030,48 @@ mod tests {
         assert_eq!(
             slice_path("Items/Weapons/basic_arrow"),
             "slices/items/weapons/basic_arrow.dynamicslice"
+        );
+    }
+
+    /// The numbers of `undead_gravedigger_siphon`.
+    #[test]
+    fn a_volume_with_a_beat_and_a_prism_is_the_pulse_of_its_slice() {
+        use nw_world::effect_areas::PrismOutline;
+        use nw_world::level_script::{DamagePulse, ScriptEntity};
+        let corners = vec![[-0.25, 0.5], [0.25, 0.5], [1.25, 3.0], [-1.25, 3.0]];
+        let volume = ScriptEntity {
+            pulse: Some(DamagePulse {
+                rate_s: 0.35,
+                table: "UndeadGravediggerDamageTable".to_owned(),
+                row: "Undead_GraveDigger_Siphon".to_owned(),
+            }),
+            prism: Some(PrismOutline {
+                corners: corners.clone(),
+                height: 3.25,
+            }),
+            ..ScriptEntity::default()
+        };
+        let pulse_of = |volume: ScriptEntity| {
+            slice_pulse(&SliceScript {
+                entities: vec![volume],
+            })
+        };
+        assert_eq!(
+            pulse_of(volume.clone()),
+            Some(PulseVolume {
+                every_ms: 350,
+                damage_row: "Undead_GraveDigger_Siphon".to_owned(),
+                corners,
+                height_m: 3.25,
+            })
+        );
+        assert_eq!(
+            pulse_of(ScriptEntity {
+                inactive_at_load: true,
+                ..volume
+            }),
+            None,
+            "it is off"
         );
     }
 

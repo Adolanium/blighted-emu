@@ -170,6 +170,9 @@ pub struct Archetype {
     /// (Observed: 141 character slices hold `AI_Enable_Stagger` there, the effect the
     /// `ActivateGrit` and `Reaction_Staggered` actions of `baseai_stagger.actionlist` test).
     pub initial_effects: Vec<NameId>,
+    /// `m_initialAbilities`: the abilities (`AbilityData`) the creature holds from its spawn (the
+    /// grave digger: `AI_Gravedigger_SiphonLifeSteal`).
+    pub abilities: Vec<NameId>,
     /// The slice's `GritComponent` has `m_useStaminaAsValue`: its grit value is its stamina, so
     /// a hit while its grit is on lowers the stamina (Observed: client reflection
     /// `FUN_1468e90f0`; set in the bear, brute, heavy, dragon and Seraphim slices).
@@ -1683,6 +1686,7 @@ mod tests {
                 nw_tags: Vec::new(),
                 triggers: Vec::new(),
                 initial_effects: Vec::new(),
+                abilities: Vec::new(),
                 grit_uses_stamina: false,
                 large_status_effects_fx: false,
             }],

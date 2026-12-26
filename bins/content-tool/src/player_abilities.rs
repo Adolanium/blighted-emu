@@ -153,6 +153,10 @@ impl<'a> AbilityRows<'a> {
             .flatten()
             .filter_map(|blast| blast.clone().for_spell(row))
             .collect();
+        let pulse = prefab
+            .as_ref()
+            .and_then(|prefab| sources.slice_pulses.get(prefab))
+            .cloned();
         let projectile = match (&row.ranged_attack_profile, &row.ranged_attack_name) {
             (Some(profile), Some(name)) => {
                 let projectile = spell_projectile(sources, profile, name, row);
@@ -171,7 +175,7 @@ impl<'a> AbilityRows<'a> {
             row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
             projectile,
             inner_spells,
-            (slice_lasting_ms, blasts),
+            (slice_lasting_ms, blasts, pulse),
         ))
     }
 
@@ -909,6 +913,7 @@ mod tests {
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
+            slice_pulses: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }

@@ -167,6 +167,9 @@ const NAV_START_RULE: &str = "m_navStartRule";
 const MAX_SLOPE: &str = "m_maxSlope";
 /// The `StatusEffectsComponent` field of the effects the creature spawns with.
 const INITIAL_STATUS_EFFECTS: &str = "m_initialStatusEffects";
+/// The `AbilityComponent` field of the abilities the creature spawns with, and the id of one.
+const INITIAL_ABILITIES: &str = "m_initialAbilities";
+const ABILITY_ID: &str = "m_abilityId";
 /// `NWTagComponentServerFacet` (the client's class table: `62E0BC1E-9FB2-489B-B575-C890CE0C300B`)
 /// and its field of the entity's networked tags.
 const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
@@ -374,6 +377,8 @@ struct SliceAi {
     nw_tags: Vec<String>,
     /// `m_initialStatusEffects`, in stream order.
     initial_effects: Vec<String>,
+    /// `m_initialAbilities`, in stream order.
+    abilities: Vec<String>,
     /// `GritComponent.m_useStaminaAsValue`.
     grit_uses_stamina: bool,
     /// An `FxScriptComponent` names [`LARGE_STATUS_EFFECTS_FX`].
@@ -1978,6 +1983,11 @@ pub fn build_ai_data(
                 .iter()
                 .map(|effect| decoder.intern(effect))
                 .collect(),
+            abilities: slice
+                .abilities
+                .iter()
+                .map(|ability| decoder.intern(ability))
+                .collect(),
             grit_uses_stamina: slice.grit_uses_stamina,
             large_status_effects_fx: slice.large_status_effects_fx,
             triggers: slice
@@ -3188,6 +3198,7 @@ pub(crate) mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|fragment| playing && fragment == stagger,
                 holds_test: &|_| false,
+                hit: nw_ai::data::HitFacts::default(),
                 hit_angle_deg: None,
             })
         };
@@ -3234,6 +3245,7 @@ pub(crate) mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
+                hit: nw_ai::data::HitFacts::default(),
                 hit_angle_deg: Some(angle),
             })
         };

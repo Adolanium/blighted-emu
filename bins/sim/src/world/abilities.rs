@@ -2052,6 +2052,7 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
         }
     }
 

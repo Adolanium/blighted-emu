@@ -178,6 +178,16 @@ pub const DAMAGE_ROW_NAME: u32 = 0xa8dc_00cf;
 /// takes each target inside it once while its entity is active (Inferred from the Gravity Well
 /// slice: `VortexRoot` hits in a detection capsule that the slice turns off at 1.0 s).
 pub const EXPLOSION_CAST: &str = "ExplosionCast";
+/// `{600BD47C-B128-4473-9F63-EB2E30F72C5C}`: a damage volume with a beat (class name Unknown):
+/// it hits what stands in its entity's shape each `m_damageRate`, with the damage row of its
+/// `m_damageData`. Observed: `undead_gravedigger_siphon`, 0.35 s,
+/// `UndeadGravediggerDamageTable` / `Undead_GraveDigger_Siphon`.
+pub const PULSE_VOLUME_TYPE: [u8; UUID_SIZE] = [
+    0x60, 0x0b, 0xd4, 0x7c, 0xb1, 0x28, 0x44, 0x73, 0x9f, 0x63, 0xeb, 0x2e, 0x30, 0xf7, 0x2c, 0x5c,
+];
+/// The fields of [`PULSE_VOLUME_TYPE`]: its damage on others, and the beat in it (Observed names).
+const PULSE_DAMAGE: &str = "m_damageData";
+const PULSE_RATE: &str = "m_damageRate";
 /// How deep the fields of a [`DAMAGE_VOLUME_TYPE`] component lie under it.
 const DAMAGE_VOLUME_DEPTH: usize = 4;
 /// `{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}` `TriggerAreaComponent` (the client's type id
@@ -1149,6 +1159,8 @@ pub struct ScriptEntity {
     pub stays_inactive: bool,
     /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
     pub explosions: Vec<Explosion>,
+    /// Its [`PULSE_VOLUME_TYPE`] component, when that one names a damage row.
+    pub pulse: Option<DamagePulse>,
     /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
     /// empty id.
     pub territory: Option<u16>,
@@ -1185,6 +1197,17 @@ pub struct Explosion {
     /// The radius of its own query shape (`m_shape` `m_radius`), metres; `None`: it hits in its
     /// entity's detection volume (Gravity Well's `VortexRoot`, a capsule of radius 0.5).
     pub radius_m: Option<f32>,
+    /// Its damage table ([`DAMAGE_TABLE_NAME`]).
+    pub table: String,
+    /// Its damage row ([`DAMAGE_ROW_NAME`]).
+    pub row: String,
+}
+
+/// A damage volume with a beat ([`PULSE_VOLUME_TYPE`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DamagePulse {
+    /// The time between two hits on one target (`m_damageRate`), seconds.
+    pub rate_s: f32,
     /// Its damage table ([`DAMAGE_TABLE_NAME`]).
     pub table: String,
     /// Its damage row ([`DAMAGE_ROW_NAME`]).
@@ -2569,6 +2592,27 @@ fn uuid(element: &Element) -> Option<[u8; UUID_SIZE]> {
     <[u8; UUID_SIZE]>::try_from(element.value.as_slice()).ok()
 }
 
+/// The hits of `component`, a [`PULSE_VOLUME_TYPE`] component; `None` when they name no damage
+/// row or have no beat.
+fn damage_pulse(component: &Element) -> Result<Option<DamagePulse>, LevelScriptError> {
+    let Some(damage) = find(
+        component,
+        lowercase_crc32(PULSE_DAMAGE),
+        DAMAGE_VOLUME_DEPTH,
+    ) else {
+        return Ok(None);
+    };
+    let row = text(damage, DAMAGE_ROW_NAME, FIELD_DEPTH)?;
+    let rate_s = find(damage, lowercase_crc32(PULSE_RATE), FIELD_DEPTH)
+        .map(Element::as_f32)
+        .transpose()?
+        .filter(|rate_s| *rate_s > 0.0);
+    let table = text(damage, DAMAGE_TABLE_NAME, FIELD_DEPTH)?;
+    Ok(rate_s
+        .filter(|_| !row.is_empty())
+        .map(|rate_s| DamagePulse { rate_s, table, row }))
+}
+
 /// The layer bindings of timeline component `component` ([`ScriptEntity::timeline_layers`]):
 /// each `LayerEntityAssignments` entry's `layerId` and entity.
 fn timeline_layers(
@@ -2831,6 +2875,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
                 });
             }
+            PULSE_VOLUME_TYPE => read.pulse = damage_pulse(component)?,
             SLAYER_SCRIPT_TYPE | LEVEL_SLAYER_SCRIPT_TYPE => {
                 let name = text(component, names.script_name, FIELD_DEPTH)?;
                 let index = find(component, REPLICA_INDEX_NAME, FIELD_DEPTH)
@@ -3371,6 +3416,45 @@ pub(crate) mod tests {
             ),
             DAMAGE_VOLUME_TYPE,
         )
+    }
+
+    /// The numbers of `undead_gravedigger_siphon`; its damage on itself names no row.
+    #[test]
+    fn a_damage_volume_with_a_beat_reads_its_rate_and_row() {
+        const RATE_S: f32 = 0.35;
+        let damage = |name: &str, table: &str, row: &str| {
+            named(
+                name,
+                vec![
+                    Element::with_value(DAMAGE_TABLE_NAME, table.as_bytes().to_vec()),
+                    Element::with_value(DAMAGE_ROW_NAME, row.as_bytes().to_vec()),
+                    value(PULSE_RATE, &RATE_S.to_be_bytes()),
+                ],
+            )
+        };
+        let own = || damage("m_damageSelfData", "", "");
+        let pulses = |row: &str| {
+            let volume = named(
+                "component",
+                vec![
+                    own(),
+                    damage(PULSE_DAMAGE, "UndeadGravediggerDamageTable", row),
+                ],
+            );
+            let part = entity(1, "Volume", vec![typed(volume, PULSE_VOLUME_TYPE)]);
+            slice_script(&slice(vec![part])).expect("script").entities[0]
+                .pulse
+                .clone()
+        };
+        assert_eq!(
+            pulses("Undead_GraveDigger_Siphon"),
+            Some(DamagePulse {
+                rate_s: RATE_S,
+                table: "UndeadGravediggerDamageTable".to_owned(),
+                row: "Undead_GraveDigger_Siphon".to_owned(),
+            })
+        );
+        assert_eq!(pulses(""), None, "no damage row");
     }
 
     #[test]

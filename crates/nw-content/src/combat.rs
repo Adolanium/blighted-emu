@@ -61,8 +61,9 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
         .flat_map(|table| &table.rows)
         .map(|row| (row.spell_id.to_lowercase(), row))
         .collect();
-    let plain =
-        |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], (None, Vec::new()));
+    let plain = |row: &SpellData| {
+        SpellRow::of_data(row, None, None, [None, None], (None, Vec::new(), None))
+    };
     let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
     tables
         .spell_data
@@ -77,7 +78,7 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
                     inner(row.secondary_spell_id.as_deref()),
                     inner(row.tertiary_spell_id.as_deref()),
                 ],
-                (None, Vec::new()),
+                (None, Vec::new(), None),
             ),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
@@ -2321,16 +2322,22 @@ impl CombatData {
 
     /// This data with the player's ability table `abilities`. A creature's spell of
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
-    /// it; every other one stays as its `SpellData` row makes it.
+    /// it, and each its volume with a beat ([`SpellRow::pulse`]); the rest of it stays as its
+    /// `SpellData` row makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
         let mut mob_spells = self.mob_spells;
         for row in &abilities.spells {
-            if hits_in_own_volume(&row.id)
-                && let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase())
-            {
-                spell.row.blasts.clone_from(&row.blasts);
+            let hits_by_slice = hits_in_own_volume(&row.id);
+            if !hits_by_slice && row.pulse.is_none() {
+                continue;
+            }
+            if let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase()) {
+                if hits_by_slice {
+                    spell.row.blasts.clone_from(&row.blasts);
+                }
+                spell.row.pulse.clone_from(&row.pulse);
             }
         }
         Self {
@@ -3079,7 +3086,7 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new())),
+            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None)),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
             channel_s: None,
@@ -3090,7 +3097,7 @@ mod tests {
     /// the creature's copy.
     #[test]
     fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
-        use crate::player_abilities::SpellBlast;
+        use crate::player_abilities::{PulseVolume, SpellBlast};
         const BLAST: &str = "AI_Explosion";
         let named = |id: &str| {
             let mut spell = mob_bomb();
@@ -3104,6 +3111,12 @@ mod tests {
             damage_row: "Explosion".to_owned(),
             on_impact: false,
         };
+        let pulse = PulseVolume {
+            every_ms: 350,
+            damage_row: "Undead_GraveDigger_Siphon".to_owned(),
+            corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
+            height_m: 3.25,
+        };
         let data = CombatData::build(
             CombatSource {
                 mob_spells: vec![named(BLAST), named(MOB_SPELL)],
@@ -3116,6 +3129,7 @@ mod tests {
             spells: [BLAST, MOB_SPELL]
                 .map(|id| SpellRow {
                     blasts: vec![volume.clone()],
+                    pulse: Some(pulse.clone()),
                     ..named(id).row
                 })
                 .to_vec(),
@@ -3124,6 +3138,8 @@ mod tests {
         let blasts = |id: &str| data.spell_by_id(id).expect("spell").row.blasts.clone();
         assert_eq!(blasts(BLAST), [volume]);
         assert_eq!(blasts(MOB_SPELL), []);
+        let spell = data.spell_by_id(MOB_SPELL).expect("spell");
+        assert_eq!(spell.row.pulse, Some(pulse));
     }
 
     #[test]

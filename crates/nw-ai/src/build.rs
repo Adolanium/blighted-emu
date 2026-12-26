@@ -390,6 +390,7 @@ impl Build {
             nw_tags: Vec::new(),
             triggers: Vec::new(),
             initial_effects: Vec::new(),
+            abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
         });
