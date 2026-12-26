@@ -2420,6 +2420,10 @@
               "proof": "tests"
             },
             {
+              "check": "A weak hit of a mob 10 or more levels above staggers a player below level 70, counted from the level the game shows, and leaves a level 70 player as is (2026-12-26, tests). Retail: 63 of 63 such hits on level 70 players changed nothing; no capture shows one below 70, so that part follows the client's own rule. The same rule decides whether a level 70 player goes to death's door against a level 80 mob (retail: 21 of 21 did).",
+              "proof": "tests"
+            },
+            {
               "check": "Animation clips that start after the clip before (`ExitTime -1`) get their start from that clip's length (tests only, 2026-11-12): the knockdowns are 2,467 ms long, no longer 67 ms; no attack length changed, and the retail tutorial's attacks still match.",
               "proof": "tests"
             },
@@ -3356,7 +3360,7 @@
               "proof": "live"
             },
             {
-              "check": "Death's door from the data (120 s, 1 s delay, off in the PvP modes and to a killer 10 levels above), retail vitals blocks (tests only).",
+              "check": "Death's door from the data (120 s, 1 s delay, off in the PvP modes, and to a killer 10 levels above for a player below level 70), retail vitals blocks (tests only).",
               "proof": "tests"
             },
             {
@@ -4919,7 +4923,7 @@
               "proof": "tests"
             },
             {
-              "check": "Kill experience as retail: the level gap is to the level the client shows, the raw experience is 32-bit, the character gets the raw rounded down (at least 1 point, so a critter gives 2), times the multiplier and the territory experience share, rounded down once (a fit to 2,213 retail kills).",
+              "check": "Kill experience as retail: the level gap is to the level the client shows (a level 70 player has no gap and gets the whole for a far lower mob, as 386 retail kills show), the raw experience is 32-bit, the character gets the raw rounded down (at least 1 point, so a critter gives 2), times the multiplier and the territory experience share, rounded down once (a fit to 2,213 retail kills).",
               "proof": "tests"
             },
             {
@@ -8063,6 +8067,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "lastCommit": "8d42783b"
 }

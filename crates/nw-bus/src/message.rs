@@ -2136,12 +2136,11 @@ pub struct Hit {
     /// A mob's hit that no block stops (its row is `Unblockable` or not `CanBeBlocked`).
     #[serde(default)]
     pub unblockable: bool,
-    /// A mob's hit on a player: its row's power level after the level disparity (the player's
-    /// sim plays the hit reaction); 0 for a player's hit.
+    /// A mob's hit on a player: its row's power level (the player's sim takes the level gap and
+    /// plays the hit reaction); 0 for a player's hit.
     #[serde(default)]
     pub power_level: u32,
-    /// A mob's hit on a player: its stun in frames of 1/30 s, after the level disparity; 0 for
-    /// a player's hit.
+    /// A mob's hit on a player: its row's stun in frames of 1/30 s; 0 for a player's hit.
     #[serde(default)]
     pub hit_stun: u32,
     /// The hit's stagger, in thousandths ([`Hit::block_stamina_milli`]'s unit): a mob's hit on a

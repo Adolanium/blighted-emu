@@ -92,7 +92,8 @@ impl DeathsDoorRules {
     }
 
     /// Whether a player killed in game mode `mode` (`None`: the open world) by a killer of level
-    /// gap `gap` (killer level less the player's; `None` when Unknown) goes down first.
+    /// gap `gap` ([`crate::progression::Progression::level_gap`]; `None`: no row for the player, or
+    /// a killer whose level is not known) goes down first.
     pub fn takes(&self, mode: Option<&str>, gap: Option<i64>) -> bool {
         self.time_ms > 0
             && mode.is_none_or(|mode| !self.disabled_modes.contains(&mode.to_lowercase()))

@@ -696,6 +696,17 @@ impl Progression {
         self.level_of(experience).saturating_add(SHOWN_LEVEL_OFFSET)
     }
 
+    /// how many levels an attacker of level `attacker` stands above a player of `experience`
+    /// (below 0: under), the key of the player's `LevelDisparityData` row. it takes the shown
+    /// level, and a shown level above [`Self::max_level`] (retail: 70 over 69) has no row at all.
+    /// Observed, client build 25810808: `FUN_14683ebe0` and `FUN_146891750` ask with level + 1 and
+    /// the limit, `FUN_14443c720` gives nothing over it; retail 21 of 21 level 70 players killed by
+    /// level 80 mobs went to death's door
+    pub fn level_gap(&self, experience: u32, attacker: u32) -> Option<i64> {
+        let own = self.shown_level_of(experience);
+        (own <= self.max_level()).then(|| i64::from(attacker) - i64::from(own))
+    }
+
     /// The total experience at which `level` (zero-based) starts; `None` above the top level.
     pub fn experience_for_level(&self, level: u32) -> Option<u32> {
         self.level_starts.get(usize::try_from(level).ok()?).copied()
@@ -981,6 +992,34 @@ pub(crate) mod tests {
             numbered(&RANK_CAPS),
             [(GREATSWORD, TOP_RANK)],
         )
+    }
+
+    /// retail's table: zero-based levels 0 to 69, shown as 1 to 70
+    #[test]
+    fn the_level_gap_takes_the_shown_level_and_ends_at_the_last_one() {
+        const LAST_LEVEL: u32 = 69;
+        const EXPERIENCE_PER_LEVEL: u32 = 100;
+        let progression = Progression::build(
+            (0..=LAST_LEVEL)
+                .map(|level| (i64::from(level), i64::from(level * EXPERIENCE_PER_LEVEL))),
+            [],
+            std::iter::empty::<(&str, i64)>(),
+        );
+        for (shown, attacker, gap) in [
+            (55, 65, Some(10)),
+            (55, 50, Some(-5)),
+            (69, 80, Some(11)),
+            (69, 79, Some(10)),
+            (70, 80, None),
+            (70, 60, None),
+        ] {
+            let experience = (shown - 1) * EXPERIENCE_PER_LEVEL;
+            assert_eq!(
+                progression.level_gap(experience, attacker),
+                gap,
+                "level {shown} against {attacker}"
+            );
+        }
     }
 
     #[test]
