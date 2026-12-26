@@ -67,7 +67,7 @@ const EVALUATION_S: f32 = 1.0;
 /// fights). No selector has this many children.
 const SKIPPED_CHILD: u16 = u16::MAX;
 
-/// The slot of the root node.
+/// The slot above the roots of a mob's trees.
 const ROOT_SLOT: Slot = 0x9E37_79B9_7F4A_7C15;
 /// Children a `Parallel` can track (the trees have 2).
 const MAX_PARALLEL_CHILDREN: u32 = u64::BITS;
@@ -497,11 +497,58 @@ struct Choice {
     child: u16,
 }
 
+/// One tree of a mob that runs, with its own plan.
+#[derive(Debug, Clone)]
+struct TreeRun {
+    root: NodeId,
+    /// The slot of `root`: each tree of a mob has its own.
+    slot: Slot,
+    plan: Vec<(Slot, u16)>,
+    active: Vec<Active>,
+    motion: Option<(Slot, MotionOutcome)>,
+    /// The auto-evaluated facts of the last plan ([`Ctx::watch`]).
+    watched: Vec<Option<Value>>,
+    /// The plan made now reads the entry conditions of running nodes too: a watched fact changed.
+    anew: bool,
+    /// The last ring of the evaluation clock ([`Ctx::clock_rings`]).
+    evaluated_ms: Option<u64>,
+    /// The last plan made found nothing to do: the next one waits for the clock or a fact.
+    planless: bool,
+}
+
+impl TreeRun {
+    fn new(index: usize, root: NodeId) -> Self {
+        Self {
+            root,
+            slot: slot_of(ROOT_SLOT, index),
+            plan: Vec::new(),
+            active: Vec::new(),
+            motion: None,
+            watched: Vec::new(),
+            anew: false,
+            evaluated_ms: None,
+            planless: false,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.plan.capacity() * size_of::<(Slot, u16)>()
+            + self.active.capacity() * size_of::<Active>()
+            + self.watched.capacity() * size_of::<Option<Value>>()
+    }
+}
+
 /// One mob's AI state.
 #[derive(Debug, Clone)]
 pub struct Brain {
     archetype: u32,
-    root: Option<NodeId>,
+    /// Every tree of the slice that Server.pak has, in the slice's order. They run side by side
+    /// and share the mob's facts, tags and cooldowns. Observed in the client:
+    /// `BehaviorTreeComponent` keeps one instance for each entry of `m_behaviorTreeAssets`
+    /// (`FUN_14260ea90`) and gives all of them one context (`FUN_1426040a0`).
+    trees: Vec<TreeRun>,
+    /// The tree that plans and runs now (index in `trees`).
+    running: usize,
     rng: Rng48,
     facts: Vec<(KeyId, Value)>,
     tags: Vec<NameId>,
@@ -511,21 +558,10 @@ pub struct Brain {
     /// CountLimiter runs and EncounterEvent sends.
     counts: Vec<(Slot, u32)>,
     choices: Vec<Choice>,
-    plan: Vec<(Slot, u16)>,
-    active: Vec<Active>,
     delayed_tags: Vec<DelayedTag>,
     entered_tags: Vec<EnteredTag>,
-    motion: Option<(Slot, MotionOutcome)>,
     /// Cooldown times that replace the tree's (seconds): an override of the mob's spawn.
     cooldown_times: Vec<(NameId, f64, f64)>,
-    /// The auto-evaluated facts of the last plan ([`Ctx::watch`]).
-    watched: Vec<Option<Value>>,
-    /// The plan made now reads the entry conditions of running nodes too: a watched fact changed.
-    anew: bool,
-    /// The last ring of the evaluation clock ([`Ctx::clock_rings`]).
-    evaluated_ms: Option<u64>,
-    /// The last plan made found nothing to do: the next one waits for the clock or a fact.
-    planless: bool,
 }
 
 /// A mob that cannot get a brain.
@@ -537,8 +573,8 @@ pub enum BrainError {
 }
 
 impl Brain {
-    /// The brain of a mob of archetype `archetype`, with random numbers from `seed`. Its tree is
-    /// the archetype's first tree that Server.pak has; `None` leaves the mob without a plan.
+    /// The brain of a mob of archetype `archetype`, with random numbers from `seed`. It runs
+    /// every tree of the archetype that Server.pak has; without one the mob has no plan.
     ///
     /// # Errors
     ///
@@ -549,15 +585,17 @@ impl Brain {
             .archetypes
             .get(archetype as usize)
             .ok_or(BrainError::NoArchetype(archetype))?;
-        let root = arch
+        let trees = arch
             .trees
             .iter()
-            .find_map(|tree| tree.tree)
-            .and_then(|tree| data.trees.get(tree as usize))
-            .and_then(|tree| tree.root);
+            .filter_map(|tree| data.trees.get(tree.tree? as usize)?.root)
+            .enumerate()
+            .map(|(index, root)| TreeRun::new(index, root))
+            .collect();
         Ok(Self {
             archetype,
-            root,
+            trees,
+            running: 0,
             rng: Rng48::new(seed),
             facts: Vec::new(),
             tags: arch.default_tags.clone(),
@@ -565,16 +603,9 @@ impl Brain {
             limiters: Vec::new(),
             counts: Vec::new(),
             choices: Vec::new(),
-            plan: Vec::new(),
-            active: Vec::new(),
             delayed_tags: Vec::new(),
             entered_tags: Vec::new(),
-            motion: None,
             cooldown_times: Vec::new(),
-            watched: Vec::new(),
-            anew: false,
-            evaluated_ms: None,
-            planless: false,
         })
     }
 
@@ -611,7 +642,8 @@ impl Brain {
 
     /// The leaves executing now.
     pub fn running_leaves<'a>(&'a self, data: &'a AiData) -> impl Iterator<Item = NodeId> + 'a {
-        self.active.iter().map(|active| active.node).filter(|node| {
+        let active = self.trees.iter().flat_map(|tree| &tree.active);
+        active.map(|active| active.node).filter(|node| {
             let kind = &data.node(*node).kind;
             kind.children().is_none()
                 && !kind.is_decorator()
@@ -689,7 +721,7 @@ impl Brain {
             out,
         };
         if enter {
-            ctx.cancel_all();
+            ctx.cancel_every_tree();
         }
         let tags = ctx.brain.tags.clone();
         let has_tag = |tag: NameId| tags.contains(&tag);
@@ -736,7 +768,10 @@ impl Brain {
     /// `Waypoint_Duration`; Inferred from the Patrol sub-tree, whose `POI_Waypoint_Loop` task
     /// loops and must end for the patrol to go on).
     pub fn report_motion(&mut self, slot: Slot, outcome: MotionOutcome) {
-        self.motion = Some((slot, outcome));
+        let holds = |tree: &&mut TreeRun| tree.active.iter().any(|active| active.slot == slot);
+        if let Some(tree) = self.trees.iter_mut().find(holds) {
+            tree.motion = Some((slot, outcome));
+        }
     }
 
     /// Cancels the executing plan (the sim interrupted the mob, for example a hit reaction); the
@@ -753,8 +788,10 @@ impl Brain {
             brain: self,
             out,
         };
-        ctx.cancel_all();
-        ctx.brain.planless = false;
+        ctx.cancel_every_tree();
+        for tree in &mut ctx.brain.trees {
+            tree.planless = false;
+        }
     }
 
     /// The value of a node parameter for this mob (the sim reads the fields of the nodes in
@@ -773,12 +810,11 @@ impl Brain {
             + self.limiters.capacity() * size_of::<(Slot, u64)>()
             + self.counts.capacity() * size_of::<(Slot, u32)>()
             + self.choices.capacity() * size_of::<Choice>()
-            + self.plan.capacity() * size_of::<(Slot, u16)>()
-            + self.active.capacity() * size_of::<Active>()
             + self.delayed_tags.capacity() * size_of::<DelayedTag>()
             + self.entered_tags.capacity() * size_of::<EnteredTag>()
             + self.cooldown_times.capacity() * size_of::<(NameId, f64, f64)>()
-            + self.watched.capacity() * size_of::<Option<Value>>()
+            + self.trees.capacity() * size_of::<TreeRun>()
+            + self.trees.iter().map(TreeRun::heap_bytes).sum::<usize>()
     }
 
     /// One AI tick: plan, then execute; commands go to `out`. `true` when a plan that sent a
@@ -792,9 +828,6 @@ impl Brain {
         let Some(arch) = runtime.data().archetypes.get(self.archetype as usize) else {
             return false;
         };
-        let Some(root) = self.root else {
-            return false;
-        };
         let now = world.now_ms();
         let mut ctx = Ctx {
             rt: runtime,
@@ -805,45 +838,12 @@ impl Brain {
             out,
         };
         ctx.apply_delayed_tags();
-        let rings = ctx.clock_rings();
-        for _ in 0..MAX_PLANS_PER_TICK {
-            // A plan that cannot be cut is not planned against: no draw, no remembered choice
-            // (Inferred; otherwise a UtilitySelector would fix its weighted pick while, for
-            // example, the boar's Turn still runs).
-            let idle = ctx.brain.active.is_empty();
-            if idle || ctx.interruptable() {
-                ctx.watch();
-                let finished = idle && !ctx.brain.planless;
-                if finished || rings || ctx.brain.anew {
-                    let mut fresh = Vec::new();
-                    let planned = ctx.plan(ROOT_SLOT, root, &mut fresh).is_some();
-                    ctx.brain.planless = idle && !planned;
-                    if idle {
-                        ctx.brain.plan = fresh;
-                    } else if planned && fresh != ctx.brain.plan {
-                        if ctx.executing_differs(&fresh) {
-                            ctx.cancel_all();
-                        }
-                        ctx.brain.plan = fresh;
-                    }
-                }
-                if ctx.brain.planless {
-                    return false;
-                }
-            }
-            let sent = ctx.out.len();
-            if ctx.exec(ROOT_SLOT, root, None) == Status::Running {
-                return false;
-            }
-            ctx.brain.plan.clear();
-            if ctx.out[sent..]
-                .iter()
-                .any(|command| matches!(command, Command::Action { .. }))
-            {
-                return true;
-            }
+        let mut again = false;
+        for index in 0..ctx.brain.trees.len() {
+            ctx.brain.running = index;
+            again |= ctx.tick_tree();
         }
-        false
+        again
     }
 }
 
@@ -915,6 +915,59 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         self.rt.data()
     }
 
+    /// The tree that plans and runs now.
+    fn tree(&self) -> &TreeRun {
+        &self.brain.trees[self.brain.running]
+    }
+
+    fn tree_mut(&mut self) -> &mut TreeRun {
+        &mut self.brain.trees[self.brain.running]
+    }
+
+    /// One tick of the tree that runs now; `true` as [`Brain::tick`] says.
+    fn tick_tree(&mut self) -> bool {
+        let (slot, root) = (self.tree().slot, self.tree().root);
+        let rings = self.clock_rings();
+        for _ in 0..MAX_PLANS_PER_TICK {
+            // A plan that cannot be cut is not planned against: no draw, no remembered choice
+            // (Inferred; otherwise a UtilitySelector would fix its weighted pick while, for
+            // example, the boar's Turn still runs).
+            let idle = self.tree().active.is_empty();
+            if idle || self.interruptable() {
+                self.watch();
+                let finished = idle && !self.tree().planless;
+                if finished || rings || self.tree().anew {
+                    let mut fresh = Vec::new();
+                    let planned = self.plan(slot, root, &mut fresh).is_some();
+                    self.tree_mut().planless = idle && !planned;
+                    if idle {
+                        self.tree_mut().plan = fresh;
+                    } else if planned && fresh != self.tree().plan {
+                        if self.executing_differs(&fresh) {
+                            self.cancel_plan();
+                        }
+                        self.tree_mut().plan = fresh;
+                    }
+                }
+                if self.tree().planless {
+                    return false;
+                }
+            }
+            let sent = self.out.len();
+            if self.exec(slot, root, None) == Status::Running {
+                return false;
+            }
+            self.tree_mut().plan.clear();
+            if self.out[sent..]
+                .iter()
+                .any(|command| matches!(command, Command::Action { .. }))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether a running plan is made again now: once in each `m_autoEvaluationFrequency`. The
     /// clock runs free: no move, hit or new target starts it again, and the next second counts from
     /// the tick it rang in.
@@ -927,7 +980,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// The first ring falls anywhere in the first period, as each retail mob has its own phase.
     fn clock_rings(&mut self) -> bool {
         let every = f64::from(self.arch.auto_evaluation_s.unwrap_or(EVALUATION_S));
-        let last = match self.brain.evaluated_ms {
+        let last = match self.tree().evaluated_ms {
             Some(last) => last,
             None => {
                 let mut phase = self.brain.rng;
@@ -935,7 +988,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             }
         };
         let rings = self.now.saturating_sub(last) >= ms_of(every);
-        self.brain.evaluated_ms = Some(if rings { self.now } else { last });
+        self.tree_mut().evaluated_ms = Some(if rings { self.now } else { last });
         rings
     }
 
@@ -951,8 +1004,9 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         let facts = std::iter::once(self.world.engine_value(EngineKey::HasTarget))
             .chain(self.arch.auto_evaluate.iter().map(|key| board.value(*key)));
         let watched: Vec<Option<Value>> = facts.collect();
-        self.brain.anew = watched != self.brain.watched;
-        self.brain.watched = watched;
+        let tree = self.tree_mut();
+        tree.anew = watched != tree.watched;
+        tree.watched = watched;
     }
 
     fn holds(&self, group: &ConditionGroup) -> bool {
@@ -1358,9 +1412,9 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 )
             });
         let has = |child: u16| candidates.iter().any(|(index, _, _)| *index == child);
-        let executing = self.brain.active.iter().any(|active| active.slot == slot);
+        let executing = self.tree().active.iter().any(|active| active.slot == slot);
         let current = self
-            .brain
+            .tree()
             .plan
             .iter()
             .find(|(known, _)| *known == slot)
@@ -1483,7 +1537,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         // the client's plan check of all three condition nodes (`FUN_14264df10`) reads the entry
         // group (0x1c0) only when the node is not in the executing plan, else 0x1e8. a plan
         // from zero has no executing plan ([`Self::watch`])
-        if is_condition(kind) && !self.brain.anew && self.state(slot).is_some() {
+        if is_condition(kind) && !self.tree().anew && self.state(slot).is_some() {
             return self.continues(kind);
         }
         match kind {
@@ -1632,7 +1686,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     // ---- execution ----
 
     fn state(&self, slot: Slot) -> Option<State> {
-        self.brain
+        self.tree()
             .active
             .iter()
             .find(|active| active.slot == slot)
@@ -1641,23 +1695,23 @@ impl<'a, W: World> Ctx<'a, '_, W> {
 
     fn set_state(&mut self, slot: Slot, node: NodeId, state: State) {
         match self
-            .brain
+            .tree_mut()
             .active
             .iter_mut()
             .find(|active| active.slot == slot)
         {
             Some(active) => active.state = state,
-            None => self.brain.active.push(Active { slot, node, state }),
+            None => self.tree_mut().active.push(Active { slot, node, state }),
         }
     }
 
     fn remove(&mut self, slot: Slot) {
-        self.brain.active.retain(|active| active.slot != slot);
+        self.tree_mut().active.retain(|active| active.slot != slot);
     }
 
     fn interruptable(&self) -> bool {
         let data = self.rt.data();
-        self.brain
+        self.tree()
             .active
             .iter()
             .all(|active| data.node(active.node).interruptable)
@@ -1670,7 +1724,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// tick to tick.
     fn executing_differs(&self, fresh: &[(Slot, u16)]) -> bool {
         let data = self.rt.data();
-        self.brain.active.iter().any(|active| {
+        self.tree().active.iter().any(|active| {
             let State::Index(index) = active.state else {
                 return false;
             };
@@ -1684,7 +1738,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     fn planned_choice(&self, slot: Slot) -> Option<u16> {
-        self.brain
+        self.tree()
             .plan
             .iter()
             .find(|(known, _)| *known == slot)
@@ -1895,10 +1949,10 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 if self.plan(slot_of(slot, 0), child, &mut fresh).is_none() {
                     return self.leave(slot, id, Status::Failure, false);
                 }
-                self.brain
+                self.tree_mut()
                     .plan
                     .retain(|(known, _)| !fresh.iter().any(|(slot, _)| slot == known));
-                self.brain.plan.extend(fresh);
+                self.tree_mut().plan.extend(fresh);
                 status = Status::Running;
             }
         }
@@ -2033,7 +2087,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// fragment of a known length): an attack.
     fn plays_to_its_end(&self) -> bool {
         let data = self.rt.data();
-        self.brain.active.iter().any(|active| {
+        self.tree().active.iter().any(|active| {
             !data.node(active.node).interruptable
                 && matches!(active.state, State::Leaf { done_at, .. } if done_at.get().is_some())
         })
@@ -2440,12 +2494,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     NodeKind::Navigation(_) | NodeKind::Strafe(_) | NodeKind::Cage(_)
                 );
                 let reported = self
-                    .brain
+                    .tree()
                     .motion
                     .filter(|(known, _)| reportable && *known == slot)
                     .map(|(_, outcome)| outcome);
                 if let Some(outcome) = reported {
-                    self.brain.motion = None;
+                    self.tree_mut().motion = None;
                     match outcome {
                         MotionOutcome::Arrived => Status::Success,
                         MotionOutcome::Failed => Status::Failure,
@@ -2544,14 +2598,22 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         }
     }
 
-    /// Cancels the whole executing plan.
-    fn cancel_all(&mut self) {
-        if let Some(root) = self.brain.root {
-            self.cancel_tree(ROOT_SLOT, root);
+    /// Cancels the whole executing plan of the tree that runs now.
+    fn cancel_plan(&mut self) {
+        let (slot, root) = (self.tree().slot, self.tree().root);
+        self.cancel_tree(slot, root);
+        let tree = self.tree_mut();
+        tree.active.clear();
+        tree.plan.clear();
+        tree.motion = None;
+    }
+
+    /// Cancels the executing plan of each tree.
+    fn cancel_every_tree(&mut self) {
+        for index in 0..self.brain.trees.len() {
+            self.brain.running = index;
+            self.cancel_plan();
         }
-        self.brain.active.clear();
-        self.brain.plan.clear();
-        self.brain.motion = None;
     }
 }
 
@@ -3404,6 +3466,69 @@ mod tests {
         assert_eq!(run(&data, &mut brain, &mut world, before), ["Wait"]);
         let end = ms_of(TIMER_S.into()) + 2 * TICK_MS;
         assert_eq!(run(&data, &mut brain, &mut world, end), ["After"]);
+    }
+
+    /// Two trees of one mob, each with its own idle, and the leaves that run.
+    #[test]
+    fn a_mob_runs_every_tree_of_its_slice() {
+        let mut build = Build::default();
+        let first = build.idle("Combat_Idle");
+        let second = build.idle("Idle");
+        let data = build.finish_trees(&[first, second]);
+        let runtime = Runtime::new(data.clone());
+        let world = TestWorld::default();
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        assert_eq!(played(&out, &data), ["Combat_Idle", "Idle"]);
+        assert_eq!(mob.running_leaves(&data).count(), 2);
+    }
+
+    /// The move of the second tree ends by its own report, and the first tree goes on.
+    #[test]
+    fn a_move_report_goes_to_the_tree_that_plays_the_move() {
+        let mut build = Build::default();
+        let first = build.idle("Combat_Idle");
+        let strafe = build.strafe("Strafe");
+        let after = build.idle("After");
+        let second = build.sequence(&[strafe, after]);
+        let data = build.finish_trees(&[first, second]);
+        let runtime = Runtime::new(data.clone());
+        let mut world = TestWorld::default();
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        let slot = out
+            .iter()
+            .find_map(|command| match command {
+                Command::Strafe { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .expect("the second tree strafes");
+        mob.report_motion(slot, MotionOutcome::Arrived);
+        world.now += TICK_MS;
+        out.clear();
+        mob.tick(&runtime, &world, &mut out);
+        assert_eq!(played(&out, &data), ["After"]);
+    }
+
+    /// A hit cuts the plans of all trees of the mob.
+    #[test]
+    fn an_interrupt_ends_the_plan_of_every_tree() {
+        let mut build = Build::default();
+        let first = build.idle("Combat_Idle");
+        let second = build.idle("Idle");
+        let data = build.finish_trees(&[first, second]);
+        let runtime = Runtime::new(data.clone());
+        let world = TestWorld::default();
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        out.clear();
+        mob.interrupt(&runtime, &world, &mut out);
+        let ended = |command: &&Command| matches!(command, Command::EndTask { .. });
+        assert_eq!(out.iter().filter(ended).count(), 2);
+        assert_eq!(mob.running_leaves(&data).count(), 0);
     }
 
     /// An attack that cannot be cut plays to its end when the continuation of its gate fails;

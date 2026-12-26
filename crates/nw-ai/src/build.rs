@@ -430,14 +430,26 @@ impl Build {
 
     /// The data with one tree of `root`, one grid of every action built and one archetype of
     /// that tree and grid.
-    pub fn finish(mut self, root: NodeId) -> AiData {
+    pub fn finish(self, root: NodeId) -> AiData {
+        self.finish_trees(&[root])
+    }
+
+    /// As [`Self::finish`], with one tree of each of `roots`.
+    pub fn finish_trees(mut self, roots: &[NodeId]) -> AiData {
         self.tasks.sort_unstable();
         let path = self.name("tree");
-        self.data.trees.push(TreeAsset {
+        let expanded_nodes = self.data.nodes.len() as u32;
+        self.data.trees.extend(roots.iter().map(|root| TreeAsset {
             path,
-            root: Some(root),
-            expanded_nodes: self.data.nodes.len() as u32,
-        });
+            root: Some(*root),
+            expanded_nodes,
+        }));
+        let trees = (0..roots.len() as u32)
+            .map(|tree| TreeRef {
+                path,
+                tree: Some(tree),
+            })
+            .collect();
         let slice = self.name("slice");
         self.data.grids.push(Grid {
             path,
@@ -448,10 +460,7 @@ impl Build {
         });
         self.data.archetypes.push(Archetype {
             slice,
-            trees: vec![TreeRef {
-                path,
-                tree: Some(0),
-            }],
+            trees,
             config: Vec::new(),
             auto_evaluate: Vec::new(),
             auto_evaluation_s: None,
