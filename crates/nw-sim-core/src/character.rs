@@ -2065,6 +2065,9 @@ impl Character {
             }
         }
         let distance = start.horizontal_distance(next);
+        if rides {
+            self.script_fall_mps = 0.0;
+        }
         if let Some(step) = height_step {
             self.script_height(&mut next, (step, intent.jump), dt_s, ground, swim);
         } else if let Some(height_m) = (!halts && !self.swimming)
@@ -2393,17 +2396,14 @@ impl Character {
         let lift_m = if leaves_rim { 0.0 } else { step.lift_m };
         next.z += rise_m + lift_m - self.script_fall_mps * dt_s;
         let slid = slide_over_floors(ground, (start, *next), shape, takes_low_steps, dt_s);
+        // on an edge with no floor near its middle the fall goes on (`FUN_142a29f70`), else the
+        // next record ends it
         let landed = if let Some(FloorSlide { at, goes_up }) = slid {
-            // on an edge with no floor near its middle the fall goes on (`FUN_142a29f70`), else
-            // the next record ends it. the terrain has no contacts
+            // the terrain has no contacts
             *next = over_terrain(ground, at);
             (!goes_up && self.lands(next, ground)) || step.gravity > 0.0
         } else {
-            let landed = (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground);
-            if landed {
-                self.script_fall_mps = 0.0;
-            }
-            landed
+            (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground)
         };
         let stands = landed
             || ((leaves_rim || keeps_height)
@@ -2456,8 +2456,9 @@ impl Character {
     }
 
     /// whether the floor under a scripted body's middle is near enough to hold it: the client's
-    /// ray down is at most [`SCRIPT_HOLD_M`] (`FUN_142a29f70`, `FUN_141714b40`). Water holds a
-    /// swimmer
+    /// ray down is at most [`SCRIPT_HOLD_M`]. in `FUN_142a29f70` a supported player (slot `0x1c8`,
+    /// `FUN_144841c40`) whose feet are higher over the ground (`+0x5f8`, `FUN_141714b40`) keeps its
+    /// fall speed. Water holds a swimmer
     fn script_floor_holds(&self, ground: &(impl Ground + ?Sized)) -> bool {
         let Position { x, y, z } = self.position;
         self.swimming
@@ -2956,6 +2957,65 @@ mod tests {
                 character
             })
             .collect()
+    }
+
+    /// runs a scripted body that falls at `fall_mps` over `places` of the client's own trace of
+    /// 2026-12-26, from each place with its asked move on the ground plane to the next. its fall goes
+    /// on from record to record. each step must end within `close_m` of the client's
+    #[cfg(feature = "local-data")]
+    fn follow_the_client(
+        places: &[[f32; 3]],
+        asks_m: &[[f32; 2]],
+        (held, gravity, fall_mps): (CharacterInput, f32, f32),
+        close_m: f32,
+    ) {
+        let (ground, sea) = open_world();
+        let place = |[x, y, z]: [f32; 3]| Position { x, y, z };
+        let mut character = Character::new(place(places[0]));
+        character.set_fall(fall_mps);
+        for (record, (pair, move_m)) in places.windows(2).zip(asks_m).enumerate() {
+            character.go_on_at(place(pair[0]));
+            let step = ScriptedStep {
+                move_m: *move_m,
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity,
+            };
+            character.step_scripted(held, step, &ground, sea);
+            let (at, client) = (character.position(), place(pair[1]));
+            let off_m = at.horizontal_distance(client).hypot(at.z - client.z);
+            assert!(
+                off_m < close_m,
+                "step {record}: {at:?}, the client {client:?}"
+            );
+        }
+    }
+
+    /// the client's fall goes on while it slides off a rim over 0.4 m high (records 60072 to 60077).
+    /// ours stood still on the rim in each record and began the fall anew
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_fall_goes_on_over_a_high_rim() {
+        const FALL_MPS: f32 = 2.277;
+        const CLOSE_M: f32 = 0.02;
+        const PLACES: [[f32; 3]; 7] = [
+            [12988.999, 6811.771, 131.505],
+            [12989.026, 6811.778, 131.491],
+            [12989.054, 6811.785, 131.461],
+            [12989.095, 6811.796, 131.429],
+            [12989.149, 6811.81, 131.375],
+            [12989.198, 6811.819, 131.283],
+            [12989.244, 6811.826, 131.17],
+        ];
+        const ASKS_M: [[f32; 2]; 6] = [
+            [0.0048, -0.0748],
+            [0.0048, -0.0748],
+            [0.003, -0.0471],
+            [0.0012, -0.0194],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ];
+        follow_the_client(&PLACES, &ASKS_M, (input(0, 0), 1.0, FALL_MPS), CLOSE_M);
     }
 
     /// a climb goes through a wall and up with no floor under it, by its step alone
