@@ -27,7 +27,7 @@ pub fn start(threads: usize) -> Result<(), rayon::ThreadPoolBuildError> {
 
 /// The results of `work` on `items` cut into `parts` runs of neighbouring items, in the items'
 /// order. One part (or no item) runs on the calling thread; more parts run on the pool while the
-/// caller waits, timed as `site`, in the scope of the caller's world.
+/// caller waits, timed as `site`, in the scope of the caller's world and its log span.
 pub fn map_parts<T: Send, R: Send>(
     items: &mut [T],
     parts: usize,
@@ -39,9 +39,10 @@ pub fn map_parts<T: Send, R: Send>(
     }
     let waiting = Instant::now();
     let scope = WorldScope::here();
+    let span = tracing::Span::current();
     let results = items
         .par_chunks_mut(items.len().div_ceil(parts))
-        .map(|part| within(scope.as_ref(), || work(part)))
+        .map(|part| span.in_scope(|| within(scope.as_ref(), || work(part))))
         .collect();
     join_wait(site, waiting);
     results

@@ -136,8 +136,8 @@ const HANDOFF_BURST: usize = 16;
 /// minutes behind each other, and a player's leave behind its old inputs. The batches go to the
 /// clients' own queues, which the loop works off for [`INPUT_SHARE`] a round.
 const INPUT_BURST: usize = 64;
-/// How long the loop works on inputs before a due tick gets its turn: a record takes 5 to 23 ms
-/// (live 2026-12-23), so one more record still leaves room in a 33 ms tick.
+/// How long the loop works on inputs before a due tick gets its turn: one more batch
+/// ([`SimWorld::client_inputs`]) still leaves room in a 33 ms tick.
 const INPUT_SHARE: Duration = Duration::from_millis(10);
 /// Output batches that may wait for NATS (one per gateway per tick); more are dropped and
 /// counted, so a NATS outage never sends minutes of old bundles.
@@ -1150,55 +1150,95 @@ impl Loop {
         });
     }
 
-    /// Works off the waiting inputs, the clients in turn, for [`INPUT_SHARE`].
+    /// Works off the waiting inputs, the clients in turn, for [`INPUT_SHARE`]. The input messages
+    /// run in batches ([`SimWorld::client_inputs`]).
     fn run_inputs(&mut self) {
         let started = Instant::now();
-        while started.elapsed() < INPUT_SHARE {
-            let Some((connection, waiting)) = self.waiting_inputs.next_turn() else {
-                return;
-            };
-            match waiting {
-                WaitingInput::Whole(input) => {
-                    let older = self.older_inputs(&connection, &input);
-                    if older.is_empty() {
-                        self.input(input);
-                    } else {
-                        let parts = older
-                            .into_iter()
-                            .map(WaitingInput::Records)
-                            .chain([WaitingInput::Cut(input)])
-                            .collect();
-                        self.waiting_inputs.put_first(&connection, parts);
-                    }
-                }
-                WaitingInput::Cut(input) => self.input(input),
-                WaitingInput::Records(records) => {
-                    let now_ms = self.now_ms();
-                    run_client_input(&mut self.world, &connection, &records, now_ms);
-                }
-            }
+        while started.elapsed() < INPUT_SHARE && !self.waiting_inputs.is_empty() {
+            let batch = self.next_batch(started);
+            let inputs: Vec<_> = batch
+                .iter()
+                .map(|(client, input)| (client, input))
+                .collect();
+            let now_ms = self.now_ms();
+            run_client_inputs(&mut self.world, &inputs, now_ms);
         }
     }
 
-    /// The parts of `input` that run before it ([`SimWorld::older_inputs`]). A handed-off
-    /// client's input goes on to its new sim whole.
-    fn older_inputs(
+    /// The input messages of the next clients in turn, at most one of each. Every other message
+    /// whose turn comes runs at once, up to [`INPUT_SHARE`] after `started`.
+    fn next_batch(&mut self, started: Instant) -> Vec<(ConnectionRef, ClientInputMsg)> {
+        let most = self.world.inputs_at_once();
+        let mut batch: Vec<(ConnectionRef, ClientInputMsg)> = Vec::new();
+        while batch.len() < most && started.elapsed() < INPUT_SHARE {
+            // A client with an input in the batch takes its next turn after it.
+            let twice = self
+                .waiting_inputs
+                .next_client()
+                .is_some_and(|client| batch.iter().any(|(known, _)| known == client));
+            if twice {
+                break;
+            }
+            let Some((connection, waiting)) = self.waiting_inputs.next_turn() else {
+                break;
+            };
+            let (input, whole) = match waiting {
+                WaitingInput::Records(records) => {
+                    batch.push((connection, records));
+                    continue;
+                }
+                WaitingInput::Cut(input) => (input, false),
+                WaitingInput::Whole(input) => (input, true),
+            };
+            let Some((message, bytes)) = self.input_message(&connection, &input) else {
+                self.input(input);
+                continue;
+            };
+            let older = if whole {
+                self.world.older_inputs(&connection, &message)
+            } else {
+                Vec::new()
+            };
+            if older.is_empty() {
+                self.world.note_received(&connection, bytes);
+                self.world.input_here(&connection);
+                world_scope::counts(|counts| {
+                    counts
+                        .wire
+                        .count(Way::Handled, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
+                });
+                batch.push((connection, message));
+            } else {
+                let parts = older
+                    .into_iter()
+                    .map(WaitingInput::Records)
+                    .chain([WaitingInput::Cut(input)])
+                    .collect();
+                self.waiting_inputs.put_first(&connection, parts);
+            }
+        }
+        batch
+    }
+
+    /// The input message (1589) that `input` holds, with the length of its envelope; `None` for
+    /// everything else, for bytes that do not read and for a handed-off client, whose input goes
+    /// on to its new sim whole.
+    fn input_message(
         &mut self,
         connection: &ConnectionRef,
         input: &SimInput,
-    ) -> Vec<ClientInputMsg> {
+    ) -> Option<(ClientInputMsg, usize)> {
         let SimInput::ClientMessage { envelope, .. } = input else {
-            return Vec::new();
+            return None;
         };
         if self.forwards.target(connection, self.now_ms()).is_some() {
-            return Vec::new();
+            return None;
         }
-        Envelope::decode(envelope)
+        let message = Envelope::decode(envelope)
             .ok()
             .filter(|envelope| envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX))
-            .and_then(|envelope| ClientInputMsg::decode(&envelope.body).ok())
-            .map(|input| self.world.older_inputs(connection, &input))
-            .unwrap_or_default()
+            .and_then(|envelope| ClientInputMsg::decode(&envelope.body).ok())?;
+        Some((message, envelope.len()))
     }
 
     /// Queues the inputs of one batch, in order. A forwarded client message of a connection that
@@ -3227,19 +3267,20 @@ fn client_input(
         unread_message();
         return;
     };
-    run_client_input(world, connection, &input, now_ms());
+    run_client_inputs(world, &[(connection, &input)], now_ms());
 }
 
-/// Runs `input` on its player and counts its move.
-fn run_client_input(
+/// Runs `inputs` on their players ([`SimWorld::client_inputs`]) and counts their moves.
+fn run_client_inputs(
     world: &mut SimWorld,
-    connection: &ConnectionRef,
-    input: &ClientInputMsg,
+    inputs: &[(&ConnectionRef, &ClientInputMsg)],
     now_ms: u64,
 ) {
-    let outcome = world.client_input(connection, input, now_ms);
-    if let Some((result, next)) = outcome.moved {
-        count_move(connection, result, next);
+    let outcomes = world.client_inputs(inputs, now_ms);
+    for ((connection, _), outcome) in inputs.iter().zip(outcomes) {
+        if let Some((result, next)) = outcome.moved {
+            count_move(connection, result, next);
+        }
     }
 }
 
@@ -4906,6 +4947,60 @@ mod tests {
             input(&bus, world_id, sim.id(), &move_to(connection, target)).await;
             gateway
                 .until_bundles(|_, _, reads| own_x_is(&reads[0], target).then_some(()))
+                .await;
+            sim.stop().await;
+        })
+        .await;
+    }
+
+    /// More clients than one batch holds send their moves in one go, with another message between
+    /// them: every client ends where its last move goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_inputs_of_many_clients_at_once_move_each_to_its_last_place() {
+        const CLIENTS: u64 = 7;
+        const THREADS: usize = 2;
+        const STEPS: u8 = 3;
+        with_databases(async |db| {
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let mut many = settings(world_id, "sim");
+            many.world.tick_threads = THREADS;
+            let sim = Running::start(&bus, many, db).await;
+            let numbers = CONNECTION..CONNECTION + CLIENTS;
+            let start = |number: u64| BORDER_X + (number - CONNECTION) as f32 * CROSSING_M;
+            for number in numbers.clone() {
+                let player = Admit {
+                    entity: number,
+                    ..admit_at(
+                        gateway.connection(number),
+                        character(db).await,
+                        start(number),
+                    )
+                };
+                assert_eq!(
+                    admit(&bus, world_id, sim.id(), &player).await,
+                    AdmitReply::Admitted
+                );
+            }
+            let sent = (1..=STEPS)
+                .flat_map(|step| numbers.clone().map(move |number| (step, number)))
+                .flat_map(|(step, number)| {
+                    let to = start(number) + f32::from(step) * LATE_STEP_M;
+                    let connection = gateway.connection(number);
+                    [time_sync(connection.clone()), move_to(connection, to)]
+                })
+                .collect();
+            send_inputs(&bus, world_id, sim.id(), false, sent).await;
+            let mut on_the_way: Vec<u64> = numbers.collect();
+            gateway
+                .until_bundles(|_, client, reads| {
+                    let last = start(client) + f32::from(STEPS) * LATE_STEP_M;
+                    if own_x_is(&reads[0], last) {
+                        on_the_way.retain(|number| *number != client);
+                    }
+                    on_the_way.is_empty().then_some(())
+                })
                 .await;
             sim.stop().await;
         })

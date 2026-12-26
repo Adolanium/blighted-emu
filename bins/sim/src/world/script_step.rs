@@ -23,7 +23,7 @@ use nw_sim_core::slayer_script::components::{
     ComponentTables, GatheringWork, InteractionPlace, PlayerHit, SpellPlace,
 };
 use nw_sim_core::slayer_script::facets::attacks_face_with_body;
-use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, Target};
+use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, LONGEST_RADIUS_M, Target};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
@@ -554,6 +554,22 @@ impl PlayerScript {
     /// Whether a homing moves the player.
     pub(super) const fn homes(&self) -> bool {
         self.homing.is_some()
+    }
+
+    /// Whether its homing may read where player `number` stands when that is `at` or at most
+    /// `more_m` from there. With none running, the next record may start the longest one.
+    pub(super) fn may_home_to(
+        &self,
+        own_at: Position,
+        number: u64,
+        at: Position,
+        more_m: f32,
+    ) -> bool {
+        own_at.horizontal_distance(at) <= LONGEST_RADIUS_M + more_m
+            || self
+                .homing
+                .as_ref()
+                .is_some_and(|homing| homing.may_read(number, [at.x, at.y], more_m))
     }
 
     /// Whether the player has a runner at `now_ms` or may get one ([`RUNNER_GAP_MS`]).
