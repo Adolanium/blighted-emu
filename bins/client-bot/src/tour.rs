@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::player_builds::{ArmorSlot, GearSlot, PlayerBuilds};
-use nw_formats::quest_guide::{GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind};
+use nw_formats::quest_guide::{
+    GuideLandmark, GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind,
+};
 use nw_messages::appearance::PURCHASE_APPEARANCE_CHANGE_TYPE_INDEX;
 use nw_messages::buildables::GuildCrest;
 use nw_messages::contracts::{
@@ -204,6 +206,8 @@ enum At {
     InHouse(Option<fn(u32) -> bool>),
     /// At this place, east and north, m.
     Place([f32; 2]),
+    /// At the nearest place of a fast travel, for recorded moves that need free ground round them.
+    Open,
     /// At a refining station of this type, once a craft there gave its item and its points.
     Refinery(&'static str),
     /// At a crafting station, once a quest from one of its recipes is in the journal.
@@ -487,7 +491,7 @@ const STOPS: &[Stop] = &[
     },
     Stop {
         name: "moves",
-        at: At::Anywhere,
+        at: At::Open,
         acts: &[
             |_, _| Ok(play("stand", Vec::new())),
             |_, _| Ok(play("sprint", Vec::new())),
@@ -3087,6 +3091,15 @@ impl At {
                 })),
                 way => Err(format!("its place is {way:.0} m away")),
             },
+            Self::Open => {
+                let away = |mark: &GuideLandmark| distance(scene.here, flat(mark.place));
+                let marks = errands.guide().landmarks.iter();
+                let nearest = marks.min_by(|a, b| away(a).total_cmp(&away(b)));
+                match nearest.map(|mark| flat(mark.place)) {
+                    Some(place) => Self::Place(place).way(errands, scene),
+                    None => Ok(None),
+                }
+            }
             Self::Anywhere | Self::HouseOwner => Ok(None),
         }
     }
@@ -3262,7 +3275,7 @@ mod tests {
 
     use nw_formats::player_builds::GearItem;
     use nw_formats::quest_guide::{
-        GuideItem, GuideLandmark, GuideMission, GuideMode, GuideObjective, GuideService, GuideTool,
+        GuideItem, GuideMission, GuideMode, GuideObjective, GuideService, GuideTool,
     };
     use nw_messages::MemberState;
     use nw_messages::facet::CANCEL_INTERACTION_TYPE_INDEX;
