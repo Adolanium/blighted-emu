@@ -1175,9 +1175,11 @@ fn reaches(ground: &dyn Ground, from: Position, to: Position, max_slope_deg: Opt
 /// Steers `mover` toward `goal` over `dt_s` along the way `path` when it serves that goal (a
 /// way searched for a goal more than [`PATH_GOAL_SLACK_M`] away is dropped): to the way's next
 /// place, then on. Whether it arrived at `goal`. At the end of a way that does not reach its
-/// goal (the place nearest it) the mob stands.
+/// goal (the place nearest it) the mob stands; with `off_map`, a mob that walks home without the
+/// walk map, at the end of a way off the map too.
 fn steer_along(
     path: &mut Option<PathPlan>,
+    off_map: bool,
     mover: &mut Mover,
     goal: Position,
     steering: &Steering,
@@ -1208,7 +1210,7 @@ fn steer_along(
         }
         // A way off the walk map ends where the mob is back on the map: it goes on from there
         // over the map (`way_search::find_path`).
-        None if plan.complete || plan.off_map => {
+        None if plan.complete || plan.off_map && (!off_map || plan.held_by_radius) => {
             *path = None;
             mover.steer_to(goal, steering, dt_s)
         }
@@ -2068,7 +2070,9 @@ impl MindState {
     /// whose every step found a free side step never searched a way and went on against the
     /// solid, and a patrol mob at the end of a partial way stood for good (live 2026-11-26
     /// 01:49:18 to 01:54:40: a patrol mob of a beach camp in `PatrolMove` for 322 s with no
-    /// waypoint reached and no failed move, seen walking in place against a tree).
+    /// waypoint reached and no failed move, seen walking in place against a tree). A move to a
+    /// place without a way stays where it gets no nearer the place: a mob whose home is in a
+    /// rock walked around the rock for good, each step a free side step, and took no hits.
     fn stalled(
         &mut self,
         ai: &MobAi,
@@ -2082,8 +2086,17 @@ impl MindState {
             return false;
         };
         let now_ms = around.now_ms;
+        let straight = to_a_place && self.path.is_none();
+        let stays = |from: Position| {
+            let on_m = if straight {
+                from.horizontal_distance(goal) - at.horizontal_distance(goal)
+            } else {
+                from.horizontal_distance(at)
+            };
+            on_m < STALL_REACH_M
+        };
         match self.stall {
-            Some((from, since_ms)) if from.horizontal_distance(at) < STALL_REACH_M => {
+            Some((from, since_ms)) if stays(from) => {
                 if now_ms.saturating_sub(since_ms) < STALL_MS {
                     return false;
                 }
@@ -2106,8 +2119,8 @@ impl MindState {
         if self.path_misses == 0 {
             self.next_path_ms = 0;
         }
-        self.plan_way(ai, around, at, goal);
-        false
+        let has_way = self.plan_way(ai, around, at, goal);
+        to_a_place && !has_way
     }
 
     /// A way search from `from` to `to` for `purpose`: in this step without a pool of
@@ -2261,7 +2274,17 @@ impl MindState {
         let plan = if complete || !self.resetting(ai) || self.trail.is_empty() {
             plan
         } else {
-            let mut points: Vec<Position> = self.trail.iter().rev().copied().collect();
+            // once, from its place nearest the mob: a second walk of it ends no nearer
+            let trail = std::mem::take(&mut self.trail);
+            let nearest = trail
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    a.horizontal_distance(from)
+                        .total_cmp(&b.horizontal_distance(from))
+                })
+                .map_or(0, |(index, _)| index);
+            let mut points: Vec<Position> = trail[..=nearest].iter().rev().copied().collect();
             points.push(goal);
             Some(PathPlan {
                 goal,
@@ -3213,16 +3236,28 @@ impl MindState {
         let mut short_of_point = false;
         let outcome = match motion.kind {
             MotionKind::To(goal) => {
-                let arrived = steer_along(&mut self.path, &mut mover, goal, &motion.steering, dt_s);
+                let arrived = steer_along(
+                    &mut self.path,
+                    self.off_map,
+                    &mut mover,
+                    goal,
+                    &motion.steering,
+                    dt_s,
+                );
                 short_of_point = !arrived && self.short_of_point(&motion);
                 (arrived || short_of_point).then_some(MotionOutcome::Arrived)
             }
             MotionKind::Follow { .. } | MotionKind::Flight { .. } => match goal {
                 None => Some(MotionOutcome::Failed),
-                Some(point) => {
-                    steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
-                        .then_some(MotionOutcome::Arrived)
-                }
+                Some(point) => steer_along(
+                    &mut self.path,
+                    self.off_map,
+                    &mut mover,
+                    point,
+                    &motion.steering,
+                    dt_s,
+                )
+                .then_some(MotionOutcome::Arrived),
             },
             MotionKind::Strafe {
                 ideal_m,
@@ -3242,7 +3277,14 @@ impl MindState {
                 _ => match flight {
                     None => Some(MotionOutcome::Arrived),
                     Some(point) => {
-                        steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s);
+                        steer_along(
+                            &mut self.path,
+                            self.off_map,
+                            &mut mover,
+                            point,
+                            &motion.steering,
+                            dt_s,
+                        );
                         None
                     }
                 },
@@ -7210,6 +7252,24 @@ mod tests {
         assert!(asks > 0, "it searched");
         assert!(asks <= MOST_WALLED_SEARCHES, "{asks} searches in a minute");
         assert!(misses >= PATH_BACKOFF_DOUBLINGS);
+    }
+
+    /// the home in a rock: the trail back ends beside it, and a second walk of the trail would
+    /// take the mob out to its fight again
+    #[test]
+    fn a_walk_home_takes_its_trail_once_from_the_place_nearest_the_mob() {
+        const BESIDE_M: f32 = 1.0;
+        let ai = test_ai(&[]);
+        let home = east(0.0);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.statuses.push(ai.names.reset.expect("a reset"));
+        mind.state.off_map = true;
+        mind.state.trail = vec![east(4.0), east(8.0), east(12.0)];
+        assert!(mind.state.way_found(&ai, east(8.0 + BESIDE_M), home, None));
+        let way = mind.state.path.take().expect("the trail back");
+        assert_eq!(way.points, [east(8.0), east(4.0), home]);
+        assert!(!mind.state.way_found(&ai, east(4.0), home, None));
+        assert_eq!(mind.state.path, None);
     }
 
     #[test]
