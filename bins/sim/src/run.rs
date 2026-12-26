@@ -2,6 +2,7 @@
 //! `serve`: reads the configuration, the world file and the level collision file, connects to the
 //! databases and NATS, and runs the worlds of the process until Ctrl-C ([`crate::worlds`]).
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -558,12 +559,20 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         &content.mob_looks,
     );
     if let Some(encounters) = &random_encounters {
-        let cocoons = cocoons_of(encounters, &world_file);
+        let indexes: Vec<usize> = (0..world_file.vitals.len()).collect();
+        let stand: HashSet<usize> = spawn_looks.kept(&indexes).into_iter().collect();
+        content.waiting_scenes =
+            encounters.waiting_scenes(&world_file.level.name, &world_file.vitals, &stand);
+        tracing::info!(
+            scenes = content.waiting_scenes.len(),
+            "random encounter scenes that wait for a player"
+        );
+        let cocoons = cocoons_of(encounters, &world_file, &stand);
         let dropped = cocoon_spawns(&cocoons, &world_file.vitals);
         tracing::info!(
             cocoons = cocoons.len(),
             dropped_spawns = dropped.len(),
-            "spider cocoons: objects that players break, not mobs"
+            "spider cocoons and scorpion nests: objects that players break, not mobs"
         );
         spawn_looks.drop_spawns(dropped);
         content.cocoons = cocoons

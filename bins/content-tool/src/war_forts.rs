@@ -139,7 +139,7 @@ const SNAP_TO_TERRAIN: [u8; 16] = uuid(0x861f_0d51_7058_4f27_acdb_5eb5_a9a9_bca8
 pub(crate) const TURRET: [u8; 16] = uuid(0x19e7_311e_d60b_4049_a589_c519_d868_80c3);
 const ITEM_GENERATOR: [u8; 16] = uuid(0x9a4e_9675_05b6_41a5_8cc9_fd42_bc16_eeb0);
 const EXPLOSION: [u8; 16] = uuid(0x7c72_56b3_cad2_4782_a5fd_7edf_e8d9_e311);
-const DAMAGE_VOLUME: [u8; 16] = uuid(0x600b_d47c_b128_4473_9f63_eb2e_30f7_2c5c);
+pub(crate) const DAMAGE_VOLUME: [u8; 16] = uuid(0x600b_d47c_b128_4473_9f63_eb2e_30f7_2c5c);
 const SPHERE_SHAPE: [u8; 16] = uuid(0xe24c_bff0_2531_4f8d_a8ab_47af_4d54_bcd2);
 const AREA_CAST: [u8; 16] = uuid(0x41bc_3bb3_ef30_41e4_b751_12c4_eab9_7c0e);
 

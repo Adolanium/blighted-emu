@@ -145,7 +145,7 @@ mod area_actions {
 }
 
 /// The collision filter file.
-const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
+pub(crate) const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
 /// The filter of the player's character (`slices/player.dynamicslice`: the capsule shape
 /// component's `m_strFilter`).
 const PLAYER_FILTER: &str = "Player";
@@ -632,6 +632,8 @@ struct SolidEntity {
 /// What one slice holds that the collision needs.
 #[derive(Debug, Clone, Default)]
 struct SliceSolids {
+    /// The stored scale of its top entity, by axis; `None` without a single top entity.
+    top_scale: Option<[f32; AXES]>,
     /// Each solid entity.
     bodies: Vec<SolidEntity>,
     /// Each slice its spawners place.
@@ -1312,6 +1314,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
     let place_in_slice =
         |entity: &SliceEntity| compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
     let mut solids = SliceSolids {
+        top_scale: top_entity(&entities).and_then(|top| Some(scale_of(&top.place?))),
         teleports: slice_teleports(&entities, &parents, &layers, place_in_slice),
         ..SliceSolids::default()
     };
@@ -1450,6 +1453,28 @@ fn slice_origin(entities: &[SliceEntity]) -> Affine {
     top_entity(entities)
         .and_then(|top| invert(&top.place?))
         .unwrap_or(IDENTITY_AFFINE)
+}
+
+/// The scale of `place` along each of its own axes.
+fn scale_of(place: &Affine) -> [f32; AXES] {
+    std::array::from_fn(|axis| place[0][axis].hypot(place[1][axis]).hypot(place[2][axis]))
+}
+
+/// Where a slice that a card shows has its own frame's origin: at `place`, with the stored scale
+/// `top_scale` of its top entity, which a card of scale 1 leaves as it is.
+///
+/// Observed (a retail capture of a Brimstone Sands hunt): the cards of the scorpion nest
+/// `totem_scorpion_nest_sm` send scale 1 and its top entity is stored at 0.4. Players stood 0.42 to
+/// 0.69 m high within 0.7 m of a nest and on the ground from 0.95 m on, as its mound at 0.4 has it (0.64 m
+/// high, 0.87 m to each side); at scale 1 it is 1.6 m high and 2.2 m to each side.
+fn card_origin(place: &Affine, top_scale: Option<[f32; AXES]>) -> Affine {
+    top_scale.map_or(*place, |scale| {
+        std::array::from_fn(|row| {
+            std::array::from_fn(|column| {
+                place[row][column] * scale.get(column).copied().unwrap_or(1.0)
+            })
+        })
+    })
 }
 
 /// The one entity of a slice with a place and no parent in the slice; `None` when there are
@@ -1704,78 +1729,165 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
     }
 }
 
-/// The filters that block the filter `mover` (`default.collisionfilters`: `Player` or `AI`): a
-/// filter blocks it when the categories it is in meet the categories the mover collides with,
-/// each with its base filters' (Inferred from the file's content: per filter its name, its
-/// description, its base filters, the categories it is in and the categories it collides with;
-/// `Structure` is in `Static` by its base and `Player` collides with `Static` by its base
-/// `Character`).
-///
-/// # Errors
-///
-/// [`CollisionError::NoFilter`] when the file has no filter `mover`.
-fn blocking_filters(root: &Element, mover: &str) -> Result<HashSet<String>, CollisionError> {
-    /// Name CRCs of the filter fields (no name in the install; meaning from the content).
-    const FILTERS: u32 = 0x7877_678d;
-    const BASES: u32 = 0xa1ef_e138;
-    const CATEGORIES: u32 = 0x7097_8a1a;
-    const COLLIDES: u32 = 0xe6a3_571c;
-    let name_crc = lowercase_crc32("name");
-    let strings = |element: Option<&Element>| -> Vec<String> {
-        element
+/// The collision filters of [`COLLISION_FILTERS_ENTRY`]. Per filter it holds its name, its
+/// description, its base filters, the categories it is in and the categories it collides with
+/// (`EditableCollisionFilter`, the client's class table).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CollisionFilters {
+    /// The filters by name.
+    filters: HashMap<String, FilterLists>,
+    /// The categories that no filter is named after.
+    categories: HashSet<String>,
+}
+
+impl CollisionFilters {
+    /// The filters of the file whose root is `root`.
+    pub(crate) fn of(root: &Element) -> Self {
+        let filters: HashMap<String, FilterLists> = root
+            .child(lowercase_crc32(filter_field::FILTERS))
             .into_iter()
             .flat_map(|list| &list.children)
-            .filter_map(|item| item.as_string().ok().map(str::to_owned))
-            .collect()
-    };
-    let mut filters: HashMap<String, FilterLists> = HashMap::new();
-    for filter in root
-        .child(FILTERS)
-        .into_iter()
-        .flat_map(|list| &list.children)
-    {
-        let Some(name) = filter
-            .child(name_crc)
-            .and_then(|name| name.as_string().ok())
-        else {
-            continue;
-        };
-        filters.insert(
-            name.to_owned(),
-            FilterLists {
-                bases: strings(filter.child(BASES)),
-                categories: strings(filter.child(CATEGORIES)),
-                collides: strings(filter.child(COLLIDES)),
-            },
-        );
+            .filter_map(|filter| {
+                let name = filter.child(lowercase_crc32(filter_field::NAME))?;
+                let lists = FilterLists {
+                    bases: strings(filter, filter_field::BASES),
+                    categories: strings(filter, filter_field::CATEGORIES),
+                    collides: strings(filter, filter_field::COLLIDES),
+                };
+                Some((name.as_string().ok()?.to_owned(), lists))
+            })
+            .collect();
+        let categories = strings(root, filter_field::ALL_CATEGORIES)
+            .into_iter()
+            .filter(|category| !filters.contains_key(category))
+            .collect();
+        Self {
+            filters,
+            categories,
+        }
     }
-    let resolved = |name: &str, pick: fn(&FilterLists) -> &Vec<String>| {
-        let mut out = HashSet::new();
+
+    /// The categories that filter `name` is in, with its base filters'. The name of a category
+    /// that no filter has is a filter in that category that collides with nothing (Observed:
+    /// the client makes it, `FUN_140ce31f0`, and finds it by name, `FUN_140c98530`).
+    pub(crate) fn categories(&self, name: &str) -> BTreeSet<String> {
+        if let Some(category) = self.categories.get(name) {
+            return BTreeSet::from([category.clone()]);
+        }
+        self.resolved(name, |filter| &filter.categories)
+    }
+
+    /// The categories that filter `name` collides with, with its base filters'.
+    pub(crate) fn collides(&self, name: &str) -> BTreeSet<String> {
+        self.resolved(name, |filter| &filter.collides)
+    }
+
+    /// The list `pick` of filter `name` with those of its base filters.
+    fn resolved(&self, name: &str, pick: fn(&FilterLists) -> &Vec<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
         let mut todo = vec![name.to_owned()];
         let mut seen = HashSet::new();
         while let Some(next) = todo.pop() {
             if !seen.insert(next.clone()) {
                 continue;
             }
-            if let Some(filter) = filters.get(&next) {
+            if let Some(filter) = self.filters.get(&next) {
                 out.extend(pick(filter).iter().cloned());
                 todo.extend(filter.bases.iter().cloned());
             }
         }
         out
-    };
-    if !filters.contains_key(mover) {
-        return Err(CollisionError::NoFilter(mover.to_owned()));
     }
-    let collides = resolved(mover, |filter| &filter.collides);
-    Ok(filters
-        .keys()
-        .filter(|name| !resolved(name, |filter| &filter.categories).is_disjoint(&collides))
-        .cloned()
-        .collect())
+
+    /// The filters that block the filter `mover` (`Player` or `AI`): a filter blocks it when the
+    /// categories it is in meet the categories the mover collides with (`Structure` is in
+    /// `Static` by its base and `Player` collides with `Static` by its base `Character`).
+    ///
+    /// # Errors
+    ///
+    /// [`CollisionError::NoFilter`] when the file has no filter `mover`.
+    fn blocking(&self, mover: &str) -> Result<HashSet<String>, CollisionError> {
+        if !self.filters.contains_key(mover) {
+            return Err(CollisionError::NoFilter(mover.to_owned()));
+        }
+        let collides = self.collides(mover);
+        Ok(self
+            .filters
+            .keys()
+            .filter(|name| !self.categories(name).is_disjoint(&collides))
+            .cloned()
+            .collect())
+    }
+}
+
+/// The fields of [`COLLISION_FILTERS_ENTRY`] (`CollisionFiltersAsset` and
+/// `EditableCollisionFilter`, the client's class table).
+mod filter_field {
+    pub const ALL_CATEGORIES: &str = "Categories";
+    pub const FILTERS: &str = "Filters";
+    pub const NAME: &str = "Name";
+    pub const BASES: &str = "InheritsFilters";
+    pub const CATEGORIES: &str = "IsCategories";
+    pub const COLLIDES: &str = "CollideWithCategories";
+}
+
+/// The texts of the list `field` of `element`.
+fn strings(element: &Element, field: &str) -> Vec<String> {
+    element
+        .child(lowercase_crc32(field))
+        .into_iter()
+        .flat_map(|list| &list.children)
+        .filter_map(|item| item.as_string().ok().map(str::to_owned))
+        .collect()
+}
+
+/// A collision filter of a test: its name, its base filters, its categories and the categories it
+/// collides with.
+#[cfg(test)]
+pub(crate) type TestFilter<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+
+/// A collision filter file of `categories` and `filters`.
+#[cfg(test)]
+pub(crate) fn filter_file(categories: &[&str], filters: &[TestFilter<'_>]) -> Element {
+    let named = |field: &str, element: Element| Element {
+        name_crc: Some(lowercase_crc32(field)),
+        ..element
+    };
+    let text = |text: &str| Element {
+        value: text.as_bytes().to_vec(),
+        ..Element::default()
+    };
+    let list = |field: &str, children: Vec<Element>| {
+        named(
+            field,
+            Element {
+                children,
+                ..Element::default()
+            },
+        )
+    };
+    let texts =
+        |field: &str, items: &[&str]| list(field, items.iter().map(|item| text(item)).collect());
+    let filter = |(name, bases, own, collides): &TestFilter<'_>| Element {
+        children: vec![
+            named(filter_field::NAME, text(name)),
+            texts(filter_field::BASES, bases),
+            texts(filter_field::CATEGORIES, own),
+            texts(filter_field::COLLIDES, collides),
+        ],
+        ..Element::default()
+    };
+    Element {
+        children: vec![
+            texts(filter_field::ALL_CATEGORIES, categories),
+            list(filter_field::FILTERS, filters.iter().map(filter).collect()),
+        ],
+        ..Element::default()
+    }
 }
 
 /// One collision filter's lists, each without its base filters' entries.
+#[derive(Debug, Clone)]
 struct FilterLists {
     /// The filters it extends.
     bases: Vec<String>,
@@ -2695,9 +2807,10 @@ fn collide(
         COLLISION_FILTERS_ENTRY,
         &index.read(COLLISION_FILTERS_ENTRY)?,
     )?;
+    let collision_filters = CollisionFilters::of(&filters_root);
     let filters = SolidFilters {
-        player: blocking_filters(&filters_root, PLAYER_FILTER)?,
-        ai: blocking_filters(&filters_root, AI_FILTER)?,
+        player: collision_filters.blocking(PLAYER_FILTER)?,
+        ai: collision_filters.blocking(AI_FILTER)?,
     };
     let variation_tables = variation_tables(index)?;
     let mut solids_by_slice: HashMap<AssetKey, SliceSolids> = HashMap::new();
@@ -2716,7 +2829,7 @@ fn collide(
             |root| slice_solids(root, &names, &filters),
         )?;
         read_timelines(index, solids_by_slice.values(), &mut layers_by_timeline)?;
-        for pending in std::mem::take(&mut to_read) {
+        for mut pending in std::mem::take(&mut to_read) {
             let placement = small_index(placement_origins.len());
             placement_origins.push(PlacementOrigin {
                 slice: pending.slice,
@@ -2726,6 +2839,10 @@ fn collide(
                 distribution_row: pending.distribution_row,
             });
             let solids = &solids_by_slice[&pending.slice];
+            // A slice at its own origin ([`at_own_origins`]): a card places it.
+            if pending.depth == 0 && pending.deferred.is_some() {
+                pending.place = card_origin(&pending.place, solids.top_scale);
+            }
             if let (None, Some(entity)) = (pending.deferred, pending.state_entity()) {
                 let slice_teleports = match teleports_by_slice.entry(pending.slice) {
                     Entry::Occupied(known) => known.into_mut(),
@@ -4675,6 +4792,44 @@ mod tests {
         }
     }
 
+    /// The scorpion nest: a top entity stored at 0.4 (turned here too), shown by a card of scale 1.
+    #[test]
+    fn a_card_s_slice_keeps_the_stored_scale_of_its_top_entity() {
+        const SCALE: f32 = 0.4;
+        let entities = vec![tree_entity(
+            1,
+            "Totem_Scorpion_Nest_SM",
+            NO_PARENT,
+            QUARTER_TURN.map(|column| column.map(|value| value * SCALE)),
+            [0.0; 3],
+            structure_body(),
+        )];
+        let solids = slice_solids(
+            &slice_of(entities),
+            &Names::new(),
+            &player_filters("Structure"),
+        );
+        let place = compose(
+            &card_origin(&IDENTITY_AFFINE, solids.top_scale),
+            &solids.bodies[0].place,
+        );
+        for (row, values) in place.iter().enumerate() {
+            for (column, value) in values.iter().enumerate() {
+                let expected = SCALE * IDENTITY_AFFINE[row][column];
+                assert!((value - expected).abs() < 1e-5, "{place:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_s_slice_without_a_single_top_entity_stands_as_it_is_stored() {
+        assert_eq!(card_origin(&IDENTITY_AFFINE, None), IDENTITY_AFFINE);
+        assert_eq!(
+            card_origin(&IDENTITY_AFFINE, Some([1.0; AXES])),
+            IDENTITY_AFFINE
+        );
+    }
+
     #[test]
     fn a_slice_with_several_top_entities_keeps_their_stored_places() {
         let entities = vec![
@@ -5272,38 +5427,30 @@ mod tests {
 
     #[test]
     fn the_player_is_blocked_by_filters_in_the_categories_it_collides_with() {
-        let filter = |name: &str, bases: &[&str], categories: &[&str], collides: &[&str]| {
-            let strings = |crc: u32, items: &[&str]| Element {
-                name_crc: Some(crc),
-                children: items.iter().map(|item| string("element", item)).collect(),
-                ..Element::default()
-            };
-            list(
-                "element",
-                vec![
-                    string("name", name),
-                    strings(0xa1ef_e138, bases),
-                    strings(0x7097_8a1a, categories),
-                    strings(0xe6a3_571c, collides),
-                ],
-            )
-        };
-        let root = Element {
-            children: vec![Element {
-                name_crc: Some(0x7877_678d),
-                children: vec![
-                    filter("Character", &[], &["Character"], &["Static", "Terrain"]),
-                    filter("Player", &["Character"], &["Player"], &["BossShield"]),
-                    filter("Static", &[], &["Static"], &[]),
-                    filter("Structure", &["Static"], &["Structure"], &[]),
-                    filter("Empty", &[], &[], &[]),
-                    filter("Water", &[], &["Water"], &[]),
-                ],
-                ..Element::default()
-            }],
-            ..Element::default()
-        };
-        let blocking = blocking_filters(&root, "Player").expect("a player filter");
+        let filters = CollisionFilters::of(&filter_file(
+            &[
+                "Character",
+                "Player",
+                "Static",
+                "Structure",
+                "Terrain",
+                "Water",
+            ],
+            &[
+                ("Character", &[], &["Character"], &["Static", "Terrain"]),
+                ("Player", &["Character"], &["Player"], &["BossShield"]),
+                ("Static", &[], &["Static"], &[]),
+                ("Structure", &["Static"], &["Structure"], &[]),
+                ("Empty", &[], &[], &[]),
+                ("Water", &[], &["Water"], &[]),
+            ],
+        ));
+        assert_eq!(
+            filters.categories("Terrain"),
+            BTreeSet::from(["Terrain".to_owned()]),
+            "a category without a filter of its name is one"
+        );
+        let blocking = filters.blocking("Player").expect("a player filter");
         let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["Static", "Structure"]);

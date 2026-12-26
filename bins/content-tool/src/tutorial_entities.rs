@@ -64,14 +64,14 @@ use crate::town_stations::place_state;
 const AOI: ComponentClass = uuid(0x0411_9a9d_fd5b_43ae_b8ba_1460_ca2c_2a95);
 /// The component that sends events as a target comes into or leaves a detection volume (member
 /// class 366).
-const VOLUME_EVENTS: ComponentClass = uuid(0x7c84_dee6_f1df_4b85_8cd5_6bfb_970b_70d0);
+pub(crate) const VOLUME_EVENTS: ComponentClass = uuid(0x7c84_dee6_f1df_4b85_8cd5_6bfb_970b_70d0);
 /// The tutorial island component (member class 3194).
 const FTUE_ISLAND: ComponentClass = uuid(0xb81f_c7b9_aeda_482e_80b6_3cee_5d74_8abf);
 /// The component beside a trigger area that lists what the area triggers
 /// (`m_entitiesToTrigger`).
 const TRIGGER_LIST: ComponentClass = uuid(0x25fe_653b_f9e1_493a_b760_4dbf_3ade_560f);
 /// The event lists of a [`VOLUME_EVENTS`] component for a target that comes in.
-const ENTER_EVENTS: [&str; 2] = ["m_eventsOnFirstEnter", "m_eventsOnEnter"];
+pub(crate) const ENTER_EVENTS: [&str; 2] = ["m_eventsOnFirstEnter", "m_eventsOnEnter"];
 /// The start of an island's body: slot 0, its first four children.
 const ISLAND_HEAD: [u8; 2] = [0x01, 0x0f];
 /// The end of an island's body: region x 0, y 0, and size 2048 (Inferred: the tutorial's one

@@ -67,6 +67,7 @@ use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
+use nw_world::random_encounters::WaitingScene;
 use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
 use nw_world::refresh_zones::RefreshZone;
 use nw_world::sign_boards::SignBoard;
@@ -1134,10 +1135,10 @@ impl LoreNotes {
     }
 }
 
-/// A spider cocoon of the sim's level.
+/// A spider cocoon or a scorpion nest of the sim's level.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LevelCocoon {
-    /// The cocoon and the listed spawn of its mob.
+    /// The cocoon and the spawn of its mob.
     pub cocoon: Cocoon,
     /// The design overrides of its mob, resolved.
     pub mob_ai: Option<SpawnAi>,
@@ -1281,8 +1282,12 @@ pub struct PlayerContent {
     /// The start objects of the open world's encounters, in the town props table form; empty
     /// until the sim loads their file.
     pub encounter_objects: nw_content::town_props::TownProps,
-    /// The spider cocoons of the sim's level; empty until the sim loads the held spawners.
+    /// The spider cocoons and scorpion nests of the sim's level; empty until the sim loads the held
+    /// spawners.
     pub cocoons: Vec<LevelCocoon>,
+    /// The random encounter scenes of the sim's level that wait for a player; empty until the sim
+    /// loads the masters.
+    pub waiting_scenes: Vec<WaitingScene>,
     /// The dungeon entrances of the level that are network entities ([`entrance_entities`]);
     /// empty until the sim loads the entrance table.
     pub entrance_entities: Vec<EntranceEntity>,
@@ -2252,6 +2257,7 @@ impl PlayerContent {
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
             cocoons: Vec::new(),
+            waiting_scenes: Vec::new(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
             level_door_frames: nw_world::door_frames::DoorFrames::default(),
