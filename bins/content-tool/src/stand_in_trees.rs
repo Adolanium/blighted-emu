@@ -34,6 +34,8 @@ use nw_ai::node::{
 use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
+use crate::measured_fights::{MeasuredAttack, MeasuredFight, measured_fight};
+
 /// Janszoon's missing tree.
 pub const JANSZOON_TREE: &str =
     "sharedassets/ai/behaviortrees/damned/damned_firstmate_2h_anchor_basebehavior.behaviortree";
@@ -401,6 +403,15 @@ const SIBLING_TREES: [(&str, &str); 12] = [
     ),
 ];
 
+/// Name fragments of the middle of an attack: the creature runs on to its target until it is
+/// there.
+const RUN_TASK_MARKERS: [&str; 4] = ["_loop_", "_move_", "_nav_", "_run_"];
+/// Name fragments of the start and of the end of an attack in parts.
+const START_TASK_MARKERS: [&str; 2] = ["_start_", "_intro_"];
+const END_TASK_MARKERS: [&str; 2] = ["_end_", "_outro_"];
+/// The longest such run: the fail timeout of the held trees' own (`Attack_Teleport_AOE_Loop`).
+const ATTACK_RUN_MOST_S: f32 = 5.0;
+
 /// Standard `Server.pak` sub-trees reused by grid-built stand-in trees.
 const BASEAI_STUN: &str = "sharedassets/ai/behaviortrees/baseai/stun.behaviortree";
 const BASEAI_DISTANCE_LEASH: &str =
@@ -449,7 +460,7 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 /// combat picks). A `_loop_` task is the held middle of an action that its start task leads
 /// into and its end task leaves: picked alone it never ends (bots, 2026-11-27: an Inquisitor
 /// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
-const NON_ATTACK_TASK_MARKERS: [&str; 23] = [
+const NON_ATTACK_TASK_MARKERS: [&str; 24] = [
     "reaction_",
     "breakout",
     "death",
@@ -471,6 +482,7 @@ const NON_ATTACK_TASK_MARKERS: [&str; 23] = [
     "stun",
     "stagger",
     "_end_",
+    "_outro_",
     "_loop_",
     "_success_",
 ];
@@ -487,6 +499,8 @@ fn no_standalone_attack(task: &str) -> bool {
 const BB_FULL_BODY_REACTION: &str = "Full_Body_Reaction";
 const BB_HAS_TARGET: &str = "Has_Target";
 const BB_TARGET_DIST: &str = "Target_Dist";
+/// A whole share, in percent.
+const PERCENT: f32 = 100.0;
 const BB_TARGET_VISIBLE: &str = "Target_Visible";
 const BB_TARGET_DIRECTLY_REACHABLE: &str = "Target_Directly_Reachable";
 
@@ -528,8 +542,10 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 /// (spiders, plague rats, werebeasts, Upyr, Inquisitors and more):
 ///
 /// 1. Leaves the three FTUE tutorial trees unbound so the tutorial keeps its measured script.
-/// 2. Binds known sibling trees from `Server.pak` ([`SIBLING_TREES`]).
-/// 3. For any remaining archetype whose grid holds at least one valid attack action for its
+/// 2. Builds the tree of a creature with a measured retail fight from that
+///    ([`measured_fight`]), `Server.pak`'s `baseai/` sub-trees and its own grid actions.
+/// 3. Binds known sibling trees from `Server.pak` ([`SIBLING_TREES`]).
+/// 4. For any remaining archetype whose grid holds at least one valid attack action for its
 ///    default tags, builds a stand-in tree from `Server.pak`'s `baseai/` sub-trees and the
 ///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
 ///    creature families; `damage_tables`: the rows of each slice damage table).
@@ -572,27 +588,43 @@ pub fn fill_missing_trees(
         if FTUE_SCRIPTED_TREES.contains(&first_path.as_str()) {
             continue;
         }
-        if let Some((_, sibling)) = SIBLING_TREES
+        let default_tags: Vec<&str> = archetype
+            .default_tags
             .iter()
-            .find(|(missing, _)| *missing == first_path)
+            .map(|tag| decoder.name(*tag))
+            .collect();
+        let grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
+        let fight =
+            measured_fight(&first_path, |tag| default_tags.contains(&tag)).filter(|fight| {
+                grid.is_some_and(|grid| {
+                    fight.attacks.iter().any(|attack| {
+                        playable_tasks(decoder, archetype, (grid, actions), attack).is_some()
+                    })
+                })
+            });
+        if fight.is_none()
+            && let Some((_, sibling)) = SIBLING_TREES
+                .iter()
+                .find(|(missing, _)| *missing == first_path)
             && let Some((tree_index, _)) = decoder.tree_by_path(sibling)
         {
             archetype.trees[0].tree = Some(tree_index);
             filled += 1;
             continue;
         }
-        let Some(grid_index) = archetype.grid else {
-            continue;
-        };
-        let Some(grid) = grids.get(grid_index as usize) else {
+        let Some(grid) = grid else {
             continue;
         };
         let table_rows = archetype
             .damage_table_id
             .and_then(|table| rows_of_table.get(&table));
-        if let Some(tree_index) =
-            build_grid_tree(decoder, archetype, (grid, table_rows), actions, &first_path)?
-        {
+        if let Some(tree_index) = build_grid_tree(
+            decoder,
+            archetype,
+            (grid, table_rows),
+            actions,
+            (&first_path, fight),
+        )? {
             archetype.trees[0].tree = Some(tree_index);
             filled += 1;
         }
@@ -601,6 +633,7 @@ pub fn fill_missing_trees(
 }
 
 /// Attack tasks discovered from one archetype's grid for its default tags.
+#[derive(Default)]
 struct GridAttacks {
     melee: Vec<NameId>,
     ranged_or_spell: Vec<NameId>,
@@ -759,15 +792,243 @@ fn archetype_nav_config(
         .map(|config| config.kind)
 }
 
+/// The tasks of `attack`; `None` when the creature cannot play one of them.
+fn playable_tasks(
+    decoder: &TreeDecoder,
+    archetype: &Archetype,
+    (grid, actions): (&Grid, &[CageAction]),
+    attack: &MeasuredAttack,
+) -> Option<Vec<NameId>> {
+    let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
+    attack
+        .tasks
+        .iter()
+        .map(|wanted| {
+            let (task, action) = grid
+                .tasks
+                .iter()
+                .find(|(task, _)| decoder.name(*task) == *wanted)?;
+            actions.get(*action as usize)?.variant(&has_tag)?;
+            Some(*task)
+        })
+        .collect()
+}
+
+/// The tasks of the attack that `task` of `grid` starts: the start, the middle and the end of an
+/// attack in parts, else `task` alone. Observed (inquisitor flamekeeper, 7 fire storms): the
+/// start alone never plays.
+fn attack_parts(decoder: &TreeDecoder, grid: &Grid, task: NameId) -> Vec<NameId> {
+    let name = decoder.name(task).to_lowercase();
+    let Some(start) = START_TASK_MARKERS
+        .into_iter()
+        .find(|marker| name.contains(marker))
+    else {
+        return vec![task];
+    };
+    let part = |markers: &[&str]| {
+        markers.iter().find_map(|marker| {
+            let wanted = name.replace(start, marker);
+            grid.tasks
+                .iter()
+                .map(|(id, _)| *id)
+                .find(|id| decoder.name(*id).eq_ignore_ascii_case(&wanted))
+        })
+    };
+    [Some(task), part(&RUN_TASK_MARKERS), part(&END_TASK_MARKERS)]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The node that plays the `tasks` of one attack in order, with its `utility`, and the count of
+/// its nodes: in the middle part the creature runs on to its target, or stands for `stands_s`.
+fn attack_in_parts(
+    decoder: &mut TreeDecoder,
+    tasks: &[NameId],
+    (utility, stands_s): (f32, Option<f32>),
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<(NodeId, u32), DecodeError> {
+    let mut nodes = 1;
+    let mut steps = Vec::with_capacity(tasks.len());
+    for (index, &task) in tasks.iter().enumerate() {
+        let name = decoder.name(task).to_lowercase();
+        let middle = index > 0 && RUN_TASK_MARKERS.iter().any(|marker| name.contains(marker));
+        let kind = if middle && stands_s.is_none() {
+            let mut run = default_navigation(task, run_nav, empty);
+            run.cage.wait_for_completion = true;
+            run.cage.fail_timeout = Param::literal(Value::Float(ATTACK_RUN_MOST_S));
+            NodeKind::Navigation(Box::new(run))
+        } else {
+            NodeKind::Cage(Box::new(cage_params(task, true, empty)))
+        };
+        let step = |kind| Node {
+            name: task,
+            utility: DEFAULT_UTILITY,
+            interruptable: false,
+            kind,
+        };
+        let mut node = decoder.intern_node(step(kind))?;
+        nodes += 1;
+        if let Some(seconds) = stands_s.filter(|_| middle) {
+            node = decoder.intern_node(step(NodeKind::Timer {
+                child: Some(node),
+                min: Param::literal(Value::Float(seconds)),
+                max: Param::literal(Value::Float(seconds)),
+                succeed_on_timeout: true,
+            }))?;
+            nodes += 1;
+        }
+        steps.push(node);
+    }
+    let steps = decoder.intern_children(steps)?;
+    let name = decoder.intern("AttackInParts");
+    let sequence = decoder.intern_node(Node {
+        name,
+        utility,
+        interruptable: false,
+        kind: NodeKind::Sequencer(steps),
+    })?;
+    Ok((sequence, nodes))
+}
+
+/// The leaf of a stand-in attack that `task` starts, and the count of its nodes.
+fn stand_in_attack(
+    decoder: &mut TreeDecoder,
+    grid: &Grid,
+    task: NameId,
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<(NodeId, u32), DecodeError> {
+    let tasks = attack_parts(decoder, grid, task);
+    if tasks.len() > 1 {
+        return attack_in_parts(decoder, &tasks, (DEFAULT_UTILITY, None), (run_nav, empty));
+    }
+    let leaf = decoder.intern_node(Node {
+        name: task,
+        utility: DEFAULT_UTILITY,
+        interruptable: false,
+        kind: NodeKind::Cage(Box::new(cage_params(task, true, empty))),
+    })?;
+    Ok((leaf, 1))
+}
+
+/// The picker of the attacks of a measured fight, and the count of its nodes: behind the pause
+/// between attacks, one of the attacks of this distance by its share. The share of
+/// attacks that the next one follows at once has a way of its own, which leaves no pause.
+fn measured_attacks(
+    decoder: &mut TreeDecoder,
+    archetype: &Archetype,
+    (grid, actions): (&Grid, &[CageAction]),
+    fight: &MeasuredFight,
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<(NodeId, u32), DecodeError> {
+    let dist_key = decoder.key(BB_TARGET_DIST);
+    let mut picks = Vec::with_capacity(fight.attacks.len());
+    let mut expanded = 0;
+    for attack in fight.attacks {
+        let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), attack) else {
+            continue;
+        };
+        let (sequence, nodes) = attack_in_parts(
+            decoder,
+            &tasks,
+            (attack.weight, attack.stands_s),
+            (run_nav, empty),
+        )?;
+        expanded += 1 + nodes;
+        let (least_m, most_m) = attack.range_m;
+        let conditions = vec![
+            cond_float(dist_key, CompareOp::GreaterThanOrEqual, least_m),
+            cond_float(dist_key, CompareOp::LessThanOrEqual, most_m),
+        ];
+        let gate_name = decoder.intern("AttackRange");
+        picks.push(decoder.intern_node(Node {
+            name: gate_name,
+            utility: attack.weight,
+            interruptable: false,
+            kind: NodeKind::BlackboardCondition {
+                child: Some(sequence),
+                gates: Box::new(Gates {
+                    entry: ConditionGroup {
+                        any: false,
+                        conditions,
+                    },
+                    continuation: ConditionGroup::default(),
+                    interrupt: ConditionGroup::default(),
+                }),
+            },
+        })?);
+    }
+    let children = decoder.intern_children(picks)?;
+    let pick_name = decoder.intern("MeasuredAttackSel");
+    let pick = decoder.intern_node(Node {
+        name: pick_name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::UtilitySelector {
+            children,
+            method: SelectionMethod::WeightedRandom,
+            top_n: u64::MAX,
+            preserve_if_no_change: true,
+            always_preserve: false,
+        },
+    })?;
+    expanded += 1;
+    let pause_name = decoder.intern("AttackCooldown");
+    // A node's utility is the larger of its own and its child's: in percent it is over each
+    // attack's share.
+    let mut paused = |share: f32, (least_s, most_s): (f32, f32)| {
+        decoder.intern_node(Node {
+            name: pause_name,
+            utility: share * PERCENT,
+            interruptable: false,
+            kind: NodeKind::Cooldown {
+                child: Some(pick),
+                cooldown: CooldownSpec {
+                    name: pause_name,
+                    min: Param::literal(Value::Float(least_s)),
+                    max: Param::literal(Value::Float(most_s)),
+                    override_rule: CooldownOverride::Always,
+                },
+                omit_on_failure: true,
+            },
+        })
+    };
+    let with_pause = paused(1.0 - fight.chained, fight.pause_s)?;
+    if fight.chained <= 0.0 {
+        return Ok((with_pause, expanded + 1));
+    }
+    let at_once = paused(fight.chained, (0.0, 0.0))?;
+    let children = decoder.intern_children(vec![with_pause, at_once])?;
+    let ways_name = decoder.intern("PauseOrChain");
+    let ways = decoder.intern_node(Node {
+        name: ways_name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::UtilitySelector {
+            children,
+            method: SelectionMethod::WeightedRandom,
+            top_n: u64::MAX,
+            preserve_if_no_change: true,
+            always_preserve: false,
+        },
+    })?;
+    // both ways hold the same picker
+    Ok((ways, 2 * (expanded + 1) + 1))
+}
+
 fn build_grid_tree(
     decoder: &mut TreeDecoder,
     archetype: &Archetype,
     (grid, table_rows): (&Grid, Option<&HashSet<String>>),
     actions: &[CageAction],
-    missing_path: &str,
+    (missing_path, fight): (&str, Option<&MeasuredFight>),
 ) -> Result<Option<u32>, DecodeError> {
-    let attacks = discover_grid_attacks(decoder, archetype, (grid, table_rows), actions);
-    if attacks.melee.is_empty() && attacks.ranged_or_spell.is_empty() {
+    let attacks = if fight.is_some() {
+        GridAttacks::default()
+    } else {
+        discover_grid_attacks(decoder, archetype, (grid, table_rows), actions)
+    };
+    if fight.is_none() && attacks.melee.is_empty() && attacks.ranged_or_spell.is_empty() {
         return Ok(None);
     }
 
@@ -814,20 +1075,26 @@ fn build_grid_tree(
         expanded += 2;
     }
 
+    if let Some(fight) = fight {
+        let (picker, nodes) = measured_attacks(
+            decoder,
+            archetype,
+            (grid, actions),
+            fight,
+            (chase_nav, empty),
+        )?;
+        combat_children.push(picker);
+        expanded += nodes;
+    }
     let has_melee = !attacks.melee.is_empty();
     let has_ranged = !attacks.ranged_or_spell.is_empty();
 
     if has_ranged {
         let mut ranged_leaves = Vec::with_capacity(attacks.ranged_or_spell.len());
         for task_id in attacks.ranged_or_spell {
-            let leaf = decoder.intern_node(Node {
-                name: task_id,
-                utility: DEFAULT_UTILITY,
-                interruptable: false,
-                kind: NodeKind::Cage(Box::new(cage_params(task_id, true, empty))),
-            })?;
+            let (leaf, nodes) = stand_in_attack(decoder, grid, task_id, (chase_nav, empty))?;
             ranged_leaves.push(leaf);
-            expanded += 1;
+            expanded += nodes;
         }
         let children = decoder.intern_children(ranged_leaves)?;
         let pick_name = decoder.intern("RangedAttackSel");
@@ -899,14 +1166,9 @@ fn build_grid_tree(
     if has_melee {
         let mut melee_leaves = Vec::with_capacity(attacks.melee.len());
         for task_id in attacks.melee {
-            let leaf = decoder.intern_node(Node {
-                name: task_id,
-                utility: DEFAULT_UTILITY,
-                interruptable: false,
-                kind: NodeKind::Cage(Box::new(cage_params(task_id, true, empty))),
-            })?;
+            let (leaf, nodes) = stand_in_attack(decoder, grid, task_id, (chase_nav, empty))?;
             melee_leaves.push(leaf);
-            expanded += 1;
+            expanded += nodes;
         }
         let children = decoder.intern_children(melee_leaves)?;
         let pick_name = decoder.intern("MeleeAttackSel");
@@ -965,10 +1227,10 @@ fn build_grid_tree(
     }
 
     if let Some(move_task) = move_combat_task {
-        let stop_m = if has_melee {
-            MELEE_CHASE_STOP_M
-        } else {
-            RANGED_CHASE_STOP_M
+        let (from_m, until_m) = match fight {
+            Some(fight) => fight.run_m,
+            None if has_melee => (MELEE_CHASE_STOP_M, MELEE_CHASE_STOP_M),
+            None => (RANGED_CHASE_STOP_M, RANGED_CHASE_STOP_M),
         };
         let nav_name = decoder.intern("ChaseTarget");
         let nav_node = decoder.intern_node(Node {
@@ -988,11 +1250,11 @@ fn build_grid_tree(
                 gates: Box::new(Gates {
                     entry: ConditionGroup {
                         any: false,
-                        conditions: vec![cond_float(dist_key, CompareOp::GreaterThan, stop_m)],
+                        conditions: vec![cond_float(dist_key, CompareOp::GreaterThan, from_m)],
                     },
                     continuation: ConditionGroup {
                         any: false,
-                        conditions: vec![cond_float(dist_key, CompareOp::GreaterThan, stop_m)],
+                        conditions: vec![cond_float(dist_key, CompareOp::GreaterThan, until_m)],
                     },
                     interrupt: ConditionGroup::default(),
                 }),
@@ -1002,12 +1264,14 @@ fn build_grid_tree(
         expanded += 2;
     }
 
-    if let (Some(strafe_id), Some(strafe_cfg)) = (strafe_task, strafe_nav) {
-        let (min_m, max_m) = if has_melee {
-            (MELEE_STRAFE_MIN_M, MELEE_STRAFE_MAX_M)
-        } else {
-            (RANGED_STRAFE_MIN_M, RANGED_STRAFE_MAX_M)
-        };
+    let strafe_m = match fight {
+        Some(fight) => fight.strafe_m,
+        None if has_melee => Some((MELEE_STRAFE_MIN_M, MELEE_STRAFE_MAX_M)),
+        None => Some((RANGED_STRAFE_MIN_M, RANGED_STRAFE_MAX_M)),
+    };
+    if let (Some(strafe_id), Some(strafe_cfg), Some((min_m, max_m))) =
+        (strafe_task, strafe_nav, strafe_m)
+    {
         let strafe_name = decoder.intern("CombatStrafe");
         let strafe_node = decoder.intern_node(Node {
             name: strafe_name,
@@ -1658,6 +1922,90 @@ mod unit_tests {
             archetypes[2].trees[0].tree.is_some(),
             "spider receives a grid-built stand-in tree"
         );
+    }
+
+    /// A charge is one attack of three tasks, and its middle runs to the target; an attack the
+    /// creature has no task for is left out.
+    #[test]
+    fn a_measured_fight_becomes_one_picker_of_its_attacks() {
+        const LIST: &str = "warden/warden.actionlist";
+        const CHARGE: [&str; 3] = [
+            "Charge_Intro_CAGE_Task",
+            "Charge_Loop_CAGE_Task",
+            "Charge_End_CAGE_Task",
+        ];
+        const FIGHT: MeasuredFight = MeasuredFight {
+            tree: "warden",
+            tag: None,
+            attacks: &[
+                MeasuredAttack {
+                    tasks: &CHARGE,
+                    weight: 0.4,
+                    range_m: (7.0, 29.0),
+                    stands_s: Some(5.0),
+                },
+                MeasuredAttack {
+                    tasks: &["Attack_Of_Another_CAGE_Task"],
+                    weight: 0.6,
+                    range_m: (1.0, 5.0),
+                    stands_s: None,
+                },
+            ],
+            chained: 0.0,
+            pause_s: (0.0, 1.5),
+            run_m: (6.0, 2.0),
+            strafe_m: None,
+        };
+        const CHAINS: MeasuredFight = MeasuredFight {
+            chained: 0.4,
+            ..FIGHT
+        };
+        let mut decoder = TreeDecoder::default();
+        let actions = vec![make_action(
+            &mut decoder,
+            LIST,
+            "Charge",
+            WINDOW_DAMAGE,
+            &[],
+        )];
+        let mut tasks = CHARGE.map(|task| (decoder.intern(task), 0)).to_vec();
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("warden/warden.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "warden", "warden", Some(0), &[]);
+        let empty = decoder.intern("");
+        let [charge, other] = FIGHT.attacks else {
+            panic!("two attacks");
+        };
+        let grid = (&grid, actions.as_slice());
+        assert!(playable_tasks(&decoder, &archetype, grid, charge).is_some());
+        assert_eq!(playable_tasks(&decoder, &archetype, grid, other), None);
+        let (_, nodes) = measured_attacks(&mut decoder, &archetype, grid, &FIGHT, (None, empty))
+            .expect("the picker");
+        assert_eq!(
+            nodes, 8,
+            "pause, pick, range, order, three steps and the time of the middle"
+        );
+        let (_, nodes) = measured_attacks(&mut decoder, &archetype, grid, &CHAINS, (None, empty))
+            .expect("the picker");
+        assert_eq!(
+            nodes,
+            2 * 8 + 1,
+            "the draw, then the same with and without a pause"
+        );
+        let (grid, _) = grid;
+        let [start, middle, end] = CHARGE.map(|task| decoder.intern(task));
+        assert_eq!(
+            attack_parts(&decoder, grid, start),
+            [start, middle, end],
+            "its start leads to its middle and its end"
+        );
+        assert_eq!(attack_parts(&decoder, grid, middle), [middle]);
     }
 
     /// The Lost Legacy boss's instance tree is not in `Server.pak`; he runs his base tree, which

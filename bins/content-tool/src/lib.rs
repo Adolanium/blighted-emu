@@ -46,6 +46,7 @@ pub mod level_doors;
 pub mod loot_locks;
 pub mod map_cut;
 pub mod map_tiles;
+pub mod measured_fights;
 pub mod melee_shapes;
 mod minions;
 pub mod mob_prefabs;
