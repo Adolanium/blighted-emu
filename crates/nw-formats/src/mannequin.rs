@@ -980,6 +980,15 @@ impl GridList {
     pub fn names(&self, name: &str) -> bool {
         self.aliased.iter().any(|action| action.name == name)
     }
+
+    /// Whether the creature may play action `name`: its `<AliasMap>` names it in any case, as
+    /// `FUN_142a4f6c0` compares. Observed (retail): the cryptkeepers played
+    /// `GraveDigger_WalkBackFar` 29 times, which their grid writes `Gravedigger_WalkBackFar`.
+    pub fn plays(&self, name: &str) -> bool {
+        self.aliased
+            .iter()
+            .any(|action| action.name.eq_ignore_ascii_case(name))
+    }
 }
 
 /// The names of `list`, split at `separator`, trimmed, the empty ones left out.

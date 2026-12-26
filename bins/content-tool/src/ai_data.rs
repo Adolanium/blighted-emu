@@ -2749,7 +2749,16 @@ impl<'a> CageBuilder<'a> {
             };
             let list = decoder.intern(&list_path);
             for action in actions {
+                let named = grid_list.plays(&action.name);
                 let cage = self.action(decoder, list, action, conditions, animations);
+                // A grid's list holds the moves of other creatures too. Observed (retail,
+                // 109,668 plays of mobs): each play is of an action that the mob's own grid
+                // names; no knight of `Evil_Knights_Combat.actionlist` but the flamekeeper, whose
+                // grid alone names it, plays `Flamekeeper_Phase_2_Transition` at two thirds of
+                // its health.
+                if cage.own_move && !named {
+                    continue;
+                }
                 let name = cage.action;
                 let key = serde_json::to_vec(&cage).unwrap_or_default();
                 let index = match self.index.get(&key) {
@@ -2766,7 +2775,7 @@ impl<'a> CageBuilder<'a> {
                     .iter()
                     .map(|task| decoder.intern(task))
                     .collect();
-                found.push((grid_list.names(&action.name), name, action_tasks, index));
+                found.push((named, name, action_tasks, index));
             }
         }
         let mut tasks: BTreeMap<NameId, u32> = BTreeMap::new();
@@ -3480,6 +3489,43 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// A cut of `evil_knights_longsword.grid` and `evil_knights_combat.actionlist` (build
+    /// 25810808): the grid does not name the flamekeeper's move. It writes the other in another
+    /// case, as `cryptkeeper.grid` does.
+    #[test]
+    fn a_grid_takes_only_the_own_moves_that_it_names() {
+        const GRID: &str = r#"<Grid><ActionLists><ActionList Path="Knights.actionlist"><AliasMap><Action ActionName="empower" Alias="Reaction"/></AliasMap></ActionList></ActionLists></Grid>"#;
+        let action = |name: &str| {
+            format!(
+                r#"<Action Name="{name}" FragmentName="{name}">
+  <ActivationCondition><IfHealthPercentage Comparison="LessThanOrEqual" Percentage="0.66"/></ActivationCondition>
+  <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.2"/></DeactivationCondition>
+  <Activities><SetReactionFragment><Default ReactionTablePath="CAGE/EmptyReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment></Activities>
+ </Action>"#
+            )
+        };
+        let text = format!(
+            "<ActionList><Actions>{}{}</Actions></ActionList>",
+            action("Flamekeeper_Phase_2_Transition"),
+            action("Empower")
+        );
+        let lists = HashMap::from([(
+            "knights.actionlist".to_owned(),
+            list_actions(&text).expect("list"),
+        )]);
+        let (known, roots) = (lengths(&[]), root_clips());
+        let mut builder = CageBuilder::new(&lists, &known, &roots);
+        let mut decoder = TreeDecoder::default();
+        let grid_lists = CageGrid::lists(GRID).expect("grid");
+        let index = builder.grid(&mut decoder, &grid_lists, Animations::default());
+        let names: Vec<&str> = index
+            .actions
+            .iter()
+            .map(|(name, _)| decoder.name(*name))
+            .collect();
+        assert_eq!(names, ["Empower"]);
     }
 
     #[test]
