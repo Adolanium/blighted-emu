@@ -26,7 +26,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 15;
+const SCHEMA_VERSION: u32 = 17;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +57,16 @@ pub struct Vision {
     pub angle_deg: f32,
     /// `m_visionDistance` (metres; -1: none).
     pub distance_m: f32,
+}
+
+/// How far a creature hears a player that moves: the radii (`audioRadius`) of the noise list
+/// that its perception component names (`m_AIAudioTriggerConfiguration`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Hearing {
+    /// Of `Movement_Stand` (metres): a player who walks or runs upright.
+    pub moving_m: f32,
+    /// Of `Sprint_Stand` (metres).
+    pub sprinting_m: f32,
 }
 
 /// One `m_navConfigs` entry of the slice navigation profile.
@@ -111,6 +121,8 @@ pub struct Archetype {
     pub ambient_vision: Option<Vision>,
     /// `m_combatVisionProfile`.
     pub combat_vision: Option<Vision>,
+    /// Its noise list; `None` when the slice names none.
+    pub hearing: Option<Hearing>,
     /// `m_groupAggroDistance` (metres).
     pub group_aggro_distance: Option<f32>,
     /// `m_groupAggroShareCap`.
@@ -1576,6 +1588,7 @@ mod tests {
                 auto_evaluation_s: None,
                 ambient_vision: None,
                 combat_vision: None,
+                hearing: None,
                 group_aggro_distance: None,
                 group_aggro_cap: None,
                 call_classes: Vec::new(),

@@ -398,6 +398,7 @@ impl Build {
             auto_evaluation_s: None,
             ambient_vision: None,
             combat_vision: None,
+            hearing: None,
             group_aggro_distance: None,
             group_aggro_cap: None,
             call_classes: Vec::new(),

@@ -92,17 +92,13 @@ use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
 /// them at -113 and -115 deg, out of their cone of 90 deg to each side; the client default is
 /// 2.5 m and the server profile is Unknown).
 pub(crate) const IMMEDIATE_VICINITY_M: f32 = 3.8;
-/// A mob that sees hears a player who runs this near, at any bearing (Inferred value: the
-/// perception profile's `m_radiusOfHearing` is in no file we hold). Retail, 8 ledgers of the
-/// starting zone, alert starts with the player at 50 to 110 deg off the mob's facing and
-/// moving at 2 m/s or more: 38, at a median of 6.06 m; the mobs note of 2026-10-31: two
-/// sailors alerted with a player running in from behind at 5.9 and 7.2 m, and a player who
-/// stood for up to 2 s at 4.9 to 6.6 m behind them caused no alert. Live 2026-11-26 01:49: a
-/// grenadier did not notice a player who came to 5.2 m behind it.
-const HEARING_M: f32 = 6.0;
-/// A player this fast is heard, m/s (Inferred: above a walk, below the run of 5 m/s; the retail
-/// alerts above were counted from 2 m/s).
-const HEARD_SPEED_MPS: f32 = 2.0;
+/// A player this fast makes the noise of one that moves, m/s. Observed (retail, passes outside
+/// the sight cone of a mob, up to 3.5 m from it): one at 0.5 to 3 m/s woke it 93 times of 95, as
+/// one at a run did.
+const HEARD_SPEED_MPS: f32 = 0.5;
+/// A player this fast makes the noise of a sprint, m/s. Inferred: the middle between the run of
+/// `playeractions_nav.actionlist` (4.0) and the sprint of `playeractions_sprint.actionlist` (5.5).
+const SPRINT_NOISE_MPS: f32 = 4.75;
 /// The least time between two looks at how far a player moved, ms (our engineering limit: a
 /// speed over a shorter time is a single input step).
 const HEARING_SAMPLE_MS: u64 = 500;
@@ -1721,7 +1717,7 @@ struct MindState {
     scale: f32,
     /// Its creature's body at the slice's size ([`TreeMind::set_body`]).
     body: MobBody,
-    /// Where and when it last placed each player within [`HEARING_M`] ([`Self::hears`]).
+    /// Where and when it last placed each player near enough to hear ([`Self::hears`]).
     heard: Vec<(u64, Position, u64)>,
     reach: Option<ReachCheck>,
     statuses: Vec<NameId>,
@@ -1809,7 +1805,7 @@ enum TargetReason {
     Threat,
     /// It saw a player in its ambient vision.
     Sight,
-    /// It heard a player run near it, out of its sight ([`HEARING_M`]).
+    /// It heard a player move near it, out of its sight ([`Hearing`]).
     Hearing,
 }
 
@@ -2266,24 +2262,51 @@ impl MindState {
         self.path.is_some()
     }
 
-    /// The players of `seen` that the mob at `at` hears at `now_ms`: those within
-    /// [`HEARING_M`] that moved at [`HEARD_SPEED_MPS`] or more since it last placed them, at
-    /// least [`HEARING_SAMPLE_MS`] ago. A player it places for the first time is not heard yet.
-    fn hears(&mut self, at: Position, seen: &[Seen], now_ms: u64) -> Vec<u64> {
-        let near = |player: &&Seen| player.position.horizontal_distance(at) <= HEARING_M;
+    /// What the stealth of `player` takes off the mob's senses; `None` when it has none.
+    fn stealth_of(&self, player: u64) -> Option<StealthSenses> {
+        self.stealth_senses
+            .filter(|_| self.stealthed.contains(&player))
+    }
+
+    /// How near `player` is noticed at any bearing, and in the sight cone of `distance_m`.
+    /// Inferred: a stealthed one is not noticed at any bearing from farther than in the cone
+    /// (the least distance of the server's `ai-perception-vision-distance-minimum-for-stealth`
+    /// is Unknown).
+    fn sight_of(&self, player: u64, distance_m: f32) -> (f32, f32) {
+        self.stealth_of(player)
+            .map_or((IMMEDIATE_VICINITY_M, distance_m), |senses| {
+                let sight_m = distance_m + senses.sight_m;
+                (sight_m.min(IMMEDIATE_VICINITY_M), sight_m)
+            })
+    }
+
+    /// The players of `seen` that the mob at `at` hears at `now_ms`: those that moved
+    /// ([`HEARD_SPEED_MPS`]) or sprinted ([`SPRINT_NOISE_MPS`]) within the radius of that noise
+    /// in `hearing`, since it last placed them at least [`HEARING_SAMPLE_MS`] ago. A player it
+    /// places for the first time is not heard yet. Observed (retail): outside the sight cone 95 to
+    /// 100 % of the moving players up to 3.75 m woke a plain mob (radii 3 and 4 m), 20 to 40 %
+    /// farther out, with no step at 6 m; spring stags (10 and 20 m) woke at 14 to 18 m.
+    fn hears(&mut self, hearing: Hearing, at: Position, seen: &[Seen], now_ms: u64) -> Vec<u64> {
+        let farthest_m = hearing.moving_m.max(hearing.sprinting_m);
+        // a player so near is noticed anyway
+        if farthest_m <= IMMEDIATE_VICINITY_M {
+            return Vec::new();
+        }
+        let near = |player: &&Seen| player.position.horizontal_distance(at) <= farthest_m;
         self.heard
             .retain(|(entity, ..)| seen.iter().filter(near).any(|p| p.entity == *entity));
         let mut heard = Vec::new();
         for player in seen.iter().filter(near) {
-            let Some((_, from, since_ms)) = self
+            let Some(place) = self
                 .heard
-                .iter_mut()
-                .find(|(entity, ..)| *entity == player.entity)
+                .iter()
+                .position(|(entity, ..)| *entity == player.entity)
             else {
                 self.heard.push((player.entity, player.position, now_ms));
                 continue;
             };
-            let elapsed_ms = now_ms.saturating_sub(*since_ms);
+            let (_, from, since_ms) = self.heard[place];
+            let elapsed_ms = now_ms.saturating_sub(since_ms);
             if elapsed_ms < HEARING_SAMPLE_MS {
                 continue;
             }
@@ -2294,7 +2317,7 @@ impl MindState {
             if speed_mps >= HEARD_SPEED_MPS {
                 heard.push(player.entity);
             }
-            (*from, *since_ms) = (player.position, now_ms);
+            self.heard[place] = (player.entity, player.position, now_ms);
         }
         heard
     }
@@ -2607,7 +2630,11 @@ impl MindState {
             && !passive
             && let Some((angle_deg, distance_m)) = self.vision(ai, false)
         {
-            let heard = self.hears(at, seen, around.now_ms);
+            let heard = ai
+                .arch(self.archetype)
+                .and_then(|arch| arch.hearing)
+                .map(|hearing| self.hears(hearing, at, seen, around.now_ms))
+                .unwrap_or_default();
             let yaw = self.yaw;
             let in_sight = |player: &Seen| {
                 let distance = player.position.horizontal_distance(at);
@@ -6293,6 +6320,7 @@ mod tests {
     use nw_ai::node::{ActionTarget, AssetRef, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
+    use nw_sim_core::character::SPRINT_SPEED_MPS;
     use nw_sim_core::test_support::FlatGround;
     use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M};
     use nw_world::records::SpawnAi as DesignSpawn;
@@ -7457,9 +7485,61 @@ mod tests {
         );
     }
 
+    /// Retail: spring stags (10 m, a sprint 20 m) woke at 14 to 18 m, no step at 6 m for the
+    /// plain mobs (3 m, a sprint 4 m).
     #[test]
-    fn a_mob_hears_a_player_who_runs_near_it_and_not_one_who_stands_or_is_far() {
+    fn a_mob_hears_a_moving_player_within_the_radius_of_its_noise() {
         const RUNNER: u64 = 7;
+        const STAG: Hearing = Hearing {
+            moving_m: 10.0,
+            sprinting_m: 20.0,
+        };
+        const PLAIN: Hearing = Hearing {
+            moving_m: 3.0,
+            sprinting_m: 4.0,
+        };
+        const DEAF: Hearing = Hearing {
+            moving_m: 0.0,
+            sprinting_m: 0.0,
+        };
+        const RUN_MPS: f32 = 4.0;
+        let ai = test_ai(&[]);
+        // whether a player who comes at `speed_mps` to `to_m` from the mob is heard there
+        let heard = |hearing: Hearing, to_m: f32, speed_mps: f32| {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let at = |metres: f32| {
+                [Seen {
+                    entity: RUNNER,
+                    position: east(metres),
+                }]
+            };
+            let step_m = speed_mps * HEARING_SAMPLE_MS as f32 / MS_PER_S;
+            // from beside the mob outwards, so that both places are near
+            let first = mind.state.hears(hearing, START, &at(to_m - step_m), 0);
+            assert!(first.is_empty(), "the first look only places the player");
+            !mind
+                .state
+                .hears(hearing, START, &at(to_m), HEARING_SAMPLE_MS)
+                .is_empty()
+        };
+        assert!(heard(STAG, 9.0, RUN_MPS));
+        assert!(!heard(STAG, 9.0, 0.0), "it stands");
+        assert!(!heard(STAG, 15.0, RUN_MPS));
+        assert!(heard(STAG, 15.0, SPRINT_SPEED_MPS), "a sprint");
+        assert!(!heard(PLAIN, 5.5, RUN_MPS));
+        assert!(!heard(DEAF, 3.0, RUN_MPS));
+    }
+
+    /// Game data: `AITargetingData` row `Solo` takes 9.5 m off the sight and 100 m off the
+    /// hearing for a stealthed player.
+    #[test]
+    fn a_stealthed_player_is_noticed_only_close_by() {
+        use super::test_support::TEST_SIGHT_M;
+        const HIDER: u64 = 7;
+        const SOLO: StealthSenses = StealthSenses {
+            sight_m: -9.5,
+            hearing_m: -100.0,
+        };
         let ai = test_ai(&[]);
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let at = |metres: f32| {

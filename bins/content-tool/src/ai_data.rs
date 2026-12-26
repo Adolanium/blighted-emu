@@ -129,6 +129,7 @@ const AUTO_EVALUATE: &str = "m_autoEvaluateBlackboardVariables";
 const AUTO_EVALUATION_FREQUENCY: &str = "m_autoEvaluationFrequency";
 const AMBIENT_VISION: &str = "m_ambientVisionProfile";
 const COMBAT_VISION: &str = "m_combatVisionProfile";
+const NOISE_LIST: &str = "m_AIAudioTriggerConfiguration";
 const VISION_ANGLE: &str = "m_visionAngle";
 const VISION_DISTANCE: &str = "m_visionDistance";
 const GROUP_AGGRO_DISTANCE: &str = "m_groupAggroDistance";
@@ -344,6 +345,8 @@ struct SliceAi {
     auto_evaluation_s: Option<f32>,
     ambient_vision: Option<Vision>,
     combat_vision: Option<Vision>,
+    /// The noise list it hears by (`.virtualaudiodb`).
+    noise_list: Option<String>,
     group_aggro_distance: Option<f32>,
     group_aggro_cap: Option<u32>,
     /// `m_targetSelectionSharingFilter`.
@@ -569,6 +572,9 @@ impl SliceAi {
             }
         };
         slice.targeting_profile = asset(decoder, TARGETING_PROFILE)?;
+        slice.noise_list = asset(decoder, NOISE_LIST)?
+            .and_then(|asset| asset.hint)
+            .map(|hint| decoder.name(hint).to_lowercase());
         slice.grid = asset(decoder, ACTION_GRID)?
             .and_then(|asset| asset.hint)
             .map(|hint| decoder.name(hint).to_owned());
@@ -1699,6 +1705,11 @@ pub fn build_ai_data(
     }
     drop(slice_bytes);
     let filters = collision_filters(source)?;
+    let noise_lists = slices
+        .values()
+        .filter_map(|slice| slice.noise_list.clone())
+        .collect();
+    let hearings = hearing::hearings(source, &noise_lists, &mut report)?;
     let tables = damage_tables(source, &slices, &mut report)?;
     let grid_paths: HashSet<String> = slices
         .values()
@@ -1896,6 +1907,11 @@ pub fn build_ai_data(
             auto_evaluation_s: slice.auto_evaluation_s,
             ambient_vision: slice.ambient_vision,
             combat_vision: slice.combat_vision,
+            hearing: slice
+                .noise_list
+                .as_ref()
+                .and_then(|list| hearings.get(list))
+                .copied(),
             group_aggro_distance: slice.group_aggro_distance,
             group_aggro_cap: slice.group_aggro_cap,
             call_classes: slice
