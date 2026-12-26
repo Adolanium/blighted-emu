@@ -71,8 +71,7 @@ use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_REACH_M, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
-    WAYPOINT_REACHED_M, find_path, first_floor_step, floor_line, height_after_move,
-    stand_after_move,
+    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
 };
 use nw_sim_core::{
     CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
@@ -1134,28 +1133,65 @@ fn short_of_target(
     }
 }
 
-/// The end of a move from `from` toward `to` over the floors ([`floor_line`]), and whether the
-/// straight line took it there; when the straight line is blocked, the move of the same length
-/// along the nearest turn of [`DETOUR_TURNS_DEG`] that is free.
+/// The end of a mob's step from `from` to `to` over the floors ([`floor_line`]), and whether it
+/// went straight: straight over the map, else over closed cells of a free `leg` of its way
+/// ([`step_on_leg`]), else a step of the same length along the nearest turn of
+/// [`DETOUR_TURNS_DEG`] that is free.
 pub(crate) fn floor_move(
     ground: &dyn Ground,
     from: Position,
     to: Position,
+    leg: Option<[Position; 2]>,
     max_slope_deg: Option<f32>,
 ) -> Option<(Position, bool)> {
-    floor_line(ground, from, to, max_slope_deg)
+    let over_the_map = |to: Position| {
+        let end = floor_line(ground, from, to, max_slope_deg)?;
+        // A line into a ring of the map ends beyond it, up to half a metre past the step: the mob
+        // walks through the ring at its own speed.
+        if from.horizontal_distance(end) > from.horizontal_distance(to) {
+            floor_line(&OffMap(ground), from, to, max_slope_deg).or(Some(end))
+        } else {
+            Some(end)
+        }
+    };
+    let straight = || {
+        over_the_map(to)
+            .or_else(|| leg.and_then(|leg| step_on_leg(ground, leg, from, to, max_slope_deg)))
+    };
+    let turned_aside = || {
+        let length = from.horizontal_distance(to);
+        let toward = yaw_toward(from, to);
+        DETOUR_TURNS_DEG
+            .iter()
+            .find_map(|degrees| over_the_map(ahead(from, turned(toward, *degrees), length)))
+    };
+    straight()
         .map(|end| (end, true))
-        .or_else(|| {
-            let length = from.horizontal_distance(to);
-            let toward = yaw_toward(from, to);
-            DETOUR_TURNS_DEG
-                .iter()
-                .find_map(|degrees| {
-                    let side = ahead(from, turned(toward, *degrees), length);
-                    floor_line(ground, from, side, max_slope_deg)
-                })
-                .map(|end| (end, false))
-        })
+        .or_else(|| turned_aside().map(|end| (end, false)))
+}
+
+/// The end of a step from `from` to `to` that the walk map refuses on `leg`, a part of a way
+/// that is free as a whole ([`PathPlan::leg`]): the step goes over the closed cells there. The
+/// places that a line is checked at lie up to [`FLOOR_STEP_M`] apart from its start on, so a
+/// shorter line can meet a closed cell that the whole one steps over: a bloated corpse at
+/// (10418.54, 3305.83) failed 67 steps of 0.33 and 0.36 m on its way (play of 2026-12-26).
+/// `None` for a step more than [`WAYPOINT_REACHED_M`] beside the leg (a mob begins a leg up to
+/// that far from its start), and when the leg is not free any more (a gate that closed).
+fn step_on_leg(
+    ground: &dyn Ground,
+    [start, end]: [Position; 2],
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+) -> Option<Position> {
+    let flat = |at: Position| [at.x, at.y];
+    let beside_m = |at| segments_apart_m(flat(at), flat(at), flat(start), flat(end));
+    if beside_m(from).max(beside_m(to)) > WAYPOINT_REACHED_M {
+        return None;
+    }
+    // The short line first: a wall before the mob costs no look at the whole leg.
+    let step = floor_line(&OffMap(ground), from, to, max_slope_deg)?;
+    floor_line(ground, start, end, max_slope_deg).map(|_| step)
 }
 
 /// Whether a mob at `from` reaches `to` over the floors: straight, or around one solid through a
@@ -2343,6 +2379,7 @@ impl MindState {
         }
         Some(PathPlan {
             goal,
+            from,
             points: back.into_iter().rev().chain([goal]).collect(),
             next: 0,
             complete: true,
@@ -3295,12 +3332,13 @@ impl MindState {
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
         let mut short_of_point = false;
-        // The place on its way that it steers at in this step; a strafe looks at no way.
-        let steered_at = self
+        // The part of its way that it walks in this step, also when the step reaches the part's
+        // end and the way goes on from there; a strafe looks at no way.
+        let leg = self
             .path
             .as_ref()
             .filter(|_| !matches!(motion.kind, MotionKind::Strafe { .. }))
-            .and_then(PathPlan::next_point);
+            .and_then(PathPlan::leg);
         let outcome = match motion.kind {
             MotionKind::To(goal) => {
                 let arrived = steer_along(
@@ -3390,17 +3428,8 @@ impl MindState {
         {
             self.forget_other_goals(goal);
         }
-        // The map refuses a step of a tick on a way whose search stepped over the closed cells
-        // there: the mob walks over them at its own speed, no further than that step went.
-        let on_the_way = || {
-            let point = steered_at.filter(|_| self.path.is_some())?;
-            let over = first_floor_step(ground, *at, point, max_slope)?;
-            let step = mover.position;
-            let past = at.horizontal_distance(step) > at.horizontal_distance(over);
-            let to = if past { over } else { step };
-            floor_line(&OffMap(ground), *at, to, max_slope).map(|end| (end, true))
-        };
-        let moved = floor_move(ground, *at, mover.position, max_slope).or_else(on_the_way);
+        let leg = leg.filter(|_| self.path.is_some());
+        let moved = floor_move(ground, *at, mover.position, leg, max_slope);
         let outcome = match moved {
             Some((on_floor, straight)) => {
                 *at = stand_after_move(ground, on_floor);
@@ -7204,12 +7233,12 @@ mod tests {
     /// the steps of a way search go over both. With `wall`, a wall stands in the second strip.
     struct Strips {
         wall: bool,
+        lane_half_m: f32,
     }
 
     impl Strips {
         const CLOSED_M: [(f32, f32); 2] = [(0.1, 0.2), (0.28, 0.6)];
         const WALL_M: f32 = 0.45;
-        const LANE_HALF_M: f32 = 0.05;
     }
 
     impl Ground for Strips {
@@ -7228,8 +7257,8 @@ mod tests {
 
         fn closed_by_walk_map(&self, feet: Position) -> bool {
             let (x, y) = (feet.x - START.x, feet.y - START.y);
-            x < -Self::LANE_HALF_M
-                || y.abs() > Self::LANE_HALF_M
+            x < -self.lane_half_m
+                || y.abs() > self.lane_half_m
                 || Self::CLOSED_M
                     .iter()
                     .any(|(west, east)| (*west..=*east).contains(&x))
@@ -7240,13 +7269,16 @@ mod tests {
     /// steps of its ticks ended in a closed strip of the walk map.
     #[test]
     fn a_mob_walks_a_way_whose_strip_refuses_the_step_of_a_tick() {
-        const STEP_MS: u64 = 150;
+        /// A tick of a mob in a fight, near a player, far from one, and one between.
+        const STEPS_MS: [u64; 4] = [33, 98, CALM_MS, 333];
+        const CALM_MS: u64 = 150;
         const STEP_M: f32 = 0.3;
+        const SPEED_MPS: f32 = 2.0;
         const UNTIL_MS: u64 = 10_000;
         const SLOT: Slot = 1;
         const WALK: Steering = Steering {
-            max_speed_mps: 2.0,
-            min_speed_mps: 2.0,
+            max_speed_mps: SPEED_MPS,
+            min_speed_mps: SPEED_MPS,
             acceleration_mps2: 10.0,
             deceleration_mps2: 10.0,
             turn_rate_deg_s: 720.0,
@@ -7255,11 +7287,23 @@ mod tests {
         /// The body of a player lets the mob come this far, into the second strip.
         const BEFORE_A_PLAYER_M: f32 = 0.5;
         const ROUNDING_M: f32 = 1e-3;
-        const OPEN: Strips = Strips { wall: false };
+        const OPEN: Strips = Strips {
+            wall: false,
+            lane_half_m: 0.05,
+        };
+        const WALLED: Strips = Strips { wall: true, ..OPEN };
+        /// Wide enough for a mob [`ASIDE_M`] beside its way, between the strips.
+        const WIDE: Strips = Strips {
+            lane_half_m: 0.45,
+            ..OPEN
+        };
+        const ASIDE_M: f32 = 0.4;
+        const BETWEEN_M: f32 = 0.22;
         let ai = test_ai(&[]);
         let goal = east(3.0);
         let way = PathPlan {
             goal,
+            from: START,
             points: vec![goal],
             next: 0,
             complete: true,
@@ -7269,10 +7313,15 @@ mod tests {
         };
         let searched = find_path(&OPEN, START, goal, None, MOB_BODY.radius_m, false);
         assert_eq!(searched.as_ref(), Some(&way), "the search's way");
-        // Where a move of `kind` ends that has the way from its start, and whether it asked for
-        // another way.
-        let walk = |ground: &Strips, kind, player: Option<Position>| {
-            assert_eq!(floor_move(ground, START, east(STEP_M), None), None);
+        assert_eq!(floor_move(&OPEN, START, east(STEP_M), None, None), None);
+        // Where a move of `kind` from `from` on `way` in steps of `step_ms` ends, and whether it
+        // asked for another way.
+        let walk = |ground: &Strips,
+                    way: &PathPlan,
+                    from,
+                    kind,
+                    player: Option<Position>,
+                    step_ms: u64| {
             let seen = player.map(|position| Seen {
                 entity: 7,
                 position,
@@ -7287,8 +7336,8 @@ mod tests {
                 to_waypoint: false,
                 start: None,
             });
-            let mut at = START;
-            for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+            let mut at: Position = from;
+            for now_ms in (0..UNTIL_MS).step_by(step_ms as usize) {
                 let before = at;
                 let around = Surroundings {
                     now_ms,
@@ -7301,12 +7350,12 @@ mod tests {
                     paths: None,
                 };
                 #[allow(clippy::cast_precision_loss, reason = "a step of a few ticks")]
-                let dt_s = STEP_MS as f32 / MS_PER_S;
+                let dt_s = step_ms as f32 / MS_PER_S;
                 mind.state
                     .move_and_turn(&ai, &mut mind.brain, &mut at, player, &around, dt_s);
                 assert!(
-                    before.horizontal_distance(at) <= STEP_M + ROUNDING_M,
-                    "no faster than its walk: {before:?} {at:?}"
+                    before.horizontal_distance(at) <= SPEED_MPS * dt_s + ROUNDING_M,
+                    "no faster than its walk, {step_ms} ms: {before:?} {at:?}"
                 );
                 if mind.state.motion.is_none() {
                     break;
@@ -7318,27 +7367,61 @@ mod tests {
             )
         };
         let to_goal = MotionKind::To(goal);
-        let (end, asked) = walk(&OPEN, to_goal, None);
-        assert!(
-            end.horizontal_distance(goal) <= WALK.arrival_m,
-            "it walks the way: {end:?}"
-        );
-        assert!(!asked, "it walks the way that it has");
-        let (walled, _) = walk(&Strips { wall: true }, to_goal, None);
-        assert_eq!(walled, START, "no step goes through a wall");
         let player = east(TEST_STOP_M + BEFORE_A_PLAYER_M);
-        let (beside, _) = walk(&OPEN, to_goal, Some(player));
-        assert!(
-            beside.horizontal_distance(player) >= TEST_STOP_M - ROUNDING_M,
-            "no step goes into a player: {beside:?}"
-        );
+        for step_ms in STEPS_MS {
+            let (end, asked) = walk(&OPEN, &way, START, to_goal, None, step_ms);
+            assert!(
+                end.horizontal_distance(goal) <= WALK.arrival_m,
+                "it walks the way in steps of {step_ms} ms: {end:?}"
+            );
+            assert!(!asked, "it walks the way that it has, {step_ms} ms");
+            let (walled, _) = walk(&WALLED, &way, START, to_goal, None, step_ms);
+            assert!(
+                walled.horizontal_distance(START) < Strips::CLOSED_M[0].0,
+                "no step goes through a gate that closed after the search, {step_ms} ms: {walled:?}"
+            );
+            let (beside, _) = walk(&OPEN, &way, START, to_goal, Some(player), step_ms);
+            assert!(
+                beside.horizontal_distance(player) >= TEST_STOP_M - ROUNDING_M,
+                "no step goes into a player, {step_ms} ms: {beside:?}"
+            );
+            let pushed = Position {
+                y: START.y + ASIDE_M,
+                ..east(BETWEEN_M)
+            };
+            let leg = way.leg().expect("a way to walk");
+            let ahead = Position {
+                y: pushed.y,
+                ..east(BETWEEN_M + STEP_M)
+            };
+            assert_eq!(step_on_leg(&WIDE, leg, pushed, ahead, None), None);
+            let (back, _) = walk(&WIDE, &way, pushed, to_goal, None, step_ms);
+            assert!(
+                back.horizontal_distance(goal) <= WALK.arrival_m,
+                "a push beside the way holds no mob, {step_ms} ms: {back:?}"
+            );
+            let south = Position {
+                y: START.y - ASIDE_M,
+                ..START
+            };
+            let with_a_turn = PathPlan {
+                from: south,
+                points: vec![START, goal],
+                ..way.clone()
+            };
+            let (turned, asked) = walk(&WIDE, &with_a_turn, south, to_goal, None, step_ms);
+            assert!(
+                turned.horizontal_distance(goal) <= WALK.arrival_m && !asked,
+                "it walks over a strip right behind a turn, {step_ms} ms: {turned:?}"
+            );
+        }
         let strafe = MotionKind::Strafe {
             ideal_m: (0.0, 10.0),
             left: true,
             until_ms: UNTIL_MS,
             facing: StrafeFacing::TurnRate,
         };
-        let (strafed, _) = walk(&OPEN, strafe, Some(east(5.0)));
+        let (strafed, _) = walk(&OPEN, &way, START, strafe, Some(east(5.0)), CALM_MS);
         assert_eq!(strafed, START, "an old way opens no strip to a strafe");
     }
 
@@ -7757,6 +7840,7 @@ mod tests {
         };
         let partial = PathPlan {
             goal,
+            from: START,
             points: Vec::new(),
             next: 0,
             complete: false,
@@ -8090,7 +8174,7 @@ mod tests {
         const STEP_M: f32 = 0.5;
         let before = east(1.75);
         let into = east(1.75 + STEP_M);
-        let (moved, straight) = floor_move(&Rock, before, into, None).expect("a free turn");
+        let (moved, straight) = floor_move(&Rock, before, into, None, None).expect("a free turn");
         assert!(!straight, "turned aside");
         assert!(moved.x - START.x < 2.0, "not into the rock");
         assert!(
@@ -8098,7 +8182,7 @@ mod tests {
             "the same step length"
         );
         assert_eq!(
-            floor_move(&Rock, START, east(1.0), None),
+            floor_move(&Rock, START, east(1.0), None, None),
             Some((east(1.0), true)),
             "straight"
         );
@@ -10198,6 +10282,70 @@ mod tests {
         assert_eq!(pick(WANDER_M), None);
         let home = pick(HOME_M).expect("the walk home");
         assert!(home.horizontal_distance(START) <= HOME_M + 1e-3, "{home:?}");
+    }
+
+    /// A run config picks a point around its target. With the target in deep water no such point
+    /// is free, and the mob runs to the shore, not nowhere.
+    #[test]
+    fn a_mob_runs_to_the_shore_when_its_target_is_in_deep_water() {
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 15_000;
+        const PICK_M: (f32, f32) = (1.5, 2.0);
+        const SHORE_M: f32 = 8.0;
+        const SWIMMER_M: f32 = 14.0;
+        const NEAR_SHORE_M: f32 = 1.0;
+        /// Flat ground with deep water east of [`SHORE_M`].
+        struct Lake;
+        impl Ground for Lake {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                feet.x - START.x > SHORE_M
+            }
+        }
+        let mut data = test_support::test_ai_data();
+        let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+        let value = |metres: f32| Param::literal(Value::Float(metres));
+        let run = data.archetypes[0]
+            .nav_configs
+            .iter_mut()
+            .find(|config| config.kind == kind)
+            .expect("the run config");
+        run.select_position = Some(SelectPositionParams {
+            origin: PositionType::Target,
+            anchor: PositionType::Own,
+            range_min: value(PICK_M.0),
+            range_max: value(PICK_M.1),
+            ..test_support::exact_pick()
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let pool = PathPool::new(std::sync::Arc::new(Lake), 1, PATH_ASK_LIFE).expect("a pool");
+        let seen = [Seen {
+            entity: 7,
+            position: east(SWIMMER_M),
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let (mut at, mut farthest_m) = (START, 0.0f32);
+        for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+            let pending = mind.state.pending_path;
+            let around = Surroundings {
+                paths: Some(&pool),
+                ..alone_with(now_ms, &seen, &Lake)
+            };
+            mind.step(&ai, &mut at, &around);
+            assert!(!Lake.no_stand(at), "never in the water: {at:?}");
+            farthest_m = farthest_m.max(at.x - START.x);
+            if mind
+                .state
+                .pending_path
+                .is_some_and(|ask| Some(ask) != pending)
+            {
+                mind.path_answered(&ai, &Lake, first_answer(&pool));
+            }
+        }
+        assert!(farthest_m > SHORE_M - NEAR_SHORE_M, "{farthest_m}");
     }
 
     /// Play of 2026-12-26: a pick down a slope hung in the air at the height of its origin.

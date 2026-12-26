@@ -9296,7 +9296,7 @@ mod retail_tests {
                         y: at.y + (point.y - at.y) * share,
                         z: at.z,
                     };
-                    match crate::mob_ai::floor_move(walked, at, step, None) {
+                    match crate::mob_ai::floor_move(walked, at, step, None, None) {
                         Some((stepped, _)) => at = stepped,
                         None => break 'way,
                     }

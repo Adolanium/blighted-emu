@@ -119,20 +119,6 @@ pub fn floor_line(
     LineStart::new(ground, from).line(ground, to, max_slope_deg)
 }
 
-/// The end of the first step of the [`floor_line`] from `from` to `to`, checked at the same
-/// places as the whole line. A shorter line to a place on the way is checked at other places, and
-/// can meet a closed cell of the walk map that the whole line steps over: a bloated corpse at
-/// (10418.54, 3305.83) failed 67 steps of 0.33 and 0.36 m on a way whose search went on in steps
-/// of 0.47 m (play of 2026-12-26).
-pub fn first_floor_step(
-    ground: &dyn Ground,
-    from: Position,
-    to: Position,
-    max_slope_deg: Option<f32>,
-) -> Option<Position> {
-    LineStart::new(ground, from).steps(ground, to, max_slope_deg, 1)
-}
-
 /// The start of a [`floor_line`]: the lines of a search that begin at one place share it.
 #[derive(Debug, Clone, Copy)]
 struct LineStart {
@@ -162,17 +148,6 @@ impl LineStart {
         to: Position,
         max_slope_deg: Option<f32>,
     ) -> Option<Position> {
-        self.steps(ground, to, max_slope_deg, u32::MAX)
-    }
-
-    /// The end of the first steps, at most `most`, of the [`floor_line`] from here to `to`.
-    fn steps(
-        self,
-        ground: &dyn Ground,
-        to: Position,
-        max_slope_deg: Option<f32>,
-        most: u32,
-    ) -> Option<Position> {
         let Self {
             from,
             stand: mut last,
@@ -191,7 +166,7 @@ impl LineStart {
         // of the walk map that the line is in ([`ring_end`]).
         let mut open_at = last;
         let mut beyond_ring = None;
-        for step in 1..=steps.min(most) {
+        for step in 1..=steps {
             // A few hundred steps.
             #[allow(clippy::cast_precision_loss, reason = "a few hundred steps")]
             let share = step as f32 / steps as f32;
@@ -388,6 +363,8 @@ const NEIGHBOURS: [(i32, i32); 8] = [
 pub struct PathPlan {
     /// The goal it was searched for.
     pub goal: Position,
+    /// The place it was searched from.
+    pub from: Position,
     /// Its places after the start, the last at the goal (or nearest to it).
     pub points: Vec<Position>,
     /// The next place to walk to.
@@ -415,6 +392,7 @@ impl PathPlan {
         let from_goal_m = from.horizontal_distance(goal);
         Self {
             goal,
+            from,
             points: Vec::new(),
             next: 0,
             complete: false,
@@ -427,6 +405,18 @@ impl PathPlan {
     /// The next place to walk to; `None` once the way is walked.
     pub fn next_point(&self) -> Option<Position> {
         self.points.get(self.next).copied()
+    }
+
+    /// The part of the way that the mob walks: from the place before the next one to the next one;
+    /// `None` once the way is walked. The search found a free [`floor_line`] over it.
+    pub fn leg(&self) -> Option<[Position; 2]> {
+        let start = self
+            .next
+            .checked_sub(1)
+            .and_then(|before| self.points.get(before))
+            .copied()
+            .unwrap_or(self.from);
+        self.next_point().map(|point| [start, point])
     }
 
     /// The next place is reached.
@@ -793,6 +783,7 @@ fn plan(
     }
     PathPlan {
         goal,
+        from: nodes[0].at,
         points,
         next: 0,
         complete,
