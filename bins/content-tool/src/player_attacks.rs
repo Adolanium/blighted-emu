@@ -1049,10 +1049,10 @@ pub(crate) fn fragment_attack(
     .flatten()
     .collect();
     // The clips of `kind` that may play, each with its run-time condition (`None`: always;
-    // [`AnimationSources::clip_play`]), of the first fragment that has one, and its context. A
+    // [`AnimationSources::clip_play`]), of each fragment that has one, with its context. A
     // clip that strikes allies only (`AffectAlliesOnly`: the flail blast's ally heal row) never
     // hits a foe: the spell of the action reaches the allies.
-    let clips_in = |kind: &'static str| {
+    let clips_of = |kind: &'static str| {
         fragments
             .iter()
             .map(|(fragment, context)| {
@@ -1067,7 +1067,13 @@ pub(crate) fn fragment_attack(
                     .collect::<Vec<_>>();
                 (clips, *context)
             })
-            .find(|(clips, _)| !clips.is_empty())
+            .filter(|(clips, _)| !clips.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let clips_in = |kind: &'static str| {
+        clips_of(kind)
+            .into_iter()
+            .next()
             .unwrap_or((Vec::new(), ClipContext::Character))
     };
     let length_s = player
@@ -1139,12 +1145,14 @@ pub(crate) fn fragment_attack(
     // A damage clip whose condition reads the character's state at run time stays (Observed:
     // `Ability_Flail_Slam`'s `Slam_Upgrade_Standard_Damage` tests `IfAbilityActive` and the kite
     // shield; read with tags alone it never held, and the slam struck nothing).
-    let (damage_clips, context) = clips_in(DAMAGE_CLIP);
-    let melee: Vec<ProcClip> = damage_clips
+    // The weapon's and the player's database both play, so the damage clips of both count: the
+    // flail's trip and the sword's charged second swing have one in each.
+    let melee: Vec<(ProcClip, ClipContext)> = clips_of(DAMAGE_CLIP)
         .into_iter()
-        .map(|(clip, _)| with_damage_end(clip, length_s))
+        .flat_map(|(clips, context)| clips.into_iter().map(move |(clip, _)| (clip, context)))
+        .map(|(clip, context)| (with_damage_end(clip, length_s), context))
         .collect();
-    if let Some(first) = melee.first() {
+    if let Some((first, _)) = melee.first() {
         let damage_row = first
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: damage clip without a row"))?;
@@ -1152,15 +1160,22 @@ pub(crate) fn fragment_attack(
             .and_then(Fragment::main_animation)
             .ok_or_else(|| format!("{fragment_name}: no animation for the shapes"))?;
         let weapon_clip = attach.and_then(Fragment::main_animation);
-        let body = match (context, body) {
-            (ClipContext::Weapon, Err(why)) => return Err(format!("{fragment_name}: {why}")),
-            (_, Ok(body)) => body.as_ref(),
-            (ClipContext::Character, Err(_)) => None,
-        };
         let mut shapes = Vec::new();
-        for clip in &melee {
-            let shape = melee_shape(&sources.bodies, body, body_clip, weapon_clip, clip, context)
-                .map_err(|why| format!("{fragment_name}: {why}"))?;
+        for (clip, context) in &melee {
+            let body = match (context, body) {
+                (ClipContext::Weapon, Err(why)) => return Err(format!("{fragment_name}: {why}")),
+                (_, Ok(body)) => body.as_ref(),
+                (ClipContext::Character, Err(_)) => None,
+            };
+            let shape = melee_shape(
+                &sources.bodies,
+                body,
+                body_clip,
+                weapon_clip,
+                clip,
+                *context,
+            )
+            .map_err(|why| format!("{fragment_name}: {why}"))?;
             let own_row = clip.param(DAMAGE_ROW).filter(|row| *row != damage_row);
             shapes.extend(shape.map(|shape| MeleeShape {
                 damage_row: own_row.map(str::to_owned),
@@ -2236,6 +2251,39 @@ mod tests {
                 .any(|(cell, why)| cell == SWORD && why.contains("no animation for the shapes")),
             "{report:?}"
         );
+    }
+
+    /// As the flail's trip: the weapon's database holds one damage clip of the attack and the
+    /// player's a second one, on the hand.
+    #[test]
+    fn an_attack_hits_by_the_clips_of_the_weapon_and_of_the_player() {
+        const HAND_ROW: &str = "1H_Sword_Attack1_Hand";
+        const MARKER_LAYER: &str = r#"<ProcLayer>
+  <Blend ExitTime="0.76666665"/>"#;
+        let hand_clip = format!(
+            r#"<ProcLayer>
+  <Blend ExitTime="0.5"/><Procedural type="CAGE-Damage"><ProceduralParams><DamageTableRow value="{HAND_ROW}"/><OffsetX value="0"/><OffsetY value="0"/><OffsetZ value="0"/><MeleeAttackShapeCastType value="MeleeAttackShapeCastTypeSphere"/><MeleeAttackShapeRadius value="0.5"/><JointName value="right_hand_attach"/><xRotationOffset value="0"/><yRotationOffset value="0"/><zRotationOffset value="0"/></ProceduralParams></Procedural>
+  <Blend ExitTime="0.1"/><Procedural type=""/>
+ </ProcLayer>{MARKER_LAYER}"#
+        );
+        assert_eq!(PLAYER_ADB.matches(MARKER_LAYER).count(), 1);
+        let both = AnimationSources {
+            player: vec![
+                AnimDatabase::parse(&PLAYER_ADB.replace(MARKER_LAYER, &hand_clip)).expect("player"),
+            ],
+            ..sources()
+        };
+        let (stances, report) = build_stances(&both, &rows(), &Tables::default());
+        let light = sword(&stances).light.as_ref().expect("light");
+        let AttackHit::Melee { shapes } = &light.hit else {
+            panic!("melee: {report:?}");
+        };
+        assert_eq!(light.damage_row, "1H_Sword_Attack1");
+        let hits: Vec<([u64; 2], Option<&str>)> = shapes
+            .iter()
+            .map(|shape| (shape.window_ms, shape.damage_row.as_deref()))
+            .collect();
+        assert_eq!(hits, [([333, 433], None), ([500, 600], Some(HAND_ROW))]);
     }
 
     /// The root goes 1 m forward over the clip's 30 frames; the light attack's marker doubles
