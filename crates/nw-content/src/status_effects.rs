@@ -608,6 +608,11 @@ impl Control {
         !self.no_dodge && !self.stunned
     }
 
+    /// Whether the holder may walk.
+    pub const fn may_walk(self) -> bool {
+        !self.no_nav && !self.stunned
+    }
+
     /// Whether the holder may use an ability.
     pub const fn may_cast(self) -> bool {
         !self.silenced && !self.stunned

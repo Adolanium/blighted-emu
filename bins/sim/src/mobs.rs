@@ -3840,7 +3840,7 @@ mod tests {
         assert!(moved(&mobs) < f32::EPSILON, "stunned");
         assert_eq!(mobs.target(mob_entity(0)), None, "its tree waits");
         mobs.set_held_effects(held(Control {
-            no_dodge: true,
+            no_nav: true,
             ..Control::default()
         }));
         steps(&mut mobs);
@@ -4891,7 +4891,7 @@ mod tests {
         tick(&mut mobs, &[player], 0);
         assert!(mobs.tree(entity).is_some_and(TreeMind::attacking));
         const REACTION_MS: u64 = 800;
-        mobs.react(entity, TICK_MS, REACTION_MS);
+        mobs.react(entity, TICK_MS, (REACTION_MS, 1));
         assert!(
             !mobs.tree(entity).is_some_and(TreeMind::attacking),
             "the swing is lost"
