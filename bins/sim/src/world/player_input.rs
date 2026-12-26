@@ -414,12 +414,24 @@ impl SimWorld {
     }
 
     /// Notes where the place that the attack of the player `entity` goes to in `record` lies
-    /// ([`Self::nearest_body`]). It refuses nothing: the place is an aim, and the server moves the
-    /// body.
+    /// ([`Self::nearest_body`]): one info line for each attack with a place on no body, the rest at
+    /// debug. The records of an attack name the place while its homing runs. It refuses nothing: the
+    /// place is an aim, and the server moves the body.
     fn note_attack_target(&mut self, entity: Entity, record: &InputRecord) {
-        let Some(target) = record.homing_target().filter(|target| !target.along_keys) else {
+        let target = record.homing_target().filter(|target| !target.along_keys);
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
+        let told = player.script.off_body_told;
+        let Some(target) = target else {
+            if told {
+                player.script.off_body_told = false;
+            }
+            return;
+        };
+        if told && !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
         let at = Position {
             x: target.at.x,
             y: target.at.y,
@@ -429,8 +441,19 @@ impl SimWorld {
         let counter = record.u16_after_mask;
         if nearest.is_some_and(|(_, on_body)| on_body) {
             tracing::debug!(?entity, counter, ?at, ?nearest, "attack target on a body");
+        } else if told {
+            tracing::debug!(
+                ?entity,
+                counter,
+                ?at,
+                ?nearest,
+                "attack target still on no body"
+            );
         } else {
             tracing::info!(?entity, counter, ?at, ?nearest, "attack target on no body");
+            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                player.script.off_body_told = true;
+            }
         }
     }
 
@@ -865,7 +888,7 @@ fn run_move(
 #[cfg(test)]
 mod tests {
     use nw_messages::alc::LookDir;
-    use nw_messages::{ClientControls, ClientKey, InputDevice};
+    use nw_messages::{ClientControls, ClientKey, InputDevice, InputPosition};
 
     use super::super::tests::{MANY, NOW, camera_record, connection, join, settings, world_of};
     use super::*;
@@ -976,6 +999,30 @@ mod tests {
         }
         let own_at = place(&world, 1);
         assert!(!world.nearest_body(own, own_at).expect("a body").1);
+    }
+
+    #[test]
+    fn an_attack_on_no_body_writes_one_info_line() {
+        const FOUND_BY_CLIENT: u8 = 2;
+        const NO_BODY: &str = "message=attack target on no body";
+        let mut world = crowd(2, THREADS);
+        let own = world.by_connection[&connection(1)];
+        let at = place(&world, 1);
+        let aimed = InputRecord {
+            row_4: Some(FOUND_BY_CLIENT),
+            row_5_position: InputPosition::from_metres(at.x, at.y + 5.0, at.z),
+            ..InputRecord::default()
+        };
+        let lines = Arc::new(crate::log_lines::Lines::default());
+        tracing::subscriber::with_default(Arc::clone(&lines), || {
+            for record in [&aimed, &aimed, &InputRecord::default(), &aimed] {
+                world.note_attack_target(own, record);
+            }
+        });
+        let taken = lines.taken();
+        let told = taken.iter().filter(|line| line.contains(NO_BODY)).count();
+        assert_eq!(told, 2, "one for each attack: {taken:?}");
+        assert_eq!(taken.len(), 3, "the other record at debug");
     }
 
     /// A world with a player of each faction of `crowd` at its x, each with the PvP flag, and

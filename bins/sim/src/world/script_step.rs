@@ -345,6 +345,8 @@ pub(super) struct PlayerScript {
     pub(super) quick_slot: Option<u32>,
     /// The homing that runs.
     homing: Option<HomingRun>,
+    /// The log has the line of its attack with a target on no body.
+    pub(super) off_body_told: bool,
     /// The way through the level in a climb.
     level_pass: LevelPass,
     /// The place of its spell, as its client is told it.
