@@ -122,6 +122,8 @@ pub struct DamageRow {
     pub row: String,
     pub base_damage: u32,
     pub rate_s: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_s: Option<f32>,
 }
 
 /// [`super::SiegeArea`].

@@ -411,12 +411,20 @@ pub struct AreaDamage {
     pub base_damage: u32,
     /// `m_damageRate`, seconds between two hits of a lasting area.
     pub rate_s: f32,
+    /// When a timer of the slice turns the damage off, seconds from the area's start; `None`: it
+    /// lasts as long as the area.
+    pub until_s: Option<f32>,
 }
 
 impl AreaDamage {
     /// `m_damageRate` in whole milliseconds, at least one.
     pub fn rate_ms(&self) -> u64 {
         seconds_ms(self.rate_s).max(1)
+    }
+
+    /// [`Self::until_s`] in whole milliseconds.
+    pub fn until_ms(&self) -> Option<u64> {
+        self.until_s.map(seconds_ms)
     }
 }
 
@@ -1345,6 +1353,7 @@ fn area_of(row: AreaRow) -> Result<Option<SiegeArea>, WarFortsError> {
             row: damage.row,
             base_damage: damage.base_damage,
             rate_s: damage.rate_s,
+            until_s: damage.until_s,
         }),
         effects: row.effects,
     }))

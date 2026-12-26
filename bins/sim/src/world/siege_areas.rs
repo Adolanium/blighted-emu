@@ -304,6 +304,8 @@ pub(crate) struct AreaRun {
     ends_ms: u64,
     /// Sim ms of a lasting area's next hit.
     next_hit_ms: Option<u64>,
+    /// Sim ms its damage ends.
+    hurts_until_ms: u64,
     timers: Vec<RunningTimer>,
 }
 
@@ -1044,12 +1046,19 @@ impl SimWorld {
                 members,
             }
         });
+        let lasts = |ms: u64| now_ms.saturating_add(ms);
+        let ends_ms = lasts(area.life_ms());
         let mut run = AreaRun {
             number,
             area: area.clone(),
             source,
             centre,
-            ends_ms: now_ms.saturating_add(area.life_ms()),
+            ends_ms,
+            hurts_until_ms: area
+                .damage
+                .as_ref()
+                .and_then(AreaDamage::until_ms)
+                .map_or(ends_ms, lasts),
             next_hit_ms: area.damage.as_ref().map(|_| now_ms),
             timers: area
                 .timers
@@ -1072,6 +1081,9 @@ impl SimWorld {
         now_ms: u64,
         outcomes: &mut Vec<Result<AttackOutcome, AttackRefusal>>,
     ) -> bool {
+        if !run.area.once && now_ms >= run.hurts_until_ms {
+            run.next_hit_ms = None;
+        }
         if run.next_hit_ms.is_some_and(|at| now_ms >= at) && now_ms <= run.ends_ms {
             self.area_hits(run, now_ms, outcomes);
             run.next_hit_ms = match &run.area.damage {
@@ -1359,7 +1371,7 @@ mod tests {
              "area": {"asset": BARREL_AREA_ASSET, "ownership_component": 3, "position_component": 1,
                       "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                       "radius_m": 5.0, "once": false,
-                      "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
+                      "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5, "until_s": 4.0},
                       "effects": []}},
             {"asset": HORN_ASSET, "slice": "slices/structures/siege/support/support_t2_hornofresilience.dynamicslice",
              "template": null, "trigger": facet(TRIGGER),
@@ -1608,7 +1620,14 @@ mod tests {
             Some(cooldown),
             "its cards keep the cooldown"
         );
+        let next_hit_ms = |world: &SimWorld| {
+            let fight = world.war_fight().expect("fight");
+            fight.uses.areas.first().expect("area").next_hit_ms
+        };
+        world.tick_turrets(drop.land_ms + SHORT_TIMER_MS - 1);
+        assert!(next_hit_ms(&world).is_some(), "it burns");
         world.tick_turrets(drop.land_ms + SHORT_TIMER_MS);
+        assert_eq!(next_hit_ms(&world), None, "it burned out");
         assert_eq!(
             timer_of(&members(&world, area.number), 4).completed,
             Some(true)
@@ -1905,6 +1924,7 @@ mod tests {
             row: "BombTurret_Explosion".to_owned(),
             base_damage: 5_265,
             rate_s: 5.0,
+            until_s: None,
         };
         assert_eq!(area_hit_amount(&damage, 0.5), 2_633);
         assert_eq!(damage.rate_ms(), 5_000);
@@ -1977,6 +1997,7 @@ mod tests {
             row: "FireBarrelDropper_DoT".to_owned(),
             base_damage: 1_200,
             rate_s: 0.5,
+            until_s: None,
         };
         let barrel_hit = area_hit_health(&barrel, 1.325) * BARREL_KEPT;
         assert!(
@@ -1988,6 +2009,7 @@ mod tests {
             row: "BombTurret_Explosion".to_owned(),
             base_damage: 4_388,
             rate_s: 5.0,
+            until_s: None,
         };
         let shell_hit = area_hit_health(&shell, 1.2) * SHELL_KEPT;
         assert!(
