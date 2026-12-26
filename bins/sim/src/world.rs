@@ -8647,6 +8647,15 @@ pub(crate) mod tests {
         world_with_combat(settings, combat)
     }
 
+    /// The content whose starter kit gives a player its sword, and the backstory of the kit.
+    pub(crate) fn content_with_a_sword() -> (Arc<PlayerContent>, &'static str) {
+        let content = PlayerContent {
+            kits: gear::tests::kits(),
+            ..PlayerContent::default()
+        };
+        (Arc::new(content), gear::tests::BACKSTORY)
+    }
+
     /// A world of `sim-a` with `settings` and the combat settings `combat` (its rows and
     /// spawns).
     pub(super) fn world_with_combat(settings: WorldSettings, combat: CombatSettings) -> SimWorld {

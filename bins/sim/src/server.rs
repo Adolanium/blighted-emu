@@ -4021,9 +4021,9 @@ mod tests {
     /// A finished objective a test player carries.
     const DONE_QUEST: &str = "01_SoleSurvivor2";
     use nw_messages::{
-        ALC_TYPE_INDEX, DAMAGE_DEALT_TYPE_INDEX, DEATH_RECAP_TYPE_INDEX, EntitySlots,
-        GDE_METADATA_TYPE_INDEX, InputPosition, LOCAL_PLAYER_INTEREST, LOGIN_MESSAGE_TYPES,
-        ServerMessage, SlotRead,
+        ALC_TYPE_INDEX, ClientControls, ClientKey, DAMAGE_DEALT_TYPE_INDEX, DEATH_RECAP_TYPE_INDEX,
+        EntitySlots, GDE_METADATA_TYPE_INDEX, InputPosition, InputRecord, LOCAL_PLAYER_INTEREST,
+        LOGIN_MESSAGE_TYPES, ServerMessage, SlotRead,
     };
     use nw_reflect::TypeId;
     use nw_sim_core::test_support::NoGround;
@@ -4040,6 +4040,7 @@ mod tests {
     use crate::config::tests::committed;
     use crate::mobs::VitalsSpawn;
     use crate::mobs::mob_entity;
+    use crate::world::tests::content_with_a_sword;
     use crate::world::{MESSAGE_CHANNEL, REPLICATION_CHANNEL};
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -4572,17 +4573,38 @@ mod tests {
         client_message(connection, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, body)
     }
 
-    /// An attack input at `x`, looking west: the test mobs stand west of the player, and the
-    /// swing's shape points where the client looks.
-    fn attack_at(connection: ConnectionRef, x: f32) -> SimInput {
+    /// The inputs of a client at `x` that taps its attack key, a record in each, looking west: the
+    /// test mobs stand west of the player, and the swing goes where the client looks. The records
+    /// go on after the tap, as a client's do: the player's script swings by their time.
+    fn swing_at(connection: &ConnectionRef, x: f32) -> Vec<SimInput> {
         /// The yaw that looks west (`-x`).
         const LOOKING_WEST: [f32; 2] = [std::f32::consts::FRAC_PI_2, 0.0];
-        let at = InputPosition::from_metres(x, Y, Z).expect("finite");
-        let body = ClientInputMsg::attack(at, 1)
-            .looking(LOOKING_WEST)
-            .encode()
-            .expect("input");
-        client_message(connection, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, body)
+        const FRAME_S: f32 = 1.0 / 30.0;
+        /// The keys down and for how many records.
+        const KEYS: [(&[ClientKey], usize); 2] = [(&[ClientKey::Attack], 4), (&[], 60)];
+        let camera = InputPosition::from_metres(x, Y, Z).expect("finite");
+        let mut before = ClientControls::default();
+        KEYS.iter()
+            .flat_map(|(keys, records)| std::iter::repeat_n(*keys, *records))
+            .zip(1..)
+            .map(|(keys, counter)| {
+                let controls = ClientControls::default().with_keys(keys);
+                let record =
+                    InputRecord::frame(counter, FRAME_S, LOOKING_WEST, camera, &controls, &before);
+                before = controls;
+                let body = ClientInputMsg {
+                    records: vec![record],
+                    ..ClientInputMsg::default()
+                }
+                .encode()
+                .expect("input");
+                client_message(
+                    connection.clone(),
+                    RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+                    body,
+                )
+            })
+            .collect()
     }
 
     /// A client message of `type_index` with `body`, as the gateway forwards it.
@@ -4740,17 +4762,22 @@ mod tests {
             let mut gateway = TestGateway::start(&bus, world_id, true).await;
             let mut combat = test_combat();
             combat.spawns = one_mob(MOB_X);
+            let (content, backstory) = content_with_a_sword();
             let sim = Running::start(
                 &bus,
                 LoopSettings {
                     combat,
+                    content,
                     ..settings(world_id, "sim")
                 },
                 db,
             )
             .await;
             let tables = publish_tables(&bus, world_id, slots(&bus, world_id, &[sim.id()]).await);
-            let player = admit_at(gateway.connection(CONNECTION), ada, PLAYER_X);
+            let player = Admit {
+                backstory: Some(backstory.to_owned()),
+                ..admit_at(gateway.connection(CONNECTION), ada, PLAYER_X)
+            };
             admit(&bus, world_id, sim.id(), &player).await;
             spawn_client(
                 &bus,
@@ -4765,8 +4792,8 @@ mod tests {
                 classes.contains(&(mob, GDE_METADATA_TYPE_INDEX))
             })
             .await;
-            let attack = attack_at(gateway.connection(CONNECTION), PLAYER_X);
-            input(&bus, world_id, sim.id(), &attack).await;
+            let swing = swing_at(&gateway.connection(CONNECTION), PLAYER_X);
+            send_inputs(&bus, world_id, sim.id(), false, swing).await;
             gateway
                 .until(|output| match output {
                     GatewayOutput::ServerMessages {

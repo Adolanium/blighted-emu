@@ -34,7 +34,7 @@
 use std::time::Duration;
 
 pub use crate::client_keys::GAMEPAD_FLAG_BIT;
-use crate::client_keys::{ClientControls, ClientKey};
+use crate::client_keys::ClientControls;
 use crate::entity_ids::facet_of_raw_id;
 use crate::position::{height_from_raw, height_to_raw};
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
@@ -1479,28 +1479,6 @@ impl ClientInputMsg {
         }
     }
 
-    /// A light attack of a keyboard player at `position`: the attack key's press in the record
-    /// of counter `counter`, its release in the next, newest first, as the client sends them
-    /// ([`ClientControls::slots_after`]).
-    pub fn attack(position: InputPosition, counter: u16) -> Self {
-        let rest = ClientControls::default();
-        let attacking = rest.clone().with_keys(&[ClientKey::Attack]);
-        let record = |counter, slots| InputRecord {
-            mask: 1 << BIT_7,
-            u16_after_mask: counter,
-            bit_7: Some(position),
-            slots,
-            ..InputRecord::default()
-        };
-        Self {
-            records: vec![
-                record(counter.wrapping_add(1), rest.slots_after(&attacking)),
-                record(counter, attacking.slots_after(&rest)),
-            ],
-            ..Self::default()
-        }
-    }
-
     /// The same input with the interaction `interaction` (bit 8) in its first record: the
     /// client sends its interaction in every input until the interaction ends.
     #[must_use]
@@ -1508,17 +1486,6 @@ impl ClientInputMsg {
         if let Some(record) = self.records.first_mut() {
             record.mask |= 1 << BIT_8;
             record.bit_8 = Some(interaction);
-        }
-        self
-    }
-
-    /// The same input with the view `view` (yaw and pitch, bit 6) in every record: the client
-    /// looks that way.
-    #[must_use]
-    pub fn looking(mut self, view: [f32; 2]) -> Self {
-        for record in &mut self.records {
-            record.mask |= 1 << BIT_6;
-            record.bit_6 = Some(view);
         }
         self
     }
@@ -2862,20 +2829,6 @@ mod tests {
     }
 
     #[test]
-    fn an_attack_input_presses_then_releases_newest_first() {
-        const COUNTER: u16 = 40;
-        let input = ClientInputMsg::attack(position(), COUNTER);
-        let decoded = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-        assert_eq!(decoded, input);
-        assert_eq!(decoded.newest_position(), Some(position()));
-        let [release, press] = decoded.records.as_slice() else {
-            panic!("two records");
-        };
-        assert!(press.attack_pressed() && press.u16_after_mask == COUNTER);
-        assert!(release.attack_released() && release.u16_after_mask == COUNTER + 1);
-    }
-
-    #[test]
     fn a_frame_record_carries_its_counter_frame_view_camera_and_moves() {
         const COUNTER: u16 = 41;
         const FRAME_S: f32 = 0.033;
@@ -2942,19 +2895,6 @@ mod tests {
                 "{device:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_looking_input_carries_its_view_in_every_record() {
-        const VIEW: [f32; 2] = [1.5, -0.25];
-        let input = ClientInputMsg::attack(position(), 1).looking(VIEW);
-        let decoded = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-        assert!(
-            decoded
-                .records
-                .iter()
-                .all(|record| record.bit_6 == Some(VIEW))
-        );
     }
 
     #[test]
