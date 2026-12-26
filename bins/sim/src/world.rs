@@ -1788,6 +1788,8 @@ pub struct SimWorld {
     crafts: Vec<crafting::PendingCraft>,
     /// The dead mobs that were skinned.
     skinned: HashMap<u64, u64>,
+    /// What the sims beside this one know of them.
+    corpse_share: gathering::CorpseShare,
     dice: Dice,
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
@@ -2076,6 +2078,7 @@ impl SimWorld {
             kept_gathers: KeptGathers::default(),
             crafts: Vec::new(),
             skinned: HashMap::new(),
+            corpse_share: gathering::CorpseShare::default(),
             content,
             mobs,
             raw_ids: IdHolder::new(),

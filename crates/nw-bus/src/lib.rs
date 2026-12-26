@@ -34,7 +34,8 @@ pub use instance::{
 pub use layer::{
     BlockHandover, BlockLoad, Companions, CompanionsQuery, DeadMob, HandoverBag, HandoverMob,
     LayerAnswer, LayerAsk, LayerCount, LayerId, LayerIdError, LayerPing, LayerTable, LayerWish,
-    MAX_LAYERS, NodeNews, PlayerLayer, SharedNode, SharedNodeState,
+    MAX_LAYERS, NodeNews, PlayerLayer, SharedCorpse, SharedCorpseState, SharedNode,
+    SharedNodeState,
 };
 pub use matchmaking::{MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
 pub use message::{

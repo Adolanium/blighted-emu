@@ -66,7 +66,7 @@
 //! Observed (client `FUN_1435c3ed0`): the client offers such an interact only then; the object
 //! itself is shown to every player alike. Inferred: the server refuses as the client does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
@@ -113,6 +113,8 @@ use crate::server::SERVER_EPOCH_UNIX_MS;
 
 mod node_share;
 pub(super) mod wall_cannon;
+
+pub(super) use node_share::CorpseShare;
 
 use wall_cannon::{CannonPlay, CannonStep, cannon_timeline_end_s};
 
@@ -411,6 +413,11 @@ impl OpenGather {
     /// Whether it gathers the level's node `target`.
     fn of_node(&self, target: &[u8; RAW_ID_LEN]) -> bool {
         self.mob.is_none() && self.object.is_none() && !self.water && self.request.target == *target
+    }
+
+    /// The mob it skins; `None` for another gather.
+    pub(super) const fn mob(&self) -> Option<u64> {
+        self.mob
     }
 
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
@@ -768,9 +775,8 @@ impl SimWorld {
         let point = match mob {
             None if object.is_some() => Some(None),
             Some(mob) => self
-                .mobs
-                .places(mob)
-                .filter(|(at, _)| at.horizontal_distance(position) <= GATHER_REACH_M)
+                .corpse_place(mob)
+                .filter(|at| at.horizontal_distance(position) <= GATHER_REACH_M)
                 .map(|_| None),
             None => request
                 .gatherable
@@ -978,6 +984,9 @@ impl SimWorld {
             instanced,
             group: group.is_some(),
         });
+        if let Some(mob) = mob {
+            self.corpse_share.changed(mob);
+        }
         if group.is_some() {
             let keeps = self.keeps_progress(&request);
             self.regroup(&request.target, keeps, now_ms, Some(number));
@@ -1002,8 +1011,7 @@ impl SimWorld {
         kind: Option<u32>,
     ) -> Option<(Position, (f32, [f32; 3]))> {
         if let Some(mob) = mob {
-            let (at, _) = self.mobs.places(mob)?;
-            return Some((at, (0.0, crate::player_content::UP)));
+            return Some((self.corpse_place(mob)?, (0.0, crate::player_content::UP)));
         }
         if let Some((point, at)) = point {
             return Some((at, self.content.gather_spots.at(point)));
@@ -1454,14 +1462,16 @@ impl SimWorld {
             .filter(|skinned_ms| *skinned_ms >= died_ms)
     }
 
-    /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins.
+    /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins, of this
+    /// sim or of the one beside it ([`node_share`]).
     fn start_skinning(&self, mob: u64, number: u64) -> Result<(), ()> {
-        let dead = self.mobs.health(mob) == Some(0);
-        let taken = self
-            .mobs
-            .died_ms(mob)
-            .and_then(|died_ms| self.skinned_ms(mob, died_ms))
-            .is_some()
+        let dead = self.corpse_place(mob).is_some();
+        let skinned = match self.mobs.died_ms(mob) {
+            Some(died_ms) => self.skinned_ms(mob, died_ms).is_some(),
+            None => self.skinned.contains_key(&mob),
+        };
+        let taken = skinned
+            || self.corpse_share.in_work(mob)
             || self
                 .open_gathers
                 .iter()
@@ -1489,9 +1499,14 @@ impl SimWorld {
         self.cannon_shots_due(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
         self.use_owed_objects(now_ms);
-        let (mobs, objects) = (&self.mobs, &self.encounter_objects);
+        let gone: Vec<u64> = self
+            .kept_gathers
+            .mobs()
+            .filter(|mob| self.corpse_place(*mob).is_none())
+            .collect();
+        let objects = &self.encounter_objects;
         self.kept_gathers.retain(|kept| {
-            kept.mob.is_none_or(|mob| mobs.health(mob) == Some(0))
+            kept.mob.is_none_or(|mob| !gone.contains(&mob))
                 && kept
                     .start_object
                     .is_none_or(|object| objects.stands(object))
@@ -1717,6 +1732,7 @@ impl SimWorld {
         match gather.mob {
             Some(mob) => {
                 self.skinned.insert(mob, now_ms);
+                self.corpse_share.changed(mob);
             }
             None if gather.water => {}
             // A catacombs chest stays, emptied, and feeds the run's pool ([`super::catacombs`]).
@@ -2350,8 +2366,9 @@ impl SimWorld {
         let gather = self.open_gathers.remove(at);
         self.tool_back_from_hand(number);
         self.keep_work_left(&gather, now_ms);
-        if gather.mob.is_none() {
-            self.nodes.release(&gather.request.target, number);
+        match gather.mob {
+            Some(mob) => self.corpse_share.changed(mob),
+            None => self.nodes.release(&gather.request.target, number),
         }
         if gather.group {
             let keeps = self.keeps_progress(&gather.request);
@@ -2456,6 +2473,11 @@ impl KeptGathers {
                 self.take(&target);
             }
         }
+    }
+
+    /// The mobs whose corpses have work left.
+    fn mobs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.by_target.values().filter_map(|kept| kept.mob)
     }
 
     /// Keeps only the work for which `stays` holds.

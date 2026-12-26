@@ -176,6 +176,91 @@ fn the_first_of_two_gathers_of_a_node_keeps_it() {
     assert!(b.open_gathers.is_empty(), "the second");
 }
 
+/// The first mob of `sim-b`, and the two sims beside each other: `sim-b` holds it dead at the line,
+/// `sim-a` shows it as the mob of the sim beside it.
+fn corpse_sims() -> ([SimWorld; 2], u64) {
+    use crate::world::tests::{SERVER_TIME, test_spawn, world_with_spawns};
+    const PAST_LINE_X: f32 = BORDER_X + 1.0;
+    let mob = crate::mobs::mob_entity(0);
+    let [mut a, mut b] = ["sim-a", "sim-b"].map(|name| {
+        let mut world = world_with_spawns(vec![test_spawn(PAST_LINE_X)]);
+        world.me = slot(name);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world
+    });
+    crate::world::tests::join(&mut b, PLAYER_A + 1, PAST_LINE_X + 1.0);
+    b.tick(NOW, SERVER_TIME).expect("tick");
+    let body = b.mobs.get_mut(mob).expect("the mob of its own sim");
+    body.health.take(body.health.max());
+    b.mobs.died(mob, NOW);
+    let (_, at, state) = b
+        .mobs
+        .awake_states()
+        .find(|(entity, ..)| *entity == mob)
+        .expect("its corpse");
+    let ghost = nw_bus::Ghost {
+        entity: mob,
+        position: at.into(),
+        mob: Some(state),
+        player: None,
+    };
+    a.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+    for world in [&mut a, &mut b] {
+        on_clock(world, NOW);
+    }
+    ([a, b], mob)
+}
+
+/// `from` tells `to` its news.
+fn tell(from: &mut SimWorld, to: &mut SimWorld) {
+    for (_, news) in from.take_node_news() {
+        to.node_news_arrived(&news, NOW, UNIX_NOW_MS);
+    }
+}
+
+/// An animal that died past the line can be skinned from this side, once: its own sim hears of it.
+#[test]
+fn a_corpse_of_the_next_sim_is_skinned_once_for_both() {
+    let ([mut a, mut b], mob) = corpse_sims();
+    assert!(a.mobs.health(mob).is_none(), "not a mob of this sim");
+    assert!(a.start_skinning(mob, PLAYER_A).is_ok(), "its corpse shows");
+    a.skinned.insert(mob, NOW);
+    a.corpse_share.changed(mob);
+    assert!(b.start_skinning(mob, PLAYER_A + 1).is_ok(), "not told yet");
+    tell(&mut a, &mut b);
+    assert!(b.start_skinning(mob, PLAYER_A + 1).is_err(), "told");
+    assert_eq!(b.skinned.get(&mob), Some(&NOW));
+    a.forget_gone_corpses();
+    assert!(a.skinned.contains_key(&mob), "it still lies there");
+    a.set_ghosts(&slot("sim-b").id, Vec::new(), NOW);
+    a.forget_gone_corpses();
+    assert!(a.skinned.is_empty(), "it is gone");
+}
+
+/// A corpse in work on one sim is refused on the other one, until its skinner stops.
+#[test]
+fn a_corpse_in_work_on_one_sim_is_in_work_on_the_other() {
+    let ([mut a, mut b], mob) = corpse_sims();
+    let in_work = |state| NodeNews {
+        from: slot("sim-a").id,
+        layer: LayerId::FIRST,
+        nodes: Vec::new(),
+        corpses: vec![SharedCorpse { mob, state }],
+    };
+    let since = SharedCorpseState::InWork {
+        since_unix_ms: UNIX_NOW_MS,
+    };
+    b.node_news_arrived(&in_work(since), NOW, UNIX_NOW_MS);
+    assert!(b.start_skinning(mob, PLAYER_A + 1).is_err(), "in work");
+    b.node_news_arrived(&in_work(SharedCorpseState::Whole), NOW, UNIX_NOW_MS);
+    assert!(b.start_skinning(mob, PLAYER_A + 1).is_ok(), "stopped");
+    // a sim that did not hear of a skinning is told again
+    b.skinned.insert(mob, NOW);
+    b.node_news_arrived(&in_work(since), NOW, UNIX_NOW_MS);
+    tell(&mut b, &mut a);
+    assert!(a.start_skinning(mob, PLAYER_A).is_err(), "told again");
+}
+
 /// A player who gathers past the line stays on its sim until the gather ends: the next sim would
 /// not end it, and the node and its loot were lost.
 #[test]

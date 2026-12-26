@@ -233,8 +233,8 @@ pub struct DeadMob {
     pub skinned_for_ms: Option<u64>,
 }
 
-/// What a sim tells the sims beside it on its layer: how the gather nodes near them stand now. A
-/// node that players of two sims reach has one state for both.
+/// What a sim tells the sims beside it on its layer: how the gather nodes and the corpses near them
+/// stand now. One that players of two sims reach has one state for both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeNews {
     /// The sim that tells.
@@ -243,6 +243,34 @@ pub struct NodeNews {
     pub layer: LayerId,
     /// The nodes.
     pub nodes: Vec<SharedNode>,
+    /// The corpses.
+    pub corpses: Vec<SharedCorpse>,
+}
+
+/// The corpse of a mob that players skin, as one sim tells another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedCorpse {
+    /// The mob's entity number.
+    pub mob: u64,
+    /// How it stands.
+    pub state: SharedCorpseState,
+}
+
+/// How a [`SharedCorpse`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharedCorpseState {
+    /// No player of the sim that tells skins it.
+    Whole,
+    /// A player of the sim that tells skins it.
+    InWork {
+        /// Since when, Unix ms.
+        since_unix_ms: u64,
+    },
+    /// Skinned.
+    Skinned {
+        /// When, Unix ms.
+        at_unix_ms: u64,
+    },
 }
 
 /// A gather node that left its default state, as one sim tells another.

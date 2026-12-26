@@ -222,10 +222,8 @@ impl SimWorld {
                 self.mobs.knock_back(*mob, from, metres, &*self.mob_ground);
             }
         }
-        // A corpse leaves the skinned ones when its mob lives again or is gone.
+        self.forget_gone_corpses();
         let mobs = &self.mobs;
-        self.skinned
-            .retain(|entity, _| mobs.health(*entity) == Some(0));
         timelines.end_step(
             |entity| mobs.health(entity).is_some(),
             |entity| self.skinned.contains_key(&entity),
