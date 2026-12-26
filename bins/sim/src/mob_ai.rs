@@ -67,6 +67,7 @@ use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
+use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
@@ -3427,6 +3428,28 @@ impl MindState {
         }
     }
 
+    /// Whether the mob at `at` stands where a run to its target ends: within `arrival_m` of the
+    /// distances from it at which the run picks its place.
+    fn stands_at_target(
+        &self,
+        ai: &MobAi,
+        at: Position,
+        around: Option<Around>,
+        arrival_m: f32,
+    ) -> bool {
+        let Some(target_at) = self.target_at else {
+            return false;
+        };
+        let (nearest_m, farthest_m) = around
+            .and_then(|around| around.params(ai, self.archetype))
+            .map_or((0.0, 0.0), |params| pick_range(params, &NoBoard));
+        let (away_m, arrival_m) = (
+            f64::from(at.horizontal_distance(target_at)),
+            f64::from(arrival_m),
+        );
+        (nearest_m - arrival_m..=farthest_m + arrival_m).contains(&away_m)
+    }
+
     /// A point around `anchor` that `params` pick (a navigation config's
     /// `m_selectPositionParams`: the boar's `RunToTarget` picks 1.5 to 2 m from its target), with
     /// the mob at `at`; the pick reads only the params' own values.
@@ -4790,6 +4813,24 @@ impl TreeMind {
                         }
                         _ => false,
                     };
+                    // A run to a target that the mob already stands at is done at once too.
+                    // Observed: with the player under 1.75 m away (the runs pick a place up to
+                    // 1.5 m from it) 52 of 1,392 retail attacks were followed by a run and 1,340
+                    // by the next attack, and from 3 m on 260 of 835 by a run; of 29,299 attacks
+                    // 133 were followed by a run of under 0.35 s and an attack.
+                    if matches!(destination, Destination::Target)
+                        && !flees
+                        && self.state.stands_at_target(
+                            ai,
+                            at,
+                            config_index.map(Around::Config),
+                            steering.arrival_m,
+                        )
+                    {
+                        self.state.stop_moving();
+                        self.brain.report_motion(slot, MotionOutcome::Arrived);
+                        continue;
+                    }
                     // A point the node picked around the target is picked again as the target
                     // moves, as the config's point of a move to the target is. Kept as it was
                     // picked, the mob ran to where the player had been and hit the air (live
@@ -5641,6 +5682,20 @@ impl World for View<'_> {
         true
     }
 
+    fn open_above(&self, from: [f32; 3], height_m: f32) -> bool {
+        let Some(ground) = self.ground else {
+            return true;
+        };
+        let up = |z_m| Position {
+            z: from[2] + z_m,
+            ..position_of(from)
+        };
+        // From over the floor that the feet stand on.
+        ground
+            .first_solid(up(FLOOR_RAY_ABOVE_M), up(height_m.max(FLOOR_RAY_ABOVE_M)))
+            .is_none()
+    }
+
     fn nav_clearance(&self, direction_deg: f64, distance: f64, _from_wall: f64) -> bool {
         let Some(ground) = self.ground else {
             return true;
@@ -5664,13 +5719,7 @@ impl World for View<'_> {
             position_of(self.position(params.origin)?),
             position_of(self.position(params.anchor)?),
         );
-        let number = |plain: &Param, keyed: &Param| {
-            if keyed.is_unset() {
-                plain.number(&board)
-            } else {
-                keyed.number(&board)
-            }
-        };
+        let number = |plain, keyed| pick_number(plain, keyed, board);
         let direction = params.direction.number(&board).unwrap_or(0.0);
         // A small whole number.
         #[allow(clippy::cast_possible_truncation, reason = "a small whole number")]
@@ -5682,8 +5731,7 @@ impl World for View<'_> {
         let start = number(&params.start_angle, &params.start_angle_param).unwrap_or(0.0);
         let stop = number(&params.stop_angle, &params.stop_angle_param).unwrap_or(0.0);
         let span = (stop - start).rem_euclid(FULL_TURN_DEG);
-        let range_min = number(&params.range_min, &params.range_min_param).unwrap_or(0.0);
-        let range_max = number(&params.range_max, &params.range_max_param).unwrap_or(0.0);
+        let (range_min, range_max) = pick_range(params, board);
         let attempts = number(&params.max_attempts, &params.max_attempts_param)
             .unwrap_or(1.0)
             .max(1.0);
@@ -5743,6 +5791,24 @@ impl World for View<'_> {
         }
         None
     }
+}
+
+/// A number of a place pick: its keyed value when the data sets one, else its plain one.
+fn pick_number(plain: &Param, keyed: &Param, board: &dyn Blackboard) -> Option<f64> {
+    if keyed.is_unset() {
+        plain.number(&board)
+    } else {
+        keyed.number(&board)
+    }
+}
+
+/// The least and the greatest distance from its origin at which `params` pick a place.
+fn pick_range(params: &SelectPositionParams, board: &dyn Blackboard) -> (f64, f64) {
+    let number = |plain, keyed| pick_number(plain, keyed, board).unwrap_or(0.0);
+    (
+        number(&params.range_min, &params.range_min_param),
+        number(&params.range_max, &params.range_max_param),
+    )
 }
 
 /// A small test AI (feature `test-util`): one archetype whose tree walks home in a leash reset
@@ -9180,6 +9246,56 @@ mod tests {
             Some(wait_action)
         );
         assert_eq!(at, START);
+    }
+
+    /// A run to a player already in the distances where the run ends is done at once and shows no
+    /// move, as on retail; a run to a player farther off shows.
+    #[test]
+    fn a_run_to_a_player_it_stands_at_shows_no_move() {
+        use super::test_support::{TEST_SIGHT_M, exact_pick};
+        const RUN_TASK: &str = "Move_Combat_CAGE_Task";
+        const RANGE_M: (f32, f32) = (1.0, 1.5);
+        const ARRIVAL_M: f32 = 0.2;
+        let runs = |player_m: f32| {
+            let mut build = nw_ai::build::Build::default();
+            let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
+            let fight = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, run);
+            let stand = build.idle("Idle_Task");
+            let root = build.selector(&[fight, stand]);
+            let mut data = build.finish(root);
+            let metres = |value: f32| Param::literal(Value::Float(value));
+            if let NodeKind::Navigation(nav) = &mut data.nodes[run as usize].kind {
+                nav.motion.arrival_threshold = metres(ARRIVAL_M);
+            }
+            let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+            let arch = &mut data.archetypes[0];
+            arch.nav_configs.push(NavConfig {
+                select_position: Some(SelectPositionParams {
+                    origin: PositionType::Target,
+                    range_min: metres(RANGE_M.0),
+                    range_max: metres(RANGE_M.1),
+                    ..exact_pick()
+                }),
+                ..nw_ai::build::run_config(kind)
+            });
+            arch.ambient_vision = Some(nw_ai::data::Vision {
+                angle_deg: 360.0,
+                distance_m: TEST_SIGHT_M,
+            });
+            let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+            let ground = FlatGround(GROUND_Z);
+            let seen = [Seen {
+                entity: 7,
+                position: east(player_m),
+            }];
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &ground));
+            mind.state.motion.is_some()
+        };
+        assert!(!runs(RANGE_M.0));
+        assert!(!runs(RANGE_M.1 + ARRIVAL_M / 2.0));
+        assert!(runs(RANGE_M.1 + ARRIVAL_M * 2.0));
     }
 
     /// A run to a point that the node picks around the target goes where the target goes
