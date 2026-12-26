@@ -5,8 +5,9 @@
 //! one), an idle mob's 3 to 5 times, median 4, 32 to 64 ms from the first to the last copy, nearly
 //! all with the same bytes (Observed 2026-12-07: 330,682 mob arrivals of 6 ledgers of
 //! `01-starting-zone` and `04-everfall`, about 70 % copies; findings
-//! `2026-12-07-runner-live-test.md`). The client's delay for a remote entity follows the gaps
-//! between its arrivals, and a copy counts as an arrival (`FUN_144872440`, `FUN_144872840`).
+//! `2026-12-07-input-clock-check.md`, section 4). The client's delay for a remote entity follows
+//! the gaps between its arrivals, and a copy counts as an arrival (`FUN_144872440`,
+//! `FUN_144872840`).
 //!
 //! A mob's new state goes with its tick ([`super::members::mob_group`]); the next
 //! [`MOB_STATE_COPIES`] beats (half tick, tick, half tick) send it again, unless a newer state

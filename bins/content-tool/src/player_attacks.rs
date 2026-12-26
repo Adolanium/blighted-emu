@@ -998,8 +998,8 @@ fn attack_of(
 /// with no end, while its animation loops from 0.633 s; the ice gauntlet's
 /// `Ability_IceMagic_WindChill_Aim` (`player_magicgauntlet_ice.adb`), which loops from 0 s,
 /// strikes in eleven steps from 0.067 to 2.0 s, the last with no end, and moves on to its outro
-/// at 2.0 s. Retail struck in each step (section "Retail damage" of the findings
-/// `2026-12-01-abilities-refused.md`).
+/// at 2.0 s. Retail struck in each step (section "Hits of one attack" of the findings
+/// `2026-10-31-player-health-and-damage.md`).
 fn with_damage_end(clip: &ProcClip, length_s: f64) -> ProcClip {
     ProcClip {
         end_s: Some(clip.end_s.unwrap_or(length_s.max(clip.start_s))),
