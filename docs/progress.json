@@ -4211,6 +4211,10 @@
               "proof": "code"
             },
             {
+              "check": "Not done: a mob's behaviour does not see the things that its encounter places (runes, marks, floor points). About 50 boss kinds look for such things and use their own target instead, and the Ice Guardian of the solo trials stands still because of it (found 2026-12-26).",
+              "proof": "none"
+            },
+            {
               "check": "Mobs finish their idle, and wide bosses end a run at the player's body (2026-12-26, built, not played). Before, both could start again in every tick.",
               "proof": "code"
             },
