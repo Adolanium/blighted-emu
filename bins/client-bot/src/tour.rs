@@ -383,6 +383,10 @@ const NEAR_PLACE_M: f32 = 25.0;
 const ARRIVE_M: f32 = 1.5;
 /// How near the bot goes to the floor it stood on before it plays an act, m.
 const FLOOR_ARRIVE_M: f32 = 0.3;
+/// How far ahead its goal is on that walk, m: near enough for the bot to go there with no search.
+const STRAIGHT_M: f32 = 2.5;
+/// How long it tries, ms: shorter than the stop rule waits.
+const OFF_A_THING_MS: u64 = 5_000;
 /// How long after its last step a stop still counts as going on, ms: longer than a recipe plays
 /// (live 2026-12-26 02:22:48 UTC: the wardrobe put a helmet on again 0.3 s after the tour took it
 /// off).
@@ -3205,6 +3209,8 @@ pub struct Tour {
     acting_ms: Option<u64>,
     /// Where it last stood on the floor.
     floor: Option<[f32; 2]>,
+    /// Since when it goes back there, ms.
+    off_since_ms: Option<u64>,
 }
 
 impl Default for Tour {
@@ -3215,6 +3221,7 @@ impl Default for Tour {
             way_from_ms: 0,
             acting_ms: None,
             floor: None,
+            off_since_ms: None,
         }
     }
 }
@@ -3232,19 +3239,33 @@ impl Tour {
     }
 
     /// The way back to the floor of a bot that stands on a thing over it (live 2026-12-26
-    /// 02:50:40 UTC: it stood still on a leaning beam, and the stop rule ended the session).
+    /// 02:50:40 UTC: it stood still on a leaning beam, and the stop rule ended the session). It
+    /// goes straight there, for the way finder knows no floor beside such a thing.
     fn off_a_thing(&mut self, scene: &Scene<'_>) -> Option<QuestNext> {
-        let over_floor = scene.world.own_state().is_some_and(is_over_floor);
-        if !over_floor || scene.world.swims() || scene.world.mounted() {
+        let over_floor = scene.world.own_state().is_some_and(is_over_floor)
+            && !scene.world.swims()
+            && !scene.world.mounted();
+        if !over_floor && self.off_since_ms.is_none() {
             self.floor = Some(scene.here);
             return None;
         }
-        self.floor
-            .filter(|floor| distance(scene.here, *floor) > FLOOR_ARRIVE_M)
-            .map(|floor| QuestNext::Walk {
-                to: floor.into(),
-                arrive_m: FLOOR_ARRIVE_M,
-            })
+        let since_ms = *self.off_since_ms.get_or_insert(scene.now_ms);
+        let left = self
+            .floor
+            .map(|floor| (floor, distance(scene.here, floor)))
+            .filter(|(_, left_m)| *left_m > FLOOR_ARRIVE_M)
+            .filter(|_| scene.now_ms.saturating_sub(since_ms) < OFF_A_THING_MS);
+        let Some((floor, left_m)) = left else {
+            self.off_since_ms = None;
+            return None;
+        };
+        let part = (STRAIGHT_M / left_m).min(1.0);
+        let [x, y] = scene.here;
+        let to = [x + (floor[0] - x) * part, y + (floor[1] - y) * part];
+        Some(QuestNext::Walk {
+            to: to.into(),
+            arrive_m: FLOOR_ARRIVE_M,
+        })
     }
 
     /// The next step of the tour; `None` when no stop is due.
@@ -4166,33 +4187,53 @@ mod tests {
     #[test]
     fn a_bot_goes_back_to_the_floor_before_an_act() {
         const FLOOR: [f32; 2] = [5.0, 5.0];
-        const BEAM: [f32; 2] = [6.0, 5.0];
+        const BEAM: [f32; 2] = [9.0, 5.0];
+        const HALF_WAY: [f32; 2] = [7.0, 5.0];
         let on_floor = World::default().over_floor(HANG_DISTANCE - 1);
         let on_beam = World::default().over_floor(HANG_DISTANCE);
-        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
-        let mut tour = Tour::default();
-        let mut step = |world, here, now_ms| {
-            let scene = Scene {
-                world,
-                here,
-                now_ms,
-                near: &[],
+        let steps = |walk: &[(&World, [f32; 2], u64)]| {
+            let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+            let mut tour = Tour::default();
+            let mut step = |(world, here, now_ms): (&World, [f32; 2], u64)| {
+                let scene = Scene {
+                    world,
+                    here,
+                    now_ms,
+                    near: &[],
+                };
+                match tour.step(&mut errands, &scene) {
+                    Some(QuestNext::Walk { to, .. }) => Some(to.place),
+                    Some(QuestNext::Play { .. }) => None,
+                    next => panic!("neither a walk nor an act: {next:?}"),
+                }
             };
-            tour.step(&mut errands, &scene)
+            walk.iter().map(|at| step(*at)).collect::<Vec<_>>()
         };
-        assert!(matches!(
-            step(&on_floor, FLOOR, 0),
-            Some(QuestNext::Play { .. })
-        ));
-        let back = QuestNext::Walk {
-            to: FLOOR.into(),
-            arrive_m: FLOOR_ARRIVE_M,
-        };
-        assert_eq!(step(&on_beam, BEAM, ACT_PAUSE_MS), Some(back));
-        assert!(matches!(
-            step(&on_beam, FLOOR, ACT_PAUSE_MS),
-            Some(QuestNext::Play { .. })
-        ));
+        let then = ACT_PAUSE_MS;
+        assert_eq!(
+            steps(&[
+                (&on_floor, FLOOR, 0),
+                (&on_beam, BEAM, then),
+                (&on_floor, HALF_WAY, then + 1),
+                (&on_floor, FLOOR, then + 2),
+            ]),
+            [
+                None,
+                Some([BEAM[0] - STRAIGHT_M, BEAM[1]]),
+                Some(FLOOR),
+                None
+            ],
+            "a flat place on the way does not end the walk"
+        );
+        assert_eq!(
+            steps(&[
+                (&on_floor, FLOOR, 0),
+                (&on_beam, BEAM, then),
+                (&on_beam, BEAM, then + OFF_A_THING_MS),
+            ])[2],
+            None,
+            "it goes on where it cannot get off"
+        );
     }
 
     #[test]
