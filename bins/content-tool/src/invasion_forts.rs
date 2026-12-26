@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::invasion_forts::{
-    ContributionReward, FallbackPlace, GroupChoice, GroupMob, GroupSpawn, GuardBox,
+    ContributionReward, Egg, FallbackPlace, GroupChoice, GroupMob, GroupSpawn, GuardBox,
     InvasionEncounter, InvasionFort, InvasionWave, ObjectiveKind, ObjectiveRule, TableFile,
     WaveGroup, WaveSpawn,
 };
@@ -29,18 +29,21 @@ use nw_world::capitals::capital_id;
 use nw_world::collision::Geometry;
 use nw_world::level_script::{
     AssetRef, EncounterStage, ObjectiveKind as StageObjectiveKind, ScriptEntity, SpawnDefinition,
-    SpawnerKind,
+    Spawner, SpawnerKind,
 };
 use nw_world::slice_components::{ReplicatedComponent, replicated_components};
 use nw_world::slice_triggers::TriggerEvent;
 use nw_world::stations::OWNERSHIP;
 use nw_world::territory_areas::LevelTerritoryAreas;
 
+use crate::ai_data::launchers::{hatch_s, spawner};
+use crate::ai_data::projectile_component;
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
     PakSlices, ScriptCapital, position_of, read_alias, script_capitals, vitals_levels,
 };
 use crate::error::ToolError;
+use crate::player_attacks::ammo_slice;
 use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state};
 use crate::town_stations::settlement_territory;
 use crate::war_forts::{FORT_PREFIX, SiegeSlices, Slice, file_of, yaw_of};
@@ -90,6 +93,7 @@ pub fn build_invasion_forts(
     let siege = SiegeSlices::read(index, tables)?;
     let mut maker = Maker {
         index,
+        tables,
         slices: PakSlices::new(index),
         levels: vitals_levels(tables),
         points: points_of(tables),
@@ -152,6 +156,7 @@ fn points_id(id: &str) -> String {
 
 struct Maker<'a> {
     index: &'a PakIndex,
+    tables: &'a Tables,
     slices: PakSlices<'a>,
     /// The level of each vitals row, by lower-case id.
     levels: HashMap<String, u32>,
@@ -381,11 +386,7 @@ impl Maker<'_> {
             if rules.kind != SpawnerKind::Area {
                 continue;
             }
-            let choices = self
-                .named(slice, (spawner.slice.as_ref(), spawner.alias.as_ref()))?
-                .iter()
-                .map(|(named, percent)| self.mob(named, *percent))
-                .collect::<Result<_, _>>()?;
+            let choices = self.mob_choices(slice, spawner)?;
             group.spawns.push(GroupSpawn {
                 count: rules.live_count,
                 choices,
@@ -416,7 +417,44 @@ impl Maker<'_> {
         Ok(group)
     }
 
-    fn mob(&self, named: &AssetRef, percent: u32) -> Result<GroupMob, ToolError> {
+    /// The mobs that the spawner `spawner` of `holder` picks one of.
+    fn mob_choices(
+        &mut self,
+        holder: &Slice,
+        spawner: &Spawner,
+    ) -> Result<Vec<GroupMob>, ToolError> {
+        self.named(holder, (spawner.slice.as_ref(), spawner.alias.as_ref()))?
+            .iter()
+            .map(|(named, percent)| self.mob(named, *percent))
+            .collect()
+    }
+
+    /// What the shots of the mob slice `slice` leave that a mob comes out of; `None` for one
+    /// that shoots nothing or whose shots leave no spawner.
+    fn egg(&mut self, slice: &Slice) -> Result<Option<Egg>, ToolError> {
+        let ammo = spawner(slice).and_then(|part| part.text("m_ammoId"));
+        let Some(ammo) = ammo else {
+            return Ok(None);
+        };
+        let shot = ammo_slice(self.tables, ammo).ok_or_else(|| slice.lacks("known ammunition"))?;
+        let shot = Slice::entry(self.index, &shot)?;
+        let Some((.., Some(left))) = projectile_component(&shot.root) else {
+            return Ok(None);
+        };
+        let left = Slice::entry(self.index, &self.siege.path_of(&left))?;
+        let spawner = left
+            .script
+            .entities
+            .iter()
+            .find_map(|entity| entity.spawner.as_ref());
+        let Some((after_s, spawner)) = hatch_s(&left.script).zip(spawner) else {
+            return Ok(None);
+        };
+        let choices = self.mob_choices(&left, spawner)?;
+        Ok(Some(Egg { after_s, choices }))
+    }
+
+    fn mob(&mut self, named: &AssetRef, percent: u32) -> Result<GroupMob, ToolError> {
         let slice = Slice::entry(self.index, &self.siege.path_of(named))?;
         let vitals = slice
             .script
@@ -429,6 +467,7 @@ impl Maker<'_> {
             .flat_map(|list| &list.children)
             .filter_map(|kind| ObjectiveKind::of(kind.as_u32().ok()?))
             .collect();
+        let egg = self.egg(&slice)?;
         let points = |id: &str| self.points.get(&points_id(id)).copied();
         Ok(GroupMob {
             asset: named.guid,
@@ -442,6 +481,7 @@ impl Maker<'_> {
             points: points(&format!("{KILL_POINTS}:{vitals}"))
                 .or_else(|| points(KILL_POINTS))
                 .unwrap_or_default(),
+            egg,
         })
     }
 

@@ -186,6 +186,18 @@ pub struct GroupMob {
     pub priorities: Vec<ObjectiveKind>,
     /// The contribution points of its death (`Spawn_Killed` of `InvasionContribution`).
     pub points: u32,
+    /// What its shots leave where they land, for the launcher of the cows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egg: Option<Egg>,
+}
+
+/// An egg that a launcher's shot leaves: one mob comes out of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Egg {
+    /// How long after its landing, seconds.
+    pub after_s: f32,
+    /// The mobs it picks one of.
+    pub choices: Vec<GroupMob>,
 }
 
 /// One spawner of a wave group.
@@ -345,6 +357,10 @@ impl InvasionForts {
             .iter()
             .flat_map(|group| &group.spawns)
             .flat_map(|spawn| &spawn.choices)
+            .flat_map(|mob| {
+                let hatched = mob.egg.iter().flat_map(|egg| &egg.choices);
+                std::iter::once(mob).chain(hatched)
+            })
             .map(|mob| mob.vitals)
             .collect();
         vitals.sort_unstable();
