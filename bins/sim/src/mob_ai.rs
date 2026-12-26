@@ -4417,6 +4417,12 @@ impl TreeMind {
             || state.reaction_until_ms.is_some_and(|until| now_ms >= until)
     }
 
+    /// Whether it steps at `now_ms` in a fight, or takes one of its attackers as its target: it
+    /// then looks at the way to its target ([`reaches`]) and moves over the floors.
+    pub fn fights_now(&self, now_ms: u64) -> bool {
+        self.due(now_ms) && (self.state.target.is_some() || self.state.threat.top(now_ms).is_some())
+    }
+
     /// One step at `around.now_ms` of the mob at `at`: it perceives, its damage windows hit,
     /// and when its tick is due it moves, turns and its tree thinks.
     pub fn step(&mut self, ai: &MobAi, at: &mut Position, around: &Surroundings<'_>) -> Thought {
