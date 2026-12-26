@@ -52,8 +52,10 @@ pub const PINNED_OPEN_WORLD_LEVEL: &str = "newworld_vitaeeterna";
 pub const PINNED_OPEN_WORLD_REGIONS: usize = 49;
 /// Open world NPC points.
 pub const PINNED_OPEN_WORLD_NPCS: usize = 1_626;
-/// Open world creature spawn points.
-pub const PINNED_OPEN_WORLD_VITALS: usize = 115_965;
+/// Open world creature spawn points: 115,965 of the level, 24 more as each of the 12 rat nests
+/// stands its three rats (`nw_world::child_slices`), and 6 fewer as the blasts of
+/// `Undead_Admiral_Brute_DG_Cutlass_00` are no creatures.
+pub const PINNED_OPEN_WORLD_VITALS: usize = 115_983;
 /// Open world gatherable points: the gatherable slices plus the plant nodes (trees, bushes and
 /// stones) of the region distribution files.
 pub const PINNED_OPEN_WORLD_GATHERABLES: usize = 2_599_072;
