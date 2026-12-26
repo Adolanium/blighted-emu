@@ -180,7 +180,7 @@ fn lead(
 }
 
 /// A lifetime of `seconds` in whole milliseconds.
-fn whole_ms(seconds: f32) -> u64 {
+pub(super) fn whole_ms(seconds: f32) -> u64 {
     // A flight or a lifetime of at most a few seconds.
     #[allow(
         clippy::cast_possible_truncation,
@@ -213,6 +213,58 @@ pub(super) struct AreaImpact<'a> {
     pub row: &'a str,
     /// The radius of its damage shape, m.
     pub radius_m: f32,
+}
+
+/// The hit of a damage row that no clip of a mob names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RowHit<'a> {
+    /// The unique id of its damage table.
+    pub table: &'a str,
+    pub row: &'a str,
+    /// Its base damage in place of the mob's.
+    pub base_damage: Option<u32>,
+    /// For a beam's: the stamina a block of it takes.
+    pub beam_block: Option<f32>,
+}
+
+impl<'a> RowHit<'a> {
+    /// The hit of `row` of `table` with the mob's own damage.
+    pub(super) const fn of(table: &'a str, row: &'a str) -> Self {
+        Self {
+            table,
+            row,
+            base_damage: None,
+            beam_block: None,
+        }
+    }
+
+    /// The hit of `mob` on `target`, who is at `target_at`.
+    fn intent(&self, mob: u64, target: u64, target_at: Position) -> MobAttackIntent {
+        MobAttackIntent {
+            mob,
+            target,
+            target_at,
+            mob_move: None,
+            strike: Some(Strike {
+                table: self.table.to_owned(),
+                row: self.row.to_owned(),
+                weapon: None,
+                shape: None,
+                ranged: None,
+                open_until_ms: None,
+                hit: None,
+                base_damage: self.base_damage,
+                beam_block: self.beam_block,
+            }),
+        }
+    }
+}
+
+/// The slice that comes where a shot lands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ImpactSlice<'a> {
+    /// Its asset GUID.
+    pub asset: [u8; 16],
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.
@@ -643,28 +695,36 @@ impl SimWorld {
     pub(super) fn mob_area_hit(
         &mut self,
         mob: u64,
-        (target, at): (u64, Position),
-        (table, row): (&str, &str),
+        target: (u64, Position),
+        row: (&str, &str),
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        let intent = MobAttackIntent {
-            mob,
-            target,
-            target_at: at,
-            mob_move: None,
-            strike: Some(Strike {
-                table: table.to_owned(),
-                row: row.to_owned(),
-                weapon: None,
-                shape: None,
-                ranged: None,
-                open_until_ms: None,
-                hit: None,
-            }),
-        };
+        self.mob_row_hit(mob, target, RowHit::of(row.0, row.1), now_ms)
+    }
+
+    /// The hit `row` of mob `mob` on player `target`, who stands at `at`.
+    pub(super) fn mob_row_hit(
+        &mut self,
+        mob: u64,
+        (target, at): (u64, Position),
+        row: RowHit<'_>,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        let intent = row.intent(mob, target, at);
         let defender = self.player_by_number(target);
         let (amount, style, _) = self.mob_intent_hit(&intent, None, defender)?;
         self.land_mob_hit(target, mob, amount, style, now_ms)
+    }
+
+    /// The hit `row` of mob `mob` on the structure `held`, from `at`.
+    pub(super) fn mob_row_on_structure(
+        &mut self,
+        mob: u64,
+        (held, at): ((u64, HeldHit), Position),
+        row: RowHit<'_>,
+    ) {
+        let (number, held) = held;
+        self.mob_hit_on_structure(&row.intent(mob, number, at), None, held);
     }
 
     /// Where the player `target` is and how it moves (m/s on the ground): a player of this sim
@@ -766,6 +826,8 @@ mod tests {
                 }),
                 open_until_ms: None,
                 hit: None,
+                base_damage: None,
+                beam_block: None,
             }),
         }
     }

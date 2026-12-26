@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use nw_ai::data::SliceTriggerRef;
+use nw_ai::data::{Beam, Launcher, SliceTriggerRef};
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
@@ -53,7 +53,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE, RemoteFact,
+    BeamOrder, COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE,
     Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
@@ -907,6 +907,10 @@ pub struct Mobs {
     status_changes: Vec<(u64, String, bool)>,
     /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
     casts: Vec<(u64, SpellCast)>,
+    /// The beams the mobs' trees switched since the last [`Mobs::take_beam_orders`].
+    beam_orders: Vec<(u64, BeamOrder)>,
+    /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
+    launch_orders: Vec<(u64, Position)>,
     /// The way searches off the tick ([`Mobs::search_paths_off_tick`]); `None`: in the tick.
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
@@ -1102,6 +1106,8 @@ struct Step {
     status_changes: Vec<(NameId, bool)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
+    /// The beams its tree switched.
+    beams: Vec<BeamOrder>,
 }
 
 /// A mob that a tree spawned.
@@ -1171,6 +1177,7 @@ impl TickView<'_> {
             orders: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            beams: Vec::new(),
         };
         if let Mind::Tree(mind) = &mob.mind
             && !mind.due(self.now_ms)
@@ -1227,6 +1234,7 @@ impl TickView<'_> {
         step.orders = thought.orders;
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
+        step.beams = thought.beams;
         step.hits = thought
             .hits
             .into_iter()
@@ -1292,6 +1300,8 @@ impl Mobs {
             stealthed: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            beam_orders: Vec::new(),
+            launch_orders: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
             standing_by: BTreeSet::new(),
@@ -2607,6 +2617,8 @@ impl Mobs {
             }
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
+            self.beam_orders
+                .extend(step.beams.into_iter().map(|order| (mob, order)));
             intents.extend(step.hits);
             if let Some(target) = step.acquired {
                 acquired.push((step.index, target));
@@ -2711,6 +2723,30 @@ impl Mobs {
     /// (mob, effect id, put on).
     pub fn take_status_changes(&mut self) -> Vec<(u64, String, bool)> {
         std::mem::take(&mut self.status_changes)
+    }
+
+    /// The beams the mobs' trees switched since the last call: (mob, order).
+    pub fn take_beam_orders(&mut self) -> Vec<(u64, BeamOrder)> {
+        std::mem::take(&mut self.beam_orders)
+    }
+
+    /// The places the mobs' trees shot at since the last call: (mob, place).
+    pub fn take_launch_orders(&mut self) -> Vec<(u64, Position)> {
+        std::mem::take(&mut self.launch_orders)
+    }
+
+    /// The launcher of the slice of mob or object `entity`, when it runs a tree.
+    pub fn launcher(&self, entity: u64) -> Option<&Launcher> {
+        self.ai
+            .arch(self.mind(entity)?.archetype())?
+            .launcher
+            .as_ref()
+    }
+
+    /// The beam `name` of the slice of mob `entity`, when it runs a tree.
+    pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
+        let arch = self.ai.arch(self.tree(entity)?.archetype())?;
+        arch.beams.iter().find(|beam| beam.name == name)
     }
 
     /// The spells the mobs' `CAGE-CastSpell` clips cast since the last call: (mob, cast).

@@ -88,6 +88,8 @@ pub(super) const PLAYER_KILL_EVENT: &str = "PlayerKill";
 /// margin over the farthest; a point farther away is a client that names a point it was not
 /// offered, and it comes back at the known point nearest its death.
 const RESPAWN_REACH_M: f32 = 2_000.0;
+/// The place a hit names for an attacker without one: a beam's, or one that is gone.
+const NO_PLACE: [f32; 3] = [0.0; 3];
 
 /// The slots whose items rate a player's armor (`ArmorItemDefinitions`, and the shield's
 /// armor columns of `WeaponItemDefinitions`): the shield in the off hand rates in the hand
@@ -609,6 +611,8 @@ pub(super) struct MobHitStyle {
     breakout: f32,
     /// It is forced ([`AttackRow::forced`]).
     forced: bool,
+    /// A beam's hit: it names no place of its attacker ([`super::mob_beams`]).
+    beam: bool,
 }
 
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
@@ -659,6 +663,7 @@ impl MobHitStyle {
         stagger: 0.0,
         breakout: 0.0,
         forced: false,
+        beam: false,
     };
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
@@ -1284,6 +1289,7 @@ impl SimWorld {
             block_stamina_raise: 0.0,
             row: Some(row_key),
             ranged: false,
+            beam: false,
             blockable: row.blockable,
             category: row.category,
             power_level: mods.power_level.unwrap_or(row.power_level),
@@ -3005,8 +3011,12 @@ impl SimWorld {
             return None;
         }
         let connection = player.connection.clone();
-        let attacker_at = self.attacker_position(attacker);
         let style = style.unwrap_or(&MobHitStyle::PLAIN);
+        let attacker_at = if style.beam {
+            NO_PLACE
+        } else {
+            self.attacker_position(attacker)
+        };
         let (through, parts) = self.landed_parts(entity, target, attacker, style);
         // A hit of a few thousand points.
         let amount = (f64::from(amount) * through).round() as u32;
@@ -3174,7 +3184,7 @@ impl SimWorld {
     /// none of them (retail always names the creature's position in a hit on a player).
     pub(super) fn attacker_position(&mut self, attacker: u64) -> [f32; 3] {
         self.attacker_at(attacker)
-            .map_or([0.0; 3], |at| [at.x, at.y, at.z])
+            .map_or(NO_PLACE, |at| [at.x, at.y, at.z])
     }
 
     /// Where `attacker` (a mob, a player of this sim, a ghost or a start object that hits) is;
@@ -3683,11 +3693,12 @@ impl SimWorld {
                 .and_then(|clip| clip.ammo.as_deref())
                 .map_or(PLAIN_DAMAGE_FACTOR, |ammo| data.ammo_damage(ammo));
             let incoming = self.incoming_hit(intent.mob, defender, row);
-            let block_stamina = weapon
+            let block_stamina = match (strike.beam_block, weapon) {
                 // A few dozen stamina points.
-                .map_or(DEFAULT_BLOCK_STAMINA, |weapon| {
-                    row.block_stamina(weapon, stability) as f32
-                });
+                (Some(price), _) => row.block_price(f64::from(price), stability) as f32,
+                (None, Some(weapon)) => row.block_stamina(weapon, stability) as f32,
+                (None, None) => DEFAULT_BLOCK_STAMINA,
+            };
             return MobHitStyle {
                 tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
                 affixes: self.mob_affixes(intent.mob, row),
@@ -3706,6 +3717,7 @@ impl SimWorld {
                 // A count of a few hits.
                 breakout: row.stun_breakout as f32,
                 forced: row.forced,
+                beam: strike.beam_block.is_some(),
             };
         }
         let mob = intent.mob;
@@ -3746,6 +3758,7 @@ impl SimWorld {
             // A count of a few hits.
             breakout: row.stun_breakout as f32,
             forced: row.forced,
+            beam: false,
         }
     }
 
@@ -7264,6 +7277,8 @@ pub(super) mod tests {
             ranged: None,
             open_until_ms: None,
             hit: None,
+            base_damage: None,
+            beam_block: None,
         }
     }
 

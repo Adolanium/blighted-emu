@@ -16,6 +16,7 @@ use nw_messages::{FRAG_TAGS_LEN, MobStep, RemoteEffect};
 use nw_sim_core::Position;
 
 use super::members::{self, MobCard, card_of};
+use super::mob_beams::ToldBeams;
 use super::mob_copies::MobCopies;
 use super::mob_reaction::MobHit;
 use super::mob_timeline::{MobPose, MobTrack, TreeEntry, TreePose};
@@ -41,6 +42,7 @@ struct CardView {
     /// How it showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
     invulnerable: Option<Option<Invulnerable>>,
     boss_phase: Option<u32>,
+    beams: ToldBeams,
     /// The remote effects its clients have, with the map's version.
     effects: Option<(u64, Vec<(u16, RemoteEffect)>)>,
 }
@@ -270,6 +272,7 @@ impl SimWorld {
             card.boss_phase = Some(phase);
             card.boss_phase_changed = view.boss_phase.replace(phase) != Some(phase);
         }
+        card.beams = view.beams.tell(self.beams_of(entity));
         let effects = self
             .mob_effects
             .get(&entity)

@@ -1192,7 +1192,13 @@ impl AttackRow {
     /// weapon is `weapon` (retail: 14.6 and 25.55 from the legionnaire's and Thorpe's stabs on a
     /// warhammer of stability 27, `100 x 0.2 x 0.73` and `125 x 0.28 x 0.73`).
     pub fn block_stamina(&self, weapon: &WeaponRow, block_stability: f64) -> f64 {
-        weapon.block_stamina_damage * self.block_stamina_mod * (1.0 - block_stability / PERCENT)
+        self.block_price(weapon.block_stamina_damage, block_stability)
+    }
+
+    /// The stamina it takes from a blocker of `block_stability` (percent) when what hits takes
+    /// `base` from an unarmored one: a weapon's or a beam's.
+    pub fn block_price(&self, base: f64, block_stability: f64) -> f64 {
+        base * self.block_stamina_mod * (1.0 - block_stability / PERCENT)
     }
 
     /// The grit its hit takes from a target whose grit is on, by an attacker with `weapon`

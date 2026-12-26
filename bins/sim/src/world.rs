@@ -155,6 +155,7 @@ mod loot_locks;
 mod members;
 mod meta_achievements;
 mod missions;
+mod mob_beams;
 mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
@@ -2103,6 +2104,8 @@ impl SimWorld {
             company_looks: company_looks::CompanyLooks::default(),
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
+            mob_beams: mob_beams::MobBeams::default(),
+            launches: launchers::Launches::default(),
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),
             anti_cheat: anti_cheat::AntiCheat::default(),
@@ -3508,31 +3511,34 @@ impl SimWorld {
         })
     }
 
-    /// Runs the mobs with the living players of this sim and the player ghosts of others; each
-    /// mob reads the status effects held on it, and those its tree put on it join them.
-    fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
-        let mut seen: Vec<Seen> = Vec::new();
+    /// The players a mob may meet, of this sim and of the ghosts near it: a downed one too, as a
+    /// mob's hit finishes it (retail `NH-MSQ-5.1`), but no dead one.
+    fn players_seen(&mut self) -> Vec<Seen> {
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        for (player, body, vitals) in query.iter(&self.world) {
-            // A downed player stays a target: a mob's hit finishes it (retail `NH-MSQ-5.1`).
-            if vitals.health.is_dead() && !vitals.downed() {
-                continue;
-            }
-            seen.push(Seen {
+        let own = query
+            .iter(&self.world)
+            .filter(|(_, _, vitals)| !vitals.health.is_dead() || vitals.downed())
+            .map(|(player, body, _)| Seen {
                 entity: player.number,
                 position: body.motion.position(),
             });
-        }
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
-        // A ghost player that died is no one's target either.
-        for ghost in ghosts.filter(|ghost| {
-            ghost.mob.is_none() && ghost.player.as_ref().is_none_or(|player| player.health > 0)
-        }) {
-            seen.push(Seen {
+        let next_door = ghosts
+            .filter(|ghost| {
+                ghost.mob.is_none() && ghost.player.as_ref().is_none_or(|player| player.health > 0)
+            })
+            .map(|ghost| Seen {
                 entity: ghost.entity,
                 position: ghost.position,
             });
-        }
+        own.chain(next_door).collect()
+    }
+
+    /// Runs the mobs with the living players of this sim and the player ghosts of others; each
+    /// mob reads the status effects held on it, and those its tree put on it join them.
+    fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
+        let seen = self.players_seen();
+        self.forget_gone_objects();
         self.share_mob_effects();
         let stealthed = self
             .world
@@ -16426,7 +16432,7 @@ pub(crate) mod tests {
         tick(&mut world, NOW + TICK_MS);
         let wolf = crate::objectives::Event::Killed {
             vitals_id: "Wolf_Grey",
-            categories: &[],
+            categories: &["Wolf".to_owned()],
             spawn_categories: &[],
         };
         world.quest_event(1, wolf, NOW + 2 * TICK_MS);

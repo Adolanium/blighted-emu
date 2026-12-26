@@ -39,6 +39,7 @@
 
 mod action_targets;
 mod aimed_shot;
+mod beams;
 mod called_beetle;
 mod walk_start;
 
@@ -52,8 +53,8 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, CageAction, FragmentVariant, MobCage, NAMED_CLIP, NAMED_CLIP_NAME,
-    NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
+    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, FragmentVariant, Hearing, HitFacts,
+    MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -81,6 +82,8 @@ use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
 use self::action_targets::{ActedOn, Aim, NodePick, picking_node};
+use self::beams::BeamBones;
+pub use self::beams::{BeamAim, BeamOrder};
 use self::walk_start::{WalkStart, WalkStep};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
 use crate::mobs::{DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, body_centre, to_world};
@@ -393,6 +396,8 @@ struct Names {
     disable_stagger: [Option<NameId>; 2],
     stagger_tracker: Option<NameId>,
     damage_clip: Option<NameId>,
+    beam_bone_clip: Option<NameId>,
+    beam_name: Option<NameId>,
     homing_clip: Option<NameId>,
     collision_off_clip: Option<NameId>,
     actor_collision: Option<NameId>,
@@ -512,6 +517,8 @@ impl MobAi {
             disable_stagger: DISABLE_STAGGER_MARKERS.map(name),
             stagger_tracker: name(STAGGER_TRACKER_EFFECT),
             damage_clip: name(DAMAGE_CLIP),
+            beam_bone_clip: name(BEAM_BONE_CLIP),
+            beam_name: name(BEAM_NAME),
             homing_clip: name(HOMING_CLIP),
             collision_off_clip: name(COLLISION_OFF_CLIP),
             actor_collision: name(ACTOR_COLLISION_PARAM),
@@ -1442,6 +1449,12 @@ pub struct Strike {
     /// The hit its clip belongs to: the damage windows of one swing with one `DamageKey` are
     /// one hit, and a target takes it once (`SimWorld::mob_hits`). `None`: no damage window.
     pub hit: Option<SwingHit>,
+    /// For the hit of a thing that a machine shot (`m_baseDamage`): its base damage, in place of
+    /// the mob's.
+    pub base_damage: Option<u32>,
+    /// For a beam's hit: the stamina a block of it takes (`m_blockStaminaDamage`), in place of
+    /// its weapon's.
+    pub beam_block: Option<f32>,
 }
 
 /// The swing of the action a mob plays.
@@ -1677,6 +1690,8 @@ struct MindState {
     open_swing: Option<OpenSwing>,
     /// The `Homing` clips of the attack it plays.
     homing: Vec<HomingRun>,
+    /// The bones of its beams in the action it plays.
+    beam_bones: BeamBones,
     /// when its action's clips turn its collision with characters off, from and to, ms
     collision_off_ms: Vec<(u64, u64)>,
     /// the last time that its collision with characters was off, first and last step, ms
@@ -2386,6 +2401,7 @@ impl MindState {
         self.collision_off_ms.clear();
         self.homing.clear();
         self.root = None;
+        self.rest_beam_bones();
     }
 
     /// One step at `now_ms` of the homing clips and the root motion of the action it plays, for
@@ -2895,6 +2911,8 @@ impl MindState {
                         }),
                         open_until_ms,
                         hit,
+                        base_damage: None,
+                        beam_block: None,
                     };
                     thought
                         .hits
@@ -2996,6 +3014,26 @@ impl MindState {
         // written twice; Janszoon's axe hits are only in the weapon's database).
         let entry = cage.variant(&has_tag);
         let body = entry.map_or(&[][..], |variant| &variant.windows[..]);
+        self.beam_bones = BeamBones::of(ai, body, now_ms);
+        for window in body
+            .iter()
+            .filter(|window| Some(window.kind) == ai.names.named_clip)
+        {
+            let called = param_of(window, ai.names.named_clip_name)
+                .and_then(|name| ai.called_orders.get(&name));
+            if let Some(order) = called {
+                self.windows.push(Window {
+                    // Seconds of a fragment.
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "seconds of a fragment"
+                    )]
+                    at_ms: now_ms + (window.start_s * MS_PER_S).round() as u64,
+                    act: WindowAct::Call(*order),
+                });
+            }
+        }
         // The place of the body's entry, which the paths of the weapon's clips go by.
         let entry = entry
             .and_then(|entry| {
@@ -3566,6 +3604,7 @@ impl TreeMind {
                 swings: 0,
                 open_swing: None,
                 homing: Vec::new(),
+                beam_bones: BeamBones::default(),
                 collision_off_ms: Vec::new(),
                 passed_ms: None,
                 root: None,
@@ -5175,8 +5214,49 @@ impl TreeMind {
                             .extend(targets.into_iter().map(|mob| (mob, *order)));
                     }
                     NodeKind::CompleteOrder => self.state.order = None,
-                    // no beam to switch
-                    NodeKind::SetBeam { .. } => {}
+                    NodeKind::SetBeam {
+                        beam,
+                        active,
+                        aim_mode,
+                        lock_target,
+                    } => {
+                        let view = self.acting_view(ai, at, now_ms, others, node);
+                        let mode = self
+                            .brain
+                            .resolve(&ai.runtime, &view, aim_mode)
+                            .and_then(Value::as_number)
+                            // A small enum value.
+                            .map_or(0, |mode| mode.max(0.0) as u32);
+                        // The target of the node's tracker, else the mob's own.
+                        let target = view
+                            .action_targets()
+                            .and_then(|targets| Some(targets.first()?.entity))
+                            .or(self.state.target);
+                        thought.beams.push(BeamOrder {
+                            beam: *beam,
+                            aim: active.then_some(BeamAim {
+                                mode,
+                                target,
+                                locked: *lock_target,
+                            }),
+                        });
+                    }
+                    NodeKind::SpawnProjectile(params) => {
+                        let view = self.acting_view(ai, at, now_ms, others, node);
+                        let named = self
+                            .brain
+                            .resolve(&ai.runtime, &view, &params.target_pos)
+                            .and_then(Value::as_vec3);
+                        match named {
+                            Some([x, y, z]) => thought.launches.push(Position { x, y, z }),
+                            None => thought.launches.extend(
+                                view.action_targets()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|target| target.position),
+                            ),
+                        }
+                    }
                     NodeKind::UpdateNwTags { main, operations } => {
                         if let Some(tags) = self
                             .state
@@ -5774,9 +5854,8 @@ impl World for View<'_> {
             NodeKind::UpdateNwTags { main, operations } => state
                 .tags_after(std::iter::once(main).chain(operations))
                 .is_some(),
-            // the beam is a component of the mob's slice that the AI data does not hold, so the sim
-            // draws none. the step still counts as done. Observed: retail plays the move after it,
-            // 25 `Bloodshot_Single` after 24 `Bloodshot_Intro`
+            // switched at once, whether the slice has the beam or not. Observed: retail plays the
+            // move after it, 25 `Bloodshot_Single` after 24 `Bloodshot_Intro`
             NodeKind::SetBeam { .. } => true,
             // Unknown: the node names no projectile; it is a component of the mob's slice
             // (`ProjectileSpawner`), which the AI data does not hold, so the sim fires none and the
@@ -8127,6 +8206,91 @@ mod tests {
                 component: COMPONENT,
             }]
         );
+    }
+
+    /// The cyclops's tree switches its eye beam on at its target, and off without an aim.
+    #[test]
+    fn a_beam_node_orders_its_beam_at_the_mobs_target() {
+        const PLAYER: u64 = 7;
+        const AFTER_TARGET: i64 = 6;
+        let mut data = test_ai_data();
+        let beam = name_in(&mut data, "EyeBeam");
+        let switch = |active: bool, mode: i64| NodeKind::SetBeam {
+            beam,
+            active,
+            aim_mode: Param::literal(Value::Int(mode)),
+            lock_target: false,
+        };
+        let on = node_in(&mut data, switch(true, AFTER_TARGET));
+        let off = node_in(&mut data, switch(false, 0));
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.target = Some(PLAYER);
+        let mut thought = Thought::default();
+        let commands = [on, off].map(|node| Command::Action {
+            node,
+            target_index: None,
+        });
+        mind.apply(&ai, START, 0, commands.to_vec(), &mut thought, Others::NONE);
+        let aim = BeamAim {
+            mode: 6,
+            target: Some(PLAYER),
+            locked: false,
+        };
+        assert_eq!(
+            thought.beams,
+            [Some(aim), None].map(|aim| BeamOrder { beam, aim })
+        );
+    }
+
+    /// The bone of a beam goes with the action; without one the beam starts at rest.
+    #[test]
+    fn a_beam_starts_at_its_bone_while_an_action_moves_it() {
+        const FROM_MS: u64 = 1_000;
+        const STEP_MS: f32 = 100.0;
+        let mut data = test_ai_data();
+        let (kind, name, beam) = (
+            name_in(&mut data, BEAM_BONE_CLIP),
+            name_in(&mut data, BEAM_NAME),
+            name_in(&mut data, "EyeBeam"),
+        );
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let path = ShapePath {
+            shape: nw_content::player_attacks::ShapeKind::Sphere { radius_m: 0.25 },
+            step_ms: STEP_MS,
+            poses: [3.0, 4.0]
+                .map(|up_m| nw_formats::rigid::Rigid::translation([0.0, 1.0, up_m]))
+                .to_vec(),
+        };
+        let window = ProcWindow {
+            kind,
+            start_s: 0.0,
+            end_s: None,
+            params: vec![(name, beam)],
+            shapes: vec![Some(Arc::new(path))],
+        };
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.beam_bones = BeamBones::of(&ai, &[window], FROM_MS);
+        let at_rest = nw_ai::data::BeamSource {
+            at: [0.0, 1.0, 2.0],
+            ahead: [0.0, 1.0, 0.0],
+        };
+        let eye = nw_ai::data::Beam {
+            name: beam,
+            index: 0,
+            source: at_rest,
+            length_m: 100.0,
+            radius_m: 0.25,
+            speed_mps: 4.0,
+            delay_ms: 0,
+            stopped_by_walls: true,
+            hit: None,
+        };
+        let up_m = |mind: &TreeMind, now_ms| mind.beam_source(&eye, now_ms).at[2];
+        assert!((up_m(&mind, FROM_MS) - 3.0).abs() < 1e-3);
+        assert!((up_m(&mind, FROM_MS + 50) - 3.5).abs() < 1e-3);
+        mind.state.rest_beam_bones();
+        assert_eq!(mind.beam_source(&eye, FROM_MS), at_rest);
     }
 
     /// A name id of `data`, added when it lacks the text.
