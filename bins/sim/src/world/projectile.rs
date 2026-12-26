@@ -370,16 +370,27 @@ pub(super) fn look_meets_level(
     look: AimLine,
     range_m: f32,
 ) -> Option<Position> {
-    let end = point_on(camera, look, range_m);
-    let solid = ground.first_solid(camera, end).map(|(at, _)| at);
-    let terrain = terrain_entry_along(ground, range_m, |along_m| point_on(camera, look, along_m))
-        .map(|along_m| point_on(camera, look, along_m));
-    let from_camera = |at: &Position| {
-        let (dx, dy, dz) = (at.x - camera.x, at.y - camera.y, at.z - camera.z);
+    line_meets_level(ground, camera, range_m, |along_m| {
+        point_on(camera, look, along_m)
+    })
+}
+
+/// Where the straight way `point` (the place some metres along it) from `from` first meets the
+/// level within `range_m`; `None` when it meets nothing.
+pub(super) fn line_meets_level(
+    ground: &dyn Ground,
+    from: Position,
+    range_m: f32,
+    point: impl Fn(f32) -> Position,
+) -> Option<Position> {
+    let solid = ground.first_solid(from, point(range_m)).map(|(at, _)| at);
+    let terrain = terrain_entry_along(ground, range_m, &point).map(&point);
+    let away = |at: &Position| {
+        let (dx, dy, dz) = (at.x - from.x, at.y - from.y, at.z - from.z);
         dx * dx + dy * dy + dz * dz
     };
     match (solid, terrain) {
-        (Some(solid), Some(terrain)) => Some(if from_camera(&solid) <= from_camera(&terrain) {
+        (Some(solid), Some(terrain)) => Some(if away(&solid) <= away(&terrain) {
             solid
         } else {
             terrain

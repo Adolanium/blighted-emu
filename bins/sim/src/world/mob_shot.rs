@@ -76,6 +76,7 @@ use super::mob_timeline::yaw_toward;
 use super::projectile::{AimLine, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
+use super::turrets::HeldHit;
 use crate::combat::AttackOutcome;
 use crate::mob_ai::{RangedClip, Strike};
 use crate::mobs::MobAttackIntent;
@@ -205,8 +206,7 @@ pub(super) fn ownership_member(component: u64) -> BundleMember {
 /// ([`nw_world::seasonal_spawns::GimmickExplosion`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AreaImpact<'a> {
-    /// The impact slice's asset GUID.
-    pub asset: [u8; 16],
+    pub slice: ImpactSlice<'a>,
     /// The unique id of the damage table of its hit.
     pub table: &'a str,
     /// The row of its hit.
@@ -271,6 +271,8 @@ pub(super) struct ImpactSlice<'a> {
     pub position_component: Option<u64>,
     /// Its delayed events, in component order.
     pub delayed_events: &'a [DelayedEvent],
+    /// How long it stays; `None`: until its last delayed event ends.
+    pub lasts_ms: Option<u64>,
 }
 
 /// The states of the impact entity of `impact` at `at`, turned by `turn` when it has a turn: its
@@ -280,7 +282,7 @@ pub(super) struct ImpactSlice<'a> {
 /// Observed: a Fire Cannon's impact is turned along the ball's flight at its end
 /// ([`super::gathering::wall_cannon`]). Inferred: a mob shot's impact is turned to its yaw.
 fn impact_members(
-    impact: &AreaImpact<'_>,
+    impact: &ImpactSlice<'_>,
     at: WorldPosition,
     turn: Option<Rotation>,
 ) -> Vec<BundleMember> {
@@ -307,13 +309,18 @@ fn impact_members(
         .collect()
 }
 
-/// How long the impact entity of `impact` stays: until its last delayed event ends.
-fn impact_lasting_ms(impact: &AreaImpact<'_>) -> u64 {
+/// How long the impact entity of `impact` stays.
+fn impact_lasting_ms(impact: &ImpactSlice<'_>) -> u64 {
+    let last_event_ms = || {
+        impact
+            .delayed_events
+            .iter()
+            .map(|event: &DelayedEvent| whole_ms(event.delay_s))
+            .max()
+    };
     impact
-        .delayed_events
-        .iter()
-        .map(|event: &DelayedEvent| whole_ms(event.delay_s))
-        .max()
+        .lasts_ms
+        .or_else(last_event_ms)
         // Inferred: one without a delayed event stays as a shot entity after its end.
         .unwrap_or(AFTER_END_MS)
 }
@@ -634,13 +641,16 @@ impl SimWorld {
         let table = data.name(impact.table).to_owned();
         let row = data.name(impact.row).to_owned();
         let area = AreaImpact {
-            asset: impact.asset,
+            slice: ImpactSlice {
+                asset: impact.asset,
+                ownership_component: impact.ownership_component,
+                position_component: impact.position_component,
+                delayed_events: &impact.delayed_events,
+                lasts_ms: None,
+            },
             table: &table,
             row: &row,
             radius_m: impact.radius_m,
-            ownership_component: impact.ownership_component,
-            position_component: impact.position_component,
-            delayed_events: &impact.delayed_events,
         };
         let place = (shot.aim, Some(yaw_rotation(yaw)));
         self.land_area_impact(shot.mob, place, &area, spared, now_ms)
@@ -656,7 +666,7 @@ impl SimWorld {
         spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
-        self.spawn_area_impact(impact, (at, turn), now_ms);
+        self.spawn_impact_slice(&impact.slice, (at, turn), now_ms);
         let inside: Vec<u64> = self
             .players_within(at, impact.radius_m)
             .into_iter()
@@ -671,11 +681,11 @@ impl SimWorld {
             .collect()
     }
 
-    /// The entity of the area impact `impact` at `at`, turned by `turn` when it has a turn,
-    /// spawned at `now_ms`.
-    pub(super) fn spawn_area_impact(
+    /// The entity of the slice `impact` at `at`, turned by `turn` when it has a turn, spawned at
+    /// `now_ms`.
+    pub(super) fn spawn_impact_slice(
         &mut self,
-        impact: &AreaImpact<'_>,
+        impact: &ImpactSlice<'_>,
         (at, turn): (Position, Option<Rotation>),
         now_ms: u64,
     ) {

@@ -206,7 +206,7 @@ fn the_balls_hit_the_level_where_retail_s_did() {
     let hits: Vec<_> = CANNON_BALLS
         .iter()
         .zip(CANNONS)
-        .map(|(ball, cannon)| ball.hit(cannon, &level))
+        .map(|(ball, cannon)| ball.flight().hit(cannon, &level))
         .collect();
     for (hit, retail) in hits.iter().zip(RETAIL) {
         let at = hit.expect("the wall stands").at;

@@ -77,6 +77,7 @@ mod admin;
 mod afflictions;
 mod afk;
 mod anti_cheat;
+mod arc_shot;
 mod arena_match;
 mod attack;
 mod bag_gather;
@@ -1828,7 +1829,7 @@ pub struct SimWorld {
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
     /// The balls of the Fire Cannons on their way ([`gathering::wall_cannon`]).
-    cannon_balls: Vec<gathering::wall_cannon::FlyingBall>,
+    cannon_balls: Vec<arc_shot::FlyingShot>,
     /// The duels of this sim's players ([`duel`]).
     duels: duel::Duels,
     /// The arena match of this instance sim ([`arena_match`]).

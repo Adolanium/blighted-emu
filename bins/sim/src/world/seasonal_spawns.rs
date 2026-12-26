@@ -83,7 +83,7 @@ use nw_world::seasonal_spawns::{GimmickExplosion, GimmickSpawnGroup, SeasonalSpa
 use crate::combat::AttackOutcome;
 
 use super::SimWorld;
-use super::mob_shot::AreaImpact;
+use super::mob_shot::ImpactSlice;
 
 /// Milliseconds in one second.
 const MS_PER_SECOND: f32 = 1_000.0;
@@ -294,16 +294,14 @@ impl SimWorld {
                 delay_s: event.delay_s,
             })
             .collect();
-        let impact = AreaImpact {
+        let impact = ImpactSlice {
             asset: explosion.asset,
-            table: &explosion.table,
-            row: &explosion.row,
-            radius_m: explosion.radius_m,
             ownership_component: explosion.ownership_component,
             position_component: explosion.position_component,
             delayed_events: &delayed_events,
+            lasts_ms: None,
         };
-        self.spawn_area_impact(&impact, (at, None), now_ms);
+        self.spawn_impact_slice(&impact, (at, None), now_ms);
         let mut hits = Vec::new();
         if let Some((attack, _)) = self.hit_source(object)
             && let Some(row) = self

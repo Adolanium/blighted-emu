@@ -20,15 +20,11 @@
 //! else: a player on either side of a line sees one ball ([`super::node_share`]).
 
 use nw_ai::data::DelayedEvent;
-use nw_bus::ConnectionRef;
 use nw_content::war_forts::FacetRule;
-use nw_messages::facet::FacetHeader;
 use nw_messages::projectile_state::ProjectileState;
-use nw_messages::{CombatEffectMsg, Rotation};
-use nw_sim_core::Ground;
 
-use super::super::mob_shot::{AreaImpact, ownership_member};
-use super::super::projectile::terrain_entry_along;
+use super::super::arc_shot::{ArcFlight, ArcHit, FlyingShot, Shooter};
+use super::super::mob_shot::{ImpactSlice, ownership_member};
 use super::super::shot_entity::ProjectileSpawn;
 use super::*;
 use crate::player_content::CAPITAL_ON_POINT_M;
@@ -122,28 +118,21 @@ const BALL_FLYING_MS: u64 = 500;
 const BALL_STUCK_MS: u64 = 0;
 /// The ranged attack `Basic` of `BombTurret`, by its index (Observed: every ball's card).
 const BALL_RANGED_ATTACK: u64 = 249;
-/// The hits of the ball and of its impact, `Cannon_Projectile` and `BombTurret_Explosion`: rows of
-/// the damage table of the structures.
+/// The hit of the ball, `Cannon_Projectile`: a row of the damage table of the structures.
 const BALL_DAMAGE_TABLE: &str = "DamageTable_Structures";
 const BALL_DAMAGE_ROW: u16 = 6;
-const IMPACT_DAMAGE_ROW: &str = "BombTurret_Explosion";
 /// The slice the ball spawns where it hits, `gimmick_breakingwallscannon_aoe`: its ownership, its
 /// place and its `DestroyTimer` of 6 s.
-const BALL_IMPACT: AreaImpact<'static> = AreaImpact {
+const BALL_IMPACT: ImpactSlice<'static> = ImpactSlice {
     asset: 0x37a6_2c38_d891_5edd_aa24_eef7_b1be_7776_u128.to_be_bytes(),
-    table: BALL_DAMAGE_TABLE,
-    row: IMPACT_DAMAGE_ROW,
-    radius_m: 3.0,
     ownership_component: Some(1),
     position_component: Some(2),
     delayed_events: &[DelayedEvent {
         component: 4,
         delay_s: 6.0,
     }],
+    lasts_ms: None,
 };
-/// The step in which the ball's way is followed, s: one tick.
-const FLIGHT_STEP_S: f32 = 1.0 / 30.0;
-
 /// How the ball of one placed cannon leaves, m and m/s.
 struct CannonBall {
     /// The gather point of the cannon, where its capital stands.
@@ -201,53 +190,6 @@ const fn position_of([x, y, z]: [f32; 3]) -> Position {
     Position { x, y, z }
 }
 
-/// The first solid of `ground` on the line that is no body of level entity `cannon`.
-fn first_other_solid(
-    ground: &dyn Ground,
-    cannon: u64,
-    (mut from, to): (Position, Position),
-) -> Option<Position> {
-    /// How far behind a surface the line goes on, m.
-    const PAST_M: f32 = 0.01;
-    loop {
-        let (at, entity) = ground.first_solid(from, to)?;
-        if entity != Some(cannon) {
-            return Some(at);
-        }
-        let way = [to.x - at.x, to.y - at.y, to.z - at.z];
-        let left_m = way.iter().map(|part| part * part).sum::<f32>().sqrt();
-        if left_m <= PAST_M {
-            return None;
-        }
-        let share = PAST_M / left_m;
-        from = Position {
-            x: at.x + way[0] * share,
-            y: at.y + way[1] * share,
-            z: at.z + way[2] * share,
-        };
-    }
-}
-
-/// A ball on its way.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::world) struct FlyingBall {
-    /// The slot key of its entity.
-    entity: u64,
-    /// When its impact goes out.
-    lands_ms: u64,
-    hit: BallHit,
-}
-
-/// Where a ball hits.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct BallHit {
-    /// When, s from the shot.
-    after_s: f32,
-    at: Position,
-    /// The way it flies then (Observed: `canonfire_marked` 131.881 s, 10.3 degrees down).
-    turn: Rotation,
-}
-
 impl CannonBall {
     /// The ball of the cannon whose gather point stands at `at`.
     fn of_cannon_at(at: Position) -> Option<&'static Self> {
@@ -258,64 +200,13 @@ impl CannonBall {
         })
     }
 
-    /// Where it is `after_s` seconds after the shot.
-    fn place(&self, after_s: f32) -> Position {
-        let ([x, y, z], [east, north, up]) = (self.muzzle, self.velocity);
-        Position {
-            x: x + east * after_s,
-            y: y + north * after_s,
-            z: z + (up - BALL_FALL_MPS2 * after_s / 2.0) * after_s,
-        }
-    }
-
-    /// Its turn `after_s` seconds after the shot, along its flight.
-    fn turn(&self, after_s: f32) -> Rotation {
-        let [east, north, up] = self.velocity;
-        let falls = up - BALL_FALL_MPS2 * after_s;
-        let (yaw, pitch) = (
-            (-east).atan2(north) / 2.0,
-            falls.atan2(east.hypot(north)) / 2.0,
-        );
-        Rotation::of_quaternion([
-            yaw.cos() * pitch.sin(),
-            yaw.sin() * pitch.sin(),
-            yaw.sin() * pitch.cos(),
-            yaw.cos() * pitch.cos(),
-        ])
-    }
-
-    /// Where it hits the terrain or a solid of `ground`; `None` when its flight ends before.
-    /// Observed: the four retail balls hit the terrain, behind the wall.
-    ///
-    /// It passes the bodies of its own cannon `cannon`: its muzzle is in one of them, and those
-    /// balls went 1 to 5 m past the next one, the wall's.
-    fn hit(&self, cannon: u64, ground: &dyn Ground) -> Option<BallHit> {
-        let [east, north, _] = self.velocity;
-        let speed_mps = east.hypot(north);
-        let end_s = BALL_FLYING_MS as f32 / MS_PER_SECOND;
-        let terrain = terrain_entry_along(ground, end_s * speed_mps, |along_m| {
-            self.place(along_m / speed_mps)
-        })
-        .map(|along_m| along_m / speed_mps);
-        let end_s = terrain.unwrap_or(end_s);
-        let mut from_s = 0.0;
-        while from_s < end_s {
-            let to_s = (from_s + FLIGHT_STEP_S).min(end_s);
-            let from = self.place(from_s);
-            if let Some(at) = first_other_solid(ground, cannon, (from, self.place(to_s))) {
-                return Some(self.hit_at(from_s + from.horizontal_distance(at) / speed_mps, at));
-            }
-            from_s = to_s;
-        }
-        terrain.map(|after_s| self.hit_at(after_s, self.place(after_s)))
-    }
-
-    /// Its hit at `at`, `after_s` seconds after the shot.
-    fn hit_at(&self, after_s: f32, at: Position) -> BallHit {
-        BallHit {
-            after_s,
-            at,
-            turn: self.turn(after_s),
+    /// How it flies.
+    const fn flight(&self) -> ArcFlight {
+        ArcFlight {
+            muzzle: position_of(self.muzzle),
+            velocity: self.velocity,
+            fall_mps2: BALL_FALL_MPS2,
+            flying_ms: BALL_FLYING_MS,
         }
     }
 }
@@ -340,76 +231,42 @@ impl SimWorld {
         }
         let (landed, flying): (Vec<_>, Vec<_>) = std::mem::take(&mut self.cannon_balls)
             .into_iter()
-            .partition(|ball: &FlyingBall| now_ms >= ball.lands_ms);
+            .partition(|ball: &FlyingShot| now_ms >= ball.lands_ms);
         self.cannon_balls = flying;
         for ball in landed {
-            let BallHit { at, turn, .. } = ball.hit;
+            let ArcHit { at, turn, .. } = ball.hit;
             self.shot_entity_impact(ball.entity, None, at, now_ms);
-            self.spawn_area_impact(&BALL_IMPACT, (at, Some(turn)), now_ms);
+            self.spawn_impact_slice(&BALL_IMPACT, (at, Some(turn)), now_ms);
         }
     }
 
-    /// The cannon of facet entity `cannon` shoots `ball` at `now_ms`: its spawner's 2900 to the
-    /// players near it, and the ball's entity.
+    /// The cannon of facet entity `cannon` shoots `ball` at `now_ms`.
     fn shoot_ball(&mut self, cannon: u64, ball: &CannonBall, now_ms: u64) {
-        let muzzle = ball.place(0.0);
-        let shot = ServerMessage::CombatEffect(CombatEffectMsg::ProjectileServerSpawn {
-            header: FacetHeader {
-                target: SPAWNER_FACET.target(cannon),
-                entity: cannon,
-            },
-        });
-        for connection in self.connections_near(muzzle) {
-            send_now(
-                &mut self.combat_messages,
-                &connection,
-                std::slice::from_ref(&shot),
-            );
-        }
+        let flight = ball.flight();
         let spawn = ProjectileSpawn {
             asset: BALL_ASSET,
             component: BALL_COMPONENT,
             position_component: None,
             state: ProjectileState {
-                velocity: Some(ball.velocity),
+                velocity: Some(flight.velocity),
                 owner: Some(cannon),
                 ranged_attack: Some(BALL_RANGED_ATTACK),
                 damage_table: Some(lowercase_crc32(BALL_DAMAGE_TABLE)),
                 damage_row: Some(BALL_DAMAGE_ROW),
                 ..ProjectileState::default()
             },
-            muzzle,
-            flying_ms: BALL_FLYING_MS,
+            muzzle: flight.muzzle,
+            flying_ms: flight.flying_ms,
             stuck_ms: BALL_STUCK_MS,
         };
-        let ownership = ownership_member(BALL_OWNERSHIP_COMPONENT);
-        let Some((entity, _)) = self.spawn_projectile_with(spawn, vec![ownership], now_ms) else {
-            return;
+        let shooter = Shooter {
+            facet: cannon,
+            spawner: SPAWNER_FACET,
+            impact_late_ms: IMPACT_LATE_MS,
         };
-        if let Some(hit) = ball.hit(cannon, self.ground.as_ref()) {
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a flight of at most half a second"
-            )]
-            let flight_ms = (hit.after_s * MS_PER_SECOND) as u64;
-            self.cannon_balls.push(FlyingBall {
-                entity,
-                lands_ms: now_ms.saturating_add(flight_ms + IMPACT_LATE_MS),
-                hit,
-            });
-        }
-    }
-
-    /// The connections of the players within the interest radius of `at`.
-    fn connections_near(&mut self, at: Position) -> Vec<ConnectionRef> {
-        let radius_m = self.settings.interest_radius_m;
-        self.world
-            .query::<(&Body, &Player)>()
-            .iter(&self.world)
-            .filter(|(body, _)| body.motion.position().horizontal_distance(at) <= radius_m)
-            .map(|(_, player)| player.connection.clone())
-            .collect()
+        let ownership = ownership_member(BALL_OWNERSHIP_COMPONENT);
+        let flying = self.shoot_arc(shooter, (spawn, Some(ownership)), flight.fall_mps2, now_ms);
+        self.cannon_balls.extend(flying);
     }
 }
 
