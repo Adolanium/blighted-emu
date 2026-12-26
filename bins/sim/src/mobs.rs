@@ -89,9 +89,10 @@ const STRANDED_MS: u64 = 120_000;
 pub const WAKE_RESCAN_M: f32 = 10.0;
 /// The starts of the vitals categories of the encounter spawns that do not stand as spawns
 /// ([`is_unrun`]): the invasion's mobs (`VitalsCategoryData` `Invasion_Bomber`,
-/// `Invasion_Grunt`, `Invasion_Sniper`, ...), which the open map does not run, and the corrupted
-/// breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
-const UNRUN_ENCOUNTER_CATEGORIES: [&str; 2] = ["Invasion_", "Darkness"];
+/// `Invasion_Grunt`, `Invasion_Sniper`, ...) and the season 1 and 2 events'
+/// (`Season_02_Event_Sulfur_Elemental_Soldier_Wave_4`, ...), which the open map does not run,
+/// and the corrupted breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
+const UNRUN_ENCOUNTER_CATEGORIES: [&str; 4] = ["Invasion_", "Darkness", "Season_01_", "Season_02_"];
 
 /// The first mob's number after [`MOB_ENTITY_BASE`]. A number whose low 32 bits are all zero
 /// gives a `GdeRef` that the client takes but never shows: in every live run the first spawned
@@ -980,8 +981,10 @@ pub struct SpawnFilter<'a> {
 
 /// How far from its group's place the level file puts an encounter spawn of a spawn group
 /// (Observed: 0 to 0.62 m at the storm priest's group, his minion spawn points; the script
-/// spawns the priest 5 m from there).
-const SPAWN_GROUP_M: f32 = 2.0;
+/// spawns the priest 5 m from there; 3.0 m for `Naga_Fire` at the five world boss groups. Live
+/// 2026-12-26 06:26 UTC two of them stood there with no world boss, could not walk to the player
+/// and wiped the place with their `Victory` as their tree says).
+const SPAWN_GROUP_M: f32 = 3.5;
 
 /// Whether the encounter spawn `spawn` belongs to a spawn group at one of `places`.
 pub(crate) fn in_scripted_group(spawn: &VitalsSpawn, places: &[[f32; 3]]) -> bool {
@@ -1024,6 +1027,10 @@ pub fn sim_spawns(
 ///   `_dt1` twice in the aliases); the encounter runner spawns a breach's mobs of its own
 ///   difficulty itself (`world::dungeon_script`, breaches note 2026-11-11), so none of these
 ///   stands as a spawn.
+/// - the season 1 and 2 events' (`Season_01_Event`, `Season_02_Event_Sulfur_Elemental_*`), up to
+///   83 at one point. Retail players passed within 40 m of these spawns and of the world bosses'
+///   357 times and no recording has one of the mobs. Live 2026-12-26 06:22 UTC: all the waves of
+///   one event stood at (12940, 6766).
 ///
 /// With the categories that start so, 59,214 of the open map's 115,965 spawns are left out (sim
 /// log 2026-10-31). Awake, one fort's 2,226 ran the sim's mob tick to 175 ms (live hunt). Retail
@@ -3624,6 +3631,7 @@ mod tests {
     fn the_open_map_leaves_out_the_encounters_it_does_not_run() {
         const SNIPER: &str = "invasion_sniper";
         const SWARMER: &str = "corruption_swarmer_dt1";
+        const EVENT_SOLDIER: &str = "season_02_event_sulfur_elemental_soldier_wave_4";
         let kill_types = KillTypes::build([
             (
                 SNIPER.to_owned(),
@@ -3632,6 +3640,10 @@ mod tests {
             (
                 SWARMER.to_owned(),
                 "Corruption_Swarmer_DT1,Hostile,Corrupted,darkness".to_owned(),
+            ),
+            (
+                EVENT_SOLDIER.to_owned(),
+                "Season_02_Event_Sulfur_Elemental_Soldier_Wave_4,Hostile".to_owned(),
             ),
             (TEST_MOB.to_owned(), "Boar,Hostile".to_owned()),
         ]);
@@ -3646,12 +3658,14 @@ mod tests {
             encounter(1.0, SWARMER),
             standing_swarmer.clone(),
             quest_boar.clone(),
+            encounter(4.0, EVENT_SOLDIER),
         ];
         let ai = [
             marked_ai(0.0),
             marked_ai(1.0),
             marked_ai(2.0),
             marked_ai(3.0),
+            marked_ai(4.0),
         ];
         let filter = |open_map| SpawnFilter {
             scripted: false,
@@ -3691,6 +3705,8 @@ mod tests {
         let spawns = [
             at(GROUP[0], true),
             at(GROUP[0] + 0.6, true),
+            // `Naga_Fire` of a world boss group
+            at(GROUP[0] + 3.0, true),
             at(GROUP[0] + 0.6, false),
             at(GROUP[0] + 40.0, true),
         ];
@@ -3702,7 +3718,7 @@ mod tests {
             scripted_at: &[GROUP],
         };
         let (kept, _) = sim_spawns(&spawns, &[], filter);
-        assert_eq!(&*kept, &spawns[2..]);
+        assert_eq!(&*kept, &spawns[3..]);
     }
 
     #[test]
