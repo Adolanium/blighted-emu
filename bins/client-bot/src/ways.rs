@@ -43,6 +43,11 @@ const SWIM_MPS: f32 = 3.0;
 /// The cost of a metre of swimming, in metres of road: the time it takes beside a metre off the
 /// roads.
 const SWIM_COST: f32 = OFF_ROAD_COST * RUN_MPS / SWIM_MPS;
+/// How far round a place where the bot died its ways cost more, m, and by how many metres of road
+/// for each metre and death (our choice: a player goes round a camp that killed it. Live
+/// 2026-12-26 02:51 to 03:20 UTC: 33 deaths on one road through a camp).
+const DEADLY_M: f32 = 40.0;
+const DEADLY_COST: f32 = 2.0;
 /// The cost of each closed side of a cell on the way, in metres of road (Inferred: a player keeps
 /// off walls and goes round rubble; live 2026-12-24: a bot that went over it got stuck between two
 /// rocks).
@@ -219,12 +224,14 @@ impl Goal {
 /// A question to the way finder.
 #[derive(Debug)]
 enum Question {
-    /// The way from the feet `from` to `to` around the places `closed`.
+    /// The way from the feet `from` to `to` around the places `closed`, and off the places
+    /// `deaths` where it can be.
     Way {
         ground: Ground,
         from: [f32; 3],
         to: Goal,
         closed: Vec<[f32; 2]>,
+        deaths: Vec<[f32; 2]>,
         answer: Sender<Vec<WayPoint>>,
     },
     /// Whether the map lets a player walk from the feet `from` to the feet `to`.
@@ -312,11 +319,12 @@ impl WayFinder {
                         from,
                         to,
                         closed,
+                        deaths,
                         answer,
                     } => {
                         let way = maps
                             .at(&levels, ground, Instant::now())
-                            .map_or_else(Vec::new, |map| find_way(map, from, to, &closed));
+                            .map_or_else(Vec::new, |map| find_way(map, from, to, &closed, &deaths));
                         let _ = answer.send(way);
                     }
                     Question::Walked {
@@ -336,13 +344,15 @@ impl WayFinder {
         Ok(Self { questions })
     }
 
-    /// Asks for the way on `ground` from the feet `from` to `to`, around the places `closed`.
+    /// Asks for the way on `ground` from the feet `from` to `to`, around the places `closed` and
+    /// off the places `deaths` where it can be.
     fn ask(
         &self,
         ground: &Ground,
         from: [f32; 3],
         to: Goal,
         closed: Vec<[f32; 2]>,
+        deaths: Vec<[f32; 2]>,
     ) -> Receiver<Vec<WayPoint>> {
         let (answer, answered) = channel();
         // With the thread gone the answer's end tells the bot.
@@ -351,6 +361,7 @@ impl WayFinder {
             from,
             to,
             closed,
+            deaths,
             answer,
         });
         answered
@@ -542,7 +553,7 @@ fn gaps_from(map: &WayMap, from: FloorRef) -> &[WayGap] {
 /// Whether `map` lets a player walk from the feet `from` to the feet `to`, some metres away.
 fn is_open(map: &WayMap, from: [f32; 3], to: [f32; 3]) -> bool {
     let goal = [to[0], to[1]];
-    let way = search(map, from, goal.into(), &[], PIECE_LOOKED_AT);
+    let way = search(map, from, goal.into(), &[], &[], PIECE_LOOKED_AT);
     let long: f32 = way
         .windows(2)
         .map(|pair| distance(pair[0].place, pair[1].place))
@@ -554,14 +565,15 @@ fn is_open(map: &WayMap, from: [f32; 3], to: [f32; 3]) -> bool {
 
 /// The points of the cheapest way on `map` from the feet `from` to `to` around the cells
 /// of the places `closed`, east and north, m; where no way leads there, the way to the place nearest to it.
-/// Empty when no floor is near the start.
+/// Empty when no floor is near the start. Within [`DEADLY_M`] of the places `deaths` it costs more.
 pub fn find_way(
     map: &WayMap,
     from: [f32; 3],
     to: impl Into<Goal>,
     closed: &[[f32; 2]],
+    deaths: &[[f32; 2]],
 ) -> Vec<WayPoint> {
-    search(map, from, to.into(), closed, MAX_LOOKED_AT)
+    search(map, from, to.into(), closed, deaths, MAX_LOOKED_AT)
 }
 
 /// [`find_way`] that looks at `most` floors at most.
@@ -570,6 +582,7 @@ fn search(
     from: [f32; 3],
     to: Goal,
     closed: &[[f32; 2]],
+    deaths: &[[f32; 2]],
     mut most: usize,
 ) -> Vec<WayPoint> {
     let closed: HashSet<Cell> = closed.iter().map(|place| map.cell_at(*place)).collect();
@@ -667,7 +680,13 @@ fn search(
                 .filter(|step| floor.steps & 1 << step == 0)
                 .map(|_| EDGE_COST)
                 .sum();
-            let walk = distance(map.middle(at.cell), map.middle(next.cell)) * rate;
+            let middle = map.middle(next.cell);
+            let deadly: f32 = deaths
+                .iter()
+                .filter(|death| distance(**death, middle) <= DEADLY_M)
+                .map(|_| DEADLY_COST)
+                .sum();
+            let walk = distance(map.middle(at.cell), middle) * (rate + deadly);
             let there = cost + walk + edges + extra;
             if seen.get(&next).is_none_or(|(known, _)| there < *known) {
                 seen.insert(next, (there, at));
@@ -754,6 +773,8 @@ pub struct Way {
     closed: Vec<[f32; 2]>,
     /// The places closed from the start on the ways to the next goal.
     carried: Vec<[f32; 2]>,
+    /// The places where the bot died.
+    deaths: Vec<[f32; 2]>,
     /// When the bot used the door or tried the climb ahead last, ms.
     used_ms: Option<u64>,
     /// When the bot stepped up last, ms.
@@ -787,6 +808,7 @@ impl Way {
             at: (0, 0),
             closed: Vec::new(),
             carried: Vec::new(),
+            deaths: Vec::new(),
             used_ms: None,
             stepped_ms: None,
             hopped_ms: None,
@@ -819,6 +841,12 @@ impl Way {
     pub fn start_over(&mut self, closed: Vec<[f32; 2]>) {
         self.goal = None;
         self.carried = closed;
+    }
+
+    /// The bot died at `place`: its ways keep off it from now on, where they can.
+    pub fn died_at(&mut self, place: [f32; 2]) {
+        self.deaths.push(place);
+        self.goal = None;
     }
 
     /// Checks the walk of the bot with its feet at `feet` in `level` at `now_ms` against the map,
@@ -964,10 +992,13 @@ impl Way {
         self.goal = Some(goal);
         self.points.clear();
         self.used_ms = None;
-        self.search = Some(
-            self.finder
-                .ask(&self.ground, feet, goal, self.closed.clone()),
-        );
+        self.search = Some(self.finder.ask(
+            &self.ground,
+            feet,
+            goal,
+            self.closed.clone(),
+            self.deaths.clone(),
+        ));
     }
 
     /// The next place on the way; a new search when the bot left it or comes no farther.
@@ -1288,7 +1319,7 @@ mod tests {
         const FAR_BRIDGE: i32 = 10;
         let swims = |bridge| {
             let map = river(bridge);
-            find_way(&map, FROM, TO, &[]).iter().any(|point| {
+            find_way(&map, FROM, TO, &[], &[]).iter().any(|point| {
                 let floors = map.floors(map.cell_at(point.place));
                 floors[0].kind == GroundKind::Water
             })
@@ -1306,11 +1337,36 @@ mod tests {
                 .map(|cell| cell[1])
         };
         let map = land(&[DOOR, DOOR + 3]);
-        let way = find_way(&map, FROM, TO, &[]);
+        let way = find_way(&map, FROM, TO, &[], &[]);
         assert_eq!(through(&map, &way), Some(DOOR));
         assert_eq!(way.last().map(|point| point.place), Some(TO));
-        let around = find_way(&map, FROM, TO, &[map.middle([WALL, DOOR])]);
+        let around = find_way(&map, FROM, TO, &[map.middle([WALL, DOOR])], &[]);
         assert_eq!(through(&map, &around), Some(DOOR + 3));
+    }
+
+    #[test]
+    fn a_way_goes_round_the_places_where_the_bot_died() {
+        const SIDE: u16 = 4;
+        const CAMP: [f32; 2] = [64.0, 64.0];
+        let mut map = WayMap::new(CELL_M);
+        for key in (0..SIDE).flat_map(|x| (0..SIDE).map(move |y| [x, y])) {
+            let cells: Vec<Vec<Floor>> = cells_of(key)
+                .map(|_| vec![Floor::at(FLOOR_M, GroundKind::Land).with_steps(u8::MAX)])
+                .collect();
+            map.put_chunk(key, &cells);
+        }
+        let nearest_m = |to: [f32; 2], deaths: &[[f32; 2]]| {
+            let way = find_way(&map, [4.0, 64.0, FLOOR_M], to, &[], deaths);
+            let end = way.last().expect("a way").place;
+            assert!(distance(end, to) <= CELL_M, "it comes to {to:?}");
+            way.iter()
+                .map(|point| distance(point.place, CAMP))
+                .fold(f32::INFINITY, f32::min)
+        };
+        const BEHIND: [f32; 2] = [124.0, 64.0];
+        assert!(nearest_m(BEHIND, &[]) <= CELL_M);
+        assert!(nearest_m(BEHIND, &[CAMP]) > DEADLY_M - CELL_M);
+        assert!(nearest_m(CAMP, &[CAMP; 5]) <= CELL_M, "the goal is there");
     }
 
     #[test]
@@ -1320,7 +1376,7 @@ mod tests {
             [beside as f32 + 0.5, 10.5, FLOOR_M],
             [beside as f32 + 0.5, 40.5],
         );
-        let way = find_way(&land(&[]), from, to, &[]);
+        let way = find_way(&land(&[]), from, to, &[], &[]);
         let along = way.iter().filter(|point| point.place[0] == to[0]).count();
         assert!(along <= 2, "{along} points beside the wall");
     }
@@ -1328,7 +1384,7 @@ mod tests {
     #[test]
     fn a_goal_behind_a_wall_gives_the_way_to_the_nearest_place() {
         let map = land(&[]);
-        let way = find_way(&map, FROM, TO, &[]);
+        let way = find_way(&map, FROM, TO, &[], &[]);
         let last = way.last().expect("a way").place;
         assert_eq!(map.cell_at(last), [WALL - 1, 2], "at the wall");
     }
@@ -1395,7 +1451,7 @@ mod tests {
         };
         let map = read_map(levels.path(), &ground).expect("a map");
         let (from, to) = ([60.0, 64.0, 120.0], [130.5, 64.5]);
-        let way = find_way(&map, from, to, &[]);
+        let way = find_way(&map, from, to, &[], &[]);
         assert_eq!(way.last().map(|point| point.place), Some(to));
 
         let mut way = way_on(levels.path(), &land(&[]));
@@ -1464,7 +1520,7 @@ mod tests {
             through: vec![[20.0, DOOR_Y], [22.0, DOOR_Y]],
         };
         let map = land(&[]).with_gaps([(floor(WALL - 1), vec![gap])].into());
-        let way = find_way(&map, FROM, TO, &[]);
+        let way = find_way(&map, FROM, TO, &[], &[]);
         let narrow: Vec<[f32; 2]> = way
             .iter()
             .filter(|point| point.by == By::Narrow)
@@ -1491,7 +1547,7 @@ mod tests {
             "it never goes back"
         );
         assert_eq!(
-            find_way(&map, FROM, TO, &[[20.0, DOOR_Y]])
+            find_way(&map, FROM, TO, &[[20.0, DOOR_Y]], &[])
                 .last()
                 .map(|point| map.cell_at(point.place)[0]),
             Some(WALL - 1),
@@ -1602,7 +1658,7 @@ mod tests {
     #[test]
     fn a_bot_climbs_the_ledge_that_no_way_goes_round() {
         let map = ledge();
-        let points = find_way(&map, FROM, TO, &[]);
+        let points = find_way(&map, FROM, TO, &[], &[]);
         let climbs: Vec<By> = points
             .iter()
             .map(|point| point.by)
@@ -1675,7 +1731,7 @@ mod tests {
             .expect("a cell of the chunk");
         cells[index].push(Floor::at(WHEEL_M, GroundKind::Land).with_steps(1));
         map.put_chunk([0, 0], &cells);
-        let way = find_way(&map, FROM, [WHEEL[0], WHEEL[1], WHEEL_M], &[]);
+        let way = find_way(&map, FROM, [WHEEL[0], WHEEL[1], WHEEL_M], &[], &[]);
         let end = way.last().expect("a way");
         assert_eq!(end.height_m, FLOOR_M + DECK_M);
         assert!(distance(end.place, WHEEL) <= DIRECT_M);
@@ -1691,7 +1747,11 @@ mod tests {
         const FROM: [f32; 3] = [61.0, 21.0, FLOOR_M];
         const PLACE: [f32; 2] = [41.0, 21.0];
         let map = deck();
-        let end_m = |to: Goal| find_way(&map, FROM, to, &[]).last().map(|end| end.height_m);
+        let end_m = |to: Goal| {
+            find_way(&map, FROM, to, &[], &[])
+                .last()
+                .map(|end| end.height_m)
+        };
         let [x, y] = PLACE;
         assert_eq!(end_m(PLACE.into()), Some(FLOOR_M));
         assert_eq!(

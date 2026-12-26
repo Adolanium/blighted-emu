@@ -1292,7 +1292,14 @@ impl Brain {
             spectator.dies();
         }
         // At death's door there is no respawn to ask for: the bot is raised, or it dies there.
-        let respawn_due = self.revival.due(dead && !body.world().own_downed(), now_ms);
+        let died = dead && !body.world().own_downed();
+        if died
+            && self.revival.dead_since_ms.is_none()
+            && let (Some(way), Some(place)) = (self.way.as_mut(), body.world().own_place())
+        {
+            way.died_at([place.x, place.y]);
+        }
+        let respawn_due = self.revival.due(died, now_ms);
         if dead {
             stop(body);
         }
