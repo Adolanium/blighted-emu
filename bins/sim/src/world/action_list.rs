@@ -146,14 +146,16 @@ impl ActionList {
     }
 
     /// An attack starts at `now_ms` while the holder's layers play `playing`; the other conditions
-    /// of the `AfterSequence` abilities `holding` (lowercase ids) hold.
+    /// of the `AfterSequence` abilities `holding` (lowercase ids) hold. Gives back the
+    /// `AfterSequence` abilities that go (CRC-32 of the lowercase id).
     fn attack_starts(
         &mut self,
         (book, ready): (&PassiveAbilities, &PassiveReady),
         playing: &[u32],
         holding: &[String],
         now_ms: u64,
-    ) {
+    ) -> Vec<u32> {
+        let mut after_play_over = Vec::new();
         self.entries.retain(|entry| {
             let Some(ability) = book.get(&entry.id) else {
                 return false;
@@ -165,8 +167,12 @@ impl ActionList {
             let cooled = ability.cooldown_ms > 0
                 && ability.duration_ms == 0
                 && ready.ready(&entry.id, now_ms);
+            if !after_play {
+                after_play_over.push(lowercase_crc32(&entry.id));
+            }
             plays && after_play && !cooled
         });
+        after_play_over
     }
 
     /// The holder holds the abilities `held` at `now_ms`; those of `healthy` (lowercase ids) add
@@ -219,7 +225,7 @@ impl ActionList {
 impl SimWorld {
     /// The layers of player `entity` play the fragments `playing` (CRC-32 of the lowercase name)
     /// from `now_ms` on, and those of `started` start, each on its layer. Observed (30 retail
-    /// recordings): a hit count ends with a start on the body's layer only.
+    /// recordings): only a start on the body's layer ends a hit count.
     pub(super) fn plays_changed(
         &mut self,
         entity: Entity,
@@ -240,14 +246,15 @@ impl SimWorld {
             .play(&content.passive_abilities, playing, now_ms);
         for (layer, fragment) in started {
             if usize::from(*layer) == BODY_LAYER {
-                player.plays.end_counts(&held, *fragment);
+                player.plays.play_starts(&held);
             }
             player.action_list.play_starts(&held, *fragment, now_ms);
         }
     }
 
     /// An attack of player `entity` with the damage row `damage_id` starts at `now_ms`, while its
-    /// layers play `playing`.
+    /// layers play `playing`. Observed (3 retail recordings): the hit count of an `AfterSequence`
+    /// ability goes with its entry (`Rapier_Slash_Mod2` in 116 of 117).
     pub(super) fn action_attack_starts(
         &mut self,
         entity: Entity,
@@ -260,12 +267,12 @@ impl SimWorld {
             .world
             .get::<Player>(entity)
             .is_some_and(|player| player.action_list.waits_after_play(book));
+        let row = self
+            .combat
+            .data
+            .attack(damage_id)
+            .map(|row| RowKey::of(&row.table, &row.damage_id));
         let holding = if waits {
-            let row = self
-                .combat
-                .data
-                .attack(damage_id)
-                .map(|row| RowKey::of(&row.table, &row.damage_id));
             self.with_event(
                 &content,
                 (entity, NO_OTHER),
@@ -285,9 +292,17 @@ impl SimWorld {
         };
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             let player = &mut *player;
-            player
-                .action_list
-                .attack_starts((book, &player.passives), playing, &holding, now_ms);
+            for ability in player.action_list.attack_starts(
+                (book, &player.passives),
+                playing,
+                &holding,
+                now_ms,
+            ) {
+                player.plays.forget_hits(ability);
+            }
+            if let Some(row) = row {
+                player.plays.attack_starts(book, row.row);
+            }
         }
     }
 }

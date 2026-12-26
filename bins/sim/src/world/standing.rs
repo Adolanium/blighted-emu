@@ -207,6 +207,7 @@ impl SimWorld {
                     .action_list
                     .holds(&held, &stands.healthy, &crowds, &player.passives, now_ms);
             }
+            self.end_lost_counts(holder.entity, now_ms);
             found.insert(
                 holder.entity,
                 Found {
