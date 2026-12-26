@@ -27,7 +27,7 @@ use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::character::STEP_UP_M;
+use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
 use crate::movement::{Ground, Position};
 use crate::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
 
@@ -182,7 +182,16 @@ impl LineStart {
                     z: height_over(ground.floor_at(x, y, last.z), last.z),
                 }
             });
-            let middle_closed = middle.is_some_and(|middle| ground.closed_by_walk_map(middle));
+            // a body that walks out of deep water is in it at the middle too. asked for the map only,
+            // the middle was open and the line failed: an alligator in 1.51 m of water stood there
+            // for good (live 2026-12-26 05:48 to 05:50, at (7042.57, 8220.23))
+            let middle_closed = middle.is_some_and(|middle| {
+                if !free && in_deep_water(ground, last) {
+                    ground.no_stand(middle)
+                } else {
+                    ground.closed_by_walk_map(middle)
+                }
+            });
             for (place, closed) in middle
                 .map(|middle| (middle, middle_closed))
                 .into_iter()
@@ -237,6 +246,13 @@ fn ring_end(
         .max(MOB_BODY.max_slope_deg.to_radians().tan() * RING_REACH_M);
     floor_step(ground, open_at, beyond, max_rise)
         .filter(|open| !ground.no_stand(*open) && (open.z - open_at.z).abs() <= level_m)
+}
+
+/// Whether the water at `feet` is deeper than a body wades.
+fn in_deep_water(ground: &dyn Ground, feet: Position) -> bool {
+    ground
+        .water_surface(feet.x, feet.y, f32::NEG_INFINITY)
+        .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
 }
 
 /// Where a body at `last` stands after one step of a [`floor_line`] to the ground point `to`
@@ -1033,6 +1049,35 @@ mod tests {
             "two layers share"
         );
         assert_eq!(pool_threads(64, 9), 1, "a layer always has one");
+    }
+
+    /// A flat floor with a pond from x 0 to the east.
+    struct Pond;
+
+    impl Pond {
+        /// The water over the alligator of the night run, m.
+        const DEPTH_M: f32 = 1.51;
+    }
+
+    impl Ground for Pond {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn water_surface(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+            (x >= 0.0).then_some(GROUND_Z + Self::DEPTH_M)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            in_deep_water(self, feet)
+        }
+    }
+
+    #[test]
+    fn a_body_in_deep_water_walks_out_and_not_in() {
+        let (inside, outside) = (at(1.5, 0.0), at(-1.0, 0.0));
+        assert_eq!(floor_line(&Pond, inside, outside, None), Some(outside));
+        assert_eq!(floor_line(&Pond, outside, inside, None), None);
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.
