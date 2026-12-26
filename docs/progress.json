@@ -4187,7 +4187,7 @@
               "proof": "tests"
             },
             {
-              "check": "Mobs no longer play eight attacks that the live game took out of their fights after the server files we read (2026-12-26, tests): the second close and the third far sword swing of the damned swordsmen and the beach sailors, the flurry of the greatsword skeletons, and the mist spell of the swamp dryad shamans. In the replays of the recorded retail fights 9 of 283 kinds of mobs came nearer to retail, 3 went a little farther and 271 stayed the same.",
+              "check": "Mobs no longer play seven attacks that the live game took out of their fights after the server files we read (2026-12-26, tests): the second close and the third far sword swing of the damned swordsmen and the beach sailors, the flurry of the greatsword skeletons, and the mist spell of the swamp dryad shamans. In the replays of the recorded retail fights 9 of 283 kinds of mobs came nearer to retail, 3 went a little farther and 271 stayed the same.",
               "proof": "tests"
             }
           ]

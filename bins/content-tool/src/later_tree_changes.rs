@@ -21,8 +21,6 @@ type RemovedMove = (&'static str, &'static str, &'static str);
 
 const DAMNED_SWORD: &str =
     "sharedassets/ai/behaviortrees/damned/damnedswordsman_attacktree.behaviortree";
-const DAMNED_SWORD_MEDIUM: &str =
-    "sharedassets/ai/behaviortrees/damned/damnedswordsman_medium_attacktree.behaviortree";
 const DAMNED_SWORD_FAR: &str =
     "sharedassets/ai/behaviortrees/damned/damnedswordsman_combatbehavior.behaviortree";
 const BEACH_SAILOR: &str =
@@ -37,9 +35,8 @@ const FAR_SWORD: &str = "Attack_Far_1H_Sword_03_CAGE_Task";
 const FLURRY: &str = "Attack_2H_Flurry_CAGE_Task";
 const MISTS: &str = "Shaman_Swamp_Summon_Mists_CAGE_Task";
 
-const REMOVED_MOVES: [RemovedMove; 8] = [
+const REMOVED_MOVES: [RemovedMove; 7] = [
     (DAMNED_SWORD, "ChooseAttack", CLOSE_SWORD),
-    (DAMNED_SWORD_MEDIUM, "ChooseAttack", CLOSE_SWORD),
     (DAMNED_SWORD_FAR, "SelectMeleeAttack", FAR_SWORD),
     (BEACH_SAILOR, "SelectMeleeAttack", CLOSE_SWORD),
     (SKELETON_GREATSWORD, "SelectMeleeCombatBehavior", FLURRY),

@@ -475,13 +475,18 @@ const DARKNESS_EVENT_PREFIX: &str = "enc_darkness_";
 /// The difficulty of a darkness event (Observed: both Myrkgard portals stood with the core
 /// `darkness_core_major_portal_dt6`, `Playthrough_Part_18` near 9767, 9614 and 9869, 9416).
 const DARKNESS_EVENT_DIFFICULTY: u32 = 6;
+/// The spawn group of Overseer Zane's fight (lower case), the one world event group with this name
+/// ending: its spawner spawns `enc_worldevent_overseerzane` (Observed: retail shows Zane at
+/// 8608.92, 5314.84).
+const OVERSEER_ZANE_GROUP: &str = "enc_worldevent_overseerzane_base_";
 /// The file names of the open world's spawn group slices start with one of these (lower case).
-const SPAWN_GROUP_PREFIXES: [&str; 5] = [
+const SPAWN_GROUP_PREFIXES: [&str; 6] = [
     "worldevent_",
     "dynamicevent_spawngroup_",
     "worldboss_",
     BREACH_GROUP_PREFIX,
     DARKNESS_EVENT_PREFIX,
+    OVERSEER_ZANE_GROUP,
 ];
 
 /// The wanted script path that capital slice name `slice_name` places, if any. A story
@@ -534,11 +539,11 @@ pub(crate) fn file_name(path: &str) -> &str {
 /// The file names of the open world's named world event spawn groups start and end so (lower
 /// case): `Enc_WorldEvent_LakesideFarm_LostAttack_SpawnGroup`, the Preiddeu Farms defence event
 /// "Sneed's Revenge" (Observed, build 25810808: of the open world's capitals, eight kinds start
-/// with `Enc_WorldEvent_`, and this is the one spawn group among them). Without it the event never
-/// ran, and its spawn group's encounter spawns stood as plain mobs: Farmer Sneed came back at his
-/// spawn 62 s after each kill (game VM 2026-11-29 21:42:20 and 21:43:22), where no retail capture
-/// shows a mob at that spawn. Its capital names it without the slices folder, where the slice
-/// is (`slices/worldevents/monarchsbluffs/lakesidefarm/`).
+/// with `Enc_WorldEvent_`; this and [`OVERSEER_ZANE_GROUP`] are the spawn groups among them).
+/// Without it the event never ran, and its spawn group's encounter spawns stood as plain mobs:
+/// Farmer Sneed came back at his spawn 62 s after each kill (game VM 2026-11-29 21:42:20 and
+/// 21:43:22), where no retail capture shows a mob at that spawn. Its capital names it without the
+/// slices folder, where the slice is (`slices/worldevents/monarchsbluffs/lakesidefarm/`).
 const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
 const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
 
@@ -5287,6 +5292,15 @@ mod tests {
                 "slices/worldevents/monarchsbluffs/lakesidefarm/enc_worldevent_lakesidefarm_lostattack_spawngroup.dynamicslice"
             ),
             "a named world event's spawn group, in the slices folder"
+        );
+        assert_eq!(
+            placed_script(
+                r"CoatGen\\7b53567b\Enc_WorldEvent_OverseerZane_Base_1152654015.dynamicslice",
+                is_spawn_group
+            )
+            .as_deref(),
+            Some("coatgen/7b53567b/enc_worldevent_overseerzane_base_1152654015.dynamicslice"),
+            "the group of a story boss"
         );
         assert!(
             !is_spawn_group("coatgen/1/enc_worldevent_sporepuff.dynamicslice"),
