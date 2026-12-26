@@ -2350,7 +2350,11 @@ impl Character {
             (self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s).min(MAX_FALL_MPS)
         };
         if on_floor && !lifts && !leaves_rim && !keeps_height {
-            let rise_m = self.follow_floor(next, ground);
+            let rise_m = if step.gravity > 0.0 {
+                self.follow_floor(next, ground)
+            } else {
+                0.0
+            };
             let height_m = start.z + rise_m - self.script_fall_mps * dt_s;
             let over_m = ground
                 .floor_at(next.x, next.y, start.z)
@@ -2360,7 +2364,7 @@ impl Character {
                 z: height_m,
                 ..*next
             };
-            let slid = (step.gravity > 0.0 && !self.swimming)
+            let slid = (!self.swimming)
                 .then(|| slide_over_floors(ground, (start, to), shape, takes_low_steps, dt_s))
                 .flatten()
                 .map(|slid| (over_terrain(ground, slid.at), slid.goes_up))
@@ -2377,6 +2381,9 @@ impl Character {
             }
             let Some(over_m) = over_m else {
                 self.script_fall_mps = 0.0;
+                if step.gravity <= 0.0 {
+                    self.press_on_floor(next, ground);
+                }
                 self.walk(next, NO_MORE_SLOPE_M, ground, (swim, (false, false)));
                 return;
             };
@@ -2436,6 +2443,23 @@ impl Character {
         next.x = start.x + (next.x - start.x) * along;
         next.y = start.y + (next.y - start.y) * along;
         steepness * distance * along
+    }
+
+    /// takes off a level step to `next` what goes into the slope under the middle, along its normal:
+    /// gravity does not turn such a step (`FUN_142a2ac20`), so the client's contact solver stops it
+    /// there. [`slide_over_floors`] does so at the solids, and this at the terrain, which has no
+    /// contacts
+    fn press_on_floor(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) {
+        let start = self.position;
+        let Some(FloorPlane {
+            normal: [x, y, _], ..
+        }) = floor_plane(ground, start).filter(|_| !self.swimming)
+        else {
+            return;
+        };
+        let into_m = ((next.x - start.x) * x + (next.y - start.y) * y).min(0.0);
+        next.x -= into_m * x;
+        next.y -= into_m * y;
     }
 
     /// whether a scripted body that falls to `next` comes down on a rim its round bottom does not
@@ -3016,6 +3040,25 @@ mod tests {
             [0.0, 0.0],
         ];
         follow_the_client(&PLACES, &ASKS_M, (input(0, 0), 1.0, FALL_MPS), CLOSE_M);
+    }
+
+    /// with gravity off the client presses a level step into a steep slope and slides up along it
+    /// (records 60226 to 60229). ours went the whole step and up to 0.22 m up
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_step_with_no_gravity_is_pressed_on_a_slope() {
+        const CLOSE_M: f32 = 0.06;
+        const ASK_M: [f32; 2] = [0.1014, -0.1523];
+        const PLACES: [[f32; 3]; 5] = [
+            [12987.518, 6811.99, 130.981],
+            [12987.508, 6811.917, 131.038],
+            [12987.493, 6811.811, 131.1],
+            [12987.524, 6811.635, 131.143],
+            [12987.534, 6811.46, 131.192],
+        ];
+        let mut jumps = input(1, 0);
+        jumps.intent.jump = true;
+        follow_the_client(&PLACES, &[ASK_M; 4], (jumps, 0.0, 0.0), CLOSE_M);
     }
 
     /// a climb goes through a wall and up with no floor under it, by its step alone
