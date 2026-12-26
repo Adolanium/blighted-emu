@@ -185,6 +185,17 @@ const BIG_OBJECT_MS: u64 = 2_000;
 const OTHER_FLOOR_MS: u64 = 5_000;
 /// How long an object the bot used stays out of its choice, ms.
 pub const OBJECT_AGAIN_MS: u64 = 15_000;
+/// How much farther an object counts for each try the bot made at it within [`TRIED_FOR_MS`], m:
+/// the bot goes on to a fresh one, and a lone object is no worse off (live 2026-12-26 01:59:59
+/// UTC: a bot went 24 times to two crates it had opened, and more stood behind them).
+const TRY_COSTS_M: f32 = 100.0;
+/// How long the bot keeps such a try in mind, ms.
+const TRIED_FOR_MS: u64 = 300_000;
+/// How long the bot strikes at an object that does not break before it leaves it alone, ms, and
+/// how near it stands then, m (live 2026-12-26 01:58:16 UTC: a bot struck 5 minutes at an anchor
+/// that was gone).
+const STRIKE_FOR_MS: u64 = 30_000;
+const STRIKE_NEAR_M: f32 = 5.0;
 /// How long a spent object stays out after the bot saw it so, ms: the bot goes on to others that
 /// are farther than its view (retail's flint grows back in 60 to 90 s, a wall cannon in 31 s).
 const SPENT_AGAIN_MS: u64 = 30_000;
@@ -448,6 +459,8 @@ pub struct Errands {
     /// The objects the bot used, by the bits of their east and north, and until when each stays
     /// out, ms.
     used: BTreeMap<[u32; 2], u64>,
+    /// How many times the bot tried the object at a place, and when it did last, ms.
+    tries: BTreeMap<[u32; 2], (u16, u64)>,
     /// What the bot tries for each item, by lowercase id, and for each step, by [`STEP_KEY`] and
     /// its lowercase id.
     attempts: BTreeMap<String, Attempt>,
@@ -477,6 +490,8 @@ pub struct Errands {
     beside: Option<([f32; 3], u64)>,
     /// The place of the object the bot strikes, east and north, m.
     struck: Option<[f32; 2]>,
+    /// The object the bot stands at and strikes, and since when, ms.
+    striking: Option<([f32; 2], u64)>,
     /// The nodes and recipes the bot turned down, each with why.
     turned_down: BTreeMap<String, String>,
 }
@@ -489,6 +504,7 @@ impl Errands {
             guide,
             rng: Rng::new(seed),
             used: BTreeMap::new(),
+            tries: BTreeMap::new(),
             attempts: BTreeMap::new(),
             held: None,
             dry: BTreeMap::new(),
@@ -503,6 +519,7 @@ impl Errands {
             camp_ms: None,
             beside: None,
             struck: None,
+            striking: None,
             turned_down: BTreeMap::new(),
         }
     }
@@ -547,6 +564,7 @@ impl Errands {
     pub fn enter_level(&mut self, guide: Arc<QuestGuide>) {
         self.guide = guide;
         self.used.clear();
+        self.tries.clear();
         self.attempts.clear();
         self.held = None;
         self.dry.clear();
@@ -560,6 +578,7 @@ impl Errands {
         self.camp_ms = None;
         self.beside = None;
         self.struck = None;
+        self.striking = None;
     }
 
     /// The guide of the level the bot is in.
@@ -634,9 +653,20 @@ impl Errands {
         })
     }
 
-    /// Keeps the object at `place` out of the choice for [`OBJECT_AGAIN_MS`].
+    /// Keeps the object at `place`, which the bot tried now, out of the choice for
+    /// [`OBJECT_AGAIN_MS`].
     pub fn leave_alone(&mut self, place: [f32; 2], now_ms: u64) {
         self.leave_out(place, now_ms + OBJECT_AGAIN_MS);
+        let times = self.tries_at(place, now_ms).saturating_add(1);
+        self.tries.insert(place.map(f32::to_bits), (times, now_ms));
+    }
+
+    /// How many times the bot tried the object at `place` in the last [`TRIED_FOR_MS`].
+    fn tries_at(&self, place: [f32; 2], now_ms: u64) -> u16 {
+        self.tries
+            .get(&place.map(f32::to_bits))
+            .filter(|(_, last_ms)| now_ms.saturating_sub(*last_ms) <= TRIED_FOR_MS)
+            .map_or(0, |(times, _)| *times)
     }
 
     /// Keeps the object at `place` out of the choice until `until_ms`.
@@ -671,7 +701,8 @@ impl Errands {
     }
 
     /// The nearest of `objects` the bot can use now: one near the task's places before one
-    /// elsewhere, none that it used a moment ago or that is spent.
+    /// elsewhere, none that it used a moment ago or that is spent, and a fresh one before one that
+    /// it tried ([`TRY_COSTS_M`]).
     fn pick<'o>(
         &self,
         scene: &Scene<'_>,
@@ -688,7 +719,9 @@ impl Errands {
             .into_iter()
             .filter(|object| self.may_use(scene, object))
             .map(|object| {
-                let away = distance(scene.here, flat(object.place));
+                let place = flat(object.place);
+                let tried_m = f32::from(self.tries_at(place, scene.now_ms)) * TRY_COSTS_M;
+                let away = distance(scene.here, place) + tried_m;
                 (far_from_task(object), away, object)
             })
             .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
@@ -755,6 +788,22 @@ impl Errands {
         self.gather_of(scene, gatherable, std::iter::once(&object), 0)
     }
 
+    /// The object the bot strikes for [`STRIKE_FOR_MS`] now, and it still did not break.
+    fn strikes_in_vain(&mut self, scene: &Scene<'_>) -> Option<[f32; 2]> {
+        let at = self
+            .struck
+            .filter(|at| distance(scene.here, *at) <= STRIKE_NEAR_M);
+        let known = self.striking.filter(|(known, _)| Some(*known) == at);
+        self.striking = at.map(|at| known.unwrap_or((at, scene.now_ms)));
+        let (at, since_ms) = self.striking?;
+        if scene.now_ms.saturating_sub(since_ms) < STRIKE_FOR_MS {
+            return None;
+        }
+        self.struck = None;
+        self.striking = None;
+        Some(at)
+    }
+
     /// The gather of one of `objects`, which are of `gatherable`.
     fn gather_of<'o>(
         &mut self,
@@ -790,6 +839,9 @@ impl Errands {
             {
                 self.leave_out(place, scene.now_ms + SPENT_AGAIN_MS);
             }
+        }
+        if let Some(at) = self.strikes_in_vain(scene) {
+            self.leave_alone(at, scene.now_ms);
         }
         let Some(object) = self.pick(scene, objects) else {
             return Ok(QuestNext::Stand);
@@ -2498,6 +2550,44 @@ mod tests {
         errands.counted(4);
         assert_eq!(strike(&mut errands, 5), Ok(QuestNext::Stand));
         assert_eq!(strike(&mut errands, 2 + OBJECT_AGAIN_MS), at(NEAR));
+    }
+
+    /// Live 2026-12-26 01:57:51 UTC: two anchors were broken and did not come back, and the third
+    /// stood 74 m on.
+    #[test]
+    fn a_bot_goes_on_to_an_object_that_it_did_not_try() {
+        const NEAR: [f32; 3] = [1.0, 0.0, 0.0];
+        const FRESH: [f32; 3] = [70.0, 0.0, 0.0];
+        let anchor = |place| GuideObject {
+            place,
+            ..GuideObject::default()
+        };
+        let (both, alone) = ([anchor(NEAR), anchor(FRESH)], [anchor(NEAR)]);
+        let gatherable = GuideGatherable {
+            id: "Anchor".to_owned(),
+            strike: true,
+            ..GuideGatherable::default()
+        };
+        let world = World::default();
+        let strike = |errands: &mut Errands, objects: &[GuideObject], now_ms| {
+            let scene = scene(&world, [0.0; 3], now_ms);
+            errands.gather_of(&scene, &gatherable, objects.iter(), FIRST_DEPTH)
+        };
+        let at = |place| Ok(QuestNext::Strike { at: flat(place) });
+        let mut errands = Errands::new(guide(), 1);
+        assert_eq!(strike(&mut errands, &both, 0), at(NEAR));
+        errands.counted(1);
+        assert_eq!(strike(&mut errands, &both, 2 + OBJECT_AGAIN_MS), at(FRESH));
+        assert_eq!(strike(&mut errands, &alone, 2 + OBJECT_AGAIN_MS), at(NEAR));
+
+        let mut errands = Errands::new(guide(), 1);
+        assert_eq!(strike(&mut errands, &both, 0), at(NEAR));
+        assert_eq!(strike(&mut errands, &both, 1), at(NEAR));
+        assert_eq!(
+            strike(&mut errands, &both, 1 + STRIKE_FOR_MS),
+            at(FRESH),
+            "it does not break"
+        );
     }
 
     #[test]
