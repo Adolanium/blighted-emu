@@ -185,6 +185,9 @@ const BIG_OBJECT_MS: u64 = 2_000;
 const OTHER_FLOOR_MS: u64 = 5_000;
 /// How long an object the bot used stays out of its choice, ms.
 pub const OBJECT_AGAIN_MS: u64 = 15_000;
+/// How long a spent object stays out after the bot saw it so, ms: the bot goes on to others that
+/// are farther than its view (retail's flint grows back in 60 to 90 s, a wall cannon in 31 s).
+const SPENT_AGAIN_MS: u64 = 30_000;
 /// How long a source may give nothing before the bot tries the next one, ms.
 pub const SOURCE_WAIT_MS: u64 = 300_000;
 /// How long a source that gave nothing stays out, ms.
@@ -633,8 +636,12 @@ impl Errands {
 
     /// Keeps the object at `place` out of the choice for [`OBJECT_AGAIN_MS`].
     pub fn leave_alone(&mut self, place: [f32; 2], now_ms: u64) {
-        self.used
-            .insert(place.map(f32::to_bits), now_ms + OBJECT_AGAIN_MS);
+        self.leave_out(place, now_ms + OBJECT_AGAIN_MS);
+    }
+
+    /// Keeps the object at `place` out of the choice until `until_ms`.
+    fn leave_out(&mut self, place: [f32; 2], until_ms: u64) {
+        self.used.insert(place.map(f32::to_bits), until_ms);
     }
 
     /// The task counted: the object the bot strikes broke, and the bot goes on to the next one.
@@ -660,7 +667,7 @@ impl Errands {
         self.used
             .get(&flat(object.place).map(f32::to_bits))
             .is_none_or(|until| scene.now_ms >= *until)
-            && !scene.world.spent_at(object.place, OBJECT_MATCH_M)
+            && !scene.world.is_spent(object, OBJECT_MATCH_M)
     }
 
     /// The nearest of `objects` the bot can use now: one near the task's places before one
@@ -772,9 +779,17 @@ impl Errands {
         {
             return Ok(next);
         }
-        let mut objects = objects.peekable();
-        if objects.peek().is_none() {
+        let objects: Vec<&GuideObject> = objects.collect();
+        if objects.is_empty() {
             return Err(format!("{} has no object in the level", gatherable.id));
+        }
+        for object in &objects {
+            let place = flat(object.place);
+            if distance(scene.here, place) <= TASK_AREA_M
+                && scene.world.is_spent(object, OBJECT_MATCH_M)
+            {
+                self.leave_out(place, scene.now_ms + SPENT_AGAIN_MS);
+            }
         }
         let Some(object) = self.pick(scene, objects) else {
             return Ok(QuestNext::Stand);
@@ -2070,6 +2085,37 @@ mod tests {
 
     fn obtain(errands: &mut Errands, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
         errands.obtain(scene, INGOT, 2, &[], 0)
+    }
+
+    /// Live 2026-12-26 00:37:45 UTC: a bot pulled nine times at two used bushes.
+    #[test]
+    fn a_used_plant_stays_out_though_its_card_has_no_place() {
+        const PLANT_ID: u64 = 505_070_105;
+        let plant = GuideObject {
+            place: VEIN_PLACE,
+            id: Some(PLANT_ID),
+            tags: Vec::new(),
+        };
+        let gatherable = GuideGatherable {
+            id: "BushSmall".to_owned(),
+            ..GuideGatherable::default()
+        };
+        let mut errands = Errands::new(guide(), 1);
+        let mut gather = |world: &World, now_ms| {
+            let scene = scene(world, VEIN_PLACE, now_ms);
+            errands.gather_of(&scene, &gatherable, std::iter::once(&plant), 0)
+        };
+        let (used, out_of_view) = (World::with_used_plant(PLANT_ID), World::default());
+        assert_eq!(gather(&used, 0), Ok(QuestNext::Stand));
+        assert_eq!(
+            gather(&out_of_view, SPENT_AGAIN_MS - 1),
+            Ok(QuestNext::Stand),
+            "the bot remembers it"
+        );
+        assert!(matches!(
+            gather(&out_of_view, SPENT_AGAIN_MS),
+            Ok(QuestNext::Play { .. })
+        ));
     }
 
     #[test]

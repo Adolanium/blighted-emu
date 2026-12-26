@@ -1331,6 +1331,23 @@ impl World {
         world
     }
 
+    /// A world with the card of the used plant of the level id `id`, as the server sends it: with
+    /// no place.
+    #[cfg(test)]
+    pub(crate) fn with_used_plant(id: u64) -> Self {
+        let mut raw = [0; RAW_ID_LEN];
+        raw[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
+        let seen = Seen {
+            id: Some(raw),
+            gatherable: Some(nw_messages::DEPLETED_GATHERABLE),
+            ..Seen::default()
+        };
+        Self {
+            entities: [(id, seen)].into(),
+            ..Self::default()
+        }
+    }
+
     /// A world with a gatherable of each state of `objects` at its place.
     #[cfg(test)]
     pub(crate) fn with_gatherables(objects: &[([f32; 3], u8)]) -> Self {
@@ -2201,6 +2218,19 @@ impl World {
         self.nearest_object(place, within_m)
             .and_then(|seen| seen.gatherable)
             .is_some_and(|state| state != HEALTHY_GATHERABLE)
+    }
+
+    /// Whether `object` is a gatherable in view that is spent. The card of a used plant or stone
+    /// names no place, only the object's id.
+    pub fn is_spent(&self, object: &GuideObject, within_m: f32) -> bool {
+        let of_card = object.id.and_then(|id| {
+            let prefix = id.to_le_bytes();
+            let mut seen = self.entities.values();
+            seen.find(|seen| seen.id.is_some_and(|id| id.starts_with(&prefix)))?
+                .gatherable
+        });
+        of_card.is_some_and(|state| state != HEALTHY_GATHERABLE)
+            || self.spent_at(object.place, within_m)
     }
 
     /// Whether the gatherable in view at `place`, within `within_m`, is whole: a plant to gather,
