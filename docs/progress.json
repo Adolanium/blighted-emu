@@ -460,6 +460,14 @@
               "proof": "none"
             },
             {
+              "check": "The scripts of the players run side by side on all CPU cores (2026-12-25, tests only). In the speed test with 100 players in one place, their inputs take 26 ms a tick, not 200 ms; with 400 players 110 ms, not 800 ms. Eight recorded plays give the same server log line for line as before, and a crowd gives the same result on one, two, four and all cores. `tick_threads = 1` in `config/sim.toml` turns it off. Not played with many real clients yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "The rest of the tick got about 3 ms slower in the same speed test with 100 players (13 ms before, 16 ms now). With a pause before the tick the loss is gone; which work needs that time is Unknown.",
+              "proof": "none"
+            },
+            {
               "check": "Status effect areas of the level: each area's box is made once and kept in a grid of the ground, and each tick runs only the areas near a player and the areas that hold one; a test proves the same players, effects and order as the full scan over 200 ticks. Bots (2026-12-10, 250 bots on four sims): the tick group that holds the areas fell from 1.3 to 1.6 ms to 0.1 to 0.3 ms a traced tick, and the area work left the CPU profile (13 to 21 % before).",
               "proof": "bots"
             },
@@ -8004,5 +8012,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-25",
-  "lastCommit": "7ce5cbfa"
+  "lastCommit": "9d1e0a6e"
 }
