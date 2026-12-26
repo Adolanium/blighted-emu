@@ -42,8 +42,8 @@ use crate::keys::{
     STATUS_CATEGORY_PREFIX, STATUS_EFFECT_PREFIX,
 };
 use crate::node::{
-    EntityQueryParams, FactOp, NodeId, NodeKind, PositionType, SelectPositionParams,
-    SelectionMethod,
+    EntityQueryParams, FactOp, NavigationParams, NodeId, NodeKind, PositionType,
+    SelectPositionParams, SelectionMethod,
 };
 use crate::rng::Rng48;
 use crate::value::{Blackboard, ConditionGroup, KeyId, NameId, Param, Value};
@@ -65,6 +65,11 @@ const ROOT_SLOT: Slot = 0x9E37_79B9_7F4A_7C15;
 /// Children a `Parallel` can track (the trees have 2).
 const MAX_PARALLEL_CHILDREN: u32 = u64::BITS;
 const MS_PER_S: f64 = 1000.0;
+/// The task of a run at the target.
+const COMBAT_RUN_TASK: &str = "Move_Combat_CAGE_Task";
+/// `SelectPositionParams.Direction` from the anchor to the origin: a way off, as each `Flee`
+/// config with a pick of its own has.
+const ANCHOR_TO_ORIGIN: f64 = 1.0;
 
 /// Whole milliseconds of `seconds` (rounded: `1.8 - 0.4` in `f32` is `1.39999`).
 fn ms_of(seconds: f64) -> u64 {
@@ -1233,6 +1238,27 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         self.arch.nav_config(kind?)
     }
 
+    /// whether `nav` is a run at the target whose config picks a point toward the mob itself.
+    /// only the crawler's `RunToTarget_Faster` (0.5 to 1.5 m) is one. its tree has a plain
+    /// `RunToTarget` after it, and retail crawlers of that branch run in at that config's 1.5
+    /// m/s and lunge from 4.0 m (376 lunges). so the run does not plan (Inferred: where the
+    /// client drops it is Unknown). with it our crawler stood and lunged from 20 m
+    fn runs_at_itself(&self, nav: &NavigationParams) -> bool {
+        nav.nav_key.is_none()
+            && nav.motion.select_position.is_none()
+            && self
+                .nav_config(nav.motion.nav_config)
+                .and_then(|config| self.arch.nav_configs[config].select_position.as_ref())
+                .is_some_and(|pick| {
+                    pick.origin == PositionType::Own
+                        && pick.anchor == PositionType::Own
+                        && self.number(&pick.direction) != Some(ANCHOR_TO_ORIGIN)
+                })
+            && self
+                .task(&nav.cage.task)
+                .is_some_and(|task| self.rt.data().name(task) == COMBAT_RUN_TASK)
+    }
+
     fn clearance(&self, ray: &crate::node::NavRayCast) -> bool {
         let distance = self.number(&ray.distance).unwrap_or(0.0);
         if distance <= 0.0 {
@@ -1537,12 +1563,15 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                             .is_none_or(|(_, action)| self.world.can_play(action)))
             }
             NodeKind::Navigation(nav) => {
-                (nav.cage.nav_ray_cast.check_at_execution || self.clearance(&nav.cage.nav_ray_cast))
-                    && nav.nav_key.is_none_or(|key| {
-                        self.resolve(&Param::of_key(key))
-                            .and_then(Value::as_vec3)
-                            .is_some()
-                    })
+                !self.runs_at_itself(nav)
+                    && (nav.cage.nav_ray_cast.check_at_execution
+                        || self.clearance(&nav.cage.nav_ray_cast))
+                    && (nav.motion.select_position.is_some()
+                        || nav.nav_key.is_none_or(|key| {
+                            self.resolve(&Param::of_key(key))
+                                .and_then(Value::as_vec3)
+                                .is_some()
+                        }))
             }
             NodeKind::Strafe(strafe) => {
                 strafe.cage.nav_ray_cast.check_at_execution
