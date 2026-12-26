@@ -4847,7 +4847,8 @@ mod tests {
             .map(|(at, _)| *at)
             .collect();
         let gap = first[1] - first[0];
-        let expected = ms(TEST_ATTACK_S) + INTERVAL_MS;
+        // the tree hears the end of its strike a tick later
+        let expected = ms(TEST_ATTACK_S) + TICK_MS + INTERVAL_MS;
         assert!(gap >= expected && gap <= expected + 2 * TICK_MS, "{gap}");
         // Its leash: past 20 m it resets.
         let entity = mob_entity(0);

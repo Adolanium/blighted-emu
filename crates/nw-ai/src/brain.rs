@@ -70,6 +70,10 @@ const MS_PER_S: f64 = 1000.0;
 fn ms_of(seconds: f64) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
+/// How long after the end of a task the tree goes on, ms: a server tick. Observed (retail,
+/// 27,737 moves whose end falls on a tick): the next move starts 2 ticks after it in 12,980, 1 in
+/// 5,443 and 3 in 4,834. One of them comes from the tick the move starts and ends in.
+const TREE_HEARS_END_MS: u64 = 33;
 /// How long a task the tree waits for plays when the length of its entry is Unknown, seconds.
 /// Design choice (no source has these lengths: build 25810808 leaves about 80 such tasks, for
 /// example the Anubian brute's `Alert_Turn` and the naga's `Combat_Turn`): the middle of the
@@ -2097,7 +2101,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     return LeafStart::Done(Status::Success);
                 }
                 LeafStart::Wait(State::Leaf {
-                    done_at: Deadline::of(done_at),
+                    done_at: Deadline::of(done_at.map(|end| end + TREE_HEARS_END_MS)),
                     fail_at: Deadline::of(self.fail_at(&cage.fail_timeout)),
                 })
             }
@@ -2596,6 +2600,32 @@ mod tests {
         );
     }
 
+    /// Retail: the next move of a mob starts one to three ticks after the end of the move before
+    /// it, never in the tick of that end.
+    #[test]
+    fn the_next_move_starts_a_tick_after_the_end_of_the_move_before() {
+        let mut build = Build::default();
+        let first = build.gore("Gore");
+        let second = build.gore("Bite");
+        let root = build.sequence(&[first, second]);
+        let data = build.finish(root);
+        let runtime = Runtime::new(data.clone());
+        let mut mob = brain(&data);
+        let end_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
+        let started = |now, mob: &mut Brain| {
+            let world = TestWorld {
+                now,
+                ..TestWorld::default()
+            };
+            let mut out = Vec::new();
+            mob.tick(&runtime, &world, &mut out);
+            played(&out, &data)
+        };
+        assert_eq!(started(0, &mut mob), ["Gore"]);
+        assert!(started(end_ms, &mut mob).is_empty(), "the tick of its end");
+        assert_eq!(started(end_ms + TICK_MS, &mut mob), ["Bite"]);
+    }
+
     /// An action leaf the sim cannot run fails: its sequence does not go on, and no
     /// `Command::Action` goes out; one it runs goes out and the sequence goes on.
     #[test]
@@ -2727,7 +2757,12 @@ mod tests {
         let done_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
         assert!(run(&data, &mut mob, &mut world, done_ms - TICK_MS).is_empty());
         assert_eq!(
-            run(&data, &mut mob, &mut world, done_ms + TICK_MS),
+            run(
+                &data,
+                &mut mob,
+                &mut world,
+                done_ms + TREE_HEARS_END_MS + TICK_MS
+            ),
             ["Idle"]
         );
     }
@@ -3402,7 +3437,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(played(&out), vec![(0, Some(turn_ends_ms))]);
-        world.now = turn_ends_ms;
+        world.now = turn_ends_ms + TREE_HEARS_END_MS;
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert_eq!(
@@ -3431,7 +3466,7 @@ mod tests {
                 .any(|command| matches!(command, Command::PlayTask { action: 1, .. }))
         };
         assert!(!plays_gore(&out), "the turn plays first");
-        world.now = ms_of(f64::from(UNKNOWN_LENGTH_S));
+        world.now = ms_of(f64::from(UNKNOWN_LENGTH_S)) + TREE_HEARS_END_MS;
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert!(plays_gore(&out), "the gore follows the turn");
