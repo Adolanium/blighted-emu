@@ -134,8 +134,8 @@ pub struct ShotLaunch {
 /// how a shot loses damage over distance: the three cells of its row in the client's
 /// `rangedattackdatabase.radb`, read by `content-tool player-attacks`. Observed (retail bow shots
 /// at mobs): straight from `m_projectileDamageFalloffDist`, and the second cell is the length of
-/// the fall, not its end. of 66 shots over 32 m 33 fit the bow's 30 and 80, 5 fit no loss, and none
-/// of 374 other pairs of start and length fits as many
+/// the fall, not its end. of 58 shots over 32 m 42 to 43 fit the bow's 30 and 80 over the way
+/// through the air
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DamageFalloff {
     /// `m_projectileDamageFalloffDist`: full damage up to here, m
