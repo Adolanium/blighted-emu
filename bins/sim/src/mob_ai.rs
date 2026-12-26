@@ -5000,6 +5000,8 @@ impl TreeMind {
                 .into_iter()
                 .collect(),
         );
+                    // no beam to switch
+                    NodeKind::SetBeam { .. } => {}
         view
     }
 
@@ -5570,10 +5572,14 @@ impl World for View<'_> {
             NodeKind::UpdateNwTags { main, operations } => state
                 .tags_after(std::iter::once(main).chain(operations))
                 .is_some(),
-            // Unknown: the node names no projectile and no beam; they are components of the
-            // mob's slice (`ProjectileSpawner`, the beam attack of `BeamName`), which the AI data
-            // does not hold, so the sim fires neither and the node fails.
-            NodeKind::SpawnProjectile(_) | NodeKind::SetBeam { .. } => false,
+            // the beam is a component of the mob's slice that the AI data does not hold, so the sim
+            // draws none. the step still counts as done. Observed: retail plays the move after it,
+            // 25 `Bloodshot_Single` after 24 `Bloodshot_Intro`
+            NodeKind::SetBeam { .. } => true,
+            // Unknown: the node names no projectile; it is a component of the mob's slice
+            // (`ProjectileSpawner`), which the AI data does not hold, so the sim fires none and the
+            // node fails.
+            NodeKind::SpawnProjectile(_) => false,
             _ => false,
         }
     }
@@ -8134,8 +8140,8 @@ mod tests {
         );
     }
 
-    /// The sim has no projectile or beam of a tree node (Unknown in the AI data): those nodes
-    /// fail.
+    /// The sim has no projectile or beam of a tree node (Unknown in the AI data). the projectile
+    /// node fails, the beam node does not: retail bosses play the move after it
     #[test]
     fn a_tree_projectile_or_beam_fails() {
         let ai = test_ai(&[]);
