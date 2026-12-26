@@ -1052,6 +1052,25 @@ pub struct Hunt {
     pub arrive_m: f32,
 }
 
+/// Where a hunt has its goals, east and north, m.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ground {
+    /// Within [`DEFEND_M`] of a bot that walks on: it leaves a mob far above it alone.
+    Way { here: [f32; 2] },
+    /// Within [`KILL_AREA_M`] of the place of a fight.
+    Fight { at: [f32; 2] },
+}
+
+impl Ground {
+    /// Whether `entity` of `world` at `goal` is a goal here.
+    fn has(self, world: &World, entity: u64, goal: [f32; 2]) -> bool {
+        match self {
+            Self::Way { here } => distance(here, goal) <= DEFEND_M && !world.outmatched_by(entity),
+            Self::Fight { at } => distance(at, goal) <= KILL_AREA_M,
+        }
+    }
+}
+
 /// The first built recipe of `action` for the input device `device`.
 pub fn built_recipe<'a>(
     recipes: &'a [Recipe],
@@ -1570,13 +1589,13 @@ struct Moment<'a> {
 
 impl Brain {
     /// One step of `hunt`: the bot takes a bag of its own kills nearer than the next goal, walks
-    /// toward the nearest goal or plays the hunt's recipe at it. `near`: only the goals within
-    /// this distance of this place (east and north, m). Returns `false` when no goal and no bag
+    /// toward the nearest goal or plays the hunt's recipe at it. `near`: only the goals of this
+    /// ground. Returns `false` when no goal and no bag
     /// is there: the body is not steered.
     fn hunt(
         &mut self,
         hunt: Hunt,
-        near: Option<([f32; 2], f32)>,
+        near: Option<Ground>,
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<bool, BodyError> {
@@ -1604,8 +1623,8 @@ impl Brain {
             .goals(body.world())
             .into_iter()
             .filter(|(_, goal)| hunt.goals.goes_after_at(goal[2], feet[2]))
-            .filter(|(_, goal)| {
-                near.is_none_or(|(at, within_m)| distance(at, [goal[0], goal[1]]) <= within_m)
+            .filter(|(entity, goal)| {
+                near.is_none_or(|ground| ground.has(body.world(), *entity, flat(*goal)))
             })
             .filter_map(|(entity, goal)| {
                 // A run fights from its path; any other hunt walks up to the goal.
@@ -1986,6 +2005,7 @@ impl Brain {
         );
         let open = if moves {
             self.open_gate(body, moment)
+                .or_else(|| self.open_wall(body, moment))
         } else {
             None
         };
@@ -2005,7 +2025,6 @@ impl Brain {
             next,
             QuestNext::Walk { .. } | QuestNext::Race { .. } | QuestNext::Stand
         ) || matches!(next, QuestNext::Fight { at } if distance(here, at) > KILL_AREA_M);
-                .or_else(|| self.open_wall(body, moment))
         if body.world().mounted() && !on_the_way {
             stop(body);
             return self.play(DISMOUNT, &Choices::default(), body, moment);
@@ -2014,7 +2033,7 @@ impl Brain {
             QuestNext::Walk { to, arrive_m } => {
                 // A rider rides on past an enemy.
                 if !body.world().mounted()
-                    && self.hunt(hunt, Some((here, DEFEND_M)), body, moment)?
+                    && self.hunt(hunt, Some(Ground::Way { here }), body, moment)?
                 {
                     return Ok(());
                 }
@@ -2026,7 +2045,7 @@ impl Brain {
             }
             QuestNext::Fight { at } => {
                 if body.world().mounted() && distance(here, at) > KILL_AREA_M
-                    || !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
+                    || !self.hunt(hunt, Some(Ground::Fight { at }), body, moment)?
                 {
                     self.go_to(at.into(), hunt.arrive_m, body, moment)?;
                 }
@@ -2162,9 +2181,10 @@ pub fn distance(from: [f32; 2], to: [f32; 2]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::{InputDevice, InputHead};
+    use nw_messages::{InputDevice, InputHead, RAW_ID_LEN};
 
     use super::*;
+    use crate::world::OUTMATCH_LEVELS;
 
     #[test]
     fn a_bot_fights_only_the_enemies_on_its_own_floor() {
@@ -2173,6 +2193,21 @@ mod tests {
         assert!(GoalSource::Dungeon.goes_after_at(FEET_Z + FIGHT_HEIGHT_M, FEET_Z));
         assert!(!GoalSource::Dungeon.goes_after_at(HALL_UNDER_Z, FEET_Z));
         assert!(GoalSource::QuestPlaces.goes_after_at(HALL_UNDER_Z, FEET_Z));
+    }
+
+    #[test]
+    fn a_walking_bot_leaves_a_mob_far_above_it_alone() {
+        const AT: [f32; 3] = [1.0, 0.0, 0.0];
+        let has = |ground: Ground, level: u32| {
+            let world = World::with_creature([1; RAW_ID_LEN], [2; RAW_ID_LEN], AT).of_level(level);
+            let (entity, _) = world.enemies().next().expect("the creature");
+            ground.has(&world, entity, flat(AT))
+        };
+        let way = Ground::Way { here: [0.0, 0.0] };
+        let most = World::default().level() + OUTMATCH_LEVELS;
+        assert!(has(way, most));
+        assert!(!has(way, most + 1));
+        assert!(has(Ground::Fight { at: [0.0, 0.0] }, most + 1));
     }
 
     #[test]

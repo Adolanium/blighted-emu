@@ -207,6 +207,11 @@ pub enum InteractionAnswer {
 const FOUNDATION_STATE: u8 = 4;
 const RUIN_STATE: u8 = 6;
 
+/// How many levels above its own a mob may be that a player starts a fight with on its way (our
+/// choice; live 2026-12-25 23:40:24 UTC: an animal of 18658 health killed a bot 9 times that
+/// hit it for 12 each time it walked past).
+pub const OUTMATCH_LEVELS: u32 = 5;
+
 /// An entity in view.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Seen {
@@ -244,6 +249,8 @@ pub struct Seen {
     pub health: Option<f32>,
     /// Its most health.
     pub health_max: Option<f32>,
+    /// Its level, as the client shows it over a mob.
+    pub level: Option<u32>,
     /// Of a player: how its body holds itself.
     pub posture: Option<AlcPosture>,
     /// Of a musical performance: its song.
@@ -294,6 +301,7 @@ impl Seen {
                     if let Some(slot) = &state.slot_0 {
                         self.health = slot.health_amount.or(self.health);
                         self.health_max = slot.health_max.or(self.health_max);
+                        self.level = slot.vitals_level.or(self.level);
                     }
                 }
                 MemberState::Alc(state) => {
@@ -1229,6 +1237,15 @@ impl World {
             seen.mob = true;
         }
         world
+    }
+
+    /// This world with every creature in view of the level `level`.
+    #[cfg(test)]
+    pub(crate) fn of_level(mut self, level: u32) -> Self {
+        for seen in self.entities.values_mut() {
+            seen.level = Some(level);
+        }
+        self
     }
 
     /// A world whose own character is in the group `group` and stands at `place`.
@@ -2217,6 +2234,14 @@ impl World {
             .filter(|(_, seen)| seen.mob && !seen.dead && seen.place.is_some())
             .map(|(entity, seen)| (*entity, seen))
             .chain(self.opponents())
+    }
+
+    /// Whether `entity` in view is more than [`OUTMATCH_LEVELS`] above the own character.
+    pub fn outmatched_by(&self, entity: u64) -> bool {
+        self.entities
+            .get(&entity)
+            .and_then(|seen| seen.level)
+            .is_some_and(|level| level > self.level() + OUTMATCH_LEVELS)
     }
 
     /// Whether a mob lies dead within `within_m` of `place`.
