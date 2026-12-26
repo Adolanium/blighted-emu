@@ -100,7 +100,7 @@ fn station(index: usize, lock: &LootLock, kind: &LockKind) -> Option<(Station, L
         card(asset, gde_ref),
         BundleMember {
             component: kind.place,
-            state: MemberState::Position(place.clone()),
+            state: MemberState::Position(place),
         },
     ];
     for text in &kind.members {
