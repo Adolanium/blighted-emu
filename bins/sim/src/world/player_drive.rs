@@ -235,8 +235,10 @@ struct Drive {
     view: LookDir,
     /// The hand-offs that its sim started.
     handoffs: Vec<HandoffStart>,
-    /// The members of its own group in the bundle of each tick.
+    /// The members of its own group in the bundle of each tick, and of each half tick.
     own_groups: Vec<Vec<BundleMember>>,
+    /// Half a tick after each input, the sim answers it, as the server's loop does.
+    half_ticks: bool,
     /// What the layers started since [`Drive::ends`]: the layer and its fragment.
     started: Vec<(u8, String)>,
     /// The script errors so far, each with what the player did then.
@@ -264,6 +266,7 @@ impl Drive {
             view: VIEW,
             handoffs: Vec::new(),
             own_groups: Vec::new(),
+            half_ticks: false,
             started: Vec::new(),
             errors: Vec::new(),
         }
@@ -335,6 +338,12 @@ impl Drive {
         let _ = self
             .world
             .client_input(&connection(PLAYER), &input, self.now_ms);
+        if self.half_ticks {
+            let half_ms = self.now_ms + FRAME_MS / 2;
+            let half = self.world.states_now(half_ms).expect("half tick");
+            self.own_groups
+                .push(own_members(&half, &connection(PLAYER)));
+        }
         self.now_ms += FRAME_MS;
         let output = self
             .world
@@ -901,31 +910,34 @@ fn an_own_group_goes_in_component_order() {
         .iter()
         .find_map(|(item, _)| Some((item, ability_points(item).into_iter().next()?)))
         .expect("a weapon with an ability");
-    let mut drive = Drive::new(&[weapon], true);
-    drive.learns(&[point]);
-    drive.tap(ClientKey::Weapon1, REST);
-    drive.own_groups.clear();
-    drive.tap(ClientKey::Ability1, REST);
-    let groups = &drive.own_groups;
-    for group in groups {
-        let components: Vec<u64> = group.iter().map(|member| member.component).collect();
-        assert!(components.is_sorted(), "{components:?}");
-    }
-    let cooldown = groups
-        .iter()
-        .find(|group| {
-            group
-                .iter()
-                .any(|member| member.component == COOLDOWNS_COMPONENT)
-        })
-        .expect("the cooldown");
-    assert!(
-        cooldown
+    for half_ticks in [false, true] {
+        let mut drive = Drive::new(&[weapon], true);
+        drive.learns(&[point]);
+        drive.tap(ClientKey::Weapon1, REST);
+        drive.own_groups.clear();
+        drive.half_ticks = half_ticks;
+        drive.tap(ClientKey::Ability1, REST);
+        let groups = &drive.own_groups;
+        for group in groups {
+            let components: Vec<u64> = group.iter().map(|member| member.component).collect();
+            assert!(components.is_sorted(), "{components:?}");
+        }
+        let cooldown = groups
             .iter()
-            .any(|member| matches!(member.state, MemberState::Alc(_))),
-        "the state goes with it"
-    );
-    assert_no_error(&drive.errors);
+            .find(|group| {
+                group
+                    .iter()
+                    .any(|member| member.component == COOLDOWNS_COMPONENT)
+            })
+            .expect("the cooldown");
+        assert!(
+            cooldown
+                .iter()
+                .any(|member| matches!(member.state, MemberState::Alc(_))),
+            "the state goes with it, half ticks {half_ticks}"
+        );
+        assert_no_error(&drive.errors);
+    }
 }
 
 /// A dodge breaks out of a stagger from the second one in a row on, and only while it plays

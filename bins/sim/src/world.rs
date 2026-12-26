@@ -13479,6 +13479,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// A client that sends many records gets one own state on each beat, for its newest record.
+    #[test]
+    fn many_records_get_one_own_state_a_beat() {
+        const HALF_TICK_MS: u64 = 16;
+        const RECORDS_A_BEAT: u16 = 4;
+        const CARD_MS: u64 = NOW + OWN_CARD_DELAY_MS;
+        let mut world = two_players();
+        tick(&mut world, CARD_MS);
+        let mut counter = 40;
+        for number in 1..=3 {
+            let tick_ms = CARD_MS + number * crate::config::TICK_MS;
+            for (beat_ms, is_half) in [(tick_ms, false), (tick_ms + HALF_TICK_MS, true)] {
+                for _ in 0..RECORDS_A_BEAT {
+                    counter += 1;
+                    input_between_ticks(&mut world, counter, beat_ms - 1);
+                }
+                let sent = if is_half {
+                    world.states_now(beat_ms).expect("states")
+                } else {
+                    tick(&mut world, beat_ms).messages
+                };
+                let own = states_of(&world, &sent, &connection(1), 1);
+                let states = own
+                    .iter()
+                    .filter(|state| matches!(state, MemberState::Alc(_)))
+                    .count();
+                assert_eq!(states, 1, "half {is_half}");
+                let [_, low] = own_state_counter(TEST_OWN_STATE_LEAD, counter).to_be_bytes();
+                let children = alc_children(&own);
+                let (_, id) = children.iter().find(|(child, _)| *child == 0).expect("id");
+                assert_eq!(id[0], low, "the newest record");
+            }
+        }
+    }
+
     /// Each state number carries the place of its own record to the players who see it, with
     /// keys and with a pad. Live 2026-11-21 (two moving players, 04:26:36.97 to 37.03): record
     /// 1453 came, the half tick sent its number with place A; record 1454 came before the tick,
