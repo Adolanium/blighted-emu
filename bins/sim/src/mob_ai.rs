@@ -6445,10 +6445,10 @@ mod tests {
         };
         let rock = TopAtTheLimit { rise: ROCK_M };
         assert_eq!(stand_after_move(&rock, feet).z, feet.z);
-        assert_eq!(
-            floor_line(&rock, feet, east(0.04), None),
-            None,
-            "and the line does not climb it"
+        let end = floor_line(&rock, feet, east(0.04), None);
+        assert!(
+            end.is_none_or(|end| end.z <= feet.z),
+            "and the line does not climb it: {end:?}"
         );
         let sill = TopAtTheLimit { rise: SILL_M };
         assert_eq!(stand_after_move(&sill, feet).z, GROUND_Z + SILL_M);
