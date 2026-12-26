@@ -1285,6 +1285,7 @@ pub(crate) mod tests {
             scope,
             awake: false,
             stamina_segments: None,
+            fighting: None,
         };
         BundleMember {
             component,
