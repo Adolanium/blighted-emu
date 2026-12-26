@@ -3534,6 +3534,14 @@ impl SimWorld {
             });
         }
         self.share_mob_effects();
+        let stealthed = self
+            .world
+            .query::<&Player>()
+            .iter(&self.world)
+            .filter(|player| player.stealthed)
+            .map(|player| player.number)
+            .collect();
+        self.mobs.set_stealthed(stealthed);
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);

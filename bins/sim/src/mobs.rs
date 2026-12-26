@@ -900,6 +900,8 @@ pub struct Mobs {
     triggers: Vec<(u64, SliceTriggerRef)>,
     /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
     held: FxHashMap<u64, HeldEffects>,
+    /// The players that are stealthed now ([`Mobs::set_stealthed`]).
+    stealthed: Vec<u64>,
     /// The status effects the mobs' trees put on them (`true`) or took off since the last
     /// [`Mobs::take_status_changes`]: (mob, effect id, put on).
     status_changes: Vec<(u64, String, bool)>,
@@ -1126,6 +1128,8 @@ struct TickView<'a> {
     near: &'a [NearMob],
     /// The status effects on the mobs.
     held: &'a FxHashMap<u64, HeldEffects>,
+    /// The stealthed players.
+    stealthed: &'a [u64],
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
 }
@@ -1198,7 +1202,13 @@ impl TickView<'_> {
             held: self.held.get(&mob_entity(index)),
             paths: self.paths,
         };
-        let thought = mind.step(self.ai, &mut mob.position, &around);
+        mind.set_stealthed(
+            seen.iter()
+                .map(|player| player.entity)
+                .filter(|player| self.stealthed.contains(player))
+                .collect(),
+        );
+        let mut thought = mind.step(self.ai, &mut mob.position, &around);
         step.sleeps &= mind.target().is_none();
         if thought.healed {
             mob.health.refill();
@@ -1279,6 +1289,7 @@ impl Mobs {
             encounter_events: Vec::new(),
             triggers: Vec::new(),
             held: FxHashMap::default(),
+            stealthed: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
             paths: None,
@@ -1571,6 +1582,7 @@ impl Mobs {
                 if let Some(guard) = kind.guard {
                     mind.set_guard(guard);
                 }
+                mind.set_stealth_senses(self.data.stealth_senses(kind.creature_type.as_deref()));
                 if let Some(tier) = kind.difficulty_tier {
                     mind.set_difficulty_tier(tier);
                 }
@@ -2537,6 +2549,7 @@ impl Mobs {
                 now_ms,
                 near: &near,
                 held: &self.held,
+                stealthed: &self.stealthed,
                 paths: self.paths.as_ref(),
             };
             let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
@@ -2656,6 +2669,12 @@ impl Mobs {
         }
         self.triggers
             .extend(found.into_iter().map(|trigger| (target, trigger)));
+    }
+
+    /// The players that are stealthed now: a mob notices them from nearer
+    /// ([`TreeMind::set_stealthed`]).
+    pub fn set_stealthed(&mut self, players: Vec<u64>) {
+        self.stealthed = players;
     }
 
     /// The status effects the sim holds on each mob whose effects changed, for the mobs' next

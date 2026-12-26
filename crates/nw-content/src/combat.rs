@@ -1290,8 +1290,8 @@ pub struct CombatSource {
     pub heals: Vec<(String, f64, f64)>,
     /// `DamageData` rows.
     pub attacks: Vec<AttackRow>,
-    /// `AITargetingData`: out-of-combat vision offset by creature type.
-    pub vision_offsets: Vec<(String, f32)>,
+    /// `AITargetingData`: the senses for a stealthed player by creature type.
+    pub stealth_senses: Vec<(String, StealthSenses)>,
     /// `VitalsBaseData` initial health by id (rows whose cell is a whole number).
     pub player_health: Vec<(String, u32)>,
     /// `VitalsModifierData` by category (creature type).
@@ -1303,6 +1303,18 @@ pub struct CombatSource {
     pub pvp_weapon_adjustments: Vec<(String, f64)>,
     /// The `LevelDisparityData` rows that change a hit's power level.
     pub power_level_shifts: Vec<PowerLevelShift>,
+}
+
+/// What a stealthed player takes off the senses of a mob out of a fight (`AITargetingData`,
+/// `OutOfCombatVisionDistanceOffset` and `OutOfCombatAudioRadiusOffset`: -9.5 m and -100 m for a
+/// `Solo` mob). The server's settings `ai-perception-adjust-vision-distance-for-stealth-enabled`
+/// and `ai-perception-adjust-audio-radius-for-stealth-enabled` name the use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StealthSenses {
+    /// The change of the sight distance, m.
+    pub sight_m: f32,
+    /// The change of the hearing radii, m.
+    pub hearing_m: f32,
 }
 
 impl CombatSource {
@@ -1642,16 +1654,18 @@ impl CombatSource {
                         .unwrap_or(0.0),
                 })
                 .collect(),
-            vision_offsets: tables
+            stealth_senses: tables
                 .ai_targeting_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                // A vision offset is a few metres; f32 holds it exactly enough.
                 .map(|row| {
-                    (
-                        row.creature_type.clone(),
-                        row.out_of_combat_vision_distance_offset as f32,
-                    )
+                    // Offsets of a few metres; f32 holds them exactly enough.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let senses = StealthSenses {
+                        sight_m: row.out_of_combat_vision_distance_offset as f32,
+                        hearing_m: row.out_of_combat_audio_radius_offset as f32,
+                    };
+                    (row.creature_type.clone(), senses)
                 })
                 .collect(),
             categories: tables
@@ -1790,7 +1804,7 @@ pub struct CombatData {
     player_items: PlayerItems,
     /// The slayer sequences the server starts for each weapon stance.
     player_slayer: Arc<PlayerSlayer>,
-    vision_offsets: HashMap<String, f32>,
+    stealth_senses: HashMap<String, StealthSenses>,
     player_base_health: u32,
     /// [`CombatSource::power_level_shifts`].
     power_level_shifts: Vec<PowerLevelShift>,
@@ -2075,7 +2089,7 @@ impl CombatData {
             item_weapon_classes,
             player_items,
             player_slayer: Arc::default(),
-            vision_offsets: source.vision_offsets.into_iter().collect(),
+            stealth_senses: source.stealth_senses.into_iter().collect(),
             player_base_health,
             power_level_shifts: source.power_level_shifts,
         })
@@ -2397,12 +2411,10 @@ impl CombatData {
         self.unarmed.as_ref()
     }
 
-    /// The out-of-combat vision offset of `creature_type`; 0 without a row.
-    pub fn vision_offset(&self, creature_type: Option<&str>) -> f32 {
-        creature_type
-            .and_then(|kind| self.vision_offsets.get(kind))
-            .copied()
-            .unwrap_or(0.0)
+    /// What a stealthed player takes off the senses of a mob of `creature_type`; `None` without
+    /// a row.
+    pub fn stealth_senses(&self, creature_type: Option<&str>) -> Option<StealthSenses> {
+        self.stealth_senses.get(creature_type?).copied()
     }
 
     /// The player's base health: its max at level 0 without Constitution.
@@ -2698,7 +2710,10 @@ mod tests {
     const HEAVY: &str = "1H_Sword_Attack2";
     const PELLET: &str = "Blunderbuss_Primary_Attack";
     const PLAYER_TABLE: &str = "DamageTable";
-    const VISION_OFFSET: f32 = 5.0;
+    const STEALTH_SENSES: StealthSenses = StealthSenses {
+        sight_m: -9.5,
+        hearing_m: -100.0,
+    };
 
     fn rows() -> CombatRows {
         CombatRows {
@@ -3227,7 +3242,7 @@ mod tests {
                     impact: ImpactRow::default(),
                 })
                 .to_vec(),
-            vision_offsets: vec![("Beast".to_owned(), VISION_OFFSET)],
+            stealth_senses: vec![("Beast".to_owned(), STEALTH_SENSES)],
             player_health: vec![("Player".to_owned(), PLAYER_HEALTH)],
             categories: Vec::new(),
         }
@@ -3617,11 +3632,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_creature_type_has_no_vision_offset() {
+    fn stealth_hides_from_the_creature_types_of_the_table() {
         let data = data();
-        assert_eq!(data.vision_offset(Some("Beast")), VISION_OFFSET);
-        assert_eq!(data.vision_offset(Some("Dragon")), 0.0);
-        assert_eq!(data.vision_offset(None), 0.0);
+        assert_eq!(data.stealth_senses(Some("Beast")), Some(STEALTH_SENSES));
+        assert_eq!(data.stealth_senses(Some("Dragon")), None);
+        assert_eq!(data.stealth_senses(None), None);
     }
 
     #[test]

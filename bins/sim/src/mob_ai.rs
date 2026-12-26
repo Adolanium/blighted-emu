@@ -61,7 +61,7 @@ use nw_ai::node::{
 };
 use nw_ai::rng::Rng48;
 use nw_ai::value::{Blackboard, KeyId, NameId, Param, Value};
-use nw_content::combat::{MobGuard, PLAIN_SCALE};
+use nw_content::combat::{MobGuard, PLAIN_SCALE, StealthSenses};
 use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
@@ -1767,6 +1767,10 @@ struct MindState {
     /// Its chase distance where the data gives none ([`MobAi::chase_fallback`]): the engine key
     /// `CombatLeashDistance`.
     chase_fallback_m: Option<f32>,
+    /// What stealth takes off its senses ([`TreeMind::set_stealth_senses`]).
+    stealth_senses: Option<StealthSenses>,
+    /// The stealthed players near it ([`TreeMind::set_stealthed`]).
+    stealthed: Vec<u64>,
     /// Its vitals row's difficulty tier ([`TreeMind::set_difficulty_tier`]).
     difficulty_tier: Option<u32>,
     /// The place it guards ([`SpawnAi::guard_objective`]).
@@ -2319,7 +2323,14 @@ impl MindState {
             #[allow(clippy::cast_precision_loss, reason = "a time of about half a second")]
             let speed_mps =
                 from.horizontal_distance(player.position) / (elapsed_ms as f32 / MS_PER_S);
-            if speed_mps >= HEARD_SPEED_MPS {
+            let stealth = self.stealth_of(player.entity);
+            let radius_m = stealth.map_or(0.0, |senses| senses.hearing_m)
+                + if speed_mps >= SPRINT_NOISE_MPS {
+                    hearing.sprinting_m
+                } else {
+                    hearing.moving_m
+                };
+            if speed_mps >= HEARD_SPEED_MPS && player.position.horizontal_distance(at) <= radius_m {
                 heard.push(player.entity);
             }
             self.heard[place] = (player.entity, player.position, now_ms);
@@ -2644,7 +2655,8 @@ impl MindState {
             let in_sight = |player: &Seen| {
                 let distance = player.position.horizontal_distance(at);
                 let bearing = yaw_gap(yaw, yaw_toward(at, player.position)).abs();
-                distance <= IMMEDIATE_VICINITY_M
+                let (vicinity_m, distance_m) = self.sight_of(player.entity, distance_m);
+                distance <= vicinity_m
                     || (distance <= distance_m && bearing.to_degrees() <= angle_deg)
             };
             let noticed = seen
@@ -2655,10 +2667,11 @@ impl MindState {
                     let db = b.position.horizontal_distance(at);
                     da.total_cmp(&db).then(a.entity.cmp(&b.entity))
                 });
-            self.target = noticed.map(|player| player.entity);
+            let noticed = noticed.map(|player| (player.entity, in_sight(player)));
+            self.target = noticed.map(|(player, _)| player);
             self.target_reason = noticed
-                .map(|player| {
-                    if in_sight(player) {
+                .map(|(_, seen)| {
+                    if seen {
                         TargetReason::Sight
                     } else {
                         TargetReason::Hearing
@@ -3608,6 +3621,8 @@ impl TreeMind {
                 decision: None,
                 target_reason: None,
                 chase_fallback_m: None,
+                stealth_senses: None,
+                stealthed: Vec::new(),
                 difficulty_tier: None,
                 guard_objective: spawn_ai
                     .and_then(|overrides| overrides.guard_objective)
@@ -4400,6 +4415,17 @@ impl TreeMind {
     /// team, which make it a friend of that team; no capture shows a hit on an own summon).
     pub fn spares(&self, player: u64) -> bool {
         self.state.spared.contains(&player)
+    }
+
+    /// What a stealthed player takes off the distances at which it notices one (its creature
+    /// type's row of `AITargetingData`); `None`: it notices a stealthed player as any other.
+    pub const fn set_stealth_senses(&mut self, senses: Option<StealthSenses>) {
+        self.state.stealth_senses = senses;
+    }
+
+    /// The players near it that are stealthed now.
+    pub fn set_stealthed(&mut self, players: Vec<u64>) {
+        self.state.stealthed = players;
     }
 
     /// The players it spares ([`Self::spare`]).
@@ -7665,39 +7691,52 @@ mod tests {
             hearing_m: -100.0,
         };
         let ai = test_ai(&[]);
+        let ground = FlatGround(GROUND_Z);
+        // the target of a mob that first sees the player `metres` away
+        let target = |metres: f32, senses: Option<StealthSenses>, stealthed: Vec<u64>| {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.set_stealth_senses(senses);
+            mind.set_stealthed(stealthed);
+            let seen = [Seen {
+                entity: HIDER,
+                position: east(metres),
+            }];
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &ground));
+            mind.target()
+        };
+        let far_m = TEST_SIGHT_M - 1.0;
+        let near_m = TEST_SIGHT_M + SOLO.sight_m - 1.0;
+        assert_eq!(target(far_m, Some(SOLO), Vec::new()), Some(HIDER));
+        assert_eq!(target(far_m, Some(SOLO), vec![HIDER]), None, "hidden");
+        assert_eq!(target(near_m, Some(SOLO), vec![HIDER]), Some(HIDER));
+        assert_eq!(
+            target(far_m, None, vec![HIDER]),
+            Some(HIDER),
+            "a creature type without a row"
+        );
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
-        let at = |metres: f32| {
+        mind.set_stealth_senses(Some(SOLO));
+        mind.set_stealthed(vec![HIDER]);
+        let narrow_m = SOLO.sight_m.abs() + 1.0;
+        let (any_bearing_m, cone_m) = mind.state.sight_of(HIDER, narrow_m);
+        assert_eq!((any_bearing_m, cone_m), (1.0, 1.0), "also right beside it");
+        let hearing = Hearing {
+            moving_m: 10.0,
+            sprinting_m: 20.0,
+        };
+        let step = |metres: f32| {
             [Seen {
-                entity: RUNNER,
+                entity: HIDER,
                 position: east(metres),
             }]
         };
-        let near = HEARING_M - 1.0;
-        // The first look places the player; a later look measures how fast it moved.
-        assert!(mind.state.hears(START, &at(near), 0).is_empty());
-        let step_m = HEARD_SPEED_MPS * HEARING_SAMPLE_MS as f32 / MS_PER_S;
-        assert_eq!(
-            mind.state
-                .hears(START, &at(near - step_m), HEARING_SAMPLE_MS),
-            [RUNNER]
-        );
+        mind.state.hears(hearing, START, &step(2.0), 0);
         assert!(
             mind.state
-                .hears(START, &at(near - step_m), 2 * HEARING_SAMPLE_MS)
+                .hears(hearing, START, &step(4.0), HEARING_SAMPLE_MS)
                 .is_empty(),
-            "it stands"
-        );
-        // A runner past the hearing radius is not placed at all.
-        let mut far = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
-        assert!(
-            far.state
-                .hears(START, &at(HEARING_M + step_m + 1.0), 0)
-                .is_empty()
-        );
-        assert!(
-            far.state
-                .hears(START, &at(HEARING_M + 1.0), HEARING_SAMPLE_MS)
-                .is_empty()
+            "its steps make no noise"
         );
     }
 
