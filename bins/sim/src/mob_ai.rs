@@ -3534,7 +3534,9 @@ impl MindState {
     }
 
     /// Whether the mob at `at` stands where a run to its target ends: within `arrival_m` of the
-    /// distances from it at which the run picks its place.
+    /// distances from it at which the run picks its place, or of where the two bodies meet
+    /// ([`Self::short_of`]). A boss as wide as the ice golem meets the player over 2 m away, farther
+    /// than its run picks its place: it began its run again in every tick.
     fn stands_at_target(
         &self,
         ai: &MobAi,
@@ -3552,7 +3554,10 @@ impl MindState {
             f64::from(at.horizontal_distance(target_at)),
             f64::from(arrival_m),
         );
-        (nearest_m - arrival_m..=farthest_m + arrival_m).contains(&away_m)
+        (nearest_m - arrival_m..=farthest_m + arrival_m).contains(&away_m) || {
+            let met = self.short_of(at, target_at, target_at, yaw_toward(at, target_at));
+            f64::from(met.horizontal_distance(at)) <= arrival_m
+        }
     }
 
     /// A point around `anchor` that `params` pick (a navigation config's
@@ -9813,15 +9818,17 @@ mod tests {
         assert_eq!(shown(against), FIGHT_TASK, "its face to the mob");
     }
 
-    /// A run to a player already in the distances where the run ends is done at once and shows no
-    /// move, as on retail; a run to a player farther off shows.
+    /// A run to a player already in the distances where the run ends, or against the mob's body, is
+    /// done at once and shows no move, as on retail; a run to a player farther off shows.
     #[test]
     fn a_run_to_a_player_it_stands_at_shows_no_move() {
         use super::test_support::{TEST_SIGHT_M, exact_pick};
         const RUN_TASK: &str = "Move_Combat_CAGE_Task";
         const RANGE_M: (f32, f32) = (1.0, 1.5);
         const ARRIVAL_M: f32 = 0.2;
-        let runs = |player_m: f32| {
+        const SLIM_M: f32 = 0.4;
+        const WIDE_M: f32 = 2.0;
+        let runs = |player_m: f32, body_m: f32| {
             let mut build = nw_ai::build::Build::default();
             let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
             let fight = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, run);
@@ -9855,13 +9862,20 @@ mod tests {
                 facing: None,
             }];
             let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.set_body(MobBody {
+                radius_m: body_m,
+                ..DEFAULT_MOB_BODY
+            });
             let mut at = START;
             mind.step(&ai, &mut at, &alone_with(0, &seen, &ground));
             mind.state.motion.is_some()
         };
-        assert!(!runs(RANGE_M.0));
-        assert!(!runs(RANGE_M.1 + ARRIVAL_M / 2.0));
-        assert!(runs(RANGE_M.1 + ARRIVAL_M * 2.0));
+        assert!(!runs(RANGE_M.0, SLIM_M));
+        assert!(!runs(RANGE_M.1 + ARRIVAL_M / 2.0, SLIM_M));
+        assert!(runs(RANGE_M.1 + ARRIVAL_M * 2.0, SLIM_M));
+        let met_m = WIDE_M + PLAYER_RADIUS_M;
+        assert!(!runs(met_m + ARRIVAL_M / 2.0, WIDE_M));
+        assert!(runs(met_m + ARRIVAL_M * 2.0, WIDE_M));
     }
 
     /// A run to a point that the node picks around the target goes where the target goes
