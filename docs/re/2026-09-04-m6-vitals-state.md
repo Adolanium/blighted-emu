@@ -192,7 +192,7 @@ Child index is the append order on slot 0. One size per child. The 4-byte floats
 
 ### Other notes
 
-**Observed.** Aeternum-World (AGPL-3.0) describes a bundle record as an interest id, a member count, and members. That shape is the walk used here. Its packet note does not give this child table. A search of `local-data/first-light-main` found no vitals child layout. The other people's protocol notes in the open-world capture export name scoreboard messages and a housing input. They do not give these widths. No text was copied from them.
+**Observed.** An outside note (AGPL-3.0) describes a bundle record as an interest id, a member count, and members. That shape is the walk used here. Its packet note does not give this child table. A search of an older outside archive found no vitals child layout. The other people's protocol notes in the open-world capture export name scoreboard messages and a housing input. They do not give these widths. No text was copied from them.
 
 ### Round 3 files
 

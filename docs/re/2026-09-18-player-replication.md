@@ -157,8 +157,8 @@ decoded fields of input 1589 against the own ALC slot-0 children, scratch scanne
 `nw-testclient swarm` with `[swarm] block_toggle_ms` set: each bot changes its block that often;
 every bot times the delay from another bot's change to its sight in its own bundles. The summary
 line gives the action-to-visible p50 and p99, and the check `action-to-visible p99 within its
-limit` uses `max_sync_latency_ms` (100 ms: two 33 ms ticks and the loopback network). Run it as
-in the M5 load note (`docs/re/2026-09-04-m5-load-test.md`), for example:
+limit` uses `max_sync_latency_ms` (100 ms: two 33 ms ticks and the loopback network). For
+example:
 
 ```
 NW_SECRET_TESTCLIENT_SWARM_PASSWORD=... target/release/nw-testclient swarm --bots 5000

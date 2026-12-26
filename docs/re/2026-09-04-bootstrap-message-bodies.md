@@ -43,7 +43,7 @@ Classes: `CoatlicueTimingConfigurationConnectedMsg` and `CalendarConnectedMsg`.
 | 40 | 16 | raw | no. The same value is on both classes in one context. | varies |
 | 56 | 16 | raw | yes, and the two classes share it | omitted |
 
-**Corrected.** A first-light layout put a 4-byte id, a 32-byte blob, and a 36-byte trailer in this body. The reader does not use that split.
+**Corrected.** A layout of an older outside archive put a 4-byte id, a 32-byte blob, and a 36-byte trailer in this body. The reader does not use that split.
 
 The omitted values are id-sized or sit in an id-sized block. They are not printed.
 
@@ -68,7 +68,9 @@ The omitted values are id-sized or sit in an id-sized block. They are not printe
 
 **Observed.** From offset 89 the remaining 12,613 bytes are the same on all 43 contexts. The reader then calls `FUN_1415acc30` again, `FUN_1415ba4a0` (`0x1415ba4a0`), and `FUN_14087aab0` again. `FUN_1415ba4a0` reads one `u32` big-endian, one further block, then two `u8` flags that must be `0` or `1`.
 
-**Unknown.** The field tree inside the constant tail. The bytes are omitted because the block is large and can hold ids. A later pass can name each helper call without printing those bytes.
+**Observed.** (added 2026-12-26) The whole body reads exactly as: one identifier or string union, three blocks of 36 bytes (one `u32` big-endian and two raw 16-byte fields each), one `u32` big-endian, one list (a prefix count, limit `0x2000000`, then that many `u32` big-endian), two `u8` flags that must be `0` or `1`, two `u32` big-endian, one identifier or string union. 95 bodies of 108 ledgers read to the last byte with no error. Each body is 12,702 bytes and each list has 3,136 entries. The smallest body that the client accepts is 157 bytes (`crates/nw-messages/src/self_ident.rs`).
+
+**Unknown.** What the fields and the list mean. The values are not printed: they can hold ids.
 
 **Corrected.** A 21-byte minimum wire form does not match this body. The empty 4-byte form is type 1617, not this message.
 
@@ -116,6 +118,8 @@ The omitted values are id-sized or sit in an id-sized block. They are not printe
 
 **Unknown.** The wire field list. The hyphenated class UUID is not in the image, so this pass did not tie an unmarshal function to the class. A fixed offset list cannot be confirmed while the length changes. The bytes are omitted.
 
+**Later finding.** The layout is known now: `crates/nw-messages/src/level_info.rs`. The 17-byte step between the lengths is one phasing entry.
+
 ## 4246 SyncTimeChange
 
 **Observed.** Unmarshal is `FUN_1440713a0` (`0x1440713a0`). The body reader is `FUN_144071dc0` (`0x144071dc0`). It reads two `u64` big-endian values, then nine 4-byte big-endian values, then one `u64` big-endian, then four `f32` big-endian values. The nine 4-byte values are three `f32` values and then six `u32` values. `FUN_1469ad860` (`0x1469ad860`) reads those nine. The body is 76 bytes on all 43 contexts. The first two copies in a context are the same.
@@ -153,7 +157,7 @@ The omitted values are id-sized or sit in an id-sized block. They are not printe
 | 8 | 8 | `u64` big-endian | no | varies |
 | 16 | 4 | `u32` big-endian | yes | 2 |
 
-**Confirmed.** The last field is the constant `2`. The first 16 bytes differ across contexts.
+**Observed.** (corrected 2026-12-26) The last field is the day phase: 0 at night, 2 by day. 10,282 bodies of 607 ledgers hold only these two values (`crates/nw-messages/src/day_phase.rs`). On the 43 login contexts it is 2. The first 16 bytes differ across contexts.
 
 ## 6310 UpdatePhasing
 
@@ -181,7 +185,7 @@ Wire order:
 | 8 | prefix-coded integer | Payload length. |
 | 9 | raw bytes | That many bytes. This note does not decode them. |
 
-**Corrected.** A header that uses LEB128, then three fixed bytes, then a count of indexes, does not match these bodies. Source of that older header shape: Aeternum-World `docs/Network/packet_system.md`. The prefix code above is the code in the binary.
+**Corrected.** A header that uses LEB128, then three fixed bytes, then a count of indexes, does not match these bodies. Source of that older header shape: an outside note on the packet layers. The prefix code above is the code in the binary.
 
 **Unknown.** Names for steps 3 and 4. The reader stores them as plain bytes. The capture was not used to print them, because they can change per bundle.
 
@@ -190,12 +194,12 @@ Wire order:
 | Message | Layout status | Still missing |
 |---|---|---|
 | 446 and 1034 | Complete | none |
-| 1628 | Partial | Field tree of the constant tail after offset 89. |
+| 1628 | Complete layout | The meaning of the fields and of the list. |
 | 164 | Complete | none |
 | 1617 | Complete | none |
 | 3236 | Partial | Fields inside the nested block. |
 | 335 | Complete | none |
-| 1635 | Unknown | Wire reader. The class UUID text is not in the image. |
+| 1635 | Complete, see the later finding | none |
 | 4246 | Complete | none |
 | 4247 | Complete | none |
 | 6310 | Unknown | Wire reader. The class UUID text is not in the image. |
@@ -218,11 +222,11 @@ The two scripts count type 8 bodies a little differently. The reason is that the
 
 - `docs/re/2026-09-02-post-registration-sequence.md`
 - `docs/re/2026-09-02-carrier-captures.md`
-- `local-data/Aeternum-World-main/docs/Network/packet_system.md`
-- `local-data/Aeternum-World-main/Catalog/uuid_to_class.json`
+- an outside note on the packet layers
+- a shared name map (`uuid_to_class.json`)
 - `<game-dir>/typeindex.json`
 - `local-data/packet-catalog/packets/<type>.json` for the types in this note
-- First-light codec files under `local-data/first-light-main/server/javelin/` for claimed sizes and field splits only
-- `local-data/first-light-main/docs/post-v3-sequence.md` and `post-v3-flow.md`
+- Codec files of an older outside archive, for claimed sizes and field splits only
+- the sequence notes of the same archive
 - Ledgers under `local-data/captures/**/ledger.bin`
 - Ghidra program `NewWorld.exe` in `<re-scratch>/ghidra`, read-only

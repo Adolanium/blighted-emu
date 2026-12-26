@@ -75,7 +75,7 @@ server builds the bag's first list is **Unknown** (the loot table is `FTUE_Arche
 
 **Unknown.** The wire perk index: the two Destroyer weapons carry perk `1203`, but no
 enumeration of the `perk_data` datasheets reproduces it (sorted/unsorted sheet orders and row
-positions all miss). Records go out without perks until the rule is known.
+positions all miss). **Later finding:** the bag sends perk `1203` now (`bins/sim/src/world/bag_gather.rs`).
 
 ## 5. Where the C text is
 
@@ -88,4 +88,4 @@ new Ghidra run is not needed.
 The sim sends the bag's `c2/1755` fill and the take group itself
 (`bins/sim/src/world/bag_gather.rs`: `bag_loot`, `bag_emptied`, `interactor_cleared`; driven from
 `Order::ShowIsland` and the `TakeAllItems` arm of `facet_message`). The bodies are
-byte-verified against the capture; the perk slots stay 0 (section 4).
+byte-verified against the capture.

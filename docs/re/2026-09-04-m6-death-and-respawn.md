@@ -101,3 +101,5 @@ Body length is 40 when the count is 22, and 41 when the count is 23. 16 + 1 + 1 
 **Observed.** The same key's `HealthAmount` later rose above 5 after that drop on 5,686 of 5,931 drops. 245 drops had no later sample above 5 before the ledger ended. The gaps run from 0 s to 1,861.265 s. The median is below 1 s (the 1-second histogram's middle sample is in the 0 bucket). 5,177 of 5,686 gaps are under 30 s. 19 of 5,686 are from 300 s through 420 s.
 
 **Inferred.** That clock is not the spawner cooldown. A return in the same second is a dip through 0.5, or a heal, on a key that never left. It is not a new life at 360 s. The spawn-point join does not supply the missing 360 s cluster: it produced one gap, 14.869 s. These captures do not contain a death-to-next-life sample set that matches the 360 s asset. The asset value stands for the one opened spawner. The capture clocks measure a different event.
+
+**Corrected 2026-12-26.** A dead mob comes back by its refresh zone (`sharedassets/ai/default.refreshzoneconfigs`). A mob outside the zones comes back after its spawner's time. See the corrected line of `2026-09-04-m6-spawners.md`.

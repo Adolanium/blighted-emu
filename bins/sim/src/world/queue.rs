@@ -2,9 +2,9 @@
 //! The matchmaking queue of the 3v3 arena, of Outpost Rush and of capture the flag on the
 //! player's sim (arena flow study 2026-11-11, `local-data/findings/2026-11-11-arena-3v3-flow.md`
 //! sections 1 and 2; Outpost Rush study 2026-11-12, `local-data/findings/2026-11-12-outpost-rush.md`;
-//! capture the flag study 2026-11-12, `local-data/notes/2026-11-12-big-systems-plan.md`): the
-//! client's queue calls, the player's participant state (3312) at each step, the queue calls to
-//! the director ([`nw_bus::matchmaking`]) and what the director sends back.
+//! capture the flag study 2026-11-12, `local-data/findings/2026-11-15-wars-and-game-modes.md`
+//! section 10): the client's queue calls, the player's participant state (3312) at each step, the
+//! queue calls to the director ([`nw_bus::matchmaking`]) and what the director sends back.
 //!
 //! Observed (retail `3v3`, `20261010-125035-658`, `3v3_arena_group`, `3v3_arena_group_2`,
 //! `Hive_3v3_group`):
