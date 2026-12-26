@@ -21,7 +21,8 @@ use nw_messages::alc::LookDir;
 use nw_messages::mount::MountClientMsg;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
-    ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice, MOUNT_FACET,
+    BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, FacetHeader,
+    InputDevice, MOUNT_FACET, MemberState,
 };
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
@@ -33,8 +34,8 @@ use super::members::own_state_counter;
 use super::progression::Masteries;
 use super::status_effects::{OwnRecord, PLAIN_POTENCY};
 use super::tests::{
-    CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, settings, table, test_spawn,
-    world_with_combat,
+    CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, own_members, settings, table,
+    test_spawn, world_with_combat,
 };
 use super::{Body, HandoffStart, Player, SimWorld, Vitals, WorldSettings, gear};
 use crate::mobs::VitalsSpawn;
@@ -234,6 +235,8 @@ struct Drive {
     view: LookDir,
     /// The hand-offs that its sim started.
     handoffs: Vec<HandoffStart>,
+    /// The members of its own group in the bundle of each tick.
+    own_groups: Vec<Vec<BundleMember>>,
     /// What the layers started since [`Drive::ends`]: the layer and its fragment.
     started: Vec<(u8, String)>,
     /// The script errors so far, each with what the player did then.
@@ -260,6 +263,7 @@ impl Drive {
             before: ClientControls::new(InputDevice::Keys),
             view: VIEW,
             handoffs: Vec::new(),
+            own_groups: Vec::new(),
             started: Vec::new(),
             errors: Vec::new(),
         }
@@ -337,6 +341,8 @@ impl Drive {
             .tick(self.now_ms, SERVER_AHEAD_MS + self.now_ms)
             .expect("tick");
         self.handoffs.extend(output.handoffs);
+        self.own_groups
+            .push(own_members(&output.messages, &connection(PLAYER)));
         let data = Arc::clone(&self.world.combat.data);
         let slayer = data.player_slayer();
         for layer in self.player().slayer.layers().to_vec() {
@@ -883,6 +889,44 @@ fn a_block_holds_the_tracker_of_a_second_blocked_hit() {
     let played = drive.ends("block");
     assert_no_error(&drive.errors);
     assert!(!played.is_empty());
+}
+
+/// The client applies the members of its own group in their order and counts a cooldown from the
+/// clock of the state (16) it has then: with the state behind the cooldown (45) and the hit counts
+/// (46), it counts more time left than the whole cooldown, and its icon shows no number. In retail
+/// the state brings the clock to the start in 10,010 of 10,013 changes.
+#[test]
+fn an_own_group_goes_in_component_order() {
+    let (weapon, point) = installed()
+        .weapons
+        .iter()
+        .find_map(|(item, _)| Some((item, ability_points(item).into_iter().next()?)))
+        .expect("a weapon with an ability");
+    let mut drive = Drive::new(&[weapon], true);
+    drive.learns(&[point]);
+    drive.tap(ClientKey::Weapon1, REST);
+    drive.own_groups.clear();
+    drive.tap(ClientKey::Ability1, REST);
+    let groups = &drive.own_groups;
+    for group in groups {
+        let components: Vec<u64> = group.iter().map(|member| member.component).collect();
+        assert!(components.is_sorted(), "{components:?}");
+    }
+    let cooldown = groups
+        .iter()
+        .find(|group| {
+            group
+                .iter()
+                .any(|member| member.component == COOLDOWNS_COMPONENT)
+        })
+        .expect("the cooldown");
+    assert!(
+        cooldown
+            .iter()
+            .any(|member| matches!(member.state, MemberState::Alc(_))),
+        "the state goes with it"
+    );
+    assert_no_error(&drive.errors);
 }
 
 /// The push of a hit moves the player its way by most of its metres, once, and a hit with no

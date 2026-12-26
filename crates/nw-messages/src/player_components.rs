@@ -1664,8 +1664,8 @@ fn has_own_reader(class: u64) -> bool {
 
 /// Puts `member` into the own group `members`: in place of the member of its component (an
 /// empty state of the card), else before the last member (the position, which ends an own
-/// group, as [`change_members`] go). A second game mode participant state of the tick merges
-/// into the first
+/// group until it is sent, as [`change_members`] go). A second game mode participant state of
+/// the tick merges into the first
 /// ([`crate::game_mode_participant::GameModeParticipantState::merge`]): a bundle holds one member per
 /// component, and the client must get what both set (live 2026-11-23 03:52:08Z: an Outpost
 /// Rush invite in the tick of its pop took the pop's match id away, and no player could accept).

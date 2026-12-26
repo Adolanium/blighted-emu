@@ -7379,6 +7379,9 @@ impl Neighbourhood<'_> {
                             put_member(&mut group.members, member);
                         }
                     }
+                    // The client applies the members one by one in this order (`FUN_141718de0`): the
+                    // state (16) brings the clock on which the icons count the cooldowns (45) down.
+                    group.members.sort_by_key(|member| member.component);
                     for member in &group.members {
                         if let Err(error) = player.public_states.note(member, first) {
                             tracing::warn!(
@@ -8530,18 +8533,24 @@ pub(crate) mod tests {
         Some(bundle_in(&message.envelopes[0]))
     }
 
-    /// The member states of the own group of the bundle of `who` in `outgoing`; none without a
-    /// bundle.
-    pub(super) fn own_member_states(
-        outgoing: &[Outgoing],
-        who: &ConnectionRef,
-    ) -> Vec<MemberState> {
+    /// The members of the own group of the bundle of `who` in `outgoing`; none without a bundle.
+    pub(super) fn own_members(outgoing: &[Outgoing], who: &ConnectionRef) -> Vec<BundleMember> {
         bundle_of(outgoing, who)
             .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
             .unwrap_or_default()
             .into_iter()
             .filter(SlotUpdate::is_local_player)
             .flat_map(|update| update.members)
+            .collect()
+    }
+
+    /// The states of [`own_members`].
+    pub(super) fn own_member_states(
+        outgoing: &[Outgoing],
+        who: &ConnectionRef,
+    ) -> Vec<MemberState> {
+        own_members(outgoing, who)
+            .into_iter()
             .map(|member| member.state)
             .collect()
     }
