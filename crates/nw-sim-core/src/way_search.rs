@@ -27,6 +27,8 @@ use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
+
 use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
 use crate::movement::{Ground, Position};
 use crate::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
@@ -48,6 +50,8 @@ pub const ON_FLOOR_M: f32 = 0.5;
 /// mob between two of its places was 0.58 m over the beach captures; ours climbed 1.36 m in
 /// 0.21 m onto a solid, live 2026-10-29 18:29:39.797, mob ground height note).
 const MAX_STEP_RISE_M: f32 = 0.6;
+/// The earth this far over the feet is what [`Ground::floor_at`] takes for the floor.
+const EARTH_ON_BODY_M: std::ops::RangeInclusive<f32> = MAX_STEP_RISE_M..=FLOOR_SEARCH_ABOVE_M;
 /// How uneven the floor past an edge may be, m (our engineering limit).
 const EDGE_TOP_M: f32 = 0.05;
 /// A way serves a goal this near the goal it was searched for, m (our engineering limit: about a
@@ -257,6 +261,25 @@ fn in_deep_water(ground: &dyn Ground, feet: Position) -> bool {
         .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
 }
 
+/// Whether the earth cuts through a body at `feet`, as at the walls of a cave.
+fn earth_on_body(ground: &dyn Ground, feet: Position) -> bool {
+    ground
+        .height_at(feet.x, feet.y)
+        .is_some_and(|earth| EARTH_ON_BODY_M.contains(&(earth - feet.z)))
+}
+
+/// The floor for a step at height `z`: [`Ground::floor_at`], but under earth that is too high to
+/// step on the floor of the cave. Live 2026-12-26 06:23:03: 17 mobs of a cave at (12950, 6761)
+/// walked to its wall, took the earth 1.1 m over their feet for the floor and stood there for
+/// good.
+fn step_floor(ground: &dyn Ground, x: f32, y: f32, z: f32) -> Option<f32> {
+    let floor = ground.floor_at(x, y, z)?;
+    if earth_on_body(ground, Position { x, y, z }) && ground.height_at(x, y) == Some(floor) {
+        return ground.floor_at(x, y, z + MAX_STEP_RISE_M - FLOOR_SEARCH_ABOVE_M);
+    }
+    Some(floor)
+}
+
 /// Whether the step from `last` to `stand` is steeper than `max_rise` (rise over run). A step of
 /// one tick is a few centimetres, so it counts over the length of a search's step: a search goes
 /// over an edge of 0.76 m, and the mob that walked its way stood at the edge and started its run
@@ -276,7 +299,7 @@ fn too_steep(ground: &dyn Ground, last: Position, stand: Position, max_rise: f32
         last.x + (stand.x - last.x) * scale,
         last.y + (stand.y - last.y) * scale,
     );
-    let whole = height_over(ground.floor_at(x, y, last.z), last.z) - last.z;
+    let whole = height_over(step_floor(ground, x, y, last.z), last.z) - last.z;
     // past the edge the floor has to be as high or as low as the step itself
     let goes_on = if rise > 0.0 {
         whole + EDGE_TOP_M >= rise && whole <= MAX_STEP_RISE_M
@@ -297,11 +320,10 @@ fn floor_step(
     max_rise: Option<f32>,
 ) -> Option<Position> {
     let on_floor = || {
-        ground
-            .floor_at(last.x, last.y, last.z)
+        step_floor(ground, last.x, last.y, last.z)
             .is_some_and(|floor| (last.z - floor).abs() <= ON_FLOOR_M)
     };
-    let below = ground.floor_at(x, y, last.z);
+    let below = step_floor(ground, x, y, last.z);
     if below.is_some_and(|floor| last.z - floor > MAX_STEP_DOWN_M) && on_floor() {
         return None;
     }
@@ -311,6 +333,9 @@ fn floor_step(
         return None;
     }
     if z - last.z > MAX_STEP_RISE_M {
+        return None;
+    }
+    if earth_on_body(ground, stand) && !earth_on_body(ground, last) {
         return None;
     }
     // A wall at knee height stops the line, as it stops a pushed body (mob ground height
@@ -1151,6 +1176,39 @@ mod tests {
         let (inside, outside) = (at(1.5, 0.0), at(-1.0, 0.0));
         assert_eq!(floor_line(&Pond, inside, outside, None), Some(outside));
         assert_eq!(floor_line(&Pond, outside, inside, None), None);
+    }
+
+    /// A cave with a flat floor whose earth roof comes down to the east.
+    struct Cave;
+
+    impl Cave {
+        /// The roof over the floor at x 0, m; it is 1 m lower for each metre east.
+        const ROOF_M: f32 = 3.0;
+    }
+
+    impl Ground for Cave {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z + Self::ROOF_M - x)
+        }
+
+        fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+            self.height_at(x, y).map(|earth| {
+                if earth <= z + FLOOR_SEARCH_ABOVE_M {
+                    earth.max(GROUND_Z)
+                } else {
+                    GROUND_Z
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn a_body_stops_before_the_wall_of_a_cave_and_comes_back_from_it() {
+        // the roof is 1.1 m over the floor at the wall, as at the cave of the night run
+        let (middle, wall) = (at(1.0, 0.0), at(1.9, 0.0));
+        assert_eq!(floor_line(&Cave, middle, wall, None), None);
+        assert_eq!(floor_line(&Cave, wall, middle, None), Some(middle));
+        assert!(floor_line(&Cave, middle, at(1.6, 0.0), None).is_some());
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.
