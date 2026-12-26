@@ -41,6 +41,7 @@ use nw_sim_core::slayer_script::components::StatMultipliers;
 use super::attack::Vitals;
 use super::gear::{server_ms_of, unix_ns};
 use super::governance::claim_of;
+use super::mob_effects::Stepped;
 use super::passives::EventCause;
 use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
@@ -229,6 +230,17 @@ struct Held {
 }
 
 impl Held {
+    /// When it is over by the clock (server ms). The records end what the script put on; without
+    /// records it ends at the most their clock may lag.
+    fn over_ms(&self) -> Option<u64> {
+        let late_ms = if self.ends_record.is_some() {
+            MAX_INPUT_CLOCK_LAG_MS
+        } else {
+            0
+        };
+        Some(self.ends_ms?.saturating_add(late_ms))
+    }
+
     /// Whether it is over in the input record `counter` of the script that put it on.
     fn is_over_in(&self, counter: u16) -> bool {
         self.ends_record
@@ -1138,6 +1150,17 @@ impl StatusEffects {
         self.dead = dead;
     }
 
+    /// When [`Self::tick`] has something to do next (server ms): a change over time or an end of a
+    /// held effect; `None` when nothing it holds has either.
+    pub(super) fn due_ms(&self, rules: &StatusEffectRules) -> Option<u64> {
+        let changes = self.held.iter().filter_map(|held| {
+            rules.get(held.crc)?.tick_ms?;
+            held.next_tick_ms
+        });
+        let ends = self.held.iter().filter_map(Held::over_ms);
+        changes.chain(ends).min()
+    }
+
     /// The vitals changes due at server time `now_ms` for a holder of `max_health`, the effects
     /// that ended gone; the effects their changes and ends add (`OnTickStatusEffect`,
     /// `OnEndStatusEffect`) are added. A consumable's effects change no vitals here.
@@ -1189,19 +1212,34 @@ impl StatusEffects {
             }
             self.held[index].next_tick_ms = Some(next_ms);
         }
-        // The records end what the script put on; without records it ends at the most their
-        // clock may lag.
         follow_ups.extend(self.take_ended(rules, |held| {
-            let late_ms = if held.ends_record.is_some() {
-                MAX_INPUT_CLOCK_LAG_MS
-            } else {
-                0
-            };
-            held.ends_ms
-                .is_some_and(|ends| ends.saturating_add(late_ms) <= now_ms)
+            held.over_ms().is_some_and(|over| over <= now_ms)
         }));
         self.add_follow_ups(rules, follow_ups, now_ms);
         changes
+    }
+
+    /// One step of a living mob of `max_health` at server time `now_ms`: its vitals changes
+    /// ([`Self::tick`]) and what became of its effects.
+    pub(super) fn step(
+        &mut self,
+        rules: &StatusEffectRules,
+        now_ms: u64,
+        max_health: f64,
+    ) -> (Vec<VitalsTick>, Stepped) {
+        if self.held.is_empty() {
+            return (Vec::new(), Stepped::Gone);
+        }
+        // No ability of a mob runs on an effect that was put on it.
+        self.take_applied();
+        let ticks = self.tick(rules, now_ms, max_health);
+        // no state goes out for a mob, so only this reads its flag
+        let stepped = if std::mem::take(&mut self.changed) {
+            Stepped::Changed
+        } else {
+            Stepped::Same
+        };
+        (ticks, stepped)
     }
 
     /// Whether held effect `crc`, which the holder's script put on, is over in its input record
@@ -2162,17 +2200,12 @@ impl SimWorld {
         })
     }
 
-    /// Gives each mob the status effects this sim holds on it, for its tick: its tree reads
+    /// Gives each mob whose effects changed those this sim holds on it, for its tick: its tree reads
     /// them (`SE_` keys, `StatusEffectDecorator` conditions) and its control holds it
     /// ([`crate::mob_ai::TreeMind::step`]).
     pub(super) fn share_mob_effects(&mut self) {
-        let rules = &self.content.status_effects;
-        let held = self
-            .mob_effects
-            .iter()
-            .map(|(mob, effects)| (*mob, effects.held_view(rules)))
-            .collect();
-        self.mobs.set_held_effects(held);
+        let changed = self.mob_effects.take_changed(&self.content.status_effects);
+        self.mobs.set_held_effects(changed);
     }
 
     /// Puts the status effects the mobs' trees and engine actions put on them (fire resist,
@@ -2393,24 +2426,21 @@ impl SimWorld {
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
+        for mob in self.mobs.take_ended() {
+            self.mob_effects.touch(mob);
+        }
         let mobs = &self.mobs;
-        self.mob_effects.retain(|mob, effects| {
-            let alive = mobs.get(mob).is_some_and(|mob| !mob.health.is_dead());
-            alive && !effects.held.is_empty()
+        let mut due: Vec<(u64, VitalsTick)> = Vec::new();
+        self.mob_effects.step_due(rules, server_ms, |mob, effects| {
+            let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
+                return Stepped::Gone;
+            };
+            let (ticks, stepped) = effects.step(rules, server_ms, alive.health.max().into());
+            due.extend(ticks.into_iter().map(|tick| (mob, tick)));
+            stepped
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
-        let mut due: Vec<(u64, VitalsTick)> = Vec::new();
-        self.mob_effects.step_each(|mob, effects| {
-            // No ability of a mob runs on an effect that was put on it.
-            effects.take_applied();
-            let max_health = mobs.get(mob).map_or(0.0, |mob| f64::from(mob.health.max()));
-            for tick in effects.tick(rules, server_ms, max_health) {
-                due.push((mob, tick));
-            }
-            // no state goes out from here, so only this reads the flag of a mob
-            std::mem::take(&mut effects.changed)
-        });
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
         }

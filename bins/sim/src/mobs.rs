@@ -886,6 +886,8 @@ pub struct Mobs {
     wake_scans: u64,
     /// Mobs that left since the last [`Mobs::take_left`]: removed, or gone with their cell.
     left: Vec<u64>,
+    /// Mobs that died or left since the last [`Mobs::take_ended`].
+    ended: Vec<u64>,
     /// Mobs that respawned since the last [`Mobs::take_respawned`].
     respawned: Vec<u64>,
     /// Mobs that fell asleep since the last [`Mobs::take_slept`].
@@ -1259,6 +1261,7 @@ impl Mobs {
             scanned: HashMap::new(),
             wake_scans: 0,
             left: Vec::new(),
+            ended: Vec::new(),
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
@@ -1400,6 +1403,17 @@ impl Mobs {
     /// number; their ids end with them.
     pub fn take_left(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.left)
+    }
+
+    /// The mobs that died or left since the last call, by entity number: their effects go.
+    pub fn take_ended(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ended)
+    }
+
+    /// Notes that mob `entity` is no longer here.
+    fn leaves(&mut self, entity: u64) {
+        self.left.push(entity);
+        self.ended.push(entity);
     }
 
     /// The mobs made since the last call (first spawns and respawns), by entity number: each
@@ -1667,7 +1681,7 @@ impl Mobs {
         for (index, spawn) in (0_u32..).zip(spawns.iter()) {
             if self.in_area_group(spawn) && self.live.remove(&index).is_some() {
                 self.awake.remove(&index);
-                self.left.push(mob_entity(index));
+                self.leaves(mob_entity(index));
             }
         }
     }
@@ -1758,7 +1772,7 @@ impl Mobs {
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
-        self.left.push(entity);
+        self.leaves(entity);
         true
     }
 
@@ -1807,7 +1821,7 @@ impl Mobs {
         {
             self.live.remove(&index);
             self.awake.remove(&index);
-            self.left.push(entity);
+            self.leaves(entity);
         }
     }
 
@@ -2284,7 +2298,7 @@ impl Mobs {
             self.live.remove(&index);
             self.awake.remove(&index);
             self.invulnerable.remove(&index);
-            self.left.push(mob_entity(index));
+            self.leaves(mob_entity(index));
         }
     }
 
@@ -2321,7 +2335,7 @@ impl Mobs {
                 self.awake.remove(&index);
                 if self.live.remove(&index).is_some() {
                     changes.removed += 1;
-                    self.left.push(mob_entity(index));
+                    self.leaves(mob_entity(index));
                 }
             }
         }
@@ -2395,7 +2409,7 @@ impl Mobs {
                 );
                 self.live.remove(&index);
                 self.awake.remove(&index);
-                self.left.push(mob_entity(index));
+                self.leaves(mob_entity(index));
             } else if !live
                 && holds(index, false)
                 && !self.in_area_group(spawn)
@@ -2630,9 +2644,18 @@ impl Mobs {
             .extend(found.into_iter().map(|trigger| (target, trigger)));
     }
 
-    /// The status effects the sim holds on each mob, for the mobs' next tick.
-    pub fn set_held_effects(&mut self, held: FxHashMap<u64, HeldEffects>) {
-        self.held = held;
+    /// The status effects the sim holds on each mob whose effects changed, for the mobs' next
+    /// tick; `None` for a mob that holds none any more.
+    pub fn set_held_effects(
+        &mut self,
+        changed: impl IntoIterator<Item = (u64, Option<HeldEffects>)>,
+    ) {
+        for (mob, held) in changed {
+            match held {
+                Some(held) => self.held.insert(mob, held),
+                None => self.held.remove(&mob),
+            };
+        }
     }
 
     /// The mobs whose mind waits from the next tick on, in place of the last set: each stands
@@ -3110,6 +3133,7 @@ impl Mobs {
         };
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = self.live.get_mut(&index) {
+            self.ended.push(entity);
             mob.dead_since_ms = Some(now_ms);
             mob.visited_ms = now_ms;
             let at = mob.position;
@@ -3778,10 +3802,10 @@ mod tests {
         let held = |control| {
             FxHashMap::from_iter([(
                 mob_entity(0),
-                HeldEffects {
+                Some(HeldEffects {
                     control,
                     ..HeldEffects::default()
-                },
+                }),
             )])
         };
         let start = at(&mobs, 0);
@@ -3807,7 +3831,7 @@ mod tests {
         steps(&mut mobs);
         assert!(moved(&mobs) < f32::EPSILON, "rooted");
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "it thinks");
-        mobs.set_held_effects(FxHashMap::default());
+        mobs.set_held_effects([(mob_entity(0), None)]);
         steps(&mut mobs);
         assert!(moved(&mobs) > 0.0, "free, it runs");
     }
