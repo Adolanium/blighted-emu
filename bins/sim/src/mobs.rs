@@ -1887,7 +1887,7 @@ impl Mobs {
         let action = self.ai.cage_action(shown.action)?;
         let action_name = self.ai.name(action.action);
         let fragment = mind
-            .stagger_fragment()
+            .changed_fragment()
             .or_else(|| {
                 mind.waypoint_task()
                     .filter(|_| WAYPOINT_TASK_ACTIONS.contains(&action_name))
@@ -3244,13 +3244,14 @@ impl Mobs {
             })
     }
 
-    /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
-    pub fn react(&mut self, entity: u64, now_ms: u64, length_ms: u64) {
+    /// A hit reaction of mob `entity` starts at `now_ms`: `reaction` has its length, ms, and the
+    /// power level of the hit.
+    pub fn react(&mut self, entity: u64, now_ms: u64, reaction: (u64, u32)) {
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
             && let Mind::Tree(mind) = &mut mob.mind
         {
-            mind.react(&ai, mob.position, now_ms, length_ms);
+            mind.react(&ai, mob.position, now_ms, reaction);
         }
     }
 
@@ -5903,6 +5904,74 @@ mod retail_tests {
             *seen = Some(shown.serial);
             out.push(fragment.to_owned());
         }
+    }
+
+    /// Retail: 73 to 89 % of the stuns of players started the mob's fragment `Stun` 0.43 to
+    /// 0.63 s after the hit (reaction, then `r_Stun_Loop`), and no attack came in the stun. Its
+    /// end plays `r_Stun_End`, and the mob fights on.
+    #[test]
+    fn a_stunned_retail_risen_plays_its_stun_and_its_end() {
+        const ID: &str = "Risen";
+        const FIGHT_MS: u64 = 3_000;
+        const STUN_MS: u64 = 3_000;
+        const AFTER_MS: u64 = 8_000;
+        const REACTION_MS: u64 = 1_000;
+        const HIT_POWER: u32 = 2;
+        /// The retail times from the hit to the stun, with a tick on each side.
+        const STUN_START_MS: std::ops::RangeInclusive<u64> = 400..=700;
+        const LOOP: &str = "r_Stun_Loop";
+        const END: &str = "r_Stun_End";
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(RISEN))],
+        );
+        let mob = mob_entity(0);
+        let player = [player_at(SPAWN_X + 2.0)];
+        let mut now = 0;
+        while now < FIGHT_MS {
+            mobs.tick(&player, now, &Flat, 1);
+            now += TICK_MS;
+        }
+        assert_eq!(mobs.target(mob), Some(PLAYER), "it fights");
+        let hit_ms = now;
+        let stun = HeldEffects {
+            control: Control {
+                stunned: true,
+                ..Control::default()
+            },
+            ..HeldEffects::default()
+        };
+        mobs.set_held_effects([(mob, Some(stun))]);
+        mobs.react(mob, now, (REACTION_MS, HIT_POWER));
+        let (mut serial, mut fragments) = (None, Vec::new());
+        let mut loop_ms = None;
+        let start = at(&mobs, 0);
+        while now < hit_ms + STUN_MS {
+            let attacks = mobs.tick(&player, now, &Flat, 1);
+            assert!(attacks.is_empty(), "no attack in the stun at {now} ms");
+            played(&mobs, mob, &mut serial, &mut fragments);
+            if loop_ms.is_none() && fragments.last().is_some_and(|last| last == LOOP) {
+                loop_ms = Some(now - hit_ms);
+            }
+            now += TICK_MS;
+        }
+        assert!(
+            loop_ms.is_some_and(|after| STUN_START_MS.contains(&after)),
+            "{loop_ms:?} {fragments:?}"
+        );
+        assert_eq!(fragments.last().map(String::as_str), Some(LOOP));
+        assert!(at(&mobs, 0).horizontal_distance(start) < f32::EPSILON);
+        mobs.set_held_effects([(mob, None)]);
+        fragments.clear();
+        let mut attacks = 0;
+        while now < hit_ms + STUN_MS + AFTER_MS {
+            attacks += mobs.tick(&player, now, &Flat, 1).len();
+            played(&mobs, mob, &mut serial, &mut fragments);
+            now += TICK_MS;
+        }
+        assert_eq!(fragments.first().map(String::as_str), Some(END));
+        assert!(fragments.len() > 1, "its tree goes on: {fragments:?}");
+        assert!(attacks > 0, "it attacks again");
     }
 
     /// Retail: the invasion siege grunt shares `Invasion_Grunt`'s vitals but shows

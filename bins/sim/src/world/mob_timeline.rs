@@ -427,6 +427,8 @@ pub(super) struct TreePose {
     pub(super) stood_up: bool,
     /// How far its action turns it, radians (`DesiredFacing`); `None`: it is no turn.
     pub(super) turn_rad: Option<f32>,
+    /// It plays its stun, which took the body from the reaction to the hit.
+    pub(super) stunned: bool,
 }
 
 /// One fragment of a creature: its fragment and action numbers and the last byte of its entry.
@@ -1581,7 +1583,7 @@ impl MobTrack {
             )
         {
             self.reeled_ms = Some(now_ms);
-            self.reaction = Some(length_ms);
+            self.reaction = Some((length_ms, hit.power_level));
             self.push = animations.reactions.as_ref().and_then(|reels| {
                 ReactionPush::of(&hit, reels.push_share(&hit), (now_ms, now_ms + length_ms))
             });
@@ -1589,9 +1591,9 @@ impl MobTrack {
         timeline.advance(now_ms, pose, animations)
     }
 
-    /// The length of the hit reaction the mob started in its last frame, when one started (a
-    /// tree mob's tree learns of it).
-    pub(super) const fn take_reaction(&mut self) -> Option<u64> {
+    /// The length of the hit reaction the mob started in its last frame and the power level of its
+    /// hit, when one started (a tree mob's tree learns of it).
+    pub(super) const fn take_reaction(&mut self) -> Option<(u64, u32)> {
         self.reaction.take()
     }
 
@@ -2497,8 +2499,9 @@ mod tests {
             ..light_hit(at(0.0))
         });
         track.advance(down, &fighting, Some(&sailor));
-        let length_ms = track.take_reaction().expect("it falls");
+        let (length_ms, power_level) = track.take_reaction().expect("it falls");
         assert!(length_ms > LATER_MS, "{length_ms}");
+        assert_eq!(power_level, KNOCKDOWN_LEVEL, "its tree learns of the power");
         track.hurt(light_hit(at(0.0)));
         track.advance(down + LATER_MS, &fighting, Some(&sailor));
         assert_eq!(track.take_reaction(), None);
@@ -2653,6 +2656,7 @@ mod tests {
                 facing,
                 stood_up: false,
                 turn_rad: None,
+                stunned: false,
             }),
             ..pose(1.0, true)
         }
@@ -2796,7 +2800,7 @@ mod tests {
             .expect("a reaction");
         assert_eq!(entry.fragment, plain_reaction(&risen));
         assert_eq!(
-            track.take_reaction(),
+            track.take_reaction().map(|(length_ms, _)| length_ms),
             Some(CREATURE_REACTION_MS.0),
             "its tree learns of the light reaction"
         );
@@ -2833,7 +2837,7 @@ mod tests {
             if let Some(entry) = frame.step.as_ref().and_then(scope_entry) {
                 entries.push((after, entry));
             }
-            length_ms = length_ms.or_else(|| track.take_reaction());
+            length_ms = length_ms.or_else(|| track.take_reaction().map(|(length_ms, _)| length_ms));
         }
         (length_ms, entries)
     }

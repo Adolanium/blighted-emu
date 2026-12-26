@@ -1751,6 +1751,11 @@ struct MindState {
     /// The stagger that plays, as its replicated animation shows it, and the fragment its
     /// `ChangeActionFragment` chose by the side of the hit ([`TreeMind::stagger`]).
     staggered: Option<(Shown, NameId)>,
+    /// The node that plays its stun ([`CageAction::is_stun`]).
+    stun_slot: Option<Slot>,
+    /// The end of that stun: the fragment that plays in place of the loop and when the tree goes
+    /// on.
+    stun_end: Option<(NameId, u64)>,
     /// Its guard, for a mob type that can block.
     guard: Option<GuardState>,
     /// Its block is up (after its last step).
@@ -2904,6 +2909,11 @@ impl MindState {
             turn_rad: None,
         });
         self.task_slot = Some(slot);
+        self.stun_slot = ai
+            .cage_action(action)
+            .filter(|cage| cage.is_stun())
+            .map(|_| slot);
+        self.stun_end = None;
     }
 
     /// A CAGE task starts: what it shows, its turn, and the damage windows of the fragment entries
@@ -3591,6 +3601,8 @@ impl TreeMind {
                 engine_runs: Vec::new(),
                 reaction_action: None,
                 staggered: None,
+                stun_slot: None,
+                stun_end: None,
                 guard: None,
                 blocking: false,
                 decision: None,
@@ -3850,7 +3862,7 @@ impl TreeMind {
         }
         self.state.reaction_until_ms =
             Some(now_ms + length_ms.saturating_sub(STAGGER_EXIT_OFFSET_MS));
-        self.reaction(ai, at, now_ms, action, true);
+        self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.state.serial = self.state.serial.wrapping_add(1);
         self.state.staggered = Some((
             Shown {
@@ -3876,7 +3888,7 @@ impl TreeMind {
             .reaction_length_ms(ai, action)
             .unwrap_or(BROKEN_GUARD_MS);
         self.state.reaction_until_ms = Some(now_ms + length_ms);
-        self.reaction(ai, at, now_ms, action, true);
+        self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.state.stop_moving();
         self.state.end_attack();
     }
@@ -3945,12 +3957,17 @@ impl TreeMind {
         };
         let has_target = self.state.target.is_some();
         let holds_test = |test: NameId| has_target && Some(test) == ai.names.has_attack_target;
+        let hit = HitFacts {
+            stunned: held.is_some_and(|held| held.control.stunned),
+            power_level: None,
+        };
         with(&MobCage {
             has_tag: &has_tag,
             has_marker: &has_marker,
             has_effect: &has_effect,
             plays_fragment: &plays_fragment,
             holds_test: &holds_test,
+            hit,
             hit_angle_deg,
         })
     }
@@ -4180,9 +4197,80 @@ impl TreeMind {
             .or(self.state.shown)
     }
 
-    /// The fragment its stagger plays, while one plays ([`Self::stagger`]).
-    pub fn stagger_fragment(&self) -> Option<NameId> {
-        self.state.staggered.map(|(_, fragment)| fragment)
+    /// The fragment that plays in place of its action's own: its stagger's ([`Self::stagger`]) or
+    /// the end of its stun ([`Self::end_stun`]).
+    pub fn changed_fragment(&self) -> Option<NameId> {
+        self.state
+            .staggered
+            .map(|(_, fragment)| fragment)
+            .or(self.state.stun_end.map(|(fragment, _)| fragment))
+    }
+
+    /// Whether its tree plays its stun.
+    pub fn plays_stun(&self) -> bool {
+        self.state
+            .stun_slot
+            .is_some_and(|slot| self.brain.runs(slot))
+    }
+
+    /// The stun of the mob goes to its end at `now_ms` when no effect of `held` stuns it: the
+    /// fragment of its `ChangeActionFragment` plays (`r_Stun_End`), and as it is done, less the
+    /// offset of its completion, the tree goes on.
+    fn end_stun(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
+        let Some(slot) = self.state.stun_slot.filter(|_| self.plays_stun()) else {
+            return;
+        };
+        if let Some((_, done_ms)) = self.state.stun_end {
+            if now_ms >= done_ms {
+                self.state.stun_slot = None;
+                self.brain.report_motion(slot, MotionOutcome::Arrived);
+                self.state.next_tick_ms = 0;
+            }
+            return;
+        }
+        let Some(cage) = self
+            .state
+            .shown
+            .and_then(|shown| ai.data().cage_actions.get(shown.action as usize))
+        else {
+            return;
+        };
+        let (fragment, variants) =
+            self.with_cage(ai, now_ms, held, |mob| cage.starting_fragment(mob));
+        if fragment == cage.fragment {
+            return;
+        }
+        let offset_ms = cage.completion.as_ref().map_or(0, |completion| {
+            // An offset of a fraction of a second.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "an offset of a fraction of a second"
+            )]
+            let offset_ms = (completion.default_offset_s * MS_PER_SECOND_F32).round() as u64;
+            offset_ms
+        });
+        let length_ms = self.entry_length_ms(variants).unwrap_or(0);
+        self.state.serial = self.state.serial.wrapping_add(1);
+        if let Some(shown) = &mut self.state.shown {
+            shown.started_ms = now_ms;
+            shown.serial = self.state.serial;
+        }
+        self.state.stun_end = Some((fragment, now_ms + length_ms.saturating_sub(offset_ms)));
+    }
+
+    /// The hit of the reaction it plays stuns it ([`Brain::stun_reaction`]).
+    fn stun_reaction(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        let joined = {
+            let view = self.state.view(ai, at, now_ms, passive);
+            self.brain.stun_reaction(&ai.runtime, &view, &mut out)
+        };
+        if joined {
+            self.state.next_tick_ms = 0;
+            self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+        }
     }
 
     /// The task of the route point it is at, when the point has one.
@@ -4370,19 +4458,37 @@ impl TreeMind {
     /// `Reaction` action reaches the tree (it cancels the plan and sets the action's tags, for
     /// example the boar's `Alerted`; Observed in `boar_reaction.actionlist`), and
     /// `Full_Body_Reaction` is true while it plays. A swing in progress is lost (retail dropped a
-    /// creature's swing when a hit made it reel; swing note).
-    pub fn react(&mut self, ai: &MobAi, at: Position, now_ms: u64, length_ms: u64) {
+    /// creature's swing when a hit made it reel; swing note). `power_level` is the hit's.
+    pub fn react(
+        &mut self,
+        ai: &MobAi,
+        at: Position,
+        now_ms: u64,
+        (length_ms, power_level): (u64, u32),
+    ) {
         self.state.reaction_until_ms = Some(now_ms + length_ms);
         if let Some(action) = ai.aliased(self.state.archetype, ai.names.reaction) {
-            self.reaction(ai, at, now_ms, action, true);
+            let hit = HitFacts {
+                stunned: false,
+                power_level: i32::try_from(power_level).ok(),
+            };
+            self.reaction(ai, at, now_ms, action, Some(hit));
         }
         self.state.stop_moving();
         self.state.end_attack();
     }
 
     /// The engine's reaction action `action` (the grid's `Reaction`, or a broken guard's)
-    /// starts (`playing`) or ends.
-    fn reaction(&mut self, ai: &MobAi, at: Position, now_ms: u64, action: u32, playing: bool) {
+    /// starts, to a hit with the facts `hit`, or ends (`None`).
+    fn reaction(
+        &mut self,
+        ai: &MobAi,
+        at: Position,
+        now_ms: u64,
+        action: u32,
+        hit: Option<HitFacts>,
+    ) {
+        let playing = hit.is_some();
         self.state.next_tick_ms = 0;
         self.state.reaction_action = playing.then_some(action);
         if Some(action) == ai.named(self.state.archetype, ai.names.stagger) {
@@ -4401,9 +4507,9 @@ impl TreeMind {
         let mut out = Vec::new();
         {
             let view = self.state.view(ai, at, now_ms, passive);
-            if playing {
+            if let Some(hit) = hit {
                 self.brain
-                    .engine_action(&ai.runtime, &view, action, &mut out);
+                    .engine_reaction(&ai.runtime, &view, (action, hit), &mut out);
             } else {
                 self.brain
                     .engine_action_end(&ai.runtime, &view, action, &mut out);
@@ -4463,20 +4569,29 @@ impl TreeMind {
         {
             self.state.reaction_until_ms = None;
             if let Some(action) = self.state.reaction_action {
-                self.reaction(ai, *at, now_ms, action, false);
+                self.reaction(ai, *at, now_ms, action, None);
             }
         }
         self.run_engine_actions(ai, *at, now_ms, around.held);
+        // A stun that the tree dropped leaves the body.
+        if self.state.stun_slot.is_some() && !self.plays_stun() {
+            self.state.stun_slot = None;
+            self.state.stun_end = None;
+        }
         let control = around
             .held
             .map_or_else(Control::default, |held| held.control);
         if !control.may_fight() {
-            // Inferred: a stunned mob (`Stunned`, `AI_Stun_2sec`) stands, its swing is lost as in
-            // a hit reaction, and its tree waits until the stun ends, as a stunned player can
-            // neither move nor attack.
+            // A stunned mob stands and its swing is lost. Observed (retail): 345 mobs went from
+            // 1.79 to 0.23 m/s in a stun, and 73 to 89 % of the player's stuns started the
+            // fragment `Stun` 0.43 to 0.63 s after the hit: the tree plays it in the reaction to
+            // that hit. Inferred: with no reaction (its grit took the hit) the tree waits.
+            self.stun_reaction(ai, *at, now_ms);
             self.state.stop_moving();
             self.state.end_attack();
-            return thought;
+            if self.state.reaction_action.is_none() && !self.plays_stun() {
+                return thought;
+            }
         }
         let had = self.state.target;
         let passive = self.passive(ai);
@@ -4522,7 +4637,7 @@ impl TreeMind {
             Some(targets) => targets.first().map(|target| target.position),
             None => perceived.target.map(|target| target.position),
         };
-        if control.may_dodge() {
+        if control.may_walk() {
             self.state
                 .move_and_turn(ai, &mut self.brain, at, target_at, around, dt_s);
             self.state
@@ -4739,6 +4854,11 @@ impl TreeMind {
                     self.state.start_aim(ai.data(), slot, node);
                     self.state
                         .play(ai, tags, slot, task, action, done_at_ms, turn_rad, now_ms);
+                    if self.state.stun_slot == Some(slot) {
+                        // The stun takes the body from the reaction.
+                        self.state.reaction_until_ms = None;
+                        self.state.reaction_action = None;
+                    }
                     let turn = || self.state.picks.unit();
                     thought
                         .summons
@@ -5420,7 +5540,9 @@ impl World for View<'_> {
             EngineKey::HealthPercent => Value::Float(self.health_share * PERCENT),
             EngineKey::SpawnPos => vec3(state.spawn),
             EngineKey::LastDamagePos => vec3(state.last_damage?),
-            EngineKey::FullBodyReaction => Value::Bool(state.reaction_until_ms.is_some()),
+            EngineKey::FullBodyReaction => {
+                Value::Bool(state.reaction_until_ms.is_some() || state.stun_slot.is_some())
+            }
             EngineKey::Passive => Value::Int(i64::from(self.passive)),
             EngineKey::WaypointPos => vec3(state.route.as_ref()?.waypoint_pos()?),
             EngineKey::WaypointDuration => Value::Float(state.route.as_ref()?.wait_s()),
@@ -8677,7 +8799,7 @@ mod tests {
                         == Some(GritHit::Staggered)
                 })
                 .expect("the hits stagger it");
-            let fragment = mind.stagger_fragment();
+            let fragment = mind.changed_fragment();
             assert_eq!(
                 mind.shown().map(|shown| shown.action),
                 ai.named(0, ai.names.stagger),
@@ -8689,7 +8811,7 @@ mod tests {
             mind.step(&ai, &mut at, &around(end_ms));
             let full_at_end = mind.guard_stamina() == Some(GUARD.stamina_max);
             assert!(empty_before && full_at_end, "its fragment's length ends it");
-            assert_eq!(mind.stagger_fragment(), None, "it shows no more");
+            assert_eq!(mind.changed_fragment(), None, "it shows no more");
             fragment
         };
         let ahead = Position {
@@ -8880,8 +9002,8 @@ mod tests {
         }
     }
 
-    /// A stunned mob neither perceives, moves nor thinks; a root holds it in place while it
-    /// thinks.
+    /// A stunned mob that plays no reaction neither perceives, moves nor thinks; a root holds it
+    /// in place while it thinks.
     #[test]
     fn a_stun_holds_the_tree_and_a_root_holds_the_body() {
         let ai = test_ai(&[]);

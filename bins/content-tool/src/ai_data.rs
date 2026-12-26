@@ -53,6 +53,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
 use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
+use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
     PROJECTILE_COMPONENT_TYPE, asset as level_asset,
@@ -62,7 +63,7 @@ use nw_world::stations::OWNERSHIP;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::creature_animations::{
-    WeaponLook, ammo_item, read_databases, read_entries, slice_character, text_of, weapon_item,
+    ammo_item, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
@@ -208,6 +209,9 @@ const MOTION_MULTIPLIER: &str = "MotionMultiplier";
 /// The facing activity (Observed in `baseai_turninplace.actionlist`).
 const FACING_ACTIVITY: &str = "SetDesiredFacingBlendParam";
 const FACING_MODE: &str = "FacingMode";
+/// The settings of an `IfDamagedByPowerLevel`.
+const COMPARISON_ATTRIBUTE: &str = "Comparison";
+const VALUE_ATTRIBUTE: &str = "Value";
 
 /// Animation files by extension.
 const CAF_EXTENSION: &str = ".caf";
@@ -1459,6 +1463,18 @@ pub(crate) fn base_clip_names<'a>(
         .collect()
 }
 
+/// The comparison and the level of an `<IfDamagedByPowerLevel Comparison Value>`.
+fn damaged_power(test: &EngineTest) -> Option<(ValueCompare, i32)> {
+    if test.name != DAMAGED_POWER_TEST {
+        return None;
+    }
+    let level = test.attribute(VALUE_ATTRIBUTE)?.parse().ok()?;
+    Some((
+        ValueCompare::of(test.attribute(COMPARISON_ATTRIBUTE)),
+        level,
+    ))
+}
+
 fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondition {
     match condition {
         Condition::All(parts) => CageCondition::All(
@@ -1495,9 +1511,13 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
             min_deg: *min_deg,
             max_deg: *max_deg,
         },
-        // A mob's tree reads tags, markers, named status effects and named playing fragments
-        // with no time only: every other test stays a test by its element name, as before the
-        // parser knew them.
+        Condition::Other(test) if test.name == STUNNED_TEST => CageCondition::Stunned,
+        Condition::Other(test) if let Some((compare, level)) = damaged_power(test) => {
+            CageCondition::DamagedByPower { compare, level }
+        }
+        // A mob's tree reads tags, markers, named status effects, named playing fragments with no
+        // time, its stun and the power level of its hit only: every other test stays a test by its
+        // element name, as before the parser knew them.
         other => CageCondition::Other(decoder.intern(other.test_element().unwrap_or_default())),
     }
 }

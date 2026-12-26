@@ -210,8 +210,8 @@ impl SimWorld {
             if card.alc.as_ref().is_some_and(|frame| frame.alert_started) {
                 self.mobs.freeze(card.entity, now_ms + ALERT_STAND_MS);
             }
-            if let Some(length_ms) = reaction {
-                self.mobs.react(card.entity, now_ms, length_ms);
+            if let Some(reaction) = reaction {
+                self.mobs.react(card.entity, now_ms, reaction);
             }
             cards.insert(card.entity, card);
         }
@@ -404,6 +404,7 @@ fn tree_pose(
         facing: mind.turned().then_some(mind.yaw()),
         stood_up: mobs.stood_up(entity),
         turn_rad: mind.shown().and_then(|shown| shown.turn_rad),
+        stunned: mind.plays_stun(),
     })
 }
 

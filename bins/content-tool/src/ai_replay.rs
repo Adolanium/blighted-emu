@@ -456,6 +456,8 @@ pub fn sim_replay(
     use sim::mobs::{Mobs, VitalsSpawn, mob_entity};
 
     const PLAYER: u64 = 1;
+    // the power level of a light hit, as in the tests of the reactions
+    const LIGHT_HIT_LEVEL: u32 = 2;
     const SIM_CONFIG: &str = "config/sim.toml";
     const MS_PER_S: f32 = 1_000.0;
     let (start_ms, end_ms) = span_ms;
@@ -543,7 +545,7 @@ pub fn sim_replay(
             .filter(|(at, _)| (now.saturating_sub(TICK_MS) + 1..=now).contains(at))
         {
             mobs.hurt(entity, PLAYER, seen.position, 1, *at);
-            mobs.react(entity, now, *length_ms);
+            mobs.react(entity, now, (*length_ms, LIGHT_HIT_LEVEL));
         }
         mobs.tick(&[seen], now, &Unmapped, 1);
         let here = mobs.get(entity).expect("mob").position;

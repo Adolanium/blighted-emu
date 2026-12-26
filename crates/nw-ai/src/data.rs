@@ -13,6 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
+use nw_formats::mannequin::ValueCompare;
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -268,6 +269,16 @@ pub enum CageCondition {
         /// `Max`, degrees.
         max_deg: i32,
     },
+    /// `<IsStunned/>`: a status effect stuns the mob.
+    Stunned,
+    /// `<IfDamagedByPowerLevel Comparison Value>`: the power level of the hit it reacts to
+    /// compares with `level` so.
+    DamagedByPower {
+        /// `Comparison`.
+        compare: ValueCompare,
+        /// `Value`.
+        level: i32,
+    },
     /// Any other test, by element name: the mob says whether it holds
     /// ([`MobCage::holds_test`]; the runtime holds no input or ability state).
     Other(NameId),
@@ -286,14 +297,39 @@ impl CageCondition {
         has_tag: &impl Fn(NameId) -> bool,
         has_marker: &impl Fn(NameId) -> bool,
     ) -> bool {
+        self.holds_in(has_tag, has_marker, HitFacts::default())
+    }
+
+    /// [`Self::holds`] in the reaction to a hit with the facts `hit`.
+    pub fn holds_hit(&self, has_tag: &impl Fn(NameId) -> bool, hit: HitFacts) -> bool {
+        self.holds_in(has_tag, &|_| false, hit)
+    }
+
+    fn holds_in(
+        &self,
+        has_tag: &impl Fn(NameId) -> bool,
+        has_marker: &impl Fn(NameId) -> bool,
+        hit: HitFacts,
+    ) -> bool {
         self.holds_with(&MobCage {
             has_tag,
             has_marker,
             has_effect: &|_| false,
             plays_fragment: &|_| false,
             holds_test: &|_| false,
+            hit,
             hit_angle_deg: None,
         })
+    }
+
+    /// Whether a part of it asks if the mob is stunned.
+    pub fn reads_stun(&self) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts.iter().any(Self::reads_stun),
+            Self::Not(part) => part.reads_stun(),
+            Self::Stunned => true,
+            _ => false,
+        }
     }
 
     /// Whether it holds for the mob `mob` tells of.
@@ -313,9 +349,23 @@ impl CageCondition {
                 let (min, max) = (*min_deg as f32, *max_deg as f32);
                 (min - ANGLE_TOLERANCE_DEG..=max + ANGLE_TOLERANCE_DEG).contains(&angle)
             }),
+            Self::Stunned => mob.hit.stunned,
+            Self::DamagedByPower { compare, level } => mob
+                .hit
+                .power_level
+                .is_some_and(|own| compare.holds(own, *level)),
             Self::Other(test) => (mob.holds_test)(*test),
         }
     }
+}
+
+/// What the conditions of a mob's reaction read of its hit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitFacts {
+    /// A status effect stuns the mob.
+    pub stunned: bool,
+    /// The power level of the hit; `None` when no hit is tested.
+    pub power_level: Option<i32>,
 }
 
 /// A marker that a fragment sets, in seconds after the fragment's start.
@@ -369,6 +419,8 @@ pub struct MobCage<'a> {
     /// Whether the test of that element name holds for it (a test with no variant of its own,
     /// such as `IfHasAttackTarget`); false for a test it does not know.
     pub holds_test: &'a dyn Fn(NameId) -> bool,
+    /// Its stun and the hit it reacts to.
+    pub hit: HitFacts,
     /// The side the hit that is tested came from, degrees from its facing (-180 to 180, positive
     /// to its right); `None` when no hit is tested.
     pub hit_angle_deg: Option<f32>,
@@ -803,6 +855,14 @@ impl CageAction {
         self.blocks
             .iter()
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
+    }
+
+    /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
+    /// (`Stun` of `baseai_stun.actionlist`: `r_Stun_Loop`, then `r_Stun_End`).
+    pub fn is_stun(&self) -> bool {
+        self.fragment_cases
+            .iter()
+            .any(|case| case.condition.reads_stun())
     }
 
     /// The fragment it plays as it starts for the mob `mob` tells of, with that fragment's
@@ -1282,18 +1342,33 @@ mod tests {
         const STAGGER_FRAGMENT: NameId = 6;
         const HAS_TARGET_TEST: NameId = 7;
         const UNKNOWN_TEST: NameId = 8;
+        const HEAVY_LEVEL: i32 = 3;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
             has_effect: &|effect| effect == RESET_AI,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
             holds_test: &|test| test == HAS_TARGET_TEST,
+            hit: HitFacts {
+                stunned: true,
+                power_level: Some(HEAVY_LEVEL),
+            },
             hit_angle_deg: None,
         };
         assert!(!CageCondition::Not(Box::new(CageCondition::Marker(DISABLE))).holds_with(&mob));
         // A test by its element name holds when the mob says so (`IfHasAttackTarget`).
         assert!(CageCondition::Other(HAS_TARGET_TEST).holds_with(&mob));
         assert!(!CageCondition::Other(UNKNOWN_TEST).holds_with(&mob));
+        // `StunBreakout` of `baseai_reaction.actionlist`: stunned by a hit over level 2.
+        let over_level = |level| CageCondition::DamagedByPower {
+            compare: ValueCompare::Above,
+            level,
+        };
+        assert!(CageCondition::Stunned.holds_with(&mob));
+        assert!(over_level(HEAVY_LEVEL - 1).holds_with(&mob));
+        assert!(!over_level(HEAVY_LEVEL).holds_with(&mob));
+        assert!(!CageCondition::Stunned.holds(&|_| true));
+        assert!(!over_level(0).holds(&|_| true), "no hit is tested");
         assert!(CageCondition::FragmentPlaying(STAGGER_FRAGMENT).holds_with(&mob));
         assert!(
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
@@ -1370,6 +1445,7 @@ mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
+                hit: HitFacts::default(),
                 hit_angle_deg: angle,
             });
             let length = CageAction::variant_of(variants, &|_| false).map(|v| v.length.clone());

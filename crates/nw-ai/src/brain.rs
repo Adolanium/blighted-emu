@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::data::{
-    AiData, Archetype, CageAction, CageCondition, FacingMode, FragmentLength, NAMED_CLIP,
+    AiData, Archetype, CageAction, CageCondition, FacingMode, FragmentLength, HitFacts, NAMED_CLIP,
     NAMED_CLIP_NAME, NO_FACING_RAD, TagActivity, TagCase, TagEffect, markers_of,
 };
 use crate::keys::{
@@ -509,6 +509,8 @@ pub struct Brain {
     delayed_tags: Vec<DelayedTag>,
     entered_tags: Vec<EnteredTag>,
     motion: Option<(Slot, MotionOutcome)>,
+    /// The reaction that plays (index in [`AiData::cage_actions`]) and the facts of its hit.
+    reacting: Option<(u32, HitFacts)>,
     /// Cooldown times that replace the tree's (seconds): an override of the mob's spawn.
     cooldown_times: Vec<(NameId, f64, f64)>,
 }
@@ -555,6 +557,7 @@ impl Brain {
             delayed_tags: Vec::new(),
             entered_tags: Vec::new(),
             motion: None,
+            reacting: None,
             cooldown_times: Vec::new(),
         })
     }
@@ -562,6 +565,11 @@ impl Brain {
     /// The mob's archetype index.
     pub fn archetype(&self) -> u32 {
         self.archetype
+    }
+
+    /// What the conditions of the reaction that plays read of its hit.
+    fn hit_facts(&self) -> HitFacts {
+        self.reacting.map(|(_, hit)| hit).unwrap_or_default()
     }
 
     /// Whether the mob has Mannequin tag `tag`.
@@ -635,6 +643,75 @@ impl Brain {
         self.engine_tags(runtime, world, action, true, out);
     }
 
+    /// [`Self::engine_action`] of the reaction `action` to a hit with the facts `hit`, which the
+    /// conditions of its tag activities read until it ends.
+    pub fn engine_reaction(
+        &mut self,
+        runtime: &Runtime,
+        world: &impl World,
+        (action, hit): (u32, HitFacts),
+        out: &mut Vec<Command>,
+    ) {
+        self.reacting = Some((action, hit));
+        self.engine_tags(runtime, world, action, true, out);
+    }
+
+    /// The hit of the reaction that plays stuns the mob: the tag activities of the reaction that
+    /// go by the stun start (`Reaction` of `baseai_reaction.actionlist`: `Stunned` at once and
+    /// `BreakoutWindow` after the delay of the hit's power level). With both tags the sub-tree
+    /// `BaseAI/Stun.behaviortree` plays its stun. Whether a reaction plays that the stun joins.
+    pub fn stun_reaction(
+        &mut self,
+        runtime: &Runtime,
+        world: &impl World,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        let data = runtime.data();
+        let Some((action, before)) = self.reacting.filter(|(_, hit)| !hit.stunned) else {
+            return false;
+        };
+        let (Some(arch), Some(cage)) = (
+            data.archetypes.get(self.archetype as usize),
+            data.cage_actions.get(action as usize),
+        ) else {
+            return false;
+        };
+        let stunned = HitFacts {
+            stunned: true,
+            ..before
+        };
+        let tags = self.tags.clone();
+        let has_tag = |tag: NameId| tags.contains(&tag);
+        self.reacting = Some((action, stunned));
+        let mut ctx = Ctx {
+            rt: runtime,
+            arch,
+            world,
+            now: world.now_ms(),
+            brain: self,
+            out,
+        };
+        for (index, activity) in cage.tags.iter().enumerate() {
+            let case_with = |hit: HitFacts| {
+                activity
+                    .condition
+                    .holds_hit(&has_tag, hit)
+                    .then(|| activity.case(|condition| condition.holds_hit(&has_tag, hit)))
+                    .flatten()
+            };
+            let case = case_with(stunned);
+            if case.is_some() && case != case_with(before) {
+                ctx.tag_activity(TagOwner::Engine(action), index, activity, true);
+            }
+        }
+        true
+    }
+
+    /// Whether the leaf of `slot` runs.
+    pub fn runs(&self, slot: Slot) -> bool {
+        self.active.iter().any(|active| active.slot == slot)
+    }
+
     /// The engine action `action` ended: its `SetMannequinTag` exit effects apply.
     pub fn engine_action_end(
         &mut self,
@@ -672,13 +749,7 @@ impl Brain {
         if enter {
             ctx.cancel_all();
         }
-        let tags = ctx.brain.tags.clone();
-        let has_tag = |tag: NameId| tags.contains(&tag);
-        for (index, activity) in cage.tags.iter().enumerate() {
-            if activity.condition.holds(&has_tag) {
-                ctx.tag_activity(TagOwner::Engine(action), index, activity, enter);
-            }
-        }
+        ctx.engine_tags(action, cage, enter);
     }
 
     /// Tag activity `activity` of action `action`, which the engine runs, turns on (`enter`) or
@@ -1014,6 +1085,24 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         }
     }
 
+    /// The tag activities of the engine's action `action` start (`enter`) or end; a reaction that
+    /// ends takes its hit with it.
+    fn engine_tags(&mut self, action: u32, cage: &CageAction, enter: bool) {
+        let tags = self.brain.tags.clone();
+        let has_tag = |tag: NameId| tags.contains(&tag);
+        let hit = self.brain.hit_facts();
+        for (index, activity) in cage.tags.iter().enumerate() {
+            if activity.condition.holds_hit(&has_tag, hit) {
+                self.tag_activity(TagOwner::Engine(action), index, activity, enter);
+            }
+        }
+        if !enter {
+            self.brain
+                .reacting
+                .take_if(|(reaction, _)| *reaction == action);
+        }
+    }
+
     /// Tag activity `index` of the action `owner` plays starts (`enter`) or ends. Observed (the
     /// client's `SetMannequinTag`): the start (`FUN_142b9ff30`) keeps the tag of the case that
     /// holds then and applies its `OnEnter`; the end (`FUN_142b9f380`) applies the `OnExit` of
@@ -1022,8 +1111,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// and its next activity clears `Phase1` only while the mob has `Phase2`).
     fn tag_activity(&mut self, owner: TagOwner, index: usize, activity: &TagActivity, enter: bool) {
         let tags = &self.brain.tags;
+        let hit = match owner {
+            TagOwner::Engine(_) => self.brain.hit_facts(),
+            TagOwner::Leaf(_) => HitFacts::default(),
+        };
         let Some(case) = activity
-            .case(|condition| condition.holds(&|tag| tags.contains(&tag)))
+            .case(|condition| condition.holds_hit(&|tag| tags.contains(&tag), hit))
             .cloned()
         else {
             return;
@@ -1042,6 +1135,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             self.tag_effect(case.tag, case.on_enter, case.delay_s);
         } else if let Some(at) = self.brain.entered_tags.iter().position(known) {
             let tag = self.brain.entered_tags.swap_remove(at).tag;
+            // A tag of a reaction that ends before its delay does not come later.
+            if matches!(owner, TagOwner::Engine(_)) && case.on_exit.sets() == Some(false) {
+                self.brain
+                    .delayed_tags
+                    .retain(|delayed| delayed.tag != tag || delayed.marked_by.is_some());
+            }
             self.tag_effect(tag, case.on_exit, 0.0);
         }
     }
@@ -2047,14 +2146,21 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 if cage.nav_ray_cast.check_at_execution && !self.clearance(&cage.nav_ray_cast) {
                     return LeafStart::Done(Status::Failure);
                 }
-                let tags = self.brain.tags.clone();
-                let has_tag = |tag: NameId| tags.contains(&tag);
                 let Some(task) = self.task(&cage.task) else {
                     return LeafStart::Done(Status::Failure);
                 };
                 let Some((action, cage_action)) = self.cage_action(task) else {
                     return LeafStart::Done(Status::Failure);
                 };
+                // The stun takes the body from the reaction that opened its window.
+                if cage_action.is_stun()
+                    && let Some((reaction, _)) = self.brain.reacting
+                    && let Some(reaction_cage) = data.cage_actions.get(reaction as usize)
+                {
+                    self.engine_tags(reaction, reaction_cage, false);
+                }
+                let tags = self.brain.tags.clone();
+                let has_tag = |tag: NameId| tags.contains(&tag);
                 // A task the tree waits for must end. An entry whose length is Unknown gives
                 // no end, so the mob stood in the task for good (live 2026-11-23, module test
                 // `a_turn_of_a_facing_blend_space_ends_by_the_angle_to_the_target`): it then
