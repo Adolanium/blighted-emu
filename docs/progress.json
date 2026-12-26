@@ -4189,6 +4189,34 @@
             {
               "check": "Mobs no longer play seven attacks that the live game took out of their fights after the server files we read (2026-12-26, tests): the second close and the third far sword swing of the damned swordsmen and the beach sailors, the flurry of the greatsword skeletons, and the mist spell of the swamp dryad shamans. In the replays of the recorded retail fights 9 of 283 kinds of mobs came nearer to retail, 3 went a little farther and 271 stayed the same.",
               "proof": "tests"
+            },
+            {
+              "check": "Mobs think again once a second, and at once when they are hit or get a new target, as in the retail recordings (2026-12-26, built, not played). A move that runs asks its own rule if it may go on. Before, each new plan read the start rule and cut good moves.",
+              "proof": "code"
+            },
+            {
+              "check": "A mob that finds no way to a player gives up (2026-12-26, built, not played). Before, it started its run again up to 13 times a second.",
+              "proof": "code"
+            },
+            {
+              "check": "A mob does not react to a step that the player makes in the last 0.3 s of its attack, as on retail (2026-12-26, built, not played). Before, it knew the new place at once and ran too early.",
+              "proof": "code"
+            },
+            {
+              "check": "Bosses start the moves that belong to a share of their health, and each boss gets its own stage keys (2026-12-26, built, not played). In ten recorded fights the move starts within 0.2 s of retail.",
+              "proof": "code"
+            },
+            {
+              "check": "Creatures whose behaviour is in no game file fight as measured in recorded retail fights: 27 kinds of behaviour, each nearer to retail on fights it was not measured from (2026-12-26, built, not played). 67 more have no proof of a better fight, so they keep the simple one.",
+              "proof": "code"
+            },
+            {
+              "check": "Mobs finish their idle, and wide bosses end a run at the player's body (2026-12-26, built, not played). Before, both could start again in every tick.",
+              "proof": "code"
+            },
+            {
+              "check": "Open: a mob strafes also where it has no room. Retail mobs beside walls often stand idle; the exact retail rule is not known.",
+              "proof": "code"
             }
           ]
         },
