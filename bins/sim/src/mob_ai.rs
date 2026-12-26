@@ -223,9 +223,9 @@ const INNER_TICKET: i64 = 1;
 /// The reaction action of a broken guard (`baseai_reaction.actionlist` and the creature
 /// reaction lists: fragment `BrokenGuard` or `r_BlockBroken`, tags `Alerted` and `BlockBroken`).
 const BROKEN_GUARD_ACTION: &str = "BrokenGuard";
-/// How long a broken guard's reaction lasts when its fragment's length is Unknown (Inferred:
-/// about a hit reaction's length).
-const BROKEN_GUARD_MS: u64 = 1_000;
+/// How long a broken guard's reaction lasts when the table has no length of its fragment. Observed:
+/// 2.76 to 2.83 s for most kinds of mob in the retail ledgers.
+const BROKEN_GUARD_MS: u64 = 2_800;
 /// The stagger of a mob whose grit took its last stamina (`baseai_stagger.actionlist` and the
 /// other `*_stagger` lists: fragment `r_Stagger`, started by the server).
 const STAGGER_ACTION: &str = "Reaction_Staggered";
