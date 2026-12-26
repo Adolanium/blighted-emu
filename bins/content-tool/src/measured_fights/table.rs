@@ -199,31 +199,6 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
         run_m: (6.5, 4.1),
         strafe_m: Some((1.2, 5.4)),
     },
-    // 57 attacks in 5 retail fights
-    MeasuredFight {
-        tree: "sharedassets/ai/behaviortrees/isle_of_night/ion_lost_monarch_basebehavior.behaviortree",
-        tag: None,
-        attacks: &[
-            attack(&["Loth_Attack_SwipeR_CAGE_Task"], 0.38, 1.2, 3.0),
-            attack(&["Loth_Attack_SwipeL_CAGE_Task"], 0.27, 1.0, 4.8),
-            attack(&["Attack_TripleSwipe_CAGE_Task"], 0.18, 0.1, 4.5),
-            attack(&["Attack_SpinLRushUppercut_CAGE_Task"], 0.13, 0.8, 4.7),
-            attack(
-                &[
-                    "Attack_Upperslash_Charge_Intro_CAGE_Task",
-                    "Attack_Upperslash_Charge_Loop_CAGE_Task",
-                    "Attack_Upperslash_Charge_End_CAGE_Task",
-                ],
-                0.17,
-                7.1,
-                11.1,
-            ),
-        ],
-        chained: 0.00,
-        pause_s: (0.03, 0.04),
-        run_m: (4.7, 1.8),
-        strafe_m: None,
-    },
     // 137 attacks in 22 retail fights
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/isle_of_night/ld/feralghoul_raid_base.behaviortree",
