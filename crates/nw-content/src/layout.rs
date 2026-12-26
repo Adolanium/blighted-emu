@@ -117,8 +117,26 @@ const fn joined<const COUNT: usize, const GROUPS: usize>(
     }
     levels
 }
-/// The levels whose water file `water` builds.
-pub const WATER_LEVELS: [&str; 2] = [TUTORIAL_LEVEL, OPEN_WORLD_LEVEL];
+/// The 17 levels with water leaves in their region water trees in build 25810808.
+pub const WATER_LEVELS: [&str; 17] = [
+    TUTORIAL_LEVEL,
+    OPEN_WORLD_LEVEL,
+    "nw_dungeon_cutlasskeys_00",
+    "nw_dungeon_edengrove_00",
+    "nw_dungeon_firstlight_01",
+    "nw_dungeon_greatcleave_00",
+    "nw_dungeon_reekwater_00",
+    "nw_dungeon_restlessshores_01",
+    "nw_dungeon_shattermtn_00",
+    "nw_dungeon_windsward_00",
+    "nw_ori_eg_questmotherwell",
+    "nw_raid_cutlasskeys_00",
+    "nw_raid_monarchbluff_00",
+    "nw_ctf_003_long",
+    "nw_opr_004_trench",
+    "nw_battleroyale_01",
+    "nw_battleroyale_02",
+];
 /// The levels whose road file `roads` builds: the open world, whose tract maps hold the roads.
 pub const ROADS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose doors file `level-doors` builds: the open world. The capitals of the other

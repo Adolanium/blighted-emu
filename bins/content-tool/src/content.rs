@@ -754,6 +754,28 @@ mod tests {
     }
 
     #[test]
+    fn a_build_adds_the_missing_water_maps_once() {
+        use nw_content::layout::{WATER, WATER_LEVELS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout_with_a_level(dir.path());
+        let options = options(dir.path());
+        // Existing installs have just the tutorial and open world maps.
+        let maps = [TUTORIAL_LEVEL, OPEN_WORLD_LEVEL].map(|level| FileRef::level(WATER, level));
+        for map in &maps {
+            write_atomic(&layout.path(map), b"water").unwrap();
+        }
+        record(&layout, &maps, MADE_BY).unwrap();
+        let (ran, _) = build(&layout, &options).unwrap();
+        assert!(ran.contains(&"water"));
+        for level in WATER_LEVELS {
+            assert!(layout.level_file(WATER, level).is_file(), "{level}");
+        }
+        let (ran, _) = build(&layout, &options).unwrap();
+        assert!(ran.is_empty(), "{ran:?}");
+    }
+
+    #[test]
     fn a_newer_input_makes_its_step_old() {
         let dir = tempfile::tempdir().unwrap();
         let layout = layout_with_a_level(dir.path());

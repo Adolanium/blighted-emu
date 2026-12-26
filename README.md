@@ -198,7 +198,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `game-data/bundle.bin` | merged | `content-tool design` (`just design`) | No sim starts |
 | `game-data/design.json` | merged | `content-tool design` (`just design`) | No scripts or events |
 | `levels/<level>/world.bin` | merged | `content-tool design` (`just design`) | No sim of the level starts |
-| `levels/<level>/water.bin` | install | `content-tool water [levels]` (default `ftue_v2` and `newworld_vitaeeterna`) | The sea level is the only water |
+| `levels/<level>/water.bin` | install | `content-tool water [levels]` and `content build` cover [17 levels](crates/nw-content/src/layout.rs) by default. Use `content-tool water ftue_v2` for just the tutorial | The sea level is the only water |
 | `levels/<level>/collision.bin` | install | `content-tool collision [levels]` (`just collision`; default `ftue_v2`, `newworld_vitaeeterna`, the 12 `nw_dungeon_*` levels and the 13 `nw_ori_*`, `nw_trial_*` and `nw_raid_*` levels; reads the level's world and water files, and the town and encounter object files for the slices that the sim places itself). The catacombs file (`nw_catacomb_00`) comes from `content-tool catacomb-tiles` | No sim of the level starts |
 | `levels/<level>/roads.bin` | install | `content-tool roads [levels]` (default `newworld_vitaeeterna`) | No road sprint boost |
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
