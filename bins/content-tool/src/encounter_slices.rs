@@ -51,6 +51,7 @@ use nw_world::seasonal_spawns::{ROW_LEVEL, SeasonalSpawns};
 use nw_world::slice_components::{ReplicatedComponent, replicated_components, slice_parts};
 use nw_world::stations::INTERACT_NAME;
 
+use crate::ai_data::nw_tags;
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;

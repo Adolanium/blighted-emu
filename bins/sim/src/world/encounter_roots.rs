@@ -1683,6 +1683,28 @@ impl EncounterObjects {
             })
     }
 
+    /// The asset of slice `slice` and its networked tags, which the trees of the mobs read.
+    pub(super) fn tree_look(&self, slice: &str) -> Option<([u8; 16], &[String])> {
+        self.kinds
+            .get(slice)
+            .map(|kind| (kind.asset, &kind.nw_tags[..]))
+    }
+
+    /// Where standing start object `number` is, with the vitals id and level of its card.
+    pub(super) fn vitals_source(&self, number: u64) -> Option<(Position, u32, u32)> {
+        let object = self.objects.get(&number)?;
+        object.members.iter().find_map(|member| {
+            let MemberState::Vitals(VitalsState {
+                slot_0: Some(first),
+                ..
+            }) = &member.state
+            else {
+                return None;
+            };
+            Some((object.position, first.vitals_id?, first.vitals_level?))
+        })
+    }
+
     /// Whether slice `slice` is an object that runs an encounter of its own: its card has a
     /// manager.
     pub(super) fn is_encounter(&self, slice: &str) -> bool {

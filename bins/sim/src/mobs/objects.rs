@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The objects of the encounters that take part in the trees of the mobs: one with a tree of its
+//! own thinks with it, and one with networked tags is a place that a tree finds by its tag.
+//!
+//! Observed: the core of Yonas and the cannons of the dynasty shipyard have a tree in their
+//! slice, no animation graph and no health that a hit takes down; Yonas's tree sets `Phase_3` on
+//! the thing tagged `YonasCore`, and the core's tree shoots at three things tagged
+//! `MagicLocation`. So these stay objects: no hit, no kill and no corpse comes from them.
+
+use nw_ai::data::SliceTriggerRef;
+use nw_ai::value::NameId;
+use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_sim_core::{Ground, Position, Seen, SpatialGrid};
+
+use super::Mobs;
+use crate::mob_ai::{MobAi, NearMob, RemoteFact, Surroundings, Thought, TreeMind};
+
+/// An object that a [`Mobs`] takes in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedObject {
+    /// Its entity number.
+    pub entity: u64,
+    /// The asset of its slice.
+    pub asset: [u8; ASSET_ID_LEN],
+    /// Where it stands.
+    pub at: Position,
+    /// Its facing, radians.
+    pub yaw_rad: f32,
+    /// The networked tags of its slice.
+    pub tags: Vec<String>,
+    /// The mob whose slice spawned it.
+    pub owner: Option<u64>,
+}
+
+/// An object as the trees see it.
+#[derive(Debug, Clone)]
+pub(super) struct ObjectMind {
+    at: Position,
+    yaw_rad: f32,
+    tags: Vec<NameId>,
+    owner: Option<u64>,
+    /// `None`: a tagged place.
+    pub(super) mind: Option<TreeMind>,
+}
+
+/// What a tree did to others and to its own slice in one step.
+#[derive(Debug, Default)]
+pub(super) struct Sent {
+    pub(super) triggers: Vec<SliceTriggerRef>,
+    pub(super) remote_triggers: Vec<(u64, NameId)>,
+    pub(super) remote_facts: Vec<RemoteFact>,
+    pub(super) orders: Vec<(u64, u32)>,
+    pub(super) launches: Vec<Position>,
+}
+
+impl Sent {
+    /// What `thought` sends.
+    pub(super) fn of(thought: &mut Thought) -> Self {
+        Self {
+            triggers: std::mem::take(&mut thought.triggers),
+            remote_triggers: std::mem::take(&mut thought.remote_triggers),
+            remote_facts: std::mem::take(&mut thought.remote_facts),
+            orders: std::mem::take(&mut thought.orders),
+            launches: std::mem::take(&mut thought.launches),
+        }
+    }
+}
+
+impl ObjectMind {
+    /// One step of its tree at `now_ms`, among the mobs `near` and the players `seen`. It stands
+    /// where it is: its card has one place.
+    fn step(
+        &mut self,
+        ai: &MobAi,
+        entity: u64,
+        (seen, near): (&[Seen], &[NearMob]),
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) -> Option<Sent> {
+        let mind = self.mind.as_mut().filter(|mind| mind.due(now_ms))?;
+        let around = Surroundings {
+            now_ms,
+            seen,
+            ground,
+            health_share: 1.0,
+            entity,
+            mobs: near,
+            held: None,
+            paths: None,
+        };
+        let mut at = self.at;
+        Some(Sent::of(&mut mind.step(ai, &mut at, &around)))
+    }
+}
+
+impl Mobs {
+    /// The trees of the mobs take `object` in; one with no tree, no tag and no owner is nothing
+    /// to them.
+    pub fn add_object(&mut self, object: &PlacedObject) {
+        let mind = self.ai.archetype_of(&object.asset).and_then(|archetype| {
+            TreeMind::new(
+                &self.ai,
+                archetype,
+                object.at,
+                object.yaw_rad,
+                object.entity,
+                None,
+            )
+        });
+        let tags: Vec<NameId> = object
+            .tags
+            .iter()
+            .filter_map(|tag| self.ai.data().name_id(tag))
+            .collect();
+        if mind.is_none() && tags.is_empty() && object.owner.is_none() {
+            return;
+        }
+        self.objects.insert(
+            object.entity,
+            ObjectMind {
+                at: object.at,
+                yaw_rad: object.yaw_rad,
+                tags,
+                owner: object.owner,
+                mind,
+            },
+        );
+    }
+
+    /// Forgets the objects that no longer stand.
+    pub fn keep_objects(&mut self, stands: impl Fn(u64) -> bool) {
+        self.objects.retain(|entity, _| stands(*entity));
+    }
+
+    /// The objects that the slice of mob `owner` spawned.
+    pub fn objects_of(&self, owner: u64) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter(|(_, object)| object.owner == Some(owner))
+            .map(|(entity, _)| *entity)
+            .collect()
+    }
+
+    /// Where the launcher `entity` stands, its facing and its size.
+    pub fn launcher_stance(&self, entity: u64) -> Option<(Position, f32, f32)> {
+        if let Some(object) = self.objects.get(&entity) {
+            return Some((object.at, object.yaw_rad, object.mind.as_ref()?.scale()));
+        }
+        let mind = self.tree(entity)?;
+        Some((self.places(entity)?.0, mind.yaw(), mind.scale()))
+    }
+
+    /// The launchers that the slice of mob `entity` sets up: the slice of each, its place and
+    /// its facing, radians.
+    pub fn own_launchers(&self, entity: u64) -> Vec<(String, Position, f32)> {
+        let Some(mind) = self.tree(entity) else {
+            return Vec::new();
+        };
+        let Some(arch) = self
+            .ai
+            .arch(mind.archetype())
+            .filter(|arch| !arch.own_launchers.is_empty())
+        else {
+            return Vec::new();
+        };
+        let Some((_, at)) = self.places(entity) else {
+            return Vec::new();
+        };
+        let yaw = mind.yaw();
+        let (sin, cos) = yaw.sin_cos();
+        arch.own_launchers
+            .iter()
+            .map(|own| {
+                let [x, y, z] = own.at;
+                let place = Position {
+                    x: at.x + x * cos - y * sin,
+                    y: at.y + x * sin + y * cos,
+                    z: at.z + z,
+                };
+                (self.ai.name(own.slice).to_owned(), place, yaw + own.yaw_rad)
+            })
+            .collect()
+    }
+
+    /// The objects as the trees of the others see them.
+    pub(super) fn near_objects(&self) -> impl Iterator<Item = NearMob> + '_ {
+        self.objects
+            .iter()
+            .filter(|(_, object)| !object.tags.is_empty())
+            .map(|(entity, object)| NearMob {
+                entity: *entity,
+                position: object.at,
+                tags: object.tags.clone(),
+                is_object: true,
+                in_combat: false,
+                health_share: 1.0,
+            })
+    }
+
+    /// The trees of the objects with a player within `wake_m` run at `now_ms`.
+    pub(super) fn step_objects(
+        &mut self,
+        players: &SpatialGrid<u64>,
+        near: &[NearMob],
+        ground: &(dyn Ground + Sync),
+        (wake_m, now_ms): (f32, u64),
+    ) {
+        let mut done = Vec::new();
+        for (entity, object) in &mut self.objects {
+            let seen: Vec<Seen> = players
+                .near(object.at)
+                .filter(|(_, position)| position.horizontal_distance(object.at) <= wake_m)
+                .map(|(entity, position)| Seen { entity, position })
+                .collect();
+            if seen.is_empty() {
+                continue;
+            }
+            if let Some(sent) = object.step(&self.ai, *entity, (&seen, near), ground, now_ms) {
+                done.push((*entity, sent));
+            }
+        }
+        for (entity, sent) in done {
+            self.reach_others(entity, sent);
+        }
+    }
+
+    /// What the tree of `from` sent goes to whom it is for.
+    pub(super) fn reach_others(&mut self, from: u64, sent: Sent) {
+        self.triggers
+            .extend(sent.triggers.into_iter().map(|trigger| (from, trigger)));
+        for (target, trigger) in sent.remote_triggers {
+            self.trigger_remote(target, trigger);
+        }
+        for fact in sent.remote_facts {
+            if let Some(mind) = self.mind_mut(fact.mob) {
+                mind.set_remote_fact(&fact);
+            }
+        }
+        for (target, order) in sent.orders {
+            if let Some(mind) = self.mind_mut(target) {
+                mind.assign_order(order);
+            }
+        }
+        self.launch_orders
+            .extend(sent.launches.into_iter().map(|at| (from, at)));
+    }
+
+    /// The creatures and the objects that mob `owner` spawned get the order `order`, which a
+    /// clip of its move calls.
+    ///
+    /// Observed: `FireOrder` stands 1.03 s into Isabella's `Attack_Call_Volley`, its CRC32 is the
+    /// order that the tree of her cannons waits for, and retail (recording 857) showed their
+    /// shots 1.08 s after the start of her move.
+    pub(super) fn call(&mut self, owner: u64, order: u32) {
+        let summoned = self
+            .summoned
+            .iter()
+            .filter(|(_, summoned)| summoned.owner == owner)
+            .map(|(index, _)| super::mob_entity(*index));
+        let called: Vec<u64> = summoned.chain(self.objects_of(owner)).collect();
+        for entity in called {
+            if let Some(mind) = self.mind_mut(entity) {
+                mind.assign_order(order);
+            }
+        }
+    }
+
+    /// The tree of living mob or object `entity`.
+    pub(super) fn mind_mut(&mut self, entity: u64) -> Option<&mut TreeMind> {
+        if self.objects.contains_key(&entity) {
+            return self.objects.get_mut(&entity)?.mind.as_mut();
+        }
+        self.tree_mut(entity)
+    }
+
+    /// The tree of mob or object `entity`.
+    pub(super) fn mind(&self, entity: u64) -> Option<&TreeMind> {
+        match self.objects.get(&entity) {
+            Some(object) => object.mind.as_ref(),
+            None => self.tree(entity),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nw_ai::build::Build;
+    use nw_ai::data::{AiData, Creature, OwnLauncher};
+    use nw_ai::keys::EngineKey;
+    use nw_ai::node::{Gates, NodeKind, ProjectileParams};
+    use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
+    use nw_formats::objectstream::lowercase_crc32;
+
+    use super::super::mob_entity;
+    use super::super::tests::{Flat, ROW_Y, SPAWN_X, TICK_MS, every, player_at, spawn_at};
+    use super::*;
+    use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
+    use crate::combat::tests::test_combat;
+    use crate::mob_ai::test_support::test_launcher;
+    use crate::mob_ai::{AiRates, LookAssets};
+
+    const CANNON: [u8; ASSET_ID_LEN] = [5; ASSET_ID_LEN];
+    const ENTITY: u64 = 1 << 44;
+    /// The order of Isabella's cannons (their tree's literal).
+    const FIRE_ORDER: u32 = 370_240_638;
+    const TARGET: Position = Position {
+        x: 1.0,
+        y: 2.0,
+        z: 3.0,
+    };
+    const PLACE: Position = Position {
+        x: SPAWN_X + 5.0,
+        y: ROW_Y,
+        z: 0.0,
+    };
+
+    /// A thing that shoots at [`TARGET`] once for each [`FIRE_ORDER`], as the cannons' tree.
+    fn cannon_data() -> AiData {
+        let mut build = Build::default();
+        let target = build.target();
+        let shoot = build.node(NodeKind::SpawnProjectile(Box::new(ProjectileParams {
+            target,
+            target_pos: Param::literal(Value::Vec3([TARGET.x, TARGET.y, TARGET.z])),
+            use_all_available_targets: false,
+            min_targets_per_shot: Param::UNSET,
+            max_targets_per_shot: Param::UNSET,
+            min_seconds_between_shots: Param::UNSET,
+            max_seconds_between_shots: Param::UNSET,
+        })));
+        let complete = build.node(NodeKind::CompleteOrder);
+        let fire = build.sequence(&[shoot, complete]);
+        let ordered = Condition {
+            left: Param::of_key(build.key(EngineKey::AiOrder.name())),
+            op: CompareOp::Equal,
+            right: Param::literal(Value::Int(i64::from(FIRE_ORDER))),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        };
+        let gate = build.node(NodeKind::BlackboardCondition {
+            child: Some(fire),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![ordered],
+                },
+                ..Gates::default()
+            }),
+        });
+        let idle = build.idle("Idle");
+        let root = build.selector(&[gate, idle]);
+        let mut data = build.finish(root);
+        data.archetypes[0].launcher = Some(test_launcher());
+        data.creatures.push(Creature {
+            asset: CANNON,
+            archetype: 0,
+        });
+        data
+    }
+
+    fn mobs_with(data: AiData, looks: LookAssets, yaw_rad: f32) -> Mobs {
+        let boss = nw_world::records::VitalsSpawn {
+            yaw_rad,
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        };
+        let mut mobs = Mobs::new(vec![boss].into(), &test_combat());
+        mobs.ai = Arc::new(MobAi::new(data, AiRates::default(), looks));
+        mobs.set_cells(every);
+        mobs
+    }
+
+    fn cannon(owner: Option<u64>) -> PlacedObject {
+        PlacedObject {
+            entity: ENTITY,
+            asset: CANNON,
+            at: PLACE,
+            yaw_rad: 0.0,
+            tags: Vec::new(),
+            owner,
+        }
+    }
+
+    /// The shots of the ticks from `from_ms` for a second.
+    fn shots(mobs: &mut Mobs, from_ms: u64) -> Vec<(u64, Position)> {
+        const RUN_MS: u64 = 1_000;
+        for after_ms in (0..RUN_MS).step_by(usize::try_from(TICK_MS).expect("a tick")) {
+            mobs.tick(&[player_at(SPAWN_X)], from_ms + after_ms, &Flat, 1);
+        }
+        mobs.take_launch_orders()
+    }
+
+    #[test]
+    fn a_cannon_fires_once_when_its_owner_calls() {
+        let mut mobs = mobs_with(cannon_data(), LookAssets::new(), 0.0);
+        mobs.add_object(&cannon(Some(mob_entity(0))));
+        assert_eq!(shots(&mut mobs, 0), [], "it waits for its order");
+        mobs.call(mob_entity(1), FIRE_ORDER);
+        assert_eq!(shots(&mut mobs, 1_000), [], "the call of another");
+        mobs.call(mob_entity(0), FIRE_ORDER);
+        assert_eq!(shots(&mut mobs, 2_000), [(ENTITY, TARGET)]);
+        assert_eq!(mobs.launcher_stance(ENTITY).map(|(at, ..)| at), Some(PLACE));
+        mobs.keep_objects(|_| false);
+        mobs.call(mob_entity(0), FIRE_ORDER);
+        assert_eq!(shots(&mut mobs, 3_000), [], "it is gone");
+        assert!(mobs.objects_of(mob_entity(0)).is_empty());
+    }
+
+    #[test]
+    fn a_tagged_object_is_a_place_for_the_trees() {
+        const TAG: &str = "MagicLocation";
+        let mut data = cannon_data();
+        let tag = data.intern(TAG);
+        let mut mobs = mobs_with(data, LookAssets::new(), 0.0);
+        let mark = PlacedObject {
+            asset: [0; ASSET_ID_LEN],
+            tags: vec![TAG.to_owned(), "no tree names it".to_owned()],
+            ..cannon(None)
+        };
+        mobs.add_object(&mark);
+        let near: Vec<NearMob> = mobs.near_objects().collect();
+        assert_eq!(near.len(), 1);
+        assert_eq!((near[0].entity, near[0].position), (ENTITY, PLACE));
+        assert_eq!(near[0].tags, [tag]);
+        assert!(near[0].is_object);
+        mobs.add_object(&PlacedObject {
+            entity: ENTITY + 1,
+            tags: Vec::new(),
+            ..mark
+        });
+        assert_eq!(mobs.objects.len(), 1, "a thing that no tree reads");
+    }
+
+    #[test]
+    fn a_boss_sets_its_launchers_up_around_it() {
+        const SLICE: &str = "slices/cannon.dynamicslice";
+        const AHEAD_M: f32 = 10.0;
+        let mut data = cannon_data();
+        let slice = data.intern(SLICE);
+        data.archetypes[0].own_launchers = vec![OwnLauncher {
+            slice,
+            at: [0.0, AHEAD_M, 1.0],
+            yaw_rad: 0.5,
+        }];
+        let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
+        let west = std::f32::consts::FRAC_PI_2;
+        let mobs = mobs_with(data, looks, west);
+        let own = mobs.own_launchers(mob_entity(0));
+        let [(slice, at, yaw)] = &own[..] else {
+            panic!("one launcher: {own:?}");
+        };
+        let (_, home) = mobs.places(mob_entity(0)).expect("the boss");
+        assert_eq!(slice, SLICE);
+        assert!((at.x - (home.x - AHEAD_M)).abs() < 1e-3, "{at:?}");
+        assert!((at.y - home.y).abs() < 1e-3 && (at.z - home.z - 1.0).abs() < 1e-3);
+        assert!((yaw - west - 0.5).abs() < 1e-5);
+    }
+}

@@ -3989,7 +3989,7 @@ impl ScriptHost for SimHost<'_> {
         {
             self.world.encounter_objects.add_object_look(slice, look);
         }
-        self.world.encounter_objects.spawn(slice, at, yaw_deg)
+        self.world.spawn_tree_object(slice, at, yaw_deg, None)
     }
 
     fn is_defended_object(&self, slice: &str) -> bool {

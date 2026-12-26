@@ -170,6 +170,7 @@ mod mount;
 mod music;
 mod mutations;
 mod notifications;
+mod object_minds;
 mod outpost_rush;
 mod outpost_rush_boss;
 mod outpost_rush_doors;
@@ -3237,8 +3238,10 @@ impl SimWorld {
                 child: trigger.child,
                 component: trigger.component,
             };
-            let message =
-                ServerMessage::SyncExecuteEntities(SyncExecuteEntitiesMsg::of(address, mob));
+            let message = ServerMessage::SyncExecuteEntities(SyncExecuteEntitiesMsg::of_facet(
+                address,
+                self.facet_of(mob),
+            ));
             for (connection, shown) in &viewers {
                 if shown.contains(&mob) {
                     self.send_reliable(connection.clone(), &message);

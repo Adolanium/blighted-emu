@@ -62,11 +62,14 @@ use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
+pub use objects::PlacedObject;
+use objects::{ObjectMind, Sent};
 
 mod comeback;
 mod companions;
 mod handover;
 mod live;
+mod objects;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
@@ -921,6 +924,8 @@ pub struct Mobs {
     structures: FxHashMap<u32, StructureSpawn>,
     /// The groups that go and come back with a creature ([`Mobs::set_creature_groups`]).
     creature_groups: companions::CreatureGroups,
+    /// The objects that take part in the trees ([`Mobs::add_object`]), by entity number.
+    objects: BTreeMap<u64, ObjectMind>,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -1094,14 +1099,10 @@ struct Step {
     encounter_events: Vec<NameId>,
     /// The mobs its tree spawned.
     summons: Vec<Summon>,
-    /// The slice triggers it ran.
-    triggers: Vec<SliceTriggerRef>,
-    /// The triggers it ran on other mobs: (mob, trigger name).
-    remote_triggers: Vec<(u64, NameId)>,
-    /// The facts it set on other mobs.
-    remote_facts: Vec<RemoteFact>,
-    /// The orders it gave other mobs: (mob, order).
-    orders: Vec<(u64, u32)>,
+    /// What it did to others and to its own slice.
+    sent: Sent,
+    /// The orders its clips called.
+    calls: Vec<u32>,
     /// The status effects its tree put on it or took off.
     status_changes: Vec<(NameId, bool)>,
     /// The spells its clips cast.
@@ -1113,6 +1114,8 @@ struct Step {
 /// A mob that a tree spawned.
 #[derive(Debug, Clone, PartialEq)]
 struct Summoned {
+    /// The mob whose tree it was.
+    owner: u64,
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
@@ -1171,10 +1174,8 @@ impl TickView<'_> {
             ticked: false,
             encounter_events: Vec::new(),
             summons: Vec::new(),
-            triggers: Vec::new(),
-            remote_triggers: Vec::new(),
-            remote_facts: Vec::new(),
-            orders: Vec::new(),
+            sent: Sent::default(),
+            calls: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
             beams: Vec::new(),
@@ -1224,14 +1225,12 @@ impl TickView<'_> {
                 "mob healed at the end of its reset"
             );
         }
+        step.sent = Sent::of(&mut thought);
         step.acquired = thought.acquired;
         step.ticked = thought.ticked;
         step.encounter_events = thought.encounter_events;
         step.summons = thought.summons;
-        step.triggers = thought.triggers;
-        step.remote_triggers = thought.remote_triggers;
-        step.remote_facts = thought.remote_facts;
-        step.orders = thought.orders;
+        step.calls = thought.calls;
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
         step.beams = thought.beams;
@@ -1307,6 +1306,7 @@ impl Mobs {
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
             creature_groups: companions::CreatureGroups::default(),
+            objects: BTreeMap::new(),
         }
     }
 
@@ -2302,6 +2302,7 @@ impl Mobs {
             self.summoned.insert(
                 index,
                 Summoned {
+                    owner: mob_entity(owner),
                     spawn,
                     asset: summon.asset,
                     stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
@@ -2596,20 +2597,9 @@ impl Mobs {
                 self.summon(step.index, summon.on_the_floor(ground), now_ms);
             }
             let mob = mob_entity(step.index);
-            self.triggers
-                .extend(step.triggers.into_iter().map(|trigger| (mob, trigger)));
-            for (target, trigger) in step.remote_triggers {
-                self.trigger_remote(target, trigger);
-            }
-            for fact in step.remote_facts {
-                if let Some(mind) = self.tree_mut(fact.mob) {
-                    mind.set_remote_fact(&fact);
-                }
-            }
-            for (target, order) in step.orders {
-                if let Some(mind) = self.tree_mut(target) {
-                    mind.assign_order(order);
-                }
+            self.reach_others(mob, step.sent);
+            for order in step.calls {
+                self.call(mob, order);
             }
             for (effect, on) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
@@ -2627,6 +2617,7 @@ impl Mobs {
                 self.sleep_if_alone(step.index, now_ms);
             }
         }
+        self.step_objects(&player_grid, &near, ground, (wake_m, now_ms));
         clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
         clock.mob(MobPart::Aggro);
@@ -2637,7 +2628,7 @@ impl Mobs {
         intents
     }
 
-    /// The awake living tree mobs.
+    /// The awake living tree mobs, and the tagged objects.
     fn near_mobs(&self) -> Vec<NearMob> {
         self.awake
             .iter()
@@ -2648,10 +2639,12 @@ impl Mobs {
                     entity: mob_entity(*index),
                     position: mob.position,
                     tags: mind.nw_tags().to_vec(),
+                    is_object: false,
                     in_combat: mind.target().is_some(),
                     health_share: health_share(mob),
                 })
             })
+            .chain(self.near_objects())
             .collect()
     }
 
@@ -2672,9 +2665,7 @@ impl Mobs {
     fn trigger_remote(&mut self, target: u64, trigger: NameId) {
         let name = self.ai.name(trigger);
         let found: Vec<SliceTriggerRef> = self
-            .live
-            .get(&spawn_index(target).unwrap_or(u32::MAX))
-            .and_then(Mob::tree)
+            .mind(target)
             .and_then(|mind| self.ai.arch(mind.archetype()))
             .map(|arch| {
                 arch.triggers_named(name, |id| self.ai.name(id))

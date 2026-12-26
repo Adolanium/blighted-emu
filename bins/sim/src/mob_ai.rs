@@ -496,6 +496,8 @@ pub struct MobAi {
     /// For each archetype, the body radius of its walk map: the smallest of its creature slices'
     /// ([`nw_sim_core::walk_map::kind_radius_m`]).
     body_radii: Vec<f32>,
+    /// The orders that the named clips call ([`called_orders`]).
+    called_orders: HashMap<NameId, u32>,
 }
 
 impl MobAi {
@@ -550,6 +552,7 @@ impl MobAi {
             .iter()
             .map(|arch| chase_from_data(runtime.data(), arch, names.combat_leash))
             .collect();
+        let called_orders = called_orders(runtime.data(), &names);
         let mut body_radii: Vec<Option<f32>> = vec![None; runtime.data().archetypes.len()];
         for creature in &runtime.data().creatures {
             if let Some(radius) = body_radii.get_mut(creature.archetype as usize) {
@@ -565,6 +568,7 @@ impl MobAi {
             slice_vitals: SliceVitals::default(),
             standing: HashSet::new(),
             chase_data,
+            called_orders,
             body_radii: body_radii
                 .into_iter()
                 .map(|radius| radius.unwrap_or(MOB_BODY.radius_m))
@@ -1372,6 +1376,8 @@ enum WindowAct {
     },
     /// It casts its spell.
     Cast(CastWindow),
+    /// It calls an order to those it spawned.
+    Call(u32),
 }
 
 /// The parameters of a `CAGE-CastSpell` clip.
@@ -1563,6 +1569,8 @@ pub struct NearMob {
     pub position: Position,
     /// Its networked tags: its slice's, as its tree changed them (`UpdateNWTags`).
     pub tags: Vec<NameId>,
+    /// It is an object of an encounter: a tree finds it by its tag alone.
+    pub is_object: bool,
     /// It has a target.
     pub in_combat: bool,
     /// Its health, 0 to 1.
@@ -2862,6 +2870,7 @@ impl MindState {
         );
         for window in due {
             match window.act {
+                WindowAct::Call(order) => thought.calls.push(order),
                 WindowAct::Cast(cast) => {
                     let spell = |target| SpellCast {
                         spell: ai.name(cast.spell).to_owned(),
@@ -5514,6 +5523,49 @@ fn chase_from_data(data: &AiData, arch: &Archetype, combat_leash: Option<KeyId>)
     false
 }
 
+/// The orders that the named clips of the moves call: the name of a clip whose CRC32 is an order
+/// that a tree waits for (a literal beside `AI_Order`).
+///
+/// Observed (build 25810808): `FireOrder` of Isabella's moves and the tree of her cannons;
+/// `EmberSpew` of the gruntmaster's move and the tree of his flame grunts.
+fn called_orders(data: &AiData, names: &Names) -> HashMap<NameId, u32> {
+    let order_key = data.key(EngineKey::AiOrder.name());
+    let awaited: HashSet<u32> = data
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            NodeKind::BlackboardCondition { gates, .. } => Some(gates),
+            _ => None,
+        })
+        .flat_map(|gates| [&gates.entry, &gates.continuation, &gates.interrupt])
+        .flat_map(|group| &group.conditions)
+        .filter_map(|condition| match (&condition.left, &condition.right) {
+            (key, literal) | (literal, key) if key.key.is_some() && key.key == order_key => {
+                literal.value
+            }
+            _ => None,
+        })
+        .filter_map(|value| match value {
+            Value::Int(order) => u32::try_from(order).ok(),
+            _ => None,
+        })
+        .collect();
+    data.cage_actions
+        .iter()
+        .flat_map(|action| &action.variants)
+        .flat_map(|variant| &variant.windows)
+        .filter(|window| Some(window.kind) == names.named_clip)
+        .filter_map(|window| param_of(window, names.named_clip_name))
+        .map(|name| {
+            (
+                name,
+                nw_formats::objectstream::lowercase_crc32(data.name(name)),
+            )
+        })
+        .filter(|(_, order)| awaited.contains(order))
+        .collect()
+}
+
 /// The path of the shape that the hit of damage clip `window` swings while the body's entry
 /// `entry` plays: its own, or, when it names no shape, that of the clip of the weapon's database
 /// `weapon` with the same `DamageTableRow` (Inferred: the hit written in both databases, as
@@ -6579,7 +6631,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_ai::data::{FragmentLength, ProcWindow};
-    use nw_ai::node::{ActionTarget, AssetRef, TrackerParams};
+    use nw_ai::node::{ActionTarget, AssetRef, Gates, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
     use nw_sim_core::character::SPRINT_SPEED_MPS;
@@ -8366,6 +8418,7 @@ mod tests {
             entity,
             position: east(metres),
             tags: vec![tag],
+            is_object: false,
             in_combat: false,
             health_share: 1.0,
         }
@@ -8666,6 +8719,94 @@ mod tests {
         let view = mind.state.view(&ai, START, 0, false);
         assert!(!view.can_act(&projectile, None));
         assert!(view.can_act(&beam, None));
+        let mut thought = Thought::default();
+        let commands = vec![Command::Action {
+            node,
+            target_index: None,
+        }];
+        mind.apply(&ai, START, 0, commands, &mut thought, Others::NONE);
+        assert_eq!(thought.launches, [PLACE]);
+        data.archetypes[0].launcher = Some(test_launcher());
+        let armed = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mind = TreeMind::new(&armed, 0, START, 0.0, 1, None).expect("a tree");
+        let view = mind.state.view(&armed, START, 0, false);
+        assert!(view.can_act(&projectile, None));
+    }
+
+    /// Retail (recording 857): Isabella starts `Attack_Call_Volley` at 531.436 s, its clip
+    /// `FireOrder` stands at 1.0333 s, and her cannons shoot at 532.519 s. The clip `Hold` names
+    /// no order that a tree waits for.
+    #[test]
+    fn a_named_clip_calls_the_order_that_a_tree_waits_for() {
+        const CALL_S: f32 = 0.3;
+        const FIRE_ORDER: u32 = 370_240_638;
+        const LONG_ENOUGH_MS: u64 = 5_000;
+        const PLAYER: u64 = 7;
+        let mut data = test_ai_data();
+        let order_name = name_in(&mut data, EngineKey::AiOrder.name());
+        data.keys.push(order_name);
+        let order_key = data.key(EngineKey::AiOrder.name()).expect("the key");
+        let mut waits = Gates::default();
+        waits.entry.conditions.push(nw_ai::value::Condition {
+            left: Param::of_key(order_key),
+            op: nw_ai::value::CompareOp::Equal,
+            right: Param::literal(Value::Int(i64::from(FIRE_ORDER))),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        });
+        node_in(
+            &mut data,
+            NodeKind::BlackboardCondition {
+                child: None,
+                gates: Box::new(waits),
+            },
+        );
+        let named = ["Hold", "FireOrder"].map(|name| nw_ai::data::ProcWindow {
+            kind: name_in(&mut data, NAMED_CLIP),
+            start_s: CALL_S,
+            end_s: None,
+            params: vec![(
+                name_in(&mut data, NAMED_CLIP_NAME),
+                name_in(&mut data, name),
+            )],
+            shapes: Vec::new(),
+        });
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action") as usize;
+        data.cage_actions[action].variants[0].windows.extend(named);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let ground = FlatGround(GROUND_Z);
+        let (mut at, mut started_ms, mut calls) = (START, None, Vec::new());
+        for now_ms in (0..LONG_ENOUGH_MS).step_by(33) {
+            let seen = [Seen {
+                entity: PLAYER,
+                position: east(1.0),
+            }];
+            let thought = mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms,
+                    seen: &seen,
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                },
+            );
+            if started_ms.is_none() && mind.attacking() {
+                started_ms = Some(now_ms);
+            }
+            calls.extend(thought.calls.into_iter().map(|order| (now_ms, order)));
+        }
+        let (called_ms, order) = *calls.first().expect("it calls");
+        assert_eq!(order, FIRE_ORDER);
+        assert!(calls.iter().all(|(_, order)| *order == FIRE_ORDER));
+        let after_ms = called_ms - started_ms.expect("it attacks");
+        assert!(after_ms.abs_diff(300) <= 33, "{after_ms}");
     }
 
     /// The tree reads the effects the sim holds on the mob (a player's stun), and the effects
