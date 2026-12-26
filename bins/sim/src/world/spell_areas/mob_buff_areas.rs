@@ -253,7 +253,7 @@ impl SimWorld {
     }
 
     /// The living players whose body `meets` a volume, all within `reach_m` of `centre`.
-    fn players_met(
+    pub(in crate::world) fn players_met(
         &mut self,
         (centre, reach_m): (Position, f32),
         meets: impl Fn(Position) -> bool,
@@ -268,7 +268,11 @@ impl SimWorld {
     }
 
     /// The players in a sphere of `radius_m` around `centre`.
-    fn players_in_sphere(&mut self, centre: Position, radius_m: f32) -> Vec<Entity> {
+    pub(in crate::world) fn players_in_sphere(
+        &mut self,
+        centre: Position,
+        radius_m: f32,
+    ) -> Vec<Entity> {
         self.players_met((centre, radius_m), |feet| in_sphere(feet, centre, radius_m))
     }
 
