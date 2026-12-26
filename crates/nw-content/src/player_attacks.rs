@@ -455,25 +455,49 @@ impl MeleeShape {
         self.damage_key.eq_ignore_ascii_case(other)
     }
 
-    /// The shape's pose `since_start_ms` after the attack starts, between the two poses around
-    /// it; the first pose before the window, the last after it; `None` without poses.
+    /// The shape's pose `since_start_ms` after the attack starts ([`pose_between`]).
     pub fn pose_at(&self, since_start_ms: u64) -> Option<Rigid> {
-        let first = self.poses.first()?;
         // Attack times are a few seconds of milliseconds: exact in an f32.
         #[allow(clippy::cast_precision_loss)]
         let into_ms = since_start_ms.saturating_sub(self.window_ms[0]) as f32;
-        if self.step_ms <= 0.0 {
-            return Some(*first);
-        }
-        let steps = into_ms / self.step_ms;
-        // `steps` is at least 0 and a pose count is small.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let index = steps.floor() as usize;
-        match (self.poses.get(index), self.poses.get(index + 1)) {
-            (Some(from), Some(to)) => Some(from.blend(to, steps - steps.floor())),
-            (Some(only), None) => Some(*only),
-            (None, _) => self.poses.last().copied(),
-        }
+        pose_between(&self.poses, self.step_ms, into_ms)
+    }
+}
+
+/// The pose `into_ms` after the first of `poses`, one per `step_ms`: between the two poses
+/// around it; the first pose before the first, the last after the last; `None` without poses.
+fn pose_between(poses: &[Rigid], step_ms: f32, into_ms: f32) -> Option<Rigid> {
+    let first = poses.first()?;
+    if step_ms <= 0.0 {
+        return Some(*first);
+    }
+    let steps = (into_ms / step_ms).max(0.0);
+    // `steps` is at least 0 and a pose count is small.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let index = steps.floor() as usize;
+    match (poses.get(index), poses.get(index + 1)) {
+        (Some(from), Some(to)) => Some(from.blend(to, steps - steps.floor())),
+        (Some(only), None) => Some(*only),
+        (None, _) => poses.last().copied(),
+    }
+}
+
+/// A melee shape and where it is over the time of its damage clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapePath {
+    /// The shape.
+    pub shape: ShapeKind,
+    /// The time between two poses, ms: one frame of the animation at its speed; 0 for a shape
+    /// that does not move on its body.
+    pub step_ms: f32,
+    /// The shape's pose in the character's root space from the clip's start, one per step.
+    pub poses: Vec<Rigid>,
+}
+
+impl ShapePath {
+    /// The shape's pose `into_ms` after its clip starts ([`pose_between`]).
+    pub fn pose_at(&self, into_ms: f32) -> Option<Rigid> {
+        pose_between(&self.poses, self.step_ms, into_ms)
     }
 }
 

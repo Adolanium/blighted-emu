@@ -31,7 +31,7 @@ use content_tool::content::{
     BuildLine, BuildOptions, BuildOutcome, MADE_BY, MigratePlan, MoveKind, build_content,
     content_status, made_from, migrate, plan_migration,
 };
-use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
+use content_tool::creature_animations::{CreatureAnimationsReport, build_rows, item_weapons};
 use content_tool::dungeon_entrances::build_dungeon_entrances;
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
 use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts};
@@ -1232,8 +1232,14 @@ fn run_step(
         Step::AiData => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
             let dir = context.install.dir()?;
-            let (data, report) =
-                build_ai_data(&GameSource::open(dir)?, dir, context.server_pak, &creatures)?;
+            let weapons = item_weapons(&ContentBundle::load(layout)?.tables);
+            let (data, report) = build_ai_data(
+                &GameSource::open(dir)?,
+                dir,
+                context.server_pak,
+                &creatures,
+                &weapons,
+            )?;
             let path = data.save(layout)?;
             let reloaded = nw_ai::AiData::load(layout)?;
             if reloaded != data {
@@ -1315,13 +1321,13 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Roads { levels } => at_levels(Step::Roads, &levels)?,
         Command::Water { levels } => at_levels(Step::Water, &levels)?,
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
+        Command::LootLocks { levels } => at_levels(Step::LootLocks, &levels)?,
         Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
         Command::TerritoryAreas => with_build_levels(Step::TerritoryAreas)?,
         Command::TownStations => with_build_levels(Step::TownStations)?,
         Command::EffectAreas { levels } => at_levels(Step::EffectAreas, &levels)?,
         Command::Design { check } => {
             let mode = if check {
-        Command::LootLocks { levels } => at_levels(Step::LootLocks, &levels)?,
                 DesignMode::Check
             } else {
                 DesignMode::Write
@@ -1767,12 +1773,6 @@ fn print_level_doors(report: &LevelDoorsReport) {
     );
 }
 
-fn print_dungeon_gates(report: &DungeonGatesReport) {
-    println!(
-        "{}: {} levels, {} gates ({} blockers), {} timelines ({} without their asset), {} encounter slices with {} replicated entities",
-        report.path.display(),
-        report.levels,
-        report.gates,
 fn print_loot_locks(report: &LootLocksReport) {
     println!(
         "{}: {} kinds of lock, {} locks, {} lock slices left out: {:?}",
@@ -1784,6 +1784,12 @@ fn print_loot_locks(report: &LootLocksReport) {
     );
 }
 
+fn print_dungeon_gates(report: &DungeonGatesReport) {
+    println!(
+        "{}: {} levels, {} gates ({} blockers), {} timelines ({} without their asset), {} encounter slices with {} replicated entities",
+        report.path.display(),
+        report.levels,
+        report.gates,
         report.blockers,
         report.timelines,
         report.unread_timelines,
@@ -1901,6 +1907,15 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
     );
     for (slice, tasks) in report.missing_tasks.iter().take(SHOWN_AI_GAPS) {
         println!("  {slice}: {tasks:?}");
+    }
+    println!(
+        "hit shape paths: {}, of a joint in the bind pose {}, damage clips without a path {}",
+        report.hit_shapes,
+        report.bind_posed_shapes,
+        report.shape_faults.values().sum::<usize>()
+    );
+    for (reason, clips) in report.shape_faults.iter().take(SHOWN_AI_GAPS) {
+        println!("  {reason}: {clips} clips");
     }
     println!("clips of Unknown length: {}", report.unknown_clips.len());
     for (clip, reason) in report.unknown_clips.iter().take(SHOWN_AI_GAPS) {

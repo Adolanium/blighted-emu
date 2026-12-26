@@ -1463,6 +1463,7 @@ mod unit_tests {
                     start_s: 0.3,
                     end_s: Some(0.6),
                     params: vec![(radius_key, radius_val)],
+                    shapes: Vec::new(),
                 }],
             }],
             weapon_variants: Vec::new(),

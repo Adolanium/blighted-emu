@@ -109,7 +109,7 @@ const AIM_TAG: &str = "Aim";
 /// Clip types and parameters.
 const TRANSITION_INSTANT: &str = "CAGE-TransitionInstant";
 const TRANSITION_BUFFERED: &str = "CAGE-TransitionBuffered";
-const DAMAGE_CLIP: &str = "CAGE-Damage";
+pub(crate) const DAMAGE_CLIP: &str = "CAGE-Damage";
 /// The clip of a ranged attack (a player's or a mob's).
 pub const RANGED_CLIP: &str = "CAGE-RangedAttack";
 pub(crate) const CAST_CLIP: &str = "CAGE-CastSpell";
@@ -713,6 +713,15 @@ pub(crate) struct WeaponStance {
     definitions: BTreeSet<String>,
 }
 
+/// The character definitions among the meshes of a weapon row's `MeshOverride` cell `meshes`.
+pub(crate) fn mesh_definitions(meshes: Option<&str>) -> impl Iterator<Item = String> + '_ {
+    meshes
+        .into_iter()
+        .flat_map(|paths| paths.split(MESH_SEPARATOR))
+        .map(normalized)
+        .filter(|path| path.ends_with(DEFINITION_SUFFIX))
+}
+
 /// A player weapon stance that shoots.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Shooter<'a> {
@@ -792,13 +801,9 @@ impl BundleRows {
             weapon
                 .equip_types
                 .extend(row.equip_type.as_deref().map(str::to_lowercase));
-            weapon.definitions.extend(
-                row.mesh_override
-                    .iter()
-                    .flat_map(|paths| paths.split(MESH_SEPARATOR))
-                    .map(normalized)
-                    .filter(|path| path.ends_with(DEFINITION_SUFFIX)),
-            );
+            weapon
+                .definitions
+                .extend(mesh_definitions(row.mesh_override.as_deref()));
         }
         let spells = tables
             .spell_data
@@ -2641,12 +2646,12 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {
-            siphon: false,
             attach: None,
             profile: Some(PROFILE.to_owned()),
             ammo_prefab: None,
@@ -2976,12 +2981,12 @@ mod tests {
                 delay_s,
                 event: Some((entity, event)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             },
             index: 1,
         };
         SliceScript {
             entities: vec![
-                starts_on_trigger: false,
                 ScriptEntity {
                     id: AREA,
                     detection_radius_m: Some(VORTEX_RADIUS_M),
@@ -3029,11 +3034,6 @@ mod tests {
         }
     }
 
-    /// The musket's Sticky Bomb blast slices as the reader keeps them (client data,
-    /// `stickybomb_explosion.dynamicslice` and `stickybomb_explosion2.dynamicslice`): the first
-    /// triggers its `Delay` prefab spawner at 2.9 s, which spawns the second; the second's
-    /// damage volume (3 m, `Musket_StickyBomb_Explosion`) hits from its start to its removal at
-    /// 3.0 s.
     /// The blunderbuss's `mortar_shot` as the reader keeps it (client data): its projectile
     /// triggers `OnProjectileCollision`, which turns `Explosion` (3 m,
     /// `Blunderbuss_Mortar_Charge`) on at once and `Destroy` 3 s later. Before, the shell had no
@@ -3113,6 +3113,11 @@ mod tests {
         );
     }
 
+    /// The musket's Sticky Bomb blast slices as the reader keeps them (client data,
+    /// `stickybomb_explosion.dynamicslice` and `stickybomb_explosion2.dynamicslice`): the first
+    /// triggers its `Delay` prefab spawner at 2.9 s, which spawns the second; the second's
+    /// damage volume (3 m, `Musket_StickyBomb_Explosion`) hits from its start to its removal at
+    /// 3.0 s.
     const BOMB_BLAST_SLICE: &str = "slices/items/weapons/stickybomb_explosion2.dynamicslice";
     const BOMB_SPAWN_MS: u64 = 2_900;
     const BOMB_BLAST_MS: u64 = 3_000;
@@ -3125,12 +3130,12 @@ mod tests {
             until_ms: Some(BOMB_BLAST_MS),
             radius_m: BOMB_RADIUS_M,
             damage_row: BOMB_ROW.to_owned(),
+            on_impact: false,
         }
     }
 
     fn bomb_spawn(slice: &str) -> SliceSpawn {
         SliceSpawn {
-            on_impact: false,
             after_ms: BOMB_SPAWN_MS,
             slice: slice.to_owned(),
         }
@@ -3216,12 +3221,12 @@ mod tests {
                 delay_s: 2.9,
                 event: Some((entity, event)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             },
             index: 1,
         };
         let spawner = |on_trigger: bool| Spawner {
             slice: Some(AssetRef {
-                starts_on_trigger: false,
                 guid: [0; ASSET_GUID_LEN],
                 path: BOMB_BLAST_SLICE.to_owned(),
             }),
@@ -3305,12 +3310,12 @@ mod tests {
                 delay_s,
                 event: Some((DAMAGE, event)),
                 starts_on_init: true,
+                starts_on_trigger: false,
             },
             index: 1,
         };
         let volume = ScriptEntity {
             id: DAMAGE,
-                starts_on_trigger: false,
             detects: true,
             inactive_at_load: true,
             ..ScriptEntity::default()

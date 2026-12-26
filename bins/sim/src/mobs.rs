@@ -1978,7 +1978,7 @@ impl Mobs {
 
     /// The scale of the model of mob `entity` ([`TreeMind::set_scale`]); [`PLAIN_SCALE`] for a
     /// mob without a tree.
-    fn model_scale(&self, entity: u64) -> f32 {
+    pub fn model_scale(&self, entity: u64) -> f32 {
         self.tree(entity).map_or(PLAIN_SCALE, TreeMind::scale)
     }
 
@@ -3160,6 +3160,13 @@ impl Mobs {
         self.tree(entity).and_then(TreeMind::guard_stamina)
     }
 
+    /// Whether the action of swing `swing` of mob `entity` still plays
+    /// ([`TreeMind::plays_swing`]).
+    pub fn plays_swing(&self, entity: u64, swing: u32) -> bool {
+        self.tree(entity)
+            .is_some_and(|tree| tree.plays_swing(swing))
+    }
+
     /// Where mob `entity` faces (its tree's yaw: forward is `(-sin, cos)`).
     pub fn facing(&self, entity: u64) -> Option<f32> {
         self.tree(entity).map(TreeMind::yaw)
@@ -4060,13 +4067,6 @@ mod tests {
         assert_eq!(at(&mobs, 0), landed);
     }
 
-    /// Flat ground with a wall 2 m east of [`SPAWN_X`].
-    struct WallEast;
-
-    const WALL_M: f32 = 2.0;
-
-    impl Ground for WallEast {
-        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
     /// Live 2026-12-26 05:55: an alligator that fought 100 m from its spawn went 30 m back in one
     /// step at each swing, though it had nothing to lunge.
     #[test]
@@ -4083,6 +4083,13 @@ mod tests {
         assert!((lunged.x - far.x - LUNGE_M).abs() < 1e-3, "{lunged:?}");
     }
 
+    /// Flat ground with a wall 2 m east of [`SPAWN_X`].
+    struct WallEast;
+
+    const WALL_M: f32 = 2.0;
+
+    impl Ground for WallEast {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
             Some(HEIGHT)
         }
 
@@ -7101,13 +7108,14 @@ mod retail_tests {
     #[test]
     fn janszoon_lands_most_close_attacks_on_a_player_who_circles_him() {
         // Live 2026-11-26: the first mate missed a player who moved around him (00:21 to 00:23
-        // UTC: 13 hits, 13 `out of reach`). A close attack lands when the player stands in the
-        // reach of its damage window from his body's middle while the window is open (the sim's
-        // swing judge, `SimWorld::mob_swing_reaches`). The player walks a circle of 2.5 m around
+        // UTC: 13 hits, 13 `out of reach`). A close attack lands when the shape of its damage
+        // window meets the player's body while the window is open (the sim's swing judge,
+        // `SimWorld::mob_swing_reaches`). The player walks a circle of 2.5 m around
         // his spawn. Sim check 2026-11-26: 20 of 20 close strikes land with the strafe facing of
         // `nw_sim_core::steering::StrafeFacing::Converge`, and 23 of 23 with the config's turn
         // cap, so at a walk the facing rule does not decide it; at the default speed of 5.5 m/s
         // both land 6 of 18 (Unknown: the retail rate against a player that fast).
+        use crate::world::hit_shape::{PLAYER_CAPSULE, SwingMoment, body_frame, swung};
         const FIGHT_MS: u64 = 120_000;
         const CIRCLE_M: f32 = 2.5;
         /// how fast the player walks round, m/s
@@ -7120,11 +7128,10 @@ mod retail_tests {
             &[(JANSZOON_ID, asset(JANSZOON))],
         );
         let mob = mob_entity(0);
-        let body_m = mobs.capsule(mob).radius_m;
         let mut fragments = Vec::new();
         let mut serial = None;
-        // The open close strikes: until when each is judged, and its reach.
-        let mut open: Vec<(u64, f32)> = Vec::new();
+        // The open close strikes, each with the moment it was judged last.
+        let mut open: Vec<(crate::mob_ai::Strike, Option<SwingMoment>)> = Vec::new();
         let (mut landed, mut missed) = (0_usize, 0_usize);
         let centre = at(&mobs, 0);
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
@@ -7147,18 +7154,25 @@ mod retail_tests {
                 .filter_map(|hit| hit.strike)
                 .filter(|_| close)
             {
-                open.push((
-                    strike.open_until_ms.unwrap_or(now),
-                    strike.reach.reach_m + body_m + nw_sim_core::character::PLAYER_RADIUS_M,
-                ));
+                open.push((strike, None));
             }
             played(&mobs, mob, &mut serial, &mut fragments);
-            let distance = at(&mobs, 0).horizontal_distance(player.position);
-            open.retain(|(until_ms, reach_m)| {
-                if distance <= *reach_m {
+            let moment = SwingMoment {
+                at_ms: now,
+                frame: body_frame(at(&mobs, 0), mobs.facing(mob).expect("a tree")),
+            };
+            open.retain_mut(|(strike, judged)| {
+                let shape = strike.shape.as_ref().expect("a hit shape");
+                let from = judged.unwrap_or(SwingMoment {
+                    at_ms: shape.opens_ms,
+                    ..moment
+                });
+                *judged = Some(moment);
+                let swept = swung(shape, from, moment).expect("a path");
+                if swept.touches(player.position, PLAYER_CAPSULE) {
                     landed += 1;
                     false
-                } else if now >= *until_ms {
+                } else if strike.open_until_ms.is_none_or(|until_ms| now >= until_ms) {
                     missed += 1;
                     false
                 } else {

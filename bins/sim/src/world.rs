@@ -128,7 +128,7 @@ mod gm_elsewhere;
 mod governance;
 mod health_floors;
 mod hit_reaction;
-mod hit_shape;
+pub(crate) mod hit_shape;
 mod housing_states;
 mod ice_pylons;
 mod influence;

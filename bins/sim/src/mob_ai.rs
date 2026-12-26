@@ -46,12 +46,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use nw_content::player_attacks::ShapePath;
+
 use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, CageAction, FacingMode, FragmentVariant, MobCage, NAMED_CLIP,
-    NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
+    AiData, Archetype, CageAction, FragmentVariant, MobCage, NAMED_CLIP, NAMED_CLIP_NAME,
+    NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -79,11 +81,9 @@ use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
 use self::action_targets::{ActedOn, Aim, NodePick, picking_node};
-use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mobs::{
 use self::walk_start::{WalkStart, WalkStep};
-    DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, MobReach, body_centre, to_world,
-};
+use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
+use crate::mobs::{DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, body_centre, to_world};
 use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
@@ -261,8 +261,6 @@ const COLLISION_OFF_CLIP: &str = "DisableCollision";
 const ACTOR_COLLISION_PARAM: &str = "ModifyActorCollision";
 /// The `CAGE-Damage` parameter that names a clip's hit: the clips of one key are one hit.
 const DAMAGE_KEY_PARAM: &str = "DamageKey";
-const SHAPE_RADIUS_PARAM: &str = "MeleeAttackShapeRadius";
-const SHAPE_HALF_HEIGHT_PARAM: &str = "MeleeAttackCapsuleHalfHeight";
 /// A ranged attack clip and its parameters (Observed: Janszoon's `Officer_AnchorToss` in
 /// `npc_damned_anims.adb`).
 const RANGED_CLIP: &str = "CAGE-RangedAttack";
@@ -404,8 +402,6 @@ struct Names {
     actor_collision: Option<NameId>,
     damage_row: Option<NameId>,
     damage_key: Option<NameId>,
-    shape_radius: Option<NameId>,
-    shape_half_height: Option<NameId>,
     ranged_clip: Option<NameId>,
     ranged_attack: Option<NameId>,
     slice_override: Option<NameId>,
@@ -525,8 +521,6 @@ impl MobAi {
             actor_collision: name(ACTOR_COLLISION_PARAM),
             damage_row: name(DAMAGE_ROW_PARAM),
             damage_key: name(DAMAGE_KEY_PARAM),
-            shape_radius: name(SHAPE_RADIUS_PARAM),
-            shape_half_height: name(SHAPE_HALF_HEIGHT_PARAM),
             ranged_clip: name(RANGED_CLIP),
             ranged_attack: name(RANGED_ATTACK_PARAM),
             slice_override: name(SLICE_OVERRIDE_PARAM),
@@ -741,6 +735,12 @@ impl MobAi {
             .find(|(name, _)| grid.alias(*name) == Some(alias))
             .map(|(_, action)| *action)
     }
+
+    /// The CAGE action `action`.
+    pub fn cage_action(&self, action: u32) -> Option<&CageAction> {
+        self.data().cage_actions.get(action as usize)
+    }
+
     /// The action that task `task` plays for a mob of archetype `archetype`, and its index.
     fn action_of_task(&self, archetype: u32, task: NameId) -> Option<(u32, &CageAction)> {
         let grid = self
@@ -749,12 +749,6 @@ impl MobAi {
             .get(self.arch(archetype)?.grid? as usize)?;
         let action = grid.action(task)?;
         Some((action, self.cage_action(action)?))
-    }
-
-
-    /// The CAGE action `action`.
-    pub fn cage_action(&self, action: u32) -> Option<&CageAction> {
-        self.data().cage_actions.get(action as usize)
     }
 
     /// The text of name `id`.
@@ -1261,14 +1255,14 @@ fn ahead(from: Position, yaw: f32, distance: f32) -> Position {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Motion {
     slot: Slot,
-    /// The turn and start moves that come before it.
-    start: Option<WalkStart>,
     kind: MotionKind,
     steering: Steering,
     /// A move to the point of its route: a navigation whose select position starts at the
     /// waypoint (the Patrol sub-tree's `PatrolMove`). It arrives where it ends short of the
     /// point ([`RouteWalk::reached`]).
     to_waypoint: bool,
+    /// The turn and start moves that come before it.
+    start: Option<WalkStart>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1339,44 +1333,39 @@ impl Around {
 }
 
 /// The CAGE action a mob plays, as its replicated animation shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shown {
-    /// How far a facing action turns the mob, radians; `None` for any other.
-    pub turn_rad: Option<f32>,
     /// The CAGE action (index in the data's `cage_actions`).
     pub action: u32,
     /// When it started (sim ms).
     pub started_ms: u64,
     /// Counts the starts, so that a start of the same action again is a new entry.
     pub serial: u32,
+    /// How far a facing action turns the mob, radians; `None` for any other.
+    pub turn_rad: Option<f32>,
 }
-
-/// The time of a damage window that waits for its run to get to the target: no time comes to
-/// it until the run arrives (the boar's `Attack_Charge`: a `CAGE-Damage` clip from 0 s without
-/// an end on a looping fragment, played by a `NavigationAction`; live 2026-11-10 and before, a
-/// charge struck nobody).
-const ON_CONTACT_MS: u64 = u64::MAX;
 
 /// A moment of the action a mob plays: a damage window (`CAGE-Damage` of its fragment entry),
 /// the moment its `CAGE-RangedAttack` clip fires, or the moment its `CAGE-CastSpell` clip casts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Window {
     at_ms: u64,
     act: WindowAct,
 }
 
 /// What a [`Window`] does when it comes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum WindowAct {
     /// It strikes the target with its damage row.
     Strike {
         row: NameId,
-        reach: MobReach,
+        /// The shape of a damage clip; `None` for one without a shape and for a ranged clip.
+        shape: Option<StrikeShape>,
         ranged: Option<RangedWindow>,
-        /// How long the clip stays open after its start, ms (0: a clip with no end).
-        open_ms: u64,
-        /// The swing it belongs to ([`MindState::swings`]) and its clip's `DamageKey`.
-        hit: Option<(u32, NameId)>,
+        /// Until when the clip is open; `None`: a ranged clip.
+        open_until_ms: Option<u64>,
+        /// The hit of its swing ([`MindState::swings`]); `None`: a ranged clip.
+        hit: Option<SwingHit>,
     },
     /// It casts its spell.
     Cast(CastWindow),
@@ -1445,16 +1434,38 @@ pub struct Strike {
     /// The creature's weapon item (main hand, else mouth slot), whose weapon row a block's
     /// stamina and a ranged clip's profile come from.
     pub weapon: Option<String>,
-    /// How the swing reaches its target (a ranged strike lands by its projectile instead).
-    pub reach: MobReach,
+    /// The shape it swings; `None`: it lands by its projectile or its area, or a clip without a
+    /// shape, which touches nobody.
+    pub shape: Option<StrikeShape>,
     /// The projectile of a ranged clip; `None` for a damage window.
     pub ranged: Option<RangedClip>,
-    /// Until when (sim ms) its damage window is open: a swing that does not reach its target
-    /// yet is judged again until then (`SimWorld::mob_hits`). `None`: it is judged once.
+    /// Until when (sim ms) its damage window is open, while its action plays
+    /// ([`TreeMind::plays_swing`]): a swing that does not reach its target yet is judged again
+    /// until then (`SimWorld::mob_hits`). `None`: it is judged once.
     pub open_until_ms: Option<u64>,
     /// The hit its clip belongs to: the damage windows of one swing with one `DamageKey` are
-    /// one hit, and a target takes it once (`SimWorld::mob_hits`). `None`: a clip without a key.
+    /// one hit, and a target takes it once (`SimWorld::mob_hits`). `None`: no damage window.
     pub hit: Option<SwingHit>,
+}
+
+/// The swing of the action a mob plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenSwing {
+    /// Its number ([`SwingHit::swing`]).
+    number: u32,
+    /// Whether a move plays the action: it ends with the move.
+    moving: bool,
+}
+
+/// The hit shape of a damage window, in the root space of its mob.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrikeShape {
+    /// Its path over the window ([`ProcWindow::shapes`]).
+    pub path: Arc<ShapePath>,
+    /// When its window opens (sim ms).
+    pub opens_ms: u64,
+    /// How much bigger the mob's model is than its slice's ([`TreeMind::set_scale`]).
+    pub scale: f32,
 }
 
 /// The hit of a damage window: the swing it belongs to and its clip's `DamageKey`, in lower case
@@ -1468,7 +1479,8 @@ pub struct Strike {
 pub struct SwingHit {
     /// The mob's swing number.
     pub swing: u32,
-    /// The `DamageKey`, lower case.
+    /// The `DamageKey`, lower case; a clip without one is a hit of its own, by its place among
+    /// the entry's clips.
     pub key: String,
 }
 
@@ -1665,6 +1677,8 @@ struct MindState {
     windows: Vec<Window>,
     /// How many actions opened damage windows: the number of the swing of its windows.
     swings: u32,
+    /// The swing of the action it plays.
+    open_swing: Option<OpenSwing>,
     /// The `Homing` clips of the attack it plays.
     homing: Vec<HomingRun>,
     /// when its action's clips turn its collision with characters off, from and to, ms
@@ -2329,6 +2343,7 @@ impl MindState {
     /// it.
     fn end_attack(&mut self) {
         self.windows.clear();
+        self.open_swing = None;
         self.collision_off_ms.clear();
         self.homing.clear();
         self.root = None;
@@ -2458,6 +2473,11 @@ impl MindState {
     /// no body stops it while a `DisableCollision` clip has its collision with characters off.
     /// Observed (retail, 1,030 ledgers): attacks with the clip end 0.3 m or more in the player in
     /// 19.6% of 443 cases, the others in 2.5% of 15,814 (findings 2026-12-24, mob body collision)
+    ///
+    /// no body stops a flight to its picked point either. Observed: in 1,476 retail recordings 78
+    /// of 94 walks that met a player kept 80% or more of their speed, and an elk at 9.8 m/s ran
+    /// straight through a player that stood still. one kind of bison picks its point on the
+    /// player's side, and would stand against the player for good. other walks still stop
     fn clear_of(
         &self,
         from: Position,
@@ -2499,11 +2519,6 @@ impl MindState {
             MotionKind::Flight { goal, .. } => goal,
             MotionKind::Strafe { .. } | MotionKind::Away => None,
         }
-    ///
-    /// no body stops a flight to its picked point either. Observed: in 1,476 retail recordings 78
-    /// of 94 walks that met a player kept 80% or more of their speed, and an elk at 9.8 m/s ran
-    /// straight through a player that stood still. one kind of bison picks its point on the
-    /// player's side, and would stand against the player for good. other walks still stop
     }
 
     /// Where a mob at `at` that flees its target at `target_at`, else where it was last hit,
@@ -2750,7 +2765,7 @@ impl MindState {
     ) {
         let (due, later): (Vec<Window>, Vec<Window>) = self
             .windows
-            .iter()
+            .drain(..)
             .partition(|window| now_ms >= window.at_ms);
         self.windows = later;
         let Some(arch) = ai.arch(self.archetype) else {
@@ -2802,9 +2817,9 @@ impl MindState {
                 }
                 WindowAct::Strike {
                     row,
-                    reach,
+                    shape,
                     ranged,
-                    open_ms,
+                    open_until_ms,
                     hit,
                 } => {
                     let Some(table) = table.as_ref().filter(|_| !struck.is_empty()) else {
@@ -2824,7 +2839,7 @@ impl MindState {
                         table: table.clone(),
                         row: ai.name(row).to_owned(),
                         weapon: arch.weapon_item.map(|item| ai.name(item).to_owned()),
-                        reach,
+                        shape,
                         ranged: ranged.map(|ranged| RangedClip {
                             attack: ai.name(ranged.attack).to_owned(),
                             slice: ranged.slice.map(|slice| ai.name(slice).to_lowercase()),
@@ -2833,11 +2848,8 @@ impl MindState {
                             lead_max_rad: ranged.lead_max_rad,
                             speed_mps: ranged.speed_mps,
                         }),
-                        open_until_ms: (open_ms > 0).then(|| now_ms.saturating_add(open_ms)),
-                        hit: hit.map(|(swing, key)| SwingHit {
-                            swing,
-                            key: ai.name(key).to_lowercase(),
-                        }),
+                        open_until_ms,
+                        hit,
                     };
                     thought
                         .hits
@@ -2862,19 +2874,19 @@ impl MindState {
             action,
             started_ms: now_ms,
             serial: self.serial,
+            turn_rad: None,
         });
         self.task_slot = Some(slot);
     }
 
     /// A CAGE task starts: what it shows, its turn, and the damage windows of the fragment entries
-    /// the mob plays, its body's and its weapon's (their `CAGE-Damage` clips: start and `DamageTableRow`; the reach comes from
-    /// the clip's shape and the entry's `Homing`, see [`window_reach`]).
+    /// the mob plays, its body's and its weapon's (their `CAGE-Damage` clips: times,
+    /// `DamageTableRow` and shape path, [`shape_of_clip`]).
     #[allow(
         clippy::too_many_arguments,
         reason = "the fields of a PlayTask command"
     )]
     fn play(
-            turn_rad: None,
         &mut self,
         ai: &MobAi,
         tags: &[NameId],
@@ -2882,6 +2894,7 @@ impl MindState {
         task: NameId,
         action: u32,
         done_at_ms: Option<u64>,
+        turn_rad: f32,
         now_ms: u64,
     ) {
         self.show(ai, slot, task, now_ms);
@@ -2894,7 +2907,9 @@ impl MindState {
             // Inferred: the animation turns the body over the action (retail `Combat_Turn` 1632
             // and 1683 ms for 77 to 107 degrees, trace finding a).
             self.turn = done_at_ms.map(|end| (now_ms, end, self.yaw));
-        turn_rad: f32,
+            if let Some(shown) = &mut self.shown {
+                shown.turn_rad = Some(turn_rad);
+            }
         }
         self.open_windows(ai, tags, cage, now_ms, done_at_ms, false);
         // The body entry it plays, as its windows ([`Self::open_windows`]).
@@ -2907,14 +2922,10 @@ impl MindState {
         });
     }
 
-            if let Some(shown) = &mut self.shown {
-                shown.turn_rad = Some(turn_rad);
-            }
     /// The damage windows, ranged clips and homing clips of `cage`, which starts at `now_ms`
-    /// and ends at `ends_ms` (`None`: Unknown), for a mob with the tags `tags`. An action that a
-    /// move plays (`moving`, a `NavigationAction`: the boar's `Attack_Charge`) keeps a damage
-    /// clip without an end open for the whole run: it strikes when the run gets to its target
-    /// ([`ON_CONTACT_MS`]).
+    /// and ends at `ends_ms` (`None`: Unknown), for a mob with the tags `tags`. A damage clip
+    /// without an end is open while the action plays: an action that a move plays (`moving`, a
+    /// `NavigationAction`: the boar's `Attack_Charge`) strikes what its shape meets on the run.
     #[allow(
         clippy::too_many_arguments,
         reason = "the action, its times and how it plays"
@@ -2933,9 +2944,16 @@ impl MindState {
         // beside the body. Its windows count only when the body's entry has no `CAGE-Damage`
         // clip (Inferred: 449 tasks hold damage clips in both, mostly the same count, as one hit
         // written twice; Janszoon's axe hits are only in the weapon's database).
-        let body = cage
-            .variant(&has_tag)
-            .map_or(&[][..], |variant| &variant.windows[..]);
+        let entry = cage.variant(&has_tag);
+        let body = entry.map_or(&[][..], |variant| &variant.windows[..]);
+        // The place of the body's entry, which the paths of the weapon's clips go by.
+        let entry = entry
+            .and_then(|entry| {
+                cage.variants
+                    .iter()
+                    .position(|variant| std::ptr::eq(variant, entry))
+            })
+            .unwrap_or(0);
         let weapon = cage
             .weapon_variant(&has_tag)
             .map_or(&[][..], |variant| &variant.windows[..]);
@@ -2970,7 +2988,6 @@ impl MindState {
             .iter()
             .map(|clip| HomingRun::new(*clip, now_ms, ends_ms))
             .collect();
-        let homing = clips.first();
         // Seconds of a fragment.
         #[allow(
             clippy::cast_possible_truncation,
@@ -2993,42 +3010,33 @@ impl MindState {
             .collect();
         self.swings = self.swings.wrapping_add(1);
         let swing = self.swings;
-        for window in once_each(windows).filter(is_damage) {
+        self.open_swing = Some(OpenSwing {
+            number: swing,
+            moving,
+        });
+        for (index, window) in once_each(windows).filter(is_damage).enumerate() {
             let Some(row) = param_of(window, ai.names.damage_row) else {
                 continue;
             };
-            // Seconds of a fragment.
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "seconds of a fragment"
-            )]
-            let starts_ms = now_ms + (window.start_s * MS_PER_S).round() as u64;
-            // The clip's length: the swing may still reach its target while it is open.
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "seconds of a fragment"
-            )]
-            let open_ms = window.end_s.map_or(0, |end_s| {
-                ((end_s - window.start_s).max(0.0) * MS_PER_S).round() as u64
-            });
-            let at_ms = if moving && window.end_s.is_none() {
-                ON_CONTACT_MS
-            } else {
-                starts_ms
-            };
+            let opens_ms = at_ms(window.start_s);
+            let key = param_of(window, ai.names.damage_key)
+                .map(|key| ai.name(key).to_lowercase())
+                .filter(|key| !key.is_empty());
             self.windows.push(Window {
-                at_ms,
+                at_ms: opens_ms,
                 act: WindowAct::Strike {
                     row,
-                    reach: scaled(
-                        window_reach(ai, shaped(ai, window, weapon), homing),
-                        self.scale,
-                    ),
+                    shape: shape_of_clip(ai, window, weapon, entry).map(|path| StrikeShape {
+                        path: Arc::clone(path),
+                        opens_ms,
+                        scale: self.scale,
+                    }),
                     ranged: None,
-                    open_ms,
-                    hit: param_of(window, ai.names.damage_key).map(|key| (swing, key)),
+                    open_until_ms: Some(window.end_s.map_or(u64::MAX, at_ms)),
+                    hit: Some(SwingHit {
+                        swing,
+                        key: key.unwrap_or_else(|| index.to_string()),
+                    }),
                 },
             });
         }
@@ -3058,7 +3066,7 @@ impl MindState {
                 at_ms,
                 act: WindowAct::Strike {
                     row,
-                    reach: window_reach(ai, window, homing),
+                    shape: None,
                     ranged: Some(RangedWindow {
                         attack,
                         slice: param_of(window, ai.names.slice_override)
@@ -3072,7 +3080,7 @@ impl MindState {
                             .and_then(|speed| speed.parse::<f32>().ok())
                             .filter(|speed| *speed > 0.0),
                     }),
-                    open_ms: 0,
+                    open_until_ms: None,
                     hit: None,
                 },
             });
@@ -3153,14 +3161,6 @@ impl MindState {
         let Some(mut motion) = self.motion else {
             return;
         };
-        let mut mover = Mover {
-            position: *at,
-            yaw: self.yaw,
-            speed_mps: self.speed_mps,
-        };
-        let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
-        let flight = self.flight_goal(ai, *at, target_at);
-        // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
         self.pick_goal(ai, &mut motion.kind, *at, target_at, around.ground);
         let flight = self.flight_goal(ai, *at, target_at);
         let goal = match motion.kind {
@@ -3191,37 +3191,25 @@ impl MindState {
                 WalkStep::Walks => {}
             }
         }
+        let mut mover = Mover {
+            position: *at,
+            yaw: self.yaw,
+            speed_mps: self.speed_mps,
+        };
+        let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
+        // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
         let mut short_of_point = false;
-        let outcome = match &mut motion.kind {
+        let outcome = match motion.kind {
             MotionKind::To(goal) => {
-                let arrived =
-                    steer_along(&mut self.path, &mut mover, *goal, &motion.steering, dt_s);
+                let arrived = steer_along(&mut self.path, &mut mover, goal, &motion.steering, dt_s);
                 short_of_point = !arrived && self.short_of_point(&motion);
                 (arrived || short_of_point).then_some(MotionOutcome::Arrived)
             }
-            MotionKind::Follow {
-                goal,
-                repath_m,
-                around: picker,
-            } => match target_at {
+            MotionKind::Follow { .. } | MotionKind::Flight { .. } => match goal {
                 None => Some(MotionOutcome::Failed),
-                Some(target_at) => {
-                    let stale = goal.is_none_or(|(_, picked_at)| {
-                        picked_at.horizontal_distance(target_at) > *repath_m
-                    });
-                    if stale {
-                        let picked = picker
-                            .and_then(|picker| picker.params(ai, self.archetype))
-                            .and_then(|params| {
-                                self.pick_around(ai, *at, target_at, params, around.ground)
-                            })
-                            .unwrap_or(target_at);
-                        *goal = Some((picked, target_at));
-                    }
-                    goal.and_then(|(point, _)| {
-                        steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
-                            .then_some(MotionOutcome::Arrived)
-                    })
+                Some(point) => {
+                    steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
+                        .then_some(MotionOutcome::Arrived)
                 }
             },
             MotionKind::Strafe {
@@ -3231,36 +3219,10 @@ impl MindState {
                 facing,
             } => match target_at {
                 None => Some(MotionOutcome::Failed),
-                Some(_) if now_ms >= *until_ms => Some(MotionOutcome::Arrived),
+                Some(_) if now_ms >= until_ms => Some(MotionOutcome::Arrived),
                 Some(target_at) => {
-                    mover.strafe_around(
-                        target_at,
-                        *ideal_m,
-                        *left,
-                        (&motion.steering, *facing),
-                        dt_s,
-                    );
+                    mover.strafe_around(target_at, ideal_m, left, (&motion.steering, facing), dt_s);
                     None
-                }
-            },
-            MotionKind::Flight {
-                goal,
-                around: picker,
-            } => match target_at {
-                None => Some(MotionOutcome::Failed),
-                Some(target_at) => {
-                    if goal.is_none() {
-                        *goal = picker.params(ai, self.archetype).and_then(|params| {
-                            self.pick_around(ai, *at, target_at, params, around.ground)
-                        });
-                    }
-                    match *goal {
-                        None => Some(MotionOutcome::Failed),
-                        Some(point) => {
-                            steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
-                                .then_some(MotionOutcome::Arrived)
-                        }
-                    }
                 }
             },
             MotionKind::Away => match (target_at, self.last_damage) {
@@ -3293,13 +3255,6 @@ impl MindState {
                 MotionKind::Follow { .. } => Some(MotionOutcome::Arrived),
                 _ => outcome,
             }
-        };
-        let goal = match motion.kind {
-            MotionKind::To(goal) => Some(goal),
-            MotionKind::Follow { goal, .. } => goal.map(|(point, _)| point),
-            MotionKind::Flight { goal, .. } => goal,
-            MotionKind::Strafe { .. } => None,
-            MotionKind::Away => flight,
         };
         // Its goal is a place that only the walk map closes, and it stands at `place` as near as
         // the map lets a body come: it has arrived there (a player beside a wall).
@@ -3366,50 +3321,6 @@ impl MindState {
                     step_x = mover.position.x,
                     step_y = mover.position.y,
                     "mob move failed: no floor ahead"
-    /// The motion of node `slot` ends with `outcome`; the tree learns of it at once.
-    fn end_motion(&mut self, brain: &mut Brain, slot: Slot, outcome: MotionOutcome) {
-        brain.report_motion(slot, outcome);
-        self.stop_moving();
-        self.next_tick_ms = 0;
-    }
-
-    /// Picks the point that `kind`, a move of the mob at `at`, goes to around its target at
-    /// `target_at`: a move to the target again when the target has moved on, a flight once.
-    fn pick_goal(
-        &mut self,
-        ai: &MobAi,
-        kind: &mut MotionKind,
-        at: Position,
-        target_at: Option<Position>,
-        ground: &(dyn Ground + Sync),
-    ) {
-        let Some(target_at) = target_at else {
-            return;
-        };
-        match kind {
-            MotionKind::Follow {
-                goal,
-                repath_m,
-                around,
-            } if goal.is_none_or(|(_, picked_at)| {
-                picked_at.horizontal_distance(target_at) > *repath_m
-            }) =>
-            {
-                let picked = around
-                    .and_then(|around| around.params(ai, self.archetype))
-                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground))
-                    .unwrap_or(target_at);
-                *goal = Some((picked, target_at));
-            }
-            MotionKind::Flight { goal, around } if goal.is_none() => {
-                *goal = around
-                    .params(ai, self.archetype)
-                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground));
-            }
-            _ => {}
-        }
-    }
-
                 );
                 Some(MotionOutcome::Failed)
             }
@@ -3452,6 +3363,50 @@ impl MindState {
                 self.end_motion(brain, motion.slot, outcome);
             }
             None => self.motion = Some(motion),
+        }
+    }
+
+    /// The motion of node `slot` ends with `outcome`; the tree learns of it at once.
+    fn end_motion(&mut self, brain: &mut Brain, slot: Slot, outcome: MotionOutcome) {
+        brain.report_motion(slot, outcome);
+        self.stop_moving();
+        self.next_tick_ms = 0;
+    }
+
+    /// Picks the point that `kind`, a move of the mob at `at`, goes to around its target at
+    /// `target_at`: a move to the target again when the target has moved on, a flight once.
+    fn pick_goal(
+        &mut self,
+        ai: &MobAi,
+        kind: &mut MotionKind,
+        at: Position,
+        target_at: Option<Position>,
+        ground: &(dyn Ground + Sync),
+    ) {
+        let Some(target_at) = target_at else {
+            return;
+        };
+        match kind {
+            MotionKind::Follow {
+                goal,
+                repath_m,
+                around,
+            } if goal.is_none_or(|(_, picked_at)| {
+                picked_at.horizontal_distance(target_at) > *repath_m
+            }) =>
+            {
+                let picked = around
+                    .and_then(|around| around.params(ai, self.archetype))
+                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground))
+                    .unwrap_or(target_at);
+                *goal = Some((picked, target_at));
+            }
+            MotionKind::Flight { goal, around } if goal.is_none() => {
+                *goal = around
+                    .params(ai, self.archetype)
+                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground));
+            }
+            _ => {}
         }
     }
 
@@ -3559,6 +3514,7 @@ impl TreeMind {
                 turn: None,
                 windows: Vec::new(),
                 swings: 0,
+                open_swing: None,
                 homing: Vec::new(),
                 collision_off_ms: Vec::new(),
                 passed_ms: None,
@@ -3830,7 +3786,6 @@ impl TreeMind {
     /// shows (Observed: retail Blind Seraph cards played `r_Stagger_F`), with its `Stunned`
     /// tag; the tree's plan stops, it holds `AI_Staggered_Tracker`, and its end
     /// ([`STAGGER_EXIT_OFFSET_MS`] before the fragment's) fills the stamina. Whether it started.
-                turn_rad: None,
     fn stagger(
         &mut self,
         ai: &MobAi,
@@ -3875,6 +3830,7 @@ impl TreeMind {
                 action,
                 started_ms: now_ms,
                 serial: self.state.serial,
+                turn_rad: None,
             },
             fragment,
         ));
@@ -4158,6 +4114,13 @@ impl TreeMind {
         self.state
             .passed_ms
             .is_some_and(|(from, to)| (from..=to).contains(&at_ms))
+    }
+
+    /// Whether the action of its swing number `swing` still plays.
+    pub fn plays_swing(&self, swing: u32) -> bool {
+        self.state
+            .open_swing
+            .is_some_and(|open| open.number == swing)
     }
 
     /// Where it faces.
@@ -4705,7 +4668,6 @@ impl TreeMind {
                 min_speed_mps: config.min_speed * speed_scale,
                 acceleration_mps2: config.linear_acceleration * scale,
                 deceleration_mps2: config.linear_deceleration * scale,
-                    turn_rad,
                 turn_rate_deg_s: config.turn_rate_deg,
                 arrival_m: own_arrival_m.unwrap_or(config.arrival_threshold),
             };
@@ -4743,6 +4705,7 @@ impl TreeMind {
                     task,
                     action,
                     done_at_ms,
+                    turn_rad,
                 } => {
                     self.log_decision(ai, others.entity, at, node, task);
                     let tags = self.brain.tags();
@@ -4849,7 +4812,7 @@ impl TreeMind {
                             around: config_index.map(Around::Config),
                         },
                     };
-                    self.state.motion = Some(Motion {
+                    let mut motion = Motion {
                         slot,
                         kind,
                         steering,
@@ -4870,6 +4833,7 @@ impl TreeMind {
                     if motion.start.is_none() {
                         self.state.show_walk(ai, tags, &motion, task, now_ms);
                     }
+                    self.state.motion = Some(motion);
                 }
                 Command::Strafe {
                     slot,
@@ -4902,7 +4866,6 @@ impl TreeMind {
                             number(&strafe.lateral_frequency_min, LATERAL_MIN_FIELD)
                                 .zip(number(&strafe.lateral_frequency_max, LATERAL_MAX_FIELD)),
                             number(&strafe.facing_convergence_rate, FACING_CONVERGENCE_FIELD),
-                        start: None,
                         )
                     };
                     // Seconds of the node.
@@ -4939,6 +4902,7 @@ impl TreeMind {
                         },
                         steering,
                         to_waypoint: false,
+                        start: None,
                     });
                     self.state.start_aim(ai.data(), slot, node);
                     self.state.show(ai, slot, task, now_ms);
@@ -5036,6 +5000,8 @@ impl TreeMind {
                             .extend(targets.into_iter().map(|mob| (mob, *order)));
                     }
                     NodeKind::CompleteOrder => self.state.order = None,
+                    // no beam to switch
+                    NodeKind::SetBeam { .. } => {}
                     NodeKind::UpdateNwTags { main, operations } => {
                         if let Some(tags) = self
                             .state
@@ -5085,8 +5051,6 @@ impl TreeMind {
                 .into_iter()
                 .collect(),
         );
-                    // no beam to switch
-                    NodeKind::SetBeam { .. } => {}
         view
     }
 
@@ -5289,33 +5253,37 @@ fn chase_from_data(data: &AiData, arch: &Archetype, combat_leash: Option<KeyId>)
     false
 }
 
-/// The clip whose shape the hit of damage clip `window` swings: its own, or, when it names no
-/// shape, the clip of the weapon's database `weapon` with the same `DamageTableRow` (Inferred:
-/// the hit written in both databases, as [`MindState::open_windows`] takes it; the weapon's
-/// clip holds the shape of its hit volume). Observed: the undead berserker's
-/// `Berserk_Sword_Swing_Right` holds `Undead_1H_Sword_Slash` at 0.41 s without a shape in its
-/// body's entry, and at 0.40 s with radius 0.25 and half height 0.35 in its weapon's. Without
-/// the shape the Quartermaster of "A Most Mysterious Tablet" (archetype 662) missed a live
-/// player 0.96 to 2.06 m away "out of reach" (VM sim log 2026-11-12 16:53:26 to 16:53:48);
-/// retail, its hits landed 0.99 to 1.31 m away (`12a_msq_08_destroyrune` ledger, 108,777 to
-/// 130,076 ms).
-fn shaped<'a>(ai: &MobAi, window: &'a ProcWindow, weapon: &'a [ProcWindow]) -> &'a ProcWindow {
-    if param_of(window, ai.names.shape_radius).is_some() {
-        return window;
-    }
-    let row = param_of(window, ai.names.damage_row);
-    weapon
-        .iter()
-        .find(|clip| {
-            clip.kind == window.kind
-                && param_of(clip, ai.names.damage_row) == row
-                && param_of(clip, ai.names.shape_radius).is_some()
-        })
-        .unwrap_or(window)
+/// The path of the shape that the hit of damage clip `window` swings while the body's entry
+/// `entry` plays: its own, or, when it names no shape, that of the clip of the weapon's database
+/// `weapon` with the same `DamageTableRow` (Inferred: the hit written in both databases, as
+/// [`MindState::open_windows`] takes it; the weapon's clip holds the shape of its hit volume).
+/// Observed: the undead berserker's `Berserk_Sword_Swing_Right` holds `Undead_1H_Sword_Slash` at
+/// 0.41 s without a shape in its body's entry, and at 0.40 s with radius 0.25 and half height
+/// 0.35 in its weapon's. Without the shape the Quartermaster of "A Most Mysterious Tablet"
+/// (archetype 662) missed a live player 0.96 to 2.06 m away "out of reach" (VM sim log
+/// 2026-11-12 16:53:26 to 16:53:48); retail, its hits landed 0.99 to 1.31 m away
+/// (`12a_msq_08_destroyrune` ledger, 108,777 to 130,076 ms).
+fn shape_of_clip<'a>(
+    ai: &MobAi,
+    window: &'a ProcWindow,
+    weapon: &'a [ProcWindow],
+    entry: usize,
+) -> Option<&'a Arc<ShapePath>> {
+    // A clip of the body's database has one path, one of the weapon's a path per entry.
+    let path = |clip: &'a ProcWindow| {
+        clip.shapes
+            .get(entry)
+            .or_else(|| clip.shapes.first())?
+            .as_ref()
+    };
+    path(window).or_else(|| {
+        let row = param_of(window, ai.names.damage_row);
+        weapon
+            .iter()
+            .filter(|clip| clip.kind == window.kind && param_of(clip, ai.names.damage_row) == row)
+            .find_map(path)
+    })
 }
-
-/// A capsule's length is twice its half height.
-const CAPSULE_ENDS: f32 = 2.0;
 
 const fn point_of(at: Position) -> [f32; 3] {
     [at.x, at.y, at.z]
@@ -5763,12 +5731,15 @@ pub mod test_support {
         Curve, CurveForm, SelectionLimits, TargetInput, TargetSelectionMethod, TargetingProfile,
     };
     use nw_ai::value::{CompareOp, Value};
-    use nw_content::player_attacks::Flight;
+    use std::sync::Arc;
+
+    use nw_content::player_attacks::{Flight, ShapeKind, ShapePath};
     use nw_formats::objectstream::lowercase_crc32;
+    use nw_formats::rigid::Rigid;
 
     use super::{
         AiRates, COMBAT_LEASH_KEY, DAMAGE_CLIP, DAMAGE_ROW_PARAM, DEATH_ALIAS, LookAssets, MobAi,
-        REACTION_ALIAS, RUN_CONFIG, SHAPE_HALF_HEIGHT_PARAM, SHAPE_RADIUS_PARAM,
+        REACTION_ALIAS, RUN_CONFIG,
     };
     use crate::mob_homing::{
         HOMING_CLIP, MAX_ANGLE_PARAM, MOVE_TO_DISTANCE_PARAM, MOVE_TO_DURATION_PARAM,
@@ -5811,8 +5782,9 @@ pub mod test_support {
     /// How near its homing draws it to its target.
     pub const TEST_HOMING_DISTANCE_M: f32 = 1.0;
     const TEST_HOMING_DURATION_S: &str = "0.3";
-    const TEST_SHAPE_RADIUS_M: &str = "0.4";
-    const TEST_SHAPE_HALF_HEIGHT_M: &str = "0.2";
+    const TEST_SHAPE_RADIUS_M: f32 = 0.8;
+    /// Where the sphere of the test attack hangs in front of its mob, m: ahead and up.
+    const TEST_SHAPE_AT_M: [f32; 3] = [0.0, 0.9, 1.0];
     const TEST_HIT_LENGTH_S: f32 = 0.2;
     /// Its run, its combat idle and its idle tasks.
     pub const TEST_RUN_TASK: &str = "Move_Combat_Task";
@@ -5838,6 +5810,17 @@ pub mod test_support {
     /// The test projectile flies straight at this speed.
     pub const TEST_SHOT_SPEED_MPS: f32 = 20.0;
     const TEST_SHOT_LIFETIME_S: f32 = 5.0;
+
+    /// The path of the test attack's hit shape: a sphere that stays in front of the mob.
+    pub fn test_shape_path() -> Arc<ShapePath> {
+        Arc::new(ShapePath {
+            shape: ShapeKind::Sphere {
+                radius_m: TEST_SHAPE_RADIUS_M,
+            },
+            step_ms: 0.0,
+            poses: vec![Rigid::translation(TEST_SHAPE_AT_M)],
+        })
+    }
 
     /// The data of the test archetype.
     pub fn test_ai_data() -> AiData {
@@ -5867,20 +5850,14 @@ pub mod test_support {
                     ),
                     param(&mut build, MOVE_TO_DURATION_PARAM, TEST_HOMING_DURATION_S),
                 ],
+                shapes: Vec::new(),
             },
             ProcWindow {
                 kind: damage,
                 start_s: TEST_HIT_S,
                 end_s: Some(TEST_HIT_S + TEST_HIT_LENGTH_S),
-                params: vec![
-                    param(&mut build, DAMAGE_ROW_PARAM, TEST_MOB_ROW),
-                    param(&mut build, SHAPE_RADIUS_PARAM, TEST_SHAPE_RADIUS_M),
-                    param(
-                        &mut build,
-                        SHAPE_HALF_HEIGHT_PARAM,
-                        TEST_SHAPE_HALF_HEIGHT_M,
-                    ),
-                ],
+                params: vec![param(&mut build, DAMAGE_ROW_PARAM, TEST_MOB_ROW)],
+                shapes: vec![Some(test_shape_path())],
             },
         ];
         build.action(
@@ -6044,7 +6021,6 @@ pub mod test_support {
         let (block, broken, broken_guard) = (
             name("Block"),
             name("BlockBroken"),
-            end_offset_s: None,
             name(super::BROKEN_GUARD_ACTION),
         );
         let list = name("damned_block.actionlist");
@@ -6068,6 +6044,7 @@ pub mod test_support {
             weapon_variants: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -6151,7 +6128,6 @@ pub mod test_support {
             name("r_Stagger"),
             name(super::ENABLE_STAGGER_EFFECT),
             name("Stunned"),
-            end_offset_s: None,
         );
         name(super::STAGGER_TRACKER_EFFECT);
         let list = name("baseai_stagger.actionlist");
@@ -6175,6 +6151,7 @@ pub mod test_support {
             weapon_variants: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -6737,6 +6714,7 @@ mod tests {
             start_s: FROM_S,
             end_s: Some(TO_S),
             params: vec![(data.intern(ACTOR_COLLISION_PARAM), data.intern(PARAM_TRUE))],
+            shapes: Vec::new(),
         };
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack task");
         let action = data.grids[0].action(task).expect("its action");
@@ -6762,6 +6740,15 @@ mod tests {
             last_ms = now_ms;
             let end = mind
                 .state
+                .clear_of(START, through, Some(player), &[], 0.0, now_ms);
+            let off = (500..1_000).contains(&now_ms);
+            assert_eq!(end == through, off, "at {now_ms}");
+        }
+        for (at_ms, off) in [(400, false), (500, true), (900, true), (1_000, false)] {
+            assert_eq!(mind.passed_bodies(at_ms), off, "shown later, at {at_ms}");
+        }
+        mind.state.end_attack();
+        assert!(!mind.state.passes_bodies(700), "the action ended");
         let mut end_of_walk = |kind| {
             mind.state.motion = Some(Motion {
                 slot: 1,
@@ -6783,15 +6770,6 @@ mod tests {
             around: Around::Config(0),
         };
         assert_eq!(end_of_walk(flight), through, "a flight goes on");
-                .clear_of(START, through, Some(player), &[], 0.0, now_ms);
-            let off = (500..1_000).contains(&now_ms);
-            assert_eq!(end == through, off, "at {now_ms}");
-        }
-        for (at_ms, off) in [(400, false), (500, true), (900, true), (1_000, false)] {
-            assert_eq!(mind.passed_bodies(at_ms), off, "shown later, at {at_ms}");
-        }
-        mind.state.end_attack();
-        assert!(!mind.state.passes_bodies(700), "the action ended");
     }
 
     /// A mob's step stops where its body meets the player's: its body's middle (its offset at its
@@ -7371,7 +7349,6 @@ mod tests {
                     tasks: Vec::new(),
                 }),
                 next: 0,
-                start: None,
                 backwards: false,
                 task_s: 0.0,
                 reached: None,
@@ -7381,6 +7358,7 @@ mod tests {
                 kind: MotionKind::To(point),
                 steering: PATROL_WALK,
                 to_waypoint,
+                start: None,
             });
             let mut at = START;
             let mut moved_ms = 0;
@@ -7778,32 +7756,32 @@ mod tests {
         assert!(walk.wait_s() < 0.0, "no duration: the single task");
     }
 
+    /// A clip of the weapon's database hangs on the hand of the body's entry that plays, and a
+    /// body's clip without a shape takes the one of the weapon's clip with its row.
     #[test]
-    fn a_damage_window_reaches_by_its_shape_and_faces_by_its_homing() {
+    fn a_damage_clip_swings_the_path_of_the_entry_that_plays() {
+        use super::test_support::{TEST_MOB_ROW, test_shape_path};
         let mut data = test_ai_data();
-        let mut name = |text: &str| {
-            data.name_id(text).unwrap_or_else(|| {
-                data.names.push(text.to_owned());
-                (data.names.len() - 1) as NameId
+        let moved = |ahead_m: f32| {
+            Arc::new(ShapePath {
+                poses: vec![nw_formats::rigid::Rigid::translation([0.0, ahead_m, 1.0])],
+                ..(*test_shape_path()).clone()
             })
         };
-        let damage = ProcWindow {
-            kind: name(DAMAGE_CLIP),
-            start_s: 0.7,
-            end_s: Some(0.9),
-            params: vec![
-                (name(SHAPE_RADIUS_PARAM), name("0.40000001")),
-                (name(SHAPE_HALF_HEIGHT_PARAM), name("0.2")),
-            ],
+        let (first, second) = (moved(1.0), moved(2.0));
+        let params = vec![(data.intern(DAMAGE_ROW_PARAM), data.intern(TEST_MOB_ROW))];
+        let clip = |shapes| ProcWindow {
+            kind: data.name_id(DAMAGE_CLIP).expect("the clip"),
+            start_s: 0.0,
+            end_s: None,
+            params: params.clone(),
+            shapes,
         };
-        let homing = crate::mob_homing::HomingClip::from_params(
-            0.0,
-            None,
-            [
-                (crate::mob_homing::RADIUS_PARAM, "5"),
-                (crate::mob_homing::MAX_ANGLE_PARAM, "180"),
-            ],
-        );
+        let body = clip(vec![None]);
+        let weapon = [clip(vec![
+            Some(Arc::clone(&first)),
+            Some(Arc::clone(&second)),
+        ])];
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         for (entry, path) in [(0, &first), (1, &second)] {
             assert_eq!(shape_of_clip(&ai, &weapon[0], &weapon, entry), Some(path));
@@ -8219,7 +8197,7 @@ mod tests {
     /// The sim has no projectile or beam of a tree node (Unknown in the AI data). the projectile
     /// node fails, the beam node does not: retail bosses play the move after it
     #[test]
-    fn a_tree_projectile_or_beam_fails() {
+    fn a_tree_projectile_fails_and_a_beam_step_is_done() {
         let ai = test_ai(&[]);
         let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let view = mind.state.view(&ai, START, 0, false);
@@ -8240,7 +8218,7 @@ mod tests {
             lock_target: false,
         };
         assert!(!view.can_act(&projectile, None));
-        assert!(!view.can_act(&beam, None));
+        assert!(view.can_act(&beam, None));
     }
 
     /// The tree reads the effects the sim holds on the mob (a player's stun), and the effects
@@ -9446,6 +9424,7 @@ mod tests {
                 start_s: 0.0,
                 end_s: None,
                 params: vec![(build.name(DAMAGE_ROW_PARAM), build.name(TRAMPLE_ROW))],
+                shapes: vec![Some(super::test_support::test_shape_path())],
             }]
         });
         data.archetypes[0].damage_table_id = table;
