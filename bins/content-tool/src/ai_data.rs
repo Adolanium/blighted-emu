@@ -2754,7 +2754,7 @@ fn entries<'a>(
 ) -> impl Iterator<Item = (&'a str, &'a Fragment)> {
     adb.into_iter()
         .flat_map(|(path, clips)| clips.fragments.iter().map(move |entry| (path, entry)))
-        .filter(move |(_, entry)| entry.name == fragment)
+        .filter(move |(_, entry)| entry.is_named(fragment))
 }
 
 /// The entry `entry` of `length` with its procedural clips `windows`.

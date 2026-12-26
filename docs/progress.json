@@ -4169,6 +4169,10 @@
             {
               "check": "The gorilla of the Hercyne and the elemental gorilla boss of the catacombs attack (2026-12-26, tests, not played), as in 16 retail fights. Before, both had the tree of another gorilla that picks none of their attacks, so they only ran at the player. Their attack rhythm is not yet as on retail.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob's move finds its animation in every spelling of its name (2026-12-26, tests, not played). The skeletons' two-hand whirlwind is spelled in two ways in the game's files, so they almost never did it. In play against the recorded fights it now comes about as often as on retail.",
+              "proof": "tests"
             }
           ]
         },

@@ -1209,6 +1209,15 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    /// Whether this is an entry of fragment `name`, in any case.
+    ///
+    /// The game's files spell some fragments in two ways: `skeleton.grid` and its action list say
+    /// `Attack_2H_Whirlwind`, the animation database `Attack_2h_Whirlwind`. Retail skeletons play
+    /// it (Observed, 140 times); no database holds two spellings of one name.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
     /// The body's animation: the first clip of the animation layers with a weight above 0, else
     /// the first clip (Inferred: the dagger's attacks and the rapier's third have only clips of
     /// weight 0, and they swing the weapon in the game, so the clip is played all the same).
@@ -1545,7 +1554,7 @@ impl AnimDatabase {
             .fragments
             .iter()
             .filter(|fragment| {
-                fragment.name == name
+                fragment.is_named(name)
                     && fragment.frag_tags.is_empty()
                     && fragment.tags.iter().all(has)
             })
@@ -5176,6 +5185,11 @@ mod tests {
             adb.options("r_Death", &["BlightFiend"]).len(),
             1,
             "only the tagged one: it has more tags"
+        );
+        assert_eq!(
+            adb.options("r_death", &["Base"]).len(),
+            2,
+            "a grid may spell the fragment in another case"
         );
         assert_eq!(
             adb.best("r_Death", &["Base"])
