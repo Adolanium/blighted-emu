@@ -96,6 +96,7 @@ use crate::errand::{
 };
 use crate::fish::{self, POLE_RECIPE};
 use crate::governor;
+use crate::hang::is_over_floor;
 use crate::quest::{ItemAct, MAIN_STORY_KIND, QuestNext, flat};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
@@ -380,6 +381,8 @@ const ENTERED_PLACE: [f32; 2] = [7597.62, 3897.08];
 const MOST_WAY_M: f32 = 1_500.0;
 const NEAR_PLACE_M: f32 = 25.0;
 const ARRIVE_M: f32 = 1.5;
+/// How near the bot goes to the floor it stood on before it plays an act, m.
+const FLOOR_ARRIVE_M: f32 = 0.3;
 /// How long after its last step a stop still counts as going on, ms: longer than a recipe plays
 /// (live 2026-12-26 02:22:48 UTC: the wardrobe put a helmet on again 0.3 s after the tour took it
 /// off).
@@ -3200,6 +3203,8 @@ pub struct Tour {
     way_from_ms: u64,
     /// When it was last between two acts of one stop, ms.
     acting_ms: Option<u64>,
+    /// Where it last stood on the floor.
+    floor: Option<[f32; 2]>,
 }
 
 impl Default for Tour {
@@ -3209,6 +3214,7 @@ impl Default for Tour {
             notes: Notes::default(),
             way_from_ms: 0,
             acting_ms: None,
+            floor: None,
         }
     }
 }
@@ -3225,9 +3231,26 @@ impl Tour {
         }
     }
 
+    /// The way back to the floor of a bot that stands on a thing over it (live 2026-12-26
+    /// 02:50:40 UTC: it stood still on a leaning beam, and the stop rule ended the session).
+    fn off_a_thing(&mut self, scene: &Scene<'_>) -> Option<QuestNext> {
+        let over_floor = scene.world.own_state().is_some_and(is_over_floor);
+        if !over_floor || scene.world.swims() || scene.world.mounted() {
+            self.floor = Some(scene.here);
+            return None;
+        }
+        self.floor
+            .filter(|floor| distance(scene.here, *floor) > FLOOR_ARRIVE_M)
+            .map(|floor| QuestNext::Walk {
+                to: floor.into(),
+                arrive_m: FLOOR_ARRIVE_M,
+            })
+    }
+
     /// The next step of the tour; `None` when no stop is due.
     pub fn step(&mut self, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
         self.notes.guide = Some(Arc::clone(errands.guide()));
+        let off = self.off_a_thing(scene);
         for (stop, visit) in STOPS.iter().zip(&mut self.visits) {
             let Some(act) = stop.acts.get(visit.played) else {
                 continue;
@@ -3257,6 +3280,9 @@ impl Tour {
                         self.way_from_ms = scene.now_ms + WAY_AGAIN_MS;
                     }
                     Ok(next)
+                }
+                Ok(None) if off.is_some() && matches!(stop.at, At::Anywhere | At::Open) => {
+                    return off;
                 }
                 Ok(None) if scene.now_ms < self.notes.from_ms => Ok(QuestNext::Stand),
                 Ok(None) => visit.play(*act, scene, &mut self.notes),
@@ -3317,6 +3343,7 @@ mod tests {
     use nw_messages::travel_states::{CampRef, CampingState, HouseDataRef, PlayerHousingState};
     use nw_messages::war_signup::SIDE_DEFENDER;
 
+    use crate::hang::HANG_DISTANCE;
     use crate::sends::Need;
 
     use super::*;
@@ -4134,6 +4161,38 @@ mod tests {
             }
         }
         assert!(played > 1);
+    }
+
+    #[test]
+    fn a_bot_goes_back_to_the_floor_before_an_act() {
+        const FLOOR: [f32; 2] = [5.0, 5.0];
+        const BEAM: [f32; 2] = [6.0, 5.0];
+        let on_floor = World::default().over_floor(HANG_DISTANCE - 1);
+        let on_beam = World::default().over_floor(HANG_DISTANCE);
+        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+        let mut tour = Tour::default();
+        let mut step = |world, here, now_ms| {
+            let scene = Scene {
+                world,
+                here,
+                now_ms,
+                near: &[],
+            };
+            tour.step(&mut errands, &scene)
+        };
+        assert!(matches!(
+            step(&on_floor, FLOOR, 0),
+            Some(QuestNext::Play { .. })
+        ));
+        let back = QuestNext::Walk {
+            to: FLOOR.into(),
+            arrive_m: FLOOR_ARRIVE_M,
+        };
+        assert_eq!(step(&on_beam, BEAM, ACT_PAUSE_MS), Some(back));
+        assert!(matches!(
+            step(&on_beam, FLOOR, ACT_PAUSE_MS),
+            Some(QuestNext::Play { .. })
+        ));
     }
 
     #[test]

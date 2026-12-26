@@ -17,7 +17,7 @@ const RUN_STATE: u64 = 26;
 const BODY_LAYER: usize = 0;
 /// From this height of the feet over the floor (`distGround`, a byte over 10 m) a body in any
 /// state hangs: 0.25 m, more than a rest on uneven ground (our choice).
-const HANG_DISTANCE: u8 = 7;
+pub(crate) const HANG_DISTANCE: u8 = 7;
 /// How long the body stays at one place before the bot stops.
 const HANG_MS: u64 = 10_000;
 /// How far a body that hangs may move, m.
@@ -76,9 +76,14 @@ fn body_state(state: &KeptState) -> Option<u64> {
 
 fn is_held(state: &KeptState) -> bool {
     body_state(state).is_some_and(|state| [SWIM_STATE, FALL_STATE, RUN_STATE].contains(&state))
-        || state
-            .ground_distance
-            .is_some_and(|distance| distance >= HANG_DISTANCE)
+        || is_over_floor(state)
+}
+
+/// Whether the body of `state` is so high over the floor that it hangs once it stays there.
+pub fn is_over_floor(state: &KeptState) -> bool {
+    state
+        .ground_distance
+        .is_some_and(|distance| distance >= HANG_DISTANCE)
 }
 
 /// How far the body of `state` may move and still hang, m.

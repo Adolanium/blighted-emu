@@ -1261,6 +1261,18 @@ impl World {
         }
     }
 
+    /// This world with the own feet `ground_distance` over the floor.
+    #[cfg(test)]
+    pub(crate) fn over_floor(self, ground_distance: u8) -> Self {
+        Self {
+            own_state: Some(KeptState {
+                ground_distance: Some(ground_distance),
+                ..KeptState::default()
+            }),
+            ..self
+        }
+    }
+
     /// A world of a member of the raid `raid` with a structure of it at `place`, at `health` of
     /// `most`.
     #[cfg(test)]
