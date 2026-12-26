@@ -119,6 +119,20 @@ pub fn floor_line(
     LineStart::new(ground, from).line(ground, to, max_slope_deg)
 }
 
+/// The end of the first step of the [`floor_line`] from `from` to `to`, checked at the same
+/// places as the whole line. A shorter line to a place on the way is checked at other places, and
+/// can meet a closed cell of the walk map that the whole line steps over: a bloated corpse at
+/// (10418.54, 3305.83) failed 67 steps of 0.33 and 0.36 m on a way whose search went on in steps
+/// of 0.47 m (play of 2026-12-26).
+pub fn first_floor_step(
+    ground: &dyn Ground,
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+) -> Option<Position> {
+    LineStart::new(ground, from).steps(ground, to, max_slope_deg, 1)
+}
+
 /// The start of a [`floor_line`]: the lines of a search that begin at one place share it.
 #[derive(Debug, Clone, Copy)]
 struct LineStart {
@@ -148,6 +162,17 @@ impl LineStart {
         to: Position,
         max_slope_deg: Option<f32>,
     ) -> Option<Position> {
+        self.steps(ground, to, max_slope_deg, u32::MAX)
+    }
+
+    /// The end of the first steps, at most `most`, of the [`floor_line`] from here to `to`.
+    fn steps(
+        self,
+        ground: &dyn Ground,
+        to: Position,
+        max_slope_deg: Option<f32>,
+        most: u32,
+    ) -> Option<Position> {
         let Self {
             from,
             stand: mut last,
@@ -166,7 +191,7 @@ impl LineStart {
         // of the walk map that the line is in ([`ring_end`]).
         let mut open_at = last;
         let mut beyond_ring = None;
-        for step in 1..=steps {
+        for step in 1..=steps.min(most) {
             // A few hundred steps.
             #[allow(clippy::cast_precision_loss, reason = "a few hundred steps")]
             let share = step as f32 / steps as f32;

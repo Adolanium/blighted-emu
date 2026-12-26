@@ -71,7 +71,8 @@ use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_REACH_M, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
-    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
+    WAYPOINT_REACHED_M, find_path, first_floor_step, floor_line, height_after_move,
+    stand_after_move,
 };
 use nw_sim_core::{
     CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
@@ -3294,6 +3295,12 @@ impl MindState {
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
         let mut short_of_point = false;
+        // The place on its way that it steers at in this step; a strafe looks at no way.
+        let steered_at = self
+            .path
+            .as_ref()
+            .filter(|_| !matches!(motion.kind, MotionKind::Strafe { .. }))
+            .and_then(PathPlan::next_point);
         let outcome = match motion.kind {
             MotionKind::To(goal) => {
                 let arrived = steer_along(
@@ -3383,7 +3390,18 @@ impl MindState {
         {
             self.forget_other_goals(goal);
         }
-        let outcome = match floor_move(ground, *at, mover.position, max_slope) {
+        // The map refuses a step of a tick on a way whose search stepped over the closed cells
+        // there: the mob walks over them at its own speed, no further than that step went.
+        let on_the_way = || {
+            let point = steered_at.filter(|_| self.path.is_some())?;
+            let over = first_floor_step(ground, *at, point, max_slope)?;
+            let step = mover.position;
+            let past = at.horizontal_distance(step) > at.horizontal_distance(over);
+            let to = if past { over } else { step };
+            floor_line(&OffMap(ground), *at, to, max_slope).map(|end| (end, true))
+        };
+        let moved = floor_move(ground, *at, mover.position, max_slope).or_else(on_the_way);
+        let outcome = match moved {
             Some((on_floor, straight)) => {
                 *at = stand_after_move(ground, on_floor);
                 self.keep_trail(ai, *at);
@@ -7179,6 +7197,149 @@ mod tests {
             nearest = nearest.min(at.horizontal_distance(player));
         }
         assert!(nearest <= TEST_REACH_M, "it got to its target: {nearest}");
+    }
+
+    /// A lane that goes east from [`START`], with strips across it that the walk map closes: a
+    /// step of 0.3 m from [`START`] ends in the second strip and has its middle in the first, and
+    /// the steps of a way search go over both. With `wall`, a wall stands in the second strip.
+    struct Strips {
+        wall: bool,
+    }
+
+    impl Strips {
+        const CLOSED_M: [(f32, f32); 2] = [(0.1, 0.2), (0.28, 0.6)];
+        const WALL_M: f32 = 0.45;
+        const LANE_HALF_M: f32 = 0.05;
+    }
+
+    impl Ground for Strips {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn blocked(&self, from: Position, to: Position) -> bool {
+            let face = START.x + Self::WALL_M;
+            self.wall && from.x.min(to.x) <= face && from.x.max(to.x) >= face
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.closed_by_walk_map(feet)
+        }
+
+        fn closed_by_walk_map(&self, feet: Position) -> bool {
+            let (x, y) = (feet.x - START.x, feet.y - START.y);
+            x < -Self::LANE_HALF_M
+                || y.abs() > Self::LANE_HALF_M
+                || Self::CLOSED_M
+                    .iter()
+                    .any(|(west, east)| (*west..=*east).contains(&x))
+        }
+    }
+
+    /// Play of 2026-12-26: a corpse stood for good on a way that its search had found, as the
+    /// steps of its ticks ended in a closed strip of the walk map.
+    #[test]
+    fn a_mob_walks_a_way_whose_strip_refuses_the_step_of_a_tick() {
+        const STEP_MS: u64 = 150;
+        const STEP_M: f32 = 0.3;
+        const UNTIL_MS: u64 = 10_000;
+        const SLOT: Slot = 1;
+        const WALK: Steering = Steering {
+            max_speed_mps: 2.0,
+            min_speed_mps: 2.0,
+            acceleration_mps2: 10.0,
+            deceleration_mps2: 10.0,
+            turn_rate_deg_s: 720.0,
+            arrival_m: 0.1,
+        };
+        /// The body of a player lets the mob come this far, into the second strip.
+        const BEFORE_A_PLAYER_M: f32 = 0.5;
+        const ROUNDING_M: f32 = 1e-3;
+        const OPEN: Strips = Strips { wall: false };
+        let ai = test_ai(&[]);
+        let goal = east(3.0);
+        let way = PathPlan {
+            goal,
+            points: vec![goal],
+            next: 0,
+            complete: true,
+            held_by_radius: false,
+            off_map: false,
+            narrow: false,
+        };
+        let searched = find_path(&OPEN, START, goal, None, MOB_BODY.radius_m, false);
+        assert_eq!(searched.as_ref(), Some(&way), "the search's way");
+        // Where a move of `kind` ends that has the way from its start, and whether it asked for
+        // another way.
+        let walk = |ground: &Strips, kind, player: Option<Position>| {
+            assert_eq!(floor_move(ground, START, east(STEP_M), None), None);
+            let seen = player.map(|position| Seen {
+                entity: 7,
+                position,
+            });
+            let mut mind =
+                TreeMind::new(&ai, 0, START, yaw_toward(START, goal), 1, None).expect("a tree");
+            mind.state.path = Some(way.clone());
+            mind.state.motion = Some(Motion {
+                slot: SLOT,
+                kind,
+                steering: WALK,
+                to_waypoint: false,
+                start: None,
+            });
+            let mut at = START;
+            for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+                let before = at;
+                let around = Surroundings {
+                    now_ms,
+                    seen: seen.as_slice(),
+                    ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                };
+                #[allow(clippy::cast_precision_loss, reason = "a step of a few ticks")]
+                let dt_s = STEP_MS as f32 / MS_PER_S;
+                mind.state
+                    .move_and_turn(&ai, &mut mind.brain, &mut at, player, &around, dt_s);
+                assert!(
+                    before.horizontal_distance(at) <= STEP_M + ROUNDING_M,
+                    "no faster than its walk: {before:?} {at:?}"
+                );
+                if mind.state.motion.is_none() {
+                    break;
+                }
+            }
+            (
+                at,
+                mind.state.next_path_ms > 0 || mind.state.path_misses > 0,
+            )
+        };
+        let to_goal = MotionKind::To(goal);
+        let (end, asked) = walk(&OPEN, to_goal, None);
+        assert!(
+            end.horizontal_distance(goal) <= WALK.arrival_m,
+            "it walks the way: {end:?}"
+        );
+        assert!(!asked, "it walks the way that it has");
+        let (walled, _) = walk(&Strips { wall: true }, to_goal, None);
+        assert_eq!(walled, START, "no step goes through a wall");
+        let player = east(TEST_STOP_M + BEFORE_A_PLAYER_M);
+        let (beside, _) = walk(&OPEN, to_goal, Some(player));
+        assert!(
+            beside.horizontal_distance(player) >= TEST_STOP_M - ROUNDING_M,
+            "no step goes into a player: {beside:?}"
+        );
+        let strafe = MotionKind::Strafe {
+            ideal_m: (0.0, 10.0),
+            left: true,
+            until_ms: UNTIL_MS,
+            facing: StrafeFacing::TurnRate,
+        };
+        let (strafed, _) = walk(&OPEN, strafe, Some(east(5.0)));
+        assert_eq!(strafed, START, "an old way opens no strip to a strafe");
     }
 
     /// The first answer of `pool`, waited for up to a few seconds.
