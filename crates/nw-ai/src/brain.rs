@@ -1175,7 +1175,10 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         for (index, child) in children.iter().enumerate() {
             let mark = choices.len();
             match self.plan(slot_of(slot, index), *child, choices) {
-                Some(utility) => best = best.max(utility),
+                Some(utility) => {
+                    planned = true;
+                    best = best.max(utility);
+                }
                 None if permissive => {
                     choices.truncate(mark);
                     choices.push((slot_of(slot, index), SKIPPED_CHILD));
@@ -1183,7 +1186,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 None => return None,
             }
         }
-        Some(best)
+        planned.then_some(best)
     }
 
     fn plan_first(
@@ -1214,6 +1217,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         let NodeKind::UtilitySelector {
             method,
             top_n,
+        let mut planned = !permissive;
             preserve_if_no_change,
             always_preserve,
             ..
@@ -1567,11 +1571,11 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     };
                     match self.exec(slot_of(slot, index), *child, target) {
                         Status::Running => return Status::Running,
-                        Status::Failure if !permissive => {
+                        Status::Failure => {
                             self.remove(slot);
                             return Status::Failure;
                         }
-                        _ => index += 1,
+                        Status::Success => index += 1,
                     }
                 }
             }
@@ -3313,10 +3317,13 @@ mod tests {
     #[test]
     fn permissive_sequences_parallels_and_always_succeed_finish_as_the_client_logs() {
         let mut build = Build::default();
-        let missing = build.cage_params("NotInGrid");
-        let failing = build.node(NodeKind::Cage(Box::new(missing)));
+        let never = build.gore("Never");
+        let unplanned = build.node(NodeKind::RandomChance {
+            child: Some(never),
+            rate: Param::literal(Value::Float(0.0)),
+        });
         let after = build.gore("After");
-        let children = build.children(&[failing, after]);
+        let children = build.children(&[unplanned, after]);
         let permissive = build.node(NodeKind::PermissiveSequencer(children));
         let heal = build.gore("Heal");
         let spec = build.cooldown_spec("Heal", 30.0, 30.0);
@@ -3506,6 +3513,38 @@ mod scale_tests {
         distance: f32,
         angle: f32,
         has_target: bool,
+    /// Observed (client): `FUN_142635b20` fails a permissive sequence whose child fails while it
+    /// runs, and `FUN_142635340` one of which no child plans.
+    #[test]
+    fn a_permissive_sequence_fails_with_a_running_child_or_with_no_child_planned() {
+        let mut build = Build::default();
+        let missing = build.cage_params("NotInGrid");
+        let failing = build.node(NodeKind::Cage(Box::new(missing)));
+        let never = build.gore("Never");
+        let children = build.children(&[failing, never]);
+        let stops = build.node(NodeKind::PermissiveSequencer(children));
+        let forced = build.node(NodeKind::AlwaysSucceed {
+            child: Some(stops),
+            during_evaluation: false,
+            during_execution: true,
+        });
+        let unlikely = build.gore("Unlikely");
+        let chance = build.node(NodeKind::RandomChance {
+            child: Some(unlikely),
+            rate: Param::literal(Value::Float(0.0)),
+        });
+        let children = build.children(&[chance]);
+        let empty = build.node(NodeKind::PermissiveSequencer(children));
+        let idle = build.idle("Idle");
+        let next = build.selector(&[empty, idle]);
+        let root = build.sequence(&[forced, next]);
+        let data = build.finish(root);
+        assert_eq!(
+            run(&data, &mut brain(&data), &mut TestWorld::default(), 0),
+            ["Idle"]
+        );
+    }
+
     }
 
     impl World for MobWorld {
