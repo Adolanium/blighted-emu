@@ -225,7 +225,7 @@ impl SimWorld {
             .world
             .query::<(Entity, &Player, &Body, &Vitals)>()
             .iter(&self.world)
-            .filter(|(_, _, _, vitals)| !vitals.health.is_dead())
+            .filter(|(_, _, _, vitals)| !vitals.is_dead())
             .map(|(entity, _, body, _)| (entity, body.motion.position()))
             .collect();
         // The box first: a load run with 110 players spent a seventh of the sim's time in the
@@ -769,7 +769,7 @@ mod tests {
             .world
             .query::<(Entity, &Player, &Body, &Vitals)>()
             .iter(&world.world)
-            .filter(|(_, _, _, vitals)| !vitals.health.is_dead())
+            .filter(|(_, _, _, vitals)| !vitals.is_dead())
             .map(|(entity, _, body, _)| (entity, body.motion.position()))
             .collect();
         world.effect_area_runs.level.resize(level.len(), Vec::new());

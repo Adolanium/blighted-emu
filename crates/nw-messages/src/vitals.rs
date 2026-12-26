@@ -352,19 +352,17 @@ impl VitalsState {
         Self::creature_change(health, Some(FIRST_DAMAGE_FLAGS))
     }
 
+    /// A change of a player's health to `health`, with `healthChangeFlags`
+    /// [`FIRST_DAMAGE_FLAGS`] on its `first_damage`. Its life goes in
+    /// [`Self::player_life`] alone: at 0 health it can be at death's door.
+    pub fn player_health(health: u32, first_damage: bool) -> Self {
+        Self::health_change(health, first_damage.then_some(FIRST_DAMAGE_FLAGS), None)
+    }
+
     /// A player's death or new life: its health `health`, its `vitalsData` `data` and
     /// `healthChangeFlags` [`FIRST_DAMAGE_FLAGS`] (retail `01 0d <health> <data> 03`).
-    #[allow(clippy::cast_precision_loss, reason = "health stays far below 2^24")]
     pub fn player_life(health: u32, data: VitalsData) -> Self {
-        Self {
-            slot_0: Some(VitalsSlot0 {
-                health_amount: Some(health as f32),
-                health_change_flags: Some(FIRST_DAMAGE_FLAGS),
-                vitals_data: Some(data),
-                ..VitalsSlot0::default()
-            }),
-            slot_1: None,
-        }
+        Self::health_change(health, Some(FIRST_DAMAGE_FLAGS), Some(data))
     }
 
     /// A player's changed `invulnerability` (`sources`) and `displayImmuneWhenInvulnerable`
@@ -413,13 +411,22 @@ impl VitalsState {
         };
     }
 
-    #[allow(clippy::cast_precision_loss, reason = "health stays far below 2^24")]
     fn creature_change(health: u32, health_change_flags: Option<u8>) -> Self {
+        let dead = (health == 0).then_some(VitalsData::DEAD);
+        Self::health_change(health, health_change_flags, dead)
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "health stays far below 2^24")]
+    fn health_change(
+        health: u32,
+        health_change_flags: Option<u8>,
+        vitals_data: Option<VitalsData>,
+    ) -> Self {
         Self {
             slot_0: Some(VitalsSlot0 {
                 health_amount: Some(health as f32),
                 health_change_flags,
-                vitals_data: (health == 0).then_some(VitalsData::DEAD),
+                vitals_data,
                 ..VitalsSlot0::default()
             }),
             slot_1: None,
