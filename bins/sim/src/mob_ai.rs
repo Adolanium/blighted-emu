@@ -2077,7 +2077,10 @@ impl MindState {
     /// waypoint reached and no failed move, seen walking in place against a tree). A move to a
     /// place without a way stays where it gets no nearer the place: a mob whose home is in a
     /// rock walked around the rock for good, each step a free side step, and took no hits. It
-    /// fails only when a search to this place ended with no way ([`Self::no_way_to`]).
+    /// fails only when a search to this place ended with no way ([`Self::no_way_to`]). A mob
+    /// that a body holds on a way it has not walked keeps the way and searches again, until its
+    /// searches wait the longest: a failed walk home ends the reset where the mob stands, and
+    /// the retail trees start it again only past the leash (`DistanceLeash`).
     fn stalled(
         &mut self,
         ai: &MobAi,
@@ -2113,14 +2116,21 @@ impl MindState {
         }
         self.stall = Some((at, now_ms));
         tracing::debug!(x = at.x, y = at.y, z = at.z, "mob move stalled");
-        let at_way_end = self
-            .path
-            .take()
-            .is_some_and(|plan| !plan.complete && plan.walked());
-        if to_a_place && at_way_end {
+        let way = self.path.take();
+        if to_a_place
+            && way
+                .as_ref()
+                .is_some_and(|plan| !plan.complete && plan.walked())
+        {
             return true;
         }
         if to_a_place && self.no_way_to == Some(goal) {
+            let held_on = way.filter(|plan| !plan.walked());
+            if held_on.is_some() && self.path_misses <= PATH_BACKOFF_DOUBLINGS {
+                self.plan_way(ai, around, at, goal);
+                self.path = self.path.take().or(held_on);
+                return false;
+            }
             self.path = self
                 .resetting(ai)
                 .then(|| self.trail_back(ai, around.ground, at, goal))
@@ -7478,6 +7488,66 @@ mod tests {
         assert!(at.horizontal_distance(home) <= 1.0, "home: {at:?}");
     }
 
+    /// A body holds the mob on a way that ends beside its home in a rock: the walk home does not
+    /// end there, and goes on to the rock when the body is gone.
+    #[test]
+    fn a_mob_held_on_a_way_that_ends_beside_its_home_goes_on_when_it_is_free() {
+        const STEP_MS: u64 = 33;
+        const HELD_MS: std::ops::Range<u64> = 2_500..5_500;
+        const UNTIL_MS: u64 = 30_000;
+        const SLOT: Slot = 1;
+        let ai = test_ai(&[]);
+        let home = PointRock::BehindWall.point();
+        let mut mind = TreeMind::new(&ai, 0, home, 0.0, 1, None).expect("a tree");
+        mind.state.statuses.push(ai.names.reset.expect("a reset"));
+        mind.state.motion = Some(Motion {
+            slot: SLOT,
+            kind: MotionKind::To(home),
+            steering: Steering {
+                max_speed_mps: 2.0,
+                min_speed_mps: 2.0,
+                acceleration_mps2: 30.0,
+                deceleration_mps2: 30.0,
+                turn_rate_deg_s: 720.0,
+                arrival_m: 0.1,
+            },
+            to_waypoint: false,
+            start: None,
+        });
+        let mut at = START;
+        for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+            let around = Surroundings {
+                now_ms,
+                seen: &[],
+                ground: &PointRock::BehindWall,
+                health_share: 1.0,
+                entity: 1,
+                mobs: &[],
+                held: None,
+                paths: None,
+            };
+            let held_at = at;
+            #[allow(clippy::cast_precision_loss, reason = "a step of a tick")]
+            let dt_s = STEP_MS as f32 / MS_PER_S;
+            mind.state
+                .move_and_turn(&ai, &mut mind.brain, &mut at, None, &around, dt_s);
+            if HELD_MS.contains(&now_ms) {
+                at = held_at;
+                assert_eq!(mind.state.no_way_to, Some(home), "its way ends short");
+                assert!(mind.state.path.is_some(), "it has a way at {now_ms} ms");
+                assert!(mind.state.motion.is_some(), "it ended at {now_ms} ms");
+            }
+            if mind.state.motion.is_none() {
+                break;
+            }
+        }
+        assert!(mind.state.motion.is_none(), "it stands at the way's end");
+        assert!(
+            at.horizontal_distance(home) <= PointRock::HALF_M + GOAL_REACH_M,
+            "beside the rock: {at:?}"
+        );
+    }
+
     /// A move whose last search got no answer, or that asked none, does not end for want of a
     /// way.
     #[test]
@@ -7504,8 +7574,9 @@ mod tests {
         };
         assert!(!stalled(0));
         assert!(!stalled(STALL_MS), "it waits for its search");
-        // The search ends with a way to the wall at most; the next stall ends the move.
-        let ended = (2..5).any(|stalls| stalled(stalls * STALL_MS));
+        // Its searches end with a way to the wall at most; it never walks it, so the move ends
+        // after the longest wait.
+        let ended = (2..20).any(|stalls| stalled(stalls * STALL_MS));
         assert!(ended, "its search found no way");
     }
 
