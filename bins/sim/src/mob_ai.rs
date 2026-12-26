@@ -46,7 +46,7 @@ mod called_beetle;
 mod walk_start;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use nw_content::player_attacks::ShapePath;
@@ -117,6 +117,14 @@ const HEARING_SAMPLE_MS: u64 = 500;
 /// last reachable answer; the player rule (memory "mob chase fallback") is never to drop a close
 /// player. Design choice: the immediate vicinity ([`IMMEDIATE_VICINITY_M`]).
 const CLOSE_TARGET_M: f32 = IMMEDIATE_VICINITY_M;
+/// How late a mob knows its target's place, ms: its tree reads the distance and the angle to the
+/// place the target had this long ago. Observed (23 kinds of retail mobs whose tree runs beyond a
+/// limit and fights within it, 2,271 choices after an attack): a player who had stepped over the
+/// limit less than 0.25 s before was never run after (0 of 46, then 2 of 60), one who had done so
+/// 0.6 s before was, as often as one farther out. The age that sorts the choices best is 0.3 s, in
+/// each half of the recordings, and for the player who recorded as for the others (findings
+/// `2026-12-26-mob-trees-against-the-client.md`, section 17). Unknown: how retail does it.
+const SEEN_LATE_MS: u64 = 300;
 /// Longest time one AI step may move a mob, so a stalled tick never makes it jump (our
 /// engineering limit).
 const MAX_STEP_MS: u64 = 1_000;
@@ -1727,6 +1735,8 @@ struct MindState {
     trail: Vec<Position>,
     target: Option<u64>,
     target_at: Option<Position>,
+    /// Where its target stood when, back to the place it knows now ([`SEEN_LATE_MS`]).
+    target_places: VecDeque<(u64, Position)>,
     threat: Threat,
     /// Its group gave it a target to take ([`TreeMind::share_target`]): a target taken so is
     /// not shared on ([`Thought::acquired`]).
@@ -1952,7 +1962,9 @@ struct Perceived {
 
 #[derive(Debug, Clone, Copy)]
 struct TargetView {
+    /// Where it stands now.
     position: Position,
+    /// How far off and at which angle the mob knows it ([`SEEN_LATE_MS`]).
     distance_m: f32,
     angle_deg: f32,
     visible: bool,
@@ -2716,13 +2728,15 @@ impl MindState {
             // > 6`) took the risen of archetype 530 home 4.47 m from its spawn by `LeashOrDie`
             // (node 219) again and again, `since_reachable_ms=None` (live 2026-11-12 13:23:58).
             self.reachable_ms = self.target.map(|_| around.now_ms);
+            self.target_places.clear();
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         let target = self.target.and_then(near).map(|player| {
             let position = self.manual.unwrap_or(player.position);
-            let distance_m = position.horizontal_distance(at);
-            let gap = yaw_gap(self.yaw, yaw_toward(at, position));
-            let reachable = distance_m <= CLOSE_TARGET_M
+            let known = self.known_place(around.now_ms, position);
+            let distance_m = known.horizontal_distance(at);
+            let gap = yaw_gap(self.yaw, yaw_toward(at, known));
+            let reachable = position.horizontal_distance(at) <= CLOSE_TARGET_M
                 || self
                     .reach
                     .and_then(|check| check.answer(at, position))
@@ -2763,6 +2777,30 @@ impl MindState {
             .map(|player| player.position.horizontal_distance(at))
             .fold(f32::INFINITY, f32::min);
         Perceived { target, nearest_m }
+    }
+
+    /// The place its target had [`SEEN_LATE_MS`] ago, straight between two steps; a new target's
+    /// first place until then. `position` is where it stands now.
+    fn known_place(&mut self, now_ms: u64, position: Position) -> Position {
+        self.target_places.push_back((now_ms, position));
+        let then = now_ms.saturating_sub(SEEN_LATE_MS);
+        while self.target_places.get(1).is_some_and(|next| next.0 <= then) {
+            self.target_places.pop_front();
+        }
+        match (self.target_places.front(), self.target_places.get(1)) {
+            (Some(&(from_ms, from)), Some(&(to_ms, to))) if from_ms < then => {
+                // Milliseconds between two steps.
+                #[allow(clippy::cast_precision_loss, reason = "milliseconds between two steps")]
+                let share = (then - from_ms) as f32 / (to_ms - from_ms) as f32;
+                Position {
+                    x: from.x + (to.x - from.x) * share,
+                    y: from.y + (to.y - from.y) * share,
+                    z: from.z + (to.z - from.z) * share,
+                }
+            }
+            (Some(&(_, first)), _) => first,
+            (None, _) => position,
+        }
     }
 
     /// The world view of this state.
@@ -3636,6 +3674,7 @@ impl TreeMind {
                 trail: Vec::new(),
                 target: None,
                 target_at: None,
+                target_places: VecDeque::new(),
                 threat: Threat::default(),
                 shared: false,
                 locked: false,
@@ -8484,6 +8523,33 @@ mod tests {
         assert!(
             !passes(&player_at(150.0), 0.0),
             "a radius of 0 is the limit of 200 m"
+        );
+    }
+
+    /// Its tree knows the target where it stood 0.3 s ago; a new target at once.
+    #[test]
+    fn a_mob_knows_its_targets_place_late() {
+        let data = test_ai_data();
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let off = |distance_m: f32| Position {
+            x: START.x + distance_m,
+            ..START
+        };
+        let known = |mind: &mut TreeMind, now_ms: u64, distance_m: f32| {
+            mind.state
+                .known_place(now_ms, off(distance_m))
+                .horizontal_distance(START)
+        };
+        assert!((known(&mut mind, 1_000, 2.0) - 2.0).abs() < 0.01, "new");
+        assert!((known(&mut mind, 1_100, 5.0) - 2.0).abs() < 0.01);
+        assert!((known(&mut mind, 1_000 + SEEN_LATE_MS, 5.0) - 2.0).abs() < 0.01);
+        assert!((known(&mut mind, 1_050 + SEEN_LATE_MS, 5.0) - 3.5).abs() < 0.01);
+        assert!((known(&mut mind, 1_100 + SEEN_LATE_MS, 9.0) - 5.0).abs() < 0.01);
+        assert_eq!(
+            mind.state.target_places.len(),
+            4,
+            "it keeps no older place than it needs"
         );
     }
 
