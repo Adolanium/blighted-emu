@@ -24,6 +24,11 @@ const CLOSE: f32 = 1e-3;
 /// Half, for the width of the cone on each side.
 const HALF: f32 = 0.5;
 
+/// The width of the cone of a step that gives none, m: the least width of the player's own target
+/// wedge (`m_targetScanWedge.m_minConeWidth` of `slices/player.dynamicslice`; `FUN_14460f6a0` asks
+/// for it by `FUN_1406ca400`).
+const OWN_CONE_WIDTH_M: f32 = 2.0;
+
 /// The longest `m_radius` of the 229 homings of the player's script (step table of 2026-12-20,
 /// build 25810808: 20 m in one, at most 8 m in 220; the 8 that set none keep the 7 m of the step's
 /// constructor `FUN_1445fe860`), m.
@@ -112,7 +117,12 @@ impl HomingRun {
         let ahead = (forward[0] * to[0] + forward[1] * to[1]) / whole;
         let aside_m = (right[0] * to[0] + right[1] * to[1]).abs();
         let edge = step.max_angle_deg.to_radians().cos();
-        let in_cone = ahead >= edge || (ahead >= 0.0 && aside_m <= step.cone_width_m * HALF);
+        let width_m = if step.cone_width_m > 0.0 {
+            step.cone_width_m
+        } else {
+            OWN_CONE_WIDTH_M
+        };
+        let in_cone = ahead >= edge || (ahead >= 0.0 && aside_m <= width_m * HALF);
         if !in_cone {
             return None;
         }
@@ -192,8 +202,8 @@ impl HomingRun {
             let yaw = self.turn(asked.yaw, self.way_rad, layer_s);
             return ScriptedStep { yaw, ..asked };
         };
-        let middle = target.nearest_middle(at[0], at[1]);
-        let to = [middle[0] - at[0], middle[1] - at[1]];
+        let point = target.homing_point(self.start, yaw_axes(self.way_rad).0);
+        let to = [point[0] - at[0], point[1] - at[1]];
         let distance = to[0].hypot(to[1]);
         if distance <= CLOSE {
             return asked;
@@ -203,7 +213,7 @@ impl HomingRun {
             return ScriptedStep { yaw, ..asked };
         }
         let by_time = self.step.velocity_mps <= 0.0;
-        let goal = self.goal(at, middle, distance, self.step.stop_distance_m);
+        let goal = self.goal(at, point, distance, self.step.stop_distance_m);
         let left = [goal[0] - at[0], goal[1] - at[1]];
         let left_m = left[0].hypot(left[1]);
         let move_m = if by_time {
@@ -229,17 +239,17 @@ impl HomingRun {
         }
     }
 
-    /// Where the body goes: `gap` metres before the target's middle line, whatever the radius of
-    /// either body (`FUN_14460af50`), its own place when it
-    /// is nearer, and no farther from its start than [`HomingStep::most_distance_m`].
-    fn goal(&self, at: [f32; 2], middle: [f32; 2], distance: f32, gap: f32) -> [f32; 2] {
+    /// Where the body goes: `gap` metres before the target's point `point`
+    /// ([`CharacterBody::homing_point`]), whatever its own radius (`FUN_14460af50`), its own place
+    /// when it is nearer, and no farther from its start than [`HomingStep::most_distance_m`].
+    fn goal(&self, at: [f32; 2], point: [f32; 2], distance: f32, gap: f32) -> [f32; 2] {
         if distance <= gap {
             return at;
         }
         let share = gap / distance;
         let goal = [
-            middle[0] - (middle[0] - at[0]) * share,
-            middle[1] - (middle[1] - at[1]) * share,
+            point[0] - (point[0] - at[0]) * share,
+            point[1] - (point[1] - at[1]) * share,
         ];
         let way = [goal[0] - self.start[0], goal[1] - self.start[1]];
         let way_m = way[0].hypot(way[1]);
@@ -459,6 +469,57 @@ mod tests {
         }
     }
 
+    /// the client's own places in the lunge of a spear's skewer at a boar of scale 1.4 (client trace
+    /// of 2026-12-25, records 7808 to 7815): it goes to the boar's surface. ours went to its middle
+    /// line, up to 0.5 m off. the boar's facing is Inferred, the one that fits these records best
+    #[test]
+    fn a_lunge_ends_at_the_surface_of_a_long_body() {
+        const CLOSE_M: f32 = 0.015;
+        const START: [f32; 3] = [7309.534, 3105.0, 44.588];
+        const WAY_RAD: f32 = -0.6675;
+        const BOAR: CharacterBody = CharacterBody {
+            x: 7_312.603_5,
+            y: 3_108.037_8,
+            feet_m: 44.9397,
+            radius_m: 0.77,
+            height_m: 1.8,
+            half_line_m: [-0.4874, -0.3413],
+        };
+        /// how far each record took the layer on, s, and where the client was after it
+        const RECORDS: [(f32, [f32; 2]); 8] = [
+            (0.033_33, [7309.552, 3105.023]),
+            (0.028_03, [7309.594, 3105.073]),
+            (0.028_03, [7309.654, 3105.147]),
+            (0.028_03, [7309.734, 3105.236]),
+            (0.028_03, [7309.826, 3105.341]),
+            (0.028_03, [7309.925, 3105.456]),
+            (0.028_03, [7310.032, 3105.575]),
+            (0.028_08, [7310.146, 3105.692]),
+        ];
+        let lunge = HomingStep {
+            stop_distance_m: 1.5,
+            duration_s: 0.4,
+            exponential: true,
+            turn_rate: 0.3,
+            ..step()
+        };
+        let body = |at: [f32; 2]| HomingBody {
+            at: [at[0], at[1], START[2]],
+            input_way_rad: Some(WAY_RAD),
+        };
+        let mut at = [START[0], START[1]];
+        let mut yaw = WAY_RAD;
+        let mut run = HomingRun::new(lunge, body(at), yaw);
+        for (layer_s, client) in RECORDS {
+            let asked = ScriptedStep { yaw, ..REST };
+            let done = run.drive(asked, body(at), (None, &[(1, BOAR)]), layer_s);
+            at = [at[0] + done.move_m[0], at[1] + done.move_m[1]];
+            yaw = done.yaw;
+            let off_m = (at[0] - client[0]).hypot(at[1] - client[1]);
+            assert!(off_m < CLOSE_M, "{at:?}, the client {client:?}");
+        }
+    }
+
     /// A homing with a velocity goes by it.
     #[test]
     fn a_velocity_moves_it_by_the_record() {
@@ -484,6 +545,47 @@ mod tests {
         };
         for body in [foe(0.0, -2.0), foe(0.0, REACH_M + 1.0), high] {
             assert_eq!(play(from_rest(step()), &[(1, body)]), ([0.0; 2], 0.0));
+        }
+    }
+
+    /// The foe `away_m` from the start, `degrees` off the way.
+    fn foe_off(away_m: f32, degrees: f32) -> CharacterBody {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        foe(away_m * sin, away_m * cos)
+    }
+
+    /// client trace of 2026-12-25, records 9641 and 10882 of a flail: the client took a mob 51 and
+    /// 80 degrees off its way, less than 1 m aside. ours took none and turned to another
+    #[test]
+    fn a_near_target_aside_is_found_by_the_player_s_own_width() {
+        for near in [foe_off(0.94, 51.0), foe_off(0.91, 80.0)] {
+            let mut run = from_rest(step());
+            run.follow(None, &[(1, near)]);
+            assert_eq!(run.target, Some((1, near)));
+        }
+    }
+
+    /// The same trace, record 10916: the client left a mob 1.2 m aside. One behind the body is out
+    /// of the cone at any width.
+    #[test]
+    fn a_target_past_the_width_or_behind_is_not_found() {
+        const ASIDE_M: f32 = 1.2;
+        for far in [foe(ASIDE_M, 0.5), foe_off(0.5, 100.0)] {
+            assert_eq!(from_rest(step()).find(None, &[(1, far)]), None);
+        }
+    }
+
+    /// A step that gives a width keeps it, a narrower one too.
+    #[test]
+    fn a_step_s_own_width_wins() {
+        const ASIDE_M: f32 = 0.8;
+        let target = (1, foe(ASIDE_M, 0.5));
+        for (cone_width_m, found) in [(1.0, None), (3.0, Some(&target))] {
+            let run = from_rest(HomingStep {
+                cone_width_m,
+                ..step()
+            });
+            assert_eq!(run.find(None, &[target]), found, "{cone_width_m} m");
         }
     }
 

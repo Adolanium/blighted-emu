@@ -7,8 +7,29 @@
 //! step first touches the body's capsule; a step that starts in a body leaves it freely and
 //! goes no deeper in. A body above or under the player's capsule is not met.
 
+use nw_formats::rigid::{Vec3, add, dot, length, scale, sub};
+use nw_world::collision_index::{capsule_entry_m, segments_nearest};
+
 use crate::character::PLAYER_RADIUS_M;
 use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
+
+/// How much of the way to the nearest point of a lying body a homing's ray takes, for a body that
+/// lies along the way (`javelin.quadruped-homing-bias-scale`, `0x149f6ddd4`).
+const LYING_BODY_BIAS: f32 = 0.5;
+/// How far that ray goes, m (`DAT_147f9fe70`).
+const HOMING_RAY_M: f32 = 10.0;
+/// How much of a ray that misses the body counts at most, m (`DAT_147eff940`).
+const MISSED_RAY_M: f32 = 1.0;
+
+/// `vector` at unit length; one of no length as it is.
+fn unit(vector: Vec3) -> Vec3 {
+    let length_m = length(vector);
+    if length_m <= f32::EPSILON {
+        vector
+    } else {
+        scale(vector, length_m.recip())
+    }
+}
 
 /// One character's body: its upright capsule, from its feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +100,46 @@ impl CharacterBody {
     /// upright capsule.
     pub fn nearest_middle(&self, x: f32, y: f32) -> [f32; 2] {
         nearest_on_line([self.x, self.y], self.half_line_m, [x, y])
+    }
+
+    /// The point of the ground plane that a homing from `start` along the unit way `way` goes to:
+    /// the middle of an upright body, and the surface of a lying one. Observed (`FUN_14682a0a0`,
+    /// `FUN_14682b180`): a ray from the start, raised, along the way, turned toward the nearest
+    /// point of the body's line the more the line lies along the way; where it meets the body's
+    /// shape, else the point of the line nearest the ray. In a lunge at a boar (client trace of
+    /// 2026-12-25, records 7809 to 7816) the client was 2 to 7 mm from a lunge to this point, and up
+    /// to 0.5 m from one to the middle line. Inferred: the ray is raised by the radius, and the
+    /// line lies a radius over the feet.
+    pub fn homing_point(&self, start: Vec3, way: [f32; 2]) -> [f32; 2] {
+        let [half_x, half_y] = self.half_line_m;
+        let half_m = half_x.hypot(half_y);
+        if half_m <= f32::EPSILON {
+            return [self.x, self.y];
+        }
+        let line_z = self.feet_m + self.radius_m;
+        let ends = [
+            [self.x + half_x, self.y + half_y, line_z],
+            [self.x - half_x, self.y - half_y, line_z],
+        ];
+        let origin = add(start, [0.0, 0.0, self.radius_m]);
+        let ahead = [way[0], way[1], 0.0];
+        let [near_x, near_y] = self.nearest_middle(start[0], start[1]);
+        let to_near = unit(sub([near_x, near_y, line_z], origin));
+        let along = dot([half_x, half_y, 0.0], ahead).abs() / half_m;
+        let turned = scale(sub(to_near, ahead), along * LYING_BODY_BIAS);
+        let direction = unit(add(ahead, turned));
+        let on_ray = |along_m: f32| add(origin, scale(direction, along_m));
+        let entry = capsule_entry_m(ends, self.radius_m, origin, direction, HOMING_RAY_M);
+        let [x, y, _] = entry.map_or_else(
+            || {
+                let missed_m = length(sub(origin, ends[0]))
+                    .min(length(sub(on_ray(HOMING_RAY_M), ends[1])))
+                    .min(MISSED_RAY_M);
+                segments_nearest([origin, on_ray(missed_m)], ends).1
+            },
+            on_ray,
+        );
+        [x, y]
     }
 
     /// The ground-plane distance from `(x, y)` to its middle line: within its radius is inside
@@ -375,6 +436,37 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
 mod tests {
     use super::*;
     use crate::character::CapsuleShape;
+
+    /// A homing goes to a lying body's surface: head on at its end, across its line at its side,
+    /// and to the nearest point of its line when the way misses it.
+    #[test]
+    fn a_homing_goes_to_the_surface_of_a_lying_body() {
+        use std::f32::consts::FRAC_1_SQRT_2;
+        const CLOSE_M: f32 = 1e-3;
+        const RADIUS_M: f32 = 0.5;
+        const HALF_LINE_M: f32 = 0.75;
+        const NORTH_M: f32 = 4.0;
+        const NORTH: [f32; 2] = [0.0, 1.0];
+        let body = |half_line_m: [f32; 2]| CharacterBody {
+            x: 0.0,
+            y: NORTH_M,
+            feet_m: 0.0,
+            radius_m: RADIUS_M,
+            height_m: 1.8,
+            half_line_m,
+        };
+        let (along, across) = (body([0.0, HALF_LINE_M]), body([HALF_LINE_M, 0.0]));
+        for (body, way, want) in [
+            (along, NORTH, [0.0, NORTH_M - HALF_LINE_M - RADIUS_M]),
+            (across, NORTH, [0.0, NORTH_M - RADIUS_M]),
+            (across, [-1.0, 0.0], [-FRAC_1_SQRT_2, NORTH_M]),
+            (body([0.0; 2]), NORTH, [0.0, NORTH_M]),
+        ] {
+            let at = body.homing_point([0.0; 3], way);
+            let off_m = (at[0] - want[0]).hypot(at[1] - want[1]);
+            assert!(off_m < CLOSE_M, "{body:?} along {way:?}: {at:?}");
+        }
+    }
 
     struct Flat;
 
