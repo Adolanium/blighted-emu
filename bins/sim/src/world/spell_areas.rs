@@ -25,6 +25,7 @@
 //! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]).
 
 mod mob_buff_areas;
+mod pulses;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -705,11 +706,22 @@ impl SimWorld {
         mob: u64,
         spell: &MobSpell,
         table: Option<&str>,
-        (centre, starts_ms): (Position, u64),
+        place: (Position, u64),
     ) {
-        let Some(state) = self.mobs.get(mob) else {
-            return;
-        };
+        if let Some(area) = self.mob_spell_area(mob, spell, table, place) {
+            self.open_spell_area(area);
+        }
+    }
+
+    /// The area that [`SimWorld::cast_mob_spell`] opens; `None` for a mob that is not here.
+    fn mob_spell_area(
+        &self,
+        mob: u64,
+        spell: &MobSpell,
+        table: Option<&str>,
+        (centre, starts_ms): (Position, u64),
+    ) -> Option<SpellArea> {
+        let state = self.mobs.get(mob)?;
         let hit_amount = f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount);
         let yaw = self.mobs.facing(mob).unwrap_or_default();
         let table = self
@@ -717,14 +729,14 @@ impl SimWorld {
             .data
             .mob_spell_table(table, spell)
             .map(str::to_owned);
-        self.open_spell_area(SpellArea::of_mob(
+        Some(SpellArea::of_mob(
             mob,
             table,
             &spell.row,
             (centre, yaw),
             starts_ms,
             hit_amount,
-        ));
+        ))
     }
 
     /// Where the owner of `area` stands now: the body its shot stuck to ([`AreaHolder`]), else
@@ -1136,7 +1148,7 @@ impl SimWorld {
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
         };
         let mut spell_state = spell_state(spell, (start, area.yaw), area.source);
-        if area.buff.as_ref().is_some_and(BuffArea::stands_in_fight) {
+        if area.buff.as_ref().is_some_and(BuffArea::hangs_on_mob) {
             spell_state.attachment = Some(caster_ref(area.source));
         }
         let namespace = SPELL_ENTITY_NAMESPACE ^ self.me.generation;

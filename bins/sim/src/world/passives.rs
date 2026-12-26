@@ -1856,8 +1856,8 @@ impl SimWorld {
         }
     }
 
-    /// The abilities that the status effects mob `mob` holds equip (`EquipAbility`) and that an
-    /// event of `triggers` with player `other` (`None`: with no other side) fires at `now_ms`, by
+    /// The abilities that mob `mob` holds by its slice ([`Mobs::own_abilities`]) or that its status
+    /// effects equip (`EquipAbility`) and that an event of `triggers` with player `other` (`None`: with no other side) fires at `now_ms`, by
     /// `content`; the hit has the damage row `row` and `dealt` damage. Client data (build
     /// 25810808): `VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`
     /// (`OnHitTaken`, `OtherApplyStatusEffect` `VoidGauntlet_EssenceRupture_Heal`): each hit on
@@ -1871,13 +1871,17 @@ impl SimWorld {
         (row, dealt): (Option<RowKey>, bool),
         now_ms: u64,
     ) -> Vec<Fired<'a>> {
-        let Some(effects) = self.mob_effects.get(&mob) else {
-            return Vec::new();
-        };
+        let effects = self.mob_effects.get(&mob);
+        let own = self
+            .mobs
+            .own_abilities(mob)
+            .filter(|ability| runs_on_mob_events(ability));
         let held: Vec<HeldAbility<'_>> = effects
-            .equip_abilities(&content.status_effects)
+            .map(|effects| effects.equip_abilities(&content.status_effects))
             .into_iter()
+            .flatten()
             .filter(|ability| triggers.contains(&Trigger::HitTaken) || runs_on_mob_events(ability))
+            .chain(own)
             .map(|ability| (ability, PLAIN_ABILITY))
             .collect();
         if held.is_empty() {
@@ -1918,7 +1922,7 @@ impl SimWorld {
             &event,
             (
                 &content.status_effects,
-                (Some(effects), player.map(|player| &player.status_effects)),
+                (effects, player.map(|player| &player.status_effects)),
             ),
             now_ms,
         )
@@ -1968,7 +1972,7 @@ impl SimWorld {
         self.run_of_mob(
             (mob, Some((attacker, number))),
             &[Trigger::HitTaken],
-            ((row, amount > 0), hit),
+            ((row, amount), hit),
             now_ms,
         );
     }
@@ -1999,7 +2003,7 @@ impl SimWorld {
         self.run_of_mob(
             (mob, Some((target, number))),
             &[Trigger::Hit],
-            ((row, amount > 0), hit),
+            ((row, amount), hit),
             now_ms,
         );
     }
@@ -2037,18 +2041,19 @@ impl SimWorld {
             } else {
                 continue;
             };
-            let no_hit = ((None, false), Application::plain(mob));
+            let no_hit = ((None, 0), Application::plain(mob));
             self.run_of_mob((mob, None), triggers, no_hit, now_ms);
         }
     }
 
     /// Runs what an event of `triggers` of mob `mob` with the player `other` (entity and number)
-    /// fires at `now_ms` ([`Self::fired_of_mob`]); an effect on the player goes on as `hit`.
+    /// fires at `now_ms` ([`Self::fired_of_mob`]); the event's hit has a damage row and dealt an
+    /// amount, and an effect on the player goes on as `hit`.
     fn run_of_mob(
         &mut self,
         (mob, other): (u64, Option<(Entity, u64)>),
         triggers: &[Trigger],
-        (row, hit): ((Option<RowKey>, bool), Application),
+        ((row, amount), hit): ((Option<RowKey>, u32), Application),
         now_ms: u64,
     ) {
         let content = Arc::clone(&self.content);
@@ -2057,7 +2062,13 @@ impl SimWorld {
             Side::Holder => Some(mob),
             Side::Other => other.map(|(_, number)| number),
         };
-        let fired = self.fired_of_mob(&content, holder_and_other, triggers, row, now_ms);
+        let fired = self.fired_of_mob(
+            &content,
+            holder_and_other,
+            triggers,
+            (row, amount > 0),
+            now_ms,
+        );
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
         let data = Arc::clone(&self.combat.data);
@@ -2118,11 +2129,21 @@ impl SimWorld {
                             self.change_effects((mob, on), effect, now_ms);
                         }
                     }
+                    // Observed (retail, the grave digger's siphon): 282 of 299 heals are the
+                    // amount of the hit before them.
+                    Effect::LifeSteal(share) => {
+                        if let Some(state) = self.mobs.get_mut(mob)
+                            && !state.health.is_dead()
+                        {
+                            // A share of a hit of a few thousand points.
+                            let healed = (f64::from(amount) * share).round() as u32;
+                            state.health.heal(healed);
+                        }
+                    }
                     // A mob holds no mana, stamina, combo points or cooldowns of the player tables,
                     // and a mob's knockback of its attacker is not run (module text); the hit
                     // changes ran before the hit.
                     Effect::Knockback(_)
-                    | Effect::LifeSteal(_)
                     | Effect::ManaShare(_)
                     | Effect::Stamina(_)
                     | Effect::ComboPoints(_)
@@ -2425,7 +2446,7 @@ pub(super) mod tests {
 
     /// A mob that fights player 1 and holds a buff that equips the ability `row`; it knows the
     /// spells `spells`, and there are the status effects `effects`.
-    fn fighting_mob(
+    pub(in crate::world) fn fighting_mob(
         row: AbilityData,
         spells: Vec<SpellRow>,
         mut effects: Vec<EffectSourceRow>,
@@ -2510,6 +2531,7 @@ pub(super) mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
         }
     }
 
@@ -2640,7 +2662,7 @@ pub(super) mod tests {
         assert!(!poisoned(&mut world));
     }
 
-    fn row(fields: serde_json::Value) -> AbilityData {
+    pub(in crate::world) fn row(fields: serde_json::Value) -> AbilityData {
         serde_json::from_value(fields).expect("row")
     }
 

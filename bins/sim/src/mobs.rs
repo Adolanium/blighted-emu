@@ -1899,6 +1899,16 @@ impl Mobs {
         self.live.get(&spawn_index(entity)?)?.tree()
     }
 
+    /// The abilities the slice of mob `entity` gives it (`m_initialAbilities`), when it runs a
+    /// tree.
+    pub fn own_abilities(&self, entity: u64) -> impl Iterator<Item = &str> {
+        self.tree(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()))
+            .into_iter()
+            .flat_map(|arch| &arch.abilities)
+            .map(|ability| self.ai.name(*ability))
+    }
+
     /// What mob `entity` plays, with the names of its action and fragment, when it runs a tree
     /// and plays an action.
     pub fn shown(&self, entity: u64) -> Option<(Shown, &str, &str)> {
@@ -5792,6 +5802,7 @@ mod retail_tests {
 
     use nw_ai::AiData;
     use nw_content::combat::{CombatRows, MobType};
+    use nw_content::status_effects::Control;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::tests::{Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at};
@@ -5840,6 +5851,15 @@ mod retail_tests {
             bear.initial_effects
                 .iter()
                 .any(|effect| data.name(*effect) == "AI_Enable_Stagger")
+        );
+        let digger = arch("slices/characters/undead_gravedigger.dynamicslice");
+        let own: Vec<&str> = digger.abilities.iter().map(|id| data.name(*id)).collect();
+        assert_eq!(
+            own,
+            [
+                "AI_Gravedigger_SiphonLifeSteal",
+                "AI_Gravedigger_MinStamDMGReceived"
+            ]
         );
         let grit = grid_action(bear, "ActivateGrit").expect("the grit action");
         assert!(grit.grit_on.is_some() && grit.activation.is_some());

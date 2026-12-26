@@ -3545,7 +3545,7 @@ impl SimWorld {
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
-        self.add_tree_statuses();
+        self.add_tree_statuses(now_ms);
         self.cast_mob_spells(now_ms);
         intents
     }
