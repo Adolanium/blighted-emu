@@ -355,6 +355,15 @@ impl Compare {
             Self::Greater => value > limit,
         }
     }
+
+    /// Whether neither `count` nor any count over it compares to `limit` so.
+    fn is_past(self, count: u8, limit: u8) -> bool {
+        match self {
+            Self::Less => count >= limit,
+            Self::LessOrEqual | Self::Equal => count > limit,
+            Self::NotEqual | Self::GreaterOrEqual | Self::Greater => false,
+        }
+    }
 }
 
 /// The side of an event a condition or an effect is about.
@@ -1225,14 +1234,19 @@ impl PassiveAbility {
 
     /// Whether an attack of the holder with the damage row `row` (CRC-32 of its lowercase id) ends
     /// the count of its hits as it starts, hit or miss: for a row that asks for a number of
-    /// tracked hits, an attack it does not name. Observed (264 retail recordings, the only proof): 73
-    /// of 79 such attacks that hit nothing ended the count, and 6 of 40 for the rows that ask for
-    /// no number.
-    pub fn count_ends_with_attack(&self, row: u32) -> bool {
-        matches!(self.hit_rule(), Some(HitRule::Tracked(..)))
-            && self.conditions.iter().any(
-                |condition| matches!(condition, Condition::DamageRows(rows) if !rows.contains(&row)),
-            )
+    /// tracked hits, an attack it does not name, or a new play of one it names when the count
+    /// `earlier` of the plays before takes no more hits. Observed (264 retail recordings, the only
+    /// proof): 73 of 79 attacks of another row that hit nothing ended the count, and 6 of 40 for
+    /// the rows that ask for no number. A new play of a named row ended the count in 15 of 15 that
+    /// had reached the number, and in 1 of 33 below it.
+    pub fn count_ends_with_attack(&self, row: u32, earlier: Option<u8>) -> bool {
+        let Some(HitRule::Tracked(compare, most)) = self.hit_rule() else {
+            return false;
+        };
+        let full = earlier.is_some_and(|hits| compare.is_past(hits.saturating_add(1), most));
+        self.conditions.iter().any(|condition| {
+            matches!(condition, Condition::DamageRows(rows) if full || !rows.contains(&row))
+        })
     }
 
     /// Whether its hit count stays while the weapon in the hand has the stance tags `drawn` (none
@@ -2438,34 +2452,38 @@ mod tests {
 
     /// Rows of build 25810808: an attack with another damage row ends the count of
     /// `Passive_WarHammer_CrowdCrusher_HPOnCCHit`, which asks for a number, and leaves that of
-    /// `GlobalPerk_Ability_Hatchet_RagingTorrent`. Its weapon out of the hand ends the first one,
-    /// and not that of a row with no weapon or of `Rapier_Slash_Mod2`.
+    /// `GlobalPerk_Ability_Hatchet_RagingTorrent`. A new play of its own attack ends the first one
+    /// from 3 hits on, and that of `Rapier_Slash_Mod2` from 1. Its weapon out of the hand ends the
+    /// first one, and not that of a row with no weapon or of `Rapier_Slash_Mod2`.
     #[test]
     fn another_attack_and_a_put_away_end_counts() {
         const SHOCKWAVE: &str = "Warhammer_Damage_Shockwave";
         const TORRENT: &str = "Hatchet_Damage_RapidStrikes";
         const SLASH: &str = "1H_Rapier_Slash";
         const LIGHT: &str = "Warhammer_Light1";
+        const MOST: u8 = 5;
         let hammer = ["Warhammer".to_owned()];
-        for (cells, own, by_light, by_put_away) in [
+        for (cells, own, full_at, by_put_away) in [
             (
                 serde_json::json!({"weapon_tag": "Warhammer", "damage_table_row": SHOCKWAVE,
-                    "number_of_tracked_hits": 3}),
+                    "number_of_tracked_hits": 3,
+                    "number_of_hits_comparison_type": "LessThanOrEqual"}),
                 SHOCKWAVE,
-                true,
+                Some(3),
                 true,
             ),
             (
                 serde_json::json!({"damage_table_row": TORRENT}),
                 TORRENT,
-                false,
+                None,
                 false,
             ),
             (
                 serde_json::json!({"weapon_tag": "Rapier", "damage_table_row": SLASH,
-                    "number_of_tracked_hits": 1, "is_global_ability": true}),
+                    "number_of_tracked_hits": 1, "is_global_ability": true,
+                    "number_of_hits_comparison_type": "Equal"}),
                 SLASH,
-                true,
+                Some(1),
                 false,
             ),
         ] {
@@ -2478,8 +2496,17 @@ mod tests {
             let columns = fields.as_object_mut().expect("columns");
             columns.extend(cells.as_object().expect("cells").clone());
             let ability = PassiveAbility::of_row(&row(fields)).expect("a passive");
-            let ends = |attack| ability.count_ends_with_attack(lowercase_crc32(attack));
-            assert_eq!((ends(own), ends(LIGHT)), (false, by_light), "{own}");
+            let ends =
+                |attack, earlier| ability.count_ends_with_attack(lowercase_crc32(attack), earlier);
+            assert_eq!(
+                (ends(own, None), ends(LIGHT, None)),
+                (false, full_at.is_some()),
+                "{own}"
+            );
+            for hits in 1..=MOST {
+                let full = full_at.is_some_and(|full_at| hits >= full_at);
+                assert_eq!(ends(own, Some(hits)), full, "{own}: {hits} hits");
+            }
             assert_eq!(!ability.keeps_count_with(&[]), by_put_away, "{own}");
             assert!(own != SHOCKWAVE || ability.keeps_count_with(&hammer));
         }

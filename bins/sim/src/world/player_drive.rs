@@ -1405,6 +1405,44 @@ fn a_hit_count_ends_with_its_attack() {
     }
 }
 
+/// A hit of another damage row of the same move ends the hit count of a row that does not name it:
+/// retail's counts of these two went 16 to 104 ms after their own hit, in 73 of 74 and in 10 of 14.
+#[test]
+fn another_damage_row_of_the_move_ends_its_hit_count() {
+    const LATEST: usize = 4;
+    const PLAY: usize = 60;
+    for (ability, id) in [
+        ("Ability_Flail_Slam", "Upgrade_Flail_Slam_Upgrade1"),
+        ("Ability_Greataxe_Reap", "Upgrade_Greataxe_Reap_Lifesteal"),
+    ] {
+        let (weapon, counts) = weapon_with(id);
+        let (_, move_point) = weapon_with(ability);
+        let mut drive = Drive::new(&[weapon], true);
+        drive.learns(&[move_point, counts]);
+        drive.tap(ClientKey::Weapon1, REST);
+        let counted: Vec<bool> = (0..PLAY)
+            .map(|record| {
+                let held: &[ClientKey] = if record < TAP {
+                    &[ClientKey::Ability1]
+                } else {
+                    &[]
+                };
+                drive.hold(held, 1);
+                let hits = drive.player().plays.hits_in_a_row();
+                hits.contains_key(&counts.crc)
+            })
+            .collect();
+        let first = counted.iter().position(|counted| *counted);
+        let first = first.unwrap_or_else(|| panic!("{id}: no hit counted"));
+        let records = counted[first..]
+            .iter()
+            .take_while(|counted| **counted)
+            .count();
+        assert!(records <= LATEST, "{id}: counted for {records} records");
+        assert_no_error(&drive.errors);
+    }
+}
+
 /// The hits counted for a passive of the hatchet stay while its holder stands with it in the hand,
 /// and go once it is put away (retail: 169 of 171).
 #[test]
