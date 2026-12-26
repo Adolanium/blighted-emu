@@ -141,6 +141,7 @@ mod invites;
 mod item_calls;
 mod kill_rewards;
 pub(crate) mod land_claims;
+mod launchers;
 mod layer;
 mod layer_switch;
 mod level_boards;
@@ -1840,6 +1841,10 @@ pub struct SimWorld {
     queue_calls: Vec<nw_bus::QueueCall>,
     /// The projectiles mobs fired, on their way to where they aimed.
     mob_shots: Vec<mob_shot::MobShot>,
+    /// The beams the mobs switched on ([`mob_beams`]).
+    mob_beams: mob_beams::MobBeams,
+    /// The shots of the machines ([`launchers`]).
+    launches: launchers::Launches,
     /// Swings that a tutorial script started, for the next tick.
     scripted_swings: Vec<MobAttackIntent>,
     /// What the players did that leaderboard stats count, since the last
@@ -3195,8 +3200,10 @@ impl SimWorld {
     fn end_mob_ids(&mut self) {
         for entity in self.mobs.take_left() {
             nw_messages::release_raw_id(self.raw_ids, entity);
+            self.take_launchers_of(entity);
         }
         for entity in self.mobs.take_respawned() {
+            self.take_launchers_of(entity);
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);
@@ -3409,6 +3416,8 @@ impl SimWorld {
         let intents = self.swings_landing(swings, now_ms, server_time);
         let mut mob_hits = self.mob_hits(intents, now_ms);
         mob_hits.extend(self.mob_shots_due(now_ms));
+        mob_hits.extend(self.tick_mob_beams(now_ms));
+        mob_hits.extend(self.tick_launchers(now_ms));
         mob_hits.extend(self.tick_gimmick_spawns(now_ms));
         let mob_seconds = mobs_started.elapsed().as_secs_f64();
         let gameplay_started = Instant::now();

@@ -4287,7 +4287,11 @@ impl SimWorld {
         style: &MobHitStyle,
         armor: &ArmorShares,
     ) -> Option<(u32, Position)> {
-        let (attack, at) = self.hit_source(intent.mob)?;
+        let (mut attack, at) = self.hit_source(intent.mob)?;
+        let own_damage = intent.strike.as_ref().and_then(|strike| strike.base_damage);
+        if let Some(base_damage) = own_damage {
+            attack.base_damage = f64::from(base_damage);
+        }
         let scaled: f64 = style
             .parts()
             .iter()
@@ -4382,7 +4386,7 @@ impl SimWorld {
     /// The hit of `intent` on the fort structure `held` it targets (an invasion mob's objective,
     /// [`super::invasions`]): its row's hit with no armor, as a player's weapon hit on it. It
     /// lands as a hit on a defended object does ([`Self::mob_hit_on_object`]).
-    fn mob_hit_on_structure(
+    pub(super) fn mob_hit_on_structure(
         &mut self,
         intent: &MobAttackIntent,
         move_hit: Option<MoveHit>,

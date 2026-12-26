@@ -750,7 +750,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FROM: Position = Position {
@@ -1131,7 +1131,7 @@ mod tests {
 
     /// A world of [`range`]'s place whose mobs think with `data` and whose test table holds the
     /// bomb (0) and explosion (1) rows.
-    fn range_with(data: AiData) -> SimWorld {
+    pub(in crate::world) fn range_with(data: AiData) -> SimWorld {
         let mut source = test_source();
         source
             .attacks

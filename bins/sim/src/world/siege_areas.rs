@@ -51,8 +51,8 @@
 //! the dropper's turn and its timers 4, 15 and 4 s; `invasion` 96.256 s: the horn's area on the
 //! horn with its 1 s timer). A timer that ends completes (185.773 s, the 4 s timers), and the
 //! area goes when its longest timer ends (196.771 s, 15.0 s after it opened). A damage volume
-//! (the barrel's) hits every foe in its radius when it opens and every `m_damageRate` while it
-//! lasts; an explosion (the shell's) hits once when it opens; an area cast (the horn's) gives
+//! (the barrel's) hits every foe in its radius when it opens and every `m_damageRate` until a
+//! timer of its slice turns it off (the barrel's after 4 s of its 15); an explosion (the shell's) hits once when it opens; an area cast (the horn's) gives
 //! its status effects to the players of its side in its radius when it opens. A hit takes the
 //! slice's `m_baseDamage` times the row's coefficient, on a player less its worn armor's share
 //! against the row's damage category, with the row's damage type as its 3601 item tag
@@ -395,7 +395,7 @@ pub(super) fn apply_ownership_change(members: &mut [BundleMember], change: &Bund
 }
 
 /// Whether a body of `capsule` at `at` stands in a sphere of `radius_m` around `centre`.
-fn within(centre: Position, radius_m: f32, at: Position, capsule: Capsule) -> bool {
+pub(super) fn within(centre: Position, radius_m: f32, at: Position, capsule: Capsule) -> bool {
     centre.horizontal_distance(at) <= radius_m + capsule.radius_m
         && centre.z >= at.z - radius_m
         && centre.z <= at.z + capsule.height_m + radius_m

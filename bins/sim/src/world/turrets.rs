@@ -1179,6 +1179,33 @@ impl SimWorld {
             })
     }
 
+    /// The standing turrets and structures of this sim's war fight, by slot key, that a sphere
+    /// of `radius_m` around `centre` meets.
+    pub(super) fn fort_structures_within(
+        &self,
+        centre: Position,
+        radius_m: f32,
+    ) -> Vec<(u64, HeldHit)> {
+        let Some(fight) = self.war_fight() else {
+            return Vec::new();
+        };
+        let turrets = fight.turrets.iter().enumerate().map(|(index, run)| {
+            let held = HeldHit::Turret(index);
+            (&run.body, held, TURRET_BODY)
+        });
+        let structures = fight.structures.iter().map(|run| {
+            let held = HeldHit::Structure(run.body.number);
+            (&run.body, held, structure_body(&run.body))
+        });
+        turrets
+            .chain(structures)
+            .filter(|(body, _, capsule)| {
+                !body.broken && body.stands() && within(centre, radius_m, body.place(), *capsule)
+            })
+            .map(|(body, held, _)| (body.number, held))
+            .collect()
+    }
+
     /// An Outpost Rush structure of slot key `target` takes `amount` from a turret shot of
     /// player `shooter` as a hit of the shooter ([`Self::hit_outpost_rush_structure`]); the hit
     /// counts as the shooter's `DamageWithSiegeWeapons` on the war board.

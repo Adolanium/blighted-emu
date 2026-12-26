@@ -1532,6 +1532,12 @@ pub struct Thought {
     pub remote_facts: Vec<RemoteFact>,
     /// The orders its tree gave other mobs (`AssignOrder`): (mob, order CRC32).
     pub orders: Vec<(u64, u32)>,
+    /// The beams its tree switched (`SetBeamAttackActive`).
+    pub beams: Vec<BeamOrder>,
+    /// The places its tree shot at (`SpawnProjectile`).
+    pub launches: Vec<Position>,
+    /// The orders that its clips called to those it spawned ([`called_orders`]).
+    pub calls: Vec<u32>,
 }
 
 /// A fact a mob's tree sets on another mob's tree.
@@ -5857,10 +5863,10 @@ impl World for View<'_> {
             // switched at once, whether the slice has the beam or not. Observed: retail plays the
             // move after it, 25 `Bloodshot_Single` after 24 `Bloodshot_Intro`
             NodeKind::SetBeam { .. } => true,
-            // Unknown: the node names no projectile; it is a component of the mob's slice
-            // (`ProjectileSpawner`), which the AI data does not hold, so the sim fires none and the
-            // node fails.
-            NodeKind::SpawnProjectile(_) => false,
+            NodeKind::SpawnProjectile(_) => self
+                .ai
+                .arch(state.archetype)
+                .is_some_and(|arch| arch.launcher.is_some()),
             _ => false,
         }
     }
@@ -6229,6 +6235,33 @@ pub mod test_support {
         data
     }
 
+    /// A launcher whose shot stays where it is.
+    pub fn test_launcher() -> nw_ai::data::Launcher {
+        nw_ai::data::Launcher {
+            child: 0,
+            component: 0,
+            muzzle: [0.0; 3],
+            angle_deg: 0.0,
+            gravity_mps2: 0.0,
+            accuracy_m: 0.0,
+            target_offset: [0.0; 3],
+            shot: nw_ai::data::LauncherShot {
+                asset: [0; 16],
+                component: 0,
+                ownership_component: None,
+                fall_mps2: 0.0,
+                flying_s: 0.0,
+                stuck_s: 0.0,
+                ranged_attack: 0,
+                radius_m: 0.0,
+                table: 0,
+                row: 0,
+                row_index: 0,
+                impact: None,
+            },
+        }
+    }
+
     /// Picks that give their origin exactly (every field a test does not set).
     pub fn exact_pick() -> nw_ai::node::SelectPositionParams {
         let zero = nw_ai::value::Param::literal(Value::Float(0.0));
@@ -6555,7 +6588,7 @@ mod tests {
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
-        TEST_ASSET, TEST_ATTACK_TASK, nearest_ally_in, test_ai, test_ai_data,
+        TEST_ASSET, TEST_ATTACK_TASK, nearest_ally_in, test_ai, test_ai_data, test_launcher,
     };
     use super::*;
 
@@ -8601,17 +8634,20 @@ mod tests {
         );
     }
 
-    /// The sim has no projectile or beam of a tree node (Unknown in the AI data). the projectile
-    /// node fails, the beam node does not: retail bosses play the move after it
+    /// the projectile node fails without a launcher, the beam node does not: retail bosses play
+    /// the move after it
     #[test]
-    fn a_tree_projectile_fails_and_a_beam_step_is_done() {
-        let ai = test_ai(&[]);
-        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
-        let view = mind.state.view(&ai, START, 0, false);
+    fn a_tree_shoots_at_its_place_with_a_launcher_only() {
+        const PLACE: Position = Position {
+            x: 5.0,
+            y: 6.0,
+            z: 7.0,
+        };
+        let mut data = test_ai_data();
         let unset = Param::literal(Value::Int(-1));
         let projectile = NodeKind::SpawnProjectile(Box::new(nw_ai::node::ProjectileParams {
             target: action_target(0, None),
-            target_pos: unset,
+            target_pos: Param::literal(vec3(PLACE)),
             use_all_available_targets: true,
             min_targets_per_shot: unset,
             max_targets_per_shot: unset,
@@ -8624,6 +8660,10 @@ mod tests {
             aim_mode: unset,
             lock_target: false,
         };
+        let node = node_in(&mut data, projectile.clone());
+        let ai = MobAi::new(data.clone(), AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let view = mind.state.view(&ai, START, 0, false);
         assert!(!view.can_act(&projectile, None));
         assert!(view.can_act(&beam, None));
     }
