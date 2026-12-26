@@ -403,8 +403,8 @@ mod local_data_tests {
         gear: PlayerGear,
         abilities: AbilitiesOfPlayer,
         state: PlayerState,
-        /// The hit it takes and the record it takes it in.
-        hit: Option<(u16, PlayerHit)>,
+        /// The hits it takes, each with the record it takes it in.
+        hits: Vec<(u16, PlayerHit)>,
         /// What the client's own code starts on the base layer, and before which record.
         start: Option<(u16, Start)>,
         /// Its records say that it holds a jump pad's effect.
@@ -428,6 +428,8 @@ mod local_data_tests {
         fishing: Vec<(u16, FishingState, PlayerGear)>,
         /// The round trip of its network.
         round_trip: Duration,
+        /// How long each record is, seconds.
+        frame_s: f32,
         /// The record before which it changes the sim.
         next_sim_at: Option<u16>,
     }
@@ -506,7 +508,7 @@ mod local_data_tests {
                     mana: FULL,
                     ..PlayerState::default()
                 },
-                hit: None,
+                hits: Vec::new(),
                 start: None,
                 gathering: None,
                 interacts: None,
@@ -518,6 +520,7 @@ mod local_data_tests {
                 spell_says: None,
                 fishing: Vec::new(),
                 round_trip: Duration::ZERO,
+                frame_s: FRAME_S,
                 next_sim_at: None,
             }
         }
@@ -569,8 +572,14 @@ mod local_data_tests {
                     });
                 }
                 let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
-                let mut record =
-                    InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &before);
+                let mut record = InputRecord::frame(
+                    counter,
+                    scene.frame_s,
+                    [0.0; 2],
+                    camera,
+                    &controls,
+                    &before,
+                );
                 if let Some(kind) = scene.interacts {
                     let request = InteractionRequest {
                         target: [GATHERED; RAW_ID_LEN],
@@ -623,9 +632,9 @@ mod local_data_tests {
                     },
                     status_effects: effects.at(counter),
                     hit: scene
-                        .hit
-                        .as_ref()
-                        .filter(|(from, _)| counter >= *from)
+                        .hits
+                        .iter()
+                        .find(|(record, _)| *record == counter)
                         .map(|(_, hit)| hit),
                     builder: nw_messages::BUILDER_IDLE,
                     round_trip: scene.round_trip,
@@ -644,7 +653,7 @@ mod local_data_tests {
                         .map_err(|error| format!("record {counter} (next sim): {error}"))?;
                 }
                 let step = runner
-                    .step(&record, FRAME_S, facts)
+                    .step(&record, scene.frame_s, facts)
                     .map_err(|error| format!("record {counter} ({held:?}): {error}"))?;
                 (body, fall_mps) = moved(&body, fall_mps, &step);
                 gear.active = step.hands.active;
@@ -730,6 +739,65 @@ mod local_data_tests {
             assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
             assert_eq!(body.sequence, Some(IDLE), "record {number}");
         }
+    }
+
+    /// The records from the start of a flinch (state 31 of layer 3) to its end, by the two started
+    /// counters the server sends, as retail's: 16 records of `r_R0_F` in 7,558 of its 7,895 runs. The
+    /// 198 runs of 11 records come from clients with records of 50 ms. The next hit starts it anew. A
+    /// hit with no reaction (flag 8) picks no clip and ends in the next record: 226 retail runs of
+    /// 228 with no clip and a known hit have that flag, and no run of 16 to 19 records has it.
+    #[test]
+    fn a_flinch_ends_in_the_record_of_retail() {
+        const FLINCH_LAYER: usize = 3;
+        const FLINCH: u32 = 31;
+        const HIT_IN: u16 = 5;
+        const NEXT_HIT_IN: u16 = 13;
+        const RECORDS: u16 = 40;
+        const SLOW_FRAME_S: f32 = 0.05;
+        let hit = |angle_deg: f32| PlayerHit {
+            reactions: 1,
+            angle_deg,
+            way: [0.0, 1.0, 0.0],
+            ..PlayerHit::default()
+        };
+        // each start of a flinch: its sequence and its records to the next start or the end
+        let flinches = |frame_s: f32, hits: Vec<(u16, PlayerHit)>| {
+            let scene = Scene {
+                hits,
+                frame_s,
+                ..Scene::default()
+            };
+            let records = play_scene(template(), &scene, &[(RECORDS, &[])]).unwrap();
+            let mut layers: Vec<_> = records
+                .iter()
+                .map(|record| record.step.layers[FLINCH_LAYER])
+                .collect();
+            layers.dedup_by_key(|layer| (layer.state, layer.started));
+            layers
+                .windows(2)
+                .filter(|pair| pair[0].state == Some(FLINCH))
+                .map(|pair| (pair[0].sequence, pair[1].started - pair[0].started))
+                .collect::<Vec<_>>()
+        };
+        for (angle_deg, sequence) in [(0.0, 3316), (180.0, 1563), (90.0, 1552), (-90.0, 3412)] {
+            for (frame_s, records) in [(FRAME_S, 16), (SLOW_FRAME_S, 11)] {
+                assert_eq!(
+                    flinches(frame_s, vec![(HIT_IN, hit(angle_deg))]),
+                    [(Some(sequence), records)],
+                    "{angle_deg} degrees, records of {frame_s} s"
+                );
+            }
+        }
+        let twice = vec![(HIT_IN, hit(0.0)), (NEXT_HIT_IN, hit(180.0))];
+        assert_eq!(
+            flinches(FRAME_S, twice),
+            [(Some(3316), NEXT_HIT_IN - HIT_IN), (Some(1563), 16)]
+        );
+        let no_reaction = PlayerHit {
+            no_reaction: true,
+            ..hit(0.0)
+        };
+        assert_eq!(flinches(FRAME_S, vec![(HIT_IN, no_reaction)]), [(None, 1)]);
     }
 
     /// Live 2026-12-23 22:10:26: a rider changed the sim, its runner started anew there, and the

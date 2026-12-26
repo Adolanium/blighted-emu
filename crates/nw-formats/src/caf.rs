@@ -143,7 +143,7 @@ pub struct Caf {
     pub ticks_per_frame: i32,
     /// Seconds per tick.
     pub seconds_per_tick: f32,
-    /// The first frame.
+    /// The first frame that plays ([`played_frames`]).
     pub start_frame: i32,
     /// The last frame.
     pub end_frame: i32,
@@ -322,6 +322,14 @@ fn track(data: &[u8]) -> Result<(u32, Track), CafError> {
     Ok((controller, found))
 }
 
+/// The first and the last frame of a clip as the client plays it (`FUN_146f059e0`): the first
+/// frame of an additive clip is its reference pose, which does not play, and a clip never ends
+/// before it starts.
+fn played_frames(asset_flags: u32, first: i32, last: i32) -> (i32, i32) {
+    let start = first + i32::from(asset_flags & ASSET_ADDITIVE != 0);
+    (start, last.max(start))
+}
+
 impl Caf {
     /// Reads a `.caf` clip.
     ///
@@ -338,12 +346,15 @@ impl Caf {
                     let data = chunk.data;
                     let int =
                         |at| u32_at(data, at).map(|value| i32::from_le_bytes(value.to_le_bytes()));
+                    let asset_flags = u32_at(data, ASSET_FLAGS_AT)?;
+                    let (start_frame, end_frame) =
+                        played_frames(asset_flags, int(START_AT)?, int(END_AT)?);
                     clip = Some(Self {
-                        asset_flags: u32_at(data, ASSET_FLAGS_AT)?,
+                        asset_flags,
                         ticks_per_frame: int(TICKS_PER_FRAME_AT)?,
                         seconds_per_tick: f32_at(data, SECONDS_PER_TICK_AT)?,
-                        start_frame: int(START_AT)?,
-                        end_frame: int(END_AT)?,
+                        start_frame,
+                        end_frame,
                         tracks: HashMap::new(),
                     });
                 }
@@ -491,6 +502,15 @@ mod tests {
             Some([0.0; 3]),
             "before the first key"
         );
+    }
+
+    /// `r_r0` (the light hit reaction) is additive, frames 0 to 17: retail plays it for 16 records
+    /// of 1/30 s. The same frames with no additive bit play for 17.
+    #[test]
+    fn an_additive_clip_plays_from_its_second_frame() {
+        assert_eq!(played_frames(ASSET_ADDITIVE | ASSET_CYCLE, 0, 17), (1, 17));
+        assert_eq!(played_frames(ASSET_CYCLE, 0, 17), (0, 17));
+        assert_eq!(played_frames(ASSET_ADDITIVE, 0, 0), (1, 1), "a pose");
     }
 
     #[test]
