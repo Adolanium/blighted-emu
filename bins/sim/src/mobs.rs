@@ -3494,6 +3494,8 @@ mod tests {
     pub(super) const HEIGHT: f32 = 37.5;
     pub(super) const PLAYER: u64 = 3;
     pub(super) const TICK_MS: u64 = 33;
+    /// The most a mob waits after a cooldown: it plans once a second.
+    const NEXT_PLAN_MS: u64 = 1_000 + 2 * TICK_MS;
     const FAR_M: f32 = 5000.0;
     const MS_PER_S: f32 = 1000.0;
     pub(super) const SPAWN_X: f32 = 100.0;
@@ -3791,8 +3793,8 @@ mod tests {
         let gap = strikes[1].0 - first_ms;
         let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S);
         assert!(
-            gap >= expected && gap <= expected + 2 * TICK_MS,
-            "its attack, then its cooldown: {gap} ms"
+            gap >= expected && gap <= expected + NEXT_PLAN_MS,
+            "its attack, its cooldown, then its next plan: {gap} ms"
         );
         assert_eq!(
             mobs.state(mob_entity(0)),
@@ -4964,7 +4966,7 @@ mod tests {
             .collect();
         let gap = first[1] - first[0];
         let expected = ms(TEST_ATTACK_S) + INTERVAL_MS;
-        assert!(gap >= expected && gap <= expected + 2 * TICK_MS, "{gap}");
+        assert!(gap >= expected && gap <= expected + NEXT_PLAN_MS, "{gap}");
         // Its leash: past 20 m it resets.
         let entity = mob_entity(0);
         mobs.get_mut(entity).expect("mob").position.x += LEASH_M + 1.0;

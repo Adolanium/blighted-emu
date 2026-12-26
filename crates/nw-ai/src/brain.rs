@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The per-mob runtime: plans the archetype's tree each tick and executes the plan (behavior-tree
-//! study, section 5.3).
+//! The per-mob runtime: plans the archetype's tree and executes the plan (behavior-tree study,
+//! section 5.3).
 //!
 //! Planning (Observed in the client, `FUN_1426355b0` and the composite handlers around
 //! `FUN_142635140`..`FUN_142635c00`): a plan is made from the root by entry checks; a Selector
@@ -13,9 +13,10 @@
 //! checks the executing plan for the selector before both keeps). A composite's utility is the
 //! highest of its own and its planned children's.
 //!
-//! Re-planning (Inferred from the retail capture `newchar-retail-2026-09-18`): the plan is made
-//! again every tick (the gates of the nodes that execute by their continuation conditions, not
-//! their entry); when it differs from the executing plan and every executing node is
+//! Re-planning: the plan of a mob that executes one is made again once a second, and at once when a
+//! watched fact changes (Observed on retail, [`Ctx::clock_rings`] and [`Ctx::watch`]), with the
+//! gates of the nodes that execute by their continuation conditions, not their entry (Observed in
+//! the client); when it differs from the executing plan and every executing node is
 //! `Interruptable`, the executing plan is cancelled and the new one starts. The plans differ when
 //! a selector that executes would take another child; the choice of a selector that does not
 //! execute yet is no difference (retail `12-5_survivors`: an idle sailor's `Move` is followed by
@@ -26,7 +27,8 @@
 //! within the close band and the boar started `Attack_Gore` at 3.22 m; `Combat_Idle` entries of
 //! the club sailors ended after 134 to 999 ms, when their attack cooldown ran out, although the
 //! idle fragment loops. A finished plan is followed by a new plan in the same tick (retail: the
-//! boar's second `Move_Combat` started 0 ms after its `Attack_Gore` ended).
+//! boar's second `Move_Combat` started 0 ms after its `Attack_Gore` ended). A mob for which nothing
+//! plans waits for the clock or a watched fact.
 //!
 //! The runtime does not move, animate or damage anything: it emits [`Command`]s and reads the
 //! world through [`World`].
@@ -52,6 +54,10 @@ use crate::value::{Blackboard, ConditionGroup, KeyId, NameId, Param, Value};
 /// Plans made at most in one tick (our engineering limit: a tree whose plan finishes at once,
 /// for example a lone `SetCooldownAction`, would otherwise plan forever).
 pub const MAX_PLANS_PER_TICK: usize = 4;
+
+/// Seconds between two plans of a running mob when its slice names none (every slice of the game
+/// that names one says 1.0).
+const EVALUATION_S: f32 = 1.0;
 
 /// The plan's mark of a child of a `PermissiveSequencer` that did not plan (its entry gate
 /// failed: a cooldown, a condition, a `RandomChance` roll): the sequence skips it when its
@@ -512,6 +518,10 @@ pub struct Brain {
     watched: Vec<Option<Value>>,
     /// The plan made now reads the entry conditions of running nodes too: a watched fact changed.
     anew: bool,
+    /// The last ring of the evaluation clock ([`Ctx::clock_rings`]).
+    evaluated_ms: Option<u64>,
+    /// The last plan made found nothing to do: the next one waits for the clock or a fact.
+    planless: bool,
 }
 
 /// A mob that cannot get a brain.
@@ -559,6 +569,8 @@ impl Brain {
             cooldown_times: Vec::new(),
             watched: Vec::new(),
             anew: false,
+            evaluated_ms: None,
+            planless: false,
         })
     }
 
@@ -738,6 +750,7 @@ impl Brain {
             out,
         };
         ctx.cancel_all();
+        ctx.brain.planless = false;
     }
 
     /// The value of a node parameter for this mob (the sim reads the fields of the nodes in
@@ -788,6 +801,7 @@ impl Brain {
             out,
         };
         ctx.apply_delayed_tags();
+        let rings = ctx.clock_rings();
         for _ in 0..MAX_PLANS_PER_TICK {
             // A plan that cannot be cut is not planned against: no draw, no remembered choice
             // (Inferred; otherwise a UtilitySelector would fix its weighted pick while, for
@@ -795,18 +809,22 @@ impl Brain {
             let idle = ctx.brain.active.is_empty();
             if idle || ctx.interruptable() {
                 ctx.watch();
-                let mut fresh = Vec::new();
-                let planned = ctx.plan(ROOT_SLOT, root, &mut fresh).is_some();
-                if idle {
-                    if !planned {
-                        return false;
+                let finished = idle && !ctx.brain.planless;
+                if finished || rings || ctx.brain.anew {
+                    let mut fresh = Vec::new();
+                    let planned = ctx.plan(ROOT_SLOT, root, &mut fresh).is_some();
+                    ctx.brain.planless = idle && !planned;
+                    if idle {
+                        ctx.brain.plan = fresh;
+                    } else if planned && fresh != ctx.brain.plan {
+                        if ctx.executing_differs(&fresh) {
+                            ctx.cancel_all();
+                        }
+                        ctx.brain.plan = fresh;
                     }
-                    ctx.brain.plan = fresh;
-                } else if planned && fresh != ctx.brain.plan {
-                    if ctx.executing_differs(&fresh) {
-                        ctx.cancel_all();
-                    }
-                    ctx.brain.plan = fresh;
+                }
+                if ctx.brain.planless {
+                    return false;
                 }
             }
             let sent = ctx.out.len();
@@ -893,11 +911,37 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         self.rt.data()
     }
 
+    /// Whether a running plan is made again now: once in each `m_autoEvaluationFrequency`. The
+    /// clock runs free: no move, hit or new target starts it again, and the next second counts from
+    /// the tick it rang in.
+    ///
+    /// Observed on 299 kinds of retail mobs, attacks that follow idle or strafe: whatever comes
+    /// between two of them in a fight, 52 % of those 3 to 5 s apart and 49 % of those 6 to 10 s
+    /// apart lie within 75 ms of a whole count of 1.018 s (15 % by chance). Inferred: the period is
+    /// one second and the rest of a server tick.
+    ///
+    /// The first ring falls anywhere in the first period, as each retail mob has its own phase.
+    fn clock_rings(&mut self) -> bool {
+        let every = f64::from(self.arch.auto_evaluation_s.unwrap_or(EVALUATION_S));
+        let last = match self.brain.evaluated_ms {
+            Some(last) => last,
+            None => {
+                let mut phase = self.brain.rng;
+                self.now.saturating_sub(ms_of(phase.range(0.0, every)))
+            }
+        };
+        let rings = self.now.saturating_sub(last) >= ms_of(every);
+        self.brain.evaluated_ms = Some(if rings { self.now } else { last });
+        rings
+    }
+
     /// Reads the facts whose change starts a plan from zero: `Has_Target`, and the slice's own
     /// (`m_autoEvaluateBlackboardVariables`). Inferred: without it a mob that lost its target
-    /// stays in its fight, whose gate has no continuation. Observed: 2,322 of 3,308 retail mobs
-    /// that got a target started the next action within 0.1 s, so this waits for no
-    /// `m_autoEvaluationFrequency` (1 s; its use is Unknown).
+    /// stays in its fight, whose gate has no continuation. Observed: this does not wait for the
+    /// clock ([`Self::clock_rings`]). 2,322 of 3,308 retail mobs that got a target started the next
+    /// action within 0.1 s, and an idle mob whose slice names `Last_Damage_Pos` starts an attack 5
+    /// times as often in the tick of a hit as later (3.3 against 0.65 a second); one whose slice
+    /// does not name it, no more often.
     fn watch(&mut self) {
         let board = board(self.rt, self.arch, self.world, &self.brain.facts);
         let facts = std::iter::once(self.world.engine_value(EngineKey::HasTarget))
@@ -2500,6 +2544,8 @@ mod tests {
     const SEED: u64 = 7;
     const TICK_MS: u64 = 33;
     const NEAR_M: f32 = 3.0;
+    /// The evaluation clock in ticks of [`TICK_MS`]: the first one a second or more after the last.
+    const PERIOD_MS: u64 = 1_000_u64.div_ceil(TICK_MS) * TICK_MS;
 
     #[derive(Default)]
     struct TestWorld {
@@ -2631,8 +2677,100 @@ mod tests {
         assert_eq!(
             later,
             ["Idle"],
-            "an interruptable gore gives way to the new plan at once"
+            "an interruptable gore gives way to the new plan"
         );
+    }
+
+    /// The ms at which each task starts, over the ticks until `until_ms`.
+    fn starts(
+        data: &AiData,
+        brain: &mut Brain,
+        world: &mut TestWorld,
+        until_ms: u64,
+    ) -> Vec<(String, u64)> {
+        let mut starts = Vec::new();
+        while world.now <= until_ms {
+            let now = world.now;
+            let tasks = run(data, brain, world, now);
+            starts.extend(tasks.into_iter().map(|task| (task, now)));
+        }
+        starts
+    }
+
+    /// The gore at a near target, which the next plan can cut or not, else the idle that never ends.
+    fn gore_when_near(interruptable: bool) -> AiData {
+        let mut build = Build::default();
+        build.gore("Gore");
+        let params = Box::new(build.cage_params("Gore"));
+        let gore = build.node_with(NodeKind::Cage(params), EPSILON_UTILITY, interruptable);
+        let near = build.gate("Target_Dist", CompareOp::LessThanOrEqual, NEAR_M, gore);
+        let idle = build.idle("Idle");
+        let root = build.selector(&[near, idle]);
+        build.finish(root)
+    }
+
+    /// A running mob chooses again when its second is over, not in the tick its target comes near.
+    #[test]
+    fn a_running_plan_is_made_again_once_a_second() {
+        const NEAR_FROM_MS: u64 = 1_200;
+        let data = gore_when_near(true);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::TargetDist, Value::Float(9.0));
+        let mut mob = brain(&data);
+        let far = starts(&data, &mut mob, &mut world, NEAR_FROM_MS);
+        assert_eq!(far, [("Idle".to_owned(), 0)]);
+        world.set(EngineKey::TargetDist, Value::Float(2.0));
+        let near = starts(&data, &mut mob, &mut world, 2 * PERIOD_MS);
+        assert_eq!(near, [("Gore".to_owned(), 2 * PERIOD_MS)]);
+    }
+
+    /// The end of a move starts the next at once and leaves the clock alone.
+    #[test]
+    fn the_end_of_a_move_does_not_restart_the_second() {
+        let data = gore_when_near(false);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::TargetDist, Value::Float(2.0));
+        let mut mob = brain(&data);
+        let gore = starts(&data, &mut mob, &mut world, TICK_MS);
+        assert_eq!(gore, [("Gore".to_owned(), 0)]);
+        world.set(EngineKey::TargetDist, Value::Float(9.0));
+        let gore_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
+        let idle = starts(&data, &mut mob, &mut world, gore_ms + TICK_MS);
+        let [(task, at_ms)] = idle.as_slice() else {
+            panic!("{idle:?}");
+        };
+        assert_eq!(task, "Idle");
+        assert!((gore_ms..gore_ms + TICK_MS).contains(at_ms), "{at_ms}");
+        world.set(EngineKey::TargetDist, Value::Float(2.0));
+        let again = starts(&data, &mut mob, &mut world, 2 * PERIOD_MS);
+        assert_eq!(again, [("Gore".to_owned(), 2 * PERIOD_MS)]);
+    }
+
+    /// A new target does not wait for the second and does not start it again.
+    #[test]
+    fn a_new_target_starts_a_plan_at_once_and_leaves_the_second_alone() {
+        const SEEN_MS: u64 = 1_485;
+        let mut build = Build::default();
+        let gore = build.gore("Gore");
+        let near = build.gate("Target_Dist", CompareOp::LessThanOrEqual, NEAR_M, gore);
+        let fights = build.idle("Combat_Idle");
+        let fight = build.selector(&[near, fights]);
+        let fight = build.gate("Has_Target", CompareOp::Equal, 1.0, fight);
+        let idle = build.idle("Idle");
+        let root = build.selector(&[fight, idle]);
+        let data = build.finish(root);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::TargetDist, Value::Float(9.0));
+        world.set(EngineKey::HasTarget, Value::Bool(false));
+        let mut mob = brain(&data);
+        starts(&data, &mut mob, &mut world, SEEN_MS - TICK_MS);
+        world.set(EngineKey::HasTarget, Value::Bool(true));
+        let seen = starts(&data, &mut mob, &mut world, SEEN_MS);
+        assert_eq!(seen, [("Combat_Idle".to_owned(), SEEN_MS)]);
+        world.set(EngineKey::TargetDist, Value::Float(2.0));
+        let near = starts(&data, &mut mob, &mut world, 3_000);
+        let at_ms = near.first().map(|(_, at_ms)| *at_ms);
+        assert_eq!(at_ms, Some(2 * PERIOD_MS), "{near:?}");
     }
 
     /// An action leaf the sim cannot run fails: its sequence does not go on, and no
