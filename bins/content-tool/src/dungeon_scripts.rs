@@ -28,13 +28,14 @@ use nw_formats::azcs::AzcsError;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::PakError;
 use nw_world::area_levels::{AreaLevels, AreaPostfixes};
+use nw_world::camps::{POSITION, VITALS};
 use nw_world::capitals::{capital_id, parse_capitals};
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
     AliasMob, AreaChoice, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError,
     EffectArea, Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec,
     RandomizerChoice, Spawn, SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective,
-    Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
+    StandingMark, Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
 };
 use nw_world::effect_areas::prism_mesh;
 use nw_world::level_script::{
@@ -44,15 +45,20 @@ use nw_world::level_script::{
     timeline_asset_layers,
 };
 use nw_world::metadata::{MetadataRecords, SkipCounts, read_metadata};
+use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER};
 use nw_world::records::{Capital, PatrolPath};
+use nw_world::slice_components::replicated_components;
+use nw_world::slice_data::MAX_SPAWN_DEPTH;
 use nw_world::slice_triggers::TriggerEvent;
 use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::territory_areas::LevelTerritoryAreas;
 
+use crate::ai_data::nw_tags;
 use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
 use crate::dungeon_gates::listed_encounters;
 use crate::object_scripts::object_encounters;
+use crate::random_encounters::held_by_entity;
 use crate::roads::without_azcs;
 use crate::world::{area_levels, area_postfixes};
 
@@ -1710,6 +1716,20 @@ pub(crate) fn read_script(
     Ok(script)
 }
 
+/// whether the tagged slice `root` is only a place: no mob, nothing that breaks and nothing that a
+/// player gathers
+fn is_mark(root: &Element) -> bool {
+    const WORKING: [[u8; ASSET_ID_LEN]; 3] = [ALC, VITALS, GATHERABLE_CONTROLLER];
+    has_component(root, POSITION) && !WORKING.iter().any(|class| has_component(root, *class))
+}
+
+/// whether the slice `root` sends a component of `class`
+fn has_component(root: &Element, class: [u8; ASSET_ID_LEN]) -> bool {
+    replicated_components(root)
+        .iter()
+        .any(|component| component.class == class)
+}
+
 /// The turn of `place` from `from`'s yaw, degrees counter-clockwise (Observed: the holdout's
 /// one-way door faced its `sp03 - Entrance` location's way, `99a_msq_01b_learnsoulwardens`
 /// 245.635 s).
@@ -1911,6 +1931,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         if detector.is_some() {
             self.report.detectors += 1;
         }
+        let marks = self.marks(script, &placed)?;
         Ok(Encounter {
             name: name.to_owned(),
             slice: path.to_owned(),
@@ -1939,7 +1960,73 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             luck: None,
             arena: None,
             given: None,
+            marks,
         })
+    }
+
+    /// the tagged things that `script`, placed at `placed`, sets up as it starts
+    /// ([`StandingMark`]), its own and those of the untagged slices it sets up (the arrays of the
+    /// ritual targets of Mordred). a thing that breaks or that a player gathers is no mark
+    fn marks(
+        &mut self,
+        script: &SliceScript,
+        placed: &Transform,
+    ) -> Result<Vec<StandingMark>, DungeonScriptsBuildError> {
+        let mut marks = Vec::new();
+        let mut above = Vec::new();
+        self.add_marks(script, placed, &mut above, &mut marks)?;
+        Ok(marks)
+    }
+
+    /// [`Self::marks`] of a slice below the slices `above`
+    fn add_marks(
+        &mut self,
+        script: &SliceScript,
+        placed: &Transform,
+        above: &mut Vec<String>,
+        marks: &mut Vec<StandingMark>,
+    ) -> Result<(), DungeonScriptsBuildError> {
+        for entity in &script.entities {
+            let Some(spawner) = &entity.spawner else {
+                continue;
+            };
+            let sets_up = spawner.on_initialize
+                && !spawner.client_spawned
+                && spawner.locations.is_empty()
+                && !held_by_entity(script, entity);
+            let Some(asset) = spawner.slice.as_ref().filter(|_| sets_up) else {
+                continue;
+            };
+            let path = self.source.asset_path(asset)?;
+            let Some(root) = self.source.root(&path)? else {
+                continue;
+            };
+            // the root of a spawned slice has the spawner's place
+            let own = if above.is_empty() {
+                script.placement_of(entity.id)
+            } else {
+                script.spawned_placement_of(entity.id)
+            };
+            let place = placed.then(&own);
+            if nw_tags(&root).is_empty() {
+                let is_new = !has_component(&root, ALC)
+                    && above.len() < MAX_SPAWN_DEPTH
+                    && !above.contains(&path);
+                if let Some(nested) = self.source.script(&path)?.filter(|_| is_new) {
+                    above.push(path);
+                    self.add_marks(&nested, &place, above, marks)?;
+                    above.pop();
+                }
+            } else if is_mark(&root) {
+                #[allow(clippy::cast_possible_truncation, reason = "degrees")]
+                marks.push(StandingMark {
+                    slice: path,
+                    position: position_of(&place),
+                    yaw_deg: place.yaw_degrees() as f32,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The actions `actions` of a stage of `script`, whose slice stands at `placed`.
@@ -6044,5 +6131,127 @@ mod tests {
             }
         );
         assert_eq!(encounter.targets[0].slices[0].path, GATHERABLE);
+    }
+
+    /// as `enc_quest_season_04_mordred`: a mark of its own, and an untagged array of marks. a
+    /// spawner that is off, one that waits for a signal, and a tagged thing that breaks or that a
+    /// player gathers make no mark
+    #[test]
+    fn an_encounter_keeps_the_marks_that_its_slice_sets_up() {
+        use crate::slice_states::tests as states;
+        const MARK: &str = "slices/test/ritual_target_loc.dynamicslice";
+        const ARRAY: &str = "slices/test/ritualtarget_array_1.dynamicslice";
+        const STATUE: &str = "slices/test/statue.dynamicslice";
+        const BALL: &str = "slices/test/cannonball.dynamicslice";
+        const TAG: &[u8] = b"Ritual_Target";
+        const ARRAY_AT: [f32; 3] = [10.0, 0.0, 0.0];
+        const IN_ARRAY: [f32; 3] = [0.0, 4.0, 1.0];
+        let tagged = |more: Option<[u8; ASSET_ID_LEN]>| {
+            let tag = states::element("element", TAG, Vec::new());
+            let mut components = vec![
+                states::component(POSITION, 1, Vec::new()),
+                states::component(
+                    crate::ai_data::NW_TAG_COMPONENT_TYPE,
+                    0,
+                    vec![states::element("Tags", &[], vec![tag])],
+                ),
+            ];
+            components.extend(more.map(|class| states::component(class, 2, Vec::new())));
+            states::slice(true, components)
+        };
+        let sets_up = |path: &str, at_start: bool| {
+            let fields = vec![
+                asset("m_sliceAsset", 1, path),
+                value("m_spawnOnInitialize", &[u8::from(at_start)]),
+                value("m_spawnOnTrigger", &[1]),
+            ];
+            typed(named("element", fields), PREFAB_SPAWNER_TYPE)
+        };
+        let array = slice(vec![
+            entity(1, "Array", vec![transform(NO_PARENT, [0.0; 3])]),
+            entity(2, "Loc", vec![transform(1, IN_ARRAY), sets_up(MARK, true)]),
+        ]);
+        let mut off = entity(5, "Off", vec![transform(1, [0.0; 3]), sets_up(MARK, true)]);
+        off.children.push(value("IsRuntimeActive", &[0]));
+        let encounter = slice(vec![
+            entity(
+                1,
+                "Enc",
+                vec![
+                    transform(NO_PARENT, [0.0; 3]),
+                    typed(
+                        named("element", vec![named("m_stages", Vec::new())]),
+                        ENCOUNTER_MANAGER_TYPE,
+                    ),
+                ],
+            ),
+            entity(
+                2,
+                "Own",
+                vec![transform(1, LOCATION_OFFSET), sets_up(MARK, true)],
+            ),
+            entity(
+                3,
+                "Array",
+                vec![transform(1, ARRAY_AT), sets_up(ARRAY, true)],
+            ),
+            entity(
+                4,
+                "Waits",
+                vec![transform(1, [0.0; 3]), sets_up(MARK, false)],
+            ),
+            off,
+            entity(
+                6,
+                "Under",
+                vec![transform(5, [0.0; 3]), sets_up(MARK, true)],
+            ),
+            entity(
+                7,
+                "Statue",
+                vec![transform(1, [0.0; 3]), sets_up(STATUE, true)],
+            ),
+            entity(8, "Ball", vec![transform(1, [0.0; 3]), sets_up(BALL, true)]),
+        ]);
+        let script = slice_script(&encounter).expect("a script");
+        let mut source = Slices(HashMap::from([
+            (MARK.to_owned(), tagged(None)),
+            (ARRAY.to_owned(), array),
+            (STATUE.to_owned(), tagged(Some(nw_world::camps::VITALS))),
+            (BALL.to_owned(), tagged(Some(GATHERABLE_CONTROLLER))),
+        ]));
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
+        let mobs = MobSources {
+            levels: &levels,
+            families: &families,
+            creatures: &creatures,
+            variants: &NO_VARIANTS,
+            categories: &CATEGORIES,
+        };
+        let mut report = DungeonScriptsReport::default();
+        let mut builder = EncounterBuilder::new(&mut source, mobs, &mut report);
+        let placed = Transform {
+            translation: PLACE.map(f64::from),
+            ..Transform::default()
+        };
+        let marks = builder
+            .encounter("Enc", ENCOUNTER, &script, placed)
+            .expect("an encounter")
+            .marks;
+        let at = |offs: &[[f32; 3]]| {
+            [0, 1, 2].map(|axis| PLACE[axis] + offs.iter().map(|off| off[axis]).sum::<f32>())
+        };
+        let mark = |position| StandingMark {
+            slice: MARK.to_owned(),
+            position,
+            yaw_deg: 0.0,
+        };
+        assert_eq!(
+            marks,
+            [
+                mark(at(&[LOCATION_OFFSET])),
+                mark(at(&[ARRAY_AT, IN_ARRAY])),
+            ]
+        );
     }
 }

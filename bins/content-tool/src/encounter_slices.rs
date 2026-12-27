@@ -8,6 +8,7 @@
 //!   the live states over them.
 //! - **Objects.** One row for each slice that a target, a tile slot, a seasonal group or a held
 //!   spawner ([`nw_world::random_encounters::HoldingObject`], with its loot container) names
+//!   or that stands with an encounter ([`nw_world::dungeon_scripts::StandingMark`]),
 //!   and for each slice that these spawn, when it has a place component and no ALC (a slice
 //!   with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
 //!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
@@ -100,6 +101,8 @@ impl Named {
         for slice in encounter.targets.iter().flat_map(|target| &target.slices) {
             self.target(slice);
         }
+        self.objects
+            .extend(encounter.marks.iter().map(|mark| mark.slice.clone()));
     }
 
     fn target(&mut self, slice: &TargetSlice) {
@@ -419,6 +422,7 @@ pub(crate) fn object_vitals(tables: &Tables, level: Option<u32>) -> Result<RowVi
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::Element;
+    use nw_world::dungeon_scripts::StandingMark;
     use nw_world::level_script::{EncounterManager, ScriptEntity, SliceScript, Transform};
 
     use super::*;
@@ -488,6 +492,22 @@ mod tests {
         assert_eq!(of(NW_TAG_COMPONENT_TYPE, echidna), Some([0.0, 8.0, 0.0]));
         assert_eq!(of(NW_TAG_COMPONENT_TYPE, [0.0; 3]), None);
         assert_eq!(of(POSITION, echidna), None);
+    }
+
+    #[test]
+    fn the_marks_of_an_encounter_get_rows() {
+        const MARK: &str = "slices/test/gm_land.dynamicslice";
+        let mut named = Named::default();
+        named.encounter(&Encounter {
+            slice: PATH.to_owned(),
+            marks: vec![StandingMark {
+                slice: MARK.to_owned(),
+                ..StandingMark::default()
+            }],
+            ..Encounter::default()
+        });
+        assert!(named.objects.contains(MARK));
+        assert!(named.encounters.contains_key(PATH));
     }
 
     #[test]

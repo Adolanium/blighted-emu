@@ -331,7 +331,7 @@ fn master_of(
 /// Whether `entity` of `script` or an entity above it in the slice holds its spawns back as
 /// the level loads: it does not activate then (`IsRuntimeActive` false), or it spawns only while
 /// a schedule is open (a schedule constraint that is not inverted).
-fn held_by_entity(script: &SliceScript, entity: &ScriptEntity) -> bool {
+pub(crate) fn held_by_entity(script: &SliceScript, entity: &ScriptEntity) -> bool {
     let mut at = Some(entity);
     let mut steps = 0;
     while let Some(current) = at {

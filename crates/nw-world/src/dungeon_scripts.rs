@@ -600,6 +600,20 @@ pub struct AreaChoice {
     pub empty_s: u32,
 }
 
+/// a tagged thing that the slice of an encounter sets up as it comes and keeps while it is there: a
+/// place that the trees of its mobs look for. Observed (retail, recordings 341, 895 and 1028): the 8
+/// `doe_teleport_loc`, the 4 `reforgetarget` and the 18 `ritual_target`s stood within 0.04 m of the
+/// place that the slice gives them
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingMark {
+    /// its slice's pak path
+    pub slice: String,
+    /// its place, world metres
+    pub position: [f32; 3],
+    /// its yaw, degrees
+    pub yaw_deg: f32,
+}
+
 /// One encounter of a level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Encounter {
@@ -695,6 +709,9 @@ pub struct Encounter {
     /// after the script gave this one. `None` for a spawner with a slice of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<[u8; GUID_LEN]>,
+    /// the marks that stand while it is there; empty in an older table
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<StandingMark>,
 }
 
 /// The name of the root task container (`ConsecutiveTaskContainer`, lower-case CRC-32
