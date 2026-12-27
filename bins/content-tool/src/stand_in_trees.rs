@@ -455,6 +455,9 @@ const BASEAI_UNREACHABLE_LEASH: &str =
     "sharedassets/ai/behaviortrees/baseai/targetisunreachable_leash.behaviortree";
 const BASEAI_TARGET_DEATH_LEASH: &str =
     "sharedassets/ai/behaviortrees/baseai/targetdeath_leash.behaviortree";
+/// plays the victory of a boss one time, when no player near lives
+pub(crate) const BASEAI_TARGET_DEATH_BOSS: &str =
+    "sharedassets/ai/behaviortrees/baseai/targetdeath_boss.behaviortree";
 const BASEAI_PATROL: &str = "sharedassets/ai/behaviortrees/baseai/patrol.behaviortree";
 const BASEAI_WANDER: &str = "sharedassets/ai/behaviortrees/baseai/wander.behaviortree";
 const BASEAI_DAMAGE_OUTSIDE_AOI: &str =
@@ -528,7 +531,7 @@ const NON_ATTACK_TASK_MARKERS: [&str; 29] = [
     "_success_",
     "encounterevent_",
     "relicrecall",
-    "victory",
+    VICTORY_TASK_MARKER,
     "spell_consume",
     "hungryhowl_delivery",
 ];
@@ -539,6 +542,31 @@ fn no_standalone_attack(task: &str) -> bool {
     NON_ATTACK_TASK_MARKERS
         .iter()
         .any(|marker| task.contains(marker))
+}
+
+/// the name part of the move that a boss ends a won fight with
+const VICTORY_TASK_MARKER: &str = "victory";
+/// the config key of the move that finishes a downed player
+const FINISHER_KEY: &str = "DeathsDoorFinisherCAGETask";
+
+/// the sub-tree of `archetype` for a target that is down or dead: the boss's when its slice names
+/// its victory as the finisher. game data: the leash plays the finisher on the first player who is
+/// down, and `AI_Boss_Victory_Wipe` has 999 times the damage in 25 m. of the 6 slices with such a
+/// finisher whose tree in `Server.pak` holds one of the two, 5 hold the boss's or a copy of it
+/// (`naga_fire`, `isabella_msq2`), and one the leash (`yonas_msq2_combat`, a quest fight)
+fn target_death_tree(decoder: &mut TreeDecoder, archetype: &Archetype) -> &'static str {
+    let finisher = decoder.key(FINISHER_KEY);
+    match archetype.config_value(finisher) {
+        Some(Value::Text(task))
+            if decoder
+                .name(task)
+                .to_lowercase()
+                .contains(VICTORY_TASK_MARKER) =>
+        {
+            BASEAI_TARGET_DEATH_BOSS
+        }
+        _ => BASEAI_TARGET_DEATH_LEASH,
+    }
 }
 
 /// Blackboard keys read by grid-built stand-in trees.
@@ -1323,7 +1351,8 @@ fn build_grid_tree(
 
     // Combat selector children
     let mut combat_children = Vec::new();
-    if mobile && let Some(node) = subtree_node(decoder, BASEAI_TARGET_DEATH_LEASH)? {
+    let target_death = target_death_tree(decoder, archetype);
+    if mobile && let Some(node) = subtree_node(decoder, target_death)? {
         combat_children.push(node);
         expanded += 1;
     }
@@ -2157,6 +2186,7 @@ mod unit_tests {
             BASEAI_DISTANCE_LEASH,
             BASEAI_UNREACHABLE_LEASH,
             BASEAI_TARGET_DEATH_LEASH,
+            BASEAI_TARGET_DEATH_BOSS,
             BASEAI_PATROL,
             BASEAI_WANDER,
             BASEAI_DAMAGE_OUTSIDE_AOI,
@@ -2316,6 +2346,30 @@ mod unit_tests {
             [true],
             "the one that cannot strafe waits for its idle"
         );
+    }
+
+    /// Bug, table of 2026-12-26: nine bosses of ours (`werewolf_lord`, the seraphs of the trial)
+    /// had the victory of their slice as the finisher of the first downed player, and it kills the
+    /// whole group. `Attack_Bite` is the finisher of most creatures.
+    #[test]
+    fn a_boss_keeps_its_victory_until_no_player_lives() {
+        let mut decoder = TreeDecoder::default();
+        let mut of = |finisher: Option<&str>| {
+            let mut creature = empty_archetype(&mut decoder, "boss", "boss", None, &[]);
+            creature.config = finisher
+                .map(|task| {
+                    let task = decoder.intern(task);
+                    (decoder.key(FINISHER_KEY), Value::Text(task))
+                })
+                .into_iter()
+                .collect();
+            target_death_tree(&mut decoder, &creature)
+        };
+        assert_eq!(of(Some("Victory_CAGE_Task")), BASEAI_TARGET_DEATH_BOSS);
+        // the ice golem of the catacombs
+        assert_eq!(of(Some("Victory_CAGETask")), BASEAI_TARGET_DEATH_BOSS);
+        assert_eq!(of(Some("Attack_Bite_CAGE_Task")), BASEAI_TARGET_DEATH_LEASH);
+        assert_eq!(of(None), BASEAI_TARGET_DEATH_LEASH);
     }
 
     /// A charge is one attack of three tasks, and its middle runs to the target; an attack the
