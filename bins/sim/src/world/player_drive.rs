@@ -1548,6 +1548,39 @@ fn a_dead_player_plays_with_no_script_error() {
     assert_no_error(&drive.errors);
 }
 
+/// Retail (176 of 176 give ups): the key `give_up` (531) ends a downed player from 3 s after the
+/// fall on, and the dead block names the door's full time.
+#[test]
+fn a_downed_player_gives_up_by_its_key() {
+    const GIVE_UP_PRESS: [u32; 1] = [531];
+    const DELAY_MS: u64 = 1_000;
+    /// 2 s and then 3 s more.
+    const EARLY: usize = 60;
+    const LATE: usize = 90;
+    let (item, _) = &installed().weapons[0];
+    let mut drive = Drive::new(&[item], false);
+    drive.hold(&[], REST);
+    let fell_ms = drive.now_ms;
+    super::attack::tests::put_at_door(&mut drive.world, PLAYER, (fell_ms, DELAY_MS));
+    let ends = |drive: &Drive| {
+        let vitals = drive.world.world.get::<Vitals>(drive.entity);
+        let vitals = vitals.expect("vitals");
+        (vitals.downed(), vitals.deaths_door_ms)
+    };
+    let press = ClientControls::new(InputDevice::Keys).with_recorded(&GIVE_UP_PRESS);
+    drive.hold(&[], EARLY);
+    drive.send(press.clone());
+    drive.hold(&[], TAP);
+    assert_eq!(ends(&drive), (true, None), "too soon");
+    drive.hold(&[], LATE);
+    drive.send(press);
+    drive.hold(&[], TAP);
+    let door_ms = drive.world.content.deaths_door.time_ms;
+    assert_eq!(ends(&drive), (false, Some(door_ms)));
+    drive.ends("give up");
+    assert_no_error(&drive.errors);
+}
+
 /// A player who owns the horse calls it, rides, jumps and dashes with it, and gets off, with no
 /// script error.
 #[test]

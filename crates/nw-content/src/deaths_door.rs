@@ -9,8 +9,9 @@
 //!
 //! **Observed** (75 community ledgers): 107 of 281 own-player deaths went through it, in quests
 //! and catacombs, never in an outpost rush, a capture the flag, a 3v3 or an invasion; at its end
-//! the dead `vitalsData` holds the ms spent in it (`NH-MSQ-5.1`: 2430 after a hit, else about
-//! 120,033: the full time).
+//! the dead `vitalsData` holds the ms spent in it after a hit (`NH-MSQ-5.1`: 2430), else about
+//! 120,033, the full time: at its end and after a give up (176 of 176, most of them 3 to 5 s after
+//! the fall).
 
 use std::collections::HashSet;
 

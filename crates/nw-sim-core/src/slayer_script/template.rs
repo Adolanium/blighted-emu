@@ -69,8 +69,10 @@ pub(super) const INSTANCE_OWNER: i64 = 0x10;
 /// ([`super::components::ON_ROAD`]), and `0x858` for its combat status, which the sim keeps
 /// ([`super::components::COMBAT_STATUS`]), and `0x1538` for its war ([`super::buses::IN_WAR`]).
 /// `0xb40` sends a named message to the spells the player placed; the client's own
-/// (`0x140294a00`) is empty, as the server sends it.
-const SERVER_ANSWERS: [(i64, u64); 8] = [
+/// (`0x140294a00`) is empty, as the server sends it. `0xac0` and `0xac8` are as empty there: the
+/// state of a downed player (`FUN_1423ec4b0`) calls the first for a player who gives up and the
+/// second for one in water ([`super::extras::GIVE_UP`], [`super::extras::DIE`]).
+const SERVER_ANSWERS: [(i64, u64); 10] = [
     (0x318, YES),
     (0x320, NO),
     (0x820, YES),
@@ -79,6 +81,8 @@ const SERVER_ANSWERS: [(i64, u64); 8] = [
     (0x858, super::components::COMBAT_STATUS),
     (0x1538, super::buses::IN_WAR),
     (0xb40, super::extras::TELL_SPELLS),
+    (0xac0, super::extras::GIVE_UP),
+    (0xac8, super::extras::DIE),
 ];
 /// The client's functions that only answer yes and no.
 const YES: u64 = 0x1_4029_fa20;

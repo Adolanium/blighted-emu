@@ -978,6 +978,103 @@ mod local_data_tests {
         );
     }
 
+    /// A downed player gives up by the key `give_up`, from 3 s after its fall on. Only a give up
+    /// clears the time of a fall, so after a fall that ended in another way the next give up may
+    /// come at once (`FUN_1423ec4b0`; retail: 9 of 10 give ups under 3 s came after such a fall,
+    /// and 16 of the 166 later ones). In water of the depth `Shallow` it dies at once.
+    #[test]
+    fn a_downed_player_gives_up_by_its_key_and_dies_in_water() {
+        const GIVE_UP: &str = "give_up";
+        const US_PER_S: u64 = 1_000_000;
+        /// The records of a life part: 2 s, under the wait and more than a start of a state takes.
+        const SHORT: u16 = 60;
+        /// 5 s, over the wait.
+        const LONG: u16 = 150;
+        /// Upright, down, and down with the key in the last record.
+        const UP: (bool, bool) = (false, false);
+        const DOWN: (bool, bool) = (true, false);
+        const PRESSED: (bool, bool) = (true, true);
+        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+        let key = inputs.iter().position(|input| input == GIVE_UP).unwrap();
+        let key = u32::try_from(key).unwrap();
+        // the ends the script asks for in each part of a life in water of the depth `water`
+        let ends = |water: WaterDepth, parts: &[(u16, (bool, bool))]| -> Vec<Vec<StepAction>> {
+            let gear = PlayerGear::default();
+            let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+            let controls = ClientControls::new(InputDevice::Keys);
+            let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
+            let mut counter = 0;
+            let mut asked = Vec::new();
+            for (records, (deaths_door, pressed)) in parts {
+                let mut in_part = Vec::new();
+                for left in (0..*records).rev() {
+                    counter += 1;
+                    let mut record = InputRecord::frame(
+                        counter, FRAME_S, [0.0; 2], camera, &controls, &controls,
+                    );
+                    if *pressed && left == 0 {
+                        record.slots.set_input(key);
+                    }
+                    let mut state = Scene::default().state;
+                    if *deaths_door {
+                        state.vitals.health = 0.0;
+                        state.vitals.deaths_door = true;
+                    }
+                    let facts = RunnerFacts {
+                        body: PlayerBody {
+                            state_number: counter,
+                            time_anchor_us: BODY.time_anchor_us
+                                + u64::from(counter) * US_PER_S / RECORDS_PER_S,
+                            data_bits: with_floor_bit(DATA_BITS_ACTIVE, true),
+                            water_depth: water.wire(),
+                            ..BODY
+                        },
+                        state,
+                        ..calls::facts(&gear, false)
+                    };
+                    let step = runner.step(&record, FRAME_S, facts).unwrap();
+                    let actions = step.events.into_iter().map(|event| event.action);
+                    in_part.extend(
+                        actions.filter(|end| matches!(end, StepAction::GiveUp | StepAction::Die)),
+                    );
+                }
+                asked.push(in_part);
+            }
+            asked
+        };
+        let gives_up = vec![StepAction::GiveUp];
+        assert_eq!(
+            ends(
+                WaterDepth::None,
+                &[
+                    (SHORT, UP),
+                    (SHORT, PRESSED),
+                    (LONG, PRESSED),
+                    (SHORT, UP),
+                    (SHORT, PRESSED)
+                ]
+            ),
+            [vec![], vec![], gives_up.clone(), vec![], vec![]],
+            "too soon, on time, and too soon again after the next fall"
+        );
+        assert_eq!(
+            ends(
+                WaterDepth::None,
+                &[(SHORT, UP), (LONG, DOWN), (SHORT, UP), (SHORT, PRESSED)]
+            ),
+            [vec![], vec![], vec![], gives_up],
+            "at once, with the time of the fall it got up from"
+        );
+        for (water, dies) in [
+            (WaterDepth::VeryShallow, false),
+            (WaterDepth::Shallow, true),
+        ] {
+            let asked = ends(water, &[(SHORT, UP), (SHORT, DOWN)]);
+            assert!(asked[0].is_empty(), "{water:?}: upright");
+            assert_eq!(asked[1].contains(&StepAction::Die), dies, "{water:?}");
+        }
+    }
+
     /// The record flag of a camera that is locked on a target (the ctx's entry `0x1150`,
     /// `FUN_144896610`), whose place row 3 of the record then has.
     const CAMERA_LOCKED: u64 = 1 << 8;
