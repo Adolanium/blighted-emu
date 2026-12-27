@@ -12,7 +12,7 @@
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
 use nw_messages::alc::Slot1Footing;
 use nw_messages::{
-    AlcState, BodyCodec, BundleMember, InputPosition, LOCAL_PLAYER_INTEREST, LayerChange,
+    AlcState, Anchor, BodyCodec, BundleMember, InputPosition, LOCAL_PLAYER_INTEREST, LayerChange,
     MemberState, REPLICATED_STATE_BUNDLE_TYPE_INDEX, ReplicatedStateBundle, SLAYER_LAYERS,
     Slot0Fields, SlotRead,
 };
@@ -89,7 +89,7 @@ pub struct OwnStates {
 #[derive(Debug, Default)]
 struct Kept {
     number_high: Option<u8>,
-    pos10: Option<InputPosition>,
+    anchor: Option<Anchor>,
     state: KeptState,
 }
 
@@ -123,10 +123,10 @@ impl Kept {
         state.data_bits = data_bits.or(state.data_bits);
         state.ground_distance = footing.ground_distance.or(state.ground_distance);
         state.water_depth = footing.water_depth.or(state.water_depth);
-        if let Some(place) = alc.place(self.pos10) {
+        if let Some(place) = alc.place(self.anchor) {
             state.place = Some(place);
         }
-        self.pos10 = alc.pos10.or(self.pos10);
+        self.anchor = alc.anchor(self.anchor);
         state.clone()
     }
 }

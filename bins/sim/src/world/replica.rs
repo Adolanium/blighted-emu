@@ -36,16 +36,16 @@ use nw_messages::progression::PROGRESSION_COMPONENT;
 use nw_messages::public_states::PublicStates;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CARRIED_SLAYER_LAYERS, CardPlace,
-    DamageReceiverState, ENCUMBERED_QUANTIZATION, EffectMap, FirstTurn, Hands, HealthChange,
-    InputPosition, ItemLook, KnownStamp, LookDir, MemberState, MessageError, NORMAL_QUANTIZATION,
-    PaperdollPublic, PaperdollState, PlayerBlock, PlayerExtras, PlayerGear, PlayerIdentity,
-    PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock,
-    RemoteStep, RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT,
-    SPAWN_STANCE_ACCURACY, SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT, SecondSlayerState, Shields,
-    ShownItem, ShownSocial, SlayerState, SlotChange, StatusEffectsState, StepPlace, UPPER_SLOTS,
-    UpperSlots, VitalsData, VitalsState, put_is_in_store, put_looking_through_loadout, put_member,
-    put_player_connected,
+    AlcPosture, AlcStamp, AlcState, Anchor, BundleGroup, BundleMember, CARRIED_SLAYER_LAYERS,
+    CardPlace, DamageReceiverState, ENCUMBERED_QUANTIZATION, EffectMap, FirstTurn, Hands,
+    HealthChange, InputPosition, ItemLook, KnownStamp, LookDir, MemberState, MessageError,
+    NORMAL_QUANTIZATION, PaperdollPublic, PaperdollState, PlayerBlock, PlayerExtras, PlayerGear,
+    PlayerIdentity, PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags,
+    RemoteSequenceClock, RemoteStep, RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT,
+    SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY, SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT,
+    SecondSlayerState, Shields, ShownItem, ShownSocial, SlayerState, SlotChange,
+    StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData, VitalsState,
+    put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
 };
 use nw_sim_core::Position;
 
@@ -537,11 +537,11 @@ pub(super) struct ReplicaMemory {
     health_flags: u8,
     /// The server time of its last new life (ms since 2000-01-01).
     life_ms: u64,
-    /// The `pos10` every viewer places it from: its states move it by offsets from it (Observed:
+    /// The anchor every viewer places it from: its states move it by offsets from it (Observed:
     /// the retail duel's remote player got a new `pos10` in 62 of its 453 placed states; the
     /// client drops a lock on a target that keeps getting a new one, Inferred, as for mobs in
     /// fadbf8b).
-    anchor: Option<InputPosition>,
+    anchor: Option<Anchor>,
     /// States left that repeat the new `pos10` anchor alongside its offset
     /// (`StepPlace::AnchorAgain`) so a dropped unreliable datagram does not leave a viewer on the
     /// old anchor.
@@ -623,7 +623,7 @@ pub(super) struct Replica {
     /// Where its state of this tick puts it: an offset from its anchor, or a new anchor.
     place: Option<StepPlace>,
     /// Its anchor after this tick.
-    anchor: Option<InputPosition>,
+    anchor: Option<Anchor>,
     /// The server time of its last new life (ms since 2000-01-01): its card's life block.
     life_ms: u64,
     /// The `healthChangeFlags` of its last health change: its card's.
@@ -642,11 +642,22 @@ impl Replica {
         seen: Option<&ReplicaMemory>,
         server_ms: u64,
     ) -> (Self, ReplicaMemory) {
-        let seen_anchor = seen.and_then(|seen| seen.anchor);
+        // Its teleport number, stance accuracy, grit breaks and quantization go from their
+        // change on; the card carries them as they are.
+        let (extras_echo, extras_sent) = seen.map_or(
+            (ExtrasEcho::after_card(source.extras), PlayerExtras::NONE),
+            |seen| seen.extras.send(source.extras),
+        );
+        let half_range = extras_echo.had.quantization.unwrap_or(NORMAL_QUANTIZATION);
+        // The client reads an offset with the half range of its state: a new one needs a new
+        // anchor.
+        let seen_anchor = seen
+            .and_then(|seen| seen.anchor)
+            .filter(|anchor| anchor.half_range == half_range);
         let raw_place = InputPosition::from_metres(position.x, position.y, position.z)
             .map(|at| StepPlace::of(seen_anchor, at));
         let anchor = match raw_place {
-            Some(StepPlace::Anchor(at)) => Some(at),
+            Some(StepPlace::Anchor(pos10)) => Some(Anchor { pos10, half_range }),
             _ => seen_anchor,
         };
         let anchor_moved = seen.is_some() && matches!(raw_place, Some(StepPlace::Anchor(_)));
@@ -665,7 +676,10 @@ impl Replica {
                     && let Some(anchor) = anchor
                 {
                     (
-                        Some(StepPlace::AnchorAgain { anchor, offset }),
+                        Some(StepPlace::AnchorAgain {
+                            anchor: anchor.pos10,
+                            offset,
+                        }),
                         left.saturating_sub(1),
                     )
                 } else {
@@ -711,12 +725,6 @@ impl Replica {
         let (_, accuracy_echoes_left) = echoes_from(
             seen.map(|seen| (seen.accuracy, seen.accuracy_echoes)),
             source.movement_accuracy,
-        );
-        // Its teleport number, stance accuracy, grit breaks and quantization go from their
-        // change on; the card carries them as they are.
-        let (extras_echo, extras_sent) = seen.map_or(
-            (ExtrasEcho::after_card(source.extras), PlayerExtras::NONE),
-            |seen| seen.extras.send(source.extras),
         );
         let extras_changed = seen.is_some_and(|seen| seen.extras.had != extras_echo.had);
         let remote_effects_changed =
@@ -2853,7 +2861,11 @@ pub(super) mod tests {
         let MemberState::Alc(card) = &group.members.last().expect("alc").state else {
             panic!("the card ends with its ALC");
         };
-        assert_eq!(card.pos10, far.anchor, "the card is on the shared anchor");
+        assert_eq!(
+            card.anchor(None),
+            far.anchor,
+            "the card is on the shared anchor"
+        );
     }
 
     #[test]
@@ -2910,7 +2922,7 @@ pub(super) mod tests {
                 SPAWNED_MS + (step + 1) * 33,
             );
             assert!(
-                matches!(echo.place, Some(StepPlace::AnchorAgain { anchor, .. }) if Some(anchor) == far.anchor),
+                matches!(echo.place, Some(StepPlace::AnchorAgain { anchor, .. }) if Some(anchor) == far.anchor.map(|far| far.pos10)),
                 "echo {step} repeats the new anchor with the offset"
             );
             seen = next;
@@ -2920,6 +2932,59 @@ pub(super) mod tests {
             matches!(plain.place, Some(StepPlace::Offset(_))),
             "after the echoes, plain offset alone"
         );
+    }
+
+    #[test]
+    fn viewers_follow_a_player_whose_half_range_changes() {
+        const STATES: u8 = 12;
+        const CHANGE: u8 = 4;
+        const STEP_M: f32 = 0.07;
+        let alc_of = |group: &BundleGroup| {
+            group.members.iter().find_map(|member| match &member.state {
+                MemberState::Alc(alc) => Some(alc.clone()),
+                _ => None,
+            })
+        };
+        for encumbered_first in [false, true] {
+            let mut sight = ViewerSight::default();
+            let mut seen: Option<ReplicaMemory> = None;
+            let mut client = None;
+            for state in 0..=STATES {
+                let encumbered = encumbered_first != (state >= CHANGE);
+                let now = ReplicaSource {
+                    extras: player_extras(SPAWN_TELEPORT, SPAWN_STANCE_ACCURACY, 0, encumbered),
+                    ..source()
+                };
+                let at = Position {
+                    x: AT.x + f32::from(state) * STEP_M,
+                    ..AT
+                };
+                let server_ms = SPAWNED_MS + u64::from(state) * 33;
+                let (replica, memory) = Replica::new(now, at, seen.as_ref(), server_ms);
+                if state == CHANGE {
+                    assert!(matches!(replica.place, Some(StepPlace::Anchor(_))));
+                    assert!(replica.changed(), "every viewer gets the new anchor");
+                }
+                // a viewer from before, and one that sees it from now on
+                let later = replica
+                    .group(9, 1, at, state == 0, HOME_WORLD, &mut sight)
+                    .expect("group")
+                    .expect("state");
+                let card = replica
+                    .group(9, 1, at, true, HOME_WORLD, &mut ViewerSight::default())
+                    .expect("group")
+                    .expect("card");
+                let later = alc_of(&later).expect("alc");
+                let card = alc_of(&card).expect("alc");
+                for (alc, before) in [(&later, client), (&card, None)] {
+                    let place = alc.place(before).expect("a place");
+                    assert!((place.x - at.x).abs() < 0.01, "state {state}");
+                    assert_eq!(alc.anchor(before), replica.anchor, "state {state}");
+                }
+                client = later.anchor(client);
+                seen = Some(memory);
+            }
+        }
     }
 
     /// The status effects state of `group`.

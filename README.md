@@ -177,6 +177,8 @@ just content-status
 
 `just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time.
 
+Water maps now include the lower limit of each water column. The sim still reads version 1 maps, which have no lower limit. An incremental build can keep those files. With `NW_GAME_DIR` set, run `content-tool water` once to regenerate the default maps, or `content-tool water <level>` for a specific level. A full `content-tool content build --rebuild` also writes version 2.
+
 The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the source of each file. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
 
 `just bundle` (`content-tool build`) writes the retail bundle `retail/bundle.bin`, then reloads it and checks every table and row.
@@ -196,7 +198,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `game-data/bundle.bin` | merged | `content-tool design` (`just design`) | No sim starts |
 | `game-data/design.json` | merged | `content-tool design` (`just design`) | No scripts or events |
 | `levels/<level>/world.bin` | merged | `content-tool design` (`just design`) | No sim of the level starts |
-| `levels/<level>/water.bin` | install | `content-tool water [levels]` (default `ftue_v2` and `newworld_vitaeeterna`) | The sea level is the only water |
+| `levels/<level>/water.bin` | install | `content-tool water [levels]` and `content build` cover [17 levels](crates/nw-content/src/layout.rs) by default. Use `content-tool water ftue_v2` for just the tutorial | The sea level is the only water |
 | `levels/<level>/collision.bin` | install | `content-tool collision [levels]` (`just collision`; default `ftue_v2`, `newworld_vitaeeterna`, the 12 `nw_dungeon_*` levels and the 13 `nw_ori_*`, `nw_trial_*` and `nw_raid_*` levels; reads the level's world and water files, and the town and encounter object files for the slices that the sim places itself). The catacombs file (`nw_catacomb_00`) comes from `content-tool catacomb-tiles` | No sim of the level starts |
 | `levels/<level>/roads.bin` | install | `content-tool roads [levels]` (default `newworld_vitaeeterna`) | No road sprint boost |
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
@@ -258,7 +260,7 @@ These commands make no table that a server reads. They check the tables or help 
 
 | Command | What it does |
 |---|---|
-| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. It still reports each `slice_areas` place of a `quest-guide.json` as `outside the map`: those places are offsets in a slice and are not wrong. Any other `ERROR` line needs a look |
+| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. In `quest-guide.json` it checks `slice_areas` as local offsets and `areas` as world positions. Each `ERROR` line needs a look |
 | `content-tool catacomb-check` | Makes the layouts of 100 catacombs runs (`--runs`) and checks their tiles against the game files |
 | `content-tool player-script-run <file>` | Runs the player script table through and writes what it asks of the server |
 | `content-tool player-script-listing <file>` | Writes the player script table as JSON |

@@ -25,8 +25,8 @@
 //!   position note): `idAbs` (child 25) is the high byte, `idRel` (child 0) the low byte; a child
 //!   that a state does not send keeps its last value.
 //! - Position: the last `pos10` (child 27, read by [`AlcState::read`]) plus the last
-//!   `worldPosRel` (child 10) offset of [`nw_messages::offset_metres`] per axis (4/255 m per step
-//!   from `0x7f`, `0xff` being no offset). The rule is Observed to hold: see the player hits below.
+//!   `worldPosRel` (child 10) as [`Anchor::moved`] reads it (255 steps over the half range of
+//!   child 53 to each side, with ff ff ff reserved for zero displacement).
 //! - Facing (Observed, rotation note; `nw_messages::alc::rotation_bytes` re-encodes all 3,648
 //!   retail values): the `rotation` quat (child 11) in smallest-three form; yaw 0 faces north
 //!   (+y) and a positive yaw turns to the west (counter-clockwise seen from above).
@@ -64,11 +64,11 @@ use std::path::{Path, PathBuf};
 use nw_capture::{Decoder, SERVER_TO_CLIENT, ledger_records};
 use nw_content::creature_animations::CreatureRow;
 use nw_messages::{
-    AlcState, BodyCodec, BundleMember, BundlePayload, DEPLETED_GATHERABLE,
-    GdeMetadataReplicatedState, InputPosition, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
-    LOCAL_PLAYER_INTEREST, MemberState, ON_DAMAGE_TYPE_INDEX, OnDamageMsg, PLAYER_SLICE_ASSET,
-    POS_REL_CHILD, RAW_ID_LEN, REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags,
-    ReplicatedStateBundle, ScopeEntry, Writer, facet_of_raw_id,
+    AlcState, Anchor, BodyCodec, BundleMember, BundlePayload, DEPLETED_GATHERABLE,
+    GdeMetadataReplicatedState, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LOCAL_PLAYER_INTEREST,
+    MemberState, ON_DAMAGE_TYPE_INDEX, OnDamageMsg, PLAYER_SLICE_ASSET, POS_REL_CHILD, RAW_ID_LEN,
+    REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags, ReplicatedStateBundle, ScopeEntry,
+    Writer, facet_of_raw_id,
 };
 use nw_reflect::decode_type_id;
 use serde::Serialize;
@@ -583,8 +583,8 @@ fn name_of(names: &[String], number: u16) -> Option<String> {
 pub struct AlcTrack {
     id_abs: Option<u8>,
     id_rel: Option<u8>,
-    pos10: Option<InputPosition>,
-    rel: [u8; AXES],
+    anchor: Option<Anchor>,
+    offset: Option<[u8; AXES]>,
     scope_mask: Option<u64>,
     full_body: Option<ScopeEntry>,
 }
@@ -998,14 +998,14 @@ impl AlcTrack {
             full_body: None,
         };
         let mut scope_blob = None;
-        self.pos10 = state.pos10.or(self.pos10);
+        self.anchor = state.anchor(self.anchor);
         for (child, bytes) in children {
             match *child {
                 ID_REL_CHILD => self.id_rel = bytes.first().copied(),
                 ID_ABS_CHILD => self.id_abs = bytes.first().copied(),
                 POS_REL_CHILD => {
                     if let Ok(rel) = <[u8; AXES]>::try_from(bytes.as_slice()) {
-                        self.rel = rel;
+                        self.offset = Some(rel);
                     }
                 }
                 ROTATION_CHILD => sample.yaw = nw_messages::alc::rotation_yaw(bytes),
@@ -1024,9 +1024,10 @@ impl AlcTrack {
         if let (Some(abs), Some(rel)) = (self.id_abs, self.id_rel) {
             sample.state_id = Some(u16::from_be_bytes([abs, rel]));
         }
-        sample.position = self.pos10.map(|anchor| {
-            let [dx, dy, dz] = self.rel.map(nw_messages::offset_metres);
-            [anchor.x + dx, anchor.y + dy, anchor.z() + dz]
+        sample.position = self.anchor.map(|anchor| {
+            let Anchor { pos10, .. } = anchor;
+            self.offset
+                .map_or([pos10.x, pos10.y, pos10.z()], |offset| anchor.moved(offset))
         });
         if let (Some(blob), Some(creature)) = (scope_blob, creature) {
             match self.full_body_entry(blob, creature) {
@@ -1155,8 +1156,8 @@ pub(crate) mod tests {
     use nw_messages::raw_id_of_entity;
     use nw_messages::{
         AlcStamp, AssetId, BundleGroup, DamageItem, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT,
-        GatherableControllerState, HEALTHY_GATHERABLE, MeleeDamage, MobAnimation, MobStep,
-        OWN_SPEED, StepPlace, StepScope, VitalsState,
+        GatherableControllerState, HEALTHY_GATHERABLE, InputPosition, MeleeDamage, MobAnimation,
+        MobStep, OWN_SPEED, StepPlace, StepScope, VitalsState,
     };
     use nw_reflect::{TypeId, encode_type_id};
 
@@ -1412,7 +1413,7 @@ pub(crate) mod tests {
             LOCAL_PLAYER_INTEREST,
         ));
         ledger.bundle(CARD_MS, Vec::new(), payload);
-        let moved = StepPlace::of(Some(position(AT)), position(MOVED));
+        let moved = StepPlace::of(Some(Anchor::normal(position(AT))), position(MOVED));
         let step = alc(FIRST_ID + 1, Some(moved), None)
             .encode()
             .expect("member");

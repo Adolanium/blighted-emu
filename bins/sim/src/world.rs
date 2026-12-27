@@ -2917,13 +2917,10 @@ impl SimWorld {
         })
     }
 
-    /// Whether player `entity` is in deep water: its body's feet are at the swim height of the
-    /// water there or under it, the rule of its body's swim
-    /// ([`nw_sim_core::character::swim_floor_at`]).
+    /// Use the same water column and swim entry depth as the body.
     fn in_deep_water(&self, entity: Entity) -> bool {
         self.over_player_ground(entity, |ground, at, sea_level_m| {
-            nw_sim_core::character::swim_floor_at(ground, at.x, at.y, sea_level_m)
-                .is_some_and(|swim_floor| at.z <= swim_floor)
+            nw_sim_core::character::swim_height_at(ground, at, sea_level_m).is_some()
         })
         .unwrap_or(false)
     }
@@ -20478,7 +20475,14 @@ pub(crate) mod tests {
         let outgoing = tick(&mut world, NOW).messages;
         assert_eq!(
             positions_seen_by(&world, &outgoing, &connection(1)),
-            vec![(1, 0.0), (GHOST_NUMBER, 10.0)]
+            // Remote first states carry 7f 7f 7f, half a step below the anchor.
+            vec![
+                (1, 0.0),
+                (
+                    GHOST_NUMBER,
+                    10.0 + nw_messages::offset_metres(0x7f, nw_messages::NORMAL_QUANTIZATION)
+                )
+            ]
         );
         let later = tick(&mut world, NOW + GHOST_TTL_MS + 1).messages;
         assert_eq!(seen_by(&world, &later, &connection(1)), vec![1]);

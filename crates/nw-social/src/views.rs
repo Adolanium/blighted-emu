@@ -830,7 +830,6 @@ pub(crate) fn vitals_of(input: &nw_bus::PlayerVitals) -> GroupVitals {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::offset_from;
     use nw_messages::payload::MemberState;
     use nw_messages::social::group_data::{FLAG_CONNECTED, FLAG_LEADER, GROUP_DATA_TYPE_INDEX};
     use nw_messages::social::groups::{
@@ -1103,7 +1102,7 @@ mod tests {
             assert_eq!(
                 state.places[1].place,
                 GroupPlace {
-                    relative: offset_from(at, at),
+                    relative: Some([0x7f; 3]),
                     absolute: Some(at),
                 },
                 "{member}"
@@ -1131,10 +1130,7 @@ mod tests {
         );
         let anchor = position(east_of_start(0.0));
         assert_eq!(after.places[1].place.absolute, Some(anchor));
-        assert_eq!(
-            after.places[1].place.relative,
-            offset_from(anchor, position(east_of_start(NEAR_M)))
-        );
+        assert_eq!(after.places[1].place.relative, Some([0xbf, 0x7f, 0x7f]));
         let mut expected = GroupDataState::default();
         expected.places[1].place.relative = after.places[1].place.relative;
         assert_eq!(after.change_from(&before), Some(expected));
@@ -1150,7 +1146,7 @@ mod tests {
         assert_eq!(
             state.places[1].place,
             GroupPlace {
-                relative: offset_from(far, far),
+                relative: Some([0x7f; 3]),
                 absolute: Some(far),
             }
         );

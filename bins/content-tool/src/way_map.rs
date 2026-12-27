@@ -123,8 +123,9 @@ pub(crate) trait Land {
     fn solid_between(&self, from: Vec3, to: Vec3) -> bool;
     /// Whether the place is inside a solid.
     fn inside_solid(&self, at: Vec3) -> bool;
-    /// The height of the water's surface where there is water.
-    fn water_at(&self, x: f32, y: f32) -> Option<f32>;
+    /// The height of the water's surface for a body with its feet at `feet`: none under the floor
+    /// of the water.
+    fn water_at(&self, feet: Vec3) -> Option<f32>;
     /// The share of road in the ground, 0 to 1.
     fn road_share(&self, x: f32, y: f32) -> f32;
 }
@@ -267,11 +268,11 @@ impl Land for LevelLand {
         self.solids.contains(at)
     }
 
-    fn water_at(&self, x: f32, y: f32) -> Option<f32> {
+    fn water_at(&self, [x, y, z]: Vec3) -> Option<f32> {
         let sea = || self.world.as_ref().map(|world| world.level.ocean_level);
         self.water
             .as_ref()
-            .map_or_else(sea, |water| water.surface_at(x, y))
+            .map_or_else(sea, |water| water.surface_at_height(x, y, z))
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {
@@ -484,7 +485,8 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
     } else {
         GroundKind::Land
     };
-    let swim = swim_floor(land, at);
+    let mut swim = swim_floor(land, [x, y, LEVEL_TOP_M]);
+    let mut swims = false;
     let fits = |height: f32| {
         let over = |above: f32| [x, y, height + above];
         !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
@@ -496,16 +498,17 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
         && let Some(height) = land.floor_at(x, y, under - FLOOR_SEARCH_ABOVE_M)
         && height < under
     {
-        if let Some(swim) = swim.filter(|swim| height < *swim) {
-            // Nothing under a swimmer is in reach.
-            if fits(swim) {
-                floors.push(Floor::at(swim, GroundKind::Water));
+        if let Some(feet) = swim.take_if(|feet| height < *feet) {
+            swims = true;
+            if fits(feet) {
+                floors.push(Floor::at(feet, GroundKind::Water));
             }
-            break;
         }
+        // Nothing in the water under a swimmer is in reach, but a cave under the water is.
+        let sunk = swims && land.water_at([x, y, height]).is_some();
         // The legs of the body are in the floor above, as under the foot of a ramp.
         let covered = under + SAME_FLOOR_M - height < WALL_HEIGHTS_M[0];
-        if !covered && fits(height) {
+        if !sunk && !covered && floors.len() < MAX_FLOORS && fits(height) {
             floors.push(Floor::at(height, kind));
         }
         under = height - SAME_FLOOR_M;
@@ -514,10 +517,11 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
     floors
 }
 
-/// Where the feet of a swimmer at `at` are, where there is water.
-fn swim_floor(land: &impl Land, at: [f32; 2]) -> Option<f32> {
-    land.water_at(at[0], at[1])
-        .map(|surface| surface - SWIM_DEPTH_M)
+/// Where the feet of a swimmer are in the water at or under `feet`, where it is deep enough.
+fn swim_floor(land: &impl Land, feet: Vec3) -> Option<f32> {
+    let [x, y, _] = feet;
+    let swim = land.water_at(feet)? - SWIM_DEPTH_M;
+    land.water_at([x, y, swim]).map(|_| swim)
 }
 
 /// The step bits of `floor` of `cell` of `map`: the steps a player walks from it.
@@ -609,7 +613,7 @@ fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
         let Some(floor) = land.floor_at(at[0], at[1], search) else {
             return false;
         };
-        let floor = swim_floor(land, at).map_or(floor, |swim| swim.max(floor));
+        let floor = swim_floor(land, [at[0], at[1], feet]).map_or(floor, |swim| swim.max(floor));
         if feet - floor > MAX_DROP_M || floor - feet > AUTO_STEP_UP_M {
             return false;
         }
@@ -687,7 +691,7 @@ mod tests {
             false
         }
 
-        fn water_at(&self, _: f32, _: f32) -> Option<f32> {
+        fn water_at(&self, _: Vec3) -> Option<f32> {
             Some(SEA_M)
         }
 
@@ -745,6 +749,52 @@ mod tests {
         let report = report(PathBuf::new(), 0, &map);
         assert_eq!((report.closed, report.roads), (0, 0));
         assert!(report.water > 0);
+    }
+
+    #[test]
+    fn a_cave_under_a_lake_keeps_its_floor_and_its_steps() {
+        const CAVE_M: f32 = 2.0;
+        const BED_M: f32 = 20.0;
+        /// a lake 5 m deep over a cave
+        struct LakeOverCave;
+        impl Land for LakeOverCave {
+            fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
+                [BED_M, CAVE_M]
+                    .into_iter()
+                    .find(|floor| *floor <= z + FLOOR_SEARCH_ABOVE_M)
+            }
+
+            fn walled(&self, _: Vec3, _: Vec3) -> bool {
+                false
+            }
+
+            fn solid_between(&self, _: Vec3, _: Vec3) -> bool {
+                false
+            }
+
+            fn inside_solid(&self, _: Vec3) -> bool {
+                false
+            }
+
+            fn water_at(&self, [_, _, z]: Vec3) -> Option<f32> {
+                (z >= BED_M).then_some(BED_M + 5.0)
+            }
+
+            fn road_share(&self, _: f32, _: f32) -> f32 {
+                0.0
+            }
+        }
+        let map = way_map(&LakeOverCave, &[[0.0, 0.0]], REGION_M, OPEN_WORLD_CELL_M);
+        let [cave, lake] = map.floors(map.cell_at([30.0, 30.0])) else {
+            panic!("the cave and the water, and not the bed");
+        };
+        assert_eq!(
+            (cave.kind, lake.kind),
+            (GroundKind::Land, GroundKind::Water)
+        );
+        assert!((cave.height_m() - CAVE_M).abs() < SAMPLE_M);
+        assert!(cave.steps & 1 != 0, "a walk in the cave");
+        assert!(lake.steps & 1 != 0, "a swim in the lake");
     }
 
     #[test]

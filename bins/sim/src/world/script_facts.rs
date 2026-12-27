@@ -475,7 +475,7 @@ pub(super) fn script_body(
         fall_mps: tracked.fall_mps(),
         output_velocity: last.output_mps,
         moved_velocity: last.went_mps,
-        water_height_m: ground.water_surface(feet.x, feet.y, sea_level_m),
+        water_height_m: ground.water_at_feet(feet, sea_level_m),
         yaw,
         rotation: last
             .facing
