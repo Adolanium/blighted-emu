@@ -1853,7 +1853,7 @@ fn packed(first: u128, second: u128, operation: impl Fn(f32, f32) -> f32) -> u12
 
 /// 1 / sqrt(`value`) as the client's program gets it: `rsqrtss` and `rsqrtps` answer from a table
 /// of the processor, up to 1.5 / 4096 off, and the script compares angles that are nearer than that
-fn rough_reciprocal_square_root(value: f32) -> f32 {
+pub(super) fn rough_reciprocal_square_root(value: f32) -> f32 {
     get_f32_from_m128_s(reciprocal_sqrt_m128_s(set_m128_s(value)))
 }
 

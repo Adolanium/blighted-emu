@@ -15,7 +15,7 @@ use super::components;
 use super::machine::{Arguments, Machine, Returned};
 use super::player::{BODY_FALL_VELOCITY, BODY_VELOCITY, PlayerHost, PlayerObjects};
 use super::steps::low_dword;
-use super::value::{Address, BYTE, DWORD, Value};
+use super::value::{Address, BYTE, DWORD, Value, rough_reciprocal_square_root};
 use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
 
 /// The body's rotation, a quaternion: the body state's entry `0x28` gives its address and
@@ -189,6 +189,23 @@ pub fn rotation_of(yaw_rad: f32) -> Rotation {
     [sin, cos]
 }
 
+/// `rotation` after a clip turned it by `turn_rad`, as `FUN_142a2d9f0` does: the length is made 1
+/// with the rough root, so it goes a little over and under 1 from turn to turn, and the speed of
+/// the keys with it. a turn the client takes for none (`FUN_142a29f70`) keeps the bits
+fn turned_by(rotation: Rotation, turn_rad: f32) -> Rotation {
+    let [turn_sin, turn_cos] = rotation_of(turn_rad);
+    if !moves([turn_sin, turn_cos - 1.0, 0.0]) {
+        return rotation;
+    }
+    let [sin, cos] = rotation;
+    let turned = [
+        sin * turn_cos + cos * turn_sin,
+        cos * turn_cos - sin * turn_sin,
+    ];
+    let share = rough_reciprocal_square_root(turned[1] * turned[1] + turned[0] * turned[0]);
+    turned.map(|part| part * share)
+}
+
 /// How the body goes in one record.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyStep {
@@ -257,11 +274,7 @@ impl ScriptMotion {
             .map_or(0.0, |scale| clip.turn_rad * scale.turn_share);
         let per_s = if frame_s > 0.0 { 1.0 / frame_s } else { 0.0 };
         BodyStep {
-            rotation: if turn_rad == 0.0 {
-                self.rotation
-            } else {
-                rotation_of(self.yaw_rad + turn_rad)
-            },
+            rotation: turned_by(self.rotation, turn_rad),
             step: ScriptedStep {
                 move_m: [
                     move_m[0] + fit_m[0] + added_x * frame_s + pushed_x,
@@ -711,6 +724,30 @@ mod tests {
         };
         let went = motion.body_step(ClipStep::default(), FRAME_S);
         assert_eq!(went.rotation.map(f32::to_bits), KEPT.map(f32::to_bits));
+    }
+
+    /// a clip that turns the body starts from the kept rotation and leaves a length near 1 by the
+    /// rough root. Observed: client trace of 2026-12-26, records 2896 and 2897 of a turn in place
+    #[test]
+    fn a_clip_turns_the_kept_rotation() {
+        const BEFORE: Rotation = [0.306_680_47, 0.951_570_45];
+        const AFTER: Rotation = [0.398_447_48, 0.917_206_17];
+        /// the most `rsqrtps` is off
+        const ROOT_ERROR: f32 = 1.5 / 4096.0;
+        let yaw_of = |[sin, cos]: Rotation| 2.0 * sin.atan2(cos);
+        let turned = turned_by(BEFORE, yaw_of(AFTER) - yaw_of(BEFORE));
+        for (part, client) in turned.into_iter().zip(AFTER) {
+            assert!((part - client).abs() < 2.0 * ROOT_ERROR, "{turned:?}");
+        }
+        assert_ne!(turned, rotation_of(yaw_of(AFTER)), "not made new");
+    }
+
+    /// a clip's turn under the client's limit is none
+    #[test]
+    fn a_turn_under_the_limit_keeps_the_bits_of_the_rotation() {
+        const KEPT: Rotation = [0.6, 0.800_000_4];
+        let turned = turned_by(KEPT, f32::EPSILON);
+        assert_eq!(turned.map(f32::to_bits), KEPT.map(f32::to_bits));
     }
 
     /// A body for which nothing asks a velocity brakes at 20 m/s².
