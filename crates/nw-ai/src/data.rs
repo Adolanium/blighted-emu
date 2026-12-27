@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 24;
+const SCHEMA_VERSION: u32 = 25;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,6 +1042,10 @@ pub struct CageAction {
     /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
     /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
     pub death: Option<DeathActivity>,
+    /// The orders of its `AIAssignOrder` activities to those the mob called, as CRC32, each while
+    /// its branch holds. Observed: `Despawn` as a caller resets, leashes or dies; its called mobs
+    /// then play `Minion_Despawn`.
+    pub orders: Vec<(CageCondition, u32)>,
     /// Its `ModifyStatusEffects` activities, in file order.
     pub effects: Vec<EffectActivity>,
     /// Its `ActivateBlock` activities.
@@ -1127,9 +1131,10 @@ impl CageAction {
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
     }
 
-    /// Whether it changes the mob itself while it plays: its status effects or its death.
-    pub fn changes_mob(&self) -> bool {
-        !self.effects.is_empty() || self.death.is_some()
+    /// Whether it acts on the mob itself or on those it called while it plays: its status effects,
+    /// its death or its orders.
+    pub fn acts_on_own(&self) -> bool {
+        !self.effects.is_empty() || self.death.is_some() || !self.orders.is_empty()
     }
 
     /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
@@ -1807,6 +1812,7 @@ mod tests {
             own_move: false,
             gives_way: false,
             death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,

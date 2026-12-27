@@ -2088,6 +2088,9 @@ struct MindState {
     status_changes: Vec<(NameId, bool)>,
     /// The death that a move gave it since the last [`TreeMind::take_death`].
     death: Option<DeathActivity>,
+    /// The orders that its moves gave to those it called since the last
+    /// [`TreeMind::take_orders`].
+    orders: Vec<u32>,
     /// The actions the engine runs by their condition.
     engine_runs: Vec<EngineRun>,
     /// The action of the reaction that plays (the grid's `Reaction`, or a broken guard's).
@@ -2192,8 +2195,8 @@ enum MoveOf {
     Tree { slot: Slot, waited: bool },
 }
 
-/// A move that changes the mob itself ([`CageAction::changes_mob`]) and plays, and which of its
-/// status effect activities are on.
+/// A move that acts on the mob itself or on those it called ([`CageAction::acts_on_own`]) and
+/// plays, and which of its status effect activities, then of its orders, are on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EffectRun {
     of: MoveOf,
@@ -3766,9 +3769,10 @@ impl MindState {
         let entry = cage.variant(&has_tag);
         let body = entry.map_or(&[][..], |variant| &variant.windows[..]);
         self.beam_bones = BeamBones::of(ai, body, now_ms);
+        // a move with orders of its own gives those, not the ones its clips are named after
         for window in body
             .iter()
-            .filter(|window| Some(window.kind) == ai.names.named_clip)
+            .filter(|window| Some(window.kind) == ai.names.named_clip && cage.orders.is_empty())
         {
             let called = param_of(window, ai.names.named_clip_name)
                 .and_then(|name| ai.called_orders.get(&name));
@@ -4604,6 +4608,7 @@ impl TreeMind {
                 aim: None,
                 status_changes: Vec::new(),
                 death: None,
+                orders: Vec::new(),
                 engine_runs: Vec::new(),
                 reaction_action: None,
                 engine_move: None,
@@ -5105,6 +5110,7 @@ impl TreeMind {
             for step in steps {
                 match step {
                     EngineStep::Start(action, tags_on) => {
+                        self.give_orders(ai, action, now_ms, held);
                         self.state.engine_runs.push(EngineRun { action, tags_on });
                     }
                     EngineStep::Stop(action, _, reset) => {
@@ -5286,14 +5292,14 @@ impl TreeMind {
         now_ms: u64,
         held: Option<&HeldEffects>,
     ) {
-        let Some(cage) = ai.cage_action(action).filter(|cage| cage.changes_mob()) else {
+        let Some(cage) = ai.cage_action(action).filter(|cage| cage.acts_on_own()) else {
             return;
         };
         self.state.effect_runs.push(EffectRun {
             of,
             action,
             started_ms: now_ms,
-            on: vec![false; cage.effects.len()],
+            on: vec![false; cage.effects.len() + cage.orders.len()],
         });
         self.follow_effects(ai, now_ms, held);
     }
@@ -5301,7 +5307,7 @@ impl TreeMind {
     /// The deaths of the moves that play come when they are due, and their status effect branches
     /// follow their conditions: one that comes on applies its changes on enter, one that goes off
     /// those on exit. The world puts each effect on the mob or takes it off whole
-    /// (`OnlyRemoveOneStack` is not read).
+    /// (`OnlyRemoveOneStack` is not read). An order goes out as its branch comes on.
     fn follow_effects(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
         if self.state.effect_runs.is_empty() {
             return;
@@ -5320,9 +5326,11 @@ impl TreeMind {
                 .iter()
                 .filter_map(|run| ai.cage_action(run.action))
                 .map(|cage| {
-                    cage.effects
-                        .iter()
-                        .map(|activity| activity.condition.holds_with(mob))
+                    let effects = cage.effects.iter().map(|activity| &activity.condition);
+                    let orders = cage.orders.iter().map(|(condition, _)| condition);
+                    effects
+                        .chain(orders)
+                        .map(|condition| condition.holds_with(mob))
                         .collect()
                 })
                 .collect()
@@ -5331,6 +5339,15 @@ impl TreeMind {
             let run = &mut self.state.effect_runs[index];
             let (action, was) = (run.action, std::mem::replace(&mut run.on, on.clone()));
             self.change_effects(ai, action, &was, &on);
+            if let Some(cage) = ai.cage_action(action) {
+                let edges = was.iter().zip(&on).skip(cage.effects.len());
+                let given = cage.orders.iter().zip(edges);
+                self.state.orders.extend(
+                    given
+                        .filter(|(_, (was, on))| !**was && **on)
+                        .map(|((_, order), _)| *order),
+                );
+            }
         }
     }
 
@@ -5657,6 +5674,29 @@ impl TreeMind {
         self.state.death.take()
     }
 
+    /// The orders that its moves gave to those it called since the last call, as CRC32.
+    pub fn take_orders(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.state.orders)
+    }
+
+    /// The orders of action `action`, which the engine starts by itself, go out.
+    fn give_orders(&mut self, ai: &MobAi, action: u32, now_ms: u64, held: Option<&HeldEffects>) {
+        let Some(cage) = ai
+            .cage_action(action)
+            .filter(|cage| !cage.orders.is_empty())
+        else {
+            return;
+        };
+        let given: Vec<u32> = self.with_cage(ai, now_ms, held, |mob| {
+            cage.orders
+                .iter()
+                .filter(|(condition, _)| condition.holds_with(mob))
+                .map(|(_, order)| *order)
+                .collect()
+        });
+        self.state.orders.extend(given);
+    }
+
     /// Another mob's tree gives it `order` (`AssignOrder`); its tree runs at once.
     pub const fn assign_order(&mut self, order: u32) {
         self.state.order = Some(order);
@@ -5908,6 +5948,7 @@ impl TreeMind {
     /// The mob died at `at`: the engine's `Death` action cancels the plan.
     pub fn died(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
         if let Some(action) = ai.aliased(self.state.archetype, ai.names.death) {
+            self.give_orders(ai, action, now_ms, None);
             let passive = self.passive(ai);
             let mut out = Vec::new();
             let view = self.state.view(ai, at, now_ms, passive);
@@ -7808,6 +7849,7 @@ pub mod test_support {
             own_move: false,
             gives_way: false,
             death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -7919,6 +7961,7 @@ pub mod test_support {
             own_move: false,
             gives_way: false,
             death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -12375,6 +12418,63 @@ mod tests {
             );
             assert!(mind.take_death().is_none());
         }
+    }
+
+    /// The orders of a move go out once as it starts, but not those of a branch that does not hold
+    /// (`Leash` without `HasSummonedMinion`), and those of its death as it dies.
+    #[test]
+    fn a_move_and_a_death_give_their_orders_to_the_called_mobs() {
+        const ON_START: u32 = 1;
+        const WITH_MINIONS: u32 = 2;
+        const ON_DEATH: u32 = 3;
+        const STEP_MS: u64 = 33;
+        const LONG_ENOUGH_MS: u64 = 2_500;
+        let mut data = test_ai_data();
+        let [minions, death] =
+            ["HasSummonedMinion", DEATH_ALIAS].map(|name| name_in(&mut data, name));
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action") as usize;
+        data.cage_actions[action].orders = vec![
+            (CageCondition::True, ON_START),
+            (CageCondition::Tag(minions), WITH_MINIONS),
+        ];
+        let mut dies = data.cage_actions[action].clone();
+        dies.action = death;
+        dies.orders = vec![(CageCondition::True, ON_DEATH)];
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.cage_actions.push(dies);
+        data.grids[0].actions.push((death, index));
+        data.grids[0].aliases = vec![(death, death)];
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let (mut at, mut given) = (START, Vec::new());
+        for now_ms in (0..LONG_ENOUGH_MS).step_by(STEP_MS as usize) {
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms,
+                    seen: &[Seen {
+                        entity: PLAYER,
+                        position: east(1.0),
+                        facing: None,
+                    }],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                },
+            );
+            let orders = mind.take_orders();
+            assert!(orders.is_empty() || mind.attacking(), "as it starts");
+            given.extend(orders);
+        }
+        assert_eq!(given, [ON_START]);
+        mind.died(&ai, at, LONG_ENOUGH_MS);
+        assert_eq!(mind.take_orders(), [ON_DEATH]);
     }
 
     /// `Meatbag_Consume_Intro` of build 25810808. Retail: the call of a vampire cuts the attack

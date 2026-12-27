@@ -1383,6 +1383,7 @@ impl TickView<'_> {
         mind.set_downed(near_of(self.downed));
         mind.count_minions(self.minions.get(&mob_entity(index)).copied().unwrap_or(0));
         let mut thought = mind.step(self.ai, &mut mob.position, &around);
+        thought.calls.extend(mind.take_orders());
         step.sleeps &= mind.target().is_none();
         if thought.healed {
             mob.health.refill();
@@ -2546,9 +2547,10 @@ impl Mobs {
     /// ([`SliceVitals`](crate::mob_ai::SliceVitals)), stand at
     /// their places ([`Mobs::summon_places`]), awake. A slice without a vitals id in the mob prefab
     /// table is no creature: the world makes it ([`Mobs::take_thing_orders`]).
-    /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
-    /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets). It
-    /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
+    /// A summoned mob never respawns; it goes with its corpse, or when it is left alone. Observed:
+    /// a summoner that resets or dies gives its adds the order `Despawn`
+    /// ([`CageAction::orders`](nw_ai::data::CageAction::orders)). It waits and takes no hits while
+    /// it stands up ([`TreeMind::stands_up_ms`]).
     fn summon(&mut self, owner: u64, summon: Summon, now_ms: u64) {
         let object = self.objects.get(&owner);
         let summoner = object.and_then(|object| object.owner).unwrap_or(owner);
@@ -3578,16 +3580,23 @@ impl Mobs {
             return;
         };
         let ai = Arc::clone(&self.ai);
+        let mut orders = Vec::new();
         if let Some(mob) = self.live.get_mut(&index) {
             self.ended.push(entity);
             mob.dead_since_ms = Some(now_ms);
             mob.visited_ms = now_ms;
             let at = mob.position;
             match &mut mob.mind {
-                Mind::Tree(mind) => mind.died(&ai, at, now_ms),
+                Mind::Tree(mind) => {
+                    mind.died(&ai, at, now_ms);
+                    orders = mind.take_orders();
+                }
                 Mind::Chase(brain) => brain.died(),
                 Mind::Still => {}
             }
+        }
+        for order in orders {
+            self.call(entity, order);
         }
     }
 

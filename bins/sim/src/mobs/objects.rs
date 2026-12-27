@@ -157,7 +157,9 @@ impl ObjectMind {
             paths: None,
         };
         let mut at = self.at;
-        Some(Sent::of(&mut mind.step(ai, &mut at, &around)))
+        let mut thought = mind.step(ai, &mut at, &around);
+        thought.calls.extend(mind.take_orders());
+        Some(Sent::of(&mut thought))
     }
 }
 
@@ -443,13 +445,13 @@ impl Mobs {
             .collect()
     }
 
-    /// The creatures and the objects that `owner` spawned get the order `order`, which a clip of
-    /// its move calls or its tree gives.
+    /// The creatures and the objects that `owner` spawned get the order `order`, which its move, a
+    /// clip of its move or its tree gives.
     ///
     /// Observed: `FireOrder` stands 1.03 s into Isabella's `Attack_Call_Volley`, its CRC32 is the
     /// order that the tree of her cannons waits for, and retail (recording 857) showed their
     /// shots 1.08 s after the start of her move.
-    fn call(&mut self, owner: u64, order: u32) {
+    pub(super) fn call(&mut self, owner: u64, order: u32) {
         let summoned = self
             .summoned
             .iter()

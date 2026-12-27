@@ -106,6 +106,9 @@ const DEATH_ELEMENT: &str = "Death";
 const TRIGGER_OPTION_ATTRIBUTE: &str = "TriggerOption";
 /// The `TriggerOption` that waits for the end of the action.
 const ON_EXIT_VALUE: &str = "OnExit";
+/// The activity that gives an order to those that its character called.
+const ASSIGN_ORDER_ELEMENT: &str = "AIAssignOrder";
+const ORDER_ATTRIBUTE: &str = "Order";
 const DEATH_DELAY_ATTRIBUTE: &str = "DelayTime";
 const CLEAR_CONTRIBUTORS_ATTRIBUTE: &str = "ClearContributors";
 /// The trigger name of its `<Default>`.
@@ -2842,6 +2845,9 @@ pub struct Action {
     pub triggers: Vec<EntityTrigger>,
     /// Its `Death` activity, when one is among its activities (no mob list has one under a branch).
     pub death: Option<DeathActivity>,
+    /// The orders of its `AIAssignOrder` activities to those that its character called, each with
+    /// the conditions of the branches it is in; `True` for an unconditional one.
+    pub orders: Vec<(Condition, String)>,
     /// Its activation on a status effect: an `<ActivationCondition>` whose `And` holds one test
     /// `<IfHasStatusEffect>` (not under a `Not`), the effect and the rest of the `And`.
     pub on_status_effect: Option<(String, Condition)>,
@@ -3779,24 +3785,21 @@ fn casts(action: &Node) -> Vec<SpellCast> {
     found
 }
 
-/// The `TriggerEntity` activities of `action`, each with the conditions of the branches it is
-/// in, in file order.
-fn entity_triggers(action: &Node) -> Vec<EntityTrigger> {
+/// What the `Default` of each `element` activity of `action` names in `attribute`, with the
+/// conditions of the branches it is in, in file order.
+fn named_in_branches(action: &Node, element: &str, attribute: &str) -> Vec<(Condition, String)> {
     let mut found = Vec::new();
     walk_activities(action, &mut |activity, condition, _| {
-        if activity.name != TRIGGER_ENTITY_ELEMENT {
+        if activity.name != element {
             return false;
         }
         if let Some(name) = activity
             .children
             .iter()
             .find(|child| child.name == DEFAULT_ELEMENT)
-            .and_then(|default| default.attribute(TRIGGER_NAME_ATTRIBUTE))
+            .and_then(|default| default.attribute(attribute))
         {
-            found.push(EntityTrigger {
-                condition,
-                name: name.to_owned(),
-            });
+            found.push((condition, name.to_owned()));
         }
         true
     });
@@ -4494,14 +4497,22 @@ impl ActionList {
                                 ..cast
                             })
                             .collect(),
-                        triggers: entity_triggers(action)
-                            .into_iter()
-                            .map(|trigger| EntityTrigger {
-                                condition: trigger.condition.resolved(&conditions, 0),
-                                ..trigger
-                            })
-                            .collect(),
+                        triggers: named_in_branches(
+                            action,
+                            TRIGGER_ENTITY_ELEMENT,
+                            TRIGGER_NAME_ATTRIBUTE,
+                        )
+                        .into_iter()
+                        .map(|(condition, name)| EntityTrigger {
+                            condition: condition.resolved(&conditions, 0),
+                            name,
+                        })
+                        .collect(),
                         death: death_activity(action),
+                        orders: named_in_branches(action, ASSIGN_ORDER_ELEMENT, ORDER_ATTRIBUTE)
+                            .into_iter()
+                            .map(|(condition, order)| (condition.resolved(&conditions, 0), order))
+                            .collect(),
                         on_status_effect: on_status_effect(action)
                             .map(|(effect, rest)| (effect, rest.resolved(&conditions, 0))),
                         sets_tags: sets_tags(action),
@@ -6757,6 +6768,29 @@ mod tests {
         assert_eq!(death("Attack_SelfExplode"), dies(None, false));
         assert_eq!(death("Death_Interact_End"), dies(Some(18.25), false));
         assert_eq!(death("Idle"), None);
+    }
+
+    /// `Leash` of `baseai_leash.actionlist` and `SummonReset` of `baseai_summon_reset.actionlist`
+    /// (build 25810808), cut to their orders.
+    #[test]
+    fn an_order_keeps_its_branch() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Leash" FragmentName="Leash"><Activities><IfThenElse ResetWhenReinstalled="true"><IfCondition><IfMannequinTag TagName="HasSummonedMinion"/></IfCondition>
+  <ThenActivity><Group><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Group></ThenActivity><ElseActivity/></IfThenElse></Activities></Action>
+ <Action Name="SummonReset" FragmentName=""><Activities><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let orders = |name: &str| list.action(name).expect("action").orders.clone();
+        let [(branch, order)] = &orders("Leash")[..] else {
+            panic!("one order");
+        };
+        assert_eq!(order, "Despawn");
+        assert!(branch.holds(&["HasSummonedMinion"], &[]));
+        assert!(!branch.holds(&[], &[]));
+        assert_eq!(
+            orders("SummonReset"),
+            [(Condition::True, "Despawn".to_owned())]
+        );
     }
 
     #[test]

@@ -786,6 +786,7 @@ struct ListAction {
     tags: Vec<NwTagActivity>,
     triggers: Vec<NwEntityTrigger>,
     death: Option<DeathActivity>,
+    orders: Vec<(Condition, String)>,
     motion_multiplier: Option<f32>,
     facing: Option<FacingMode>,
     activation: Option<Condition>,
@@ -955,6 +956,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
             tags: Vec::new(),
             triggers: Vec::new(),
             death: None,
+            orders: Vec::new(),
             motion_multiplier,
             facing,
             activation: None,
@@ -969,6 +971,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
         if let Some(list_action) = parsed.action(&action.name) {
             action.triggers.clone_from(&list_action.triggers);
             action.death = list_action.death;
+            action.orders.clone_from(&list_action.orders);
             action.tags.clone_from(&list_action.tag_activities);
             action.activation.clone_from(&list_action.activation);
             action.deactivation.clone_from(&list_action.deactivation);
@@ -3129,6 +3132,15 @@ impl<'a> CageBuilder<'a> {
             own_move,
             gives_way: own_move && action.body == BodyUse::Free,
             death: action.death,
+            // a branch with a test that the runtime does not know gives no order
+            orders: action
+                .orders
+                .iter()
+                .filter(|(condition, _)| answers(condition))
+                .map(|(condition, order)| {
+                    (cage_condition(decoder, condition), lowercase_crc32(order))
+                })
+                .collect(),
             // a branch with a test that the runtime does not know gives nothing
             effects: action
                 .effects
