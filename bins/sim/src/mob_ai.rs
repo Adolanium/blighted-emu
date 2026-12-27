@@ -79,8 +79,8 @@ use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_HEIGHT_M, GOAL_REACH_M, Leg, MAX_STEP_DOWN_M, MOB_SEARCH, PATH_GOAL_SLACK_M,
-    PathAnswer, PathPlan, PathPool, SearchEnd, WAYPOINT_REACHED_M, floor_line, height_after_move,
-    stand_after_move, walled, way_and_end,
+    PathAnswer, PathPlan, PathPool, SEARCH_RADIUS_M, SearchEnd, WAYPOINT_REACHED_M, floor_line,
+    height_after_move, stand_after_move, walled, way_and_end,
 };
 use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
@@ -2113,14 +2113,17 @@ impl ReachCheck {
     }
 
     /// Whether a target at `to` can be reached. A search that stopped at its limits is a "no", but
-    /// not where the time out of reach ends in a wipe (`is_strict`): there only a proved "no" counts
+    /// not where the time out of reach ends in a wipe (`is_strict`): there only a proved "no" counts.
+    /// No search looks past [`SEARCH_RADIUS_M`], so a target out there is a "no" with no wait
     fn reach(self, to: Position, is_strict: bool) -> Reach {
         let has_landed = (to.z - self.to.z).abs() <= GOAL_HEIGHT_M;
+        let is_far = self.from.horizontal_distance(to) > SEARCH_RADIUS_M;
         match self.look {
             Look::Straight | Look::Search(SearchEnd::Whole) | Look::Waits(true) => Reach::Yes,
             Look::UnderTarget if has_landed => Reach::Yes,
             Look::Search(SearchEnd::NoWay) => Reach::No,
             Look::Search(SearchEnd::Limit) | Look::NoFloor if !is_strict => Reach::No,
+            _ if is_far && !is_strict => Reach::No,
             Look::Search(SearchEnd::Limit | SearchEnd::Pocket)
             | Look::NoFloor
             | Look::UnderTarget
@@ -7717,6 +7720,28 @@ mod tests {
                 0
             };
             assert_eq!(late, expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_past_the_search_radius_gives_no_wait_on_the_way_home() {
+        let far = east(SEARCH_RADIUS_M + 1.0);
+        for look in [
+            Look::Waits(false),
+            Look::UnderTarget,
+            Look::Search(SearchEnd::Pocket),
+        ] {
+            let check = ReachCheck {
+                from: START,
+                to: Position {
+                    z: far.z - 2.0 * GOAL_HEIGHT_M,
+                    ..far
+                },
+                look,
+                recheck_m: PATH_RECHECK_M,
+            };
+            assert_eq!(check.reach(far, false), Reach::No, "{look:?}");
+            assert_eq!(check.reach(far, true), Reach::Unknown, "{look:?}");
         }
     }
 
