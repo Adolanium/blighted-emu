@@ -140,10 +140,28 @@ mod tests {
                     most: ARC_MOST,
                     step_ms: ARC_STEP_MS,
                     spares_caster: true,
+                    at_target: false,
                 }),
                 ..arc.place
             },
             ..arc
+        }
+    }
+
+    /// `Legion_Signifer_HeroOfLegion`: a chain of one for friends and enemies.
+    fn hero_spell() -> MobSpell {
+        let hero = own_spell(HERO, "All", &[HERO]);
+        MobSpell {
+            place: SpellPlace {
+                chain: Some(SpellChain {
+                    most: 1,
+                    step_ms: ARC_STEP_MS,
+                    spares_caster: true,
+                    at_target: true,
+                }),
+                ..hero.place
+            },
+            ..hero
         }
     }
 
@@ -167,6 +185,7 @@ mod tests {
             own_spell(BAG_THING, "All", &[]),
             own_spell(CLOUD, "Self", &[]),
             arc_spell(),
+            hero_spell(),
             own_spell(RING, "Enemy", &[]),
         ]);
         world.combat.data = Arc::new(test_data_of(source));
@@ -181,6 +200,7 @@ mod tests {
                 casts(GREEN_TICK, CLOUD),
                 casts(PURPLE_TICK, ARC),
                 effect_row(ARC_DAMAGE),
+                effect_row(HERO),
                 EffectSourceRow {
                     target_owns_spell: true,
                     ..casts(ARC_RING, RING)
@@ -434,6 +454,23 @@ mod tests {
         move_player(&mut world, 1, 2.0);
         world.tick_spell_areas(NOW + 1_000);
         assert_eq!(take_from_players(&mut world, ARC_DAMAGE), [1]);
+    }
+
+    /// Retail: the buff of a signifer went to the mob that its move meant, 6.2 m away, with a player
+    /// at 1.0 m.
+    #[test]
+    fn a_chain_of_one_for_all_goes_to_the_target_of_its_move() {
+        let player = 1;
+        for target in [other_bag(), player] {
+            let mut world = meal_world();
+            cast(&mut world, HERO, target);
+            world.run_applied_effects(NOW);
+            for mob in [vampire(), called_bag(), other_bag()] {
+                assert_eq!(holds(&world, mob, HERO), mob == target, "{mob} at {target}");
+            }
+            let players = take_from_players(&mut world, HERO);
+            assert_eq!(players.contains(&player), target == player, "at {target}");
+        }
     }
 
     /// Retail: the ring is the player's and goes with it; no other player gets one.

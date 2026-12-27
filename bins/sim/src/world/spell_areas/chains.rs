@@ -31,6 +31,8 @@ pub(super) struct Links {
     last_ms: Option<u64>,
     /// The end of its `Duration`.
     lasts_until_ms: Option<u64>,
+    /// The target of the move that cast it.
+    aimed: Option<u64>,
 }
 
 impl Links {
@@ -68,12 +70,21 @@ impl SpellArea {
             struck: Vec::new(),
             last_ms: None,
             lasts_until_ms: self.spell.lasting_ms().map(|_| self.ends_ms),
+            aimed: None,
         };
         Self {
             ends_ms: links.ends_ms(self.starts_ms),
             links: Some(links),
             ..self
         }
+    }
+
+    /// The area as one of a move at `aimed`: its chain knows it.
+    pub(super) fn with_aim(mut self, aimed: Option<u64>) -> Self {
+        if let Some(links) = &mut self.links {
+            links.aimed = aimed;
+        }
+        self
     }
 }
 
@@ -129,7 +140,8 @@ impl SimWorld {
     }
 
     /// The nearest target that the chain `area` did not strike yet: from the last one it struck, the
-    /// first time from its middle.
+    /// first time from its middle. One for the target of its move ([`SpellChain::at_target`]) takes
+    /// no other.
     fn next_link(&mut self, area: &SpellArea, links: &Links, with_friends: bool) -> Option<u64> {
         let last = links.struck.last();
         let from = last
@@ -148,7 +160,10 @@ impl SimWorld {
             mobs.retain(|mob| !(links.rule.spares_caster && *mob == area.source));
             near.extend(mobs);
         }
-        near.retain(|target| !links.struck.contains(target));
+        near.retain(|target| {
+            let meant = !links.rule.at_target || links.aimed == Some(*target);
+            meant && !links.struck.contains(target)
+        });
         near.into_iter()
             .filter_map(|target| Some((target, self.target_at(target)?.horizontal_distance(from))))
             .min_by(|(_, one_m), (_, other_m)| one_m.total_cmp(other_m))
@@ -164,6 +179,7 @@ mod tests {
         most: 3,
         step_ms: 300,
         spares_caster: true,
+        at_target: false,
     };
     const START_MS: u64 = 1_000;
 
@@ -173,6 +189,7 @@ mod tests {
             struck: (0..count).collect(),
             last_ms,
             lasts_until_ms,
+            aimed: None,
         }
     }
 

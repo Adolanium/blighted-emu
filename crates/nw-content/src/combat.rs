@@ -1314,26 +1314,34 @@ pub struct SpellChain {
     pub step_ms: u64,
     /// `IgnoreSelf`: it does not take its caster
     pub spares_caster: bool,
+    /// it takes the target of its move and no other: a chain of one for [`ALL_TARGETS`].
+    /// Observed (retail, `Legion_Signifer_HeroOfLegion`, 8 of 8 with a known holder): a mob got
+    /// it, once 6.2 m away with a player at 1.0 m. Its move stands under `FindAllyForHol`
+    pub at_target: bool,
 }
 
 impl SpellChain {
     fn of(row: &SpellData) -> Option<Self> {
         (row.casting_types.as_deref() == Some(CHAIN_CASTING)).then(|| {
             let step_ms = row.chain_delay_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND;
+            let most = row
+                .max_chain_num
+                .and_then(|most| usize::try_from(most).ok())
+                .unwrap_or_default();
             Self {
-                most: row
-                    .max_chain_num
-                    .and_then(|most| usize::try_from(most).ok())
-                    .unwrap_or_default(),
+                most,
                 // some seconds
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 step_ms: step_ms.round() as u64,
                 spares_caster: row.ignore_self == Some(true),
+                at_target: most == 1 && row.target_types.as_deref() == Some(ALL_TARGETS),
             }
         })
     }
 }
 
+/// the `TargetTypes` of a spell for friends and enemies
+const ALL_TARGETS: &str = "All";
 /// the `CastingTypes` of an area that opens where it is cast
 const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
 /// the `Duration` of a spell without an end of its own
@@ -3306,6 +3314,7 @@ mod tests {
             most: 3,
             step_ms: 300,
             spares_caster: true,
+            at_target: false,
         };
         assert_eq!(lightning.chain, Some(rule));
         assert!(!lightning.lasts_as_effect && !lightning.on_caster);
@@ -3314,6 +3323,21 @@ mod tests {
             "duration": -1, "use_status_effect_duration": true,
         }));
         assert!(alert.lasts_as_effect && alert.chain.is_none());
+    }
+
+    /// Build 25810808: the buff of a signifer, its mate the meatbag beam, and a ball lightning.
+    #[test]
+    fn a_chain_of_one_for_all_takes_the_target_of_its_move() {
+        let at_target = |targets: &str, most: u32| {
+            let cells = serde_json::json!({
+                "spell_id": "Legion_Signifer_HeroOfLegion", "casting_types": "Chain",
+                "target_types": targets, "max_chain_num": most,
+            });
+            let place = SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+            place.chain.expect("chain").at_target
+        };
+        assert!(at_target(ALL_TARGETS, 1));
+        assert!(!at_target(ALL_TARGETS, 5) && !at_target("Friend", 1) && !at_target("Enemy", 1));
     }
 
     fn mob_bomb() -> MobSpell {

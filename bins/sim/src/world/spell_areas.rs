@@ -747,6 +747,7 @@ impl SimWorld {
                 continue;
             };
             let aimed = cast.target.map(|(target, _)| target);
+            let area = area.with_aim(aimed);
             let friend = if spell.place.one_friend {
                 let Some(friend) = aimed.and_then(|target| self.mob_aimed_at(target)) else {
                     tracing::debug!(mob, spell = %cast.spell, "mob spell without its friend");
