@@ -9718,7 +9718,7 @@ mod retail_tests {
                         z: at.z,
                     };
                     match crate::mob_ai::floor_move(walked, at, step, None, None) {
-                        Some((stepped, _)) => at = stepped,
+                        Some(moved) => at = moved.end,
                         None => break 'way,
                     }
                 }

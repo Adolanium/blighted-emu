@@ -76,7 +76,7 @@ use nw_formats::mannequin::PARAM_LIST_SEPARATOR;
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
-use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
+use nw_sim_core::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_HEIGHT_M, GOAL_REACH_M, Leg, MAX_STEP_DOWN_M, MOB_SEARCH, PATH_GOAL_SLACK_M,
     PathAnswer, PathPlan, PathPool, SEARCH_RADIUS_M, SearchEnd, WAYPOINT_REACHED_M, floor_line,
@@ -1188,26 +1188,38 @@ fn short_of_target(
     }
 }
 
-/// The end of a mob's step from `from` to `to` over the floors ([`floor_line`]), and whether it
-/// went straight: straight over the map, else over closed cells of a free `leg` of its way
-/// ([`step_on_leg`]), else a step of the same length along the nearest turn of
-/// [`DETOUR_TURNS_DEG`] that is free.
+/// The end of a mob's step over the floors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FloorStep {
+    pub end: Position,
+    /// Whether the floor did not turn it aside.
+    pub straight: bool,
+    /// The open place beyond the closed cells of the walk map that it ends in.
+    beyond: Option<Position>,
+}
+
+/// A mob's step from `from` to `to` over the floors ([`floor_line`]): straight over the map, else
+/// over closed cells of a free `leg` of its way ([`step_on_leg`]), else a step of the same length
+/// along the nearest turn of [`DETOUR_TURNS_DEG`] that is free.
 pub(crate) fn floor_move(
     ground: &dyn Ground,
     from: Position,
     to: Position,
     leg: Option<&mut Leg>,
     max_slope_deg: Option<f32>,
-) -> Option<(Position, bool)> {
+) -> Option<FloorStep> {
     let over_the_map = |to: Position| {
         let end = floor_line(ground, from, to, max_slope_deg)?;
         // A line into a ring of the map ends beyond it, up to half a metre past the step: the mob
-        // walks through the ring at its own speed.
-        if from.horizontal_distance(end) > from.horizontal_distance(to) {
-            floor_line(&OffMap(ground), from, to, max_slope_deg).or(Some(end))
-        } else {
-            Some(end)
-        }
+        // walks through the ring at its own speed ([`Crossing`]).
+        let in_the_ring = (from.horizontal_distance(end) > from.horizontal_distance(to))
+            .then(|| floor_line(&OffMap(ground), from, to, max_slope_deg))
+            .flatten();
+        Some(FloorStep {
+            end: in_the_ring.unwrap_or(end),
+            straight: true,
+            beyond: in_the_ring.map(|_| end),
+        })
     };
     let straight = || {
         over_the_map(to)
@@ -1220,9 +1232,12 @@ pub(crate) fn floor_move(
             .iter()
             .find_map(|degrees| over_the_map(ahead(from, turned(toward, *degrees), length)))
     };
-    straight()
-        .map(|end| (end, true))
-        .or_else(|| turned_aside().map(|end| (end, false)))
+    straight().or_else(|| {
+        turned_aside().map(|step| FloorStep {
+            straight: false,
+            ..step
+        })
+    })
 }
 
 /// The end of a step from `from` to `to` that the walk map refuses on `leg`, a part of a way
@@ -1233,13 +1248,14 @@ pub(crate) fn floor_move(
 /// `None` for a step more than [`WAYPOINT_REACHED_M`] beside the leg (a mob begins a leg up to
 /// that far from its start), and when the leg is not free any more (a gate that closed). The mob
 /// looks at the whole leg one time ([`Leg::free`]) and at the solids before it on each step.
+/// `None` too when the leg has no open place on from a step that ends in a closed cell.
 fn step_on_leg(
     ground: &dyn Ground,
     leg: &mut Leg,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
-) -> Option<Position> {
+) -> Option<FloorStep> {
     let [start, end] = leg.ends;
     let flat = |at: Position| [at.x, at.y];
     let beside_m = |at| segments_apart_m(flat(at), flat(at), flat(start), flat(end));
@@ -1251,7 +1267,49 @@ fn step_on_leg(
     let free = *leg
         .free
         .get_or_insert_with(|| floor_line(ground, start, end, max_slope_deg).is_some());
-    free.then_some(step)
+    if !free {
+        return None;
+    }
+    let beyond = if ground.closed_by_walk_map(step) {
+        Some(open_place_toward(ground, step, end, max_slope_deg)?)
+    } else {
+        None
+    };
+    Some(FloorStep {
+        end: step,
+        straight: true,
+        beyond,
+    })
+}
+
+/// The first open place on the straight line from `from`, a closed place of the walk map, to `to`.
+fn open_place_toward(
+    ground: &dyn Ground,
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+) -> Option<Position> {
+    let length_m = from.horizontal_distance(to);
+    let mut last = from;
+    let mut on_m = 0.0;
+    while on_m < length_m {
+        on_m = (on_m + RING_STEP_M).min(length_m);
+        let next = part_of_the_way(from, to, on_m / length_m);
+        last = floor_line(&OffMap(ground), last, next, max_slope_deg)?;
+        if !ground.no_stand(last) {
+            return Some(last);
+        }
+    }
+    None
+}
+
+/// The place at `share` of the ground line from `from` to `to`, at the height of `from`.
+fn part_of_the_way(from: Position, to: Position, share: f32) -> Position {
+    Position {
+        x: from.x + (to.x - from.x) * share,
+        y: from.y + (to.y - from.y) * share,
+        z: from.z,
+    }
 }
 
 /// Whether a mob at `from` reaches `to` over the floors: straight, or around one solid through a
@@ -1354,6 +1412,21 @@ pub(crate) fn ahead(from: Position, yaw: f32, distance: f32) -> Position {
         z: from.z,
     }
 }
+
+/// A walk over closed cells of the walk map to the open place `beyond` them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Crossing {
+    came_from: Position,
+    beyond: Position,
+    /// How far that is from where its last step ended, m.
+    left_m: f32,
+    /// The steering of the move that began it, and the speed it has.
+    steering: Steering,
+    speed_mps: f32,
+}
+
+/// The mob has come to the open place beyond this near, m (our engineering limit).
+const CROSSED_M: f32 = 0.01;
 
 /// How a mob moves now: its tree's navigation or strafe.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1842,6 +1915,8 @@ struct MindState {
     root: Option<RootRun>,
     /// The way it walks around solids to its motion's goal ([`nw_sim_core::way_search`]).
     path: Option<PathPlan>,
+    /// The closed cells of the walk map that it walks over now.
+    crossing: Option<Crossing>,
     /// When it may search for a way again.
     next_path_ms: u64,
     /// Its way searches in a row that found no whole way to about `missed_goal`
@@ -2165,7 +2240,7 @@ struct TargetView {
 }
 
 /// The step of the search for the place of the walk map nearest a point (the map's own cell).
-const FIT_STEP_M: f32 = nw_sim_core::walk_map::RING_STEP_M;
+const FIT_STEP_M: f32 = RING_STEP_M;
 /// The directions of that search, degrees.
 const FIT_TURNS_DEG: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
 
@@ -2902,8 +2977,12 @@ impl MindState {
             return;
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
+        let crosses = self.crossing.is_some();
         let floor = |from: Position, to: Position| {
-            floor_line(ground, from, to, max_slope).map(|end| stand_after_move(ground, end))
+            let end = stand_after_move(ground, floor_line(ground, from, to, max_slope)?);
+            // A lunge takes it out of the closed cells that it walks over, not further in.
+            let stays_in = crosses && ground.closed_by_walk_map(end);
+            Some(if stays_in { from } else { end })
         };
         let mut body = Body {
             position: *at,
@@ -3753,6 +3832,11 @@ impl MindState {
                 self.turned = true;
             }
         }
+        if self.goes_on_crossing(ai, at, target_at, around, ground, dt_s) {
+            return;
+        }
+        // A body keeps it in closed cells: its move may end there, but takes it nowhere.
+        let held = self.crossing.is_some();
         let Some(mut motion) = self.motion else {
             return;
         };
@@ -3877,6 +3961,11 @@ impl MindState {
                 _ => outcome,
             }
         };
+        if held {
+            self.turn_back_toward(*at, mover.position, ground);
+            mover.position = *at;
+            mover.speed_mps = 0.0;
+        }
         // Its goal is a place that only the walk map closes, and it stands at `place` as near as
         // the map lets a body come: it has arrived there (a player beside a wall).
         let at_closed_goal = |place: Position| {
@@ -3891,13 +3980,32 @@ impl MindState {
             self.forget_other_goals(goal);
         }
         let leg_walked = leg.as_mut().filter(|_| self.path.is_some());
-        let moved = floor_move(ground, *at, mover.position, leg_walked, max_slope)
-            .map(|(on_floor, straight)| (stand_after_move(ground, on_floor), straight));
+        let moved =
+            floor_move(ground, *at, mover.position, leg_walked, max_slope).map(|step| FloorStep {
+                end: stand_after_move(ground, step.end),
+                ..step
+            });
         if let (Some(way), Some(leg)) = (&mut self.path, leg) {
-            way.keep_look(leg, moved.map_or(*at, |(stand, _)| stand));
+            way.keep_look(leg, moved.map_or(*at, |step| step.end));
+        }
+        if !held {
+            let came_from = *at;
+            self.crossing = moved.and_then(|step| {
+                step.beyond.map(|beyond| Crossing {
+                    came_from,
+                    beyond,
+                    left_m: step.end.horizontal_distance(beyond),
+                    steering: motion.steering,
+                    speed_mps: mover.speed_mps,
+                })
+            });
         }
         let outcome = match moved {
-            Some((stand, straight)) => {
+            Some(FloorStep {
+                end: stand,
+                straight,
+                ..
+            }) => {
                 *at = stand;
                 self.keep_trail(ai, *at);
                 // A step that the floor turned aside did not take the mob where its steering
@@ -3996,6 +4104,72 @@ impl MindState {
                 self.end_motion(brain, motion.slot, outcome);
             }
             None => self.motion = Some(motion),
+        }
+    }
+
+    /// Goes on over the closed cells that it walks over to the open place beyond them, before
+    /// anything else that it does; whether it did. From a closed place a step may go anywhere, so
+    /// a mob that turned there walked on in the closed cells: 1.0 s behind the platform's edge at
+    /// (8133.7, 3563.8), and into the gate's wall at (7664.4, 2979.1). A body in its way holds
+    /// it there, and a push away from there ends the crossing.
+    fn goes_on_crossing(
+        &mut self,
+        ai: &MobAi,
+        at: &mut Position,
+        target_at: Option<Position>,
+        around: &Surroundings<'_>,
+        ground: &dyn Ground,
+        dt_s: f32,
+    ) -> bool {
+        let Some(mut crossing) = self.crossing.take() else {
+            return false;
+        };
+        let left_m = at.horizontal_distance(crossing.beyond);
+        if !ground.closed_by_walk_map(*at) || left_m > crossing.left_m + WAYPOINT_REACHED_M {
+            return false;
+        }
+        let mut mover = Mover {
+            position: *at,
+            yaw: self.yaw,
+            speed_mps: crossing.speed_mps,
+        };
+        let steering = Steering {
+            arrival_m: CROSSED_M,
+            ..crossing.steering
+        };
+        mover.steer_to(crossing.beyond, &steering, dt_s);
+        let to = mover.position;
+        if self.clear_of(*at, to, target_at, around.seen, self.yaw, around.now_ms) != to {
+            crossing.speed_mps = 0.0;
+            self.crossing = Some(crossing);
+            return false;
+        }
+        let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
+        let Some(end) = floor_line(&OffMap(ground), *at, to, max_slope) else {
+            return false;
+        };
+        *at = stand_after_move(ground, end);
+        self.keep_trail(ai, *at);
+        crossing.left_m = at.horizontal_distance(crossing.beyond);
+        crossing.speed_mps = mover.speed_mps;
+        self.crossing = Some(crossing).filter(|crossing| crossing.left_m > CROSSED_M);
+        true
+    }
+
+    /// A mob at `at` that a body holds in closed cells goes back to the open place it came from
+    /// when its move wants to go to `wanted`, nearer that place.
+    fn turn_back_toward(&mut self, at: Position, wanted: Position, ground: &dyn Ground) {
+        if let Some(crossing) = &mut self.crossing {
+            let back = crossing.came_from;
+            let back_m = at.horizontal_distance(back);
+            if wanted.horizontal_distance(back) < back_m && !ground.no_stand(back) {
+                *crossing = Crossing {
+                    came_from: crossing.beyond,
+                    beyond: back,
+                    left_m: back_m,
+                    ..*crossing
+                };
+            }
         }
     }
 
@@ -4189,6 +4363,7 @@ impl TreeMind {
                 passed_ms: None,
                 root: None,
                 path: None,
+                crossing: None,
                 next_path_ms: 0,
                 path_misses: 0,
                 missed_goal: None,
@@ -8753,6 +8928,174 @@ mod tests {
         assert!(step(&open, &mut new_leg()), "a new way looks again");
     }
 
+    /// A mob in a closed strip goes on to the open place beyond it, whatever it wants by then: the
+    /// platform's javelineer and the farms' beetle turned in a strip and walked on in the closed
+    /// cells (level tests of 2026-12-26).
+    #[test]
+    fn a_mob_in_a_closed_strip_walks_out_beyond_it_before_it_turns() {
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 1_000;
+        const SPEED_MPS: f32 = 1.5;
+        const LANE: Strips = Strips {
+            wall: false,
+            lane_half_m: 0.05,
+        };
+        let ai = test_ai(&[]);
+        let goal = east(3.0);
+        let motion = |kind| Motion {
+            slot: 1,
+            kind,
+            steering: Steering {
+                max_speed_mps: SPEED_MPS,
+                min_speed_mps: SPEED_MPS,
+                acceleration_mps2: 10.0,
+                deceleration_mps2: 10.0,
+                turn_rate_deg_s: 720.0,
+                arrival_m: 0.1,
+            },
+            to_waypoint: false,
+            start: None,
+        };
+        let aside = Position {
+            y: START.y + 3.0,
+            ..START
+        };
+        let nothing = None;
+        let another_goal = Some(motion(MotionKind::To(aside)));
+        for (name, wants_then) in [("no move", nothing), ("another goal", another_goal)] {
+            let mut mind =
+                TreeMind::new(&ai, 0, START, yaw_toward(START, goal), 1, None).expect("a tree");
+            mind.state.path = find_path(&LANE, START, goal, None, MOB_BODY.radius_m, false);
+            mind.state.motion = Some(motion(MotionKind::To(goal)));
+            let mut at = START;
+            let mut went_in_at = None;
+            for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+                let around = Surroundings {
+                    now_ms,
+                    seen: &[],
+                    ground: &LANE,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                };
+                let before = at;
+                #[allow(clippy::cast_precision_loss, reason = "a step of a tick")]
+                let dt_s = STEP_MS as f32 / MS_PER_S;
+                mind.state
+                    .move_and_turn(&ai, &mut mind.brain, &mut at, None, &around, dt_s);
+                let is_closed = LANE.closed_by_walk_map(at);
+                if went_in_at.is_some() {
+                    assert!(at.x > before.x, "{name}: it goes on, {before:?} {at:?}");
+                    if !is_closed {
+                        break;
+                    }
+                } else if is_closed {
+                    went_in_at = Some(at);
+                    mind.state.path = None;
+                    mind.state.motion = wants_then;
+                }
+            }
+            let went_in_at = went_in_at.expect("it walks into a strip");
+            assert!(at.x > went_in_at.x, "{name}: beyond the strip, {at:?}");
+            assert!(!LANE.closed_by_walk_map(at), "{name}: open there, {at:?}");
+        }
+    }
+
+    /// The body of a player holds a mob in a closed strip: its run arrives there, a strafe takes
+    /// it no further into the closed cells, and it walks out when the body is gone.
+    #[test]
+    fn a_mob_held_in_a_closed_strip_stays_in_its_lane_and_walks_out() {
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 1_000;
+        const LANE: Strips = Strips {
+            wall: false,
+            lane_half_m: 0.05,
+        };
+        /// The body of the player lets the mob come this far, into the second strip.
+        const BEFORE_A_PLAYER_M: f32 = 0.5;
+        const RUN: Steering = Steering {
+            max_speed_mps: 5.0,
+            min_speed_mps: 2.0,
+            acceleration_mps2: 10.0,
+            deceleration_mps2: 10.0,
+            turn_rate_deg_s: 720.0,
+            arrival_m: 0.1,
+        };
+        let ai = test_ai(&[]);
+        let player = east(TEST_STOP_M + BEFORE_A_PLAYER_M);
+        let seen = [Seen {
+            entity: 7,
+            position: player,
+            facing: None,
+        }];
+        let motion = |kind| Motion {
+            slot: 1,
+            kind,
+            steering: RUN,
+            to_waypoint: false,
+            start: None,
+        };
+        let mut mind =
+            TreeMind::new(&ai, 0, START, yaw_toward(START, player), 1, None).expect("a tree");
+        mind.state.path = find_path(&LANE, START, east(3.0), None, MOB_BODY.radius_m, false);
+        mind.state.motion = Some(motion(MotionKind::Follow {
+            goal: Some((east(3.0), player)),
+            repath_m: 100.0,
+            around: None,
+        }));
+        let mut at = START;
+        let mut now_ms = 0;
+        let mut walk = |mind: &mut TreeMind, seen: &[Seen], ends: bool| {
+            let until_ms = now_ms + UNTIL_MS;
+            while now_ms < until_ms && !(ends && mind.state.motion.is_none()) {
+                now_ms += STEP_MS;
+                let around = Surroundings {
+                    now_ms,
+                    seen,
+                    ground: &LANE,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                };
+                let target_at = seen.first().map(|player| player.position);
+                #[allow(clippy::cast_precision_loss, reason = "a step of a tick")]
+                let dt_s = STEP_MS as f32 / MS_PER_S;
+                let before = at;
+                mind.state
+                    .move_and_turn(&ai, &mut mind.brain, &mut at, target_at, &around, dt_s);
+                assert!(
+                    before.horizontal_distance(at) <= RUN.max_speed_mps * dt_s + 1e-3,
+                    "no faster than its run: {before:?} {at:?}"
+                );
+                assert!(
+                    (at.y - START.y).abs() <= LANE.lane_half_m,
+                    "in its lane at {now_ms} ms: {at:?}"
+                );
+            }
+            at
+        };
+        let arrived = walk(&mut mind, &seen, true);
+        assert!(mind.state.motion.is_none(), "its run arrives");
+        assert!(LANE.closed_by_walk_map(arrived), "in a strip: {arrived:?}");
+        for left in [true, false] {
+            mind.state.motion = Some(motion(MotionKind::Strafe {
+                ideal_m: (0.0, 10.0),
+                left,
+                until_ms: u64::MAX,
+                facing: StrafeFacing::TurnRate,
+            }));
+            let strafed = walk(&mut mind, &seen, false);
+            assert!(strafed.x <= arrived.x, "not into the player: {strafed:?}");
+        }
+        mind.state.motion = None;
+        let out = walk(&mut mind, &[], false);
+        assert!(!LANE.closed_by_walk_map(out), "it walks out: {out:?}");
+    }
+
     /// A mob that comes to the last place of its way, its goal, arrives in that step.
     #[test]
     fn a_mob_on_the_last_place_of_its_way_has_arrived() {
@@ -8817,7 +9160,7 @@ mod tests {
                 };
                 let mut leg = way.leg(at).expect("a leg");
                 let moved = floor_move(ground, at, to, Some(&mut leg), None);
-                at = moved.map_or(at, |(end, _)| end);
+                at = moved.map_or(at, |step| step.end);
                 way.keep_look(leg, at);
             }
             at.x - START.x
@@ -9671,8 +10014,9 @@ mod tests {
         const STEP_M: f32 = 0.5;
         let before = east(1.75);
         let into = east(1.75 + STEP_M);
-        let (moved, straight) = floor_move(&Rock, before, into, None, None).expect("a free turn");
-        assert!(!straight, "turned aside");
+        let step = floor_move(&Rock, before, into, None, None).expect("a free turn");
+        let moved = step.end;
+        assert!(!step.straight, "turned aside");
         assert!(moved.x - START.x < 2.0, "not into the rock");
         assert!(
             (moved.horizontal_distance(before) - STEP_M).abs() < 0.01,
@@ -9680,7 +10024,11 @@ mod tests {
         );
         assert_eq!(
             floor_move(&Rock, START, east(1.0), None, None),
-            Some((east(1.0), true)),
+            Some(FloorStep {
+                end: east(1.0),
+                straight: true,
+                beyond: None,
+            }),
             "straight"
         );
     }

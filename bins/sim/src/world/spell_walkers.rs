@@ -61,8 +61,8 @@ impl SpellWalker {
         *mps = run.accel_mps2.mul_add(dt_s, from_mps).min(run.speed_mps);
         let to = ahead(self.at, self.yaw, f32::midpoint(from_mps, *mps) * dt_s);
         match floor_move(ground, self.at, to, None, None) {
-            Some((at, true)) => self.at = at,
-            Some((_, false)) | None => *mps = 0.0,
+            Some(step) if step.straight => self.at = step.end,
+            _ => *mps = 0.0,
         }
     }
 
