@@ -5515,6 +5515,18 @@ pub(crate) mod tests {
         assert!(!mobs.at_door(entity));
     }
 
+    /// its door is not the door of the mob made in its place
+    #[test]
+    fn a_mob_made_anew_has_no_door_of_the_one_before() {
+        let mut mobs = door_mobs(reads_its_vitals_state);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        mobs.make_anew_at_home(0);
+        assert!(!mobs.at_door(entity));
+        tick(&mut mobs, &[], SKELETON_DOOR_MS);
+        assert!(mobs.take_own_deaths().is_empty());
+    }
+
     /// Retail (8 of 8 skeletons): the revive of its move stands the mob up with 45 % of its
     /// health, and it fights on.
     #[test]
