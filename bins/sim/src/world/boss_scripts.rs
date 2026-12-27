@@ -861,7 +861,7 @@ impl SimWorld {
             .unwrap_or_default();
         let living: Vec<u64> = bosses
             .into_iter()
-            .filter(|boss| self.mobs.health(*boss).is_some_and(|health| health > 0))
+            .filter(|boss| self.mobs.lives(*boss))
             .collect();
         self.end_gone_fights(&living);
         for boss in living {
@@ -1256,7 +1256,7 @@ impl SimWorld {
     fn living_cultists(&self, boss: u64) -> [bool; CULTISTS.len()] {
         let mut living = [false; CULTISTS.len()];
         for (index, mob) in self.boss_fights.adds.get(&boss).into_iter().flatten() {
-            if self.mobs.health(*mob).is_some_and(|health| health > 0)
+            if self.mobs.lives(*mob)
                 && let Some(slot) = living.get_mut(*index)
             {
                 *slot = true;

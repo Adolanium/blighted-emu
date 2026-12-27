@@ -1064,6 +1064,8 @@ pub struct Mobs {
     invulnerable: FxHashMap<u32, Invulnerable>,
     /// The mobs at death's door, by spawn index, with when the door's time is over.
     doors: FxHashMap<u32, u64>,
+    /// the mobs that stood up from the door since the last [`Mobs::take_risen`]
+    risen: Vec<u64>,
     /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
     standing_by: BTreeSet<u64>,
     /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
@@ -1501,6 +1503,7 @@ impl Mobs {
             self_hits: Vec::new(),
             own_deaths: Vec::new(),
             doors: FxHashMap::default(),
+            risen: Vec::new(),
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
             thing_orders: Vec::new(),
@@ -2670,11 +2673,18 @@ impl Mobs {
         }
     }
 
-    /// whether mob `index` lives
+    /// whether mob `index` lives, at death's door too
     fn is_alive(&self, index: u32) -> bool {
-        self.live
-            .get(&index)
-            .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+        self.live.get(&index).is_some_and(|mob| {
+            mob.dead_since_ms.is_none()
+                && (!mob.health.is_dead() || self.doors.contains_key(&index))
+        })
+    }
+
+    /// Whether mob `entity` is here and lives. One at death's door does: it acts, holds its
+    /// effects and can stand up again.
+    pub fn lives(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.is_alive(index))
     }
 
     /// How many of the mobs that each tree spawned still live, by summoner.
@@ -2956,8 +2966,8 @@ impl Mobs {
             if step.reset {
                 self.reset.push(mob);
             }
-            if step.stood_up {
-                self.doors.remove(&step.index);
+            if step.stood_up && self.doors.remove(&step.index).is_some() {
+                self.risen.push(mob);
             }
             self.reach_others(mob, step.sent, ground, now_ms);
             for (effect, on) in step.status_changes {
@@ -3011,13 +3021,10 @@ impl Mobs {
             .collect()
     }
 
-    /// The tree of living mob `entity`.
+    /// The tree of living mob `entity`, at death's door too.
     pub fn tree_mut(&mut self, entity: u64) -> Option<&mut TreeMind> {
-        let mob = self.live.get_mut(&spawn_index(entity)?)?;
-        if mob.dead_since_ms.is_some() || mob.health.is_dead() {
-            return None;
-        }
-        match &mut mob.mind {
+        let index = spawn_index(entity).filter(|index| self.is_alive(*index))?;
+        match &mut self.live.get_mut(&index)?.mind {
             Mind::Tree(mind) => Some(mind),
             Mind::Chase(_) | Mind::Still => None,
         }
@@ -3230,6 +3237,11 @@ impl Mobs {
         };
         self.own_deaths
             .extend(over.map(|(index, _)| (mob_entity(*index), death)));
+    }
+
+    /// the mobs that stood up from death's door since the last call
+    pub fn take_risen(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.risen)
     }
 
     /// The mobs that a move of theirs killed since the last call.
@@ -4032,7 +4044,7 @@ fn state_index(state: MobState) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
@@ -5367,8 +5379,11 @@ mod tests {
     const SKELETON_DOOR_MS: u64 = 6_000;
     const REVIVE_SHARE: f32 = 0.45;
 
-    /// The test mob with a door time, with `change` made to its AI data.
-    fn door_mobs(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Mobs {
+    /// The combat rows and the spawn of the test mob with a door time, with `change` made to its AI
+    /// data.
+    pub(crate) fn door_combat(
+        change: impl FnOnce(&mut nw_ai::data::AiData),
+    ) -> crate::combat::CombatSettings {
         use crate::combat::test_support::test_source;
         use crate::mob_ai::MobAi;
         use nw_content::combat::{CombatData, CombatRows, MobType};
@@ -5392,14 +5407,20 @@ mod tests {
             crate::mob_ai::AiRates::default(),
             looks.into_iter().collect(),
         ));
-        let spawns = vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)];
-        let mut mobs = Mobs::new(spawns.into(), &combat);
+        combat.spawns = vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)].into();
+        combat
+    }
+
+    /// The mob of [`door_combat`].
+    fn door_mobs(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Mobs {
+        let combat = door_combat(change);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_cells(every);
         mobs
     }
 
     /// A node over the root of the test tree that reads `Vitals_State`, in a test that never holds.
-    fn reads_its_vitals_state(data: &mut nw_ai::data::AiData) {
+    pub(crate) fn reads_its_vitals_state(data: &mut nw_ai::data::AiData) {
         use nw_ai::node::{Gates, Node, NodeKind};
         use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
         const DEAD: i64 = 3;

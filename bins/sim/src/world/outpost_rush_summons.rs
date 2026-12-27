@@ -598,8 +598,7 @@ impl SimWorld {
         else {
             return false;
         };
-        let living =
-            |world: &Self, mob: u64| world.mobs.health(mob).is_some_and(|health| health > 0);
+        let living = |world: &Self, mob: u64| world.mobs.lives(mob);
         let mut standing = run.standing;
         for circle in &mut standing {
             if circle.is_some_and(|summon| !living(self, summon.mob)) {

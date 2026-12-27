@@ -221,7 +221,7 @@ impl SimWorld {
     /// or when no sim shows it.
     pub(super) fn corpse_place(&self, mob: u64) -> Option<Position> {
         match self.mobs.health(mob) {
-            Some(NO_HEALTH) => self.mobs.places(mob).map(|(at, _)| at),
+            Some(NO_HEALTH) if !self.mobs.lives(mob) => self.mobs.places(mob).map(|(at, _)| at),
             Some(_) => None,
             None => self
                 .ghost_mob_states()

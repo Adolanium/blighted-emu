@@ -2181,9 +2181,10 @@ impl SimWorld {
             .copied()
             .collect();
         for mob in holders {
-            let Some(dead) = self.mobs.get(mob).map(|state| state.health.is_dead()) else {
+            if self.mobs.get(mob).is_none() {
                 continue;
-            };
+            }
+            let dead = !self.mobs.lives(mob);
             let fights = !dead && self.mobs.target(mob).is_some();
             // most holders sleep: they need no entry
             let starts = if fights {

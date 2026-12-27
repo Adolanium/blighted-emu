@@ -343,13 +343,13 @@ const FLEE_AHEAD_M: f32 = DETOUR_LEG_M;
 const HELD_TARGET_SCORE: f32 = 1.0;
 /// The status effects of a leash reset (Observed: `ResetToHome` and `DistanceLeash` apply
 /// `ResetAI` or `ResetAINoHeal` while the mob walks home).
+const RESET_EFFECT: &str = "ResetAI";
+const RESET_NO_HEAL_EFFECT: &str = "ResetAINoHeal";
 /// the blackboard key that trees read their own vitals state by
 const VITALS_STATE_KEY: &str = "Vitals_State";
 /// Observed (game data): `Target_Vitals_State` is 4 alive, 1 at death's door, 3 dead.
 const VITALS_AT_DOOR: i64 = 1;
 const VITALS_ALIVE: i64 = 4;
-const RESET_EFFECT: &str = "ResetAI";
-const RESET_NO_HEAL_EFFECT: &str = "ResetAINoHeal";
 /// Slice config keys the design overrides set (Observed names in the slices and the trees).
 const IS_PASSIVE_KEY: &str = "Is_Passive";
 const ENABLE_WANDER_KEY: &str = "Enable_Wander";

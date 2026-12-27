@@ -1029,7 +1029,7 @@ impl Tutorial {
         let (dead, living): (Vec<Fighter>, Vec<Fighter>) = self
             .fighters
             .iter()
-            .partition(|fighter| mobs.health(fighter.entity).is_none_or(|health| health == 0));
+            .partition(|fighter| !mobs.lives(fighter.entity));
         self.fighters = living;
         for fighter in &dead {
             tracing::info!(

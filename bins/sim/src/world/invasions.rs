@@ -1242,7 +1242,7 @@ impl SimWorld {
 
     /// Whether mob `entity` lives.
     fn invasion_mob_alive(&self, entity: u64) -> bool {
-        self.mobs.health(entity).is_some_and(|health| health > 0)
+        self.mobs.lives(entity)
     }
 
     /// The next wave starts when it is due and the running one is cleared (module doc).

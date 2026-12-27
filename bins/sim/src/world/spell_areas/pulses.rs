@@ -235,9 +235,7 @@ impl SimWorld {
 
     /// Whether mob `mob` is here and alive.
     pub(super) fn mob_lives(&self, mob: u64) -> bool {
-        self.mobs
-            .get(mob)
-            .is_some_and(|state| !state.health.is_dead())
+        self.mobs.lives(mob)
     }
 
     /// Where `area` is and how it is turned now: one that hangs on its owner turns with it.
@@ -514,7 +512,7 @@ impl SimWorld {
     fn mobs_met(&self, category: Option<&str>, placed: &Placed<'_>) -> Vec<u64> {
         self.mob_states()
             .filter(|(mob, at, state)| {
-                state.health > 0
+                (state.health > 0 || self.mobs.at_door(*mob))
                     && category.is_none_or(|category| self.mobs.is_of_class(*mob, category))
                     && self.mobs.hit_box(*mob).map_or_else(
                         || placed.meets(*at, self.mobs.capsule(*mob)),
