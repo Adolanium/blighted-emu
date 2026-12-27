@@ -5261,7 +5261,7 @@ mod tests {
             (0.144_800_01, 1.15, false)
         );
         assert!((main.anim_start_s() - 0.144_800_01 * 1.15).abs() < 1e-9);
-        assert_eq!(main.natural_end_s(1.15), f64::from(1.0 - 0.144_800_01_f32));
+        assert_eq!(main.natural_end_s(1.15), f64::from(1.0 - 0.144_8_f32));
         let still = AnimClip {
             speed: 0.0,
             ..main.clone()
