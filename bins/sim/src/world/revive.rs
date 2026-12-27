@@ -202,6 +202,31 @@ impl SimWorld {
         self.die_at_deaths_door((entity, number), 0, now_ms)
     }
 
+    /// The client of player `entity` leaves: at death's door the player dies now, by who put it
+    /// down. Observed (retail, 2 of 2, in an expedition): the dead block came in the message of the
+    /// leave and named the time spent there. Inferred: so it is in the open world. The loser of a
+    /// duel stays down: it stands up after.
+    pub(super) fn leave_deaths_door_dead(&mut self, entity: Entity) {
+        let now_ms = self.last_now_ms;
+        let down = self.world.get::<Player>(entity).zip(
+            self.world
+                .get::<Vitals>(entity)
+                .and_then(|vitals| vitals.deaths_door_since_ms),
+        );
+        let Some((player, since_ms)) = down else {
+            return;
+        };
+        let (number, character) = (player.number, player.character);
+        if self.duels.dueling(number) {
+            return;
+        }
+        let door_ms = now_ms.saturating_sub(since_ms);
+        self.die_at_deaths_door((entity, number), door_ms, now_ms);
+        // The leave saves it once more, with what ends after this.
+        self.deaths
+            .retain(|departure| departure.character != character);
+    }
+
     /// Ends the death's door of player `number` (`entity`) in death at `now_ms`; its dead block
     /// names `door_ms`. Returns whether the player was down.
     fn die_at_deaths_door(
@@ -238,7 +263,9 @@ mod tests {
     use super::super::attack::Life;
     use super::*;
     use crate::mob_ai::Seen;
-    use crate::world::tests::{connection, join, test_spawn, world, world_with_spawns};
+    use crate::world::tests::{
+        connection, join, named_killers, test_spawn, world, world_with_spawns,
+    };
 
     /// A lethal hit.
     const LETHAL: u32 = 100_000;
@@ -405,11 +432,7 @@ mod tests {
                     assert!(world.give_up_deaths_door(dead, DEAD, NOW + 1));
                 }
             }
-            let messages = crate::world::tests::messages_to(&world.take_messages(), DEAD);
-            let names = messages.into_iter().filter_map(|message| match message {
-                ServerMessage::DeathRecap(recap) => String::from_utf8(recap.killer_name).ok(),
-                _ => None,
-            });
+            let names = named_killers(&mut world, DEAD);
             let player = world.player_by_number(REVIVER).expect("player");
             let own = world
                 .world
@@ -417,12 +440,37 @@ mod tests {
                 .expect("player")
                 .name
                 .clone();
-            (names.collect::<Vec<_>>(), own)
+            (names, own)
         };
         assert_eq!(named(None).0, [TAG]);
         let (names, player) = named(Some(REVIVER));
         assert_eq!(names, [player]);
         assert_eq!(named(Some(DEAD)).0, [""], "its own doing has no killer");
+    }
+
+    /// Retail: a client that left 6.6 s after the fall: dead in the same message, 6,628 ms at the
+    /// door.
+    #[test]
+    fn a_downed_player_whose_client_leaves_dies_at_once() {
+        const WAITED_MS: u64 = 6_628;
+        let mut world = door_world();
+        world.last_now_ms = NOW;
+        let entity = world.player_by_number(DEAD).expect("player");
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        world.last_now_ms = NOW + WAITED_MS;
+        world.leave(&connection(DEAD)).expect("left");
+        let died = *world.world.get::<Vitals>(entity).expect("its body stays");
+        assert_eq!(
+            (died.downed(), died.dead_since_ms, died.deaths_door_ms),
+            (false, Some(NOW + WAITED_MS), Some(WAITED_MS))
+        );
+        assert!(world.deaths.is_empty(), "the leave saves it");
+
+        let mut world = door_world();
+        let entity = world.player_by_number(DEAD).expect("player");
+        world.leave(&connection(DEAD)).expect("left");
+        let upright = world.world.get::<Vitals>(entity).expect("its body stays");
+        assert!(!upright.fallen());
     }
 
     #[test]

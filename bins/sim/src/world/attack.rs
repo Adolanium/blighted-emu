@@ -22,7 +22,7 @@
 
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
-use nw_bus::{BusId, ConnectionRef, Hit};
+use nw_bus::{BusId, ConnectionRef, GhostName, Hit};
 use nw_common::logging::PLAY_TARGET;
 use std::sync::Arc;
 use std::time::Duration;
@@ -218,7 +218,9 @@ pub(super) struct Vitals {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Killer {
     pub(super) number: u64,
-    pub(super) by_player: bool,
+    /// The name of a player: it can be on another sim, or gone, when the player that it put down
+    /// dies.
+    player: Option<GhostName>,
 }
 
 /// A player's life: at death's door it has no health but is not dead yet.
@@ -3241,10 +3243,24 @@ impl SimWorld {
     fn killer_of(&mut self, target: u64, attacker: u64) -> Option<Killer> {
         (attacker != target).then(|| Killer {
             number: attacker,
-            by_player: spawn_index(attacker).is_none()
-                && (self.player_by_number(attacker).is_some()
-                    || self.player_elsewhere(attacker).is_some()),
+            player: self.player_name(attacker),
         })
+    }
+
+    /// The name of player `number`, of this sim or seen from another one; an empty one when it was
+    /// handed on and is not seen; `None` when it is no player.
+    fn player_name(&mut self, number: u64) -> Option<GhostName> {
+        if spawn_index(number).is_some() {
+            return None;
+        }
+        if let Some(entity) = self.player_by_number(number) {
+            let player = self.world.get::<Player>(entity)?;
+            return Some(GhostName::of(&player.name));
+        }
+        let seen = self
+            .ghost(number)
+            .and_then(|(_, ghost)| Some(ghost.player.as_ref()?.name));
+        seen.or_else(|| self.player_elsewhere(number).map(|_| GhostName::default()))
     }
 
     /// Whether player `entity` killed by `attacker` goes down to death's door first: the sim's
@@ -3299,7 +3315,7 @@ impl SimWorld {
         self.quest_event(target, crate::objectives::Event::Died, now_ms);
         // A death wears the worn items (durability loss, [`super::repair`]); a player killer
         // makes it a PvP death.
-        let by_player = killer.is_some_and(|killer| killer.by_player);
+        let by_player = killer.is_some_and(|killer| killer.player.is_some());
         self.wear_at_death(entity, by_player);
         // A player's kill of a player counts for the killer's quests as game event
         // `PlayerKill` (Inferred: the only use of that id in the game data is the event of
@@ -3335,16 +3351,12 @@ impl SimWorld {
     /// player's name, none for a death without one. A player's recap also flags it as a player and
     /// names its character, company and weapon; the client then asks a social service for the rest,
     /// which is not here, and shows a name alone at once.
-    fn killer_name(&mut self, killer: Option<Killer>) -> Vec<u8> {
-        let Some(Killer { number, by_player }) = killer else {
+    fn killer_name(&self, killer: Option<Killer>) -> Vec<u8> {
+        let Some(Killer { number, player }) = killer else {
             return Vec::new();
         };
-        if by_player {
-            let here = self
-                .player_by_number(number)
-                .and_then(|entity| self.world.get::<Player>(entity));
-            let name = here.map(|player| player.name.clone());
-            return name.unwrap_or_default().into();
+        if let Some(name) = player {
+            return name.as_str().into();
         }
         let name = self.mobs.vitals_of(number).and_then(|vitals| {
             let category = self.mobs.category_of(number);

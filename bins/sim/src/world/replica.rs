@@ -1677,7 +1677,7 @@ pub(super) mod tests {
     const FULL_STAMINA_SEGMENTS: u8 = 20;
     const MAX_HEALTH: u32 = 856;
     const HOME_WORLD: [u8; RAW_ID_LEN] = [3; RAW_ID_LEN];
-    const NAME: &str = "Remote";
+    pub(in crate::world) const NAME: &str = "Remote";
     /// A zero-based level: level 21.
     const LEVEL: u32 = 20;
     /// A remote aim of the retail arena capture (2026-09-13): `19=2e 20=0dea 21=9606 48=28`.

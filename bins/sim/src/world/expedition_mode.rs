@@ -1053,10 +1053,14 @@ impl SimWorld {
         let now: Vec<u8> = participants
             .iter()
             .map(|participant| {
-                if offline.contains(&participant.character) {
-                    participant.status
-                } else {
+                // Retail: an offline player falls and dies as the others, 1 to 5 or 9.
+                let online = !offline.contains(&participant.character);
+                if online {
                     self.participant_status(participant.entity, combat)
+                } else if self.world.get::<Vitals>(participant.entity).is_some() {
+                    self.participant_status(participant.entity, combat) & !ACTIVE_BIT
+                } else {
+                    participant.status
                 }
             })
             .collect();
@@ -3033,6 +3037,30 @@ pub(super) mod tests {
             [PLAYING_STATUS],
             "an exit still leaves the lists"
         );
+    }
+
+    /// Retail: a downed player whose client left was dead in the same message.
+    #[test]
+    fn a_downed_player_who_goes_offline_is_dead_in_the_lists() {
+        const LETHAL: u32 = 1_000_000;
+        let mut world = opened();
+        for player in [PLAYER, OTHER] {
+            arrive(&mut world, player);
+        }
+        world.tick_expedition_mode();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let now_ms = world.last_now_ms;
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.health.take(LETHAL);
+        vitals.open_deaths_door(None, now_ms);
+        world.tick_expedition_mode();
+        assert_eq!(
+            statuses(&world),
+            [PLAYING_STATUS | DEATHS_DOOR_BIT, PLAYING_STATUS]
+        );
+        world.leave(&connection(PLAYER)).expect("left");
+        world.tick_expedition_mode();
+        assert_eq!(statuses(&world), [LOADED_BIT | DEAD_BIT, PLAYING_STATUS]);
     }
 
     /// Retail `gatherablesCollected`: each resource node gathered counts and adds the script's

@@ -3076,6 +3076,7 @@ impl SimWorld {
                 "left"
             );
         }
+        self.leave_deaths_door_dead(entity);
         // A leave of a running arena match bars the queue: the saved departure holds it.
         self.arena_left_sim(entity);
         // An expedition keeps the player's place offline until it comes again.
@@ -8674,6 +8675,17 @@ pub(crate) mod tests {
         positions_seen_by(world, outgoing, who)
             .into_iter()
             .map(|(number, _)| number)
+            .collect()
+    }
+
+    /// The killers that the death recaps of player `number` name, of the messages of `world` now.
+    pub(super) fn named_killers(world: &mut SimWorld, number: u64) -> Vec<String> {
+        let messages = messages_to(&world.take_messages(), number).into_iter();
+        messages
+            .filter_map(|message| match message {
+                ServerMessage::DeathRecap(recap) => String::from_utf8(recap.killer_name).ok(),
+                _ => None,
+            })
             .collect()
     }
 

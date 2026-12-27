@@ -410,7 +410,7 @@ impl SimWorld {
 mod tests {
     use std::sync::Arc;
 
-    use nw_bus::HandoffOffer;
+    use nw_bus::{Ghost, HandoffOffer, Point};
     use nw_content::deaths_door::DeathsDoorRules;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_sim_core::test_support::NoGround;
@@ -424,9 +424,10 @@ mod tests {
     use crate::world::HandoffEnd;
     use crate::world::attack::{PLAYER_KILL_EVENT, Vitals};
     use crate::world::tests::{
-        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, connection, join, settings, slot,
-        table, test_spawn, tick,
+        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, connection, join,
+        named_killers, settings, slot, table, test_spawn, tick,
     };
+    use crate::world::{Player, replica};
 
     /// The quest: kill [`KILLS`] boars.
     const QUEST: &str = "Border_Boars";
@@ -535,6 +536,24 @@ mod tests {
         assert_eq!(counted(&world, FOE, FOE_TASK), 0);
     }
 
+    /// A downed player who logs out is one kill, also after the login that brings it back dead.
+    #[test]
+    fn a_foe_that_logs_out_is_one_kill() {
+        let (mut world, foe) = foe_down(MOB_X);
+        let mut player = world.world.get_mut::<Player>(foe).expect("player");
+        player.health_sent = Some(0);
+        let left = world.leave(&connection(FOE)).expect("left");
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1);
+        let mut back = admit_at(FOE, MOB_X, true);
+        back.progression = left.progression.expect("saved");
+        world.admit(&back, NOW + 1, SERVER_TIME).expect("back");
+        let foe = world.player_by_number(FOE).expect("foe");
+        let vitals = *world.world.get::<Vitals>(foe).expect("vitals");
+        assert!(vitals.fallen() && !vitals.downed(), "dead");
+        tick(&mut world, NOW + DOOR_MS);
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1, "once");
+    }
+
     #[test]
     fn a_kill_counts_for_a_player_who_walked_into_the_next_sim() {
         let (mut giver, foe) = foe_down(BORDER_X + 50.0);
@@ -543,10 +562,19 @@ mod tests {
             panic!("the downed player stays: {} handoffs", handoffs.len());
         };
         assert_eq!(handoff.offer.entity, PLAYER);
+        let killer = giver.player_by_number(PLAYER).expect("player");
+        let killer = giver
+            .world
+            .get::<Player>(killer)
+            .expect("player")
+            .name
+            .clone();
         giver.handoff_done(&connection(PLAYER), Some(&slot("sim-b").id), NOW);
         giver.take_quest_credits();
+        named_killers(&mut giver, FOE);
 
         assert!(giver.give_up_deaths_door(foe, FOE, NOW + 1));
+        assert_eq!(named_killers(&mut giver, FOE), [killer]);
         let credits = giver.take_quest_credits();
         assert_eq!(counted(&giver, FOE, FOE_TASK), 0);
         let mut taker = world_of("sim-b", &["sim-a", "sim-b"]);
@@ -556,6 +584,33 @@ mod tests {
             taker.quest_credit_in(credit, NOW + 1);
         }
         assert_eq!(counted(&taker, PLAYER, FOE_TASK), 1);
+    }
+
+    /// The death screen names a killer who never was on this sim, also when he is out of sight at
+    /// the death.
+    #[test]
+    fn a_death_names_a_killer_of_the_next_sim() {
+        const GHOST: u64 = 9;
+        let mut world = world_of("sim-a", &["sim-a", "sim-b"]);
+        join(&mut world, FOE, BORDER_X - 2.0);
+        let seen = Ghost {
+            entity: GHOST,
+            position: Point {
+                x: BORDER_X + 1.0,
+                y: 10.0,
+                z: 50.0,
+            },
+            mob: None,
+            player: Some(replica::tests::source().ghost()),
+        };
+        let next = slot("sim-b").id;
+        world.set_ghosts(&next, vec![seen], NOW);
+        world.apply_hit(FOE, GHOST, LETHAL, 0, NOW);
+        world.set_ghosts(&next, Vec::new(), NOW + 1);
+        named_killers(&mut world, FOE);
+        let foe = world.player_by_number(FOE).expect("foe");
+        assert!(world.give_up_deaths_door(foe, FOE, NOW + 1));
+        assert_eq!(named_killers(&mut world, FOE), [replica::tests::NAME]);
     }
 
     /// A player who got up again has no killer: what kills it next does not count for the first.
