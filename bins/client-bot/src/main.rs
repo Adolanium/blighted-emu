@@ -236,6 +236,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     )?;
     let kit = kit
         .with_group_size(config.fleet.group_size)
+        .with_tutorial_skip(config.fleet.skip_tutorial)
         .with_tour(config.fleet.tour)
         .with_dungeon_vote(config.fleet.dungeon_vote)
         .with_duet(config.fleet.together)?

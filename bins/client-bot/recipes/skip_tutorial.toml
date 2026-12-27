@@ -1,0 +1,51 @@
+name = "skip_tutorial"
+action = "skip_tutorial"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/newchar-retail-2026-09-18/ledger.bin"
+connection = "820811664:0"
+from_ms = 1792696137000
+to_ms = 1792696137120
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "FUN_146918aa0: `ProceedToNewWorld`; it sends its one argument as the flag of 502 (FUN_146684f40). `endftue.lua` calls it with false after the last video, `escapemenu.lua` with true for the button of the menu (Inferred: no capture holds the true one)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the flag of 502 (checked by the gate)",
+]
+note = "the way out of the tutorial, cut from its end: 502, then the game view (2617). For a skip the bot sends the flag 1 and leaves out the end of the video (6542); left-out inputs: 475 unnamed, 497 unnamed, 506 unnamed, 569 unnamed"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6542
+record = 40622
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 502
+record = 40623
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 40623
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false

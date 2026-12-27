@@ -108,6 +108,8 @@ pub struct Kit {
     pub pairs: Pairs,
     /// What each bot of the fleet says of itself.
     pub posts: Posts,
+    /// Whether each bot leaves the tutorial at once.
+    pub skip_tutorial: bool,
     /// Whether each bot does the tour ([`crate::tour`]).
     pub tour: bool,
     /// Whether the bots of each pair play with each other ([`crate::duet`]).
@@ -243,6 +245,7 @@ impl Kit {
             hit_volumes: None,
             territory_plots: None,
             seed: 0,
+            skip_tutorial: false,
             tour: false,
             visits: Vec::new(),
             matches: Vec::new(),
@@ -437,6 +440,13 @@ impl Kit {
         Ok(self)
     }
 
+    /// This kit whose bots leave the tutorial at once when `skips` says so.
+    #[must_use]
+    pub const fn with_tutorial_skip(mut self, skips: bool) -> Self {
+        self.skip_tutorial = skips;
+        self
+    }
+
     /// This kit whose bots do the tour when `tour` says so.
     #[must_use]
     pub const fn with_tour(mut self, tour: bool) -> Self {
@@ -546,6 +556,11 @@ impl Kit {
         {
             let quester = Quester::new(Arc::clone(guide), list.clone(), seat_seed)
                 .in_levels(Arc::clone(guides));
+            let quester = if self.skip_tutorial {
+                quester.out_of_the_tutorial()
+            } else {
+                quester
+            };
             let quester = if self.tour {
                 quester.on_tour(self.items.clone())
             } else {

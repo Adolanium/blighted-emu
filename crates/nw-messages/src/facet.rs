@@ -574,7 +574,9 @@ pub enum ClientFacetMsg {
     ReturnToMainWorld {
         /// The header.
         header: FacetHeader,
-        /// A byte of unknown meaning (0 in the capture).
+        /// The argument of the client's `ProceedToNewWorld` (`FUN_146918aa0`): 0 after the last
+        /// video (6 of 6 in the captures), 1 for the skip of the menu (Inferred: `escapemenu.lua`
+        /// passes true, no capture holds it).
         flag: u8,
     },
     /// 3772: the player accepts the quest an NPC offers (beach-quests note, section 2).

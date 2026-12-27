@@ -119,6 +119,10 @@ pub struct FleetConfig {
     /// route walks the retail player's way. Needed with `dungeon`.
     #[serde(default)]
     pub dungeon_walk: Option<PathBuf>,
+    /// Whether each bot leaves the tutorial at once, as a player does with the button of the menu
+    /// (with `quest_guides`). Left out: it plays the tutorial.
+    #[serde(default)]
+    pub skip_tutorial: bool,
     /// Whether each bot also does the tour of the systems no quest needs, between its quests
     /// (with `quest_guides`).
     #[serde(default)]

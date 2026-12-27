@@ -82,6 +82,9 @@ course = ["stand", "walk_forward", "stand"]
 # Whether each bot also does the tour of the systems no quest needs (storage, trading post,
 # loadouts and the others), one stop at a time between its quests. It needs quest_guides.
 # tour = true
+# Whether each bot leaves the tutorial at once, as a player does with the button of the menu. It
+# needs quest_guides. Left out: false, the bot plays the tutorial.
+# skip_tutorial = true
 # Matches: the game modes each bot queues for after its course, in order. The bots must meet the
 # level of the mode, and the queue needs as many players as [instances] of
 # config/world-director.toml says. With a partner_course each bot joins with its group.

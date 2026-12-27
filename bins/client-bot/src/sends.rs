@@ -90,6 +90,10 @@ use crate::scan::{ClientSend, client_sends};
 use crate::spread::{ShotPlan, SpreadShot, View};
 use crate::world::World;
 
+/// The flag of 502 for a player who leaves the tutorial before its end (Inferred: the client sends
+/// the argument of `ProceedToNewWorld`, true for the button of its menu; `FUN_146918aa0`).
+const SKIPS_TUTORIAL: u8 = 1;
+
 /// How the fields of a retail message are known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldsKnown {
@@ -667,6 +671,8 @@ pub enum Fill {
     Scene(u32),
     /// A finished tutorial key prompt (6638; CRC-32 of the lowercase name of its sequence).
     Prompt(u32),
+    /// The way out of the tutorial before its end (502): the recorded flag is that of its end.
+    SkipTutorial,
     /// The object of a trigger area (560) or of a take of every item (2939), or the plot of a
     /// house call (3712, 3716, 3081, 1998, 2149).
     Object(ObjectRef),
@@ -1729,6 +1735,7 @@ impl ClientCall for ClientFacetMsg {
                 },
             ) => *scene = *value,
             (Fill::Prompt(value), Self::QteCompleted { sequence, .. }) => *sequence = *value,
+            (Fill::SkipTutorial, Self::ReturnToMainWorld { flag, .. }) => *flag = SKIPS_TUTORIAL,
             (
                 Fill::Object(of),
                 Self::TriggerAreaPassthrough {
@@ -3482,6 +3489,11 @@ mod tests {
                 "a1a2a3a4".to_owned(),
             ),
             (
+                facet::RETURN_TO_MAIN_WORLD_TYPE_INDEX,
+                Fill::SkipTutorial,
+                "01".to_owned(),
+            ),
+            (
                 facet::TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX,
                 Fill::Object(OBJECT),
                 object.clone(),
@@ -3866,12 +3878,14 @@ mod tests {
             .map(|(type_index, fill, _)| (*type_index, bytes_put(*type_index, fill)))
             .collect();
         assert_eq!(put, expected);
-        assert!(
-            cases
-                .iter()
-                .all(|(type_index, ..)| Need::of(*type_index) == Some(Need::Own)
-                    || *type_index == facet::UI_SCREEN_OPENED_TYPE_INDEX)
-        );
+        assert!(cases.iter().all(|(type_index, ..)| {
+            Need::of(*type_index) == Some(Need::Own)
+                || [
+                    facet::UI_SCREEN_OPENED_TYPE_INDEX,
+                    facet::RETURN_TO_MAIN_WORLD_TYPE_INDEX,
+                ]
+                .contains(type_index)
+        }));
     }
 
     #[test]

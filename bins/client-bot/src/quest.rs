@@ -29,8 +29,8 @@ use nw_messages::conversation_client::{
 use nw_messages::facet::{
     ACCEPT_OBJECTIVE_TYPE_INDEX, CANCEL_INTERACTION_TYPE_INDEX, CINEMATIC_ENDED_TYPE_INDEX,
     CINEMATIC_STARTED_TYPE_INDEX, COMPLETE_OBJECTIVE_TYPE_INDEX, CUTSCENE_STARTED_TYPE_INDEX,
-    QTE_COMPLETED_TYPE_INDEX, REQUEST_CUTSCENE_TYPE_INDEX, SET_FACTION_TYPE_INDEX,
-    UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
+    QTE_COMPLETED_TYPE_INDEX, REQUEST_CUTSCENE_TYPE_INDEX, RETURN_TO_MAIN_WORLD_TYPE_INDEX,
+    SET_FACTION_TYPE_INDEX, UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
 };
 use nw_messages::facet_of_raw_id;
 use nw_messages::level_info::{OPEN_WORLD_LEVEL, TUTORIAL_LEVEL};
@@ -123,6 +123,11 @@ const LESSON_RECIPE: &str = "tutorial_lesson";
 const BLOCK_LESSON: u32 = 0xf9d8_0a82;
 const LAST_VIDEO: &str = "FTUE_Rez";
 const LEAVE_TUTORIAL_RECIPE: &str = "leave_tutorial";
+/// The recipe of the way out of the tutorial before its end.
+pub(crate) const SKIP_TUTORIAL_RECIPE: &str = "skip_tutorial";
+/// How long the bot waits for the open world after it asked for it, ms (our choice: the server
+/// takes no request before its first time answer).
+const SKIP_AGAIN_MS: u64 = 10_000;
 /// The recipe of a cutscene, from the request to its end, and the messages that name it.
 const CUTSCENE_RECIPE: &str = "watch_cutscene";
 const CUTSCENE_MESSAGES: [u64; 2] = [REQUEST_CUTSCENE_TYPE_INDEX, CUTSCENE_STARTED_TYPE_INDEX];
@@ -317,6 +322,10 @@ pub struct Quester {
     tour: Option<Tour>,
     /// Whether the bot played the key lesson of the tutorial.
     lesson_done: bool,
+    /// Whether the bot leaves the tutorial at once.
+    skips_tutorial: bool,
+    /// When it last asked for that.
+    skipped_ms: Option<u64>,
     lines: Vec<String>,
     /// The last step, and how many task states the bot had of the objective then.
     last: Option<(QuestNext, usize)>,
@@ -353,6 +362,8 @@ impl Quester {
             musician: Musician::default(),
             tour: None,
             lesson_done: false,
+            skips_tutorial: false,
+            skipped_ms: None,
             lines: Vec::new(),
             last: None,
             stand: None,
@@ -362,6 +373,13 @@ impl Quester {
             guide,
             guides: Arc::default(),
         }
+    }
+
+    /// This quester that leaves the tutorial at once.
+    #[must_use]
+    pub const fn out_of_the_tutorial(mut self) -> Self {
+        self.skips_tutorial = true;
+        self
     }
 
     /// This quester with the guide of each level it may enter.
@@ -778,8 +796,32 @@ impl Quester {
         next
     }
 
+    /// The way out of the tutorial, again while the bot is still in it.
+    fn skip_tutorial(&mut self, here: [f32; 2], now_ms: u64) -> QuestNext {
+        let waits = self
+            .skipped_ms
+            .is_some_and(|skipped_ms| now_ms.saturating_sub(skipped_ms) < SKIP_AGAIN_MS);
+        if waits {
+            return QuestNext::Stand;
+        }
+        self.skipped_ms = Some(now_ms);
+        QuestNext::Play {
+            recipe: SKIP_TUTORIAL_RECIPE,
+            choices: Choices {
+                fills: vec![(RETURN_TO_MAIN_WORLD_TYPE_INDEX, Fill::SkipTutorial)],
+                left_out: vec![CINEMATIC_ENDED_TYPE_INDEX],
+                ..Choices::default()
+            },
+            face: here,
+            hold_ms: None,
+        }
+    }
+
     /// The next thing the quests and the tour ask for.
     fn choose(&mut self, world: &World, here: [f32; 2], now_ms: u64) -> QuestNext {
+        if self.skips_tutorial && world.level_folder() == Some(TUTORIAL_LEVEL.folder) {
+            return self.skip_tutorial(here, now_ms);
+        }
         if !self.follow_level(world) {
             return QuestNext::Fight { at: here };
         }
@@ -2658,6 +2700,41 @@ mod tests {
         quester.step(&outside, here, 1);
         assert!(quester.lines().is_empty(), "the quest is played now");
         assert_eq!(quester.stage, Stage::Accepting);
+    }
+
+    #[test]
+    fn a_tutorial_skip_goes_out_again_only_while_the_bot_is_still_in_the_tutorial() {
+        let here = flat(GIVER_PLACE);
+        let tutorial = World::default().in_instance(TUTORIAL_LEVEL.folder, INSTANCE, GIVER_PLACE);
+        let outside = World::default().in_instance(OPEN_WORLD_LEVEL.folder, INSTANCE, GIVER_PLACE);
+        let mut quester = Quester::new(guide(), vec![QUEST.to_owned()], 1).out_of_the_tutorial();
+        let QuestNext::Play {
+            recipe, choices, ..
+        } = quester.step(&tutorial, here, 0)
+        else {
+            panic!("no way out of the tutorial");
+        };
+        assert_eq!(recipe, SKIP_TUTORIAL_RECIPE);
+        assert_eq!(
+            choices.fill(RETURN_TO_MAIN_WORLD_TYPE_INDEX),
+            Some(&Fill::SkipTutorial)
+        );
+        assert!(!choices.sends(CINEMATIC_ENDED_TYPE_INDEX));
+        assert_eq!(
+            quester.step(&tutorial, here, SKIP_AGAIN_MS - 1),
+            QuestNext::Stand
+        );
+        assert!(matches!(
+            quester.step(&tutorial, here, SKIP_AGAIN_MS),
+            QuestNext::Play { .. }
+        ));
+        assert!(!matches!(
+            quester.step(&outside, here, 2 * SKIP_AGAIN_MS),
+            QuestNext::Play {
+                recipe: SKIP_TUTORIAL_RECIPE,
+                ..
+            }
+        ));
     }
 
     #[test]

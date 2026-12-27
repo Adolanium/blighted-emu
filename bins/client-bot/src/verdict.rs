@@ -84,7 +84,7 @@ use crate::fish::POLE_RECIPE;
 use crate::growth::Progress;
 use crate::holdings::Sign;
 use crate::loot::LOOT_RECIPE;
-use crate::quest::EMOTE_RECIPE;
+use crate::quest::{EMOTE_RECIPE, SKIP_TUTORIAL_RECIPE};
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
 use crate::rescue::REVIVE_RECIPE;
 use crate::sends::Fill;
@@ -1402,8 +1402,10 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "finder_add" => return came(Sign::Message(ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX)),
         "queue_leave" | "queue_leave_all" => return vec![Expect::InQueue(false)],
         // `99a_msq_15` 1790416574000 ms, 14 of 14, 434 ms; CAP-0196 1793962031892 ms, 13 of 13,
-        // 451 ms; the end of the tutorial, 13 of 13 after its film of 3 to 51 s.
-        "dungeon_leave" | EXPEDITION_LEAVE | "match_exit" | "leave_tutorial" => {
+        // 451 ms; the end of the tutorial, 13 of 13 after its film of 3 to 51 s; its skip asks for the
+        // same.
+        "dungeon_leave" | EXPEDITION_LEAVE | "match_exit" | "leave_tutorial"
+        | SKIP_TUTORIAL_RECIPE => {
             return vec![Expect::EntriesAbove(world.entries())];
         }
         // CAP-0093 1794667584409 ms, 14 of 14, 201 ms.
@@ -1584,6 +1586,9 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
 fn doubt_of(recipe: &Recipe, expects: &[Expect], world: &World) -> Option<String> {
     if recipe.status == RecipeStatus::Catalog {
         return Some(NOT_FROM_RETAIL.to_owned());
+    }
+    if recipe.name == SKIP_TUTORIAL_RECIPE {
+        return Some("no retail capture holds a skip of the tutorial".to_owned());
     }
     let gains = || {
         expects
