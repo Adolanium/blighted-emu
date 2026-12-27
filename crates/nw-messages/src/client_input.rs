@@ -33,8 +33,8 @@
 
 use std::time::Duration;
 
-pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::ClientControls;
+pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::entity_ids::facet_of_raw_id;
 use crate::position::height_to_raw;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
