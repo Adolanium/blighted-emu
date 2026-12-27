@@ -190,7 +190,7 @@ const INITIAL_ABILITIES: &str = "m_initialAbilities";
 const ABILITY_ID: &str = "m_abilityId";
 /// `NWTagComponentServerFacet` (the client's class table: `62E0BC1E-9FB2-489B-B575-C890CE0C300B`)
 /// and its field of the entity's networked tags.
-pub(crate) const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
+const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
     0x62, 0xe0, 0xbc, 0x1e, 0x9f, 0xb2, 0x48, 0x9b, 0xb5, 0x75, 0xc8, 0x90, 0xce, 0x0c, 0x30, 0x0b,
 ];
 const NW_TAGS: &str = "Tags";
@@ -4122,6 +4122,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// the facet that holds the tag `tag`, as a component of a slice has it
+    pub(crate) fn tag_facet(tag: &str) -> Element {
+        let tags = typed(NW_TAGS, Class::Node, Vec::new(), vec![text("element", tag)]);
+        Element {
+            type_id: NW_TAG_COMPONENT_TYPE,
+            ..typed("m_serverFacetPtr", Class::Node, Vec::new(), vec![tags])
+        }
+    }
+
     fn float(name: &str, value: f32) -> Element {
         typed(name, Class::Float, value.to_be_bytes().to_vec(), Vec::new())
     }
@@ -4374,20 +4383,7 @@ pub(crate) mod tests {
                         ],
                     )],
                 ),
-                Element {
-                    type_id: NW_TAG_COMPONENT_TYPE,
-                    ..typed(
-                        "m_serverFacetPtr",
-                        Class::Node,
-                        Vec::new(),
-                        vec![typed(
-                            NW_TAGS,
-                            Class::Node,
-                            Vec::new(),
-                            vec![text("element", "Buck")],
-                        )],
-                    )
-                },
+                tag_facet("Buck"),
                 typed(GRIT_USES_STAMINA, Class::Bool, vec![1], Vec::new()),
                 fx_lists(&[LARGE_STATUS_EFFECTS_FX]),
             ],

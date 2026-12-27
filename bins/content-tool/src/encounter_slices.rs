@@ -52,7 +52,7 @@ use nw_world::slice_components::{ReplicatedComponent, replicated_components, sli
 use nw_world::stations::INTERACT_NAME;
 
 use crate::ai_data::launchers::metres;
-use crate::ai_data::{NW_TAG_COMPONENT_TYPE, nw_tags};
+use crate::ai_data::nw_tags;
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;
@@ -268,7 +268,7 @@ fn tag_off(slice: &Slice) -> Option<[f32; 3]> {
     let tagged = slice
         .parts()
         .into_iter()
-        .find(|part| part.class == NW_TAG_COMPONENT_TYPE)?;
+        .find(|part| !nw_tags(part.element).is_empty())?;
     let off = metres(
         slice
             .script
@@ -422,6 +422,7 @@ mod tests {
     use nw_world::level_script::{EncounterManager, ScriptEntity, SliceScript, Transform};
 
     use super::*;
+    use crate::ai_data::tests::tag_facet;
     use crate::slice_states::tests::{component, slice};
 
     const PATH: &str = "slices/test/enc_test.dynamicslice";
@@ -466,7 +467,8 @@ mod tests {
     #[test]
     fn a_tag_off_the_middle_of_its_slice_keeps_its_place() {
         const ROOT: u64 = 9;
-        let of = |class, off| {
+        const OUTER: [u8; 16] = [0x5b; 16];
+        let of = |fields, off| {
             let entities = vec![
                 ScriptEntity {
                     id: ROOT,
@@ -482,12 +484,24 @@ mod tests {
                     ..ScriptEntity::default()
                 },
             ];
-            tag_off(&read(vec![component(class, 1, Vec::new())], entities))
+            tag_off(&read(vec![component(OUTER, 1, fields)], entities))
         };
         let echidna = [0.0, 8.0, 0.0];
-        assert_eq!(of(NW_TAG_COMPONENT_TYPE, echidna), Some([0.0, 8.0, 0.0]));
-        assert_eq!(of(NW_TAG_COMPONENT_TYPE, [0.0; 3]), None);
-        assert_eq!(of(POSITION, echidna), None);
+        // the game holds the tags in a facet inside the component
+        let tagged = || vec![tag_facet("CenterTarget")];
+        assert_eq!(of(tagged(), echidna), Some(metres(echidna)));
+        assert_eq!(of(tagged(), [0.0; 3]), None);
+        assert_eq!(of(Vec::new(), echidna), None);
+    }
+
+    // build 25810808
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_install_has_the_gruntmaster_s_target_ten_metres_up() {
+        const GRUNTMASTER: &str = "slices/encounters/season1/enc_gruntmaster.dynamicslice";
+        let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
+        let slice = Slice::entry(&index, GRUNTMASTER).expect("slice");
+        assert_eq!(tag_off(&slice), Some([0.0, 0.0, 10.0]));
     }
 
     #[test]
