@@ -1569,11 +1569,10 @@ struct Player {
 
 impl Player {
     /// What the death recap of a player it kills shows of it now.
-    fn killer_facts(&self, progression: &Progression) -> nw_bus::KillerFacts {
-        let pvp = progression.categorical(game_event_log::PVP_XP);
+    fn killer_facts(&self) -> nw_bus::KillerFacts {
         nw_bus::KillerFacts {
             company: self.social.company(),
-            pvp_rank: pvp.map_or(0, |pvp| pvp.rank_of(self.masteries.experience(pvp)).0),
+            pvp_rank: self.masteries.pvp_rank(),
             weapon: self.gear.as_ref().and_then(Gear::killing_weapon),
         }
     }
@@ -5972,7 +5971,7 @@ impl SimWorld {
                     continue;
                 }
                 let ghost = Self::replica_source(player, vitals, self.server_ms, &self.content)
-                    .ghost(player.killer_facts(&self.content.progression));
+                    .ghost(player.killer_facts());
                 for sim in near {
                     lists.entry(sim.id.clone()).or_default().push(Ghost {
                         entity: player.number,

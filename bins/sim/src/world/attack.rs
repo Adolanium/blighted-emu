@@ -3403,7 +3403,7 @@ impl SimWorld {
                 .look
                 .as_ref()
                 .map_or_else(PlayerIconData::default, PlayerIconData::of),
-            facts: player.killer_facts(&self.content.progression),
+            facts: player.killer_facts(),
         }
     }
 
@@ -9844,20 +9844,17 @@ pub(super) mod tests {
         const KILLER: u64 = 2;
         const COMPANY: Uuid = Uuid::from_u128(0xc0_ffee);
         const COMPANY_NAME: &str = "Test Company";
-        const TOP_RANK: i64 = 3;
-        const RANK_XP: u32 = 100;
-        const RANK: u32 = 2;
+        const RANK_XP: i64 = 100;
+        const RANK: u16 = 2;
         const DOOR_MS: u64 = 120_000;
         const LOOK: PlayerLook = PlayerLook::of_choices([3; LOOK_CHOICES]);
         let mut world = fight();
         join(&mut world, KILLER, MOB_X + 3.0);
         let pvp = ProgressionSource {
             id: PVP_XP.to_owned(),
-            max_level: TOP_RANK,
-            auto_rank_up: true,
-            ranks: (0..=TOP_RANK)
-                .map(|rank| (rank, i64::from(RANK_XP)))
-                .collect(),
+            max_level: 0,
+            auto_rank_up: false,
+            ranks: vec![(0, RANK_XP)],
         };
         let progression = Progression::default().with_progressions([pvp]);
         let content = Arc::make_mut(&mut world.content);
@@ -9870,8 +9867,8 @@ pub(super) mod tests {
         let weapon = killing_descriptor(&gear.killing_weapon().expect("a weapon"));
         player.gear = Some(gear);
         player.look = Some(LOOK);
-        let pvp = progression.categorical(PVP_XP).expect("the PvP ranks");
-        player.masteries.gain(pvp, RANK_XP * RANK);
+        let pvp = progression.categorical(PVP_XP).expect("the PvP points");
+        player.masteries.set_pvp_rank(pvp, RANK);
         let (name, character) = (player.name.clone(), player.character);
 
         assert_eq!(world.take_company_reads(), [COMPANY], "before any hit");
@@ -9892,7 +9889,7 @@ pub(super) mod tests {
             guild_crest: look.crest,
             icon: PlayerIconData::of(&LOOK),
             by_player: true,
-            killer_pvp_rank: RANK,
+            killer_pvp_rank: u32::from(RANK),
             weapon,
             ..DeathRecapMsg::of(1)
         };
