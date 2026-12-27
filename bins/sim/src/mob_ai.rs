@@ -15487,7 +15487,7 @@ mod tests {
         let params = [
             (
                 SPAWN_SLICE_PARAM,
-                "slices/characters/mage_arcane_shield.dynamicslice",
+                "slices/characters/auras/mage_arcane_shield.dynamicslice",
             ),
             (SPAWN_SLICE_AREA, "false"),
             (SPAWN_SLICE_PLACE, "-1"),

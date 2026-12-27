@@ -216,6 +216,7 @@ mod tests {
             asset: FOCUS,
             archetype,
         });
+        data.creatures.sort_by_key(|creature| creature.asset);
         let rows = [(lowercase_crc32(TEST_MOB), FOCUS, true)];
         let ai = test_ai_with(data, &[TEST_MOB])
             .with_slice_vitals(SliceVitals::of(rows, HashMap::new()));

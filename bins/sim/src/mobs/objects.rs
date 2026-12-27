@@ -916,8 +916,10 @@ mod tests {
             asset: MINION,
             archetype: 0,
         });
+        data.creatures.sort_by_key(|creature| creature.asset);
         let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
-        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
+        let ai = MobAi::new(data, AiRates::default(), looks);
         let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
         let caller = mob_entity(0);
         let summon = Summon {

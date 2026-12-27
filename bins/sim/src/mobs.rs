@@ -4743,6 +4743,17 @@ pub(crate) mod tests {
         Mobs::new(spawns.into(), &test_combat())
     }
 
+    /// [`test_combat`] whose data has the row of [`TEST_LEVEL`] for `level`, too
+    fn combat_with_level(level: u32) -> CombatSettings {
+        let mut source = crate::combat::test_support::test_source();
+        let (_, row) = source.levels[0];
+        source.levels.push((level, row));
+        let mut combat = test_combat();
+        let rows = nw_content::combat::CombatRows::default();
+        combat.data = Arc::new(CombatData::build(source, &rows).expect("rows"));
+        combat
+    }
+
     pub(super) fn player_at(x: f32) -> Seen {
         Seen {
             entity: PLAYER,
@@ -5238,7 +5249,8 @@ pub(crate) mod tests {
     fn a_mob_that_left_keeps_its_level() {
         const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
         const OWN_LEVEL: u32 = TEST_LEVEL + 1;
-        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let mut mobs = Mobs::new(vec![spawn].into(), &combat_with_level(OWN_LEVEL));
         mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
             [(lowercase_crc32(TEST_MOB), SLICE, true)],
             HashMap::new(),
@@ -5350,12 +5362,7 @@ pub(crate) mod tests {
         const CATEGORY: u32 = 9;
         const OF_SPAWNER: u32 = TEST_LEVEL + 1;
         let vitals_id = lowercase_crc32(TEST_MOB);
-        let mut source = crate::combat::test_support::test_source();
-        let (_, row) = source.levels[0];
-        source.levels.push((OF_SPAWNER, row));
-        let mut combat = test_combat();
-        let rows = nw_content::combat::CombatRows::default();
-        combat.data = Arc::new(CombatData::build(source, &rows).expect("rows"));
+        let combat = combat_with_level(OF_SPAWNER);
         let coyote = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
         let mut mobs = Mobs::new(vec![coyote].into(), &combat);
         mobs.ai = Arc::new(
