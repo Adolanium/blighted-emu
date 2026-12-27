@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The PvP rank and reward track of a character (world migration 0095), kept as the JSON the sim
+//! The PvP rank and reward track of a character (world migration 0093), kept as the JSON the sim
 //! carries it as. It is part of the progression ([`crate::SavedProgression`]): it loads and saves
 //! with it, in the same transaction.
 

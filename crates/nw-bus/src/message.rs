@@ -983,12 +983,12 @@ pub struct PlayerProgression {
     /// migration 0090), in the order they came.
     #[serde(default)]
     pub community_goals: Vec<CarriedCommunityGoal>,
-    /// Its PvP rank and reward track (world migration 0095).
+    /// Its PvP rank and reward track (world migration 0093).
     #[serde(default)]
     pub pvp_track: CarriedPvpTrack,
 }
 
-/// A player's PvP rank and reward track (world migration 0095), as a join, a handoff and a save
+/// A player's PvP rank and reward track (world migration 0093), as a join, a handoff and a save
 /// carry it. The points of the rank are the `PvP_XP` progression of its masteries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarriedPvpTrack {
@@ -998,6 +998,9 @@ pub struct CarriedPvpTrack {
     pub rewards: Vec<CarriedTrackReward>,
     /// The slots of the rewards taken, in the order taken.
     pub selected: Vec<u8>,
+    /// The stored track did not read: it is left as it is, and no track is played.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// One drawn reward of the PvP track.
@@ -1237,6 +1240,9 @@ pub struct ListVersions {
     /// The fishing step list's version (5338).
     #[serde(default)]
     pub fishing: u64,
+    /// The version of the PvP reward track lists (4913).
+    #[serde(default)]
+    pub pvp_track: u64,
 }
 
 /// A player's travel and housing state (world migration 0010), as a join, a handoff and a save
@@ -2800,6 +2806,7 @@ mod tests {
                     }),
                 }],
                 selected: vec![u8::MAX],
+                unread: false,
             },
         }
     }
@@ -3085,6 +3092,7 @@ mod tests {
                 items: 17,
                 mount: 6,
                 fishing: 9,
+                pvp_track: 10,
             },
             fishing_sequence: 4,
             targeted_by: vec![7, 9],

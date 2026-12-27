@@ -12,7 +12,9 @@
 //!
 //! `Conditions` is a comma list. A level name makes the table roll that level instead of a
 //! random number: `EnemyLevel` the killed mob's, `MinContLevel` the content level, `Level` the
-//! player's, `MinPOIContLevel` the point of interest's (nwdb.info shows them as "Enemy Level",
+//! player's, `PvP_XP` the player's PvP rank (Inferred: the 14 tables of the PvP reward track that
+//! name it have thresholds 0 to 200, the ranks of `PvPRankData`, where a rank alone takes
+//! thousands of points; 12 of them end in `_Rank`), `MinPOIContLevel` the point of interest's (nwdb.info shows them as "Enemy Level",
 //! `{!clvl}`, `{!plvl}` and "POI Level", one above the data: `MinContLevel:0-18` is
 //! `{!clvl}1-19`, `Level:64` is `{!plvl}65+`, the threshold 0 of an `EnemyLevel` table is
 //! "Enemy Level 1+"; so levels are compared 0-based, see [`loot_level`]). `GlobalMod` is held
@@ -78,6 +80,7 @@ const ENEMY_LEVEL: &str = "EnemyLevel";
 const CONTENT_LEVEL: &str = "MinContLevel";
 const PLAYER_LEVEL: &str = "Level";
 const POI_LEVEL: &str = "MinPOIContLevel";
+const PVP_RANK_LEVEL: &str = "PvP_XP";
 /// The salvaged item's values of a salvage roll.
 const SALVAGE_TIER: &str = "SalvageItemTier";
 const SALVAGE_RARITY: &str = "SalvageItemRarity";
@@ -92,6 +95,11 @@ pub const MAX_ROLL_STEPS: u32 = 10_000;
 /// The `RowPlaceholders` value of the bucket sheet row that names each column's bucket (and holds
 /// its first item).
 const BUCKET_NAMES_ROW: &str = "FIRSTROW";
+
+/// The item cell that rolls table `table`.
+fn table_cell(table: &str) -> String {
+    format!("{TABLE_PREFIX}{table}")
+}
 
 /// The loot value of a shown level (a mob's `Level`, 1 and up): the data compares levels from 0
 /// (module notes).
@@ -111,6 +119,8 @@ pub struct LootContext<'a> {
     pub player: Option<u32>,
     /// The point of interest's level (`MinPOIContLevel`).
     pub poi: Option<u32>,
+    /// The player's PvP rank (`PvP_XP`).
+    pub pvp_rank: Option<u32>,
     /// The mob's loot tags (`LootTags`); none for a gather.
     pub tags: &'a [String],
     /// The lowercase ids of the player's loot limits at their limit: their `[LIM]` tables do
@@ -164,6 +174,7 @@ enum LevelKind {
     Content,
     Player,
     Poi,
+    PvpRank,
     SalvageTier,
     SalvageRarity,
     SalvageGearScore,
@@ -177,6 +188,7 @@ impl LevelKind {
             (CONTENT_LEVEL, Self::Content),
             (PLAYER_LEVEL, Self::Player),
             (POI_LEVEL, Self::Poi),
+            (PVP_RANK_LEVEL, Self::PvpRank),
             (SALVAGE_TIER, Self::SalvageTier),
             (SALVAGE_RARITY, Self::SalvageRarity),
             (SALVAGE_GEAR_SCORE, Self::SalvageGearScore),
@@ -196,6 +208,7 @@ impl LootContext<'_> {
             LevelKind::Content => self.content,
             LevelKind::Player => self.player,
             LevelKind::Poi => self.poi,
+            LevelKind::PvpRank => self.pvp_rank,
             LevelKind::SalvageTier => salvage.map(|item| item.tier),
             LevelKind::SalvageRarity => salvage.map(|item| item.rarity),
             LevelKind::SalvageGearScore => salvage.map(|item| item.gear_score),
@@ -693,7 +706,7 @@ impl LootTables {
         context: LootContext<'_>,
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, None, &[], NO_LUCK, below)
+        self.walk(&table_cell(table), context, None, &[], NO_LUCK, below)
     }
 
     /// What loot table `table` drops in `context` for a player of luck `luck` (on the tables'
@@ -711,7 +724,7 @@ impl LootTables {
         luck: u32,
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, None, &[], luck, below)
+        self.walk(&table_cell(table), context, None, &[], luck, below)
     }
 
     /// What loot table `table` drops in `context` with the roll bonuses `bonuses` (a fishing
@@ -725,7 +738,7 @@ impl LootTables {
         bonuses: &[RollBonus<'_>],
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, None, bonuses, NO_LUCK, below)
+        self.walk(&table_cell(table), context, None, bonuses, NO_LUCK, below)
     }
 
     /// What the salvage of an item with the values `salvage` drops from loot table `table` in
@@ -737,12 +750,30 @@ impl LootTables {
         salvage: SalvageLevels,
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, Some(salvage), &[], NO_LUCK, below)
+        self.walk(
+            &table_cell(table),
+            context,
+            Some(salvage),
+            &[],
+            NO_LUCK,
+            below,
+        )
+    }
+
+    /// What the item cell `cell` drops once in `context`: a roll of its `[LTID]` table, a pick
+    /// of its `[LBID]` bucket, or else the item itself.
+    pub fn roll_cell(
+        &self,
+        cell: &str,
+        context: LootContext<'_>,
+        below: &mut impl FnMut(u32) -> u32,
+    ) -> LootRoll {
+        self.walk(cell, context, None, &[], NO_LUCK, below)
     }
 
     fn walk(
         &self,
-        table: &str,
+        cell: &str,
         context: LootContext<'_>,
         salvage: Option<SalvageLevels>,
         bonuses: &[RollBonus<'_>],
@@ -764,7 +795,7 @@ impl LootTables {
             drops: &mut drops,
             limit_visits: Vec::new(),
         };
-        walk.table(self, table);
+        walk.cell(self, cell, 1);
         let limit_visits = walk.limit_visits;
         LootRoll {
             items: drops.into_iter().collect(),
@@ -885,24 +916,25 @@ impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
                     entry.perks.clone()
                 },
             };
-            self.entry(tables, entry, count);
+            self.cell(tables, &entry.item, count);
             self.hint = outer;
         }
     }
 
-    /// `count` drops of `entry`: its item, the rolls of its table or the picks of its bucket.
-    fn entry(&mut self, tables: &LootTables, entry: &LootEntry, count: u32) {
-        if let Some(inner) = entry.item.strip_prefix(TABLE_PREFIX) {
+    /// `count` drops of the item cell `cell`: its item, the rolls of its table or the picks of
+    /// its bucket.
+    fn cell(&mut self, tables: &LootTables, cell: &str, count: u32) {
+        if let Some(inner) = cell.strip_prefix(TABLE_PREFIX) {
             for _ in 0..count {
                 if self.steps >= MAX_ROLL_STEPS {
                     break;
                 }
                 self.table(tables, inner);
             }
-        } else if let Some(bucket) = entry.item.strip_prefix(BUCKET_PREFIX) {
+        } else if let Some(bucket) = cell.strip_prefix(BUCKET_PREFIX) {
             self.bucket(tables, bucket, count);
         } else {
-            self.drop(&entry.item, count);
+            self.drop(cell, count);
         }
     }
 
@@ -1223,6 +1255,7 @@ mod tests {
         content: None,
         player: Some(0),
         poi: None,
+        pvp_rank: None,
         tags: &[],
         reached_limits: &[],
     };
@@ -1243,6 +1276,42 @@ mod tests {
             .iter()
             .map(|item| ((*item).to_owned(), DropGearScore::default()))
             .collect()
+    }
+
+    /// The retail shape of a PvP reward roll: a table that rolls on the PvP rank and a bucket
+    /// whose items hold the `equipped` tag.
+    #[test]
+    fn a_pvp_rank_table_rolls_the_rank_and_a_cell_rolls_its_bucket() {
+        const RANK: u32 = 20;
+        let tables = tables(
+            single("PvPRank", "[LBID]PvP_Weapons", "OR", Some("PvP_XP")),
+            vec![bucket_item("PvP_Weapons", "Sword", "equipped", false)],
+        );
+        let tags = [String::from("equipped")];
+        let ranked = LootContext {
+            pvp_rank: Some(RANK),
+            tags: &tags,
+            ..LEVELS
+        };
+        let mut first = |_: u32| 0;
+        let sword = [("Sword".to_owned(), 1)];
+        for cell in ["[LTID]PvPRank", "[LBID]PvP_Weapons"] {
+            assert_eq!(tables.roll_cell(cell, ranked, &mut first).items, sword);
+        }
+        assert_eq!(
+            tables.roll_cell("PorkT1", LEVELS, &mut first).items,
+            [("PorkT1".to_owned(), 1)]
+        );
+        let unranked = LootContext {
+            pvp_rank: None,
+            ..ranked
+        };
+        assert!(
+            tables
+                .roll("PvPRank", unranked, &mut first)
+                .items
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1562,6 +1631,7 @@ mod tests {
             content: Some(4),
             player: Some(9),
             poi: Some(0),
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };
@@ -1823,6 +1893,7 @@ mod tests {
                 content: Some(LEVEL),
                 player: Some(LEVEL),
                 poi: None,
+                pvp_rank: None,
                 tags,
                 reached_limits: &[],
             };

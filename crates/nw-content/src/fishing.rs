@@ -1445,6 +1445,7 @@ mod tests {
                             content: None,
                             player: Some(0),
                             poi: None,
+                            pvp_rank: None,
                             tags: &tags,
                             reached_limits: &[],
                         };
