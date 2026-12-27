@@ -398,6 +398,7 @@ impl SimWorld {
             health: None,
             walk: None,
             shot: None,
+            nw_tags: Vec::new(),
             unfilled: Vec::new(),
         };
         let ends_ms = now_ms.saturating_add(LIFE_MS);

@@ -57,6 +57,11 @@ impl SpellThing {
         self.number
     }
 
+    /// whether it is the thing `number` and broken
+    pub(super) fn is_broken(&self, number: u64) -> bool {
+        self.number == number && self.broke
+    }
+
     /// the lowest point of `own`, a body of it, and that body
     fn placed(&self, own: SliceBody) -> (Position, Capsule) {
         let feet = Position {
@@ -117,7 +122,7 @@ impl SimWorld {
     pub(super) fn thing_broke(&self, number: u64) -> bool {
         self.spell_things
             .iter()
-            .any(|thing| thing.number == number && thing.broke)
+            .any(|thing| thing.is_broken(number))
     }
 
     /// whether player `entity` breaks the things of `caster`: those of a creature and of its PvP foes
@@ -423,6 +428,7 @@ mod tests {
             "ownership_component": null,
             "position_component": null,
             "members": [],
+            "nw_tags": [TEST_MOB_TABLE],
             "health": {
                 "state": hex::encode(born.encode().expect("bytes")),
                 "breaks": breaks,
@@ -479,6 +485,22 @@ mod tests {
         world.tick_spell_areas(NOW + GONE_MS);
         assert!(!world.has_spell_entity(core));
         assert!(world.spell_things.is_empty());
+    }
+
+    /// a tree finds a core by its tag until the core breaks
+    #[test]
+    fn a_tagged_core_is_a_place_for_the_trees_until_it_breaks() {
+        let (mut world, player) = thing_world(core());
+        world.forget_gone_objects();
+        let [(core, ..)] = world.thing_places(player)[..] else {
+            panic!("one core");
+        };
+        let at = world.spell_things[0].at;
+        assert_eq!(world.mobs.tagged(TEST_MOB_TABLE), [(core, at)]);
+        world.spell_things[0].broke = true;
+        world.forget_gone_objects();
+        assert!(world.has_spell_entity(core));
+        assert!(world.mobs.tagged(TEST_MOB_TABLE).is_empty());
     }
 
     /// the boulder of the angry earth naga: a blast for its category breaks it, no swing does, and

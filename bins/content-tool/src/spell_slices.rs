@@ -48,7 +48,7 @@ use nw_world::prefab_slices::{ALC, ALIGN_TO_TERRAIN, GATHERABLE_CONTROLLER};
 use nw_world::slice_components::{SlicePart, replicated_components};
 use nw_world::stations::{DELAYED_EVENT, OWNERSHIP};
 
-use crate::ai_data::projectile_component;
+use crate::ai_data::{nw_tags, projectile_component};
 use crate::collision::PakIndex;
 use crate::creature_animations::{HIT_VOLUME_FILTER, slice_hit_volumes, slice_mannequin};
 use crate::creature_reactions::{ACTION_ELEMENT, DEFAULT_ELEMENT};
@@ -372,6 +372,7 @@ fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSlice
         walk,
         shot: projectile_component(root)
             .map(|(component, stuck_s, _)| SliceShot { component, stuck_s }),
+        nw_tags: nw_tags(root),
         unfilled: vitals.into_iter().collect(),
     })
 }

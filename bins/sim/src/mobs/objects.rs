@@ -107,11 +107,7 @@ impl Mobs {
                 None,
             )
         });
-        let tags: Vec<NameId> = object
-            .tags
-            .iter()
-            .filter_map(|tag| self.ai.data().name_id(tag))
-            .collect();
+        let tags = self.known_tags(&object.tags);
         if mind.is_none() && tags.is_empty() && object.owner.is_none() {
             return;
         }
@@ -125,6 +121,53 @@ impl Mobs {
                 mind,
             },
         );
+    }
+
+    /// the tags of `tags` that a tree names
+    fn known_tags(&self, tags: &[String]) -> Vec<NameId> {
+        tags.iter()
+            .filter_map(|tag| self.ai.data().name_id(tag))
+            .collect()
+    }
+
+    /// thing `entity` of a spell stands at `at`; the trees find it by its `tags`, and it does not
+    /// think here
+    pub fn add_tagged_thing(
+        &mut self,
+        entity: u64,
+        (at, yaw_rad): (Position, f32),
+        tags: &[String],
+    ) {
+        let tags = self.known_tags(tags);
+        if !tags.is_empty() {
+            self.objects.insert(
+                entity,
+                ObjectMind {
+                    at,
+                    yaw_rad,
+                    tags,
+                    owner: None,
+                    mind: None,
+                },
+            );
+        }
+    }
+
+    /// object `entity` went to `at`
+    pub fn move_object(&mut self, entity: u64, at: Position) {
+        if let Some(object) = self.objects.get_mut(&entity) {
+            object.at = at;
+        }
+    }
+
+    /// the objects that a tree finds by `tag`, and their places
+    #[cfg(test)]
+    pub fn tagged(&self, tag: &str) -> Vec<(u64, Position)> {
+        let tag = self.ai.data().name_id(tag);
+        self.near_objects()
+            .filter(|object| object.tags.iter().any(|own| Some(*own) == tag))
+            .map(|object| (object.entity, object.position))
+            .collect()
     }
 
     /// Forgets the objects that no longer stand.
@@ -429,6 +472,24 @@ mod tests {
             ..mark
         });
         assert_eq!(mobs.objects.len(), 1, "a thing that no tree reads");
+    }
+
+    /// the slice of a walking thing has a tree, and the thing thinks with it elsewhere
+    #[test]
+    fn a_tagged_thing_of_a_spell_is_a_place_that_does_not_think() {
+        const TAG: &str = "Spew";
+        let mut data = cannon_data();
+        data.intern(TAG);
+        let mut mobs = mobs_with(data, LookAssets::new(), 0.0);
+        mobs.add_tagged_thing(ENTITY, (PLACE, 0.0), &["no tree names it".to_owned()]);
+        assert!(mobs.objects.is_empty());
+        mobs.add_tagged_thing(ENTITY, (PLACE, 0.0), &[TAG.to_owned()]);
+        assert_eq!(mobs.tagged(TAG), [(ENTITY, PLACE)]);
+        assert!(mobs.objects[&ENTITY].mind.is_none());
+        mobs.move_object(ENTITY, TARGET);
+        assert_eq!(mobs.tagged(TAG), [(ENTITY, TARGET)]);
+        mobs.keep_objects(|_| false);
+        assert!(mobs.tagged(TAG).is_empty());
     }
 
     #[test]
