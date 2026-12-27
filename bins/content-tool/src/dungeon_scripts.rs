@@ -54,6 +54,7 @@ use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::territory_areas::LevelTerritoryAreas;
 
 use crate::ai_data::nw_tags;
+use crate::boss_marks::BossMark;
 use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
 use crate::dungeon_gates::listed_encounters;
@@ -1731,12 +1732,12 @@ fn has_component(root: &Element, class: [u8; ASSET_ID_LEN]) -> bool {
         .any(|component| component.class == class)
 }
 
-/// The turn of `place` from `from`'s yaw, degrees counter-clockwise (Observed: the holdout's
+/// The turn of the yaw `yaw_deg` from `from`'s yaw, degrees counter-clockwise (Observed: the holdout's
 /// one-way door faced its `sp03 - Entrance` location's way, `99a_msq_01b_learnsoulwardens`
 /// 245.635 s).
 #[allow(clippy::cast_possible_truncation, reason = "degrees")]
-fn turn_deg(place: &Transform, from: &Transform) -> f32 {
-    (place.yaw_degrees() - from.yaw_degrees()) as f32
+fn turn_deg(yaw_deg: f64, from: &Transform) -> f32 {
+    (yaw_deg - from.yaw_degrees()) as f32
 }
 
 /// World metres of a transform's translation.
@@ -1839,6 +1840,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     .iter()
                     .map(|location| placed.then(&script.placement_of(*location)))
                     .collect();
+                let mark = BossMark::of(&self.targets[target].name);
                 spawns.push(Spawn {
                     target,
                     delay_s: definition.delay_s,
@@ -1846,7 +1848,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     locations: places.iter().map(position_of).collect(),
                     turns_deg: places
                         .iter()
-                        .map(|place| turn_deg(place, &placed))
+                        .map(|place| {
+                            let yaw_deg =
+                                mark.map_or_else(|| place.yaw_degrees(), |mark| mark.yaw_deg);
+                            turn_deg(yaw_deg, &placed)
+                        })
                         .collect(),
                 });
             }
@@ -2152,10 +2158,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         slice: &AssetRef,
         percent: u32,
     ) -> Result<TargetSlice, DungeonScriptsBuildError> {
-        let slice = &AssetRef {
-            path: self.source.asset_path(slice)?,
-            guid: slice.guid,
-        };
+        let path = self.source.asset_path(slice)?;
+        let slice = &BossMark::of(&path).map_or(
+            AssetRef {
+                path,
+                guid: slice.guid,
+            },
+            BossMark::creature,
+        );
         let script = read_script(
             &mut *self.source,
             &slice.path,
@@ -4204,6 +4214,49 @@ mod tests {
     /// A creature slice whose creature vitals component names `vitals`.
     fn creature_with_row(vitals: &str) -> Element {
         slice(vec![entity(1, "Creature", vec![creature_vitals(vitals)])])
+    }
+
+    /// game data: the mark `bossspawner_pg_dahut` holds a name and a tag, no creature. retail put
+    /// the Heiress of level 80 on it in six fights
+    #[test]
+    fn a_start_mark_of_a_raid_boss_brings_its_creature() {
+        const MARK: &str =
+            "slices/characters/expeditions/isleofnight/bossspawner_pg_dahut.dynamicslice";
+        const HEIRESS: &str = "IoN_Lost_Heiress";
+        const LEVEL: u32 = 80;
+        let creature = BossMark::of(MARK).expect("a mark").creature();
+        let mut source = Slices(HashMap::from([
+            (
+                MARK.to_owned(),
+                slice(vec![entity(1, "BossSpawner_PG_Dahut", Vec::new())]),
+            ),
+            (creature.path.clone(), creature_with_row(HEIRESS)),
+        ]));
+        let levels = HashMap::from([(HEIRESS.to_lowercase(), LEVEL)]);
+        let creatures = CreatureRows::from([(creature.guid, HashSet::new())]);
+        let families = HashMap::new();
+        let mut report = DungeonScriptsReport::default();
+        let mut builder = EncounterBuilder::new(
+            &mut source,
+            MobSources {
+                levels: &levels,
+                families: &families,
+                creatures: &creatures,
+                variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
+            },
+            &mut report,
+        );
+        let mark = AssetRef {
+            path: MARK.to_owned(),
+            guid: [9; ASSET_ID_LEN],
+        };
+        let spawned = builder.target_slice(&mark, 0).expect("the mark");
+        assert_eq!(spawned.path, creature.path);
+        assert_eq!(
+            spawned.mob.map(|mob| (mob.vitals_id, mob.level)),
+            Some((HEIRESS.to_owned(), LEVEL))
+        );
     }
 
     /// A start object's gather is its selected variant's row when its variation table holds

@@ -11,6 +11,7 @@ mod ai_replay;
 pub mod ai_trace;
 pub mod alias_spawners;
 mod body_times;
+mod boss_marks;
 mod breach_difficulty;
 pub mod build;
 pub mod camp_slices;
