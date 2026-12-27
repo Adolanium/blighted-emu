@@ -25,6 +25,7 @@
 //! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]).
 
 mod mob_buff_areas;
+mod pulses;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -48,6 +49,7 @@ use nw_sim_core::{Position, mob_hit};
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
 use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
+use super::mob_shot::RowHit;
 use super::status_effects::SpellGiver;
 use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
@@ -705,11 +707,22 @@ impl SimWorld {
         mob: u64,
         spell: &MobSpell,
         table: Option<&str>,
-        (centre, starts_ms): (Position, u64),
+        place: (Position, u64),
     ) {
-        let Some(state) = self.mobs.get(mob) else {
-            return;
-        };
+        if let Some(area) = self.mob_spell_area(mob, spell, table, place) {
+            self.open_spell_area(area);
+        }
+    }
+
+    /// The area that [`SimWorld::cast_mob_spell`] opens; `None` for a mob that is not here.
+    fn mob_spell_area(
+        &self,
+        mob: u64,
+        spell: &MobSpell,
+        table: Option<&str>,
+        (centre, starts_ms): (Position, u64),
+    ) -> Option<SpellArea> {
+        let state = self.mobs.get(mob)?;
         let hit_amount = f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount);
         let yaw = self.mobs.facing(mob).unwrap_or_default();
         let table = self
@@ -717,14 +730,14 @@ impl SimWorld {
             .data
             .mob_spell_table(table, spell)
             .map(str::to_owned);
-        self.open_spell_area(SpellArea::of_mob(
+        Some(SpellArea::of_mob(
             mob,
             table,
             &spell.row,
             (centre, yaw),
             starts_ms,
             hit_amount,
-        ));
+        ))
     }
 
     /// Where the owner of `area` stands now: the body its shot stuck to ([`AreaHolder`]), else
@@ -1136,7 +1149,7 @@ impl SimWorld {
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
         };
         let mut spell_state = spell_state(spell, (start, area.yaw), area.source);
-        if area.buff.as_ref().is_some_and(BuffArea::stands_in_fight) {
+        if area.buff.as_ref().is_some_and(BuffArea::hangs_on_mob) {
             spell_state.attachment = Some(caster_ref(area.source));
         }
         let namespace = SPELL_ENTITY_NAMESPACE ^ self.me.generation;
@@ -1454,6 +1467,7 @@ impl SimWorld {
         let targets = area.spell.target_types.clone().unwrap_or_default();
         let effects = area.spell.status_effects.clone();
         if ENEMY_TARGETS.contains(&targets.as_str()) {
+            self.mob_area_on_structures(area, table, radius);
             let inside = self.players_within(area.centre, radius);
             for player in &inside {
                 let Some(number) = self
@@ -1510,6 +1524,23 @@ impl SimWorld {
             if area.spell.clear_on_exit {
                 self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
                 area.mobs_in.retain(|mob| inside.contains(mob));
+            }
+        }
+    }
+
+    /// the damage row of the mob area `area` on each fort structure within `radius_m` that it did
+    /// not hit yet, when its volume meets them. Retail: a bomber's blast took 21,907 of a siege
+    /// weapon's health 1.8 to 2.1 s after its clip began, in 32 of 43 such hits
+    fn mob_area_on_structures(&mut self, area: &mut SpellArea, table: Option<&str>, radius_m: f32) {
+        let row = area.spell.damage_row.clone().zip(table);
+        let Some((row, table)) = row.filter(|_| area.spell.structures) else {
+            return;
+        };
+        for held in self.fort_structures_within(area.centre, radius_m) {
+            if !area.hit.contains(&held.0) {
+                area.hit.push(held.0);
+                let place = (held, area.centre);
+                self.mob_row_on_structure(area.source, place, RowHit::of(table, &row));
             }
         }
     }
@@ -1615,6 +1646,8 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
+            structures: false,
         }
     }
 

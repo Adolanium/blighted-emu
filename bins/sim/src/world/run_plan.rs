@@ -125,6 +125,7 @@ fn boss_spawn_of(encounter: &Encounter, target: usize) -> Option<VitalsSpawn> {
         category_id: lowercase_crc32(&mob.category_id),
         level: mob.level,
         position: at,
+        yaw_rad: 0.0,
         is_encounter: true,
         territory_ids: Vec::new(),
         respawn: None,

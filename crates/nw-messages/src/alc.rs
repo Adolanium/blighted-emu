@@ -1844,12 +1844,14 @@ impl AlcState {
         }))
     }
 
-    /// The same body as the spawn card of a mob that has just spawned, at `at`: no state number,
+    /// The same body as the spawn card of a mob that has just spawned, at `at`, facing `facing`
+    /// (yaw, radians) when it is known (retail: 28,362 cards of fresh spawns carry the facing of
+    /// their spawner): no state number,
     /// no clock, no time anchor and no scope, at its `pos10` (retail: 119 of 119 cards of fresh
     /// mob spawns in newchar-retail-2026-09-18; the mob's first state, about 100 ms later,
     /// starts its spawn fragment). A child that the body does not send stays unsent. `None`
     /// when the body sends no `pos10`.
-    pub fn mob_spawn_card(&self, at: InputPosition) -> Option<Self> {
+    pub fn mob_spawn_card(&self, at: InputPosition, facing: Option<f32>) -> Option<Self> {
         let walked = walk(&mut Reader::new(&self.bytes)).ok()?;
         walked.pos10?;
         let mut values: Vec<(usize, Vec<u8>)> = position_children(at).into();
@@ -1858,6 +1860,7 @@ impl AlcState {
                 .iter()
                 .map(|(child, bytes)| (*child, bytes.to_vec())),
         );
+        values.extend(facing.map(|yaw| (ROTATION_CHILD, rotation_bytes(yaw))));
         Some(Self {
             bytes: self.with_children(walked, &values),
             pos10: Some(at),
@@ -4497,7 +4500,7 @@ mod tests {
             rest
         );
         let at = InputPosition::from_metres(467.617, 846.008, 89.42).expect("position");
-        let card = rest.mob_spawn_card(at).expect("a card");
+        let card = rest.mob_spawn_card(at, None).expect("a card");
         for index in 0..=QUANTIZATION_CHILD {
             let sent = child(&card, index);
             if index != ROTATION_CHILD
@@ -4511,12 +4514,27 @@ mod tests {
         assert_eq!(child(&card, STAMINA_SEGMENTS_CHILD), Some(vec![SEGMENTS]));
     }
 
+    /// Retail: the card of a fresh spawn carries the facing of its spawner.
+    #[test]
+    fn a_spawn_card_carries_the_facing_of_the_mob() {
+        const WEST_RAD: f32 = std::f32::consts::FRAC_PI_2;
+        let rest = AlcState::mob_at_rest(0);
+        let card = rest
+            .mob_spawn_card(InputPosition::ORIGIN, Some(WEST_RAD))
+            .expect("a card");
+        let yaw = child(&card, ROTATION_CHILD).and_then(|bytes| rotation_yaw(&bytes));
+        assert!(
+            yaw.is_some_and(|yaw| (yaw - WEST_RAD).abs() < 0.01),
+            "{yaw:?}"
+        );
+    }
+
     #[test]
     fn a_fresh_spawn_card_has_no_number_clock_or_scope() {
         let template = AlcState::read(&mut Reader::new(&hex(RETAIL_SAILOR))).expect("read");
         let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
         let at = InputPosition::from_metres(467.617, 846.008, 89.42).expect("position");
-        let card = template.mob_spawn_card(at).expect("a card");
+        let card = template.mob_spawn_card(at, None).expect("a card");
         assert_eq!(
             AlcState::read(&mut Reader::new(&card.bytes)).expect("read"),
             card
@@ -4554,7 +4572,7 @@ mod tests {
         assert!(!template.is_fresh_card(), "a state of a mob already alive");
         assert_eq!(
             AlcState::at_position(at)
-                .mob_spawn_card(at)
+                .mob_spawn_card(at, None)
                 .map(|card| card.pos10),
             Some(Some(at))
         );

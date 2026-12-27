@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use nw_formats::mannequin::{TAG_STATE_LEN, TagBits, TagDefinition};
+use nw_formats::mannequin::{ReactionRow, TAG_STATE_LEN, TagBits, TagDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{CREATURE_ANIMATIONS, ContentLayout, write_atomic};
@@ -142,7 +142,7 @@ impl HitVolume {
 }
 
 /// One row of the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatureRow {
     /// The creature slice asset GUID, hex.
     pub asset: String,
@@ -172,6 +172,11 @@ pub struct CreatureRow {
     /// Its full-body reactions; `None` without a `Reaction` action, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<CreatureReactions>,
+    /// The rows of the reaction table that its death action names, in file order: the clip it
+    /// falls in, by the side and the power of the killing hit. Empty for a death with one clip,
+    /// or in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub falls: Vec<ReactionRow>,
     /// When its grit is on in each option of each fragment (the options of
     /// [`Self::fragment_ticks`]): from and until, ms after the option starts (its `ActivateGrit`
     /// clip; Observed: 49 of 1,758 retail hits in such a clip started a reaction). A fragment
@@ -218,7 +223,7 @@ pub struct CreatureRow {
 
 /// The value of the option of `options` that an entry of last byte `tail` plays: option `tail`
 /// modulo the option count ([`CreatureAnimation::fragment_ticks`]).
-fn option_of<T: Copy>(options: &[Option<T>], tail: u8) -> Option<T> {
+pub fn option_of<T: Copy>(options: &[Option<T>], tail: u8) -> Option<T> {
     let option = usize::from(tail).checked_rem(options.len())?;
     options.get(option).copied().flatten()
 }
@@ -236,6 +241,7 @@ pub struct CreatureAnimation {
     fragment_ticks: BTreeMap<String, Vec<Option<u32>>>,
     reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
     reactions: Option<CreatureReactions>,
+    falls: Vec<ReactionRow>,
     grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
@@ -327,6 +333,24 @@ impl CreatureAnimation {
     /// Its full-body reactions ([`CreatureRow::reactions`]).
     pub const fn reactions(&self) -> Option<&CreatureReactions> {
         self.reactions.as_ref()
+    }
+
+    /// The rows of the reaction table of its death ([`CreatureRow::falls`]).
+    pub fn falls(&self) -> &[ReactionRow] {
+        &self.falls
+    }
+
+    /// The length of each option of fragment `name` ([`CreatureRow::fragment_ticks`]).
+    pub fn option_ticks(&self, name: &str) -> &[Option<u32>] {
+        self.fragment_ticks
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Its tag definition.
+    pub const fn tags(&self) -> &TagDefinition {
+        &self.tags
     }
 
     /// When its grit is on in fragment `name` ([`CreatureRow::grit_windows`], from and until, ms)
@@ -421,6 +445,7 @@ impl CreatureAnimations {
                         fragment_ticks: row.fragment_ticks,
                         reaction_paces: row.reaction_paces,
                         reactions: row.reactions,
+                        falls: row.falls,
                         grit_windows: row.grit_windows,
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
@@ -543,6 +568,7 @@ mod tests {
             ]),
             reaction_paces: BTreeMap::from([("r_R2_F".to_owned(), vec![Some(BOAR_R2_PACE)])]),
             reactions: None,
+            falls: Vec::new(),
             grit_windows: BTreeMap::from([(
                 "Attack_Gore".to_owned(),
                 vec![Some([0, 1_000]), None],

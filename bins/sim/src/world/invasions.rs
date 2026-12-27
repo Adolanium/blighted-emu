@@ -80,7 +80,7 @@ use bevy_ecs::entity::Entity;
 // The pre-raid status at the invite (a place on the roster) and at the end (module doc).
 use nw_bus::ConnectionRef;
 use nw_content::invasion_forts::{
-    InvasionFort, InvasionForts, ObjectiveKind, ObjectiveRule, WaveGroup,
+    Egg, GroupMob, InvasionFort, InvasionForts, ObjectiveKind, ObjectiveRule, WaveGroup,
 };
 use nw_content::war_forts::UNNAMED;
 use nw_db::{
@@ -104,6 +104,7 @@ use super::crafting::Station;
 use super::encounter_roots::recorded;
 use super::gates::merge_members;
 use super::instances::InstanceRun;
+use super::mob_shot::whole_ms;
 use super::town_projects::ProjectSlots;
 use super::war_fight::{WarFight, point_ownership, side_numbers};
 use super::wars::WarAnswer;
@@ -636,7 +637,20 @@ struct WaveMob {
     priorities: Vec<ObjectiveKind>,
     /// The points of its death.
     points: u32,
+    /// What its shots leave.
+    egg: Option<Egg>,
     goal: Option<Goal>,
+}
+
+/// An egg that hatches at `at_ms`, Unix ms.
+#[derive(Debug, Clone, PartialEq)]
+struct LaidEgg {
+    at_ms: u64,
+    place: Position,
+    /// Of the machine that shot it.
+    wave: usize,
+    lanes: u8,
+    choices: Vec<GroupMob>,
 }
 
 /// A wave group that came and whose mobs come at `at_ms`, Unix ms.
@@ -676,6 +690,7 @@ pub(crate) struct InvasionRun {
     /// The groups of the running wave whose mobs are still to come.
     coming: Vec<ComingGroup>,
     mobs: Vec<WaveMob>,
+    eggs: Vec<LaidEgg>,
     /// The contribution points of each character.
     points: HashMap<Uuid, u32>,
     ended: Option<Ended>,
@@ -700,6 +715,7 @@ impl InvasionRun {
             next_spawn: 0,
             coming: Vec::new(),
             mobs: Vec::new(),
+            eggs: Vec::new(),
             points: HashMap::new(),
             ended: None,
             next_tick_ms: 0,
@@ -910,6 +926,7 @@ impl SimWorld {
         }
         run.next_tick_ms = now_ms.saturating_add(INVASION_TICK_MS);
         self.spawn_due(run, now_ms);
+        self.hatch_eggs(run, now_ms);
         self.advance_wave(run, war.starts_ms, now_ms);
         self.send_wave_mobs(run);
         if self.claim_broken(run) {
@@ -1089,35 +1106,86 @@ impl SimWorld {
             .iter()
             .flat_map(|spawn| (0..spawn.count).map(move |_| spawn));
         for spawn in spawns {
-            let dice = &mut self.dice;
-            let pick = weighted(|total| dice.below(total), &spawn.choices, |mob| mob.percent);
-            let Some(mob) = pick else { continue };
-            let vitals = VitalsSpawn {
-                vitals_id: mob.vitals,
-                level: mob.level,
-                position: scattered(come.place, group.radius_m, &mut self.dice),
-                ..VitalsSpawn::default()
-            };
-            // With an AI of its own it never sleeps, however far the players are.
-            let ai = Some(SpawnAi::default());
-            match self.mobs.spawn_gm(vitals, ai, Some(mob.asset)) {
-                Some(entity) => {
-                    self.mobs.hold_gm(entity);
-                    run.mobs.push(WaveMob {
-                        entity,
-                        wave,
-                        lanes: come.lanes,
-                        priorities: mob.priorities.clone(),
-                        points: mob.points,
-                        goal: None,
-                    });
-                }
-                None => tracing::warn!(
-                    vitals = mob.vitals,
-                    level = mob.level,
-                    "invasion mob not spawned"
-                ),
+            let place = scattered(come.place, group.radius_m, &mut self.dice);
+            self.spawn_wave_mob(run, (wave, come.lanes), &spawn.choices, place);
+        }
+    }
+
+    /// One mob of `choices` comes at `position`, for wave `wave` on the lanes `lanes`.
+    fn spawn_wave_mob(
+        &mut self,
+        run: &mut InvasionRun,
+        (wave, lanes): (usize, u8),
+        choices: &[GroupMob],
+        position: [f32; 3],
+    ) {
+        let dice = &mut self.dice;
+        let pick = weighted(|total| dice.below(total), choices, |mob| mob.percent);
+        let Some(mob) = pick else { return };
+        let vitals = VitalsSpawn {
+            vitals_id: mob.vitals,
+            level: mob.level,
+            position,
+            ..VitalsSpawn::default()
+        };
+        // With an AI of its own it never sleeps, however far the players are.
+        let ai = Some(SpawnAi::default());
+        match self.mobs.spawn_gm(vitals, ai, Some(mob.asset)) {
+            Some(entity) => {
+                self.mobs.hold_gm(entity);
+                run.mobs.push(WaveMob {
+                    entity,
+                    wave,
+                    lanes,
+                    priorities: mob.priorities.clone(),
+                    points: mob.points,
+                    egg: mob.egg.clone(),
+                    goal: None,
+                });
             }
+            None => tracing::warn!(
+                vitals = mob.vitals,
+                level = mob.level,
+                "invasion mob not spawned"
+            ),
+        }
+    }
+
+    /// The shot of the machine `mob` landed at `place`: it leaves an egg there when the machine
+    /// is a cow launcher of the invasion. Observed: 133 mobs came out of 118 retail cows, about
+    /// as many bombers as grunts.
+    ///
+    /// Unknown: how the invasion counts a broken egg; ours cannot be broken.
+    pub(super) fn lay_egg(&mut self, mob: u64, place: Position) {
+        let now_ms = self.unix_ms();
+        let Some(run) = &mut self.invasion else {
+            return;
+        };
+        let Some(launcher) = run.mobs.iter().find(|wave_mob| wave_mob.entity == mob) else {
+            return;
+        };
+        let Some(egg) = &launcher.egg else {
+            return;
+        };
+        let laid = LaidEgg {
+            at_ms: now_ms.saturating_add(whole_ms(egg.after_s)),
+            place,
+            wave: launcher.wave,
+            lanes: launcher.lanes,
+            choices: egg.choices.clone(),
+        };
+        run.eggs.push(laid);
+    }
+
+    /// The mobs of the eggs whose time came.
+    fn hatch_eggs(&mut self, run: &mut InvasionRun, now_ms: u64) {
+        let (due, laid): (Vec<_>, Vec<_>) = std::mem::take(&mut run.eggs)
+            .into_iter()
+            .partition(|egg| now_ms >= egg.at_ms);
+        run.eggs = laid;
+        for egg in due {
+            let place = [egg.place.x, egg.place.y, egg.place.z];
+            self.spawn_wave_mob(run, (egg.wave, egg.lanes), &egg.choices, place);
         }
     }
 
@@ -1265,6 +1333,7 @@ impl SimWorld {
     }
 
     fn remove_invasion_mobs(&mut self, run: &mut InvasionRun) {
+        run.eggs.clear();
         let entities: Vec<u64> = run.mobs.drain(..).map(|mob| mob.entity).collect();
         self.remove_gm(&entities);
     }
@@ -1273,8 +1342,7 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_content::invasion_forts::{
-        ContributionReward, GroupMob, GroupSpawn, GuardBox, InvasionEncounter, InvasionWave,
-        TableFile,
+        ContributionReward, GroupSpawn, GuardBox, InvasionEncounter, InvasionWave, TableFile,
     };
     use nw_content::war_forts::rows::StructureRow;
     use nw_content::war_forts::{SIDE_DEFENDER, WarForts};
@@ -1697,6 +1765,51 @@ mod tests {
         assert_eq!(world.mobs.health(mob), None, "the cleanup takes the body");
     }
 
+    /// Retail: a cow's egg hatches 4 s after the cow landed, for the wave of its launcher.
+    #[test]
+    fn a_cow_that_landed_hatches_a_mob_of_its_launchers_wave() {
+        use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
+        const HATCH_S: f32 = 4.0;
+        let mob = GroupMob {
+            vitals: nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+            level: TEST_LEVEL,
+            percent: 100,
+            ..GroupMob::default()
+        };
+        let launcher = GroupMob {
+            egg: Some(Egg {
+                after_s: HATCH_S,
+                choices: vec![mob.clone()],
+            }),
+            ..mob.clone()
+        };
+        let mut world = invasion_world();
+        let mut run = InvasionRun::new(Uuid::nil(), fort());
+        for choice in [launcher, mob] {
+            world.spawn_wave_mob(&mut run, (2, LANE_A), &[choice], [0.0, 0.0, 50.0]);
+        }
+        let [cow, other] = [run.mobs[0].entity, run.mobs[1].entity];
+        world.invasion = Some(run);
+        let landed = Position {
+            x: 30.0,
+            y: 40.0,
+            z: 50.0,
+        };
+        let now_ms = world.unix_ms();
+        world.lay_egg(other, landed);
+        world.lay_egg(cow, landed);
+        let mut run = world.invasion.take().expect("a run");
+        let hatch_ms = now_ms + whole_ms(HATCH_S);
+        world.hatch_eggs(&mut run, hatch_ms - 1);
+        assert_eq!((run.mobs.len(), run.eggs.len()), (2, 1));
+        world.hatch_eggs(&mut run, hatch_ms);
+        assert_eq!((run.mobs.len(), run.eggs.len()), (3, 0));
+        let hatched = &run.mobs[2];
+        assert_eq!((hatched.wave, hatched.lanes), (2, LANE_A));
+        let (at, _) = world.mobs.places(hatched.entity).expect("a mob");
+        assert!(at.horizontal_distance(landed) < 1.0, "{at:?}");
+    }
+
     fn claim_body(world: &SimWorld) -> (u64, bool) {
         let fight = world.war_fight().expect("fight");
         let claim = fight
@@ -1739,5 +1852,92 @@ mod tests {
         let run = world.invasion.as_ref().expect("a run");
         assert!(run.ended.is_some_and(|ended| !ended.won));
         assert_eq!(run.manager, STATUS_FAILED);
+    }
+
+    /// client data: the volume of `invasion_bomber_self_destruct` has the filter
+    /// `InvasionDetectionVolume`, which meets `Structure`; its clip kills the bomber as it casts
+    #[test]
+    fn the_blast_of_a_dead_bomber_hurts_the_claim_once_through_its_armor() {
+        use nw_content::combat::MobSpell;
+        use nw_content::generated::SpellData;
+        use nw_content::player_abilities::SpellRow;
+        use nw_sim_core::{mob_hit, structure_armor_share};
+
+        use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, test_data_of, test_source};
+        use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
+        const CLAIM_ARMOR: f64 = 1_162.0;
+        const GEAR_SCORE: u32 = 500;
+        const NEAR: [f32; 3] = [13_658.0, 6_298.0, 50.0];
+        const FAR: [f32; 3] = [13_756.0, 6_298.0, 50.0];
+        const BLAST_MS: i64 = 5_000;
+        let lost_to = |structures: bool, place: [f32; 3]| {
+            let mut world = invasion_world();
+            let mut source = test_source();
+            for (_, level) in &mut source.levels {
+                level.gear_score = GEAR_SCORE;
+            }
+            world.combat.data = Arc::new(test_data_of(source));
+            start_war(&mut world);
+            world.tick_invasion();
+            let (claim, _) = claim_body(&world);
+            let mut run = world.invasion.take().expect("a run");
+            let bomber = GroupMob {
+                vitals: nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                level: TEST_LEVEL,
+                percent: 100,
+                ..GroupMob::default()
+            };
+            let before = run.mobs.len();
+            world.spawn_wave_mob(&mut run, (0, LANE_A), &[bomber], place);
+            let mob = run.mobs[before].entity;
+            world.invasion = Some(run);
+            let now_ms = world.last_now_ms;
+            let state = world.mobs.get_mut(mob).expect("a mob");
+            state.health.take(u32::MAX);
+            let whole = mob_hit(&state.attack, 0.0).amount;
+            world.mobs.died(mob, now_ms);
+            let row: SpellData = serde_json::from_value(serde_json::json!({
+                "spell_id": "Invasion_Bomber_SelfDestruct",
+                "radius": 5.0,
+                "duration": BLAST_MS,
+                "target_types": "Enemy",
+                "damage_table_row": TEST_MOB_ROW,
+            }))
+            .expect("a row");
+            let plain = SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None));
+            let spell = MobSpell {
+                row: SpellRow {
+                    structures,
+                    ..plain
+                },
+                flies: false,
+                table: None,
+                channel_s: None,
+            };
+            let at = Position {
+                x: place[0],
+                y: place[1],
+                z: place[2],
+            };
+            world.cast_mob_spell(mob, &spell, Some(TEST_MOB_TABLE), (at, now_ms));
+            for tick in 0..3 {
+                world.tick_spell_areas(now_ms + tick);
+            }
+            let left = world.structure_health(claim).expect("the claim");
+            let lost = f64::from(CLAIM_HEALTH) * (1.0 - left);
+            let kept = 1.0 - structure_armor_share(CLAIM_ARMOR, GEAR_SCORE);
+            (lost, f64::from(whole) * kept)
+        };
+        let (lost, wanted) = lost_to(true, NEAR);
+        assert!(
+            lost > 0.0 && (lost - wanted).abs() <= 1.0,
+            "{lost} for {wanted}"
+        );
+        assert_eq!(lost_to(true, FAR).0, 0.0, "out of its reach");
+        assert_eq!(
+            lost_to(false, NEAR).0,
+            0.0,
+            "a volume that meets no structure"
+        );
     }
 }

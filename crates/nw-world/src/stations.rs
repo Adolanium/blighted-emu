@@ -24,7 +24,7 @@ pub const OWNERSHIP: [u8; UUID_LEN] = uuid(0x2a33_3c23_a549_bc11_1a9a_ae90_5170_
 /// The crafting station component: `m_craftingStationReference.m_craftingStationEntry`.
 const CRAFTING_STATION: [u8; UUID_LEN] = uuid(0x5200_15fd_2674_49e1_b862_e737_1ae6_0043);
 /// The interact name component: `m_name`, the name the station's interaction answer carries.
-const INTERACT_NAME: [u8; UUID_LEN] = uuid(0x76e2_6125_7e1c_32f4_c1d0_b841_d643_12ad);
+pub const INTERACT_NAME: [u8; UUID_LEN] = uuid(0x76e2_6125_7e1c_32f4_c1d0_b841_d643_12ad);
 /// `Javelin::PlacementObstructionComponent`.
 pub(crate) const PLACEMENT_OBSTRUCTION: [u8; UUID_LEN] =
     uuid(0xfecc_8785_5d77_7138_0bdf_573d_e220_d90e);

@@ -23,6 +23,7 @@ use nw_content::player_slayer::PlayerSlayer;
 use nw_content::script_hits::PlayedSequence;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::CastKind;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Rigid, quat_from_euler_deg, rotate};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::steps::{DamageStep, HitShape, RangedStep, StepAction, StepEvent};
@@ -42,6 +43,8 @@ use super::{Player, Position, SimWorld};
 const KEPT_HITS: usize = 32;
 /// Half, from a size to its extent on each side.
 const HALF: f32 = 0.5;
+/// The root joint of a character, at its feet.
+const ROOT_JOINT: &str = "Xform";
 
 /// What the script of a player asked of the world in one input record.
 #[derive(Debug, Clone)]
@@ -466,17 +469,20 @@ impl SimWorld {
         let pitch_rad = player.view.map_or(0.0, |view| view.pitch);
         let mut swept = swept_in_body(&shapes, span);
         if !known {
-            tracing::debug!(
-                attacker = ?connection,
-                row,
-                joint = damage.joint,
-                shape = ?damage.shape,
-                layers = ?batch.layers,
-                "script hit without a shape path"
-            );
-            // The joint's own place is not known: the shape goes at the middle of the body.
-            let middle_m = PLAYER_CAPSULE.height_m * HALF;
-            let place = Rigid::translation([0.0, 0.0, middle_m]).then_local(
+            // The place of a joint other than the root is not known: its shape goes at the middle
+            // of the body.
+            let joint_m = known_joint_m(damage).unwrap_or_else(|| {
+                tracing::debug!(
+                    attacker = ?connection,
+                    row,
+                    joint = damage.joint,
+                    shape = ?damage.shape,
+                    layers = ?batch.layers,
+                    "script hit without a shape path"
+                );
+                PLAYER_CAPSULE.height_m * HALF
+            });
+            let place = Rigid::translation([0.0, 0.0, joint_m]).then_local(
                 &Rigid::translation(damage.offset_m)
                     .then_local(&Rigid::rotation(quat_from_euler_deg(damage.rotation_deg))),
             );
@@ -651,6 +657,12 @@ impl SimWorld {
     }
 }
 
+/// How high over the feet the joint of `damage` is, when no table has the hit: the player's own
+/// root joint. `None`: only an animation knows it.
+fn known_joint_m(damage: &DamageStep) -> Option<f32> {
+    (damage.attached == 0 && damage.joint == lowercase_crc32(ROOT_JOINT)).then_some(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,29 +670,12 @@ mod tests {
     const MARK: u32 = 4;
     const KEY: u32 = 9;
     const TARGET: u64 = 77;
+    const AHEAD_M: f32 = 2.0;
+    const HALF_LENGTH_M: f32 = 0.75;
 
-    /// A hit goes on from where it swept to and keeps its targets; a pulse frees them, and
-    /// another run is another hit.
-    #[test]
-    fn a_hit_goes_on_in_its_run() {
-        let mut made = ScriptHitsMade::default();
-        let (hit, span) = made.go_on((MARK, KEY), false, [100, 133]);
-        assert_eq!(span, [100, 133]);
-        hit.met.push(TARGET);
-        let (hit, span) = made.go_on((MARK, KEY), false, [150, 166]);
-        assert_eq!((span, hit.met.as_slice()), ([133, 166], &[TARGET][..]));
-        assert!(made.go_on((MARK, KEY), true, [166, 200]).0.met.is_empty());
-        assert!(made.go_on((MARK + 1, KEY), false, [0, 33]).0.met.is_empty());
-    }
-
-    /// The client turns the offset of a pitched hit, not only the shape (`FUN_1446050d0`): with
-    /// the look straight up, a shape ahead of the joint is over it, and its length points back.
-    #[test]
-    fn a_look_up_lifts_a_pitched_hit() {
-        const AHEAD_M: f32 = 2.0;
-        const HALF_LENGTH_M: f32 = 0.75;
-        const TOLERANCE_M: f32 = 1.0e-5;
-        let step = |camera_pitch| DamageStep {
+    /// A hit with a capsule ahead of the body.
+    fn step(camera_pitch: bool) -> DamageStep {
+        DamageStep {
             key: KEY,
             row: 0,
             hits_self: false,
@@ -700,7 +695,45 @@ mod tests {
             camera_pitch,
             takes_durability: true,
             allies_only: false,
+        }
+    }
+
+    /// The joint of the flail's ally hits (retail script: joint 2085387840) is the root, at the
+    /// feet. The joint of a weapon in the hand is not known here.
+    #[test]
+    fn the_root_joint_of_a_hit_is_at_the_feet() {
+        const FLAIL_ALLY_JOINT: u32 = 2_085_387_840;
+        let on = |attached, joint| {
+            known_joint_m(&DamageStep {
+                attached,
+                joint,
+                ..step(false)
+            })
         };
+        assert_eq!(on(0, FLAIL_ALLY_JOINT), Some(0.0));
+        assert_eq!(on(1, FLAIL_ALLY_JOINT), None);
+        assert_eq!(on(0, 0), None);
+    }
+
+    /// A hit goes on from where it swept to and keeps its targets; a pulse frees them, and
+    /// another run is another hit.
+    #[test]
+    fn a_hit_goes_on_in_its_run() {
+        let mut made = ScriptHitsMade::default();
+        let (hit, span) = made.go_on((MARK, KEY), false, [100, 133]);
+        assert_eq!(span, [100, 133]);
+        hit.met.push(TARGET);
+        let (hit, span) = made.go_on((MARK, KEY), false, [150, 166]);
+        assert_eq!((span, hit.met.as_slice()), ([133, 166], &[TARGET][..]));
+        assert!(made.go_on((MARK, KEY), true, [166, 200]).0.met.is_empty());
+        assert!(made.go_on((MARK + 1, KEY), false, [0, 33]).0.met.is_empty());
+    }
+
+    /// The client turns the offset of a pitched hit, not only the shape (`FUN_1446050d0`): with
+    /// the look straight up, a shape ahead of the joint is over it, and its length points back.
+    #[test]
+    fn a_look_up_lifts_a_pitched_hit() {
+        const TOLERANCE_M: f32 = 1.0e-5;
         let look_up = -std::f32::consts::FRAC_PI_2;
         assert!(pitch_change(&step(false), look_up).is_none());
         let level = cast_place(&step(true), 0.0);

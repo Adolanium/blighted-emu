@@ -46,7 +46,7 @@ use nw_messages::{
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
-    mob_hit, player_hit, weapon_damage_scale,
+    mob_hit, player_hit, structure_armor_share, weapon_damage_scale,
 };
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY};
@@ -88,6 +88,8 @@ pub(super) const PLAYER_KILL_EVENT: &str = "PlayerKill";
 /// margin over the farthest; a point farther away is a client that names a point it was not
 /// offered, and it comes back at the known point nearest its death.
 const RESPAWN_REACH_M: f32 = 2_000.0;
+/// The place a hit names for an attacker without one: a beam's, or one that is gone.
+const NO_PLACE: [f32; 3] = [0.0; 3];
 
 /// The slots whose items rate a player's armor (`ArmorItemDefinitions`, and the shield's
 /// armor columns of `WeaponItemDefinitions`): the shield in the off hand rates in the hand
@@ -126,6 +128,9 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
 
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
+/// the armor of a fort structure (`PhysicalArmorRatingOverride` and `ElementalArmorRatingOverride`
+/// of every `SiegeWeapon` row of `VitalsData`)
+const STRUCTURE_ARMOR: f64 = 1_162.0;
 /// A blocked hit that breaks the guard takes half its health (newchar-retail 422387: 17.025 of
 /// the same attack's 34.05 unblocked).
 const BROKEN_GUARD_DAMAGE_DIVISOR: u32 = 2;
@@ -606,6 +611,8 @@ pub(super) struct MobHitStyle {
     breakout: f32,
     /// It is forced ([`AttackRow::forced`]).
     forced: bool,
+    /// A beam's hit: it names no place of its attacker ([`super::mob_beams`]).
+    beam: bool,
 }
 
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
@@ -656,6 +663,7 @@ impl MobHitStyle {
         stagger: 0.0,
         breakout: 0.0,
         forced: false,
+        beam: false,
     };
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
@@ -745,14 +753,14 @@ pub(super) struct PendingMobSwing {
     hit: Option<MoveHit>,
 }
 
-/// A mob swing whose damage window is open and that did not reach its target yet: it is judged
-/// again each tick until the window closes ([`crate::mob_ai::Strike::open_until_ms`]).
+/// A mob swing whose damage window is open: it is judged again each tick until the window closes
+/// ([`crate::mob_ai::Strike::open_until_ms`]), for each player it did not hit yet.
 #[derive(Debug, Clone)]
 pub(super) struct OpenMobSwing {
     swing: MobAttackIntent,
     /// The hit of its move, when the mob has moves.
     hit: Option<MoveHit>,
-    /// The server time of its first miss: a reel of the mob after it ends the swing.
+    /// The server time of its first look: a reel of the mob after it ends the swing.
     since_ms: u64,
     /// The moment it was judged last: the next look casts its shape from there.
     judged: SwingMoment,
@@ -868,7 +876,7 @@ const TAUNT_EFFECT: &str = "TauntAI";
 pub(super) struct Pace {
     /// The attack interval applies (a second target of one swing is not a second attack).
     pub(super) paced: bool,
-    /// It is a ranged shot that met the target's head ([`super::projectile::meets_head`]).
+    /// It is a ranged shot that met the target's head ([`SimWorld::met_part`]).
     pub(super) headshot: bool,
     /// It comes from the player's own attack input (a swing, a shot and its splash), and the
     /// damage rate check counts it ([`SimWorld::checked_hit`]). The server's own area hits (an
@@ -1260,6 +1268,7 @@ impl SimWorld {
             block_stamina_raise: 0.0,
             row: Some(row_key),
             ranged: false,
+            beam: false,
             blockable: row.blockable,
             category: row.category,
             power_level: mods.power_level.unwrap_or(row.power_level),
@@ -1739,15 +1748,18 @@ impl SimWorld {
             #[allow(clippy::cast_possible_truncation, reason = "charge points up to 100")]
             player.abilities.charge.gain(points as f32);
         }
+        if matches!(
+            outcome,
+            AttackOutcome::Hit { .. } | AttackOutcome::Killed { .. }
+        ) && let Some(from) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        {
+            let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
+            self.mob_timelines.hurt(target, blow);
+        }
         if matches!(outcome, AttackOutcome::Hit { .. }) {
-            if let Some(from) = self
-                .world
-                .get::<Body>(entity)
-                .map(|body| body.motion.position())
-            {
-                let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
-                self.mob_timelines.hurt(target, blow);
-            }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
                 self.player_hit_effects(
@@ -2685,6 +2697,16 @@ impl SimWorld {
         nearest_volume(&placed_volumes(volumes, at, facing, scale), gap)
     }
 
+    /// The hit volume of body `number` nearest the point `at`; `None` for a player and for a mob
+    /// without hit volumes.
+    pub(super) fn volume_at(&self, number: u64, at: Position) -> Option<MetVolume> {
+        let (stands, _) = self.mobs.places(number)?;
+        let point = [at.x, at.y, at.z];
+        self.met_volume(number, stands, |volume| {
+            volume.gap_to_segment([point, point])
+        })
+    }
+
     /// Fires `shot` of `swing` from `position` along its aim ([`SimWorld::shot_aim`]) at
     /// `now_ms`. The shot of a flying spell ([`BasicAttack::spell`]) puts the spell's status
     /// effects on the mob it hurts and opens its secondary and tertiary spells where it ends
@@ -2877,7 +2899,7 @@ impl SimWorld {
     /// player the kill credits ([`SimWorld::kill_credit_takers`]; `TaskKillContribution`; the
     /// tutorial counts its kills in its encounter); a player of another sim gets it with the
     /// kill's [`nw_bus::KillCredit`] ([`SimWorld::remote_kill_credit`]).
-    fn quest_kill(&mut self, mob: u64, killer: u64, now_ms: u64) {
+    pub(super) fn quest_kill(&mut self, mob: u64, killer: u64, now_ms: u64) {
         let content = Arc::clone(&self.content);
         let Some((vitals_id, categories)) = self
             .mobs
@@ -2943,10 +2965,7 @@ impl SimWorld {
                 self.wear_weapon(attacker);
             }
             if matches!(outcome, AttackOutcome::Killed { .. }) {
-                self.drop_loot(target, attacker, now_ms);
-                self.quest_kill(target, attacker, now_ms);
-                self.note_kill(target, attacker);
-                self.reward_kill(target, attacker);
+                self.mob_killed(target, attacker, now_ms);
             }
             return Some(outcome);
         }
@@ -2956,8 +2975,12 @@ impl SimWorld {
             return None;
         }
         let connection = player.connection.clone();
-        let attacker_at = self.attacker_position(attacker);
         let style = style.unwrap_or(&MobHitStyle::PLAIN);
+        let attacker_at = if style.beam {
+            NO_PLACE
+        } else {
+            self.attacker_position(attacker)
+        };
         let (through, parts) = self.landed_parts(entity, target, attacker, style);
         // A hit of a few thousand points.
         let amount = (f64::from(amount) * through).round() as u32;
@@ -3122,7 +3145,7 @@ impl SimWorld {
     /// none of them (retail always names the creature's position in a hit on a player).
     pub(super) fn attacker_position(&mut self, attacker: u64) -> [f32; 3] {
         self.attacker_at(attacker)
-            .map_or([0.0; 3], |at| [at.x, at.y, at.z])
+            .map_or(NO_PLACE, |at| [at.x, at.y, at.z])
     }
 
     /// Where `attacker` (a mob, a player of this sim, a ghost or a start object that hits) is;
@@ -3631,11 +3654,12 @@ impl SimWorld {
                 .as_ref()
                 .and_then(|clip| clip.ammo.as_deref())
                 .map_or(PLAIN_DAMAGE_FACTOR, |ammo| data.ammo_damage(ammo));
-            let block_stamina = weapon
+            let block_stamina = match (strike.beam_block, weapon) {
                 // A few dozen stamina points.
-                .map_or(DEFAULT_BLOCK_STAMINA, |weapon| {
-                    row.block_stamina(weapon, stability) as f32
-                });
+                (Some(price), _) => row.block_price(f64::from(price), stability) as f32,
+                (None, Some(weapon)) => row.block_stamina(weapon, stability) as f32,
+                (None, None) => DEFAULT_BLOCK_STAMINA,
+            };
             return MobHitStyle {
                 tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
                 affixes: self.mob_affixes(intent.mob, row),
@@ -3654,6 +3678,7 @@ impl SimWorld {
                 // A count of a few hits.
                 breakout: row.stun_breakout as f32,
                 forced: row.forced,
+                beam: strike.beam_block.is_some(),
             };
         }
         let mob = intent.mob;
@@ -3693,6 +3718,7 @@ impl SimWorld {
             // A count of a few hits.
             breakout: row.stun_breakout as f32,
             forced: row.forced,
+            beam: false,
         }
     }
 
@@ -4030,8 +4056,8 @@ impl SimWorld {
     }
 
     /// Applies the mobs' hits on the players of this sim; a hit on a player ghost goes to its
-    /// sim. A swing of a damage window that does not reach its target is judged again each tick
-    /// while its window is open: the body still moves in by its `Homing` clips then. Judged
+    /// sim. A swing of a damage window is judged again each tick while its window is open, for the
+    /// players it did not hit yet: the body still moves in by its `Homing` clips then. Judged
     /// once at the window's start, the beach first mate's `Attack_Close_2H_Axe_05` (window
     /// 0.650 to 1.067 s, homing move 0.600 to 0.833 s) missed a player 2.6 m away who stood
     /// still (live 2026-11-26 00:22). Retail: 5 hits of that attack landed 687 to 779 ms after
@@ -4044,7 +4070,7 @@ impl SimWorld {
         let mobs = &self.mobs;
         self.swing_hits
             .retain(|mob, _| mobs.health(*mob).is_some_and(|health| health > 0));
-        // A mob that died or reeled since its first miss does not hit any more.
+        // A mob that died or reeled since its first look does not hit any more.
         let waiting: Vec<_> = std::mem::take(&mut self.open_swings)
             .into_iter()
             .filter(|open| {
@@ -4057,7 +4083,8 @@ impl SimWorld {
             })
             .map(|open| (open.swing, open.hit, Some((open.since_ms, open.judged))))
             .collect();
-        intents
+        let mut on_others = Vec::new();
+        let mut on_targets: Vec<AttackOutcome> = intents
             .into_iter()
             .map(|(intent, move_hit)| (intent, move_hit, None))
             .chain(waiting)
@@ -4106,28 +4133,29 @@ impl SimWorld {
                 };
                 let moments = (waits.map(|(_, judged)| judged), now);
                 self.mob_swing_on_pylons(&intent, &style, moments, now_ms);
-                if let Some(entity) = defender {
-                    // A swing at a player who moved away misses: retail sends no hit message.
-                    let body = self.world.get::<Body>(entity)?.motion.position();
-                    if !self.mob_swing_reaches(&intent, moments, body) {
-                        let open = intent.strike.as_ref().is_some_and(|strike| {
-                            strike
-                                .open_until_ms
-                                .is_some_and(|until_ms| now_ms < until_ms)
-                                && strike
-                                    .hit
-                                    .as_ref()
-                                    .is_some_and(|hit| self.mobs.plays_swing(intent.mob, hit.swing))
-                        });
-                        if open {
-                            self.open_swings.push(OpenMobSwing {
-                                since_ms: waits.map_or(self.server_ms, |(since_ms, _)| since_ms),
-                                judged: now,
-                                swing: intent,
-                                hit: move_hit,
-                            });
-                            return None;
-                        }
+                on_others.extend(self.mob_swing_on_others(&intent, move_hit, moments, now_ms));
+                // A swing at a player who moved away misses: retail sends no hit message.
+                let body = self.player_place(intent.target)?;
+                let reaches = self.mob_swing_reaches(&intent, moments, body);
+                let open = intent.strike.as_ref().is_some_and(|strike| {
+                    strike
+                        .open_until_ms
+                        .is_some_and(|until_ms| now_ms < until_ms)
+                        && strike
+                            .hit
+                            .as_ref()
+                            .is_some_and(|hit| self.mobs.plays_swing(intent.mob, hit.swing))
+                });
+                if open {
+                    self.open_swings.push(OpenMobSwing {
+                        since_ms: waits.map_or(self.server_ms, |(since_ms, _)| since_ms),
+                        judged: now,
+                        swing: intent.clone(),
+                        hit: move_hit,
+                    });
+                }
+                if !reaches {
+                    if !open {
                         tracing::debug!(
                             mob = intent.mob,
                             attack = intent.strike.as_ref().map(|strike| strike.row.as_str()),
@@ -4136,8 +4164,8 @@ impl SimWorld {
                             dz = body.z - at.z,
                             "mob attack not started"
                         );
-                        return None;
                     }
+                    return None;
                 }
                 // The other windows of a key that hit already are the same hit.
                 if !self.first_swing_hit(&intent, intent.target) {
@@ -4145,7 +4173,59 @@ impl SimWorld {
                 }
                 self.land_mob_hit(intent.target, intent.mob, amount, style, now_ms)
             })
-            .collect()
+            .collect();
+        on_targets.append(&mut on_others);
+        on_targets
+    }
+
+    /// Where player `number` is: one of this sim, or a ghost.
+    pub(super) fn player_place(&mut self, number: u64) -> Option<Position> {
+        match self.player_by_number(number) {
+            Some(entity) => Some(self.world.get::<Body>(entity)?.motion.position()),
+            None => self.ghost(number).map(|(_, ghost)| ghost.position),
+        }
+    }
+
+    /// The hits of the swing `intent` on the players beside its target: the shape of its clip
+    /// hits each one it touches between `moments`, once. Observed (retail, 833 ledgers): 880 of
+    /// the 11,322 swing hits on the recorded player came from a mob that looked at another player
+    /// since before the swing; of 776 players within 1 m of the hit one, 186 lost health within
+    /// 50 ms of the hit, 20 to 33 a second or two away from it.
+    fn mob_swing_on_others(
+        &mut self,
+        intent: &MobAttackIntent,
+        move_hit: Option<MoveHit>,
+        moments: (Option<SwingMoment>, SwingMoment),
+        now_ms: u64,
+    ) -> Vec<AttackOutcome> {
+        let swings_shape = intent
+            .strike
+            .as_ref()
+            .is_some_and(|strike| strike.shape.is_some());
+        if !swings_shape {
+            return Vec::new();
+        }
+        let owner = self.mobs.owner(intent.mob);
+        let mut hits = Vec::new();
+        for seen in self.players_seen() {
+            if seen.entity == intent.target
+                || owner.is_some_and(|owner| owner != seen.entity)
+                || !self.mob_swing_reaches(intent, moments, seen.position)
+                || !self.first_swing_hit(intent, seen.entity)
+            {
+                continue;
+            }
+            let hit = MobAttackIntent {
+                target: seen.entity,
+                target_at: seen.position,
+                ..intent.clone()
+            };
+            let defender = self.player_by_number(seen.entity);
+            if let Some((amount, style, _)) = self.mob_intent_hit(&hit, move_hit, defender) {
+                hits.extend(self.land_mob_hit(seen.entity, intent.mob, amount, style, now_ms));
+            }
+        }
+        hits
     }
 
     /// The amount and style of the hit of `intent` on its target `defender` (`None`: a player
@@ -4174,7 +4254,11 @@ impl SimWorld {
         style: &MobHitStyle,
         armor: &ArmorShares,
     ) -> Option<(u32, Position)> {
-        let (attack, at) = self.hit_source(intent.mob)?;
+        let (mut attack, at) = self.hit_source(intent.mob)?;
+        let own_damage = intent.strike.as_ref().and_then(|strike| strike.base_damage);
+        if let Some(base_damage) = own_damage {
+            attack.base_damage = f64::from(base_damage);
+        }
         let scaled: f64 = style
             .parts()
             .iter()
@@ -4267,16 +4351,22 @@ impl SimWorld {
     }
 
     /// The hit of `intent` on the fort structure `held` it targets (an invasion mob's objective,
-    /// [`super::invasions`]): its row's hit with no armor, as a player's weapon hit on it. It
-    /// lands as a hit on a defended object does ([`Self::mob_hit_on_object`]).
-    fn mob_hit_on_structure(
+    /// [`super::invasions`]): its row's hit after the structure's armor
+    /// ([`structure_armor_share`]). It lands as a hit on a defended object does
+    /// ([`Self::mob_hit_on_object`]).
+    pub(super) fn mob_hit_on_structure(
         &mut self,
         intent: &MobAttackIntent,
         move_hit: Option<MoveHit>,
         held: HeldHit,
     ) {
         let style = self.mob_hit_style(intent, move_hit, None);
-        let Some((amount, _)) = self.mob_hit_through(intent, &style, &ArmorShares::NONE) else {
+        let share = structure_armor_share(STRUCTURE_ARMOR, self.attacker_gear_score(intent.mob));
+        let armor = ArmorShares {
+            physical: share,
+            elemental: share,
+        };
+        let Some((amount, _)) = self.mob_hit_through(intent, &style, &armor) else {
             return;
         };
         self.hurt_held(held, amount, intent.mob);
@@ -5908,6 +5998,8 @@ pub(super) mod tests {
                 siphon: false,
                 blasts: Vec::new(),
                 ahead_box: None,
+                pulse: None,
+                structures: false,
             },
             flies: false,
             table: None,
@@ -7159,6 +7251,8 @@ pub(super) mod tests {
             ranged: None,
             open_until_ms: None,
             hit: None,
+            base_damage: None,
+            beam_block: None,
         }
     }
 
@@ -7177,13 +7271,11 @@ pub(super) mod tests {
             mob_move: None,
             strike: Some(test_strike()),
         };
+        world.mob_hits(vec![(swing(2, MOB_X + 10.0), None)], NOW);
         assert!(
-            world
-                .mob_hits(vec![(swing(2, MOB_X + 10.0), None)], NOW)
-                .is_empty(),
+            messages_to(&world.take_messages(), 2).is_empty(),
             "10 m away"
         );
-        assert!(messages_to(&world.take_messages(), 2).is_empty());
         assert_eq!(
             world
                 .mob_hits(vec![(swing(1, MOB_X + 2.0), None)], NOW)
@@ -7191,6 +7283,81 @@ pub(super) mod tests {
             1,
             "2 m away"
         );
+    }
+
+    /// retail: 248 of 250 fiends died of the hit of their own self destruct
+    #[test]
+    fn a_mob_dies_of_its_own_hit_and_the_player_takes_none() {
+        const MAX_HITS: usize = 10_000;
+        let mut world = fight();
+        let (player, full) = (health_of(&mut world, 1), mob_health(&mut world));
+        let strike = test_strike();
+        let mut own_hit = || {
+            let row = (strike.table.as_str(), strike.row.as_str());
+            let outcome = world.mob_self_hit(mob(), row, NOW);
+            (outcome, mob_health(&mut world), health_of(&mut world, 1))
+        };
+        let (outcome, left, _) = own_hit();
+        assert!(matches!(outcome, Some(AttackOutcome::Hit { target, .. }) if target == mob()));
+        assert!(left.current() < full.current());
+        let killed = (0..MAX_HITS).map(|_| own_hit()).find(|(outcome, ..)| {
+            matches!(outcome, Some(AttackOutcome::Killed { target }) if *target == mob())
+        });
+        let (_, left, unhurt) = killed.expect("it dies");
+        assert!(left.is_dead());
+        assert_eq!(unhurt, player);
+    }
+
+    /// Retail: 880 of 11,322 swing hits came from a mob that looked at another player.
+    #[test]
+    fn a_swing_hits_each_player_it_touches_one_time() {
+        let mut world = fight();
+        join(&mut world, 2, MOB_X + 1.0);
+        join(&mut world, 3, MOB_X + 10.0);
+        let swing_of = |mob| MobAttackIntent {
+            mob,
+            target: 1,
+            target_at: Position {
+                x: MOB_X + 2.0,
+                y: 10.0,
+                z: 50.0,
+            },
+            mob_move: None,
+            strike: Some(crate::mob_ai::Strike {
+                hit: Some(crate::mob_ai::SwingHit {
+                    swing: 1,
+                    key: "atk1".to_owned(),
+                }),
+                ..test_strike()
+            }),
+        };
+        let health = |world: &mut SimWorld, number| {
+            let entity = world.player_by_number(number).expect("in the world");
+            world
+                .world
+                .get::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .current()
+        };
+        let full = [1, 2, 3].map(|number| health(&mut world, number));
+        let hits = world.mob_hits(vec![(swing_of(mob()), None)], NOW);
+        assert_eq!(hits.len(), 2, "the two beside it");
+        let after = [1, 2, 3].map(|number| health(&mut world, number));
+        assert!(after[0] < full[0] && after[1] < full[1], "{after:?}");
+        assert_eq!(after[2], full[2], "10 m away");
+        assert!(
+            world
+                .mob_hits(vec![(swing_of(mob()), None)], NOW)
+                .is_empty(),
+            "one time in a swing"
+        );
+        // a personal mob is there for its owner alone
+        let own = world
+            .mobs
+            .spawn_personal(test_spawn(MOB_X), 1, false, None, None, NOW)
+            .expect("rows");
+        assert_eq!(world.mob_hits(vec![(swing_of(own), None)], NOW).len(), 1);
     }
 
     /// The damage windows of one swing with one `DamageKey` are one hit: the two `atk1` capsules
@@ -7369,7 +7536,10 @@ pub(super) mod tests {
         assert!(world.mob_hits(intents, now).is_empty(), "10 m away");
         put(&mut world, MOB_X + 1.0);
         assert_eq!(world.mob_hits(Vec::new(), now + TICK_MS).len(), 1);
-        assert!(world.open_swings.is_empty(), "it hits once");
+        assert!(
+            world.mob_hits(Vec::new(), now + 2 * TICK_MS).is_empty(),
+            "it hits once"
+        );
         // The action is over: the swing does not wait.
         let (mut over, now, swing) = attacking();
         put(&mut over, FAR_X);
@@ -7541,6 +7711,7 @@ pub(super) mod tests {
             source.attacks.push(nw_content::combat::AttackRow {
                 damage_id: row.to_owned(),
                 coefficient,
+                added_damage: 0.0,
                 can_crit: false,
                 threat: 0,
                 threat_multiplier: 1.0,
@@ -8701,6 +8872,16 @@ pub(super) mod tests {
                 other => panic!("a hit: {other:?}"),
             })
             .collect()
+    }
+
+    /// two shots of one player that land in the same moment both hit
+    #[test]
+    fn shots_that_land_together_all_hit() {
+        let mut world = fight();
+        for shot in 1..=2 {
+            let dealt = shot_deals(&mut world, arrow(), mob());
+            assert_eq!(dealt.len(), 1, "shot {shot}");
+        }
     }
 
     /// a test arrow

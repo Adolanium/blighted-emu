@@ -178,6 +178,16 @@ pub const DAMAGE_ROW_NAME: u32 = 0xa8dc_00cf;
 /// takes each target inside it once while its entity is active (Inferred from the Gravity Well
 /// slice: `VortexRoot` hits in a detection capsule that the slice turns off at 1.0 s).
 pub const EXPLOSION_CAST: &str = "ExplosionCast";
+/// `{600BD47C-B128-4473-9F63-EB2E30F72C5C}`: a damage volume with a beat (class name Unknown):
+/// it hits what stands in its entity's shape each `m_damageRate`, with the damage row of its
+/// `m_damageData`. Observed: `undead_gravedigger_siphon`, 0.35 s,
+/// `UndeadGravediggerDamageTable` / `Undead_GraveDigger_Siphon`.
+pub const PULSE_VOLUME_TYPE: [u8; UUID_SIZE] = [
+    0x60, 0x0b, 0xd4, 0x7c, 0xb1, 0x28, 0x44, 0x73, 0x9f, 0x63, 0xeb, 0x2e, 0x30, 0xf7, 0x2c, 0x5c,
+];
+/// The fields of [`PULSE_VOLUME_TYPE`]: its damage on others, and the beat in it (Observed names).
+const PULSE_DAMAGE: &str = "m_damageData";
+const PULSE_RATE: &str = "m_damageRate";
 /// How deep the fields of a [`DAMAGE_VOLUME_TYPE`] component lie under it.
 const DAMAGE_VOLUME_DEPTH: usize = 4;
 /// `{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}` `TriggerAreaComponent` (the client's type id
@@ -912,6 +922,13 @@ impl Transform {
         self.basis[1][0].atan2(self.basis[0][0]).to_degrees()
     }
 
+    /// The way a mob or a player placed by it faces, radians: 0 looks along the y axis (north)
+    /// and a positive one turns west, as the yaw of a body does.
+    #[allow(clippy::cast_possible_truncation, reason = "an angle")]
+    pub fn facing_rad(&self) -> f32 {
+        (-self.basis[0][1]).atan2(self.basis[1][1]) as f32
+    }
+
     /// The length of each axis: its scale.
     pub fn scale(&self) -> [f64; 3] {
         std::array::from_fn(|column| {
@@ -1142,6 +1159,8 @@ pub struct ScriptEntity {
     pub stays_inactive: bool,
     /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
     pub explosions: Vec<Explosion>,
+    /// Its [`PULSE_VOLUME_TYPE`] component, when that one names a damage row.
+    pub pulse: Option<DamagePulse>,
     /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
     /// empty id.
     pub territory: Option<u16>,
@@ -1178,6 +1197,17 @@ pub struct Explosion {
     /// The radius of its own query shape (`m_shape` `m_radius`), metres; `None`: it hits in its
     /// entity's detection volume (Gravity Well's `VortexRoot`, a capsule of radius 0.5).
     pub radius_m: Option<f32>,
+    /// Its damage table ([`DAMAGE_TABLE_NAME`]).
+    pub table: String,
+    /// Its damage row ([`DAMAGE_ROW_NAME`]).
+    pub row: String,
+}
+
+/// A damage volume with a beat ([`PULSE_VOLUME_TYPE`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DamagePulse {
+    /// The time between two hits on one target (`m_damageRate`), seconds.
+    pub rate_s: f32,
     /// Its damage table ([`DAMAGE_TABLE_NAME`]).
     pub table: String,
     /// Its damage row ([`DAMAGE_ROW_NAME`]).
@@ -1230,6 +1260,22 @@ impl ScriptEntity {
         self.stays_inactive
             || (spawner.on_trigger && !spawner.on_initialize && !spawns_when_enabled)
     }
+
+    /// The events of its timers that start as it does (`m_startDelayOnInit`): (delay in seconds,
+    /// target, event).
+    fn started_timers(&self) -> impl Iterator<Item = (f32, u64, TriggerEvent)> + '_ {
+        self.replicated
+            .iter()
+            .filter_map(|component| match &component.kind {
+                ReplicatedKind::DelayedEvent {
+                    delay_s,
+                    event: Some((target, event)),
+                    starts_on_init: true,
+                    ..
+                } => Some((*delay_s, *target, *event)),
+                _ => None,
+            })
+    }
 }
 
 /// The entities of one script slice, in stream order.
@@ -1276,33 +1322,92 @@ impl SliceScript {
         self.entities.iter().find(|entity| entity.id == id)
     }
 
+    /// Whether entity `id` is `ancestor` or lies under it (its `m_parentId` chain).
+    pub fn is_under(&self, id: u64, ancestor: u64) -> bool {
+        let mut at = Some(id);
+        for _ in 0..=self.entities.len() {
+            match at {
+                Some(current) if current == ancestor => return true,
+                Some(current) => at = self.entity(current).and_then(|entity| entity.parent),
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The events its delayed event components send on their own after the slice starts
-    /// (`m_startDelayOnInit`): (delay in seconds, entity, event), in stream order.
+    /// (`m_startDelayOnInit`): (delay in seconds, entity, event), in stream order. The timers of an
+    /// entity that is off at the load ([`ScriptEntity::inactive_at_load`]) start when one of these
+    /// events turns it or an entity above it on.
+    ///
+    /// Observed (`io_switch_yonascave_core`): its `BossWipe` entity, off at the load, holds a
+    /// timer of 0.1 s that would take the whole slice away, and the core of retail (recordings
+    /// 440, 754, 944, 1028) stands and shoots for the whole fight.
     pub fn timed_events(&self) -> impl Iterator<Item = (f32, u64, TriggerEvent)> + '_ {
-        self.entities
+        let mut waiting: Vec<(f32, &ScriptEntity)> = self
+            .entities
             .iter()
-            .flat_map(|entity| &entity.replicated)
-            .filter_map(|component| match &component.kind {
-                ReplicatedKind::DelayedEvent {
-                    delay_s,
-                    event: Some((entity, event)),
-                    starts_on_init: true,
-                    ..
-                } => Some((*delay_s, *entity, *event)),
-                _ => None,
-            })
+            .filter(|entity| !entity.inactive_at_load && entity.started_timers().next().is_some())
+            .map(|entity| (0.0, entity))
+            .collect();
+        let mut started: HashSet<u64> = waiting.iter().map(|(_, entity)| entity.id).collect();
+        let mut events = Vec::new();
+        // the earliest first, so an entity that two events turn on starts at the first
+        while let Some(next) = (0..waiting.len()).min_by(|a, b| {
+            let on_at = |index: &usize| waiting[*index].0;
+            on_at(a).total_cmp(&on_at(b))
+        }) {
+            let (on_s, entity) = waiting.remove(next);
+            if entity.inactive_at_load && !started.insert(entity.id) {
+                continue;
+            }
+            for (delay_s, target, event) in entity.started_timers() {
+                let at_s = on_s + delay_s;
+                events.push((at_s, target, event));
+                if event == TriggerEvent::Activate {
+                    waiting.extend(
+                        self.entities
+                            .iter()
+                            .filter(|entity| {
+                                entity.inactive_at_load
+                                    && entity.started_timers().next().is_some()
+                                    && self.is_under(entity.id, target)
+                            })
+                            .map(|entity| (at_s, entity)),
+                    );
+                }
+            }
+        }
+        events.into_iter()
     }
 
     /// The events that the slice's projectile sets off where it hits, by their delay from then
     /// (seconds): its collision event, and what each entity that this triggers sends on, at once
     /// or by a delayed event (`m_startDelayOnTrigger`). An entity sends on its first trigger only.
     pub fn collision_events(&self) -> Vec<(f32, u64, TriggerEvent)> {
-        let mut events: Vec<(f32, u64, TriggerEvent)> = self
+        let events = self
             .entities
             .iter()
             .filter_map(|entity| entity.collision)
             .map(|(entity, event)| (0.0, entity, event))
             .collect();
+        self.sent_on(events)
+    }
+
+    /// How long the slice stands by [`Self::own_events`]; `None` for one that stays.
+    pub fn removal_s(&self) -> Option<f32> {
+        self.removed_by(self.own_events().into_iter())
+    }
+
+    /// The events that the slice sends on its own ([`Self::timed_events`]), with what each
+    /// entity that these trigger sends on, as those of a collision do
+    /// ([`Self::collision_events`]).
+    pub fn own_events(&self) -> Vec<(f32, u64, TriggerEvent)> {
+        self.sent_on(self.timed_events().collect())
+    }
+
+    /// `events` and what each entity that they trigger sends on.
+    fn sent_on(&self, mut events: Vec<(f32, u64, TriggerEvent)>) -> Vec<(f32, u64, TriggerEvent)> {
         let mut triggered = Vec::new();
         let mut next = 0;
         while let Some(&(at_s, id, event)) = events.get(next) {
@@ -1336,7 +1441,12 @@ impl SliceScript {
     /// How long the slice stands: the first of its own events that triggers a [`DESTROY_GDE_TYPE`]
     /// entity; `None` for one that stays.
     pub fn lifetime_s(&self) -> Option<f32> {
-        self.timed_events()
+        self.removed_by(self.timed_events())
+    }
+
+    /// The first of `events` that triggers a [`DESTROY_GDE_TYPE`] entity.
+    fn removed_by(&self, events: impl Iterator<Item = (f32, u64, TriggerEvent)>) -> Option<f32> {
+        events
             .filter(|(_, id, event)| {
                 *event == TriggerEvent::Trigger
                     && self.entity(*id).is_some_and(|entity| entity.destroys_slice)
@@ -2482,6 +2592,27 @@ fn uuid(element: &Element) -> Option<[u8; UUID_SIZE]> {
     <[u8; UUID_SIZE]>::try_from(element.value.as_slice()).ok()
 }
 
+/// The hits of `component`, a [`PULSE_VOLUME_TYPE`] component; `None` when they name no damage
+/// row or have no beat.
+fn damage_pulse(component: &Element) -> Result<Option<DamagePulse>, LevelScriptError> {
+    let Some(damage) = find(
+        component,
+        lowercase_crc32(PULSE_DAMAGE),
+        DAMAGE_VOLUME_DEPTH,
+    ) else {
+        return Ok(None);
+    };
+    let row = text(damage, DAMAGE_ROW_NAME, FIELD_DEPTH)?;
+    let rate_s = find(damage, lowercase_crc32(PULSE_RATE), FIELD_DEPTH)
+        .map(Element::as_f32)
+        .transpose()?
+        .filter(|rate_s| *rate_s > 0.0);
+    let table = text(damage, DAMAGE_TABLE_NAME, FIELD_DEPTH)?;
+    Ok(rate_s
+        .filter(|_| !row.is_empty())
+        .map(|rate_s| DamagePulse { rate_s, table, row }))
+}
+
 /// The layer bindings of timeline component `component` ([`ScriptEntity::timeline_layers`]):
 /// each `LayerEntityAssignments` entry's `layerId` and entity.
 fn timeline_layers(
@@ -2744,6 +2875,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
                 });
             }
+            PULSE_VOLUME_TYPE => read.pulse = damage_pulse(component)?,
             SLAYER_SCRIPT_TYPE | LEVEL_SLAYER_SCRIPT_TYPE => {
                 let name = text(component, names.script_name, FIELD_DEPTH)?;
                 let index = find(component, REPLICA_INDEX_NAME, FIELD_DEPTH)
@@ -3284,6 +3416,45 @@ pub(crate) mod tests {
             ),
             DAMAGE_VOLUME_TYPE,
         )
+    }
+
+    /// The numbers of `undead_gravedigger_siphon`; its damage on itself names no row.
+    #[test]
+    fn a_damage_volume_with_a_beat_reads_its_rate_and_row() {
+        const RATE_S: f32 = 0.35;
+        let damage = |name: &str, table: &str, row: &str| {
+            named(
+                name,
+                vec![
+                    Element::with_value(DAMAGE_TABLE_NAME, table.as_bytes().to_vec()),
+                    Element::with_value(DAMAGE_ROW_NAME, row.as_bytes().to_vec()),
+                    value(PULSE_RATE, &RATE_S.to_be_bytes()),
+                ],
+            )
+        };
+        let own = || damage("m_damageSelfData", "", "");
+        let pulses = |row: &str| {
+            let volume = named(
+                "component",
+                vec![
+                    own(),
+                    damage(PULSE_DAMAGE, "UndeadGravediggerDamageTable", row),
+                ],
+            );
+            let part = entity(1, "Volume", vec![typed(volume, PULSE_VOLUME_TYPE)]);
+            slice_script(&slice(vec![part])).expect("script").entities[0]
+                .pulse
+                .clone()
+        };
+        assert_eq!(
+            pulses("Undead_GraveDigger_Siphon"),
+            Some(DamagePulse {
+                rate_s: RATE_S,
+                table: "UndeadGravediggerDamageTable".to_owned(),
+                row: "Undead_GraveDigger_Siphon".to_owned(),
+            })
+        );
+        assert_eq!(pulses(""), None, "no damage row");
     }
 
     #[test]
@@ -4376,6 +4547,68 @@ pub(crate) mod tests {
             script.timed_events().collect::<Vec<_>>(),
             [(DELAY_S, DESTROYER, TriggerEvent::Trigger)]
         );
+    }
+
+    /// The core of Yonas (`io_switch_yonascave_core`): the timer that would take the slice away is
+    /// on an entity that is off at the load. Its time runs once an event turns that entity, or one
+    /// above it, on.
+    #[test]
+    fn a_timer_on_an_entity_that_is_off_waits_until_it_is_on() {
+        const CORE: u64 = 1;
+        const GROUP: u64 = 2;
+        const WIPE: u64 = 3;
+        const DESTROYER: u64 = 4;
+        const WIPE_S: f32 = 0.5;
+        const FIRST_ON_S: f32 = 2.0;
+        let timers = |events: &[(f32, u64, TriggerEvent)]| {
+            events
+                .iter()
+                .map(|&(delay_s, target, event)| ReplicatedComponent {
+                    index: 1,
+                    kind: ReplicatedKind::DelayedEvent {
+                        delay_s,
+                        event: Some((target, event)),
+                        starts_on_init: true,
+                        starts_on_trigger: false,
+                    },
+                })
+                .collect()
+        };
+        let core = |events: &[(f32, u64, TriggerEvent)]| SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: CORE,
+                    replicated: timers(events),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: GROUP,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: WIPE,
+                    parent: Some(GROUP),
+                    inactive_at_load: true,
+                    replicated: timers(&[(WIPE_S, DESTROYER, TriggerEvent::Trigger)]),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DESTROYER,
+                    destroys_slice: true,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        let off = (FIRST_ON_S, WIPE, TriggerEvent::Deactivate);
+        let stays = core(&[off]);
+        assert_eq!(stays.lifetime_s(), None);
+        assert_eq!(stays.timed_events().collect::<Vec<_>>(), [off]);
+        let ends = core(&[
+            (FIRST_ON_S * 2.0, WIPE, TriggerEvent::Activate),
+            (FIRST_ON_S, GROUP, TriggerEvent::Activate),
+        ]);
+        assert_eq!(ends.lifetime_s(), Some(FIRST_ON_S + WIPE_S));
+        assert_eq!(ends.timed_events().count(), 3, "it starts once");
     }
 
     #[test]

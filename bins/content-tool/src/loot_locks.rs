@@ -3,8 +3,12 @@
 //! its world file, the variation tables and the game paks.
 //!
 //! A lock stands on every capital of the slice [`LOCK_CHEST`]: its `LootLock` spawner is the
-//! server's. In `Master_LootContainer` the same spawner is the client's (`m_isClientAuthoritative`),
-//! so the client places the lock of such a chest itself and the server must not.
+//! server's. `Master_LootContainer` has only the spawner `LootLock_ForMapIcon`, which the client
+//! runs: its chests have no lock, even when their variant names one.
+//!
+//! A lock asks for the `RequiredAchievement` of the variation row it shows, else for its interact
+//! component's `m_requiredAchievementOverride`. Observed (retail captures): the row wins. Two
+//! buried treasures were opened whose override names a page that no table has.
 //!
 //! The chest's variant names the lock's slice and variant. The first states are the rest states of
 //! the slice's components ([`crate::slice_states`]); the delayed events are those that the state
@@ -72,6 +76,17 @@ struct ReadLock {
     gatherable: Option<String>,
     /// The component number and the table of its variation.
     variation: Option<(u64, String)>,
+    /// The variant it shows when its chest's variant names none.
+    variant: Option<String>,
+    /// The achievements its interact component asks for.
+    required: Option<String>,
+}
+
+/// What a variant says of the thing that shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VariantRule {
+    gatherable: Option<String>,
+    required: Option<String>,
 }
 
 /// Builds the loot locks file of level `level` (world file `world`) from the paks of `index` and
@@ -88,7 +103,7 @@ pub fn build_loot_locks(
     layout: &ContentLayout,
 ) -> Result<LootLocksReport, ToolError> {
     let by_variant = named_locks(tables);
-    let gatherables = variant_gatherables(tables);
+    let rules = variant_rules(tables);
     let variants = VariationRows::from_tables(tables);
     let chests: Vec<_> = world
         .capitals
@@ -131,8 +146,10 @@ pub fn build_loot_locks(
             continue;
         };
         let variant = named.variant.as_deref();
-        let own = variant.and_then(|variant| gatherables.get(&variant.to_lowercase()));
-        let Some(gatherable) = own.or(lock.gatherable.as_ref()) else {
+        let rule = |variant: &str| rules.get(&variant.to_lowercase());
+        let own = variant.and_then(rule);
+        let gatherable = own.and_then(|rule| rule.gatherable.as_ref());
+        let Some(gatherable) = gatherable.or(lock.gatherable.as_ref()) else {
             report.missing.insert(named.slice.clone());
             continue;
         };
@@ -159,6 +176,7 @@ pub fn build_loot_locks(
             rotation: capital.rotation,
             gatherable: gatherable.clone(),
             variation,
+            required: required(own.or_else(|| lock.variant.as_deref().and_then(rule)), lock),
         });
     }
     report.path = layout.level_file(LOOT_LOCKS, level);
@@ -185,20 +203,31 @@ fn named_locks(tables: &Tables) -> HashMap<String, NamedLock> {
         .collect()
 }
 
-/// The gatherable of each variant that names one, by lower-case variant.
-fn variant_gatherables(tables: &Tables) -> HashMap<String, String> {
+/// The gatherable and the achievements of each variant that names one of them, by lower-case
+/// variant.
+fn variant_rules(tables: &Tables) -> HashMap<String, VariantRule> {
+    let given = |text: &Option<String>| text.clone().filter(|text| !text.is_empty());
     tables
         .variation_data
         .iter()
         .flat_map(|table| &table.rows)
         .filter_map(|row| {
-            let gatherable = row
-                .gatherable_entry_id
-                .clone()
-                .filter(|gatherable| !gatherable.is_empty())?;
-            Some((row.variant_id.as_deref()?.to_lowercase(), gatherable))
+            let rule = VariantRule {
+                gatherable: given(&row.gatherable_entry_id),
+                required: given(&row.required_achievement),
+            };
+            (rule != VariantRule::default())
+                .then_some((row.variant_id.as_deref()?.to_lowercase(), rule))
         })
         .collect()
+}
+
+/// The achievements that lock `lock` asks for when it shows the variant of rule `shown`.
+fn required(shown: Option<&VariantRule>, lock: &ReadLock) -> Option<String> {
+    shown
+        .and_then(|rule| rule.required.as_ref())
+        .or(lock.required.as_ref())
+        .cloned()
 }
 
 /// The lock of slice `slice` with asset `asset`; `None` for one that no player can open.
@@ -250,10 +279,16 @@ fn read_lock(
         opened: delays(HEALTHY_GATHERABLE, DEPLETED_GATHERABLE),
         closed: delays(DEPLETED_GATHERABLE, HEALTHY_GATHERABLE),
     };
-    let variation = of_class(VARIATION_DATA_TYPE).and_then(|component| {
+    let shown = of_class(VARIATION_DATA_TYPE);
+    let variation = shown.and_then(|component| {
         let table = component.text("m_variationTableUniqueName")?;
         Some((u64::from(component.index), table.to_owned()))
     });
+    let text = |component: Option<&ReplicatedComponent<'_>>, field| {
+        component
+            .and_then(|component| component.text(field))
+            .map(str::to_owned)
+    };
     Ok(Some(ReadLock {
         kind,
         gatherable: slice
@@ -261,6 +296,8 @@ fn read_lock(
             .entity(opened_part.entity_id)
             .and_then(|entity| entity.gatherable.clone()),
         variation,
+        variant: text(shown, "m_selectedVariant"),
+        required: text(of_class(INTERACT), "m_requiredAchievementOverride"),
     }))
 }
 
@@ -285,4 +322,35 @@ fn first_members(
             Some(member(component, state))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Buried treasure 08_01: its row names its own page, its interact component a page that no
+    /// table has. A glyph chest has no row and asks by its interact component.
+    #[test]
+    fn a_lock_asks_for_the_page_of_its_row_before_that_of_its_interact() {
+        const ROW_PAGE: &str = "Lore_unlock_10_CutlassKeys_Title_08_01";
+        const INTERACT_PAGE: &str = "Lore_unlock_Tales_of_Elysian_Wilds_Title_01_01";
+        let lock = ReadLock {
+            kind: LockKind::default(),
+            gatherable: None,
+            variation: None,
+            variant: None,
+            required: Some(INTERACT_PAGE.to_owned()),
+        };
+        let row = VariantRule {
+            gatherable: None,
+            required: Some(ROW_PAGE.to_owned()),
+        };
+        assert_eq!(required(Some(&row), &lock).as_deref(), Some(ROW_PAGE));
+        assert_eq!(required(None, &lock).as_deref(), Some(INTERACT_PAGE));
+        let silent = VariantRule::default();
+        assert_eq!(
+            required(Some(&silent), &lock).as_deref(),
+            Some(INTERACT_PAGE)
+        );
+    }
 }

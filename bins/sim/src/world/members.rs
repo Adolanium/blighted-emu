@@ -37,6 +37,7 @@ use nw_sim_core::Position;
 use nw_sim_core::combat::first_vitals;
 
 use super::MAX_BUNDLE_MEMBERS;
+use super::mob_beams::CardBeams;
 use super::mob_timeline::MobFrame;
 use super::slayer::SlayerDue;
 use super::slots::Slots;
@@ -62,9 +63,6 @@ pub(super) const PLAYER_ALC_COMPONENT: u64 = 16;
 /// The component of a mob's `ALCReplicatedState`: the most common mob value in the captures
 /// (4 and 5 both occur; which mob prefab uses which is Unknown).
 pub(super) const MOB_ALC_COMPONENT: u64 = 5;
-/// The component of a creature's `MB::LookTargetingComponentReplicatedState` (retail: 4 on every
-/// tutorial creature).
-const LOOK_TARGETING_COMPONENT: u64 = 4;
 
 /// What a client needs to show one mob: its entity number, where it is and its vitals.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +85,8 @@ pub(super) struct MobCard {
     pub(super) boss_phase: Option<u32>,
     /// Its boss phase changed since the last bundle step.
     pub(super) boss_phase_changed: bool,
+    /// Its beams, and what of them changed.
+    pub(super) beams: CardBeams,
     /// How it shows that it takes no hits, while it takes none ([`crate::mobs::Mobs::set_invulnerable`]).
     pub(super) invulnerable: Option<crate::mobs::Invulnerable>,
     /// That changed since the last bundle step.
@@ -167,6 +167,7 @@ pub(super) const fn card_of(
         first_damage: false,
         boss_phase: None,
         boss_phase_changed: false,
+        beams: CardBeams::new(),
         invulnerable: None,
         invulnerable_changed: false,
         remote_effects: None,
@@ -482,7 +483,9 @@ pub(super) fn mob_group(
                     );
                     match (&look.alc, pos) {
                         // A fresh spawn's card carries no state: its first state follows.
-                        (Some(first), Some(at)) if frame.fresh => first.mob_spawn_card(at),
+                        (Some(first), Some(at)) if frame.fresh => {
+                            first.mob_spawn_card(at, frame.facing)
+                        }
                         (Some(first), Some(at)) => first.mob_first(
                             frame.stamp,
                             CardPlace {
@@ -570,6 +573,7 @@ pub(super) fn mob_group(
             },
         });
     }
+    group.members.extend(card.beams.member(look, carded)?);
     // The status effects others see go with the card and after each change, on the component of
     // the prefab's status effects state (status effects note: retail mob component 8).
     if let (Some((version, entries)), Some(component)) =
@@ -623,11 +627,11 @@ pub(super) fn mob_group(
     }
     // The look target goes with the card and after each new target, as on retail (right after
     // each first 2415; never cleared at a 3916).
-    if let Some(target) = card.look_target
+    if let (Some(target), Some(component)) = (card.look_target, look.look_component)
         && (carded || card.look_target_changed)
     {
         group.members.push(BundleMember {
-            component: LOOK_TARGETING_COMPONENT,
+            component,
             state: MemberState::LookTargeting(LookTargetingState {
                 target: Some(target),
             }),
@@ -1729,6 +1733,7 @@ mod tests {
             place: PrefabPlace::Position(POSITION_COMPONENT),
             vitals_component: 1,
             effects_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -1827,6 +1832,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 1,
             effects_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -1887,6 +1893,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 10,
             effects_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -1953,6 +1960,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             effects_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -2004,6 +2012,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: Some(EFFECTS_COMPONENT),
+            look_component: None,
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -2060,6 +2069,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             effects_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -2136,6 +2146,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
             first: vec![card_phase.clone()],
@@ -2196,6 +2207,7 @@ mod tests {
 
     #[test]
     fn a_new_target_goes_out_as_the_look_target() {
+        const LOOK_COMPONENT: u64 = 6;
         const PLAYER_FACET: u64 = 0xbfa9_6f3e_a2e3_6a5a;
         const MOB_HEALTH: u32 = 353;
         let look = MobLook {
@@ -2206,6 +2218,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: None,
+            look_component: Some(LOOK_COMPONENT),
             alc: None,
             vitals: None,
             first: Vec::new(),
@@ -2216,7 +2229,7 @@ mod tests {
             skinned_body_s: None,
         };
         let looking = BundleMember {
-            component: LOOK_TARGETING_COMPONENT,
+            component: LOOK_COMPONENT,
             state: MemberState::LookTargeting(LookTargetingState {
                 target: Some(PLAYER_FACET),
             }),
@@ -2288,6 +2301,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             effects_component: None,
+            look_component: None,
             // A recorded first position somewhere else: the group moves it to the mob.
             alc: InputPosition::from_metres(1.0, 2.0, 3.0).map(AlcState::at_position),
             vitals: None,
@@ -2520,6 +2534,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: None,
+            look_component: None,
             alc: Some(recorded),
             vitals: None,
             first: Vec::new(),

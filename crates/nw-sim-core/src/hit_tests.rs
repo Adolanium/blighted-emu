@@ -18,7 +18,7 @@ const REQUIRE_RANGED_ATTRIBUTE: &str = "RequireRanged";
 const REQUIRE_HIT_VOLUME_ATTRIBUTE: &str = "RequireHitVolumeName";
 /// `IfDamagedByPowerLevel Comparison Value FailOnNoReactionDamage` (Observed reader
 /// `FUN_142c0a920`; its `QueryData` is in no player list).
-const DAMAGED_POWER_TEST: &str = "IfDamagedByPowerLevel";
+pub const DAMAGED_POWER_TEST: &str = "IfDamagedByPowerLevel";
 /// `IsStunned`: a status effect or a reaction stuns the player. Its client function: Unknown.
 pub const STUNNED_TEST: &str = "IsStunned";
 /// `IfGritValue RequireGritActive ComparisonType ComparisonValue ComparisonValueIsPercentage`.

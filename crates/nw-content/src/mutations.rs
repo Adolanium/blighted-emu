@@ -752,7 +752,7 @@ fn tier(value: i64) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-fn non_empty(cell: &str) -> Option<String> {
+pub(crate) fn non_empty(cell: &str) -> Option<String> {
     let cell = cell.trim();
     (!cell.is_empty()).then(|| cell.to_owned())
 }

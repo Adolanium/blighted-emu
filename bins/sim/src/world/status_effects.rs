@@ -2235,13 +2235,14 @@ impl SimWorld {
     /// mob's (so that they change its damage and show to the clients), and ends those they took
     /// off; an effect that ends so adds its `OnEndStatusEffect` (Inferred from the stagger's
     /// `AI_Staggered_Tracker`, which `Reaction_Staggered` removes on exit and whose follow-up
-    /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered").
-    pub(super) fn add_tree_statuses(&mut self) {
+    /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered"). An effect
+    /// that comes on casts its spell at `now_ms` ([`SimWorld::cast_effect_spell`]).
+    pub(super) fn add_tree_statuses(&mut self, now_ms: u64) {
         let changes = self.mobs.take_status_changes();
         if changes.is_empty() {
             return;
         }
-        let now_ms = self.server_ms;
+        let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
         for (mob, effect, on) in changes {
@@ -2254,10 +2255,11 @@ impl SimWorld {
                     rules,
                     rule.crc,
                     Application::plain(mob),
-                    now_ms,
+                    server_ms,
                 );
+                self.cast_effect_spell(mob, rule, now_ms);
             } else if let Some(held) = self.mob_effects.get_mut(&mob) {
-                held.end(rules, rule.crc, mob, now_ms);
+                held.end(rules, rule.crc, mob, server_ms);
             }
         }
     }

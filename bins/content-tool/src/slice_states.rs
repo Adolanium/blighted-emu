@@ -62,6 +62,8 @@ pub const EVENT_TIMELINE: ComponentClass = uuid(0x7d6d_2ac4_0e0d_4717_9ec1_415b_
 pub const BEAM_ATTACK: ComponentClass = uuid(0xd381_0aaa_e459_4b0b_aa87_4bd5_3580_6c7a);
 /// The interact component (member class 2930).
 pub const INTERACT: ComponentClass = uuid(0xb690_45a3_a129_4334_bdfb_069c_18cc_84a2);
+/// The reading interaction of a lore note.
+pub const READING_INTERACTION: ComponentClass = uuid(0xb18c_9858_cbe8_4f24_8622_891f_2804_ff7d);
 /// The buildable controller (member class 1594).
 pub const BUILDABLE_CONTROLLER: ComponentClass = uuid(0x359f_8468_0483_46ee_b1d4_beb7_5c10_48fd);
 /// The placement obstruction (member class 2187).

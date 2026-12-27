@@ -150,6 +150,8 @@ pub struct QuestDef {
     /// `ShouldResetInProgressQuestOnScheduleEnd`: it leaves the journal when its schedule
     /// closes.
     pub resets_at_schedule_end: bool,
+    /// `ShouldResetOnFactionChange`: it leaves the journal when its player changes faction.
+    pub resets_on_faction_change: bool,
 }
 
 /// An objective's `ProgressionReward` cell, `<CategoricalProgressionId> <rank> [<points>]`
@@ -224,6 +226,8 @@ pub struct ObjectiveRow {
     pub schedule: Option<String>,
     /// `ShouldResetInProgressQuestOnScheduleEnd`.
     pub resets_at_schedule_end: bool,
+    /// `ShouldResetOnFactionChange`.
+    pub resets_on_faction_change: bool,
 }
 
 /// One `MissionData` row (finding "mission board"): an objective template (`ObjectiveID`)
@@ -418,6 +422,9 @@ pub struct QuestBook {
     mission_by_crc: HashMap<u32, String>,
 }
 
+/// The cell text of a set flag in a text column (`ShouldResetOnFactionChange`: `1`, else `false`).
+const FLAG_SET: &str = "1";
+
 /// A cell that is empty or missing as `None`.
 fn cell(value: Option<&String>) -> Option<String> {
     value.filter(|text| !text.is_empty()).cloned()
@@ -450,6 +457,8 @@ impl QuestBook {
                     resets_at_schedule_end: row
                         .should_reset_in_progress_quest_on_schedule_end
                         .unwrap_or_default(),
+                    resets_on_faction_change: row.should_reset_on_faction_change.as_deref()
+                        == Some(FLAG_SET),
                 }),
             TaskBook::new(rows),
         )
@@ -638,6 +647,7 @@ impl QuestBook {
             next_objective: row.next_objective.clone(),
             schedule: row.schedule.clone(),
             resets_at_schedule_end: row.resets_at_schedule_end,
+            resets_on_faction_change: row.resets_on_faction_change,
         }
     }
 }
@@ -743,6 +753,8 @@ pub struct MobLook {
     pub vitals_component: u64,
     /// The component of its status effects state, when it shows effects.
     pub effects_component: Option<u64>,
+    /// the component of its look target, when it looks at anybody
+    pub look_component: Option<u64>,
     /// Its first `ALCReplicatedState`, moved to each spawn point; `None` when the table
     /// has none.
     pub alc: Option<AlcState>,
@@ -826,6 +838,7 @@ impl MobLooks {
                     place: prefab.place,
                     vitals_component: prefab.vitals_component,
                     effects_component: prefab.effects_component,
+                    look_component: prefab.look_component,
                     alc,
                     vitals,
                     first,
@@ -1058,7 +1071,7 @@ const LORE_ACHIEVEMENT_PREFIX: &str = "Lore_unlock_";
 
 /// The key of a lore title in [`LoreNotes`]: lowercase, without the localized mark `@` the
 /// client and `LoreData` start it with.
-fn lore_title_key(title: &str) -> String {
+pub(crate) fn lore_title_key(title: &str) -> String {
     title.trim_start_matches(LOCALIZED_MARK).to_lowercase()
 }
 

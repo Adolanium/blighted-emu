@@ -266,8 +266,9 @@ pub enum Trigger {
     Death,
 }
 
-/// The abilities that the buffs of a mob equip and that run on what the mob does or what becomes
-/// of it: its landed hit, its first target, its death.
+/// The abilities that the buffs of a mob equip or that its slice gives it (the grave digger's
+/// `AI_Gravedigger_SiphonLifeSteal`) and that run on what the mob does or what becomes of it: its
+/// landed hit, its first target, its death.
 ///
 /// This list is the one place that keeps the other rows of the AI tables with these events off.
 /// About 3,240 spawns can hold one of three buffs whose name shows, as on retail, and whose
@@ -277,13 +278,14 @@ pub enum Trigger {
 /// - `AI_PillarGoat_Knockback` (`AI_PillarGoat_Buff`): no server code pushes a player off it.
 ///
 /// The rest (`AI_Turret`, the `Mut_*` rows and others) is not proven against retail.
-pub const MOB_EVENT_ABILITIES: [&str; 6] = [
+pub const MOB_EVENT_ABILITIES: [&str; 7] = [
     "AI_PoisonOnHit",
     "AI_SelfDestruct_OnDeath",
     "AI_SelfDestruct_Corruption_OnDeath",
     "AI_Corruption_Pool",
     "AI_Frost_Aura",
     "AI_RotatingBeam",
+    "AI_Gravedigger_SiphonLifeSteal",
 ];
 
 /// Whether ability `id` is one of [`MOB_EVENT_ABILITIES`].

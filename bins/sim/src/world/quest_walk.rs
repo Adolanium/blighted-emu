@@ -2462,7 +2462,13 @@ impl SimWorld {
                                 .kill_types
                                 .of(lowercase_crc32(&mob.vitals_id))
                                 .is_some_and(|(vitals_id, categories)| {
-                                    kills_count(enemy, vitals_id, categories, &[])
+                                    let spawner = lowercase_crc32(&mob.category_id);
+                                    kills_count(
+                                        enemy,
+                                        vitals_id,
+                                        categories,
+                                        &self.content.kill_types.spawn_categories(Some(spawner)),
+                                    )
                                 })
                         })?;
                     Some((
@@ -2475,6 +2481,7 @@ impl SimWorld {
                                 .first()
                                 .copied()
                                 .unwrap_or(encounter.position),
+                            yaw_rad: 0.0,
                             is_encounter: true,
                             territory_ids: Vec::new(),
                             respawn: None,
@@ -7426,6 +7433,7 @@ mod tests {
                     fragment_ticks: std::collections::BTreeMap::new(),
                     reaction_paces: std::collections::BTreeMap::new(),
                     reactions: None,
+                    falls: Vec::new(),
                     grit_windows: std::collections::BTreeMap::new(),
                     collider_radius_mm: None,
                     collider_offset_mm: None,

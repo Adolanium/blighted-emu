@@ -58,9 +58,6 @@ const NOT_OWNED: &str = "the player does not own the mount";
 const TYPE_LOCKED: &str = "its mount type is not unlocked";
 /// Why a store mount's choice is refused: the player has unlocked no mount type yet.
 const NO_RIDING: &str = "the player has not unlocked riding";
-/// The regen delay of a jump on a mount (`playeractions_mount.actionlist` `MountJump`:
-/// `PayMountStaminaCost Cost=0 RegenDelay=1`).
-const JUMP_REGEN_DELAY_S: f32 = 1.0;
 /// The 5752 byte of a refusal at the summon key and of a player's own cancel, and of a cancel of
 /// a running summon by the server (summon survey of 2026-10-31, 398 retail 5752: 0 in all 213
 /// refusals at the key and 103 player cancels; 1 in all 47 server cancels: `Combat` 13,
@@ -141,8 +138,6 @@ struct MountDash {
     auto_dash: bool,
     /// The dash key in the newest record.
     dash_held: bool,
-    /// The jump key in the newest record.
-    jump_held: bool,
     dashing: bool,
     /// The body moved in the last tick.
     moving: bool,
@@ -161,7 +156,6 @@ impl Default for MountDash {
             dash_toggle: false,
             auto_dash: false,
             dash_held: false,
-            jump_held: false,
             dashing: false,
             moving: false,
         }
@@ -192,21 +186,14 @@ impl MountDash {
         self.auto_dash = false;
     }
 
-    /// Reads the dash and jump keys of `record`: a dash press toggles the dash in toggle mode; a
-    /// jump press of a rider (`riding`) sets the jump's regen delay
-    /// (into `change`).
-    fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
+    /// Reads the dash key of `record`: a press toggles the dash in toggle mode. A jump pays
+    /// nothing here: the player script pays for it ([`Self::script_pay`]).
+    fn read_keys(&mut self, record: &InputRecord) {
         let held = record.dodging();
         if self.dash_toggle && held && !self.dash_held {
             self.auto_dash = !self.auto_dash;
         }
         self.dash_held = held;
-        let jumping = record.move_keys().jump;
-        if jumping && !self.jump_held && riding {
-            self.regen_delay_s = self.regen_delay_s.max(JUMP_REGEN_DELAY_S);
-            change.regen_delay = Some(self.regen_delay_s);
-        }
-        self.jump_held = jumping;
     }
 
     /// One tick of `dt_s` seconds of a body that `moving` and `grounded` or not: a dash drains
@@ -592,7 +579,6 @@ impl PlayerMount {
             dash_toggle: dash.dash_toggle,
             auto_dash: dash.auto_dash,
             dash_held: dash.dash_held,
-            jump_held: dash.jump_held,
             dashing: dash.dashing,
             moving: dash.moving,
             slow_walk: self.slow_walk,
@@ -609,7 +595,6 @@ impl PlayerMount {
         dash.dash_toggle = motion.dash_toggle;
         dash.auto_dash = motion.auto_dash;
         dash.dash_held = motion.dash_held;
-        dash.jump_held = motion.jump_held;
         dash.dashing = motion.dashing;
         dash.moving = motion.moving;
         self.slow_walk = motion.slow_walk;
@@ -634,9 +619,8 @@ impl PlayerMount {
         self.authorize(SummonAuthorization::default());
     }
 
-    /// Reads the dash and jump keys of `record` when it is newer than the records read before: a
-    /// dash press toggles the dash in toggle mode; a jump press on the mount sets the jump's regen
-    /// delay.
+    /// Reads the dash key of `record` when it is newer than the records read before
+    /// ([`MountDash::read_keys`]).
     fn read_keys(&mut self, record: &InputRecord) {
         let counter = record.u16_after_mask;
         if self
@@ -646,8 +630,7 @@ impl PlayerMount {
             return;
         }
         self.last_counter = Some(counter);
-        let riding = self.riding().is_some();
-        self.dash.read_keys(record, riding, &mut self.change);
+        self.dash.read_keys(record);
     }
 
     /// One tick of `dt_s` seconds for a body that `moving` and `grounded` or not
@@ -1865,22 +1848,18 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_on_the_mount_sets_the_regen_delay_once_per_press() {
+    fn only_the_script_makes_a_jump_on_the_mount_pay() {
+        const PAID: f32 = -15.0;
+        const DELAY_S: f32 = 1.0;
         let mut mount = rider();
         mount.dash.regen_delay_s = 0.0;
+        let before = mount.dash.stamina;
         mount.read_keys(&record(1, JUMP, UP));
-        assert_eq!(mount.dash.regen_delay_s, JUMP_REGEN_DELAY_S);
-        assert_eq!(mount.change.regen_delay, Some(JUMP_REGEN_DELAY_S));
-        mount.tick(0.5, true, true);
-        let waited = mount.dash.regen_delay_s;
-        mount.read_keys(&record(2, JUMP, JUMP));
-        assert_eq!(mount.dash.regen_delay_s, waited, "a held key is one jump");
-        mount.read_keys(&record(3, UP, JUMP));
-        mount.read_keys(&record(4, JUMP, UP));
-        assert_eq!(mount.dash.regen_delay_s, JUMP_REGEN_DELAY_S, "a new press");
-        let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
-        walker.read_keys(&record(1, JUMP, UP));
-        assert_eq!(walker.dash.regen_delay_s, 0.0, "only a rider");
+        assert_eq!(mount.dash.regen_delay_s, 0.0, "the key alone costs nothing");
+        mount.script_pay(PAID, DELAY_S);
+        assert_eq!(mount.dash.regen_delay_s, DELAY_S);
+        assert_eq!(mount.change.regen_delay, Some(DELAY_S));
+        assert_eq!(mount.dash.stamina, before + PAID);
     }
 
     #[test]

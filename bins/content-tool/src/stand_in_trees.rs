@@ -1368,6 +1368,7 @@ mod unit_tests {
             auto_evaluation_s: None,
             ambient_vision: None,
             combat_vision: None,
+            hearing: None,
             group_aggro_distance: None,
             group_aggro_cap: None,
             call_classes: Vec::new(),
@@ -1419,8 +1420,12 @@ mod unit_tests {
             nw_tags: Vec::new(),
             triggers: Vec::new(),
             initial_effects: Vec::new(),
+            abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            beams: Vec::new(),
+            launcher: None,
+            own_launchers: Vec::new(),
         }
     }
 

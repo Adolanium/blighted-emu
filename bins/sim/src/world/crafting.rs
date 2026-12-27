@@ -7,13 +7,19 @@
 //! ledgers). The close of the window (2999) gets one more idle update.
 //!
 //! A craft needs a station of the recipe's name and tier ([`Recipe::made_at`]), its tradeskill's
-//! rank at the recipe's `RecipeLevel`, the ingredients in the bag and the fee in the wallet: the
-//! recipes' `CraftingFee` at the territory's crafting or refining fee
+//! rank at the recipe's `RecipeLevel`, the ingredients and the fee in the wallet: the recipes' `CraftingFee` at the territory's crafting or refining fee
 //! ([`super::land_claims::station_fee`]), whatever fee the client sent (retail took the client's
 //! shown fee at 34 of 34 crafts, so the shown fee is the server's own; the territory standing
 //! discount that lowers it is Unknown and not run here). Each craft fires the recipe's game
 //! event: its tradeskill experience
 //! ([`SimWorld::grant_event`]).
+//!
+//! The ingredients come out of the bag first and then out of the player's storages, but not at a
+//! camp. Observed: `Craft-Gypsum-Orbs` 53.171 s made 10 crafts with none of the ingredient in the
+//! bag (its stored total went from 50 to 20), and 15.428 s took the bag's 8 and 22 stored ones; the
+//! client counts the totals of the search over all storages, and none at a station whose name holds
+//! `camp` (`craftinginventorycache.lua`, `craftingtreeview.lua`). Inferred: which storage gives
+//! first, as no retail craft shows it.
 //!
 //! The stations are the level's ([`nw_world::stations`]): a client shows a station's interaction
 //! only once it has the station's spawn group (campfire note: retail sends it when the station
@@ -67,6 +73,9 @@ use crate::objectives::Event;
 /// First slot key of a crafting station: its index is added. Keys are never sent; they stay
 /// above every player and mob number and below the loot bags.
 pub(super) const STATION_ENTITY_BASE: u64 = 1 << 37;
+/// What the station names hold at which the client counts no stored ingredients
+/// (`craftingtreeview.lua`).
+const CAMP_STATION: &str = "camp";
 /// First slot key of a player's camp: the count of camps placed in this sim is added. The camps
 /// take the upper half of the station range (the level has far fewer than `1 << 36` stations),
 /// below the loot bags (`1 << 38`).
@@ -566,6 +575,8 @@ pub(super) struct PendingCraft {
     number: u64,
     /// The stacks it takes at its end.
     taken: Vec<Taken>,
+    /// It also takes from the player's storages.
+    from_storage: bool,
     /// The coins it takes at its end.
     fee: u32,
     recipe: String,
@@ -753,6 +764,7 @@ impl SimWorld {
             header,
             number,
             taken,
+            from_storage: self.crafts_from_storage(entity),
             fee: charged,
             recipe: recipe.id.clone(),
             item: recipe.item,
@@ -925,7 +937,15 @@ impl SimWorld {
         Some(CraftRoll { gear_score, forced })
     }
 
-    /// The stacks `crafts` of `recipe` take from the bag of player `entity`, with one of each
+    /// Whether the station of player `entity` also takes ingredients out of its storages.
+    fn crafts_from_storage(&self, entity: Entity) -> bool {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.station.as_deref())
+            .is_some_and(|station| !station.to_lowercase().contains(CAMP_STATION))
+    }
+
+    /// The stacks `crafts` of `recipe` take from the items of player `entity`, with one of each
     /// of `perk_items` per craft, and `fee` coins from its wallet: for each ingredient, the item
     /// the player picked that fits it, else the first carried one that fits. Refused away from
     /// a station of the recipe, without the coins, or without an ingredient or perk item.
@@ -956,8 +976,9 @@ impl SimWorld {
         let Some(gear) = player.gear.as_ref() else {
             return Err(CraftRefusal::Ingredient);
         };
-        let mut takes =
-            bag_stacks(gear, recipes, recipe, crafts, picked).ok_or(CraftRefusal::Ingredient)?;
+        let from_storage = self.crafts_from_storage(entity);
+        let mut takes = held_stacks((gear, from_storage), recipes, recipe, crafts, picked)
+            .ok_or(CraftRefusal::Ingredient)?;
         for perk_item in perk_items {
             let needed = takes
                 .iter()
@@ -965,7 +986,7 @@ impl SimWorld {
                 .map(|(_, quantity, _)| quantity)
                 .sum::<u32>()
                 .saturating_add(crafts);
-            if gear.bag_count(perk_item) < needed {
+            if gear.held_count(perk_item, from_storage) < needed {
                 return Err(CraftRefusal::Ingredient);
             }
             takes.push((perk_item.clone(), crafts, false));
@@ -973,14 +994,15 @@ impl SimWorld {
         Ok(takes)
     }
 
-    /// Takes the stacks `taken` out of the bag of player `entity` and `fee` coins out of its
-    /// wallet; refused (nothing taken) when the bag or the wallet no longer holds them. The
+    /// Takes the stacks `taken` out of the bag of player `entity`, with `from_storage` the rest of
+    /// them out of its storages, and `fee` coins out of its wallet; refused (nothing taken) when
+    /// they no longer hold them. The
     /// stacks taken count for no item change: retail sends one 7048 per item a craft makes
     /// ([`super::storage_search`]).
     fn take_stacks(
         &mut self,
         entity: Entity,
-        taken: &[Taken],
+        (taken, from_storage): (&[Taken], bool),
         fee: u32,
     ) -> Result<(), CraftRefusal> {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -1001,12 +1023,20 @@ impl SimWorld {
         }
         if needed
             .iter()
-            .any(|(item, quantity)| gear.bag_count(item) < *quantity)
+            .any(|(item, quantity)| gear.held_count(item, from_storage) < *quantity)
         {
             return Err(CraftRefusal::Ingredient);
         }
         for (item, quantity, _) in taken {
-            gear.take_as(item, (*quantity, SYNC_CRAFT_USED), ItemReason::Craft);
+            let in_bag = gear.bag_count(item).min(*quantity);
+            if in_bag > 0 {
+                gear.take_as(item, (in_bag, SYNC_CRAFT_USED), ItemReason::Craft);
+            }
+            gear.take_stored(
+                item,
+                (*quantity - in_bag, SYNC_CRAFT_USED),
+                ItemReason::Craft,
+            );
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
         let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
@@ -1046,7 +1076,9 @@ impl SimWorld {
             let Some(entity) = self.player_by_number(craft.number) else {
                 continue;
             };
-            if let Err(refusal) = self.take_stacks(entity, &craft.taken, craft.fee) {
+            if let Err(refusal) =
+                self.take_stacks(entity, (&craft.taken, craft.from_storage), craft.fee)
+            {
                 tracing::debug!(player = craft.number, recipe = %craft.recipe, ?refusal, "craft failed at its end");
                 self.send_idle(entity, craft.header);
                 continue;
@@ -1209,14 +1241,11 @@ impl SimWorld {
     }
 }
 
-/// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
-/// it: after a change, or at a spawn with counts (retail's login state lists them; with none it
-/// sends no `m_cooldowns`).
-/// The stacks of `gear`'s bag that `crafts` of `recipe` (of `recipes`) take: for each
-/// ingredient, the item of `picked` that fits it, else the first carried one that fits; `None`
-/// when the bag lacks one.
-pub(super) fn bag_stacks(
-    gear: &Gear,
+/// The stacks of `gear`, of its bag and with `from_storage` of its storages, that `crafts` of
+/// `recipe` (of `recipes`) take: for each ingredient, the item of `picked` that fits it, else the
+/// first carried one that fits, else the first stored one; `None` when it lacks one.
+fn held_stacks(
+    (gear, from_storage): (&Gear, bool),
     recipes: &Recipes,
     recipe: &Recipe,
     crafts: u32,
@@ -1226,6 +1255,12 @@ pub(super) fn bag_stacks(
         .carried()
         .into_iter()
         .map(|item| item.item_id)
+        .chain(
+            from_storage
+                .then(|| gear.stored_totals().into_keys())
+                .into_iter()
+                .flatten(),
+        )
         .collect();
     recipe
         .ingredients
@@ -1239,11 +1274,15 @@ pub(super) fn bag_stacks(
                 .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
                 .or_else(|| carried.iter().find(fits))?;
             let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            (gear.bag_count(chosen) >= needed).then(|| (chosen.clone(), needed, category))
+            (gear.held_count(chosen, from_storage) >= needed)
+                .then(|| (chosen.clone(), needed, category))
         })
         .collect()
 }
 
+/// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
+/// it: after a change, or at a spawn with counts (retail's login state lists them; with none it
+/// sends no `m_cooldowns`).
 fn send_recipe_cooldowns(player: &mut Player, sent: LimitsSent) {
     let changed = player.recipe_cooldowns.take_changed();
     let shown = player.recipe_cooldowns.shown();
@@ -1961,6 +2000,62 @@ mod tests {
         assert_eq!(changes.len(), 1, "the ingot; the ore used counts for none");
         assert_eq!(changes[0].search, SEARCH, "the last search goes with it");
         assert_eq!(changes[0].total, 0, "its result count");
+    }
+
+    /// Retail `Craft-Gypsum-Orbs`: 15.428 s took the bag's 8 first and then 22 stored ones;
+    /// 53.171 s crafted with none in the bag. The client counts no stored ones at a camp.
+    #[test]
+    fn a_craft_takes_the_bag_s_ingredients_and_then_the_stored_ones() {
+        const STORAGE: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
+        const IN_BAG: u32 = 1;
+        const STORED: u32 = ORE_PER_CRAFT * 2;
+        const REASON: u8 = 0;
+        let stored_ore = |world: &SimWorld, entity: Entity| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .map_or(0, |gear| gear.held_count(ORE, true) - gear.bag_count(ORE))
+        };
+        let with_stored = || {
+            let (mut world, entity) = at_the_smelter(IN_BAG, COINS);
+            let ore = world.content.kits.item(ORE).cloned().expect("ore");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            assert!(gear.store_new(STORAGE, &ore, STORED, (REASON, ItemReason::GmGive)));
+            (world, entity)
+        };
+        let craft = |world: &mut SimWorld, entity: Entity| {
+            let recipe = lowercase_crc32(INGOT);
+            world.craft(
+                entity,
+                NUMBER,
+                recipe,
+                1,
+                1,
+                &[],
+                &CraftChoice::default(),
+                NOW,
+            );
+            world.crafts_due(NOW + CRAFT_MS);
+        };
+        let (mut world, entity) = with_stored();
+        craft(&mut world, entity);
+        assert_eq!(bag_count(&world, entity, INGOT), 1);
+        assert_eq!(bag_count(&world, entity, ORE), 0, "the bag's first");
+        assert_eq!(stored_ore(&world, entity), STORED + IN_BAG - ORE_PER_CRAFT);
+        let changes = world
+            .world
+            .get_mut::<Player>(entity)
+            .and_then(|mut player| Some(player.gear.as_mut()?.take_storage_changes()))
+            .expect("gear");
+        assert!(changes.contains(&STORAGE), "the client gets its new load");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .station = Some("Camp1_Standing".to_owned());
+        assert!(!world.crafts_from_storage(entity), "a camp");
     }
 
     #[test]

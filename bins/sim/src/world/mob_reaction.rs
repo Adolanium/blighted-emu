@@ -17,6 +17,9 @@ use super::SimWorld;
 
 /// The status effect of a promoted elite (the `PromotedElite` case of the lists).
 const PROMOTED_ELITE_EFFECT: &str = "AI_Elite_Unbreakable_Grit_Buff";
+/// The status effects that keep a mob from the hard falls (`Non_R4Death_Character` of the death
+/// tables).
+pub(super) const HARD_FALL_IMMUNITIES: [&str; 2] = ["AI_Stun_Immunity", "AI_SlowRoot_Immunity"];
 /// The creature types that reel from light attacks.
 const SOLO_TYPES: [&str; 4] = ["Solo", "Solo-", "Solo_StarterBeach", "Solo-_StarterBeach"];
 /// The types that reel from heavy attacks, not from light ones.
@@ -100,6 +103,8 @@ pub(super) struct MobHit {
     pub(super) stunned: bool,
     /// The mob holds the grit effect of a promoted elite: it is pushed less.
     pub(super) promoted_elite: bool,
+    /// The mob holds one of [`HARD_FALL_IMMUNITIES`].
+    pub(super) hard_fall_immune: bool,
     /// What a reaction to it adds to the mob's `Chained_Reaction_Count`
     /// ([`CreatureHit::breakout`](nw_content::combat::CreatureHit::breakout)).
     pub(super) breakout: f32,
@@ -202,6 +207,11 @@ impl SimWorld {
                 .is_some_and(|effects| effects.control(&content.status_effects).stunned),
             promoted_elite: effects
                 .is_some_and(|effects| effects.holds(lowercase_crc32(PROMOTED_ELITE_EFFECT))),
+            hard_fall_immune: effects.is_some_and(|effects| {
+                HARD_FALL_IMMUNITIES
+                    .iter()
+                    .any(|effect| effects.holds(lowercase_crc32(effect)))
+            }),
             breakout,
             push_m,
             push_decay,
@@ -277,6 +287,7 @@ pub(super) mod test_support {
             staggers: false,
             stunned: false,
             promoted_elite: false,
+            hard_fall_immune: false,
             breakout: 1.0,
             push_m: 0.0,
             push_decay: 0.0,

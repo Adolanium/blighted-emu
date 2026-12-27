@@ -16,6 +16,7 @@ use nw_messages::{FRAG_TAGS_LEN, MobStep, RemoteEffect};
 use nw_sim_core::Position;
 
 use super::members::{self, MobCard, card_of};
+use super::mob_beams::ToldBeams;
 use super::mob_copies::MobCopies;
 use super::mob_reaction::MobHit;
 use super::mob_timeline::{MobPose, MobTrack, TreeEntry, TreePose};
@@ -41,6 +42,7 @@ struct CardView {
     /// How it showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
     invulnerable: Option<Option<Invulnerable>>,
     boss_phase: Option<u32>,
+    beams: ToldBeams,
     /// The remote effects its clients have, with the map's version.
     effects: Option<(u64, Vec<(u16, RemoteEffect)>)>,
 }
@@ -215,8 +217,8 @@ impl SimWorld {
             if card.alc.as_ref().is_some_and(|frame| frame.alert_started) {
                 self.mobs.freeze(card.entity, now_ms + ALERT_STAND_MS);
             }
-            if let Some(length_ms) = reaction {
-                self.mobs.react(card.entity, now_ms, length_ms);
+            if let Some(reaction) = reaction {
+                self.mobs.react(card.entity, now_ms, reaction);
             }
             cards.insert(card.entity, card);
         }
@@ -225,10 +227,8 @@ impl SimWorld {
                 self.mobs.knock_back(*mob, from, metres, &*self.mob_ground);
             }
         }
-        // A corpse leaves the skinned ones when its mob lives again or is gone.
+        self.forget_gone_corpses();
         let mobs = &self.mobs;
-        self.skinned
-            .retain(|entity, _| mobs.health(*entity) == Some(0));
         timelines.end_step(
             |entity| mobs.health(entity).is_some(),
             |entity| self.skinned.contains_key(&entity),
@@ -255,9 +255,7 @@ impl SimWorld {
             .hit_box(entity)
             .map(|hit_box| hit_box.spawn_rotation());
         card.server_ms = facts.server_time;
-        // Only the tutorial's own mobs: every retail tutorial creature has its look target on
-        // component 4; other prefabs use that component for other states.
-        if let Some(target) = self.mobs.target(entity).filter(|_| owner.is_some()) {
+        if let Some(target) = self.mobs.target(entity) {
             card.look_target_changed = view.look_target.replace(target) != Some(target);
         }
         card.look_target = view.look_target.map(facet_entity);
@@ -275,6 +273,7 @@ impl SimWorld {
             card.boss_phase = Some(phase);
             card.boss_phase_changed = view.boss_phase.replace(phase) != Some(phase);
         }
+        card.beams = view.beams.tell(self.beams_of(entity));
         let effects = self
             .mob_effects
             .get(&entity)
@@ -409,6 +408,7 @@ fn tree_pose(
         facing: mind.turned().then_some(mind.yaw()),
         stood_up: mobs.stood_up(entity),
         turn_rad: mind.shown().and_then(|shown| shown.turn_rad),
+        stunned: mind.plays_stun(),
     })
 }
 

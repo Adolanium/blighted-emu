@@ -44,7 +44,7 @@ use super::hit_shape::PLAYER_CAPSULE;
 use super::points::Attributes;
 use super::progression::Masteries;
 use super::projectile::{
-    AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
+    AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level,
 };
 use super::spell_areas::{AreaHolder, SpellArea};
 use super::status_effects::{Application, CastOf, SpellGiver, StatusEffects};
@@ -1182,12 +1182,13 @@ impl SimWorld {
                 target: mob,
                 flight_s,
             }) => {
+                let (headshot, volume) = self.met_part(&shot, (caster.from, aim), mob, &places);
                 let hit = ShotHit {
                     source: None,
                     damage_id: enemy_row,
                     effects,
-                    headshot: meets_head(&shot, (caster.from, aim), mob, &places),
-                    volume: self.line_volume(&shot, (caster.from, aim), mob, &places),
+                    headshot,
+                    volume,
                 };
                 self.launch(
                     &caster.connection,
@@ -2055,6 +2056,8 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
+            structures: false,
         }
     }
 
@@ -3265,7 +3268,7 @@ mod tests {
         assert!(state(&world).1.time_anchor_us.is_some());
         let change = world.stations.group(number, known).expect("the anchor");
         assert_eq!(change.members.len(), 1, "the changed state alone");
-        world.shot_entity_hit(number, MOB_NUMBER, from, NOW + FLIGHT_MS);
+        world.shot_entity_hit(number, (MOB_NUMBER, None), from, NOW + FLIGHT_MS);
         let hit = state(&world).1;
         assert!(hit.collided_with.is_some() && hit.flags.is_some());
         world.tick_shot_entities(NOW + FLIGHT_MS + STUCK_MS + AFTER_END_MS - 1);

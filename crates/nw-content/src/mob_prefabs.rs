@@ -55,6 +55,8 @@ pub struct MobPrefab {
     pub vitals_component: u64,
     /// The component of the status effects state; none for a kind that shows no effect.
     pub effects_component: Option<u64>,
+    /// the component of its look target; none for a kind that looks at nobody
+    pub look_component: Option<u64>,
     /// The other states of the first group.
     pub first_members: Vec<PrefabMember>,
     /// The other states of the death group.
@@ -145,6 +147,8 @@ struct PrefabRow {
     drawn_members: Vec<MemberRow>,
     #[serde(default)]
     effects_component: Option<u64>,
+    #[serde(default)]
+    look_component: Option<u64>,
     /// The vitals row is the slice's own.
     #[serde(default)]
     own_row: bool,
@@ -317,6 +321,7 @@ fn prefab_of(row: PrefabRow) -> Result<MobPrefab, MobPrefabsError> {
         place,
         vitals_component: row.vitals_component,
         effects_component: row.effects_component,
+        look_component: row.look_component,
         first_members: members(row.first_members, "first_members")?,
         death_members: members(row.death_members, "death_members")?,
         drawn_members: members(row.drawn_members, "drawn_members")?,
@@ -339,7 +344,7 @@ mod tests {
     fn row(asset: &str, flags: &str) -> String {
         format!(
             r#"{{"vitals_id":{SAILOR},"vitals_name":"","asset":"{asset}","sub_id":2,
-               "alc_component":5,"vitals_component":9,"effects_component":7,
+               "alc_component":5,"vitals_component":9,"effects_component":7,"look_component":4,
                "first_members":[{{"component":6,"class":12,"body":"010104"}}],
                "death_members":[],"drawn_members":[]{flags}}}"#
         )
@@ -485,6 +490,7 @@ mod tests {
             (other.place, other.vitals_component, other.effects_component),
             (PrefabPlace::Alc(5), 9, Some(7))
         );
+        assert_eq!(other.look_component, Some(4));
         assert_eq!(
             other.first_members,
             vec![PrefabMember {

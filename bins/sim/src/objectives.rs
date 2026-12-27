@@ -4313,9 +4313,10 @@ pub(crate) mod tests {
         let book = TaskBook::new(placed_rows());
         let tree = Arc::new(book.tree("Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, 0);
+        let categories = ["Wolf".to_owned()];
         let wolf = Event::Killed {
             vitals_id: "Wolf_Grey",
-            categories: &[],
+            categories: &categories,
             spawn_categories: &[],
         };
         let outside: [&str; 0] = [];
@@ -5047,7 +5048,7 @@ pub(crate) mod tests {
         let kill = Event::Killed {
             vitals_id: "Legion_Legionnaire_FTUE",
             categories: &categories,
-            spawn_categories: &[],
+            spawn_categories: &[lowercase_crc32("Legion_Legionnaire")],
         };
         run.event(kill, NOW);
         assert!(!run.is_done("Kills"));
@@ -5663,9 +5664,9 @@ pub(crate) mod tests {
             Wait(2_000),
             Cinematic("ftue_intro2"),
             Cutscene("FTUE_01_SoleSurvivor_ConfrontingCrewmember_IGC"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
             Wait(2_000),
             Cinematic("ftue_intro3"),
             Cutscene("FTUE_01_SoleSurvivor_WaterIntro_IGC"),
@@ -5683,21 +5684,21 @@ pub(crate) mod tests {
             at(717.65, 371.04, 23.06),
             at(714.25, 379.70, 24.05),
             at(692.46, 381.35, 26.47),
-            Kill("Legion_Legionnaire_FTUE"),
+            Kill("Legion_Legionnaire_FTUE", "Legion_Legionnaire"),
             at(661.06, 394.73, 26.07),
             at(663.24, 407.64, 26.47),
             Gain("PotionHealthT1"),
             Equip("PotionHealthT1"),
             at(637.04, 420.13, 23.50),
             at(629.98, 423.27, 22.13),
-            Kill("Legion_Legionnaire_FTUE"),
+            Kill("Legion_Legionnaire_FTUE", "Legion_Legionnaire"),
             at(599.54, 401.25, 21.76),
             at(591.2, 392.56, 22.36),
             at(591.2, 392.56, 22.36),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity", "Corruption_Entity"),
             at(569.30, 373.32, 26.30),
             at(564.84, 371.00, 26.86),
             at(542.47, 367.10, 31.98),
@@ -5721,7 +5722,8 @@ pub(crate) mod tests {
         Start(&'static str),
         Cinematic(&'static str),
         Cutscene(&'static str),
-        Kill(&'static str),
+        /// The vitals id and the category of the mob's card (tutorial-quest note, section 4).
+        Kill(&'static str, &'static str),
         Move(Position),
         Loot(&'static [&'static str]),
         Gain(&'static str),
@@ -5846,14 +5848,14 @@ pub(crate) mod tests {
                 RetailStep::Cutscene(cutscene) => {
                     run.event(Event::CutsceneEnded(lowercase_crc32(cutscene)), now)
                 }
-                RetailStep::Kill(vitals) => {
+                RetailStep::Kill(vitals, category) => {
                     let (vitals_id, categories) =
                         kill_types.of(lowercase_crc32(vitals)).expect("kill type");
                     run.event(
                         Event::Killed {
                             vitals_id,
                             categories,
-                            spawn_categories: &[],
+                            spawn_categories: &[lowercase_crc32(category)],
                         },
                         now,
                     )

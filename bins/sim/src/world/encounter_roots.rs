@@ -59,7 +59,7 @@ use nw_sim_core::Position;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
-use crate::player_content::MobLook;
+use crate::player_content::{MobLook, lore_title_key};
 
 use super::crafting::{CARD_COMPONENT, dynamic_ref};
 use super::dungeon_script::{
@@ -941,6 +941,10 @@ struct ObjectKind {
     interact: Option<u64>,
     /// How it takes hits and breaks, for a slice of [`DEFENDED_OBJECTS`].
     defended: Option<Defended>,
+    /// The title of the lore note that a player reads on it.
+    lore_title: Option<String>,
+    /// The networked tags of its slice, by which the trees of the mobs find it.
+    nw_tags: Vec<String>,
 }
 
 /// A delayed event of a start object that starts when the object breaks.
@@ -1649,6 +1653,8 @@ impl EncounterObjects {
                         vanish,
                         interact,
                         defended,
+                        lore_title: row.lore_title.clone(),
+                        nw_tags: row.nw_tags.clone(),
                     },
                 ))
             })
@@ -1675,6 +1681,28 @@ impl EncounterObjects {
                 }
                 _ => None,
             })
+    }
+
+    /// The asset of slice `slice` and its networked tags, which the trees of the mobs read.
+    pub(super) fn tree_look(&self, slice: &str) -> Option<([u8; 16], &[String])> {
+        self.kinds
+            .get(slice)
+            .map(|kind| (kind.asset, &kind.nw_tags[..]))
+    }
+
+    /// Where standing start object `number` is, with the vitals id and level of its card.
+    pub(super) fn vitals_source(&self, number: u64) -> Option<(Position, u32, u32)> {
+        let object = self.objects.get(&number)?;
+        object.members.iter().find_map(|member| {
+            let MemberState::Vitals(VitalsState {
+                slot_0: Some(first),
+                ..
+            }) = &member.state
+            else {
+                return None;
+            };
+            Some((object.position, first.vitals_id?, first.vitals_level?))
+        })
     }
 
     /// Whether slice `slice` is an object that runs an encounter of its own: its card has a
@@ -1718,6 +1746,8 @@ impl EncounterObjects {
                 vanish: None,
                 interact,
                 defended: None,
+                lore_title: None,
+                nw_tags: Vec::new(),
             },
         );
     }
@@ -2139,6 +2169,19 @@ impl EncounterObjects {
                     .get(&object.slice)
                     .map(|kind| (object.slice.as_str(), kind.asset, object.position))
             })
+    }
+
+    /// Whether the lore note of title `title` stands within `reach_m` of `position`.
+    pub(super) fn has_lore(&self, title: &str, position: Position, reach_m: f32) -> bool {
+        let names = |held: &str| lore_title_key(held) == lore_title_key(title);
+        self.objects.values().any(|object| {
+            object.position.horizontal_distance(position) <= reach_m
+                && self
+                    .kinds
+                    .get(&object.slice)
+                    .and_then(|kind| kind.lore_title.as_deref())
+                    .is_some_and(names)
+        })
     }
 
     /// Whether start object `number` stands.
@@ -2656,6 +2699,35 @@ pub(in crate::world) mod tests {
         assert!(!objects.stands(number));
         assert_eq!(objects.slice_of(number), None);
         assert_eq!(objects.numbers_near(near, 10.0).count(), 0);
+    }
+
+    /// Card 10 of the tarot pages lies on no level: an encounter leaves its note
+    /// (`slices/pois/lore/lore_topic_17_nighthaven_title_03_10`).
+    #[test]
+    fn the_lore_note_of_an_encounter_is_read_where_it_lies() {
+        const SLICE: &str = "slices/pois/lore/lore_topic_17_nighthaven_title_03_10.dynamicslice";
+        const TITLE: &str = "@Topic_17_Nighthaven_Title_03_10";
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "8302bb803fdd5449a856cf91018cc3f1", "slice": "{SLICE}",
+            "members": ["010d010300000000000000000c3107", "02b22d010200000000"],
+            "lore_title": "{TITLE}"}}]}}"#
+        ))
+        .expect("table");
+        let near = Position {
+            x: AT[0],
+            y: AT[1],
+            z: AT[2],
+        };
+        let far = Position {
+            x: AT[0] + 10.0,
+            ..near
+        };
+        let mut objects = EncounterObjects::build(&table);
+        assert!(!objects.has_lore(TITLE, near, 3.0), "it is not there yet");
+        objects.spawn(SLICE, AT, 0.0).expect("spawned");
+        assert!(objects.has_lore(TITLE.trim_start_matches('@'), near, 3.0));
+        assert!(!objects.has_lore(TITLE, far, 3.0));
+        assert!(!objects.has_lore("@Topic_17_Nighthaven_Title_03_11", near, 3.0));
     }
 
     /// The storm priest's swarmer portal (own capture of the Windsward Demon Storm quests,

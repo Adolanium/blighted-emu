@@ -79,6 +79,12 @@ pub struct TownPropRow {
     pub station: Option<PropStation>,
     /// Its states, each as the hex of one bundle member.
     pub members: Vec<String>,
+    /// The title of the lore note that a player reads on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lore_title: Option<String>,
+    /// The networked tags of its slice (`NWTagComponent`), by which the trees of the mobs find it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nw_tags: Vec<String>,
 }
 
 /// The crafting station, at one tier, whose slice spawns a prop.
@@ -106,6 +112,10 @@ pub struct TownProp {
     pub level: Option<String>,
     /// The station tier it hangs under; `None` for a prop that always stands.
     pub station: Option<PropStation>,
+    /// The title of the lore note that a player reads on it.
+    pub lore_title: Option<String>,
+    /// The networked tags of its slice.
+    pub nw_tags: Vec<String>,
 }
 
 /// The props of a level.
@@ -161,6 +171,8 @@ impl TownProps {
                     slice: row.slice.clone(),
                     level: row.level.clone(),
                     station: row.station,
+                    lore_title: row.lore_title.clone(),
+                    nw_tags: row.nw_tags.clone(),
                 })
             })
             .collect::<Result<_, TownPropsError>>()?;

@@ -17,6 +17,7 @@ use nw_sim_core::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
 
 use super::super::gates::{merge_members, timeline_member};
 use super::super::passives::PassiveReady;
+use super::pulses::Pulses;
 use super::*;
 
 const BLAST_SPELLS: [&str; 2] = nw_content::player_abilities::OWN_VOLUME_SPELLS;
@@ -75,6 +76,8 @@ pub(super) enum BuffArea {
     Beams { next_ms: u64 },
     /// One beam.
     Beam(BeamTouches),
+    /// Hits at a beat while the mob holds the effect that casts it.
+    Pulses(Pulses),
 }
 
 /// The players that a beam's volumes hold now.
@@ -104,19 +107,24 @@ impl BuffArea {
         }
     }
 
-    /// It hangs on its mob and stands while the mob fights.
+    /// It stands while its mob fights.
     pub(super) const fn stands_in_fight(&self) -> bool {
         matches!(self, Self::Aura | Self::Beams { .. })
+    }
+
+    /// It hangs on its mob, for a fight or as long as an effect.
+    pub(super) const fn hangs_on_mob(&self) -> bool {
+        self.stands_in_fight() || matches!(self, Self::Pulses(_))
     }
 }
 
 /// How far apart the spans `one` and `other` are; 0 when they meet.
-fn gap([one_from, one_to]: [f32; 2], [other_from, other_to]: [f32; 2]) -> f32 {
+pub(super) fn gap([one_from, one_to]: [f32; 2], [other_from, other_to]: [f32; 2]) -> f32 {
     (other_from - one_to).max(one_from - other_to).max(0.0)
 }
 
 /// The heights of the middle line of the capsule of a player with its feet at `feet`.
-fn body_line(feet: Position) -> [f32; 2] {
+pub(super) fn body_line(feet: Position) -> [f32; 2] {
     let from = feet.z + PLAYER_RADIUS_M;
     [from, from + PLAYER_CAPSULE_LINE_M]
 }
@@ -207,7 +215,9 @@ impl SimWorld {
                 self.spawn_spell_entity(area).map(|spawned| spawned.number)
             };
         }
-        let stands = if buff.stands_in_fight() {
+        let stands = if let BuffArea::Pulses(pulses) = &buff {
+            self.holds_pulses(area.source, pulses)
+        } else if buff.stands_in_fight() {
             self.mob_passives
                 .get(&area.source)
                 .is_some_and(PassiveReady::in_fight)
@@ -221,7 +231,7 @@ impl SimWorld {
             }
             return false;
         }
-        if buff.stands_in_fight()
+        if buff.hangs_on_mob()
             && let Some(at) = self.area_owner_at(area)
         {
             area.centre = at;
@@ -236,13 +246,14 @@ impl SimWorld {
                 }
             }
             BuffArea::Beam(touches) => self.beam_pass(area, touches, now_ms),
+            BuffArea::Pulses(pulses) => self.pulse_pass(area, pulses, now_ms),
         }
         area.buff = Some(buff);
         true
     }
 
     /// The living players whose body `meets` a volume, all within `reach_m` of `centre`.
-    fn players_met(
+    pub(in crate::world) fn players_met(
         &mut self,
         (centre, reach_m): (Position, f32),
         meets: impl Fn(Position) -> bool,
@@ -257,7 +268,11 @@ impl SimWorld {
     }
 
     /// The players in a sphere of `radius_m` around `centre`.
-    fn players_in_sphere(&mut self, centre: Position, radius_m: f32) -> Vec<Entity> {
+    pub(in crate::world) fn players_in_sphere(
+        &mut self,
+        centre: Position,
+        radius_m: f32,
+    ) -> Vec<Entity> {
         self.players_met((centre, radius_m), |feet| in_sphere(feet, centre, radius_m))
     }
 
@@ -409,7 +424,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nw_content::spell_slices::SpellSlices;
 
     use super::*;
@@ -434,12 +449,12 @@ mod tests {
     const POOL_LASTING_MS: i64 = 7_000;
     const NO_END_MS: i64 = -1;
 
-    fn mob() -> u64 {
+    pub(in crate::world::spell_areas) fn mob() -> u64 {
         mob_entity(0)
     }
 
     /// [`ORIGIN`] moved by (`x`, `y`, `z`).
-    fn off(at: Position, [x, y, z]: [f32; 3]) -> Position {
+    pub(in crate::world::spell_areas) fn off(at: Position, [x, y, z]: [f32; 3]) -> Position {
         Position {
             x: at.x + x,
             y: at.y + y,
@@ -448,7 +463,12 @@ mod tests {
     }
 
     /// The row of spell `id`, as the ability table has it.
-    fn spell(id: &str, radius_m: Option<f32>, duration_ms: i64, effects: &[&str]) -> SpellRow {
+    pub(in crate::world::spell_areas) fn spell(
+        id: &str,
+        radius_m: Option<f32>,
+        duration_ms: i64,
+        effects: &[&str],
+    ) -> SpellRow {
         SpellRow {
             id: id.to_owned(),
             types: Some("Elemental".to_owned()),
@@ -470,6 +490,8 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
+            structures: false,
         }
     }
 
@@ -513,16 +535,16 @@ mod tests {
         )
     }
 
-    fn mob_at(world: &SimWorld) -> Position {
+    pub(in crate::world::spell_areas) fn mob_at(world: &SimWorld) -> Position {
         world.mobs.get(mob()).expect("mob").position
     }
 
-    fn kill(world: &mut SimWorld) {
+    pub(in crate::world::spell_areas) fn kill(world: &mut SimWorld) {
         world.mobs.get_mut(mob()).expect("mob").health.take(LETHAL);
     }
 
     /// Puts player 1 at `at`.
-    fn stand(world: &mut SimWorld, at: Position) {
+    pub(in crate::world::spell_areas) fn stand(world: &mut SimWorld, at: Position) {
         let limits = world.settings.limits;
         let entity = world.player_by_number(1).expect("player");
         world.world.get_mut::<Body>(entity).expect("body").motion =

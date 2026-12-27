@@ -47,7 +47,7 @@ pub enum PlayerAbilitiesError {
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m.
-const TABLE_VERSION: u32 = 4;
+const TABLE_VERSION: u32 = 5;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -118,6 +118,28 @@ pub struct SpellRow {
     /// The box its area is, when it stands ahead of its caster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_box: Option<AheadBox>,
+    /// The volume of its slice that hits again and again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse: Option<PulseVolume>,
+    /// the volume of its slice meets the structures of a fort too, by its collision filter
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structures: bool,
+}
+
+/// A damage volume of a spell's slice that hits the targets in it at a beat: a prism ahead of its
+/// caster. Observed in the client data (`undead_gravedigger_siphon`): 0.35 s,
+/// `Undead_GraveDigger_Siphon`, a wedge from 0.5 m to 3.0 m ahead, 0.5 m to 2.5 m wide and 3.25 m
+/// high.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PulseVolume {
+    /// The time between two hits on a target, ms.
+    pub every_ms: u64,
+    /// Its damage row.
+    pub damage_row: String,
+    /// The corners of its ground plan, m: to the right of the caster's look and along it.
+    pub corners: Vec<[f32; 2]>,
+    /// How high it goes up from the caster's feet, m.
+    pub height_m: f32,
 }
 
 /// The area of a `Box` spell with a `CharRelPosOffsetY` and no `CastDistance`
@@ -234,13 +256,13 @@ const BOX_SHAPE: &str = "Box";
 impl SpellRow {
     /// The spell of the `SpellData` row `row`: its `ManaCost` id costs `mana_cost`, it flies as
     /// `projectile`, it casts `secondary` and `tertiary` (`inner`) where it ends, and its slice
-    /// keeps its area `slice_lasting_ms` and holds the damage volumes `blasts`.
+    /// keeps its area `slice_lasting_ms` and holds the damage volumes `blasts` and `pulse`.
     pub fn of_data(
         row: &SpellData,
         mana_cost: Option<f32>,
         projectile: Option<SpellProjectile>,
         [secondary, tertiary]: [Option<SpellRow>; 2],
-        (slice_lasting_ms, blasts): (Option<u64>, Vec<SpellBlast>),
+        (slice_lasting_ms, blasts, pulse): (Option<u64>, Vec<SpellBlast>, Option<PulseVolume>),
     ) -> Self {
         Self {
             id: row.spell_id.clone(),
@@ -271,6 +293,8 @@ impl SpellRow {
             siphon: row.siphon == Some(true),
             blasts,
             ahead_box: AheadBox::of(row),
+            pulse,
+            structures: false,
         }
     }
 
@@ -500,7 +524,7 @@ mod tests {
     /// A `SpellData` row of `fields`.
     fn spell_row(fields: serde_json::Value) -> SpellRow {
         let row: SpellData = serde_json::from_value(fields).expect("row");
-        SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new()))
+        SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None))
     }
 
     /// Build 25810808 `AI_Explosion` and its slice `Elite_Explosion` (on at 1.7 s, off at 1.9 s).

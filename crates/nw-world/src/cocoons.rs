@@ -142,6 +142,7 @@ fn scorpion_of(mob: &SceneMob, world: &WorldFile) -> VitalsSpawn {
         category_id: lowercase_crc32(&mob.category_id),
         level: mob.level,
         position: mob.position,
+        yaw_rad: mob.yaw_rad,
         territory_ids: areas_near(&world.vitals, &mob.position).to_vec(),
         ..VitalsSpawn::default()
     }

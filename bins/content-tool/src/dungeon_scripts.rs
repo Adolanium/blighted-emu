@@ -2188,6 +2188,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             gatherable,
             family,
             timed_mobs,
+            mob_delays_s: found.delays_s,
             lifetime_s,
             hazard,
             randomizer,
@@ -2526,10 +2527,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 None => Vec::new(),
             };
             let own_waypoints = waypoints.as_ref().and_then(|waypoints| {
-                waypoints.path_of(
-                    |waypoint| descends_from(script, waypoint, entity.id),
-                    offset,
-                )
+                waypoints.path_of(|waypoint| script.is_under(waypoint, entity.id), offset)
             });
             members.push(Member {
                 variant,
@@ -2590,6 +2588,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             return Ok(SliceMobs {
                 variant: Some(variant),
                 count: u32::try_from(spawners.len()).unwrap_or(ONE_MOB),
+                delays_s: spawner_delays(&script, &spawners),
                 by_difficulty: BTreeMap::new(),
                 refill: None,
                 alias_mobs: Vec::new(),
@@ -2618,6 +2617,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                             named(spawn.alias.as_ref()),
                             spawn.count,
                             None,
+                            0.0,
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -2635,13 +2635,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                             named(spawner.alias.as_ref()),
                             count,
                             area,
+                            spawner_delay_s(&script, entity),
                         )
                     })
                     .collect(),
             })
             .collect();
         let mut found = SliceMobs::default();
-        for (slice, alias, count, area) in spawned {
+        for (slice, alias, count, area, own_s) in spawned {
             let mut candidates: Vec<AliasSlice> = slice
                 .into_iter()
                 .map(|slice| AliasSlice {
@@ -2680,6 +2681,20 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 alias_mobs = mixed;
             }
             if let Some(mobs) = first {
+                // a refill comes by its own clock, not again after the event that turned its
+                // spawner on
+                let own_s = if area.is_some() { 0.0 } else { own_s };
+                if found.delays_s.len() + mobs.delays_s.len() > 0 || own_s > 0.0 {
+                    found.delays_s.resize(found.count as usize, 0.0);
+                    let mut one_spawn = mobs.delays_s;
+                    one_spawn.resize(mobs.count as usize, 0.0);
+                    for delay_s in &mut one_spawn {
+                        *delay_s += own_s;
+                    }
+                    found
+                        .delays_s
+                        .extend((0..count).flat_map(|_| one_spawn.iter().copied()));
+                }
                 found.count += count * mobs.count;
                 found.variant = mobs.variant;
                 // A mixed alias (more than one mob, none of one difficulty) keeps every mob.
@@ -2772,8 +2787,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
 }
 
 /// One spawn of a slice's entity ([`EncounterBuilder::mob_of`]): its slice, its alias, how many
-/// one spawn makes, and its area spawner's refill rule.
-type SpawnedSlice = (Option<AssetRef>, Option<AssetRef>, u32, Option<AreaRefill>);
+/// one spawn makes, its area spawner's refill rule, and when it comes ([`spawner_delay_s`]).
+type SpawnedSlice = (
+    Option<AssetRef>,
+    Option<AssetRef>,
+    u32,
+    Option<AreaRefill>,
+    f32,
+);
 
 /// One spawner a prefab spawn randomizer picks from, as read ([`RandomizerChoice`]).
 #[derive(Debug)]
@@ -2795,6 +2816,9 @@ struct SliceMobs {
     variant: Option<VitalsVariant>,
     /// How many mobs one spawn makes.
     count: u32,
+    /// When each of them comes, seconds after the spawn ([`TargetSlice::mob_delays_s`]); empty
+    /// when all come with it.
+    delays_s: Vec<f32>,
     /// The vitals row of each difficulty, when its nested slices hold one per difficulty.
     by_difficulty: BTreeMap<u32, String>,
     /// The refill rule of its area spawner, when it has one.
@@ -2805,6 +2829,40 @@ struct SliceMobs {
     members: Vec<Member>,
     /// The boss phases of its mob's creature slice ([`TargetSlice::boss_phases`]).
     boss_phases: Vec<BossPhaseConfig>,
+}
+
+/// When the mob of spawner entity `spawner` of `script` comes, seconds after the slice: by the
+/// first delayed event that triggers a spawner that waits for a trigger, or that turns on one that
+/// is off at the load; 0 for another spawner.
+fn spawner_delay_s(script: &SliceScript, spawner: &ScriptEntity) -> f32 {
+    let waits = spawner.waits_for_trigger();
+    if !waits && !spawner.inactive_at_load {
+        return 0.0;
+    }
+    script
+        .timed_events()
+        .filter(|(_, target, event)| {
+            if waits {
+                *event == TriggerEvent::Trigger && *target == spawner.id
+            } else {
+                *event == TriggerEvent::Activate && script.is_under(spawner.id, *target)
+            }
+        })
+        .map(|(delay_s, ..)| delay_s)
+        .min_by(f32::total_cmp)
+        .unwrap_or_default()
+}
+
+/// [`spawner_delay_s`] of each of `spawners`; empty when all are 0.
+fn spawner_delays(script: &SliceScript, spawners: &[&ScriptEntity]) -> Vec<f32> {
+    let delays: Vec<f32> = spawners
+        .iter()
+        .map(|spawner| spawner_delay_s(script, spawner))
+        .collect();
+    if delays.iter().all(|delay_s| *delay_s <= 0.0) {
+        return Vec::new();
+    }
+    delays
 }
 
 /// One point spawner of a spawner slice with mixed mobs, as read ([`SpawnerMember`]).
@@ -2820,19 +2878,6 @@ struct Member {
     waypoints: Option<PatrolPath>,
 }
 
-/// Whether entity `id` of `script` is `ancestor` or lies under it (its `m_parentId` chain).
-fn descends_from(script: &SliceScript, id: u64, ancestor: u64) -> bool {
-    let mut at = Some(id);
-    for _ in 0..script.entities.len() {
-        match at {
-            Some(current) if current == ancestor => return true,
-            Some(current) => at = script.entity(current).and_then(|entity| entity.parent),
-            None => return false,
-        }
-    }
-    false
-}
-
 impl SliceMobs {
     /// One mob of vitals row `vitals_id` for the slice at `path` (kept by its difficulty when
     /// the slice names one).
@@ -2843,6 +2888,7 @@ impl SliceMobs {
                 ..VitalsVariant::default()
             }),
             count: ONE_MOB,
+            delays_s: Vec::new(),
             by_difficulty: slice_difficulty(path)
                 .map(|difficulty| BTreeMap::from([(difficulty, vitals_id.to_owned())]))
                 .unwrap_or_default(),
@@ -4539,6 +4585,135 @@ mod tests {
         );
     }
 
+    /// A delayed event component of replication index `index` that triggers entity `to` `delay_s`
+    /// after the slice starts.
+    fn delayed(index: u32, delay_s: f32, to: u64) -> Element {
+        const TRIGGER: u32 = 0;
+        timer(index, (delay_s, to, TRIGGER))
+    }
+
+    /// As [`delayed`], but it turns entity `to` on.
+    fn turn_on(index: u32, delay_s: f32, to: u64) -> Element {
+        const ACTIVATE: u32 = 2;
+        timer(index, (delay_s, to, ACTIVATE))
+    }
+
+    /// A delayed event component that sends event `kind` to entity `to` `delay_s` after the slice
+    /// starts.
+    fn timer(index: u32, (delay_s, to, kind): (f32, u64, u32)) -> Element {
+        typed(
+            named(
+                "element",
+                vec![
+                    value("m_timeDelaySeconds", &delay_s.to_be_bytes()),
+                    value("m_startDelayOnInit", &[1]),
+                    named(
+                        "m_eventData",
+                        vec![
+                            named("m_entityRef", vec![id_holder("EntityId", to)]),
+                            value("m_type", &kind.to_be_bytes()),
+                        ],
+                    ),
+                    named(
+                        "BaseClass1",
+                        vec![value("m_replicationIndex", &index.to_be_bytes())],
+                    ),
+                ],
+            ),
+            DELAYED_EVENT_TYPE,
+        )
+    }
+
+    /// The storm priest's `worldevent_ai_cultist_chaplain_minion`: two spawners of one mob that
+    /// are off until the slice's delayed events turn them on, 1.5 s and 2.8 s; and the slice that
+    /// spawns it twice, the second time 1 s later.
+    #[test]
+    fn a_spawner_slice_keeps_the_delay_of_each_of_its_mobs() {
+        const PORTAL: &str = "slices/encounters/test_minionspawn.dynamicslice";
+        const MINIONS: &str = "slices/encounters/test_chaplain_minion.dynamicslice";
+        const SWARMER_SLICE: &str = "slices/characters/test_swarmer.dynamicslice";
+        const SWARMER: &str = "Corruption_Swarmer_Chaplain_Minion";
+        const DELAYS_S: [f32; 2] = [1.5, 2.8];
+        const SECOND_S: f32 = 1.0;
+        let off = |mut spawner: Element| {
+            spawner.children.push(value("IsRuntimeActive", &[0]));
+            spawner
+        };
+        let waiting = |id: u64| {
+            let variant = typed(
+                named(
+                    "element",
+                    vec![named(
+                        "m_serverFacetPtr",
+                        vec![value("m_vitalsTableRowId", SWARMER.as_bytes())],
+                    )],
+                ),
+                VARIANT_PROVIDER_TYPE,
+            );
+            let spawner = typed(
+                named(
+                    "element",
+                    vec![
+                        asset("m_sliceAsset", 1, SWARMER_SLICE),
+                        value("m_spawnOnInitialize", &[1]),
+                        value("m_spawnOnTrigger", &[0]),
+                    ],
+                ),
+                POINT_SPAWNER_TYPE,
+            );
+            off(entity(id, "PointSpawner", vec![variant, spawner]))
+        };
+        let minions = slice(vec![
+            entity(
+                1,
+                "Delay",
+                vec![turn_on(2, DELAYS_S[0], 2), turn_on(3, DELAYS_S[1], 3)],
+            ),
+            waiting(2),
+            waiting(3),
+        ]);
+        let mut source = Slices(HashMap::from([
+            (MINIONS.to_owned(), minions),
+            (
+                PORTAL.to_owned(),
+                slice(vec![
+                    entity(1, "First", vec![spawner(MINIONS), turn_on(3, SECOND_S, 2)]),
+                    off(entity(2, "Second", vec![spawner(MINIONS)])),
+                ]),
+            ),
+        ]));
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), CreatureRows::new());
+        let mut report = DungeonScriptsReport::default();
+        let mut builder = EncounterBuilder::new(
+            &mut source,
+            MobSources {
+                levels: &levels,
+                families: &families,
+                creatures: &creatures,
+                variants: &NO_VARIANTS,
+                categories: &CATEGORIES,
+            },
+            &mut report,
+        );
+        let mut of = |path: &str| {
+            let slice = AssetRef {
+                path: path.to_owned(),
+                guid: [1; ASSET_ID_LEN],
+            };
+            builder.target_slice(&slice, 0).expect("spawner slice")
+        };
+        let minions = of(MINIONS);
+        assert_eq!(minions.mobs_per_spawn, 2);
+        assert_eq!(minions.mob_delays_s, DELAYS_S);
+        let portal = of(PORTAL);
+        assert_eq!(portal.mobs_per_spawn, 4);
+        let [first_s, second_s] = DELAYS_S;
+        assert_eq!(
+            portal.mob_delays_s,
+            [first_s, second_s, first_s + SECOND_S, second_s + SECOND_S]
+        );
+    }
+
     /// The lightning hazard's timer chain: its `Delay` entity's delayed events that start with
     /// the slice and trigger its waiting tornado spawner make timed mobs in the order of their
     /// delays (2 and 12 s here, stored 12 then 2), the one that triggers its `Destroy` entity
@@ -4552,32 +4727,8 @@ mod tests {
         const TORNADO_ROW: &str = "AngryEarth_Dryad_Siren_Tornado_Catacombs";
         const SPAWNER_ID: u64 = 2;
         const DESTROY_ID: u64 = 3;
-        const TRIGGER: u32 = 0;
         const LIFETIME_S: f32 = 33.0;
         const SPAWNER_AT: [f32; 3] = [4.0, -2.0, 0.0];
-        let delayed = |index: u32, delay_s: f32, to: u64| {
-            typed(
-                named(
-                    "element",
-                    vec![
-                        value("m_timeDelaySeconds", &delay_s.to_be_bytes()),
-                        value("m_startDelayOnInit", &[1]),
-                        named(
-                            "m_eventData",
-                            vec![
-                                named("m_entityRef", vec![id_holder("EntityId", to)]),
-                                value("m_type", &TRIGGER.to_be_bytes()),
-                            ],
-                        ),
-                        named(
-                            "BaseClass1",
-                            vec![value("m_replicationIndex", &index.to_be_bytes())],
-                        ),
-                    ],
-                ),
-                DELAYED_EVENT_TYPE,
-            )
-        };
         let waiting_spawner = typed(
             named(
                 "element",

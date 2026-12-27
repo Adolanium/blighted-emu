@@ -304,7 +304,22 @@ pub fn armor_rating(gear_score: u32) -> f64 {
 /// file's `Min Armor Mitigation` 0 and `Max Armor Mitigation` 2 are not applied (their use is
 /// Unknown; 2 is no share).
 pub fn armor_share(armor: f64, gear_score: u32) -> f64 {
-    let against = ARMOR_MITIGATION_SCALE * f64::from(gear_score).powf(ARMOR_MITIGATION_EXPONENT);
+    share_against(armor, ARMOR_MITIGATION_SCALE * rated(gear_score))
+}
+
+/// the share of a mob's hit that the armor of a fort structure takes off, for a mob of gear score
+/// `gear_score`: that of [`armor_share`] without its scale. Observed: the hits of six kinds of
+/// invasion mobs on siege weapons (`a_fort_structure_takes_the_retail_hits_of_the_invasion_mobs`)
+pub fn structure_armor_share(armor: f64, gear_score: u32) -> f64 {
+    share_against(armor, rated(gear_score))
+}
+
+/// an attacker's gear score as the armor meets it
+fn rated(gear_score: u32) -> f64 {
+    f64::from(gear_score).powf(ARMOR_MITIGATION_EXPONENT)
+}
+
+fn share_against(armor: f64, against: f64) -> f64 {
     if armor <= 0.0 || against <= 0.0 {
         return 0.0;
     }
@@ -494,6 +509,35 @@ mod tests {
             assert!((1.0 - share - kept).abs() < 1e-6, "{gear_score}: {share}");
         }
         assert_eq!(armor_share(0.0, 60), 0.0, "no armor");
+    }
+
+    /// retail: the health a siege weapon (armor 1162) lost to one hit in five recorded invasions;
+    /// the base damage of the mob's level, its own and its rank's damage and its row are the
+    /// game's data. The hit on the bomber's line is its blast, 1.8 to 2.1 s after the clip began
+    #[test]
+    fn a_fort_structure_takes_the_retail_hits_of_the_invasion_mobs() {
+        const ARMOR: f64 = 1_162.0;
+        const LEVEL_60: (f64, u32) = (4_045.443_75, 600);
+        const LEVEL_63: (f64, u32) = (5_648.977_784, 630);
+        const LEVEL_68: (f64, u32) = (6_948.331_918, 680);
+        const NEAR: f64 = 0.000_5;
+        let hits = [
+            ("bomber", LEVEL_60, 13.89 * 0.6, 1.0, 21_907.4),
+            ("grunt", LEVEL_60, 1.2, 1.0, 3_154.4),
+            ("brute", LEVEL_63, 2.1, 0.2, 1_572.8),
+            ("commander", LEVEL_68, 2.1, 1.05, 10_466.6),
+            ("spriggan", LEVEL_68, 1.2 * 2.1, 1.0, 11_961.2),
+        ];
+        for (mob, (base_damage, gear_score), damage_mod, factor, retail) in hits {
+            let attack = MobAttack {
+                base_damage,
+                damage_mod,
+                factor,
+            };
+            let hit = mob_hit(&attack, structure_armor_share(ARMOR, gear_score));
+            let off = f64::from(hit.amount) / retail - 1.0;
+            assert!(off.abs() < NEAR, "{mob}: {} for {retail}", hit.amount);
+        }
     }
 
     #[test]

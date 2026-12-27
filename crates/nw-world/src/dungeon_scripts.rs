@@ -148,6 +148,14 @@ pub struct TargetSlice {
     /// The mobs its own delayed events spawn ([`TimedMob`]); empty for most slices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timed_mobs: Vec<TimedMob>,
+    /// Seconds after the slice's spawn when each mob of a spawn comes ([`Self::mobs_per_spawn`],
+    /// in the order of its spawner entities): a delayed event of its spawner slice triggers that
+    /// spawner. Observed (own capture of 2026-11-30, all four portals of the storm priest): the
+    /// two swarmers of `worldevent_ai_cultist_chaplain_minion` came 1,533 to 1,535 ms and 2,798
+    /// to 2,800 ms after its card, its delayed events 1.5 s and 2.8 s. Empty when all come with
+    /// the slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mob_delays_s: Vec<f32>,
     /// Seconds after its spawn when its own delayed event removes it and what it spawned (a
     /// `DestroyGDEComponent`, [`crate::level_script::DESTROY_GDE_TYPE`]); `None` for a slice that
     /// stays.
@@ -1047,6 +1055,7 @@ mod tests {
                     difficulty: None,
                     difficulty_mobs: BTreeMap::new(),
                     refill: None,
+                    mob_delays_s: Vec::new(),
                     alias_mobs: Vec::new(),
                     spawned_slices: vec!["slices/characters/undead_brute.dynamicslice".to_owned()],
                     gatherable: Some(BOSS_GATHERABLE.to_owned()),

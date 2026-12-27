@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::data::{
-    AiData, Archetype, CageAction, CageCondition, FacingMode, FragmentLength, NAMED_CLIP,
+    AiData, Archetype, CageAction, CageCondition, FacingMode, FragmentLength, HitFacts, NAMED_CLIP,
     NAMED_CLIP_NAME, NO_FACING_RAD, TagActivity, TagCase, TagEffect, markers_of,
 };
 use crate::keys::{
@@ -42,8 +42,8 @@ use crate::keys::{
     STATUS_CATEGORY_PREFIX, STATUS_EFFECT_PREFIX,
 };
 use crate::node::{
-    EntityQueryParams, FactOp, NodeId, NodeKind, PositionType, SelectPositionParams,
-    SelectionMethod,
+    EntityQueryParams, FactOp, NavigationParams, NodeId, NodeKind, PositionType,
+    SelectPositionParams, SelectionMethod,
 };
 use crate::rng::Rng48;
 use crate::value::{Blackboard, ConditionGroup, KeyId, NameId, Param, Value};
@@ -65,11 +65,20 @@ const ROOT_SLOT: Slot = 0x9E37_79B9_7F4A_7C15;
 /// Children a `Parallel` can track (the trees have 2).
 const MAX_PARALLEL_CHILDREN: u32 = u64::BITS;
 const MS_PER_S: f64 = 1000.0;
+/// The task of a run at the target.
+const COMBAT_RUN_TASK: &str = "Move_Combat_CAGE_Task";
+/// `SelectPositionParams.Direction` from the anchor to the origin: a way off, as each `Flee`
+/// config with a pick of its own has.
+const ANCHOR_TO_ORIGIN: f64 = 1.0;
 
 /// Whole milliseconds of `seconds` (rounded: `1.8 - 0.4` in `f32` is `1.39999`).
 fn ms_of(seconds: f64) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
+/// How long after the end of a task the tree goes on, ms: a server tick. Observed (retail,
+/// 27,737 moves whose end falls on a tick): the next move starts 2 ticks after it in 12,980, 1 in
+/// 5,443 and 3 in 4,834. One of them comes from the tick the move starts and ends in.
+const TREE_HEARS_END_MS: u64 = 33;
 /// How long a task the tree waits for plays when the length of its entry is Unknown, seconds.
 /// Design choice (no source has these lengths: build 25810808 leaves about 80 such tasks, for
 /// example the Anubian brute's `Alert_Turn` and the naga's `Combat_Turn`): the middle of the
@@ -505,6 +514,8 @@ pub struct Brain {
     delayed_tags: Vec<DelayedTag>,
     entered_tags: Vec<EnteredTag>,
     motion: Option<(Slot, MotionOutcome)>,
+    /// The reaction that plays (index in [`AiData::cage_actions`]) and the facts of its hit.
+    reacting: Option<(u32, HitFacts)>,
     /// Cooldown times that replace the tree's (seconds): an override of the mob's spawn.
     cooldown_times: Vec<(NameId, f64, f64)>,
 }
@@ -551,6 +562,7 @@ impl Brain {
             delayed_tags: Vec::new(),
             entered_tags: Vec::new(),
             motion: None,
+            reacting: None,
             cooldown_times: Vec::new(),
         })
     }
@@ -558,6 +570,11 @@ impl Brain {
     /// The mob's archetype index.
     pub fn archetype(&self) -> u32 {
         self.archetype
+    }
+
+    /// What the conditions of the reaction that plays read of its hit.
+    fn hit_facts(&self) -> HitFacts {
+        self.reacting.map(|(_, hit)| hit).unwrap_or_default()
     }
 
     /// Whether the mob has Mannequin tag `tag`.
@@ -631,6 +648,75 @@ impl Brain {
         self.engine_tags(runtime, world, action, true, out);
     }
 
+    /// [`Self::engine_action`] of the reaction `action` to a hit with the facts `hit`, which the
+    /// conditions of its tag activities read until it ends.
+    pub fn engine_reaction(
+        &mut self,
+        runtime: &Runtime,
+        world: &impl World,
+        (action, hit): (u32, HitFacts),
+        out: &mut Vec<Command>,
+    ) {
+        self.reacting = Some((action, hit));
+        self.engine_tags(runtime, world, action, true, out);
+    }
+
+    /// The hit of the reaction that plays stuns the mob: the tag activities of the reaction that
+    /// go by the stun start (`Reaction` of `baseai_reaction.actionlist`: `Stunned` at once and
+    /// `BreakoutWindow` after the delay of the hit's power level). With both tags the sub-tree
+    /// `BaseAI/Stun.behaviortree` plays its stun. Whether a reaction plays that the stun joins.
+    pub fn stun_reaction(
+        &mut self,
+        runtime: &Runtime,
+        world: &impl World,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        let data = runtime.data();
+        let Some((action, before)) = self.reacting.filter(|(_, hit)| !hit.stunned) else {
+            return false;
+        };
+        let (Some(arch), Some(cage)) = (
+            data.archetypes.get(self.archetype as usize),
+            data.cage_actions.get(action as usize),
+        ) else {
+            return false;
+        };
+        let stunned = HitFacts {
+            stunned: true,
+            ..before
+        };
+        let tags = self.tags.clone();
+        let has_tag = |tag: NameId| tags.contains(&tag);
+        self.reacting = Some((action, stunned));
+        let mut ctx = Ctx {
+            rt: runtime,
+            arch,
+            world,
+            now: world.now_ms(),
+            brain: self,
+            out,
+        };
+        for (index, activity) in cage.tags.iter().enumerate() {
+            let case_with = |hit: HitFacts| {
+                activity
+                    .condition
+                    .holds_hit(&has_tag, hit)
+                    .then(|| activity.case(|condition| condition.holds_hit(&has_tag, hit)))
+                    .flatten()
+            };
+            let case = case_with(stunned);
+            if case.is_some() && case != case_with(before) {
+                ctx.tag_activity(TagOwner::Engine(action), index, activity, true);
+            }
+        }
+        true
+    }
+
+    /// Whether the leaf of `slot` runs.
+    pub fn runs(&self, slot: Slot) -> bool {
+        self.active.iter().any(|active| active.slot == slot)
+    }
+
     /// The engine action `action` ended: its `SetMannequinTag` exit effects apply.
     pub fn engine_action_end(
         &mut self,
@@ -668,13 +754,7 @@ impl Brain {
         if enter {
             ctx.cancel_all();
         }
-        let tags = ctx.brain.tags.clone();
-        let has_tag = |tag: NameId| tags.contains(&tag);
-        for (index, activity) in cage.tags.iter().enumerate() {
-            if activity.condition.holds(&has_tag) {
-                ctx.tag_activity(TagOwner::Engine(action), index, activity, enter);
-            }
-        }
+        ctx.engine_tags(action, cage, enter);
     }
 
     /// Tag activity `activity` of action `action`, which the engine runs, turns on (`enter`) or
@@ -1010,6 +1090,24 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         }
     }
 
+    /// The tag activities of the engine's action `action` start (`enter`) or end; a reaction that
+    /// ends takes its hit with it.
+    fn engine_tags(&mut self, action: u32, cage: &CageAction, enter: bool) {
+        let tags = self.brain.tags.clone();
+        let has_tag = |tag: NameId| tags.contains(&tag);
+        let hit = self.brain.hit_facts();
+        for (index, activity) in cage.tags.iter().enumerate() {
+            if activity.condition.holds_hit(&has_tag, hit) {
+                self.tag_activity(TagOwner::Engine(action), index, activity, enter);
+            }
+        }
+        if !enter {
+            self.brain
+                .reacting
+                .take_if(|(reaction, _)| *reaction == action);
+        }
+    }
+
     /// Tag activity `index` of the action `owner` plays starts (`enter`) or ends. Observed (the
     /// client's `SetMannequinTag`): the start (`FUN_142b9ff30`) keeps the tag of the case that
     /// holds then and applies its `OnEnter`; the end (`FUN_142b9f380`) applies the `OnExit` of
@@ -1018,8 +1116,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// and its next activity clears `Phase1` only while the mob has `Phase2`).
     fn tag_activity(&mut self, owner: TagOwner, index: usize, activity: &TagActivity, enter: bool) {
         let tags = &self.brain.tags;
+        let hit = match owner {
+            TagOwner::Engine(_) => self.brain.hit_facts(),
+            TagOwner::Leaf(_) => HitFacts::default(),
+        };
         let Some(case) = activity
-            .case(|condition| condition.holds(&|tag| tags.contains(&tag)))
+            .case(|condition| condition.holds_hit(&|tag| tags.contains(&tag), hit))
             .cloned()
         else {
             return;
@@ -1038,6 +1140,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             self.tag_effect(case.tag, case.on_enter, case.delay_s);
         } else if let Some(at) = self.brain.entered_tags.iter().position(known) {
             let tag = self.brain.entered_tags.swap_remove(at).tag;
+            // A tag of a reaction that ends before its delay does not come later.
+            if matches!(owner, TagOwner::Engine(_)) && case.on_exit.sets() == Some(false) {
+                self.brain
+                    .delayed_tags
+                    .retain(|delayed| delayed.tag != tag || delayed.marked_by.is_some());
+            }
             self.tag_effect(tag, case.on_exit, 0.0);
         }
     }
@@ -1128,6 +1236,27 @@ impl<'a, W: World> Ctx<'a, '_, W> {
 
     fn nav_config(&self, kind: Option<NameId>) -> Option<usize> {
         self.arch.nav_config(kind?)
+    }
+
+    /// whether `nav` is a run at the target whose config picks a point toward the mob itself.
+    /// only the crawler's `RunToTarget_Faster` (0.5 to 1.5 m) is one. its tree has a plain
+    /// `RunToTarget` after it, and retail crawlers of that branch run in at that config's 1.5
+    /// m/s and lunge from 4.0 m (376 lunges). so the run does not plan (Inferred: where the
+    /// client drops it is Unknown). with it our crawler stood and lunged from 20 m
+    fn runs_at_itself(&self, nav: &NavigationParams) -> bool {
+        nav.nav_key.is_none()
+            && nav.motion.select_position.is_none()
+            && self
+                .nav_config(nav.motion.nav_config)
+                .and_then(|config| self.arch.nav_configs[config].select_position.as_ref())
+                .is_some_and(|pick| {
+                    pick.origin == PositionType::Own
+                        && pick.anchor == PositionType::Own
+                        && self.number(&pick.direction) != Some(ANCHOR_TO_ORIGIN)
+                })
+            && self
+                .task(&nav.cage.task)
+                .is_some_and(|task| self.rt.data().name(task) == COMBAT_RUN_TASK)
     }
 
     fn clearance(&self, ray: &crate::node::NavRayCast) -> bool {
@@ -1434,12 +1563,15 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                             .is_none_or(|(_, action)| self.world.can_play(action)))
             }
             NodeKind::Navigation(nav) => {
-                (nav.cage.nav_ray_cast.check_at_execution || self.clearance(&nav.cage.nav_ray_cast))
-                    && nav.nav_key.is_none_or(|key| {
-                        self.resolve(&Param::of_key(key))
-                            .and_then(Value::as_vec3)
-                            .is_some()
-                    })
+                !self.runs_at_itself(nav)
+                    && (nav.cage.nav_ray_cast.check_at_execution
+                        || self.clearance(&nav.cage.nav_ray_cast))
+                    && (nav.motion.select_position.is_some()
+                        || nav.nav_key.is_none_or(|key| {
+                            self.resolve(&Param::of_key(key))
+                                .and_then(Value::as_vec3)
+                                .is_some()
+                        }))
             }
             NodeKind::Strafe(strafe) => {
                 strafe.cage.nav_ray_cast.check_at_execution
@@ -2043,14 +2175,21 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 if cage.nav_ray_cast.check_at_execution && !self.clearance(&cage.nav_ray_cast) {
                     return LeafStart::Done(Status::Failure);
                 }
-                let tags = self.brain.tags.clone();
-                let has_tag = |tag: NameId| tags.contains(&tag);
                 let Some(task) = self.task(&cage.task) else {
                     return LeafStart::Done(Status::Failure);
                 };
                 let Some((action, cage_action)) = self.cage_action(task) else {
                     return LeafStart::Done(Status::Failure);
                 };
+                // The stun takes the body from the reaction that opened its window.
+                if cage_action.is_stun()
+                    && let Some((reaction, _)) = self.brain.reacting
+                    && let Some(reaction_cage) = data.cage_actions.get(reaction as usize)
+                {
+                    self.engine_tags(reaction, reaction_cage, false);
+                }
+                let tags = self.brain.tags.clone();
+                let has_tag = |tag: NameId| tags.contains(&tag);
                 // A task the tree waits for must end. An entry whose length is Unknown gives
                 // no end, so the mob stood in the task for good (live 2026-11-23, module test
                 // `a_turn_of_a_facing_blend_space_ends_by_the_angle_to_the_target`): it then
@@ -2097,7 +2236,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     return LeafStart::Done(Status::Success);
                 }
                 LeafStart::Wait(State::Leaf {
-                    done_at: Deadline::of(done_at),
+                    done_at: Deadline::of(done_at.map(|end| end + TREE_HEARS_END_MS)),
                     fail_at: Deadline::of(self.fail_at(&cage.fail_timeout)),
                 })
             }
@@ -2107,14 +2246,23 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 {
                     return LeafStart::Done(Status::Failure);
                 }
-                let destination = if let Some(key) = nav.nav_key {
-                    match self.resolve(&Param::of_key(key)).and_then(Value::as_vec3) {
-                        Some(point) => Destination::Point(point),
-                        None => return LeafStart::Done(Status::Failure),
-                    }
-                } else if let Some(params) = &nav.motion.select_position {
+                let destination = if let Some(params) = &nav.motion.select_position {
                     let board = board(self.rt, self.arch, self.world, &self.brain.facts);
                     match self.world.select_position(params, &board) {
+                        Some(point) => {
+                            // each step with a pick of its own and a key has `Selected_Pos`: the
+                            // charges of the boar, bear, elk and turkey and the sandworm's burrow.
+                            // the pick fills it. retail: 11 elks and reindeer ran theirs at 11 to
+                            // 14.5 m/s, the speed of the step (capture list 283 at 135.49 s)
+                            if let Some(key) = nav.nav_key {
+                                self.set_fact(key, Value::Vec3(point));
+                            }
+                            Destination::Point(point)
+                        }
+                        None => return LeafStart::Done(Status::Failure),
+                    }
+                } else if let Some(key) = nav.nav_key {
+                    match self.resolve(&Param::of_key(key)).and_then(Value::as_vec3) {
                         Some(point) => Destination::Point(point),
                         None => return LeafStart::Done(Status::Failure),
                     }
@@ -2596,6 +2744,32 @@ mod tests {
         );
     }
 
+    /// Retail: the next move of a mob starts one to three ticks after the end of the move before
+    /// it, never in the tick of that end.
+    #[test]
+    fn the_next_move_starts_a_tick_after_the_end_of_the_move_before() {
+        let mut build = Build::default();
+        let first = build.gore("Gore");
+        let second = build.gore("Bite");
+        let root = build.sequence(&[first, second]);
+        let data = build.finish(root);
+        let runtime = Runtime::new(data.clone());
+        let mut mob = brain(&data);
+        let end_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
+        let started = |now, mob: &mut Brain| {
+            let world = TestWorld {
+                now,
+                ..TestWorld::default()
+            };
+            let mut out = Vec::new();
+            mob.tick(&runtime, &world, &mut out);
+            played(&out, &data)
+        };
+        assert_eq!(started(0, &mut mob), ["Gore"]);
+        assert!(started(end_ms, &mut mob).is_empty(), "the tick of its end");
+        assert_eq!(started(end_ms + TICK_MS, &mut mob), ["Bite"]);
+    }
+
     /// An action leaf the sim cannot run fails: its sequence does not go on, and no
     /// `Command::Action` goes out; one it runs goes out and the sequence goes on.
     #[test]
@@ -2727,7 +2901,12 @@ mod tests {
         let done_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
         assert!(run(&data, &mut mob, &mut world, done_ms - TICK_MS).is_empty());
         assert_eq!(
-            run(&data, &mut mob, &mut world, done_ms + TICK_MS),
+            run(
+                &data,
+                &mut mob,
+                &mut world,
+                done_ms + TREE_HEARS_END_MS + TICK_MS
+            ),
             ["Idle"]
         );
     }
@@ -3402,7 +3581,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(played(&out), vec![(0, Some(turn_ends_ms))]);
-        world.now = turn_ends_ms;
+        world.now = turn_ends_ms + TREE_HEARS_END_MS;
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert_eq!(
@@ -3431,7 +3610,7 @@ mod tests {
                 .any(|command| matches!(command, Command::PlayTask { action: 1, .. }))
         };
         assert!(!plays_gore(&out), "the turn plays first");
-        world.now = ms_of(f64::from(UNKNOWN_LENGTH_S));
+        world.now = ms_of(f64::from(UNKNOWN_LENGTH_S)) + TREE_HEARS_END_MS;
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert!(plays_gore(&out), "the gore follows the turn");
@@ -3472,6 +3651,73 @@ mod tests {
         world.now = 533;
         mob.tick(&runtime, &world, &mut out);
         assert_eq!(played(&out, &data), ["Gore"]);
+    }
+
+    /// the boar's `ChargeCloseRange`: `NavKey` `Selected_Pos` and a pick of its own, and no
+    /// `SelectPosition` step before it
+    #[test]
+    fn a_charge_picks_the_place_that_its_key_names() {
+        const CHARGE: &str = "Attack_Charge_CAGE_Task";
+        let mut build = Build::default();
+        let root = build.navigation_to(CHARGE, None, PositionType::Target);
+        let key = build.key(EngineKey::SelectedPos.name());
+        let mut data = build.finish(root);
+        let NodeKind::Navigation(nav) = &mut data.nodes[root as usize].kind else {
+            panic!("a walk");
+        };
+        nav.nav_key = Some(key);
+        let runtime = Runtime::new(data.clone());
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &TestWorld::default(), &mut out);
+        let [
+            Command::Navigate {
+                destination: Destination::Point(place),
+                ..
+            },
+        ] = out[..]
+        else {
+            panic!("{out:?}");
+        };
+        assert_eq!(mob.fact(key), Some(Value::Vec3(place)));
+    }
+
+    /// the crawler's tree: the run whose config picks a point at the mob itself does not plan,
+    /// the plain run after it does
+    #[test]
+    fn a_run_at_the_mob_itself_leaves_its_place_to_the_next_run() {
+        const AT_ITSELF: &str = "RunToTarget_Faster";
+        const AT_TARGET: &str = "RunToTarget";
+        let mut build = Build::default();
+        let runs =
+            [AT_ITSELF, AT_TARGET].map(|config| build.navigation(COMBAT_RUN_TASK, Some(config)));
+        let kinds = [AT_ITSELF, AT_TARGET].map(|config| build.name(config));
+        let root = build.selector(&runs);
+        let mut data = build.finish(root);
+        data.archetypes[0].nav_configs = [PositionType::Own, PositionType::Target]
+            .into_iter()
+            .zip(kinds)
+            .map(|(origin, kind)| crate::data::NavConfig {
+                select_position: Some(SelectPositionParams {
+                    anchor: PositionType::Own,
+                    ..crate::build::point_pick(origin)
+                }),
+                ..crate::build::run_config(kind)
+            })
+            .collect();
+        let runtime = Runtime::new(data.clone());
+        let mut out = Vec::new();
+        brain(&data).tick(&runtime, &TestWorld::default(), &mut out);
+        assert!(
+            matches!(
+                out[..],
+                [Command::Navigate {
+                    config: Some(1),
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]

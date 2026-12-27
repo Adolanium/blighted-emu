@@ -98,7 +98,7 @@ const TRUE_TEXT: &str = "true";
 /// Half, for half extents and half lengths.
 const HALF: f32 = 0.5;
 /// The character's forward in its own space (x right, y forward, z up).
-const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
+pub(crate) const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
 /// Milliseconds per second.
 pub const MS_PER_SECOND: f64 = 1_000.0;
 
@@ -342,6 +342,36 @@ fn numbers(clip: &ProcClip, keys: [&str; 3]) -> Result<[f32; 3], String> {
         number(clip, keys[1])?,
         number(clip, keys[2])?,
     ])
+}
+
+/// A clip of a sphere of `radius_m` that hangs on `joint` of the character from the start of its
+/// entry to the end, moved by `offset_m` and turned by `turn_deg` in the joint's space.
+pub(crate) fn joint_clip(
+    joint: &str,
+    offset_m: [f32; 3],
+    turn_deg: [f32; 3],
+    radius_m: f32,
+) -> ProcClip {
+    let numbers = |keys: [&'static str; 3], values: [f32; 3]| {
+        keys.into_iter()
+            .zip(values)
+            .map(|(key, value)| (key.to_owned(), value.to_string()))
+    };
+    ProcClip {
+        kind: String::new(),
+        start_s: 0.0,
+        end_s: None,
+        params: [
+            (JOINT_NAME.to_owned(), joint.to_owned()),
+            (SHAPE_TYPE.to_owned(), SHAPE_SPHERE.to_owned()),
+            (RADIUS.to_owned(), radius_m.to_string()),
+        ]
+        .into_iter()
+        .chain(numbers(OFFSETS, offset_m))
+        .chain(numbers(ROTATIONS, turn_deg))
+        .collect(),
+        layer: 0,
+    }
 }
 
 /// The shape of damage clip `clip`; `None` for `MeleeAttackShapeCastTypeNone`.

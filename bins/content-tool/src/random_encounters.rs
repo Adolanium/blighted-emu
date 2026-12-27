@@ -193,13 +193,15 @@ fn volume_of(
 fn scene_mob(script: &SliceScript, entity: &ScriptEntity, frame: &Transform) -> Option<SceneMob> {
     entity.spawner.as_ref()?;
     let variant = entity.variant.as_ref()?;
+    let place = frame.then(&script.placement_of(entity.id));
     Some(SceneMob {
         vitals_id: variant.vitals_id.clone(),
         category_id: variant.category_id.clone(),
         level: variant.level,
         takes_area_level: variant.takes_area_level,
         takes_area_postfix: variant.takes_area_postfix,
-        position: position_of(&frame.then(&script.placement_of(entity.id))),
+        position: position_of(&place),
+        yaw_rad: place.facing_rad(),
         luck_percent: entity.luck_percent,
         time_of_day: entity.time_of_day,
         respawn: None,

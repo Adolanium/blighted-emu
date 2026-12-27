@@ -13,6 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
+use nw_formats::mannequin::ValueCompare;
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -26,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 15;
+const SCHEMA_VERSION: u32 = 17;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,16 @@ pub struct Vision {
     pub angle_deg: f32,
     /// `m_visionDistance` (metres; -1: none).
     pub distance_m: f32,
+}
+
+/// How far a creature hears a player that moves: the radii (`audioRadius`) of the noise list
+/// that its perception component names (`m_AIAudioTriggerConfiguration`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Hearing {
+    /// Of `Movement_Stand` (metres): a player who walks or runs upright.
+    pub moving_m: f32,
+    /// Of `Sprint_Stand` (metres).
+    pub sprinting_m: f32,
 }
 
 /// One `m_navConfigs` entry of the slice navigation profile.
@@ -111,6 +122,8 @@ pub struct Archetype {
     pub ambient_vision: Option<Vision>,
     /// `m_combatVisionProfile`.
     pub combat_vision: Option<Vision>,
+    /// Its noise list; `None` when the slice names none.
+    pub hearing: Option<Hearing>,
     /// `m_groupAggroDistance` (metres).
     pub group_aggro_distance: Option<f32>,
     /// `m_groupAggroShareCap`.
@@ -157,6 +170,9 @@ pub struct Archetype {
     /// (Observed: 141 character slices hold `AI_Enable_Stagger` there, the effect the
     /// `ActivateGrit` and `Reaction_Staggered` actions of `baseai_stagger.actionlist` test).
     pub initial_effects: Vec<NameId>,
+    /// `m_initialAbilities`: the abilities (`AbilityData`) the creature holds from its spawn (the
+    /// grave digger: `AI_Gravedigger_SiphonLifeSteal`).
+    pub abilities: Vec<NameId>,
     /// The slice's `GritComponent` has `m_useStaminaAsValue`: its grit value is its stamina, so
     /// a hit while its grit is on lowers the stamina (Observed: client reflection
     /// `FUN_1468e90f0`; set in the bear, brute, heavy, dragon and Seraphim slices).
@@ -167,6 +183,24 @@ pub struct Archetype {
     /// `fxscriptlist_npc_statuseffects` or a kind's own list): one half of the large body rule of
     /// its grit (`nw_content::combat::GritBody::of`).
     pub large_status_effects_fx: bool,
+    /// The beams of the slice's `BeamAttackComponent`, in its order: `SetBeamAttackActive`
+    /// switches them by name.
+    pub beams: Vec<Beam>,
+    /// What `SpawnProjectile` fires, for a slice with a `ProjectileSpawnerComponent`.
+    pub launcher: Option<Launcher>,
+    /// The launchers that the slice's own area spawners set up as the creature comes.
+    pub own_launchers: Vec<OwnLauncher>,
+}
+
+/// A launcher that a creature's own area spawner sets up at one of its places.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnLauncher {
+    /// Its slice (lower-case pak path).
+    pub slice: NameId,
+    /// Its place in the slice of the creature, metres.
+    pub at: [f32; 3],
+    /// Its facing there, radians.
+    pub yaw_rad: f32,
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs
@@ -256,6 +290,16 @@ pub enum CageCondition {
         /// `Max`, degrees.
         max_deg: i32,
     },
+    /// `<IsStunned/>`: a status effect stuns the mob.
+    Stunned,
+    /// `<IfDamagedByPowerLevel Comparison Value>`: the power level of the hit it reacts to
+    /// compares with `level` so.
+    DamagedByPower {
+        /// `Comparison`.
+        compare: ValueCompare,
+        /// `Value`.
+        level: i32,
+    },
     /// Any other test, by element name: the mob says whether it holds
     /// ([`MobCage::holds_test`]; the runtime holds no input or ability state).
     Other(NameId),
@@ -274,14 +318,39 @@ impl CageCondition {
         has_tag: &impl Fn(NameId) -> bool,
         has_marker: &impl Fn(NameId) -> bool,
     ) -> bool {
+        self.holds_in(has_tag, has_marker, HitFacts::default())
+    }
+
+    /// [`Self::holds`] in the reaction to a hit with the facts `hit`.
+    pub fn holds_hit(&self, has_tag: &impl Fn(NameId) -> bool, hit: HitFacts) -> bool {
+        self.holds_in(has_tag, &|_| false, hit)
+    }
+
+    fn holds_in(
+        &self,
+        has_tag: &impl Fn(NameId) -> bool,
+        has_marker: &impl Fn(NameId) -> bool,
+        hit: HitFacts,
+    ) -> bool {
         self.holds_with(&MobCage {
             has_tag,
             has_marker,
             has_effect: &|_| false,
             plays_fragment: &|_| false,
             holds_test: &|_| false,
+            hit,
             hit_angle_deg: None,
         })
+    }
+
+    /// Whether a part of it asks if the mob is stunned.
+    pub fn reads_stun(&self) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts.iter().any(Self::reads_stun),
+            Self::Not(part) => part.reads_stun(),
+            Self::Stunned => true,
+            _ => false,
+        }
     }
 
     /// Whether it holds for the mob `mob` tells of.
@@ -301,9 +370,23 @@ impl CageCondition {
                 let (min, max) = (*min_deg as f32, *max_deg as f32);
                 (min - ANGLE_TOLERANCE_DEG..=max + ANGLE_TOLERANCE_DEG).contains(&angle)
             }),
+            Self::Stunned => mob.hit.stunned,
+            Self::DamagedByPower { compare, level } => mob
+                .hit
+                .power_level
+                .is_some_and(|own| compare.holds(own, *level)),
             Self::Other(test) => (mob.holds_test)(*test),
         }
     }
+}
+
+/// What the conditions of a mob's reaction read of its hit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitFacts {
+    /// A status effect stuns the mob.
+    pub stunned: bool,
+    /// The power level of the hit; `None` when no hit is tested.
+    pub power_level: Option<i32>,
 }
 
 /// A marker that a fragment sets, in seconds after the fragment's start.
@@ -357,6 +440,8 @@ pub struct MobCage<'a> {
     /// Whether the test of that element name holds for it (a test with no variant of its own,
     /// such as `IfHasAttackTarget`); false for a test it does not know.
     pub holds_test: &'a dyn Fn(NameId) -> bool,
+    /// Its stun and the hit it reacts to.
+    pub hit: HitFacts,
     /// The side the hit that is tested came from, degrees from its facing (-180 to 180, positive
     /// to its right); `None` when no hit is tested.
     pub hit_angle_deg: Option<f32>,
@@ -545,6 +630,167 @@ impl FragmentLength {
             }
         }
     }
+}
+
+/// The kind of the [`ProcWindow`] that holds the path of a beam's bone over an entry of a
+/// creature whose beam hangs on one, and the parameter with the beam's name. Our own: the
+/// animation databases have no such clip.
+pub const BEAM_BONE_CLIP: &str = "BeamBone";
+/// See [`BEAM_BONE_CLIP`].
+pub const BEAM_NAME: &str = "BeamName";
+
+/// The `ProjectileSpawnerComponent` of a slice: how it shoots at a place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Launcher {
+    /// The XOR of the slice's main entity `Id` and that of the entity of the component.
+    pub child: u64,
+    /// The component `Id`.
+    pub component: u64,
+    /// Where its shots leave, in the slice, metres.
+    pub muzzle: [f32; 3],
+    /// How far a shot is raised as it leaves (`m_defaultFireAngleDeg`).
+    pub angle_deg: f32,
+    /// The gravity its speed is worked out with (`m_projectileGravity`).
+    pub gravity_mps2: f32,
+    /// How far from its aim point a shot may go (`m_accuracyRadius`), metres.
+    pub accuracy_m: f32,
+    /// Where it aims from the place of its target (`m_targetOffset`), metres.
+    pub target_offset: [f32; 3],
+    /// Its shot.
+    pub shot: LauncherShot,
+}
+
+/// The shot of a [`Launcher`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherShot {
+    /// The asset GUID of its slice (sub id 2).
+    pub asset: [u8; 16],
+    /// The component of its projectile state.
+    pub component: u64,
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// How it falls (`m_accel`), m/s².
+    pub fall_mps2: f32,
+    /// How long it flies at most (`m_flyingLifetime`), seconds.
+    pub flying_s: f32,
+    /// How long it stays where it hit (`m_stuckLifetime`), seconds.
+    pub stuck_s: f32,
+    /// The ranged attack that its state names, by its index in the database.
+    pub ranged_attack: u64,
+    /// How thick it is (`m_projectileRadius`), metres.
+    pub radius_m: f32,
+    /// The damage table that its state names, by its unique id.
+    pub table: NameId,
+    /// The row of it that its hit has.
+    pub row: NameId,
+    /// The row's place in the table.
+    pub row_index: u16,
+    /// What it spawns where it hits.
+    pub impact: Option<LauncherImpact>,
+}
+
+/// What the shot of a [`Launcher`] spawns where it lands (`m_spawnOnHitAsset`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherImpact {
+    /// The asset GUID of its slice (sub id 2).
+    pub asset: [u8; 16],
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// The component of its position state, when it has one.
+    pub position_component: Option<u64>,
+    /// Its delayed events, in component order; one that waits for a trigger has no delay.
+    pub delayed_events: Vec<DelayedEvent>,
+    /// How long it stands, seconds.
+    pub lasts_s: f32,
+    /// What hurts there.
+    pub hits: Vec<LauncherHit>,
+    /// What gives status effects there.
+    pub fields: Vec<LauncherField>,
+}
+
+/// A status effect area of a [`LauncherImpact`] (`AreaStatusEffectComponent`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherField {
+    /// `m_addStatusEffects`.
+    pub effects: Vec<NameId>,
+    /// The radius of its sphere, metres.
+    pub radius_m: f32,
+    /// `m_removeOnExit`: who leaves loses the effects.
+    pub remove_on_exit: bool,
+    /// `m_initialDelaySeconds`, in ms: from the entry to the first effects.
+    pub initial_delay_ms: u64,
+    /// `m_reapplicationDelaySeconds`, in ms: from one to the next; 0: once per entry.
+    pub reapply_ms: u64,
+    /// When it comes on, seconds from the landing.
+    pub from_s: f32,
+    /// When it goes off.
+    pub until_s: f32,
+}
+
+/// A damage volume of a [`LauncherImpact`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherHit {
+    /// `m_damageDataTable`.
+    pub table: NameId,
+    /// `m_damageDataEntry`.
+    pub row: NameId,
+    /// `m_baseDamage`; `None`: the launcher's own (`m_inheritVitalsBaseDamage`).
+    pub base_damage: Option<u32>,
+    /// The radius of its sphere, metres.
+    pub radius_m: f32,
+    /// `m_damageRate`: the seconds between two hits; `None`: it hits once.
+    pub every_s: Option<f32>,
+    /// When it comes on, seconds from the landing.
+    pub from_s: f32,
+    /// When it goes off.
+    pub until_s: f32,
+    /// Its collision filter meets the structures of a fort too.
+    pub structures: bool,
+}
+
+/// A beam of a creature (`BeamAttackData`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Beam {
+    /// `m_name`.
+    pub name: NameId,
+    /// Its place in the component's list, by which its replicated state names it.
+    pub index: u32,
+    /// Where it starts while no action of the creature moves its bone.
+    pub source: BeamSource,
+    /// `m_maxLength`.
+    pub length_m: f32,
+    /// `m_radius`.
+    pub radius_m: f32,
+    /// `m_beamSpeed`: how fast the end of a beam that follows its target walks.
+    pub speed_mps: f32,
+    /// `m_startDelayMs`.
+    pub delay_ms: u32,
+    /// Its collision filter meets the walls and the ground.
+    pub stopped_by_walls: bool,
+    /// What it does to a player it touches; `None`: it does not hurt.
+    pub hit: Option<BeamHit>,
+}
+
+/// Where a beam starts, in the creature's root space at model scale 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BeamSource {
+    /// The place, metres.
+    pub at: [f32; 3],
+    /// The way straight ahead of the thing it starts from; its length is that thing's scale.
+    pub ahead: [f32; 3],
+}
+
+/// The hit of a beam (`OffenseDamageData`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BeamHit {
+    /// `m_damageDataTable`.
+    pub table: NameId,
+    /// `m_damageDataEntry`.
+    pub row: NameId,
+    /// `m_damageRate`: the seconds between two hits on one that stays in it.
+    pub every_s: f32,
+    /// `m_blockStaminaDamage`.
+    pub block_stamina: f32,
 }
 
 /// A procedural clip of a fragment entry (`CAGE-Damage`, `Homing`): when it runs (seconds after
@@ -791,6 +1037,14 @@ impl CageAction {
         self.blocks
             .iter()
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
+    }
+
+    /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
+    /// (`Stun` of `baseai_stun.actionlist`: `r_Stun_Loop`, then `r_Stun_End`).
+    pub fn is_stun(&self) -> bool {
+        self.fragment_cases
+            .iter()
+            .any(|case| case.condition.reads_stun())
     }
 
     /// The fragment it plays as it starts for the mob `mob` tells of, with that fragment's
@@ -1270,18 +1524,33 @@ mod tests {
         const STAGGER_FRAGMENT: NameId = 6;
         const HAS_TARGET_TEST: NameId = 7;
         const UNKNOWN_TEST: NameId = 8;
+        const HEAVY_LEVEL: i32 = 3;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
             has_effect: &|effect| effect == RESET_AI,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
             holds_test: &|test| test == HAS_TARGET_TEST,
+            hit: HitFacts {
+                stunned: true,
+                power_level: Some(HEAVY_LEVEL),
+            },
             hit_angle_deg: None,
         };
         assert!(!CageCondition::Not(Box::new(CageCondition::Marker(DISABLE))).holds_with(&mob));
         // A test by its element name holds when the mob says so (`IfHasAttackTarget`).
         assert!(CageCondition::Other(HAS_TARGET_TEST).holds_with(&mob));
         assert!(!CageCondition::Other(UNKNOWN_TEST).holds_with(&mob));
+        // `StunBreakout` of `baseai_reaction.actionlist`: stunned by a hit over level 2.
+        let over_level = |level| CageCondition::DamagedByPower {
+            compare: ValueCompare::Above,
+            level,
+        };
+        assert!(CageCondition::Stunned.holds_with(&mob));
+        assert!(over_level(HEAVY_LEVEL - 1).holds_with(&mob));
+        assert!(!over_level(HEAVY_LEVEL).holds_with(&mob));
+        assert!(!CageCondition::Stunned.holds(&|_| true));
+        assert!(!over_level(0).holds(&|_| true), "no hit is tested");
         assert!(CageCondition::FragmentPlaying(STAGGER_FRAGMENT).holds_with(&mob));
         assert!(
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
@@ -1358,6 +1627,7 @@ mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
+                hit: HitFacts::default(),
                 hit_angle_deg: angle,
             });
             let length = CageAction::variant_of(variants, &|_| false).map(|v| v.length.clone());
@@ -1576,6 +1846,7 @@ mod tests {
                 auto_evaluation_s: None,
                 ambient_vision: None,
                 combat_vision: None,
+                hearing: None,
                 group_aggro_distance: None,
                 group_aggro_cap: None,
                 call_classes: Vec::new(),
@@ -1594,8 +1865,12 @@ mod tests {
                 nw_tags: Vec::new(),
                 triggers: Vec::new(),
                 initial_effects: Vec::new(),
+                abilities: Vec::new(),
                 grit_uses_stamina: false,
                 large_status_effects_fx: false,
+                beams: Vec::new(),
+                launcher: None,
+                own_launchers: Vec::new(),
             }],
             grids: vec![Grid {
                 path: 0,

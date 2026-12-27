@@ -401,7 +401,7 @@ struct EncounterMob {
 }
 
 /// A mob that a slice spawn's own delayed event makes later
-/// ([`nw_world::dungeon_scripts::TimedMob`]).
+/// ([`nw_world::dungeon_scripts::TimedMob`], [`TargetSlice::mob_delays_s`]).
 #[derive(Debug, Clone, PartialEq)]
 struct TimedDue {
     /// When it spawns.
@@ -415,6 +415,11 @@ struct TimedDue {
     stage: usize,
     /// When its slice spawn ends ([`EncounterMob::ends_ms`]).
     ends_ms: Option<u64>,
+    /// Its waypoints, the point it comes back at and its spawner of a slice of mixed mobs
+    /// ([`EncounterMob`]).
+    waypoints: Option<PatrolPath>,
+    refill_at: Option<[f32; 3]>,
+    member: Option<usize>,
 }
 
 /// An effect area of a standing hazard object ([`nw_world::dungeon_scripts::EffectArea`]).
@@ -2105,7 +2110,7 @@ fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
         if timed.ends_ms.is_some_and(|ends| ends <= now_ms) {
             continue;
         }
-        match host.spawn(&timed.mob, timed.at, None) {
+        match host.spawn(&timed.mob, timed.at, timed.waypoints.as_ref()) {
             Some(entity) => run.mobs.push(EncounterMob {
                 entity,
                 target: timed.target,
@@ -2113,10 +2118,10 @@ fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
                 stage: timed.stage,
                 died_ms: None,
                 gone: false,
-                refill_at: None,
+                refill_at: timed.refill_at,
                 ends_ms: timed.ends_ms,
                 of_object: false,
-                member: None,
+                member: timed.member,
             }),
             None => tracing::warn!(vitals = %timed.mob.vitals_id, "a timed spawn cannot spawn"),
         }
@@ -2383,11 +2388,13 @@ fn note_deaths(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
 
 /// Takes away the nested encounter cards of `run` with no living mob left.
 fn nested_due(run: &mut EncounterRun, host: &mut impl ScriptHost) {
-    let mobs = &run.mobs;
+    let (mobs, timed) = (&run.mobs, &run.timed);
     run.nested.retain(|nested| {
         let stands = mobs.iter().any(|mob| {
             !mob.gone && mob.died_ms.is_none() && (mob.target, mob.slice, mob.stage) == nested.place
-        });
+        }) || timed
+            .iter()
+            .any(|timed| (timed.target, timed.slice, timed.stage) == nested.place);
         if !stands {
             host.remove(nested.object);
         }
@@ -2733,6 +2740,9 @@ fn spawn_one(
                         slice,
                         stage,
                         ends_ms,
+                        waypoints: None,
+                        refill_at: None,
+                        member: None,
                     }));
                 if let Some(radius_m) = target_slice.detectable_radius_m {
                     run.deactivators.push(Deactivator {
@@ -2814,39 +2824,38 @@ fn spawn_one(
             // A spawner slice of mixed mobs makes each point spawner's mob at its own place.
             for (index, member) in members.iter().enumerate() {
                 let place = turned_point(member.offset, at, yaw_of(number));
-                spawn_mob(
+                mob_comes(
                     run,
                     host,
                     &member.mob,
                     (spawn.target, slice, stage),
                     (place, None),
                     target,
-                    Some(index),
+                    (index, Some(index), now_ms),
                 );
             }
             continue;
         }
         let refill = target.slices[slice].refill.as_ref();
-        for index in 0..per_spawn(slice) {
+        for index in 0..per_spawn(slice) as usize {
             // An area spawner's mobs stand at its points, turned with the spawn.
             let point = refill.and_then(|refill| {
                 let points = &refill.points;
-                let index = usize::try_from(index).ok()? % points.len().max(1);
                 points
-                    .get(index)
+                    .get(index % points.len().max(1))
                     .map(|point| turned_point(*point, at, yaw_of(number)))
             });
             let place = point.unwrap_or(at);
             let refill_at = refill.map(|_| place);
             let mob = alias_rolled(host, &target.slices[slice], mob, difficulty);
-            spawn_mob(
+            mob_comes(
                 run,
                 host,
                 mob,
                 (spawn.target, slice, stage),
                 (place, refill_at),
                 target,
-                None,
+                (index, None, now_ms),
             );
         }
     }
@@ -2902,6 +2911,50 @@ fn in_family<'a>(
         .collect()
 }
 
+/// Spawns mob `mob` as [`spawn_mob`] does, the one of number `index` of its spawn: at once, or when
+/// its own delayed event is due ([`TargetSlice::mob_delays_s`]).
+fn mob_comes(
+    run: &mut EncounterRun,
+    host: &mut impl ScriptHost,
+    mob: &TargetMob,
+    (target_index, slice, stage): (usize, usize, usize),
+    (at, refill_at): ([f32; 3], Option<[f32; 3]>),
+    target: &Target,
+    (index, member, now_ms): (usize, Option<usize>, u64),
+) {
+    let own = &target.slices[slice];
+    let delay_s = own.mob_delays_s.get(index).copied().unwrap_or_default();
+    if delay_s <= 0.0 {
+        let place = (target_index, slice, stage);
+        spawn_mob(run, host, mob, place, (at, refill_at), target, member);
+        return;
+    }
+    run.timed.push(TimedDue {
+        due_ms: now_ms.saturating_add(seconds_to_ms(delay_s)),
+        mob: mob.clone(),
+        at,
+        target: target_index,
+        slice,
+        stage,
+        ends_ms: None,
+        waypoints: waypoints_of(own, member).cloned(),
+        refill_at,
+        member,
+    });
+}
+
+/// The waypoints of a mob of `slice`: those of its spawner `member` of a slice of mixed mobs, else
+/// the slice's own.
+fn waypoints_of(slice: &TargetSlice, member: Option<usize>) -> Option<&PatrolPath> {
+    match member {
+        Some(index) => slice
+            .members
+            .get(index)
+            .and_then(|member| member.waypoints.as_ref()),
+        None => slice.waypoints.as_ref(),
+    }
+}
+
 /// Spawns mob `mob` of slice `slice` of target `target_index` for stage `stage` at `at`; an
 /// area spawner's mob keeps `refill_at`, the point it comes back at; a member of a spawner
 /// slice of mixed mobs (`member`, [`TargetSlice::members`]) walks its own waypoints. Its entity,
@@ -2915,15 +2968,7 @@ fn spawn_mob(
     target: &Target,
     member: Option<usize>,
 ) -> Option<u64> {
-    let own = &target.slices[slice];
-    let waypoints = match member {
-        Some(index) => own
-            .members
-            .get(index)
-            .and_then(|member| member.waypoints.as_ref()),
-        None => own.waypoints.as_ref(),
-    };
-    let entity = host.spawn(mob, at, waypoints);
+    let entity = host.spawn(mob, at, waypoints_of(&target.slices[slice], member));
     match entity {
         Some(entity) => run.mobs.push(EncounterMob {
             entity,
@@ -3167,8 +3212,7 @@ fn gather_clocks_due(
 /// `12-9_demonstorm2`: 566.711 s and 567.800 s, none by 579.728 s); the first portal opened
 /// again at 76.459 s, 15.45 s after its last swarmer's death. Inferred: the wait from the last
 /// death (bodies, then the respawn time: 10 to 15 s); the retail portal opened 0.45 s later than
-/// that range. Unknown: why each portal's swarmers showed 1.7 to 2.0 s and 3.0 to 3.3 s after
-/// the portal (both retail fights); ours come with the portal.
+/// that range. Each swarmer comes 1.5 s and 2.8 s after its portal ([`mob_comes`]).
 fn refill_due(
     encounter: &Encounter,
     run: &mut EncounterRun,
@@ -3196,7 +3240,11 @@ fn refill_due(
         let group: Vec<usize> = (0..run.mobs.len())
             .filter(|other| shares_refill_point(&run.mobs[*other], &run.mobs[index]))
             .collect();
-        if group.iter().any(|other| run.mobs[*other].died_ms.is_none()) {
+        let own = (target, slice, stage);
+        let comes = run.timed.iter().any(|timed| {
+            (timed.target, timed.slice, timed.stage) == own && timed.refill_at == Some(at)
+        });
+        if comes || group.iter().any(|other| run.mobs[*other].died_ms.is_none()) {
             continue;
         }
         let last_death_ms = group
@@ -3229,7 +3277,8 @@ fn refill_due(
     run.refills = later;
     let difficulty = encounter.difficulty;
     // The points whose nested objects came back in this tick: one for the mobs of one point.
-    let mut points_back: Vec<(usize, usize, [f32; 3])> = Vec::new();
+    // Each with the number of its mobs that came back.
+    let mut points_back = Vec::new();
     for refill in due {
         let Some(target) = encounter.targets.get(refill.target) else {
             continue;
@@ -3257,20 +3306,27 @@ fn refill_due(
             continue;
         };
         let point = (refill.target, refill.slice, refill.at);
-        if !points_back.contains(&point) {
-            points_back.push(point);
-            spawn_nested_objects(host, slice, refill.at, refill_yaw(encounter, &refill));
-        }
+        let index = match points_back.iter_mut().find(|(back, _)| *back == point) {
+            Some((_, came)) => {
+                *came += 1;
+                *came
+            }
+            None => {
+                points_back.push((point, 0_usize));
+                spawn_nested_objects(host, slice, refill.at, refill_yaw(encounter, &refill));
+                0
+            }
+        };
         let mob = alias_rolled(host, slice, mob, difficulty);
         let place = (refill.target, refill.slice, refill.stage);
-        spawn_mob(
+        mob_comes(
             run,
             host,
             mob,
             place,
             (refill.at, Some(refill.at)),
             target,
-            None,
+            (index, None, now_ms),
         );
     }
 }
@@ -3496,17 +3552,24 @@ fn spawner_mob<'a>(
 /// Whether encounter mob `mob` is one of target `target`: its slice, a slice its spawner slice
 /// spawns ([`TargetSlice::spawned_slices`]) or its vitals row is one of the target's.
 fn is_of(encounter: &Encounter, mob: &EncounterMob, target: usize) -> bool {
-    if mob.of_object {
-        return false;
-    }
+    !mob.of_object && comes_from(encounter, (mob.target, mob.slice, mob.member), target)
+}
+
+/// Whether a mob of slice `slice` of target `of`, its spawner `member` of a slice of mixed mobs, is
+/// one of target `target` ([`is_of`]).
+fn comes_from(
+    encounter: &Encounter,
+    (of, slice, member): (usize, usize, Option<usize>),
+    target: usize,
+) -> bool {
     let Some(own) = encounter
         .targets
-        .get(mob.target)
-        .and_then(|own| own.slices.get(mob.slice))
+        .get(of)
+        .and_then(|own| own.slices.get(slice))
     else {
         return false;
     };
-    if let Some(member) = mob.member.and_then(|index| own.members.get(index)) {
+    if let Some(member) = member.and_then(|index| own.members.get(index)) {
         // A member of a spawner slice of mixed mobs is its spawner slice's, its own creature
         // slice's and its own row's mob: the cave summoner ends the wave that tracks it.
         return encounter.targets.get(target).is_some_and(|wanted| {
@@ -3735,6 +3798,10 @@ fn objective_met(
             let spawned_all = run.stages[stage].due.is_empty()
                 && !run.refills.iter().any(|refill| refill.stage == stage)
                 && !run
+                    .timed
+                    .iter()
+                    .any(|timed| timed.stage == stage && timed.ends_ms.is_none())
+                && !run
                     .picked
                     .iter()
                     .any(|picked| picked.stage == stage && picked.due_ms.is_some());
@@ -3796,6 +3863,10 @@ fn run_actions(
                 run.entity_events.push((*entity, *event, now_ms));
             }
             StageAction::DestroySlice { target } => {
+                run.timed.retain(|timed| {
+                    let own = (timed.target, timed.slice, timed.member);
+                    target.is_some_and(|target| !comes_from(encounter, own, target))
+                });
                 for index in 0..run.mobs.len() {
                     let matches =
                         target.is_none_or(|target| is_of(encounter, &run.mobs[index], target));
@@ -3816,6 +3887,9 @@ fn run_actions(
             // with `KillSpawns` tracks a spawn of an earlier top stage.
             StageAction::KillSpawns => {
                 let top = encounter.top_stages.contains(&stage);
+                run.timed.retain(|timed| {
+                    timed.ends_ms.is_some() || !(top || is_under(encounter, timed.stage, stage))
+                });
                 for index in 0..run.mobs.len() {
                     let mob = &run.mobs[index];
                     if !mob.gone
@@ -3915,7 +3989,7 @@ impl ScriptHost for SimHost<'_> {
         {
             self.world.encounter_objects.add_object_look(slice, look);
         }
-        self.world.encounter_objects.spawn(slice, at, yaw_deg)
+        self.world.spawn_tree_object(slice, at, yaw_deg, None)
     }
 
     fn is_defended_object(&self, slice: &str) -> bool {
@@ -7207,6 +7281,80 @@ mod tests {
     /// together, never alone; his death takes his swarmers (retail: both living swarmers went to
     /// 0 health at his death, 77.876 s).
     #[test]
+    fn mobs_of_a_spawner_slice_come_at_their_delayed_events() {
+        use nw_world::dungeon_scripts::AreaRefill;
+        const VITALS: &str = "Corruption_Swarmer_Chaplain_Minion";
+        const DELAYS_S: [f32; 2] = [1.5, 2.8];
+        const DELAYS_MS: [u64; 2] = [1_500, 2_800];
+        const RESPAWN_MS: u64 = 3_000;
+        let wave = Stage {
+            name: "Wave_01 - Portal".to_owned(),
+            spawns: vec![Spawn {
+                target: 0,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, 0, false)],
+            ..Stage::default()
+        };
+        let portal = Target {
+            name: "Portal".to_owned(),
+            slices: vec![TargetSlice {
+                path: "slices/test_minionspawn.dynamicslice".to_owned(),
+                mob: Some(TargetMob {
+                    vitals_id: VITALS.to_owned(),
+                    level: 5,
+                    ..TargetMob::default()
+                }),
+                mobs_per_spawn: 2,
+                mob_delays_s: DELAYS_S.to_vec(),
+                refill: Some(AreaRefill {
+                    respawn_s: [3.0, 3.0],
+                    points: Vec::new(),
+                }),
+                ..TargetSlice::default()
+            }],
+        };
+        let encounter = Encounter {
+            name: "Portal".to_owned(),
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0],
+            stages: vec![wave],
+            targets: vec![portal],
+            ..Encounter::default()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        let mut came = Vec::new();
+        let mut run_to = |run: &mut DungeonRun, host: &mut Host, from: u64, to: u64| {
+            for now in from..to {
+                let before = host.spawned.len();
+                run.tick(host, &view(&[PLACE]), &[], now);
+                came.extend((before..host.spawned.len()).map(|_| now));
+            }
+            came.clone()
+        };
+        let first = run_to(&mut run, &mut host, T0, T0 + 4_000);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first[1] - first[0], DELAYS_MS[1] - DELAYS_MS[0]);
+        assert!(first[0] >= T0 + DELAYS_MS[0], "not with the portal");
+        assert_eq!(stage_status(&run, 0), StageStatus::Running);
+
+        // Both die: the portal is back after the bodies and the respawn time, and its mobs come at
+        // the same delays.
+        host.health.insert(1, 0);
+        host.health.insert(2, 0);
+        let died = T0 + 4_000;
+        let back = died + GROUP_REFILL_BODIES_MS + RESPAWN_MS;
+        let all = run_to(&mut run, &mut host, died, back + DELAYS_MS[1] + 10);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert!((back + DELAYS_MS[0]..back + DELAYS_MS[0] + 10).contains(&all[2]));
+        assert_eq!(all[3] - all[2], DELAYS_MS[1] - DELAYS_MS[0]);
+    }
+
+    #[test]
     fn the_real_valoth_encounter_opens_his_portals_in_his_phase_one() {
         use nw_content::layout::repo_layout;
         use nw_world::dungeon_scripts::{DungeonScripts, OPEN_WORLD_LEVEL};
@@ -7225,6 +7373,9 @@ mod tests {
         const PORTAL_SLICE: &str =
             "slices/encounters/msq/damned_cultist_chaplain_portal.dynamicslice";
         const PER_PORTAL: usize = 2;
+        /// The delayed events of the minion spawner (retail: 1,533 to 1,535 ms and 2,798 to
+        /// 2,800 ms after its card in all four portals).
+        const SWARMER_AFTER_MS: [u64; PER_PORTAL] = [1_500, 2_800];
         const NEAR_M: f32 = 0.2;
         const STEP_MS: u64 = 100;
         const PHASE_0_MS: u64 = 30_000;
@@ -7277,7 +7428,7 @@ mod tests {
         let phase_ms = run_for(&mut run, &mut host, 0);
         let mut seen = 0;
         let mut came: Vec<(u64, [f32; 3])> = Vec::new();
-        for _ in 0..(PORTAL_AFTER_S[2] * MS_PER_S + MS_PER_S) / STEP_MS {
+        for _ in 0..(PORTAL_AFTER_S[2] * MS_PER_S + SWARMER_AFTER_MS[1] + MS_PER_S) / STEP_MS {
             let tick_ms = run_for(&mut run, &mut host, STEP_MS);
             let swarmers = spawned_of(&host, SWARMER);
             came.extend(
@@ -7290,8 +7441,9 @@ mod tests {
         assert_eq!(came.len(), PORTALS.len() * PER_PORTAL, "{came:?}");
         for (index, (after_ms, place)) in came.iter().enumerate() {
             let portal = index / PER_PORTAL;
+            let due_ms = PORTAL_AFTER_S[portal] * MS_PER_S + SWARMER_AFTER_MS[index % PER_PORTAL];
             assert!(
-                after_ms / MS_PER_S == PORTAL_AFTER_S[portal],
+                (due_ms..due_ms + MS_PER_S).contains(after_ms),
                 "swarmer {index} at {after_ms} ms"
             );
             let [x, y] = PORTALS[portal];
@@ -7301,7 +7453,7 @@ mod tests {
             );
         }
 
-        // Each portal's swarmers come with their portal, at its place and turn.
+        // Each portal's swarmers come at its place and turn.
         let portals = spawned_of(&host, PORTAL_SLICE);
         assert_eq!(portals.len(), PORTALS.len(), "{:?}", host.spawned);
         for ((_, place), [x, y]) in portals.iter().zip(PORTALS) {
@@ -7337,7 +7489,7 @@ mod tests {
         host.health.insert(first_pair[1], 0);
         run_for(&mut run, &mut host, COMEBACK_MS - STEP_MS);
         assert_eq!(spawned_of(&host, SWARMER).len(), came.len(), "not yet");
-        run_for(&mut run, &mut host, 2 * STEP_MS);
+        run_for(&mut run, &mut host, 2 * STEP_MS + SWARMER_AFTER_MS[1]);
         assert_eq!(
             spawned_of(&host, SWARMER).len(),
             came.len() + PER_PORTAL,

@@ -66,7 +66,7 @@
 //! Observed (client `FUN_1435c3ed0`): the client offers such an interact only then; the object
 //! itself is shown to every player alike. Inferred: the server refuses as the client does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
@@ -113,6 +113,8 @@ use crate::server::SERVER_EPOCH_UNIX_MS;
 
 mod node_share;
 pub(super) mod wall_cannon;
+
+pub(super) use node_share::CorpseShare;
 
 use wall_cannon::{CannonPlay, CannonStep, cannon_timeline_end_s};
 
@@ -342,6 +344,10 @@ enum GatherRefusal {
     NoFfaFlag,
     /// The player does not hold the gatherable's `RequiredStatusEffect`.
     NoEffect,
+    /// The player has not read the lore pages that the chest's lock asks for.
+    NoLorePage,
+    /// The chest's lock is closed.
+    Locked,
 }
 
 /// A gather that runs.
@@ -407,6 +413,11 @@ impl OpenGather {
     /// Whether it gathers the level's node `target`.
     fn of_node(&self, target: &[u8; RAW_ID_LEN]) -> bool {
         self.mob.is_none() && self.object.is_none() && !self.water && self.request.target == *target
+    }
+
+    /// The mob it skins; `None` for another gather.
+    pub(super) const fn mob(&self) -> Option<u64> {
+        self.mob
     }
 
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
@@ -764,9 +775,8 @@ impl SimWorld {
         let point = match mob {
             None if object.is_some() => Some(None),
             Some(mob) => self
-                .mobs
-                .places(mob)
-                .filter(|(at, _)| at.horizontal_distance(position) <= GATHER_REACH_M)
+                .corpse_place(mob)
+                .filter(|at| at.horizontal_distance(position) <= GATHER_REACH_M)
                 .map(|_| None),
             None => request
                 .gatherable
@@ -807,6 +817,10 @@ impl SimWorld {
             Err(GatherRefusal::Opened)
         } else if !self.quest_opens(number, &request) {
             Err(GatherRefusal::NotOnQuest)
+        } else if object.is_some_and(|object| !self.lock_opens_for(entity, object)) {
+            Err(GatherRefusal::NoLorePage)
+        } else if node_at.is_some_and(|at| self.loot_locks.covers(at)) {
+            Err(GatherRefusal::Locked)
         } else if self.holds_tool(entity, &gatherable) {
             self.meets_gather_rule(entity, &gatherable, request.gatherable)
         } else {
@@ -970,6 +984,9 @@ impl SimWorld {
             instanced,
             group: group.is_some(),
         });
+        if let Some(mob) = mob {
+            self.corpse_share.changed(mob);
+        }
         if group.is_some() {
             let keeps = self.keeps_progress(&request);
             self.regroup(&request.target, keeps, now_ms, Some(number));
@@ -994,8 +1011,7 @@ impl SimWorld {
         kind: Option<u32>,
     ) -> Option<(Position, (f32, [f32; 3]))> {
         if let Some(mob) = mob {
-            let (at, _) = self.mobs.places(mob)?;
-            return Some((at, (0.0, crate::player_content::UP)));
+            return Some((self.corpse_place(mob)?, (0.0, crate::player_content::UP)));
         }
         if let Some((point, at)) = point {
             return Some((at, self.content.gather_spots.at(point)));
@@ -1224,6 +1240,20 @@ impl SimWorld {
         self.gate_opens(number, gate, request.gatherable)
     }
 
+    /// Whether player `entity` has the achievements that lock `object` asks for; true for an
+    /// object that is no lock.
+    fn lock_opens_for(&self, entity: Entity, object: u64) -> bool {
+        self.loot_locks.required(object).is_none_or(|required| {
+            self.world.get::<Player>(entity).is_some_and(|player| {
+                crate::player_content::requirement_met(required, |achievement| {
+                    player
+                        .flow
+                        .has_achievement(&self.achievement_rules, achievement)
+                })
+            })
+        })
+    }
+
     /// Whether the quest gate `gate` of an object that gathers `gatherable` is open to player
     /// `number`: no gate, an active task of its quests that names a tag of the gate, or its
     /// puzzle's turn.
@@ -1432,14 +1462,16 @@ impl SimWorld {
             .filter(|skinned_ms| *skinned_ms >= died_ms)
     }
 
-    /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins.
+    /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins, of this
+    /// sim or of the one beside it ([`node_share`]).
     fn start_skinning(&self, mob: u64, number: u64) -> Result<(), ()> {
-        let dead = self.mobs.health(mob) == Some(0);
-        let taken = self
-            .mobs
-            .died_ms(mob)
-            .and_then(|died_ms| self.skinned_ms(mob, died_ms))
-            .is_some()
+        let dead = self.corpse_place(mob).is_some();
+        let skinned = match self.mobs.died_ms(mob) {
+            Some(died_ms) => self.skinned_ms(mob, died_ms).is_some(),
+            None => self.skinned.contains_key(&mob),
+        };
+        let taken = skinned
+            || self.corpse_share.in_work(mob)
             || self
                 .open_gathers
                 .iter()
@@ -1467,9 +1499,14 @@ impl SimWorld {
         self.cannon_shots_due(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
         self.use_owed_objects(now_ms);
-        let (mobs, objects) = (&self.mobs, &self.encounter_objects);
+        let gone: Vec<u64> = self
+            .kept_gathers
+            .mobs()
+            .filter(|mob| self.corpse_place(*mob).is_none())
+            .collect();
+        let objects = &self.encounter_objects;
         self.kept_gathers.retain(|kept| {
-            kept.mob.is_none_or(|mob| mobs.health(mob) == Some(0))
+            kept.mob.is_none_or(|mob| !gone.contains(&mob))
                 && kept
                     .start_object
                     .is_none_or(|object| objects.stands(object))
@@ -1695,6 +1732,7 @@ impl SimWorld {
         match gather.mob {
             Some(mob) => {
                 self.skinned.insert(mob, now_ms);
+                self.corpse_share.changed(mob);
             }
             None if gather.water => {}
             // A catacombs chest stays, emptied, and feeds the run's pool ([`super::catacombs`]).
@@ -2328,8 +2366,9 @@ impl SimWorld {
         let gather = self.open_gathers.remove(at);
         self.tool_back_from_hand(number);
         self.keep_work_left(&gather, now_ms);
-        if gather.mob.is_none() {
-            self.nodes.release(&gather.request.target, number);
+        match gather.mob {
+            Some(mob) => self.corpse_share.changed(mob),
+            None => self.nodes.release(&gather.request.target, number),
         }
         if gather.group {
             let keeps = self.keeps_progress(&gather.request);
@@ -2434,6 +2473,11 @@ impl KeptGathers {
                 self.take(&target);
             }
         }
+    }
+
+    /// The mobs whose corpses have work left.
+    fn mobs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.by_target.values().filter_map(|kept| kept.mob)
     }
 
     /// Keeps only the work for which `stays` holds.
@@ -3970,6 +4014,73 @@ pub(crate) mod tests {
         assert_eq!(card[0], "060c010104");
         world.gather_open_world(entity, NUMBER, open, &[], end_ms + RESPAWN_AT_MS);
         assert_eq!(world.open_gathers.len(), 1, "it opens again");
+    }
+
+    /// The tarot chest of cards 1 and 16 (`17DW_ArcanaLock_Chest_01_16`): its lid opens with
+    /// both pages read, and the chest under it once the lid is open.
+    #[test]
+    fn a_locked_chest_opens_only_with_the_pages_its_lock_asks_for() {
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::loot_locks::{LockKind, LootLock, LootLocks};
+
+        use super::super::level_flow::AchievementRules;
+        const LID: &str = "17DW_ArcanaLock_Chest";
+        const CHEST: &str = "LootContainer_Elite";
+        const PAGES: [&str; 2] = [
+            "Lore_unlock_Topic_17_Nighthaven_Title_03_01",
+            "Lore_unlock_Topic_17_Nighthaven_Title_03_16",
+        ];
+        let (mut world, entity) = admitted();
+        world.achievement_rules = AchievementRules::of(
+            &AchievementIndexes::build([(PAGES[0].to_owned(), 1), (PAGES[1].to_owned(), 2)]),
+            &[],
+        );
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(LID, true), gatherable(CHEST, true)]);
+        world.content = Arc::new(content);
+        place_nodes(&mut world, NUMBER, &[CHEST]);
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let file = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([7; RAW_ID_LEN]),
+                place: 1,
+                ..LockKind::default()
+            }],
+            locks: vec![LootLock {
+                position: [at.x, at.y, at.z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                gatherable: LID.to_owned(),
+                required: Some(PAGES.join(" && ")),
+                ..LootLock::default()
+            }],
+        };
+        world.loot_locks = super::super::loot_locks::LiveLocks::build(&file, &mut world.stations);
+        let [(_, target)] = world.loot_locks.refs()[..] else {
+            panic!("one lid stands");
+        };
+        let lid = InteractionRequest {
+            target,
+            ..request(1, 0, LID)
+        };
+        let chest = request(2, 0x21, CHEST);
+        for page in PAGES {
+            world.gather_open_world(entity, NUMBER, lid, &[], NOW);
+            assert!(world.open_gathers.is_empty(), "{page} is not read yet");
+            let rules = world.achievement_rules.clone();
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.flow.set_achievement(&rules, page);
+        }
+        world.gather_open_world(entity, NUMBER, chest, &[], NOW);
+        assert!(world.open_gathers.is_empty(), "the lid is on the chest");
+        world.gather_open_world(entity, NUMBER, lid, &[], NOW);
+        let end_ms = world.open_gathers.first().expect("the lid opens").end_ms;
+        world.gathers_due(end_ms);
+        world.gather_open_world(entity, NUMBER, chest, &[], end_ms);
+        assert_eq!(world.open_gathers.len(), 1, "the chest is free");
     }
 
     #[test]

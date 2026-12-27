@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
-use nw_content::player_abilities::{SpellBlast, SpellRow, hits_in_own_volume};
+use nw_content::player_abilities::{PulseVolume, SpellBlast, SpellRow, hits_in_own_volume};
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, DamageFalloff, Flight, HitCase, HitReaction,
     MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
@@ -50,6 +50,7 @@ use nw_formats::skeleton::Skeleton;
 use nw_world::level_script::{SliceScript, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
+use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::error::ToolError;
 use crate::melee_shapes::{
     ANIMATION_LIST_SUFFIX, BLEND_SPACE_SUFFIX, Bodies, CLIP_SUFFIX, ClipContext, DEFINITION_SUFFIX,
@@ -266,6 +267,10 @@ pub struct AnimationSources {
     pub slice_lastings: HashMap<String, u64>,
     /// The damage volumes of the spell slices, by lowercase prefab path ([`slice_blasts`]).
     pub slice_blasts: HashMap<String, Vec<SpellBlast>>,
+    /// The volume with a beat of the spell slices, by lowercase prefab path ([`slice_pulse`]).
+    pub slice_pulses: HashMap<String, PulseVolume>,
+    /// the spell slices whose volume meets the structures of a fort, by lowercase prefab path
+    pub structure_slices: BTreeSet<String>,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
@@ -506,11 +511,43 @@ fn area_lasting_ms(script: &SliceScript) -> Option<u64> {
         .map(delay_ms)
 }
 
+/// the collision filters of the detection volumes of the spell slice `root`
+fn slice_filters(root: &Element) -> Vec<String> {
+    slice_script(root)
+        .map(|script| {
+            script
+                .entities
+                .into_iter()
+                .filter(|entity| entity.detects)
+                .map(|entity| entity.detection_filter)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The damage volumes of the spell slice `root` ([`slice_script_blasts`]).
 pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
     slice_script(root)
         .map(|script| slice_script_blasts(&script))
         .unwrap_or_default()
+}
+
+/// The volume of the spell slice `script` that hits at a beat: the one on an entity that is on from
+/// the start and has a prism for its shape.
+fn slice_pulse(script: &SliceScript) -> Option<PulseVolume> {
+    script
+        .entities
+        .iter()
+        .filter(|entity| !entity.inactive_at_load)
+        .find_map(|entity| {
+            let (pulse, prism) = (entity.pulse.as_ref()?, entity.prism.as_ref()?);
+            Some(PulseVolume {
+                every_ms: delay_ms(pulse.rate_s),
+                damage_row: pulse.row.clone(),
+                corners: prism.corners.clone(),
+                height_m: prism.height,
+            })
+        })
 }
 
 /// The damage volumes of the spell slice `script`, in stream order: each explosion cast of an
@@ -701,6 +738,16 @@ pub(crate) fn slice_path(prefab: &str) -> String {
     format!("{SLICE_PREFIX}{prefab}{SLICE_SUFFIX}")
 }
 
+/// The slice of the ammunition `ammo`.
+pub(crate) fn ammo_slice(tables: &Tables, ammo: &str) -> Option<String> {
+    tables
+        .ammo_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .find(|row| row.ammo_id.eq_ignore_ascii_case(ammo))
+        .map(|row| slice_path(&row.ammo_prefab_path))
+}
+
 /// What the player weapon rows of one `MannequinTag` cell say of their stance: the attach
 /// database, ranged profile and ammo prefab of the last row, the equip types and character
 /// definitions of all.
@@ -758,6 +805,8 @@ pub struct BundleRows {
     /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read. The spells of
     /// [`hits_in_own_volume`] are read too: their slice says when they hit.
     area_spell_prefabs: BTreeSet<String>,
+    /// the prefabs of all `SpellData` rows: only their volumes are read
+    spell_prefabs: BTreeSet<String>,
 }
 
 impl BundleRows {
@@ -853,6 +902,13 @@ impl BundleRows {
             .filter_map(|row| row.spell_prefab_path.clone())
             .filter(|prefab| !prefab.trim().is_empty())
             .collect();
+        let spell_prefabs = tables
+            .spell_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| row.spell_prefab_path.clone())
+            .filter(|prefab| !prefab.trim().is_empty())
+            .collect();
         let mut weapon_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for item in tables
             .master_item_definitions
@@ -881,6 +937,7 @@ impl BundleRows {
             weapon_classes,
             ranged_spell_prefabs,
             area_spell_prefabs,
+            spell_prefabs,
         }
     }
 
@@ -893,6 +950,7 @@ impl BundleRows {
             weapon_classes,
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
+            spell_prefabs: BTreeSet::new(),
         }
     }
 
@@ -1049,10 +1107,10 @@ pub(crate) fn fragment_attack(
     .flatten()
     .collect();
     // The clips of `kind` that may play, each with its run-time condition (`None`: always;
-    // [`AnimationSources::clip_play`]), of the first fragment that has one, and its context. A
+    // [`AnimationSources::clip_play`]), of each fragment that has one, with its context. A
     // clip that strikes allies only (`AffectAlliesOnly`: the flail blast's ally heal row) never
     // hits a foe: the spell of the action reaches the allies.
-    let clips_in = |kind: &'static str| {
+    let clips_of = |kind: &'static str| {
         fragments
             .iter()
             .map(|(fragment, context)| {
@@ -1067,7 +1125,13 @@ pub(crate) fn fragment_attack(
                     .collect::<Vec<_>>();
                 (clips, *context)
             })
-            .find(|(clips, _)| !clips.is_empty())
+            .filter(|(clips, _)| !clips.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let clips_in = |kind: &'static str| {
+        clips_of(kind)
+            .into_iter()
+            .next()
             .unwrap_or((Vec::new(), ClipContext::Character))
     };
     let length_s = player
@@ -1139,12 +1203,14 @@ pub(crate) fn fragment_attack(
     // A damage clip whose condition reads the character's state at run time stays (Observed:
     // `Ability_Flail_Slam`'s `Slam_Upgrade_Standard_Damage` tests `IfAbilityActive` and the kite
     // shield; read with tags alone it never held, and the slam struck nothing).
-    let (damage_clips, context) = clips_in(DAMAGE_CLIP);
-    let melee: Vec<ProcClip> = damage_clips
+    // The weapon's and the player's database both play, so the damage clips of both count: the
+    // flail's trip and the sword's charged second swing have one in each.
+    let melee: Vec<(ProcClip, ClipContext)> = clips_of(DAMAGE_CLIP)
         .into_iter()
-        .map(|(clip, _)| with_damage_end(clip, length_s))
+        .flat_map(|(clips, context)| clips.into_iter().map(move |(clip, _)| (clip, context)))
+        .map(|(clip, context)| (with_damage_end(clip, length_s), context))
         .collect();
-    if let Some(first) = melee.first() {
+    if let Some((first, _)) = melee.first() {
         let damage_row = first
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: damage clip without a row"))?;
@@ -1152,15 +1218,22 @@ pub(crate) fn fragment_attack(
             .and_then(Fragment::main_animation)
             .ok_or_else(|| format!("{fragment_name}: no animation for the shapes"))?;
         let weapon_clip = attach.and_then(Fragment::main_animation);
-        let body = match (context, body) {
-            (ClipContext::Weapon, Err(why)) => return Err(format!("{fragment_name}: {why}")),
-            (_, Ok(body)) => body.as_ref(),
-            (ClipContext::Character, Err(_)) => None,
-        };
         let mut shapes = Vec::new();
-        for clip in &melee {
-            let shape = melee_shape(&sources.bodies, body, body_clip, weapon_clip, clip, context)
-                .map_err(|why| format!("{fragment_name}: {why}"))?;
+        for (clip, context) in &melee {
+            let body = match (context, body) {
+                (ClipContext::Weapon, Err(why)) => return Err(format!("{fragment_name}: {why}")),
+                (_, Ok(body)) => body.as_ref(),
+                (ClipContext::Character, Err(_)) => None,
+            };
+            let shape = melee_shape(
+                &sources.bodies,
+                body,
+                body_clip,
+                weapon_clip,
+                clip,
+                *context,
+            )
+            .map_err(|why| format!("{fragment_name}: {why}"))?;
             let own_row = clip.param(DAMAGE_ROW).filter(|row| *row != damage_row);
             shapes.extend(shape.map(|shape| MeleeShape {
                 damage_row: own_row.map(str::to_owned),
@@ -1866,6 +1939,11 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         .into_iter()
         .map(|prefab| (slice_path(&prefab), prefab.to_lowercase()))
         .collect();
+    let spell_slices: HashMap<String, String> = rows
+        .spell_prefabs
+        .iter()
+        .map(|prefab| (slice_path(prefab), prefab.to_lowercase()))
+        .collect();
     let mut sources = AnimationSources {
         player: Vec::new(),
         attach: HashMap::new(),
@@ -1878,11 +1956,15 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         flights: HashMap::new(),
         slice_lastings: HashMap::new(),
         slice_blasts: HashMap::new(),
+        slice_pulses: HashMap::new(),
+        structure_slices: BTreeSet::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
+    let mut volume_filters: HashMap<String, Vec<String>> = HashMap::new();
+    let mut filters = CollisionFilters::default();
     source.for_each_entry(
         |path| {
             (path.starts_with(PLAYER_ADB_PREFIX) && path.ends_with(ADB_SUFFIX))
@@ -1893,8 +1975,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                 || (path.starts_with(INPUT_PROFILE_FOLDER) && path.ends_with(INPUT_PROFILE_SUFFIX))
                 || path == RANGED_ATTACK_DATABASE
                 || prefab_slices.contains_key(path)
+                || spell_slices.contains_key(path)
                 || path == PLAYER_DEFINITION
                 || path == EQUIP_TYPES
+                || path == COLLISION_FILTERS_ENTRY
                 || definitions.contains(path)
                 || (path.starts_with(PLAYER_ANIMATION_LIST_FOLDER)
                     && path.ends_with(ANIMATION_LIST_SUFFIX))
@@ -1909,25 +1993,40 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                 if let Some(root) = stream_root(&bytes) {
                     sources.ranged = ranged_attacks(&root);
                 }
+            } else if path == COLLISION_FILTERS_ENTRY {
+                if let Some(root) = stream_root(&bytes) {
+                    filters = CollisionFilters::of(&root);
+                }
             } else if path == EQUIP_TYPES {
                 if let Some(root) = stream_root(&bytes) {
                     sources.bodies.equip_attachments = equip_attachments(&root);
                 }
-            } else if let Some(prefab) = prefab_slices.get(path) {
+            } else if prefab_slices.contains_key(path) || spell_slices.contains_key(path) {
                 if let Some(root) = stream_root(&bytes) {
-                    if let Some(flight) = slice_flight(&root) {
-                        sources.flights.insert(prefab.clone(), flight);
+                    if let Some(prefab) = prefab_slices.get(path) {
+                        if let Some(flight) = slice_flight(&root) {
+                            sources.flights.insert(prefab.clone(), flight);
+                        }
+                        if let Some(lasting_ms) = slice_lasting_ms(&root) {
+                            sources.slice_lastings.insert(prefab.clone(), lasting_ms);
+                        }
+                        let blasts = slice_blasts(&root);
+                        if !blasts.is_empty() {
+                            sources.slice_blasts.insert(prefab.clone(), blasts);
+                        }
+                        if let Some(pulse) = slice_script(&root)
+                            .ok()
+                            .and_then(|script| slice_pulse(&script))
+                        {
+                            sources.slice_pulses.insert(prefab.clone(), pulse);
+                        }
+                        let spawns = slice_spawns(&root);
+                        if !spawns.is_empty() {
+                            prefab_spawns.insert(prefab.clone(), spawns);
+                        }
                     }
-                    if let Some(lasting_ms) = slice_lasting_ms(&root) {
-                        sources.slice_lastings.insert(prefab.clone(), lasting_ms);
-                    }
-                    let blasts = slice_blasts(&root);
-                    if !blasts.is_empty() {
-                        sources.slice_blasts.insert(prefab.clone(), blasts);
-                    }
-                    let spawns = slice_spawns(&root);
-                    if !spawns.is_empty() {
-                        prefab_spawns.insert(prefab.clone(), spawns);
+                    if let Some(prefab) = spell_slices.get(path) {
+                        volume_filters.insert(prefab.clone(), slice_filters(&root));
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -1975,6 +2074,11 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
+    sources.structure_slices = volume_filters
+        .into_iter()
+        .filter(|(_, own)| own.iter().any(|filter| filters.meets_structures(filter)))
+        .map(|(prefab, _)| prefab)
+        .collect();
     let spawned = read_spawned_slices(source, prefab_spawns.values().flatten())?;
     for (prefab, spawns) in &prefab_spawns {
         let own = sources.slice_blasts.remove(prefab).unwrap_or_default();
@@ -2142,6 +2246,8 @@ mod tests {
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
+            slice_pulses: HashMap::new(),
+            structure_slices: BTreeSet::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }
@@ -2164,6 +2270,7 @@ mod tests {
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
+            spell_prefabs: BTreeSet::new(),
         }
     }
 
@@ -2236,6 +2343,39 @@ mod tests {
                 .any(|(cell, why)| cell == SWORD && why.contains("no animation for the shapes")),
             "{report:?}"
         );
+    }
+
+    /// As the flail's trip: the weapon's database holds one damage clip of the attack and the
+    /// player's a second one, on the hand.
+    #[test]
+    fn an_attack_hits_by_the_clips_of_the_weapon_and_of_the_player() {
+        const HAND_ROW: &str = "1H_Sword_Attack1_Hand";
+        const MARKER_LAYER: &str = r#"<ProcLayer>
+  <Blend ExitTime="0.76666665"/>"#;
+        let hand_clip = format!(
+            r#"<ProcLayer>
+  <Blend ExitTime="0.5"/><Procedural type="CAGE-Damage"><ProceduralParams><DamageTableRow value="{HAND_ROW}"/><OffsetX value="0"/><OffsetY value="0"/><OffsetZ value="0"/><MeleeAttackShapeCastType value="MeleeAttackShapeCastTypeSphere"/><MeleeAttackShapeRadius value="0.5"/><JointName value="right_hand_attach"/><xRotationOffset value="0"/><yRotationOffset value="0"/><zRotationOffset value="0"/></ProceduralParams></Procedural>
+  <Blend ExitTime="0.1"/><Procedural type=""/>
+ </ProcLayer>{MARKER_LAYER}"#
+        );
+        assert_eq!(PLAYER_ADB.matches(MARKER_LAYER).count(), 1);
+        let both = AnimationSources {
+            player: vec![
+                AnimDatabase::parse(&PLAYER_ADB.replace(MARKER_LAYER, &hand_clip)).expect("player"),
+            ],
+            ..sources()
+        };
+        let (stances, report) = build_stances(&both, &rows(), &Tables::default());
+        let light = sword(&stances).light.as_ref().expect("light");
+        let AttackHit::Melee { shapes } = &light.hit else {
+            panic!("melee: {report:?}");
+        };
+        assert_eq!(light.damage_row, "1H_Sword_Attack1");
+        let hits: Vec<([u64; 2], Option<&str>)> = shapes
+            .iter()
+            .map(|shape| (shape.window_ms, shape.damage_row.as_deref()))
+            .collect();
+        assert_eq!(hits, [([333, 433], None), ([500, 600], Some(HAND_ROW))]);
     }
 
     /// The root goes 1 m forward over the clip's 30 frames; the light attack's marker doubles
@@ -2404,6 +2544,8 @@ mod tests {
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
+            slice_pulses: HashMap::new(),
+            structure_slices: BTreeSet::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         };
@@ -2416,6 +2558,7 @@ mod tests {
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
+            spell_prefabs: BTreeSet::new(),
         };
         let (stances, _) = build_stances(&sources, &rows, &Tables::default());
         let of = |tags: &str| {
@@ -2649,6 +2792,8 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
+            pulse: None,
+            structures: false,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {
@@ -2955,6 +3100,48 @@ mod tests {
         );
     }
 
+    /// The numbers of `undead_gravedigger_siphon`.
+    #[test]
+    fn a_volume_with_a_beat_and_a_prism_is_the_pulse_of_its_slice() {
+        use nw_world::effect_areas::PrismOutline;
+        use nw_world::level_script::{DamagePulse, ScriptEntity};
+        let corners = vec![[-0.25, 0.5], [0.25, 0.5], [1.25, 3.0], [-1.25, 3.0]];
+        let volume = ScriptEntity {
+            pulse: Some(DamagePulse {
+                rate_s: 0.35,
+                table: "UndeadGravediggerDamageTable".to_owned(),
+                row: "Undead_GraveDigger_Siphon".to_owned(),
+            }),
+            prism: Some(PrismOutline {
+                corners: corners.clone(),
+                height: 3.25,
+            }),
+            ..ScriptEntity::default()
+        };
+        let pulse_of = |volume: ScriptEntity| {
+            slice_pulse(&SliceScript {
+                entities: vec![volume],
+            })
+        };
+        assert_eq!(
+            pulse_of(volume.clone()),
+            Some(PulseVolume {
+                every_ms: 350,
+                damage_row: "Undead_GraveDigger_Siphon".to_owned(),
+                corners,
+                height_m: 3.25,
+            })
+        );
+        assert_eq!(
+            pulse_of(ScriptEntity {
+                inactive_at_load: true,
+                ..volume
+            }),
+            None,
+            "it is off"
+        );
+    }
+
     /// The Gravity Well vortex slice as the reader keeps it (client data,
     /// `greataxe_gravitywell_vortex.dynamicslice`): the area's detection volume (4 m, off at
     /// 3.1 s), the pull (4 m, own shape), the root (in its entity's 0.5 m capsule, off at
@@ -3201,10 +3388,12 @@ mod tests {
             }],
             ..Tables::default()
         };
+        let rows = BundleRows::of(&tables);
         assert_eq!(
-            BundleRows::of(&tables).area_spell_prefabs,
+            rows.area_spell_prefabs,
             BTreeSet::from([AREA.to_owned(), BLAST.to_owned(), SELF_DESTRUCT.to_owned()])
         );
+        assert_eq!(rows.spell_prefabs.len(), 6, "the volumes of all are read");
     }
 
     #[test]

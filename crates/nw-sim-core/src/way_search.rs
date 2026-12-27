@@ -50,6 +50,8 @@ pub const ON_FLOOR_M: f32 = 0.5;
 /// mob between two of its places was 0.58 m over the beach captures; ours climbed 1.36 m in
 /// 0.21 m onto a solid, live 2026-10-29 18:29:39.797, mob ground height note).
 const MAX_STEP_RISE_M: f32 = 0.6;
+/// How uneven the floor past an edge may be, m (our engineering limit).
+const EDGE_TOP_M: f32 = 0.05;
 /// A way serves a goal this near the goal it was searched for, m (our engineering limit: about a
 /// navigation config's pick around its target).
 pub const PATH_GOAL_SLACK_M: f32 = 3.0;
@@ -242,6 +244,35 @@ fn ring_end(
         .filter(|open| !ground.no_stand(*open) && (open.z - open_at.z).abs() <= level_m)
 }
 
+/// Whether the step from `last` to `stand` is steeper than `max_rise` (rise over run). A step of
+/// one tick is a few centimetres, so it counts over the length of a search's step: a search goes
+/// over an edge of 0.76 m, and the mob that walked its way stood at the edge and started its run
+/// anew each tick (the beach sailor on the planks at (7314.93, 2859.23), 328 starts in 15 s).
+fn too_steep(ground: &dyn Ground, last: Position, stand: Position, max_rise: f32) -> bool {
+    let run = last.horizontal_distance(stand);
+    let steep = |rise: f32, run: f32| run > 0.0 && rise.abs() / run > max_rise;
+    let rise = stand.z - last.z;
+    if !steep(rise, run) {
+        return false;
+    }
+    if run >= FLOOR_STEP_M {
+        return true;
+    }
+    let scale = FLOOR_STEP_M / run;
+    let past = [
+        last.x + (stand.x - last.x) * scale,
+        last.y + (stand.y - last.y) * scale,
+    ];
+    let whole = height_over(step_floor(ground, last, past), last.z) - last.z;
+    // past the edge the floor has to be as high or as low as the step itself
+    let goes_on = if rise > 0.0 {
+        whole + EDGE_TOP_M >= rise && whole <= MAX_STEP_RISE_M
+    } else {
+        whole <= rise + EDGE_TOP_M
+    };
+    !goes_on || steep(whole, FLOOR_STEP_M)
+}
+
 /// Where a body at `last` stands after one step of a [`floor_line`] to the ground point `to`
 /// (east, north): on the floor there, `None` when the step goes off an edge more than
 /// [`MAX_STEP_DOWN_M`] high, is steeper than `max_rise` (rise over run), climbs more than
@@ -262,8 +293,7 @@ fn floor_step(
     }
     let z = height_over(below, last.z);
     let stand = Position { x, y, z };
-    let run = last.horizontal_distance(stand);
-    if max_rise.is_some_and(|rise| run > 0.0 && (z - last.z).abs() / run > rise) {
+    if max_rise.is_some_and(|rise| too_steep(ground, last, stand, rise)) {
         return None;
     }
     if z - last.z > MAX_STEP_RISE_M {
@@ -1234,6 +1264,82 @@ mod tests {
         };
         let along = floor_line(&Overhang, on_top, at(2.5, 0.0), None).expect("the plate");
         assert!((along.z - on_top.z).abs() < 1e-4, "on the plate: {along:?}");
+    }
+
+    /// Ground that goes up by `per_m` for each metre east, from an edge of `edge_m` at x 0 on.
+    struct Edge {
+        edge_m: f32,
+        per_m: f32,
+    }
+
+    impl Ground for Edge {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            Some(if x < 0.0 {
+                GROUND_Z
+            } else {
+                GROUND_Z + self.edge_m + self.per_m * x
+            })
+        }
+    }
+
+    #[test]
+    fn a_step_of_a_tick_goes_over_the_edges_that_a_search_goes_over() {
+        /// The `m_maxSlope` of 1,279 of 1,296 mob kinds, degrees.
+        const MAX_SLOPE_DEG: f32 = 70.0;
+        /// The step of a walk in one tick, m.
+        const TICK_STEP_M: f32 = 0.07;
+        const CLIFF_PER_M: f32 = 4.0;
+        let goes = |edge_m: f32, per_m: f32, x: f32| {
+            let ground = Edge { edge_m, per_m };
+            [TICK_STEP_M, FLOOR_STEP_M].map(|length| {
+                let place = |x: f32| Position {
+                    z: ground.height_at(x, 0.0).unwrap_or(GROUND_Z),
+                    ..at(x, 0.0)
+                };
+                let (from, to) = (place(x - length * HALF), place(x + length * HALF));
+                floor_line(&ground, from, to, Some(MAX_SLOPE_DEG)).is_some()
+            })
+        };
+        // the planks of the beach sailor
+        assert_eq!(goes(-0.76, 0.0, 0.0), [true; 2]);
+        assert_eq!(goes(0.5, 0.0, 0.0), [true; 2]);
+        assert_eq!(goes(0.7, 0.0, 0.0), [false; 2], "too high to step up");
+        assert_eq!(goes(-1.5, 0.0, 0.0), [false; 2], "too low to step down");
+        assert_eq!(goes(0.0, CLIFF_PER_M, 1.0), [false; 2], "up a cliff");
+        assert_eq!(goes(0.0, -CLIFF_PER_M, 1.0), [false; 2], "down a cliff");
+    }
+
+    /// A cave with a flat floor whose earth roof comes down to the east.
+    struct Cave;
+
+    impl Cave {
+        /// The roof over the floor at x 0, m; it is 1 m lower for each metre east.
+        const ROOF_M: f32 = 3.0;
+    }
+
+    impl Ground for Cave {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z + Self::ROOF_M - x)
+        }
+
+        fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+            self.height_at(x, y).map(|earth| {
+                if earth <= z + FLOOR_SEARCH_ABOVE_M {
+                    earth.max(GROUND_Z)
+                } else {
+                    GROUND_Z
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn a_body_stops_before_the_wall_of_a_cave_and_comes_back_from_it() {
+        // the roof is 1.1 m over the floor at the wall, as at the cave of the night run
+        let (middle, wall) = (at(1.0, 0.0), at(1.9, 0.0));
+        assert_eq!(floor_line(&Cave, middle, wall, None), None);
+        assert_eq!(floor_line(&Cave, wall, middle, None), Some(middle));
+        assert!(floor_line(&Cave, middle, at(1.6, 0.0), None).is_some());
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.

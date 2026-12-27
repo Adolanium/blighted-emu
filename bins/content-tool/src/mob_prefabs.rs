@@ -23,7 +23,8 @@
 //! - every other class with a state at rest ([`rest_state`]).
 //!
 //! The vitals state of a mob is the sim's own, and so are the status effects: a mob sends them
-//! only when it has some, so the prefab gives their component alone. An object, whose health the
+//! only when it has some, so the prefab gives their component alone, and that of its look target.
+//! An object, whose health the
 //! sim never changes, has its row's vitals here: a kind that stands and has no damage receiver, or
 //! that retail never hurt ([`is_measured_object`]). At death the delayed events of the slice's
 //! [`ON_DEATH_ENTITY`] start with their delay; when the body goes: [`crate::body_times`].
@@ -49,8 +50,8 @@ use nw_messages::{
 };
 use nw_world::level_script::{SliceScript, VARIATION_DATA_TYPE, slice_script};
 use nw_world::prefab_slices::{
-    ALC, DELAYED_EVENT, ON_DEATH_ENTITY, PAPERDOLL, PrefabSlice, STATUS_EFFECTS, SlicePlace,
-    SliceStamina, VITALS,
+    ALC, DELAYED_EVENT, LOOK_TARGETING, ON_DEATH_ENTITY, PAPERDOLL, PrefabSlice, STATUS_EFFECTS,
+    SlicePlace, SliceStamina, VITALS,
 };
 use nw_world::slice_components::ReplicatedComponent;
 use serde::Serialize;
@@ -160,6 +161,9 @@ pub struct PrefabEntry {
     /// The component of the status effects state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects_component: Option<u64>,
+    /// the component of its look target
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look_component: Option<u64>,
     /// The states of the spawn card, less the vitals.
     pub first_members: Vec<MemberEntry>,
     /// The states of the death group.
@@ -561,6 +565,7 @@ fn slice_entry(
         position_component,
         vitals_component: u64::from(slice.vitals_component),
         effects_component: slice.component_of(STATUS_EFFECTS).map(u64::from),
+        look_component: slice.component_of(LOOK_TARGETING).map(u64::from),
         first_members,
         death_members: death_members(slice)?,
         drawn_members: drawn_members(slice, &rules.kits)?,
@@ -1039,6 +1044,7 @@ mod tests {
                 ),
                 component(STATUS_EFFECTS, 7, Vec::new()),
                 component([0xee; 16], 8, Vec::new()),
+                component(LOOK_TARGETING, 9, Vec::new()),
             ],
         );
         let entry = entry(&root, RowUse::default());
@@ -1057,6 +1063,7 @@ mod tests {
         );
         assert_eq!(body(&entry.death_members, 3139), Some("01014000"));
         assert_eq!(entry.effects_component, Some(7));
+        assert_eq!(entry.look_component, Some(9));
         assert!(entry.drawn_members.is_empty() && !entry.object);
     }
 

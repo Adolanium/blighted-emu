@@ -61,8 +61,9 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
         .flat_map(|table| &table.rows)
         .map(|row| (row.spell_id.to_lowercase(), row))
         .collect();
-    let plain =
-        |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], (None, Vec::new()));
+    let plain = |row: &SpellData| {
+        SpellRow::of_data(row, None, None, [None, None], (None, Vec::new(), None))
+    };
     let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
     tables
         .spell_data
@@ -77,7 +78,7 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
                     inner(row.secondary_spell_id.as_deref()),
                     inner(row.tertiary_spell_id.as_deref()),
                 ],
-                (None, Vec::new()),
+                (None, Vec::new(), None),
             ),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
@@ -824,6 +825,9 @@ pub struct AttackRow {
     pub damage_id: String,
     /// Damage coefficient.
     pub coefficient: f64,
+    /// `AddDmg`, the points it adds to a hit; 0 for an empty cell. only a mob's hit on itself takes
+    /// them: retail Isabella lost her last 1,557,129 health to one `Kill_Self`
+    pub added_damage: f64,
     /// Whether it can crit (an empty cell allows it).
     pub can_crit: bool,
     /// Threat it adds besides its damage.
@@ -1192,7 +1196,13 @@ impl AttackRow {
     /// weapon is `weapon` (retail: 14.6 and 25.55 from the legionnaire's and Thorpe's stabs on a
     /// warhammer of stability 27, `100 x 0.2 x 0.73` and `125 x 0.28 x 0.73`).
     pub fn block_stamina(&self, weapon: &WeaponRow, block_stability: f64) -> f64 {
-        weapon.block_stamina_damage * self.block_stamina_mod * (1.0 - block_stability / PERCENT)
+        self.block_price(weapon.block_stamina_damage, block_stability)
+    }
+
+    /// The stamina it takes from a blocker of `block_stability` (percent) when what hits takes
+    /// `base` from an unarmored one: a weapon's or a beam's.
+    pub fn block_price(&self, base: f64, block_stability: f64) -> f64 {
+        base * self.block_stamina_mod * (1.0 - block_stability / PERCENT)
     }
 
     /// The grit its hit takes from a target whose grit is on, by an attacker with `weapon`
@@ -1291,8 +1301,8 @@ pub struct CombatSource {
     pub heals: Vec<(String, f64, f64)>,
     /// `DamageData` rows.
     pub attacks: Vec<AttackRow>,
-    /// `AITargetingData`: out-of-combat vision offset by creature type.
-    pub vision_offsets: Vec<(String, f32)>,
+    /// `AITargetingData`: the senses for a stealthed player by creature type.
+    pub stealth_senses: Vec<(String, StealthSenses)>,
     /// `VitalsBaseData` initial health by id (rows whose cell is a whole number).
     pub player_health: Vec<(String, u32)>,
     /// `VitalsModifierData` by category (creature type).
@@ -1304,6 +1314,18 @@ pub struct CombatSource {
     pub pvp_weapon_adjustments: Vec<(String, f64)>,
     /// The `LevelDisparityData` rows that change a hit's power level.
     pub power_level_shifts: Vec<PowerLevelShift>,
+}
+
+/// What a stealthed player takes off the senses of a mob out of a fight (`AITargetingData`,
+/// `OutOfCombatVisionDistanceOffset` and `OutOfCombatAudioRadiusOffset`: -9.5 m and -100 m for a
+/// `Solo` mob). The server's settings `ai-perception-adjust-vision-distance-for-stealth-enabled`
+/// and `ai-perception-adjust-audio-radius-for-stealth-enabled` name the use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StealthSenses {
+    /// The change of the sight distance, m.
+    pub sight_m: f32,
+    /// The change of the hearing radii, m.
+    pub hearing_m: f32,
 }
 
 impl CombatSource {
@@ -1588,6 +1610,7 @@ impl CombatSource {
                 .map(|(table, index, row)| AttackRow {
                     damage_id: row.damage_id.clone(),
                     coefficient: row.dmg_coef.unwrap_or(PLAIN_MOD),
+                    added_damage: row.add_dmg.unwrap_or_default(),
                     can_crit: row.can_crit.unwrap_or(true),
                     threat: row
                         .add_threat
@@ -1643,16 +1666,18 @@ impl CombatSource {
                         .unwrap_or(0.0),
                 })
                 .collect(),
-            vision_offsets: tables
+            stealth_senses: tables
                 .ai_targeting_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                // A vision offset is a few metres; f32 holds it exactly enough.
                 .map(|row| {
-                    (
-                        row.creature_type.clone(),
-                        row.out_of_combat_vision_distance_offset as f32,
-                    )
+                    // Offsets of a few metres; f32 holds them exactly enough.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let senses = StealthSenses {
+                        sight_m: row.out_of_combat_vision_distance_offset as f32,
+                        hearing_m: row.out_of_combat_audio_radius_offset as f32,
+                    };
+                    (row.creature_type.clone(), senses)
                 })
                 .collect(),
             categories: tables
@@ -1791,7 +1816,7 @@ pub struct CombatData {
     player_items: PlayerItems,
     /// The slayer sequences the server starts for each weapon stance.
     player_slayer: Arc<PlayerSlayer>,
-    vision_offsets: HashMap<String, f32>,
+    stealth_senses: HashMap<String, StealthSenses>,
     player_base_health: u32,
     /// [`CombatSource::power_level_shifts`].
     power_level_shifts: Vec<PowerLevelShift>,
@@ -2076,7 +2101,7 @@ impl CombatData {
             item_weapon_classes,
             player_items,
             player_slayer: Arc::default(),
-            vision_offsets: source.vision_offsets.into_iter().collect(),
+            stealth_senses: source.stealth_senses.into_iter().collect(),
             player_base_health,
             power_level_shifts: source.power_level_shifts,
         })
@@ -2297,16 +2322,24 @@ impl CombatData {
 
     /// This data with the player's ability table `abilities`. A creature's spell of
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
-    /// it; every other one stays as its `SpellData` row makes it.
+    /// it, and each its volume with a beat ([`SpellRow::pulse`]) and whether it meets a fort's
+    /// structures ([`SpellRow::structures`]); the rest of it stays as its
+    /// `SpellData` row makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
         let mut mob_spells = self.mob_spells;
         for row in &abilities.spells {
-            if hits_in_own_volume(&row.id)
-                && let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase())
-            {
-                spell.row.blasts.clone_from(&row.blasts);
+            let hits_by_slice = hits_in_own_volume(&row.id);
+            if !hits_by_slice && row.pulse.is_none() && !row.structures {
+                continue;
+            }
+            if let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase()) {
+                if hits_by_slice {
+                    spell.row.blasts.clone_from(&row.blasts);
+                }
+                spell.row.pulse.clone_from(&row.pulse);
+                spell.row.structures = row.structures;
             }
         }
         Self {
@@ -2387,12 +2420,10 @@ impl CombatData {
         self.unarmed.as_ref()
     }
 
-    /// The out-of-combat vision offset of `creature_type`; 0 without a row.
-    pub fn vision_offset(&self, creature_type: Option<&str>) -> f32 {
-        creature_type
-            .and_then(|kind| self.vision_offsets.get(kind))
-            .copied()
-            .unwrap_or(0.0)
+    /// What a stealthed player takes off the senses of a mob of `creature_type`; `None` without
+    /// a row.
+    pub fn stealth_senses(&self, creature_type: Option<&str>) -> Option<StealthSenses> {
+        self.stealth_senses.get(creature_type?).copied()
     }
 
     /// The player's base health: its max at level 0 without Constitution.
@@ -2673,7 +2704,10 @@ mod tests {
     const HEAVY: &str = "1H_Sword_Attack2";
     const PELLET: &str = "Blunderbuss_Primary_Attack";
     const PLAYER_TABLE: &str = "DamageTable";
-    const VISION_OFFSET: f32 = 5.0;
+    const STEALTH_SENSES: StealthSenses = StealthSenses {
+        sight_m: -9.5,
+        hearing_m: -100.0,
+    };
 
     fn rows() -> CombatRows {
         CombatRows {
@@ -3039,7 +3073,7 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new())),
+            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None)),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
             channel_s: None,
@@ -3050,7 +3084,7 @@ mod tests {
     /// the creature's copy.
     #[test]
     fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
-        use crate::player_abilities::SpellBlast;
+        use crate::player_abilities::{PulseVolume, SpellBlast};
         const BLAST: &str = "AI_Explosion";
         let named = |id: &str| {
             let mut spell = mob_bomb();
@@ -3064,6 +3098,12 @@ mod tests {
             damage_row: "Explosion".to_owned(),
             on_impact: false,
         };
+        let pulse = PulseVolume {
+            every_ms: 350,
+            damage_row: "Undead_GraveDigger_Siphon".to_owned(),
+            corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
+            height_m: 3.25,
+        };
         let data = CombatData::build(
             CombatSource {
                 mob_spells: vec![named(BLAST), named(MOB_SPELL)],
@@ -3076,6 +3116,8 @@ mod tests {
             spells: [BLAST, MOB_SPELL]
                 .map(|id| SpellRow {
                     blasts: vec![volume.clone()],
+                    pulse: Some(pulse.clone()),
+                    structures: true,
                     ..named(id).row
                 })
                 .to_vec(),
@@ -3084,6 +3126,9 @@ mod tests {
         let blasts = |id: &str| data.spell_by_id(id).expect("spell").row.blasts.clone();
         assert_eq!(blasts(BLAST), [volume]);
         assert_eq!(blasts(MOB_SPELL), []);
+        let spell = data.spell_by_id(MOB_SPELL).expect("spell");
+        assert_eq!(spell.row.pulse, Some(pulse));
+        assert!(spell.row.structures);
     }
 
     #[test]
@@ -3178,6 +3223,7 @@ mod tests {
                 .map(|(id, coefficient, threat)| AttackRow {
                     damage_id: id.to_owned(),
                     coefficient,
+                    added_damage: 0.0,
                     can_crit: true,
                     threat,
                     threat_multiplier: 1.0,
@@ -3202,7 +3248,7 @@ mod tests {
                     impact: ImpactRow::default(),
                 })
                 .to_vec(),
-            vision_offsets: vec![("Beast".to_owned(), VISION_OFFSET)],
+            stealth_senses: vec![("Beast".to_owned(), STEALTH_SENSES)],
             player_health: vec![("Player".to_owned(), PLAYER_HEALTH)],
             categories: Vec::new(),
         }
@@ -3592,11 +3638,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_creature_type_has_no_vision_offset() {
+    fn stealth_hides_from_the_creature_types_of_the_table() {
         let data = data();
-        assert_eq!(data.vision_offset(Some("Beast")), VISION_OFFSET);
-        assert_eq!(data.vision_offset(Some("Dragon")), 0.0);
-        assert_eq!(data.vision_offset(None), 0.0);
+        assert_eq!(data.stealth_senses(Some("Beast")), Some(STEALTH_SENSES));
+        assert_eq!(data.stealth_senses(Some("Dragon")), None);
+        assert_eq!(data.stealth_senses(None), None);
     }
 
     #[test]

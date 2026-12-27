@@ -1060,8 +1060,8 @@ impl Tutorial {
                     Event::Killed {
                         vitals_id,
                         categories,
-                        // The tutorial's fighters come from its script, not from point spawners.
-                        spawn_categories: &[],
+                        spawn_categories: &kill_types
+                            .spawn_categories(mobs.category_of(fighter.entity)),
                     },
                     now_ms,
                 );

@@ -20,7 +20,10 @@
 //!   A length that cannot be read is Unknown and listed in the report; nothing is filled in.
 //! - Every targeting profile that a tree or a creature slice names ([`targeting`]).
 
+mod beams;
+mod hearing;
 mod hit_shapes;
+pub(crate) mod launchers;
 mod targeting;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -37,6 +40,7 @@ use nw_ai::data::{
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
 use nw_ai::value::{NameId, Param, Value};
+use nw_content::Tables;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
@@ -45,14 +49,16 @@ use nw_formats::caf::Caf;
 use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
-    Condition, EntityTrigger as NwEntityTrigger, Fragment, FragmentCase as NwFragmentCase,
-    GridList, MannequinError, Node as XmlNode, ProcClip, StaminaActivities, StatusTest,
-    TagActivity as NwTagActivity, TagChange, parse_tree, same_condition_name,
+    Condition, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
+    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip,
+    StaminaActivities, StatusTest, TagActivity as NwTagActivity, TagChange, ValueCompare,
+    parse_tree, same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
 use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
+use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
     PROJECTILE_COMPONENT_TYPE, asset as level_asset,
@@ -62,7 +68,7 @@ use nw_world::stations::OWNERSHIP;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::creature_animations::{
-    WeaponLook, ammo_item, read_databases, read_entries, slice_character, text_of, weapon_item,
+    ammo_item, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
@@ -74,7 +80,11 @@ use crate::player_attacks::{
 use crate::source::GameSource;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 
+use self::beams::{SliceBeam, slice_beams};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments};
+use self::launchers::{
+    LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
+};
 use self::targeting::targeting_profiles;
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
@@ -129,6 +139,7 @@ const AUTO_EVALUATE: &str = "m_autoEvaluateBlackboardVariables";
 const AUTO_EVALUATION_FREQUENCY: &str = "m_autoEvaluationFrequency";
 const AMBIENT_VISION: &str = "m_ambientVisionProfile";
 const COMBAT_VISION: &str = "m_combatVisionProfile";
+const NOISE_LIST: &str = "m_AIAudioTriggerConfiguration";
 const VISION_ANGLE: &str = "m_visionAngle";
 const VISION_DISTANCE: &str = "m_visionDistance";
 const GROUP_AGGRO_DISTANCE: &str = "m_groupAggroDistance";
@@ -165,6 +176,9 @@ const NAV_START_RULE: &str = "m_navStartRule";
 const MAX_SLOPE: &str = "m_maxSlope";
 /// The `StatusEffectsComponent` field of the effects the creature spawns with.
 const INITIAL_STATUS_EFFECTS: &str = "m_initialStatusEffects";
+/// The `AbilityComponent` field of the abilities the creature spawns with, and the id of one.
+const INITIAL_ABILITIES: &str = "m_initialAbilities";
+const ABILITY_ID: &str = "m_abilityId";
 /// `NWTagComponentServerFacet` (the client's class table: `62E0BC1E-9FB2-489B-B575-C890CE0C300B`)
 /// and its field of the entity's networked tags.
 const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
@@ -207,6 +221,9 @@ const MOTION_MULTIPLIER: &str = "MotionMultiplier";
 /// The facing activity (Observed in `baseai_turninplace.actionlist`).
 const FACING_ACTIVITY: &str = "SetDesiredFacingBlendParam";
 const FACING_MODE: &str = "FacingMode";
+/// The settings of an `IfDamagedByPowerLevel`.
+const COMPARISON_ATTRIBUTE: &str = "Comparison";
+const VALUE_ATTRIBUTE: &str = "Value";
 
 /// Animation files by extension.
 const CAF_EXTENSION: &str = ".caf";
@@ -344,6 +361,8 @@ struct SliceAi {
     auto_evaluation_s: Option<f32>,
     ambient_vision: Option<Vision>,
     combat_vision: Option<Vision>,
+    /// The noise list it hears by (`.virtualaudiodb`).
+    noise_list: Option<String>,
     group_aggro_distance: Option<f32>,
     group_aggro_cap: Option<u32>,
     /// `m_targetSelectionSharingFilter`.
@@ -367,10 +386,16 @@ struct SliceAi {
     nw_tags: Vec<String>,
     /// `m_initialStatusEffects`, in stream order.
     initial_effects: Vec<String>,
+    /// `m_initialAbilities`, in stream order.
+    abilities: Vec<String>,
     /// `GritComponent.m_useStaminaAsValue`.
     grit_uses_stamina: bool,
     /// An `FxScriptComponent` names [`LARGE_STATUS_EFFECTS_FX`].
     large_status_effects_fx: bool,
+    /// The beams of its beam component, in its order.
+    beams: Vec<SliceBeam>,
+    /// What its own area spawners spawn as it comes.
+    own_spawns: Vec<OwnSpawn>,
 }
 
 fn crc(name: &str) -> u32 {
@@ -538,11 +563,15 @@ impl SliceAi {
             // Each entry holds the effect id as its one text value (Observed in the bear slice).
             slice.initial_effects = effects.children.iter().filter_map(text_leaf).collect();
         }
-        slice.nw_tags = components_of(root, &NW_TAG_COMPONENT_TYPE)
-            .into_iter()
-            .filter_map(|component| child(component, NW_TAGS))
-            .flat_map(|tags| tags.children.iter().filter_map(text_leaf))
-            .collect();
+        if let Some(abilities) = first(root, INITIAL_ABILITIES) {
+            slice.abilities = abilities
+                .children
+                .iter()
+                .filter_map(|entry| text_leaf(child(entry, ABILITY_ID)?))
+                .collect();
+        }
+        slice.nw_tags = nw_tags(root);
+        slice.own_spawns = own_spawns(root);
         slice.grit_uses_stamina = first(root, GRIT_USES_STAMINA)
             .and_then(|element| element.as_bool().ok())
             .unwrap_or(false);
@@ -569,6 +598,9 @@ impl SliceAi {
             }
         };
         slice.targeting_profile = asset(decoder, TARGETING_PROFILE)?;
+        slice.noise_list = asset(decoder, NOISE_LIST)?
+            .and_then(|asset| asset.hint)
+            .map(|hint| decoder.name(hint).to_lowercase());
         slice.grid = asset(decoder, ACTION_GRID)?
             .and_then(|asset| asset.hint)
             .map(|hint| decoder.name(hint).to_owned());
@@ -596,6 +628,15 @@ impl SliceAi {
         }
         Ok(slice)
     }
+}
+
+/// The networked tags of the slice `root`: those of its `NWTagComponent`s, in stream order.
+pub(crate) fn nw_tags(root: &Element) -> Vec<String> {
+    components_of(root, &NW_TAG_COMPONENT_TYPE)
+        .into_iter()
+        .filter_map(|component| child(component, NW_TAGS))
+        .flat_map(|tags| tags.children.iter().filter_map(text_leaf))
+        .collect()
 }
 
 fn nav_config(
@@ -1453,6 +1494,18 @@ pub(crate) fn base_clip_names<'a>(
         .collect()
 }
 
+/// The comparison and the level of an `<IfDamagedByPowerLevel Comparison Value>`.
+fn damaged_power(test: &EngineTest) -> Option<(ValueCompare, i32)> {
+    if test.name != DAMAGED_POWER_TEST {
+        return None;
+    }
+    let level = test.attribute(VALUE_ATTRIBUTE)?.parse().ok()?;
+    Some((
+        ValueCompare::of(test.attribute(COMPARISON_ATTRIBUTE)),
+        level,
+    ))
+}
+
 fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondition {
     match condition {
         Condition::All(parts) => CageCondition::All(
@@ -1489,9 +1542,13 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
             min_deg: *min_deg,
             max_deg: *max_deg,
         },
-        // A mob's tree reads tags, markers, named status effects and named playing fragments
-        // with no time only: every other test stays a test by its element name, as before the
-        // parser knew them.
+        Condition::Other(test) if test.name == STUNNED_TEST => CageCondition::Stunned,
+        Condition::Other(test) if let Some((compare, level)) = damaged_power(test) => {
+            CageCondition::DamagedByPower { compare, level }
+        }
+        // A mob's tree reads tags, markers, named status effects, named playing fragments with no
+        // time, its stun and the power level of its hit only: every other test stays a test by its
+        // element name, as before the parser knew them.
         other => CageCondition::Other(decoder.intern(other.test_element().unwrap_or_default())),
     }
 }
@@ -1626,8 +1683,7 @@ fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataErro
 }
 
 /// Builds the AI data from `source` (the install at `game_dir`), the Server.pak at
-/// `server_pak`, the creature animation table `creatures` and the weapon look of each item
-/// `weapons` ([`crate::creature_animations::item_weapons`]).
+/// `server_pak`, the creature animation table `creatures` and the data tables `content`.
 ///
 /// # Errors
 ///
@@ -1637,10 +1693,11 @@ pub fn build_ai_data(
     game_dir: &Path,
     server_pak: &Path,
     creatures: &[CreatureRow],
-    weapons: &HashMap<String, WeaponLook>,
+    content: &Tables,
 ) -> Result<(AiData, AiDataReport), ToolError> {
     let mut report = AiDataReport::default();
     let mut decoder = TreeDecoder::default();
+    let weapons = item_weapons(content);
     {
         let entries =
             server_pak_entries(server_pak, &KrakenDecompressor).map_err(AiDataError::from)?;
@@ -1659,6 +1716,7 @@ pub fn build_ai_data(
     let slice_paths: BTreeSet<String> = creatures
         .iter()
         .map(|row| row.slice.to_lowercase())
+        .chain(LAUNCHER_SLICES.map(str::to_owned))
         .collect();
     let slice_bytes = read_entries(source, &slice_paths.iter().cloned().collect())?;
     let mut slices: BTreeMap<String, SliceAi> = BTreeMap::new();
@@ -1675,6 +1733,12 @@ pub fn build_ai_data(
                 slice.weapon = weapon_item(&root);
                 slice.ammo = ammo_item(&root);
                 slice.character = slice_character(&root);
+                match slice_beams(&root) {
+                    Ok(beams) => slice.beams = beams,
+                    Err(reason) => {
+                        report.skipped.insert(format!("{path}: beams"), reason);
+                    }
+                }
                 // A slice without triggers, or with an unreadable one, runs none.
                 slice.triggers = slice_triggers(&root)
                     .map(|triggers| {
@@ -1699,6 +1763,11 @@ pub fn build_ai_data(
     }
     drop(slice_bytes);
     let filters = collision_filters(source)?;
+    let noise_lists = slices
+        .values()
+        .filter_map(|slice| slice.noise_list.clone())
+        .collect();
+    let hearings = hearing::hearings(source, &noise_lists, &mut report)?;
     let tables = damage_tables(source, &slices, &mut report)?;
     let grid_paths: HashSet<String> = slices
         .values()
@@ -1778,8 +1847,9 @@ pub fn build_ai_data(
         }
     }
 
-    // The animations of the entries of the actions that the animation's root moves, and of the
-    // entries with a damage clip, whose shape hangs on a joint.
+    // The animations of the entries of the actions that the animation's root moves, of the
+    // entries with a damage clip, whose shape hangs on a joint, and of all entries of a creature
+    // with a beam on a bone.
     let motion_fragments: HashSet<&str> = lists
         .values()
         .flat_map(|list| &list.actions)
@@ -1798,6 +1868,13 @@ pub fn build_ai_data(
         .values()
         .flat_map(|database| &database.fragments)
         .filter(|fragment| motion_fragments.contains(fragment.name.as_str()))
+        .chain(
+            slices
+                .values()
+                .filter(|slice| slice.beams.iter().any(|beam| beam.bone.is_some()))
+                .filter_map(|slice| adbs.get(slice.animation_database.as_ref()?))
+                .flat_map(|database| &database.fragments),
+        )
         .flat_map(|fragment| fragment.anim_layers.iter().flatten())
         .map(|clip| clip.name.to_lowercase())
         .collect();
@@ -1816,17 +1893,24 @@ pub fn build_ai_data(
     let mut grids: Vec<Grid> = Vec::new();
     let mut grid_index: HashMap<GridKey, u32> = HashMap::new();
     let mut archetypes: Vec<Archetype> = Vec::new();
+    let mut spawns_of: Vec<Vec<OwnSpawn>> = Vec::new();
     let mut archetype_of_slice: HashMap<String, u32> = HashMap::new();
     for (path, slice) in &slices {
         let weapon_adb = weapon_adbs.get(path);
         let body_key = body_keys.get(path).cloned().unwrap_or_default();
         let grid = match &slice.grid {
             Some(grid) if grid_lists_by_path.contains_key(grid) => {
+                let beam_bones: Vec<ProcClip> = slice
+                    .beams
+                    .iter()
+                    .filter_map(|beam| beam.bone.clone())
+                    .collect();
                 let key = (
                     grid.clone(),
                     slice.animation_database.clone(),
                     weapon_adb.cloned(),
                     body_key.clone(),
+                    beam_bones.iter().map(|clip| clip.params.clone()).collect(),
                 );
                 match grid_index.get(&key) {
                     Some(index) => Some(*index),
@@ -1839,6 +1923,7 @@ pub fn build_ai_data(
                                 body: database(&adbs, slice.animation_database.as_deref()),
                                 weapon: database(&adbs, weapon_adb.map(String::as_str)),
                                 hit_body: hit_bodies.body(&body_key).as_ref(),
+                                beam_bones: &beam_bones,
                             },
                         );
                         let mut first_alias: BTreeMap<NameId, NameId> = BTreeMap::new();
@@ -1896,6 +1981,11 @@ pub fn build_ai_data(
             auto_evaluation_s: slice.auto_evaluation_s,
             ambient_vision: slice.ambient_vision,
             combat_vision: slice.combat_vision,
+            hearing: slice
+                .noise_list
+                .as_ref()
+                .and_then(|list| hearings.get(list))
+                .copied(),
             group_aggro_distance: slice.group_aggro_distance,
             group_aggro_cap: slice.group_aggro_cap,
             call_classes: slice
@@ -1939,8 +2029,24 @@ pub fn build_ai_data(
                 .iter()
                 .map(|effect| decoder.intern(effect))
                 .collect(),
+            abilities: slice
+                .abilities
+                .iter()
+                .map(|ability| decoder.intern(ability))
+                .collect(),
             grit_uses_stamina: slice.grit_uses_stamina,
             large_status_effects_fx: slice.large_status_effects_fx,
+            beams: slice
+                .beams
+                .iter()
+                .zip(0..)
+                .map(|(beam, index)| {
+                    let body = hit_bodies.body(&body_key);
+                    beam.beam(index, body.as_ref(), &filters, &mut decoder)
+                })
+                .collect(),
+            launcher: None,
+            own_launchers: Vec::new(),
             triggers: slice
                 .triggers
                 .iter()
@@ -1956,8 +2062,18 @@ pub fn build_ai_data(
             u32::try_from(archetypes.len()).unwrap_or(u32::MAX),
         );
         archetypes.push(archetype);
+        spawns_of.push(slice.own_spawns.clone());
     }
     let shots = ranged_shots(source, &mut decoder, &builder.actions, &mut report)?;
+    let names = ShotNames {
+        tables: content,
+        attacks: &shots.attacks,
+        streams: &shots.streams,
+    };
+    let launchers = launchers(source, &names, &filters, &mut decoder, &mut report)?;
+    for (archetype, spawns) in archetypes.iter_mut().zip(&spawns_of) {
+        archetype.own_launchers = own_launchers(spawns, &launchers, &mut decoder);
+    }
     let damage_table_rows = table_rows(&mut decoder, tables.into_values());
     for archetype in &mut archetypes {
         for reference in &mut archetype.trees {
@@ -2012,6 +2128,20 @@ pub fn build_ai_data(
         }
     }
     let mut creature_list = Vec::new();
+    for SliceLauncher {
+        path,
+        asset,
+        launcher,
+    } in launchers
+    {
+        if let Some(archetype) = archetype_of_slice.get(&path) {
+            creature_list.push(Creature {
+                asset,
+                archetype: *archetype,
+            });
+            archetypes[*archetype as usize].launcher = Some(launcher);
+        }
+    }
     for row in creatures {
         if let Some(archetype) = archetype_of_slice.get(&row.slice.to_lowercase()) {
             creature_list.push(Creature {
@@ -2161,7 +2291,7 @@ fn replicated(root: &Element, type_id: &[u8; 16]) -> Option<u64> {
 
 /// The projectile component of the slice `root`: its replica index, its `m_stuckLifetime` and
 /// the impact slice it spawns where it hits (`m_spawnOnHitAsset`), when it names one.
-fn projectile_component(root: &Element) -> Option<(u64, f32, Option<AssetRef>)> {
+pub(crate) fn projectile_component(root: &Element) -> Option<(u64, f32, Option<AssetRef>)> {
     let component = components_of(root, &PROJECTILE_COMPONENT_TYPE)
         .into_iter()
         .find(|component| replica_index(component).is_some_and(|index| index > 0))?;
@@ -2452,8 +2582,15 @@ fn database<'a>(
 }
 
 /// What tells two creatures' grids apart: the grid's path, the animation databases of the body
-/// and of the weapon, and what their hit shapes hang on.
-type GridKey = (String, Option<String>, Option<String>, BodyKey);
+/// and of the weapon, what their hit shapes hang on, and the parameters of the clips of the bones
+/// of their beams.
+type GridKey = (
+    String,
+    Option<String>,
+    Option<String>,
+    BodyKey,
+    Vec<Vec<(String, String)>>,
+);
 
 /// A creature's animation databases, with their paths, and its body.
 #[derive(Clone, Copy, Default)]
@@ -2462,6 +2599,8 @@ struct Animations<'a> {
     /// Its main-hand weapon's database.
     weapon: Option<(&'a str, &'a AnimDatabase)>,
     hit_body: Option<&'a HitBody<'a>>,
+    /// The bones its beams hang on ([`SliceBeam::bone`]).
+    beam_bones: &'a [ProcClip],
 }
 
 /// The CAGE actions built so far, shared by the grids (equal actions are stored once).
@@ -2686,7 +2825,7 @@ impl<'a> CageBuilder<'a> {
                 let root_motion = moves
                     .then(|| self.roots.motion(entry, &length, self.lengths))
                     .flatten();
-                let windows = entry
+                let mut windows: Vec<ProcWindow> = entry
                     .clips
                     .iter()
                     .map(|clip| {
@@ -2696,6 +2835,11 @@ impl<'a> CageBuilder<'a> {
                         proc_window(decoder, clip, shapes)
                     })
                     .collect();
+                for bone in animations.beam_bones {
+                    let place = (entry, &length);
+                    let path = self.hit_shapes.of_bone(animations.hit_body, place, bone);
+                    windows.push(proc_window(decoder, bone, path));
+                }
                 variant(decoder, entry, length, windows, root_motion)
             })
             .collect()
@@ -3149,6 +3293,7 @@ pub(crate) mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|fragment| playing && fragment == stagger,
                 holds_test: &|_| false,
+                hit: nw_ai::data::HitFacts::default(),
                 hit_angle_deg: None,
             })
         };
@@ -3195,6 +3340,7 @@ pub(crate) mod tests {
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
+                hit: nw_ai::data::HitFacts::default(),
                 hit_angle_deg: Some(angle),
             })
         };
@@ -3270,6 +3416,7 @@ pub(crate) mod tests {
                 body: database,
                 weapon: database,
                 hit_body: None,
+                beam_bones: &[],
             },
         );
         assert_eq!(gore.motion_multiplier, Some(1.0), "the multiplier is kept");
@@ -3715,6 +3862,21 @@ pub(crate) mod tests {
                         vec![text("m_statusEffectId", "AI_Enable_Stagger")],
                     )],
                 ),
+                // As the grave digger slice holds them: the id beside its CRC.
+                typed(
+                    INITIAL_ABILITIES,
+                    Class::Node,
+                    Vec::new(),
+                    vec![typed(
+                        "element",
+                        Class::Node,
+                        Vec::new(),
+                        vec![
+                            typed("m_abilityCrc", Class::Node, Vec::new(), Vec::new()),
+                            text(ABILITY_ID, "AI_Gravedigger_SiphonLifeSteal"),
+                        ],
+                    )],
+                ),
                 Element {
                     type_id: NW_TAG_COMPONENT_TYPE,
                     ..typed(
@@ -3736,6 +3898,7 @@ pub(crate) mod tests {
         let mut decoder = TreeDecoder::default();
         let slice = SliceAi::read(&root, &mut decoder, "boar").expect("slice");
         assert_eq!(slice.initial_effects, ["AI_Enable_Stagger"]);
+        assert_eq!(slice.abilities, ["AI_Gravedigger_SiphonLifeSteal"]);
         assert_eq!(slice.nw_tags, ["Buck"]);
         assert!(slice.grit_uses_stamina);
         assert!(slice.large_status_effects_fx);

@@ -155,6 +155,16 @@ impl KillCredits {
             .collect()
     }
 
+    /// the player of `players` that hit mob `mob` last
+    fn last_of(&self, mob: u64, players: &[u64]) -> Option<u64> {
+        self.hits
+            .get(&mob)?
+            .iter()
+            .filter(|hits| players.contains(&hits.player))
+            .max_by_key(|hits| hits.last_ms)
+            .map(|hits| hits.player)
+    }
+
     /// [`KillCredits::credited`], then the mob's hits go, and so do every mob's hits older than
     /// the credit time.
     fn take(&mut self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
@@ -192,6 +202,30 @@ fn kill_share(kind: Option<InstanceKind>, players: usize) -> f32 {
 }
 
 impl SimWorld {
+    /// mob `mob` is the kill of player `killer`: its loot, its quest kill, the scripts, its rewards
+    pub(super) fn mob_killed(&mut self, mob: u64, killer: u64, now_ms: u64) {
+        self.drop_loot(mob, killer, now_ms);
+        self.quest_kill(mob, killer, now_ms);
+        self.note_kill(mob, killer);
+        self.reward_kill(mob, killer);
+    }
+
+    /// the player whose kill mob `mob` is when its own hit ends it: of the players that its kill
+    /// credits, the last that hit it. retail: a swamp fiend that blew itself up had a loot bag in
+    /// 110 of 124 deaths when it was hurt before, in 7 of 124 when it was not
+    pub(super) fn last_credited(&mut self, mob: u64) -> Option<u64> {
+        let (max_health, at) = self.credit_mob(mob);
+        let hitters = self
+            .kill_credits
+            .credited(mob, max_health, self.last_now_ms);
+        let near: Vec<u64> = self
+            .in_credit_range(hitters, mob, at)
+            .iter()
+            .map(Credited::number)
+            .collect();
+        self.kill_credits.last_of(mob, &near)
+    }
+
     /// Mob `mob` died by a hit of player `killer` (entity number): an Outpost Rush match hears
     /// it ([`super::outpost_rush_boss`]), an expedition scores a named kill
     /// ([`SimWorld::expedition_mob_killed`]), each credited player of this sim gains the kill's
@@ -614,6 +648,8 @@ mod tests {
     use nw_world::records::VitalsSpawn;
 
     use super::*;
+    use crate::combat::AttackOutcome;
+    use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
     use crate::mobs::mob_entity;
     use crate::world::gear::tests::{STAFF, SWORD, gear_with_staff};
     use crate::world::tests::{
@@ -956,6 +992,44 @@ mod tests {
         world.reward_kill(mob, PLAYER);
         assert_eq!(state(&mut world, PLAYER).0, SHARED + 2 * ALONE);
         assert_eq!(state(&mut world, HELPER).0, SHARED);
+    }
+
+    #[test]
+    fn a_mob_that_kills_itself_is_the_kill_of_the_players_that_hurt_it() {
+        /// raw 10 x 0.7 = 7 points, x 2
+        const SHARED: u32 = 14;
+        const LATER_MS: u64 = 1_000;
+        /// more than its health
+        const DEADLY_HITS: usize = 10_000;
+        let players = [(PLAYER, 0.0), (HELPER, 1.0), (FAR, FAR_X)];
+        for hurt in [true, false] {
+            let (mut world, mob, credit) = world_with_a_credit_mob(&players);
+            if hurt {
+                for number in [PLAYER, HELPER, FAR] {
+                    world.note_mob_damage(mob, number, credit);
+                }
+                world.last_now_ms += LATER_MS;
+                world.note_mob_damage(mob, PLAYER, credit);
+            }
+            assert_eq!(world.last_credited(mob), hurt.then_some(PLAYER));
+            let row = (TEST_MOB_TABLE, TEST_MOB_ROW);
+            let killed = (0..DEADLY_HITS).any(|_| {
+                matches!(
+                    world.mob_self_hit(mob, row, NOW),
+                    Some(AttackOutcome::Killed { .. })
+                )
+            });
+            assert!(killed);
+            for (number, share) in [(PLAYER, SHARED), (HELPER, SHARED), (FAR, 0)] {
+                let entity = world.player_by_number(number).expect("player");
+                let gained = world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .experience;
+                assert_eq!(gained, if hurt { share } else { 0 }, "player {number}");
+            }
+        }
     }
 
     /// A quest kill counts for the killer and each hitting player in the credit range, not for a

@@ -216,6 +216,11 @@ fn take_out(
 }
 
 impl Stack {
+    /// Whether it is an unlocked stack of item `item_id` (any case).
+    fn is_free(&self, item_id: &str) -> bool {
+        !self.item.locked && self.item_id.eq_ignore_ascii_case(item_id)
+    }
+
     /// What it keeps over a save and a handoff.
     pub(super) fn state(&self) -> ItemState {
         ItemState {
@@ -1056,6 +1061,54 @@ impl Gear {
             .collect()
     }
 
+    /// How many of `item_id` (any case) the bag holds, `with_storage` also all the storage chests:
+    /// their locked stacks count not, as in the client's crafting list.
+    pub(in crate::world) fn held_count(&self, item_id: &str, with_storage: bool) -> u32 {
+        let stored = self
+            .holdings
+            .storages
+            .values()
+            .flatten()
+            .flatten()
+            .filter(|stack| with_storage && stack.is_free(item_id))
+            .map(|stack| stack.item.quantity)
+            .fold(0_u32, u32::saturating_add);
+        self.bag_count(item_id).saturating_add(stored)
+    }
+
+    /// Takes up to `quantity` of `item_id` (any case) out of the storage chests in a change of sync
+    /// reason `sync`, emptying the slots of the stacks it uses up.
+    pub(in crate::world) fn take_stored(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) {
+        let mut left = quantity;
+        for (storage, slots) in &mut self.holdings.storages {
+            for slot in slots.iter_mut() {
+                let Some(stack) = slot
+                    .as_mut()
+                    .filter(|stack| left > 0 && stack.is_free(item_id))
+                else {
+                    continue;
+                };
+                let taken = left.min(stack.item.quantity);
+                stack.item.quantity -= taken;
+                stack.reason = sync;
+                left -= taken;
+                if stack.item.quantity == 0 {
+                    *slot = None;
+                }
+                self.holdings.storages_changed.insert(*storage);
+            }
+        }
+        if left < quantity {
+            self.touched();
+            self.note_items(why, item_id, -i64::from(quantity - left));
+        }
+    }
+
     /// The total quantity of each item over every storage chest of the player, by item id.
     pub(in crate::world) fn stored_totals(&self) -> BTreeMap<String, u32> {
         let mut totals = BTreeMap::new();
@@ -1250,6 +1303,48 @@ impl Gear {
         Ok(item_id)
     }
 
+    /// Wears `quantity` of `item` with its own `values`, a stack of a bag of dropped items, in
+    /// paperdoll slot `slot_id` (1461): the item worn there, which goes into that bag.
+    pub(in crate::world) fn equip_dropped(
+        &mut self,
+        kits: &StarterKits,
+        slot_id: u32,
+        (item, quantity, values): (&KitItem, u32, Option<&ItemState>),
+    ) -> Result<Option<MovedStack>, ItemRefusal> {
+        if !fits(item.slot, slot_id) {
+            return Err(ItemRefusal::WrongSlot);
+        }
+        let locked = self
+            .worn_stacks()
+            .any(|(worn, stack)| worn == slot_id && stack.item.locked);
+        if locked {
+            return Err(ItemRefusal::Locked);
+        }
+        let made = match values {
+            Some(values) => self.restored_stack(kits, item, quantity, values),
+            None => self.new_stack(item, quantity),
+        };
+        let mut taken = self.own_instance(made);
+        if taken.bind_on_equip {
+            taken.item.bound = true;
+        }
+        let off = self.take_off(slot_id).map(|off| off.moved());
+        self.put_on(slot_id, taken);
+        self.touched();
+        self.note_items(ItemReason::Drop, &item.item_id, i64::from(quantity));
+        if let Some(off) = &off {
+            self.note_items(ItemReason::Drop, &off.item_id, -i64::from(off.quantity));
+        }
+        Ok(off)
+    }
+
+    /// The instance id of the item worn in paperdoll slot `slot_id`.
+    pub(in crate::world) fn worn_instance(&self, slot_id: u32) -> Option<[u8; RAW_ID_LEN]> {
+        self.worn_stacks()
+            .find(|(worn, _)| *worn == slot_id)
+            .map(|(_, stack)| stack.item.instance)
+    }
+
     /// Takes the item of instance `instance` worn in paperdoll slot `slot_id` off into the open
     /// storage chest (2950).
     pub(in crate::world) fn unequip_to_storage(
@@ -1260,13 +1355,7 @@ impl Gear {
         if !has_room(self.open_slots()?) {
             return Err(ItemRefusal::Full);
         }
-        let worn = self.worn.iter().any(|(worn, stack)| {
-            *worn == slot_id
-                && stack
-                    .as_ref()
-                    .is_some_and(|stack| stack.item.instance == instance)
-        });
-        if !worn {
+        if self.worn_instance(slot_id) != Some(instance) {
             return Err(ItemRefusal::NoSuchItem);
         }
         let off = self.take_off(slot_id).ok_or(ItemRefusal::NoSuchItem)?;

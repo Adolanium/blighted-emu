@@ -166,12 +166,22 @@ impl SimWorld {
     }
 
     /// The attack and the place of `source` as the source of a hit: a mob, or a start object
-    /// that hits (a broken barrel, with the attack of its vitals id and level).
+    /// that hits (a broken barrel, or a cannon, with the attack of its vitals id and level).
     pub(in crate::world) fn hit_source(&self, source: u64) -> Option<(MobAttack, Position)> {
         if let Some(mob) = self.mobs.get(source) {
             return Some((mob.attack, mob.position));
         }
-        let (at, vitals_id, level) = self.encounter_objects.defended_source(source)?;
-        Some((self.mobs.gimmick_attack_of(vitals_id, level)?, at))
+        if let Some((at, vitals_id, level)) = self.encounter_objects.defended_source(source) {
+            return Some((self.mobs.gimmick_attack_of(vitals_id, level)?, at));
+        }
+        let (at, vitals_id, level) = self.encounter_objects.vitals_source(source)?;
+        Some((self.mobs.attack_of(vitals_id, level)?, at))
+    }
+
+    /// The facet entity of `entity`: a start object's by its card, any other's by its number.
+    pub(in crate::world) fn facet_of(&self, entity: u64) -> u64 {
+        self.encounter_objects
+            .facet_of(entity)
+            .unwrap_or_else(|| nw_messages::facet::facet_entity(entity))
     }
 }

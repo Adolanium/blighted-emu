@@ -32,7 +32,8 @@
 //! ([`nw_world::effect_areas::EffectAreas::slices`], in the slice's own space) stand where the
 //! dungeon script places their slice, turned with it, from [`SimWorld::open_slice_areas`] to
 //! [`SimWorld::close_slice_areas`] ([`super::dungeon_script`]: the darkness hazards of the
-//! corrupted breaches and of the Myrkgard events); they apply as no one too.
+//! corrupted breaches and of the Myrkgard events); they apply as no one too. So do those that
+//! the shot of a launcher leaves where it lands ([`super::launchers`]).
 //!
 //! **Inferred**: an area without a reapplication delay gives its effects once per entry; a
 //! player that leaves an area with `m_removeOnExit` (every level area found), dies in it, or
@@ -217,7 +218,7 @@ impl SimWorld {
     pub(super) fn tick_effect_areas(&mut self) {
         let content = Arc::clone(&self.content);
         let areas = &content.effect_areas;
-        if areas.is_empty() {
+        if areas.is_empty() && self.effect_area_runs.slices.is_empty() {
             return;
         }
         let now_ms = self.server_ms;
@@ -412,16 +413,22 @@ impl SimWorld {
         if areas.is_empty() {
             return None;
         }
+        tracing::debug!(slice, areas = areas.len(), "slice areas open");
+        Some(self.open_areas(areas))
+    }
+
+    /// Opens `areas`, which are in the world; they give their effects from the next step on.
+    /// Their handle.
+    pub(super) fn open_areas(&mut self, areas: Vec<EffectArea>) -> u64 {
         let runs = &mut self.effect_area_runs;
         runs.handles += 1;
         let handle = runs.handles;
-        tracing::debug!(slice, areas = areas.len(), handle, "slice areas open");
         runs.slices.push(OpenSlice {
             handle,
             runs: vec![Vec::new(); areas.len()],
             areas,
         });
-        Some(handle)
+        handle
     }
 
     /// Closes the areas of handle `handle`: the players in one with `m_removeOnExit` give back

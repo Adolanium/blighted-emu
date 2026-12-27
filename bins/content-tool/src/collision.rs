@@ -147,9 +147,11 @@ mod area_actions {
 
 /// The collision filter file.
 pub(crate) const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
+/// The collision category of the structures of a fort.
+const STRUCTURE_CATEGORY: &str = "Structure";
 /// The filter of the player's character (`slices/player.dynamicslice`: the capsule shape
 /// component's `m_strFilter`).
-const PLAYER_FILTER: &str = "Player";
+pub(crate) const PLAYER_FILTER: &str = "Player";
 /// The filter of a mob (`default.collisionfilters`: `AI`, the filter of the creature slices'
 /// character shapes).
 const AI_FILTER: &str = "AI";
@@ -973,7 +975,6 @@ impl SliceEntities {
     }
 
     /// The entities of the slice element `root`.
-    #[cfg(test)]
     pub(crate) fn of(root: Element) -> Self {
         Self {
             root,
@@ -995,6 +996,15 @@ impl SliceEntities {
                     .iter()
                     .map(move |component| (id, component))
             })
+    }
+
+    /// The place of entity `id` in the slice.
+    pub(crate) fn place_of(&self, id: u64) -> Option<Affine> {
+        self.components()
+            .filter(|(entity, component)| {
+                *entity == id && component.type_id == types::GAME_TRANSFORM
+            })
+            .find_map(|(_, component)| transform_of(component.child(self.names.world_tm)?))
     }
 
     /// The id of `component`, as the slice stores it.
@@ -1784,6 +1794,11 @@ impl CollisionFilters {
     /// The categories that filter `name` collides with, with its base filters'.
     pub(crate) fn collides(&self, name: &str) -> BTreeSet<String> {
         self.resolved(name, |filter| &filter.collides)
+    }
+
+    /// filter `name` meets the structures of a fort
+    pub(crate) fn meets_structures(&self, name: &str) -> bool {
+        self.collides(name).contains(STRUCTURE_CATEGORY)
     }
 
     /// The list `pick` of filter `name` with those of its base filters.

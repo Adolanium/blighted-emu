@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use nw_bus::{
-    BlockLoad, CellTable, ConnectionRef, EntersFrom, HandoffOffer, LayerId, PlayerLayer, Point,
-    SimSlot,
+    BlockLoad, BusId, CellTable, ConnectionRef, EntersFrom, HandoffOffer, LayerId, PlayerLayer,
+    Point, SimSlot,
 };
 use nw_sim_core::{CellGrid, CellOwners, Position};
 use uuid::Uuid;
@@ -221,10 +221,13 @@ impl SimWorld {
             cells.is_some_and(|cells| cells.owners.owner_at(position) == Some(cells.me))
         }));
         // A new neighbour knows nothing of the nodes near it, and one that is gone gathers none.
-        self.nodes.forget_sims(|sim| {
-            cells.is_some_and(|cells| cells.sims.iter().any(|slot| slot.id == *sim))
-        });
+        let stays =
+            |sim: &BusId| cells.is_some_and(|cells| cells.sims.iter().any(|slot| slot.id == *sim));
+        self.nodes.forget_sims(stays);
         self.nodes.tell_again();
+        let in_work = self.open_gathers.iter().filter_map(|gather| gather.mob());
+        self.corpse_share
+            .new_neighbours(stays, self.skinned.keys().copied().chain(in_work));
         if self.cells.is_none() {
             self.drop_foreign_gm();
             let everyone: Vec<ConnectionRef> = self.by_connection.keys().cloned().collect();

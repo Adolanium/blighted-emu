@@ -12,6 +12,7 @@ use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PR
 use nw_content::perks::RarityScales;
 use nw_content::starter::KitItem;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::paperdoll::slot;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
@@ -455,7 +456,13 @@ impl SimWorld {
                     .unwrap_or_default()
             },
         );
-        for (slot_id, worn) in gear.worn_items() {
+        // A quick slot keeps its stack: live 2026-12-26 one `Toy_FrenzyPotion` took the place of
+        // 100 `PotionHealthT4`, and after its use the potion key did nothing for the night.
+        let gear_worn = gear
+            .worn_items()
+            .into_iter()
+            .filter(|(slot_id, _)| !slot::QUICK_SLOTS.contains(slot_id));
+        for (slot_id, worn) in gear_worn {
             let rolls = &content.item_rolls;
             let Some(best) = rolls
                 .best_of_kind(&worn, |row| attacks(&row.item_id))
@@ -1128,10 +1135,13 @@ mod tests {
         use nw_content::perks::PerkTable;
 
         use crate::player_content::PlayerContent;
-        use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};
+        use crate::world::gear::tests::{BACKSTORY, CHARACTER, POTION, SWORD, kits_with};
 
         const LONGSWORD: &str = "Infix_Enrage_1hLongsword";
         const TOP: u32 = 800;
+        const TOY: &str = "Toy_FrenzyPotion";
+        const TOY_TOP: u32 = 200;
+        const POTIONS: u32 = 100;
         const KIT_SWORD_TOP: u32 = 60;
         const PERK: &str = "PerkID_Infix_Weapon_OnCrit_LightningBolt";
         const MOB_SWORD: &str = "MobSwordT5";
@@ -1141,6 +1151,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec()
         };
+        let potion_classes = || ["Consumable", "Potion"].map(str::to_owned).to_vec();
         let mut world = admitted();
         let gear_up = command(AdminAction::GearUp { entity: PLAYER });
         assert_eq!(
@@ -1152,6 +1163,7 @@ mod tests {
         let kits = kits_with(&[
             (LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee"),
             (MOB_SWORD, "Weapon+EquippableMainHand+Sword+Melee"),
+            (TOY, "Consumable+Potion"),
         ]);
         // The long sword is a sword of the kit sword's row: both have the sword's attacks, so
         // the top gear score of the kind wins.
@@ -1197,17 +1209,34 @@ mod tests {
                         max_gear_score: MOB_SWORD_TOP,
                         ..ItemRollRow::default()
                     },
+                    ItemRollRow {
+                        item_id: POTION.to_owned(),
+                        named: true,
+                        classes: potion_classes(),
+                        ..ItemRollRow::default()
+                    },
+                    ItemRollRow {
+                        item_id: TOY.to_owned(),
+                        named: true,
+                        classes: potion_classes(),
+                        max_gear_score: TOY_TOP,
+                        ..ItemRollRow::default()
+                    },
                 ],
                 PerkTable::default(),
             ),
             ..PlayerContent::default()
         });
         let entity = world.player_by_number(PLAYER).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").gear =
-            Some(Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit"));
+        let mut starter = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        let potion_slot = slot::QUICK_SLOTS[0];
+        let potion = kits.item(POTION).expect("potion");
+        starter.renew(potion, (POTIONS, potion_slot), 0, ItemReason::GmGive);
+        world.world.get_mut::<Player>(entity).expect("player").gear = Some(starter);
         assert_eq!(world.admin(&gear_up, NOW), AdminReply::Done);
         let player = world.world.get::<Player>(entity).expect("player");
         let gear = player.gear.as_ref().expect("gear");
+        assert_eq!(gear.worn_item(potion_slot), Some(POTION), "no toy for it");
         assert_eq!(gear.main_weapon(), Some((LONGSWORD, TOP)));
         assert!(gear.worn_perks().contains(&(PERK, TOP)), "with its perks");
         assert_eq!(gear.bag_count(SWORD), 1, "the kit sword went into the bag");
@@ -1224,7 +1253,6 @@ mod tests {
      {
         use nw_content::item_rolls::{ItemRollRow, ItemRolls};
         use nw_content::perks::PerkTable;
-        use nw_messages::paperdoll::slot;
 
         use crate::player_content::PlayerContent;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};

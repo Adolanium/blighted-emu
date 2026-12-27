@@ -186,34 +186,7 @@ impl Build {
     /// A navigation leaf playing `task` to the position `to`, with the slice navigation config
     /// named `config`.
     pub fn navigation_to(&mut self, task: &str, config: Option<&str>, to: PositionType) -> NodeId {
-        let exactly = Param::literal(Value::Float(0.0));
-        let once = Param::literal(Value::Int(1));
-        let pick = SelectPositionParams {
-            origin: to,
-            anchor: PositionType::Own,
-            direction: Param::UNSET,
-            mode: Param::UNSET,
-            check_path_to_origin: false,
-            check_path_to_anchor: false,
-            start_angle: exactly,
-            stop_angle: exactly,
-            favor_middle_angle: false,
-            range_min: exactly,
-            range_max: exactly,
-            distance_from_wall: Param::UNSET,
-            query_radius: Param::UNSET,
-            max_attempts: once,
-            start_angle_param: Param::UNSET,
-            stop_angle_param: Param::UNSET,
-            range_min_param: Param::UNSET,
-            range_max_param: Param::UNSET,
-            distance_from_wall_param: Param::UNSET,
-            query_radius_param: Param::UNSET,
-            max_attempts_param: Param::UNSET,
-            group_detector: Param::UNSET,
-            group_range: Param::UNSET,
-        };
-        self.navigation_with(task, config, Some(pick))
+        self.navigation_with(task, config, Some(point_pick(to)))
     }
 
     fn navigation_with(
@@ -398,6 +371,7 @@ impl Build {
             auto_evaluation_s: None,
             ambient_vision: None,
             combat_vision: None,
+            hearing: None,
             group_aggro_distance: None,
             group_aggro_cap: None,
             call_classes: Vec::new(),
@@ -416,8 +390,12 @@ impl Build {
             nw_tags: Vec::new(),
             triggers: Vec::new(),
             initial_effects: Vec::new(),
+            abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            beams: Vec::new(),
+            launcher: None,
+            own_launchers: Vec::new(),
         });
         self.data
     }
@@ -441,5 +419,37 @@ pub fn run_config(kind: NameId) -> NavConfig {
         start_action: None,
         start_rule: 1,
         action_params: Vec::new(),
+    }
+}
+
+/// The pick of the place `of` itself, at no distance from it.
+#[must_use]
+pub fn point_pick(of: PositionType) -> SelectPositionParams {
+    let exactly = Param::literal(Value::Float(0.0));
+    let once = Param::literal(Value::Int(1));
+    SelectPositionParams {
+        origin: of,
+        anchor: PositionType::Own,
+        direction: Param::UNSET,
+        mode: Param::UNSET,
+        check_path_to_origin: false,
+        check_path_to_anchor: false,
+        start_angle: exactly,
+        stop_angle: exactly,
+        favor_middle_angle: false,
+        range_min: exactly,
+        range_max: exactly,
+        distance_from_wall: Param::UNSET,
+        query_radius: Param::UNSET,
+        max_attempts: once,
+        start_angle_param: Param::UNSET,
+        stop_angle_param: Param::UNSET,
+        range_min_param: Param::UNSET,
+        range_max_param: Param::UNSET,
+        distance_from_wall_param: Param::UNSET,
+        query_radius_param: Param::UNSET,
+        max_attempts_param: Param::UNSET,
+        group_detector: Param::UNSET,
+        group_range: Param::UNSET,
     }
 }

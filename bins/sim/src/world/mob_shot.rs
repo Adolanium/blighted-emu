@@ -56,6 +56,7 @@
 
 use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::{Flight, ShapeKind};
+use nw_content::status_effects::RowKey;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Rigid, Vec3, add, length, scale, sub};
 use nw_messages::facet::facet_entity;
@@ -64,7 +65,7 @@ use nw_messages::{
     BundleMember, DelayedEventState, MemberState, PositionInTheWorldReplicatedState, Rotation,
     WorldPosition,
 };
-use nw_sim_core::Position;
+use nw_sim_core::{Damage, Position};
 
 use super::Body;
 use super::Player;
@@ -76,6 +77,7 @@ use super::mob_timeline::yaw_toward;
 use super::projectile::{AimLine, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
+use super::turrets::HeldHit;
 use crate::combat::AttackOutcome;
 use crate::mob_ai::{RangedClip, Strike};
 use crate::mobs::MobAttackIntent;
@@ -180,7 +182,7 @@ fn lead(
 }
 
 /// A lifetime of `seconds` in whole milliseconds.
-fn whole_ms(seconds: f32) -> u64 {
+pub(super) fn whole_ms(seconds: f32) -> u64 {
     // A flight or a lifetime of at most a few seconds.
     #[allow(
         clippy::cast_possible_truncation,
@@ -205,20 +207,73 @@ pub(super) fn ownership_member(component: u64) -> BundleMember {
 /// ([`nw_world::seasonal_spawns::GimmickExplosion`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AreaImpact<'a> {
-    /// The impact slice's asset GUID.
-    pub asset: [u8; 16],
+    pub slice: ImpactSlice<'a>,
     /// The unique id of the damage table of its hit.
     pub table: &'a str,
     /// The row of its hit.
     pub row: &'a str,
     /// The radius of its damage shape, m.
     pub radius_m: f32,
+}
+
+/// The hit of a damage row that no clip of a mob names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RowHit<'a> {
+    /// The unique id of its damage table.
+    pub table: &'a str,
+    pub row: &'a str,
+    /// Its base damage in place of the mob's.
+    pub base_damage: Option<u32>,
+    /// For a beam's: the stamina a block of it takes.
+    pub beam_block: Option<f32>,
+}
+
+impl<'a> RowHit<'a> {
+    /// The hit of `row` of `table` with the mob's own damage.
+    pub(super) const fn of(table: &'a str, row: &'a str) -> Self {
+        Self {
+            table,
+            row,
+            base_damage: None,
+            beam_block: None,
+        }
+    }
+
+    /// The hit of `mob` on `target`, who is at `target_at`.
+    fn intent(&self, mob: u64, target: u64, target_at: Position) -> MobAttackIntent {
+        MobAttackIntent {
+            mob,
+            target,
+            target_at,
+            mob_move: None,
+            strike: Some(Strike {
+                table: self.table.to_owned(),
+                row: self.row.to_owned(),
+                weapon: None,
+                shape: None,
+                ranged: None,
+                open_until_ms: None,
+                hit: None,
+                base_damage: self.base_damage,
+                beam_block: self.beam_block,
+            }),
+        }
+    }
+}
+
+/// The slice that comes where a shot lands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ImpactSlice<'a> {
+    /// Its asset GUID.
+    pub asset: [u8; 16],
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.
     pub position_component: Option<u64>,
     /// Its delayed events, in component order.
     pub delayed_events: &'a [DelayedEvent],
+    /// How long it stays; `None`: until its last delayed event ends.
+    pub lasts_ms: Option<u64>,
 }
 
 /// The states of the impact entity of `impact` at `at`, turned by `turn` when it has a turn: its
@@ -228,7 +283,7 @@ pub(super) struct AreaImpact<'a> {
 /// Observed: a Fire Cannon's impact is turned along the ball's flight at its end
 /// ([`super::gathering::wall_cannon`]). Inferred: a mob shot's impact is turned to its yaw.
 fn impact_members(
-    impact: &AreaImpact<'_>,
+    impact: &ImpactSlice<'_>,
     at: WorldPosition,
     turn: Option<Rotation>,
 ) -> Vec<BundleMember> {
@@ -255,13 +310,18 @@ fn impact_members(
         .collect()
 }
 
-/// How long the impact entity of `impact` stays: until its last delayed event ends.
-fn impact_lasting_ms(impact: &AreaImpact<'_>) -> u64 {
+/// How long the impact entity of `impact` stays.
+fn impact_lasting_ms(impact: &ImpactSlice<'_>) -> u64 {
+    let last_event_ms = || {
+        impact
+            .delayed_events
+            .iter()
+            .map(|event: &DelayedEvent| whole_ms(event.delay_s))
+            .max()
+    };
     impact
-        .delayed_events
-        .iter()
-        .map(|event: &DelayedEvent| whole_ms(event.delay_s))
-        .max()
+        .lasts_ms
+        .or_else(last_event_ms)
         // Inferred: one without a delayed event stays as a shot entity after its end.
         .unwrap_or(AFTER_END_MS)
 }
@@ -531,7 +591,7 @@ impl SimWorld {
             if let Some(entity) = shot.entity {
                 match met {
                     Some(body) => {
-                        self.shot_entity_hit(entity, shot.target, muzzle_of(body), now_ms);
+                        self.shot_entity_hit(entity, (shot.target, None), muzzle_of(body), now_ms);
                     }
                     None => self.shot_entity_impact(entity, None, shot.aim, now_ms),
                 }
@@ -582,13 +642,16 @@ impl SimWorld {
         let table = data.name(impact.table).to_owned();
         let row = data.name(impact.row).to_owned();
         let area = AreaImpact {
-            asset: impact.asset,
+            slice: ImpactSlice {
+                asset: impact.asset,
+                ownership_component: impact.ownership_component,
+                position_component: impact.position_component,
+                delayed_events: &impact.delayed_events,
+                lasts_ms: None,
+            },
             table: &table,
             row: &row,
             radius_m: impact.radius_m,
-            ownership_component: impact.ownership_component,
-            position_component: impact.position_component,
-            delayed_events: &impact.delayed_events,
         };
         let place = (shot.aim, Some(yaw_rotation(yaw)));
         self.land_area_impact(shot.mob, place, &area, spared, now_ms)
@@ -604,7 +667,7 @@ impl SimWorld {
         spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
-        self.spawn_area_impact(impact, (at, turn), now_ms);
+        self.spawn_impact_slice(&impact.slice, (at, turn), now_ms);
         let inside: Vec<u64> = self
             .players_within(at, impact.radius_m)
             .into_iter()
@@ -619,11 +682,11 @@ impl SimWorld {
             .collect()
     }
 
-    /// The entity of the area impact `impact` at `at`, turned by `turn` when it has a turn,
-    /// spawned at `now_ms`.
-    pub(super) fn spawn_area_impact(
+    /// The entity of the slice `impact` at `at`, turned by `turn` when it has a turn, spawned at
+    /// `now_ms`.
+    pub(super) fn spawn_impact_slice(
         &mut self,
-        impact: &AreaImpact<'_>,
+        impact: &ImpactSlice<'_>,
         (at, turn): (Position, Option<Rotation>),
         now_ms: u64,
     ) {
@@ -643,28 +706,87 @@ impl SimWorld {
     pub(super) fn mob_area_hit(
         &mut self,
         mob: u64,
-        (target, at): (u64, Position),
+        target: (u64, Position),
+        row: (&str, &str),
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        self.mob_row_hit(mob, target, RowHit::of(row.0, row.1), now_ms)
+    }
+
+    /// the hit of the damage row `(table, row)` of mob `mob` on itself, with the effects of the row
+    pub(super) fn mob_self_hit(
+        &mut self,
+        mob: u64,
         (table, row): (&str, &str),
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        let intent = MobAttackIntent {
-            mob,
-            target,
-            target_at: at,
-            mob_move: None,
-            strike: Some(Strike {
-                table: table.to_owned(),
-                row: row.to_owned(),
-                weapon: None,
-                shape: None,
-                ranged: None,
-                open_until_ms: None,
-                hit: None,
-            }),
-        };
+        let at = self.mobs.get(mob)?.position;
+        let intent = RowHit::of(table, row).intent(mob, mob, at);
+        let (amount, _, _) = self.mob_intent_hit(&intent, None, None)?;
+        let added = self.combat.data.mob_attack(table, row);
+        // `Kill_Self` adds more than any health
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "it saturates"
+        )]
+        let added = added.map_or(0, |row| row.added_damage.round() as u32);
+        let amount = amount.saturating_add(added);
+        let state = self.mobs.get_mut(mob)?;
+        let damage = state.health.take(amount);
+        let left = state.health.current();
+        tracing::debug!(mob, amount, left, "mob hurt itself");
+        match damage {
+            Damage::Killed => {
+                self.mobs.died(mob, now_ms);
+                if let Some(killer) = self.last_credited(mob) {
+                    self.mob_killed(mob, killer, now_ms);
+                }
+                Some(AttackOutcome::Killed { target: mob })
+            }
+            Damage::AlreadyDead => None,
+            Damage::Hurt => {
+                self.player_hit_effects(mob, mob, (RowKey::of(table, row), None), amount);
+                Some(AttackOutcome::Hit {
+                    target: mob,
+                    amount,
+                })
+            }
+        }
+    }
+
+    /// the hits of mobs on themselves whose windows came
+    pub(super) fn mob_self_hits(&mut self, now_ms: u64) -> Vec<AttackOutcome> {
+        self.mobs
+            .take_self_hits()
+            .into_iter()
+            .filter_map(|(mob, (table, row))| self.mob_self_hit(mob, (&table, &row), now_ms))
+            .collect()
+    }
+
+    /// The hit `row` of mob `mob` on player `target`, who stands at `at`.
+    pub(super) fn mob_row_hit(
+        &mut self,
+        mob: u64,
+        (target, at): (u64, Position),
+        row: RowHit<'_>,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        let intent = row.intent(mob, target, at);
         let defender = self.player_by_number(target);
         let (amount, style, _) = self.mob_intent_hit(&intent, None, defender)?;
         self.land_mob_hit(target, mob, amount, style, now_ms)
+    }
+
+    /// The hit `row` of mob `mob` on the structure `held`, from `at`.
+    pub(super) fn mob_row_on_structure(
+        &mut self,
+        mob: u64,
+        (held, at): ((u64, HeldHit), Position),
+        row: RowHit<'_>,
+    ) {
+        let (number, held) = held;
+        self.mob_hit_on_structure(&row.intent(mob, number, at), None, held);
     }
 
     /// Where the player `target` is and how it moves (m/s on the ground): a player of this sim
@@ -680,7 +802,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FROM: Position = Position {
@@ -766,6 +888,8 @@ mod tests {
                 }),
                 open_until_ms: None,
                 hit: None,
+                base_damage: None,
+                beam_block: None,
             }),
         }
     }
@@ -971,6 +1095,7 @@ mod tests {
         AttackRow {
             damage_id: damage_id.to_owned(),
             coefficient,
+            added_damage: 0.0,
             can_crit: false,
             threat: 0,
             threat_multiplier: 1.0,
@@ -1059,7 +1184,7 @@ mod tests {
 
     /// A world of [`range`]'s place whose mobs think with `data` and whose test table holds the
     /// bomb (0) and explosion (1) rows.
-    fn range_with(data: AiData) -> SimWorld {
+    pub(in crate::world) fn range_with(data: AiData) -> SimWorld {
         let mut source = test_source();
         source
             .attacks

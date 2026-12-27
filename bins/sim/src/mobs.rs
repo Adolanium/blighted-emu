@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use nw_ai::data::SliceTriggerRef;
+use nw_ai::data::{Beam, Launcher, SliceTriggerRef};
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
@@ -53,7 +53,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE, RemoteFact,
+    BeamOrder, COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE,
     Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
@@ -62,11 +62,14 @@ use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
+pub use objects::PlacedObject;
+use objects::{ObjectMind, Sent};
 
 mod comeback;
 mod companions;
 mod handover;
 mod live;
+mod objects;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
@@ -915,11 +918,20 @@ pub struct Mobs {
     triggers: Vec<(u64, SliceTriggerRef)>,
     /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
     held: FxHashMap<u64, HeldEffects>,
+    /// The players that are stealthed now ([`Mobs::set_stealthed`]).
+    stealthed: Vec<u64>,
     /// The status effects the mobs' trees put on them (`true`) or took off since the last
     /// [`Mobs::take_status_changes`]: (mob, effect id, put on).
     status_changes: Vec<(u64, String, bool)>,
     /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
     casts: Vec<(u64, SpellCast)>,
+    /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
+    /// table, row))
+    self_hits: Vec<(u64, (String, String))>,
+    /// The beams the mobs' trees switched since the last [`Mobs::take_beam_orders`].
+    beam_orders: Vec<(u64, BeamOrder)>,
+    /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
+    launch_orders: Vec<(u64, Position)>,
     /// The way searches off the tick ([`Mobs::search_paths_off_tick`]); `None`: in the tick.
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
@@ -930,6 +942,8 @@ pub struct Mobs {
     structures: FxHashMap<u32, StructureSpawn>,
     /// The groups that go and come back with a creature ([`Mobs::set_creature_groups`]).
     creature_groups: companions::CreatureGroups,
+    /// The objects that take part in the trees ([`Mobs::add_object`]), by entity number.
+    objects: BTreeMap<u64, ObjectMind>,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -1095,6 +1109,8 @@ impl MobChanges {
 struct Step {
     index: u32,
     hits: Vec<MobAttackIntent>,
+    /// its hits on itself: (damage table, row)
+    self_hits: Vec<(String, String)>,
     acquired: Option<u64>,
     sleeps: bool,
     /// Its tree ran.
@@ -1103,23 +1119,23 @@ struct Step {
     encounter_events: Vec<NameId>,
     /// The mobs its tree spawned.
     summons: Vec<Summon>,
-    /// The slice triggers it ran.
-    triggers: Vec<SliceTriggerRef>,
-    /// The triggers it ran on other mobs: (mob, trigger name).
-    remote_triggers: Vec<(u64, NameId)>,
-    /// The facts it set on other mobs.
-    remote_facts: Vec<RemoteFact>,
-    /// The orders it gave other mobs: (mob, order).
-    orders: Vec<(u64, u32)>,
+    /// What it did to others and to its own slice.
+    sent: Sent,
+    /// The orders its clips called.
+    calls: Vec<u32>,
     /// The status effects its tree put on it or took off.
     status_changes: Vec<(NameId, bool)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
+    /// The beams its tree switched.
+    beams: Vec<BeamOrder>,
 }
 
 /// A mob that a tree spawned.
 #[derive(Debug, Clone, PartialEq)]
 struct Summoned {
+    /// The mob whose tree it was.
+    owner: u64,
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
@@ -1141,6 +1157,8 @@ struct TickView<'a> {
     near: &'a [NearMob],
     /// The status effects on the mobs.
     held: &'a FxHashMap<u64, HeldEffects>,
+    /// The stealthed players.
+    stealthed: &'a [u64],
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
 }
@@ -1176,12 +1194,12 @@ impl TickView<'_> {
             ticked: false,
             encounter_events: Vec::new(),
             summons: Vec::new(),
-            triggers: Vec::new(),
-            remote_triggers: Vec::new(),
-            remote_facts: Vec::new(),
-            orders: Vec::new(),
+            sent: Sent::default(),
+            calls: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            self_hits: Vec::new(),
+            beams: Vec::new(),
         };
         if let Mind::Tree(mind) = &mob.mind
             && !mind.due(self.now_ms)
@@ -1213,7 +1231,13 @@ impl TickView<'_> {
             held: self.held.get(&mob_entity(index)),
             paths: self.paths,
         };
-        let thought = mind.step(self.ai, &mut mob.position, &around);
+        mind.set_stealthed(
+            seen.iter()
+                .map(|player| player.entity)
+                .filter(|player| self.stealthed.contains(player))
+                .collect(),
+        );
+        let mut thought = mind.step(self.ai, &mut mob.position, &around);
         step.sleeps &= mind.target().is_none();
         if thought.healed {
             mob.health.refill();
@@ -1222,16 +1246,16 @@ impl TickView<'_> {
                 "mob healed at the end of its reset"
             );
         }
+        step.sent = Sent::of(&mut thought);
         step.acquired = thought.acquired;
         step.ticked = thought.ticked;
         step.encounter_events = thought.encounter_events;
         step.summons = thought.summons;
-        step.triggers = thought.triggers;
-        step.remote_triggers = thought.remote_triggers;
-        step.remote_facts = thought.remote_facts;
-        step.orders = thought.orders;
+        step.calls = thought.calls;
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
+        step.self_hits = thought.self_hits;
+        step.beams = thought.beams;
         step.hits = thought
             .hits
             .into_iter()
@@ -1294,13 +1318,18 @@ impl Mobs {
             encounter_events: Vec::new(),
             triggers: Vec::new(),
             held: FxHashMap::default(),
+            stealthed: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            self_hits: Vec::new(),
+            beam_orders: Vec::new(),
+            launch_orders: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
             creature_groups: companions::CreatureGroups::default(),
+            objects: BTreeMap::new(),
         }
     }
 
@@ -1569,8 +1598,16 @@ impl Mobs {
         let mind = self
             .archetype(spawn, asset)
             .and_then(|archetype| {
-                // Spawn facing: the world file keeps no spawn rotation (Unknown): north.
-                TreeMind::new(&self.ai, archetype, at, 0.0, u64::from(index), overrides)
+                // Observed (retail): 28,362 of 28,362 cards of mobs that spawned face the way of
+                // their spawner.
+                TreeMind::new(
+                    &self.ai,
+                    archetype,
+                    at,
+                    spawn.yaw_rad,
+                    u64::from(index),
+                    overrides,
+                )
             })
             .map_or(Mind::Still, |mut mind| {
                 mind.set_scale(kind.scale);
@@ -1578,6 +1615,7 @@ impl Mobs {
                 if let Some(guard) = kind.guard {
                     mind.set_guard(guard);
                 }
+                mind.set_stealth_senses(self.data.stealth_senses(kind.creature_type.as_deref()));
                 if let Some(tier) = kind.difficulty_tier {
                     mind.set_difficulty_tier(tier);
                 }
@@ -1894,6 +1932,16 @@ impl Mobs {
         self.live.get(&spawn_index(entity)?)?.tree()
     }
 
+    /// The abilities the slice of mob `entity` gives it (`m_initialAbilities`), when it runs a
+    /// tree.
+    pub fn own_abilities(&self, entity: u64) -> impl Iterator<Item = &str> {
+        self.tree(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()))
+            .into_iter()
+            .flat_map(|arch| &arch.abilities)
+            .map(|ability| self.ai.name(*ability))
+    }
+
     /// What mob `entity` plays, with the names of its action and fragment, when it runs a tree
     /// and plays an action.
     pub fn shown(&self, entity: u64) -> Option<(Shown, &str, &str)> {
@@ -1902,7 +1950,7 @@ impl Mobs {
         let action = self.ai.cage_action(shown.action)?;
         let action_name = self.ai.name(action.action);
         let fragment = mind
-            .stagger_fragment()
+            .changed_fragment()
             .or_else(|| {
                 mind.waypoint_task()
                     .filter(|_| WAYPOINT_TASK_ACTIONS.contains(&action_name))
@@ -2288,6 +2336,7 @@ impl Mobs {
             self.summoned.insert(
                 index,
                 Summoned {
+                    owner: mob_entity(owner),
                     spawn,
                     asset: summon.asset,
                     stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
@@ -2555,6 +2604,7 @@ impl Mobs {
                 now_ms,
                 near: &near,
                 held: &self.held,
+                stealthed: &self.stealthed,
                 paths: self.paths.as_ref(),
             };
             let fighting = trees
@@ -2585,27 +2635,20 @@ impl Mobs {
                 self.summon(step.index, summon.on_the_floor(ground), now_ms);
             }
             let mob = mob_entity(step.index);
-            self.triggers
-                .extend(step.triggers.into_iter().map(|trigger| (mob, trigger)));
-            for (target, trigger) in step.remote_triggers {
-                self.trigger_remote(target, trigger);
-            }
-            for fact in step.remote_facts {
-                if let Some(mind) = self.tree_mut(fact.mob) {
-                    mind.set_remote_fact(&fact);
-                }
-            }
-            for (target, order) in step.orders {
-                if let Some(mind) = self.tree_mut(target) {
-                    mind.assign_order(order);
-                }
+            self.reach_others(mob, step.sent);
+            for order in step.calls {
+                self.call(mob, order);
             }
             for (effect, on) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
                 self.status_changes.push((mob, effect, on));
             }
+            self.self_hits
+                .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
+            self.beam_orders
+                .extend(step.beams.into_iter().map(|order| (mob, order)));
             intents.extend(step.hits);
             if let Some(target) = step.acquired {
                 acquired.push((step.index, target));
@@ -2614,6 +2657,7 @@ impl Mobs {
                 self.sleep_if_alone(step.index, now_ms);
             }
         }
+        self.step_objects(&player_grid, &near, ground, (wake_m, now_ms));
         clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
         clock.mob(MobPart::Aggro);
@@ -2624,7 +2668,7 @@ impl Mobs {
         intents
     }
 
-    /// The awake living tree mobs.
+    /// The awake living tree mobs, and the tagged objects.
     fn near_mobs(&self) -> Vec<NearMob> {
         self.awake
             .iter()
@@ -2635,10 +2679,12 @@ impl Mobs {
                     entity: mob_entity(*index),
                     position: mob.position,
                     tags: mind.nw_tags().to_vec(),
+                    is_object: false,
                     in_combat: mind.target().is_some(),
                     health_share: health_share(mob),
                 })
             })
+            .chain(self.near_objects())
             .collect()
     }
 
@@ -2659,9 +2705,7 @@ impl Mobs {
     fn trigger_remote(&mut self, target: u64, trigger: NameId) {
         let name = self.ai.name(trigger);
         let found: Vec<SliceTriggerRef> = self
-            .live
-            .get(&spawn_index(target).unwrap_or(u32::MAX))
-            .and_then(Mob::tree)
+            .mind(target)
             .and_then(|mind| self.ai.arch(mind.archetype()))
             .map(|arch| {
                 arch.triggers_named(name, |id| self.ai.name(id))
@@ -2678,6 +2722,12 @@ impl Mobs {
         }
         self.triggers
             .extend(found.into_iter().map(|trigger| (target, trigger)));
+    }
+
+    /// The players that are stealthed now: a mob notices them from nearer
+    /// ([`TreeMind::set_stealthed`]).
+    pub fn set_stealthed(&mut self, players: Vec<u64>) {
+        self.stealthed = players;
     }
 
     /// The status effects the sim holds on each mob whose effects changed, for the mobs' next
@@ -2704,6 +2754,35 @@ impl Mobs {
     /// (mob, effect id, put on).
     pub fn take_status_changes(&mut self) -> Vec<(u64, String, bool)> {
         std::mem::take(&mut self.status_changes)
+    }
+
+    /// The beams the mobs' trees switched since the last call: (mob, order).
+    pub fn take_beam_orders(&mut self) -> Vec<(u64, BeamOrder)> {
+        std::mem::take(&mut self.beam_orders)
+    }
+
+    /// The places the mobs' trees shot at since the last call: (mob, place).
+    pub fn take_launch_orders(&mut self) -> Vec<(u64, Position)> {
+        std::mem::take(&mut self.launch_orders)
+    }
+
+    /// The launcher of the slice of mob or object `entity`, when it runs a tree.
+    pub fn launcher(&self, entity: u64) -> Option<&Launcher> {
+        self.ai
+            .arch(self.mind(entity)?.archetype())?
+            .launcher
+            .as_ref()
+    }
+
+    /// The beam `name` of the slice of mob `entity`, when it runs a tree.
+    pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
+        let arch = self.ai.arch(self.tree(entity)?.archetype())?;
+        arch.beams.iter().find(|beam| beam.name == name)
+    }
+
+    /// the hits of mobs on themselves since the last call: (mob, (damage table, row))
+    pub fn take_self_hits(&mut self) -> Vec<(u64, (String, String))> {
+        std::mem::take(&mut self.self_hits)
     }
 
     /// The spells the mobs' `CAGE-CastSpell` clips cast since the last call: (mob, cast).
@@ -3274,13 +3353,14 @@ impl Mobs {
             })
     }
 
-    /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
-    pub fn react(&mut self, entity: u64, now_ms: u64, length_ms: u64) {
+    /// A hit reaction of mob `entity` starts at `now_ms`: `reaction` has its length, ms, and the
+    /// power level of the hit.
+    pub fn react(&mut self, entity: u64, now_ms: u64, reaction: (u64, u32)) {
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
             && let Mind::Tree(mind) = &mut mob.mind
         {
-            mind.react(&ai, mob.position, now_ms, length_ms);
+            mind.react(&ai, mob.position, now_ms, reaction);
         }
     }
 
@@ -3870,7 +3950,7 @@ mod tests {
         assert!(moved(&mobs) < f32::EPSILON, "stunned");
         assert_eq!(mobs.target(mob_entity(0)), None, "its tree waits");
         mobs.set_held_effects(held(Control {
-            no_dodge: true,
+            no_nav: true,
             ..Control::default()
         }));
         steps(&mut mobs);
@@ -3879,6 +3959,18 @@ mod tests {
         mobs.set_held_effects([(mob_entity(0), None)]);
         steps(&mut mobs);
         assert!(moved(&mobs) > 0.0, "free, it runs");
+    }
+
+    #[test]
+    fn a_mob_stands_in_the_facing_of_its_spawner() {
+        const SPAWNER_RAD: f32 = -2.0;
+        let mut mobs = mobs(vec![VitalsSpawn {
+            yaw_rad: SPAWNER_RAD,
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        }]);
+        mobs.set_cells(every);
+        let mind = mobs.tree(mob_entity(0)).expect("a tree mob");
+        assert_eq!((mind.yaw(), mind.turned()), (SPAWNER_RAD, true));
     }
 
     #[test]
@@ -4963,7 +5055,8 @@ mod tests {
             .map(|(at, _)| *at)
             .collect();
         let gap = first[1] - first[0];
-        let expected = ms(TEST_ATTACK_S) + INTERVAL_MS;
+        // the tree hears the end of its strike a tick later
+        let expected = ms(TEST_ATTACK_S) + TICK_MS + INTERVAL_MS;
         assert!(gap >= expected && gap <= expected + 2 * TICK_MS, "{gap}");
         // Its leash: past 20 m it resets.
         let entity = mob_entity(0);
@@ -5005,7 +5098,7 @@ mod tests {
         tick(&mut mobs, &[player], 0);
         assert!(mobs.tree(entity).is_some_and(TreeMind::attacking));
         const REACTION_MS: u64 = 800;
-        mobs.react(entity, TICK_MS, REACTION_MS);
+        mobs.react(entity, TICK_MS, (REACTION_MS, 1));
         assert!(
             !mobs.tree(entity).is_some_and(TreeMind::attacking),
             "the swing is lost"
@@ -5867,6 +5960,7 @@ mod retail_tests {
 
     use nw_ai::AiData;
     use nw_content::combat::{CombatRows, MobType};
+    use nw_content::status_effects::Control;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::tests::{Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at};
@@ -5915,6 +6009,15 @@ mod retail_tests {
             bear.initial_effects
                 .iter()
                 .any(|effect| data.name(*effect) == "AI_Enable_Stagger")
+        );
+        let digger = arch("slices/characters/undead_gravedigger.dynamicslice");
+        let own: Vec<&str> = digger.abilities.iter().map(|id| data.name(*id)).collect();
+        assert_eq!(
+            own,
+            [
+                "AI_Gravedigger_SiphonLifeSteal",
+                "AI_Gravedigger_MinStamDMGReceived"
+            ]
         );
         let grit = grid_action(bear, "ActivateGrit").expect("the grit action");
         assert!(grit.grit_on.is_some() && grit.activation.is_some());
@@ -6018,6 +6121,74 @@ mod retail_tests {
             *seen = Some(shown.serial);
             out.push(fragment.to_owned());
         }
+    }
+
+    /// Retail: 73 to 89 % of the stuns of players started the mob's fragment `Stun` 0.43 to
+    /// 0.63 s after the hit (reaction, then `r_Stun_Loop`), and no attack came in the stun. Its
+    /// end plays `r_Stun_End`, and the mob fights on.
+    #[test]
+    fn a_stunned_retail_risen_plays_its_stun_and_its_end() {
+        const ID: &str = "Risen";
+        const FIGHT_MS: u64 = 3_000;
+        const STUN_MS: u64 = 3_000;
+        const AFTER_MS: u64 = 8_000;
+        const REACTION_MS: u64 = 1_000;
+        const HIT_POWER: u32 = 2;
+        /// The retail times from the hit to the stun, with a tick on each side.
+        const STUN_START_MS: std::ops::RangeInclusive<u64> = 400..=700;
+        const LOOP: &str = "r_Stun_Loop";
+        const END: &str = "r_Stun_End";
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(RISEN))],
+        );
+        let mob = mob_entity(0);
+        let player = [player_at(SPAWN_X + 2.0)];
+        let mut now = 0;
+        while now < FIGHT_MS {
+            mobs.tick(&player, now, &Flat, 1);
+            now += TICK_MS;
+        }
+        assert_eq!(mobs.target(mob), Some(PLAYER), "it fights");
+        let hit_ms = now;
+        let stun = HeldEffects {
+            control: Control {
+                stunned: true,
+                ..Control::default()
+            },
+            ..HeldEffects::default()
+        };
+        mobs.set_held_effects([(mob, Some(stun))]);
+        mobs.react(mob, now, (REACTION_MS, HIT_POWER));
+        let (mut serial, mut fragments) = (None, Vec::new());
+        let mut loop_ms = None;
+        let start = at(&mobs, 0);
+        while now < hit_ms + STUN_MS {
+            let attacks = mobs.tick(&player, now, &Flat, 1);
+            assert!(attacks.is_empty(), "no attack in the stun at {now} ms");
+            played(&mobs, mob, &mut serial, &mut fragments);
+            if loop_ms.is_none() && fragments.last().is_some_and(|last| last == LOOP) {
+                loop_ms = Some(now - hit_ms);
+            }
+            now += TICK_MS;
+        }
+        assert!(
+            loop_ms.is_some_and(|after| STUN_START_MS.contains(&after)),
+            "{loop_ms:?} {fragments:?}"
+        );
+        assert_eq!(fragments.last().map(String::as_str), Some(LOOP));
+        assert!(at(&mobs, 0).horizontal_distance(start) < f32::EPSILON);
+        mobs.set_held_effects([(mob, None)]);
+        fragments.clear();
+        let mut attacks = 0;
+        while now < hit_ms + STUN_MS + AFTER_MS {
+            attacks += mobs.tick(&player, now, &Flat, 1).len();
+            played(&mobs, mob, &mut serial, &mut fragments);
+            now += TICK_MS;
+        }
+        assert_eq!(fragments.first().map(String::as_str), Some(END));
+        assert!(fragments.len() > 1, "its tree goes on: {fragments:?}");
+        assert!(attacks > 0, "it attacks again");
     }
 
     /// Retail: the invasion siege grunt shares `Invasion_Grunt`'s vitals but shows
@@ -6188,7 +6359,7 @@ mod retail_tests {
 
     /// Each kind of invasion mob crosses the way from a wave's place to a fort structure with no
     /// player near and strikes it (the wave places of the fort slices are up to 130 m from the
-    /// claim).
+    /// claim); the bomber's strike is the blast it casts there, and its own clip kills it.
     #[test]
     fn the_retail_invasion_mobs_cross_their_lane_and_strike_the_structure() {
         const MOBS: [(&str, &str); 4] = [
@@ -6201,6 +6372,8 @@ mod retail_tests {
         const SNIPER: &str = "936368471f2d589baf1fd1183bb716a9";
         const BRUTE: &str = "865b3626b83c54c49a78767ddd7f94b7";
         const BOMBER: &str = "5f24f91f8a5b5d1e84bde2f404d2bc33";
+        const BLAST: &str = "Invasion_Bomber_SelfDestruct";
+        const BLAST_M: f32 = 5.0;
         const STRUCTURE: u64 = 1 << 44;
         const LANE_M: f32 = 130.0;
         const RUN_MS: u64 = 120_000;
@@ -6222,9 +6395,26 @@ mod retail_tests {
                 .expect("a tree")
                 .set_attack_objective(Some((STRUCTURE, ObjectivePlace::at(place))));
             let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
+            let (mut blasts, mut self_hits) = (Vec::new(), Vec::new());
             for now in (0..RUN_MS).step_by(TICK_MS as usize) {
                 strikes.extend(mobs.tick(&[], now, &Flat, 1));
                 played(&mobs, mob, &mut serial, &mut fragments);
+                let at = mobs.places(mob).expect("its place").0;
+                blasts.extend(
+                    mobs.take_casts()
+                        .into_iter()
+                        .map(|(_, cast)| (cast.spell, at)),
+                );
+                self_hits.extend(mobs.take_self_hits());
+            }
+            if id == "Invasion_Bomber" {
+                assert!(strikes.is_empty(), "{strikes:?}");
+                let (spell, at) = blasts.first().expect("a blast");
+                assert_eq!(spell, BLAST);
+                let away = at.horizontal_distance(place);
+                assert!(away <= BLAST_M, "{away} m from the structure");
+                assert!(!self_hits.is_empty(), "its own hit");
+                continue;
             }
             let first = strikes.first().unwrap_or_else(|| {
                 panic!("{id}: no strike at {:?}: {fragments:?}", mobs.places(mob))
@@ -7081,7 +7271,9 @@ mod retail_tests {
         // the player saw it jump back and forth through its body. Retail beach boars (newchar
         // 2026-09-18, Windsward 2026-11-30) played every `Attack_Gore` 1.60 m or more from the
         // player. The boar tree's charge comes for a target 3 to 7 m away
-        // ([`a_boar_charge_strikes_the_player_it_runs_into`]).
+        // ([`a_boar_charge_strikes_the_player_it_runs_into`]). only the run of it goes through a
+        // body: it has a `DisableCollision` clip from its start on (the elk's and the bear's
+        // have none).
         const ID: &str = "Boar_Named_00";
         const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
         /// Boars far apart, each with its own player standing still north of it.
@@ -7099,21 +7291,30 @@ mod retail_tests {
             .map(|boar| spawn_at(SPAWN_X + APART_M * boar as f32, ID, TEST_LEVEL))
             .collect();
         let mut mobs = retail_mobs(spawns, &[(ID, asset(ASSET))]);
-        let homes: Vec<Position> = (0..BOARS).map(|boar| at(&mobs, boar)).collect();
+        let ahead = |place: Position, ahead_m| Position {
+            y: place.y + ahead_m,
+            ..place
+        };
+        let mut stands: Vec<Position> = (0..BOARS)
+            .map(|boar| ahead(at(&mobs, boar), CLOSE_M))
+            .collect();
         let stop_m = mobs.capsule(mob_entity(0)).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
         let mut nearest = f32::INFINITY;
-        let mut beyond = Vec::new();
+        let mut last_m = vec![f32::INFINITY; BOARS as usize];
+        let mut ran_through = false;
         let mut struck = 0;
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
-            let ahead_m = if now < CLOSE_MS { CLOSE_M } else { BACK_M };
+            if (CLOSE_MS..CLOSE_MS + TICK_MS).contains(&now) {
+                // ahead of the boar's own place: a charge can end past the player
+                stands = (0..BOARS)
+                    .map(|boar| ahead(at(&mobs, boar), BACK_M))
+                    .collect();
+            }
             let seen: Vec<Seen> = (0..BOARS)
-                .zip(&homes)
-                .map(|(boar, home)| Seen {
+                .zip(&stands)
+                .map(|(boar, &position)| Seen {
                     entity: PLAYER + u64::from(boar),
-                    position: Position {
-                        y: home.y + ahead_m,
-                        ..*home
-                    },
+                    position,
                 })
                 .collect();
             struck += mobs
@@ -7123,10 +7324,12 @@ mod retail_tests {
                 .count();
             for (boar, player) in (0..BOARS).zip(&seen) {
                 let place = at(&mobs, boar);
-                nearest = nearest.min(place.horizontal_distance(player.position));
-                // North of its player: it went through the player's body.
-                if place.y > player.position.y + stop_m {
-                    beyond.push((boar, now, place.y - player.position.y));
+                let apart = place.horizontal_distance(player.position);
+                let last = std::mem::replace(&mut last_m[boar as usize], apart);
+                if mobs.passed_bodies(mob_entity(boar), now) {
+                    ran_through |= apart < stop_m - SLACK_M;
+                } else if apart < last {
+                    nearest = nearest.min(apart);
                 }
             }
         }
@@ -7135,10 +7338,7 @@ mod retail_tests {
             nearest >= stop_m - SLACK_M,
             "a boar came {nearest} m near its player"
         );
-        assert!(
-            beyond.is_empty(),
-            "boars went through their players: {beyond:?}"
-        );
+        assert!(ran_through, "the run of a charge goes through a body");
     }
 
     #[test]

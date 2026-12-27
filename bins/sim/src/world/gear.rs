@@ -1347,7 +1347,7 @@ impl Gear {
     /// was one. A worn one leaves its visible slot emptied in its place, and its weapon leaves
     /// the hand.
     pub(super) fn remove(&mut self, item_id: &str, time_ns: u64, why: ItemReason) -> bool {
-        let held = self.held_count(item_id);
+        let held = self.carried_count(item_id);
         let mut removed = false;
         while let Some(index) = self
             .worn
@@ -1374,7 +1374,7 @@ impl Gear {
     }
 
     /// How many of `item_id` the bag and the worn slots hold.
-    fn held_count(&self, item_id: &str) -> u32 {
+    fn carried_count(&self, item_id: &str) -> u32 {
         self.worn
             .iter()
             .filter_map(|(_, stack)| stack.as_ref())

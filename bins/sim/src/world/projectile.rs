@@ -56,7 +56,7 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// The radius of the crosshair's look: a line (Inferred: the client's camera ray; no retail
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
-/// The top share of a body's height that is its head (Inferred: a 1.8 m body's head is about
+/// The top share of the height of a body without hit volumes that is its head (Inferred: a 1.8 m body's head is about
 /// 0.27 m; the retail head volumes hang on the skeleton's head joint, which the server does not
 /// animate).
 const HEAD_SHARE: f32 = 0.15;
@@ -143,9 +143,9 @@ pub(super) struct ShotHit<'a> {
     /// The status effects it puts on a mob it hurts, with the number of the player they come
     /// from (an ability spell's `StatusEffects`).
     pub(super) effects: Option<(&'a [String], u64)>,
-    /// It meets the head of the mob it flies to ([`meets_head`]).
+    /// It meets the head of the mob it flies to ([`SimWorld::met_part`]).
     pub(super) headshot: bool,
-    /// The hit volume of the mob it flies to that its line meets ([`SimWorld::line_volume`]).
+    /// The hit volume of the mob it flies to that its line meets.
     pub(super) volume: Option<MetVolume>,
 }
 
@@ -370,16 +370,27 @@ pub(super) fn look_meets_level(
     look: AimLine,
     range_m: f32,
 ) -> Option<Position> {
-    let end = point_on(camera, look, range_m);
-    let solid = ground.first_solid(camera, end).map(|(at, _)| at);
-    let terrain = terrain_entry_along(ground, range_m, |along_m| point_on(camera, look, along_m))
-        .map(|along_m| point_on(camera, look, along_m));
-    let from_camera = |at: &Position| {
-        let (dx, dy, dz) = (at.x - camera.x, at.y - camera.y, at.z - camera.z);
+    line_meets_level(ground, camera, range_m, |along_m| {
+        point_on(camera, look, along_m)
+    })
+}
+
+/// Where the straight way `point` (the place some metres along it) from `from` first meets the
+/// level within `range_m`; `None` when it meets nothing.
+pub(super) fn line_meets_level(
+    ground: &dyn Ground,
+    from: Position,
+    range_m: f32,
+    point: impl Fn(f32) -> Position,
+) -> Option<Position> {
+    let solid = ground.first_solid(from, point(range_m)).map(|(at, _)| at);
+    let terrain = terrain_entry_along(ground, range_m, &point).map(&point);
+    let away = |at: &Position| {
+        let (dx, dy, dz) = (at.x - from.x, at.y - from.y, at.z - from.z);
         dx * dx + dy * dy + dz * dz
     };
     match (solid, terrain) {
-        (Some(solid), Some(terrain)) => Some(if from_camera(&solid) <= from_camera(&terrain) {
+        (Some(solid), Some(terrain)) => Some(if away(&solid) <= away(&terrain) {
             solid
         } else {
             terrain
@@ -414,10 +425,10 @@ pub(super) fn first_on_line(
         .map(|(mob, _, time_s)| (mob, time_s))
 }
 
-/// Whether `shot` from `from` along `aim` meets mob `target` of `bodies` on its head: its
-/// line, which leaves the middle of the shooter's body, passes in the top [`HEAD_SHARE`] of the
-/// body.
-pub(super) fn meets_head(
+/// Whether `shot` from `from` along `aim` meets `target` of `bodies`, a body without hit volumes,
+/// on its head: its line, which leaves the middle of the shooter's body, passes in the top
+/// [`HEAD_SHARE`] of the body.
+fn meets_head(
     shot: &Shot,
     (from, aim): (Position, AimLine),
     target: u64,
@@ -439,7 +450,7 @@ impl SimWorld {
     /// `aim` meets ([`SimWorld::met_volume`]): the volume nearest the part of the line across
     /// the mob's body, which leaves the middle of the shooter's body as [`meets_head`]'s does;
     /// `None` for a mob without hit volumes or off the line.
-    pub(super) fn line_volume(
+    fn line_volume(
         &self,
         shot: &Shot,
         (from, aim): (Position, AimLine),
@@ -457,6 +468,24 @@ impl SimWorld {
             [point.x, point.y, point.z]
         });
         self.met_volume(target, *at, |volume| volume.gap_to_segment(ends))
+    }
+
+    /// Whether `shot` from `line` meets `target` of `bodies` on the head, and the hit volume it
+    /// meets. The volume says whether it is a head: 4,562 of 4,563 retail head shots on creatures
+    /// were on a volume whose slice says `m_isHeadshot`.
+    pub(super) fn met_part(
+        &self,
+        shot: &Shot,
+        line: (Position, AimLine),
+        target: u64,
+        bodies: &[(u64, Position, Capsule)],
+    ) -> (bool, Option<MetVolume>) {
+        let volume = self.line_volume(shot, line, target, bodies);
+        let headshot = volume.map_or_else(
+            || meets_head(shot, line, target, bodies),
+            |volume| volume.headshot,
+        );
+        (headshot, volume)
     }
 
     /// The player of `attacker` at `position` fires `shot` of the attack whose hit is `hit` at
@@ -481,8 +510,7 @@ impl SimWorld {
         let entity = self.shot_entity_of(attacker, &shot, &hit, (position, aim), now_ms);
         match end {
             ShotEnd::Body { target, flight_s } => {
-                let headshot = meets_head(&shot, (position, aim), target, places);
-                let volume = self.line_volume(&shot, (position, aim), target, places);
+                let (headshot, volume) = self.met_part(&shot, (position, aim), target, places);
                 self.launch(
                     attacker,
                     (
@@ -835,7 +863,7 @@ impl SimWorld {
                             z: at.z + PLAYER_CAPSULE.height_m * HALF,
                             ..at
                         };
-                        self.shot_entity_hit(entity, target, impact, now_ms);
+                        self.shot_entity_hit(entity, (target, flight.volume), impact, now_ms);
                     }
                     (Some(target), at)
                 }
@@ -860,7 +888,8 @@ impl SimWorld {
                 .zip(centre)
                 .map_or(1.0, |((falloff, from), at)| falloff.kept(from.distance(at)));
             let first = first.into_iter().map(|target| (target, true));
-            for (target, paced) in first.chain(splashed.into_iter().map(|other| (other, false))) {
+            for (target, flown_to) in first.chain(splashed.into_iter().map(|other| (other, false)))
+            {
                 let Some(damage_id) = &flight.damage_id else {
                     if let Some((effects, source)) = &flight.effects {
                         self.spell_effects_on_target(&flight.attacker, target, effects, *source);
@@ -869,13 +898,15 @@ impl SimWorld {
                 };
                 // Only the target it flew to takes it on the head; the splash does not.
                 let pace = Pace {
-                    paced,
-                    headshot: paced && flight.headshot,
+                    // the server fired the shot, so its hit is no attack of its own. retail hit
+                    // one creature again within 400 ms in 62,104 of 153,174 pairs of hits
+                    paced: false,
+                    headshot: flown_to && flight.headshot,
                     input: true,
-                    volume: flight.volume.filter(|_| paced),
+                    volume: flight.volume.filter(|_| flown_to),
                     pull_to: None,
                     // Unknown whether a splash loses damage over distance: it keeps all
-                    distance_scale: if paced { f64::from(kept) } else { 1.0 },
+                    distance_scale: if flown_to { f64::from(kept) } else { 1.0 },
                 };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);
@@ -1055,6 +1086,57 @@ pub(super) mod tests {
         let level = [(1, at(0.0, 20.0), BODY)];
         assert!(!meets_head(&BOLT, (FROM, NORTH), 1, &level));
         assert!(!meets_head(&BOLT, (FROM, NORTH), 2, &head), "no such mob");
+    }
+
+    /// Retail: 4,562 of 4,563 head shots on creatures named a volume of `m_isHeadshot`.
+    #[test]
+    fn a_head_shot_is_a_shot_on_the_head_of_the_creature() {
+        use std::sync::Arc;
+
+        use nw_content::creature_animations::HitVolume;
+
+        use crate::combat::test_support::TEST_MOB;
+        use crate::mob_ai::test_support::test_ai_data;
+
+        // a creature that holds its head low, as a boar
+        const HEAD_MM: i32 = 900;
+        const BACK_MM: i32 = 1_700;
+        let ball = |name: &str, height_mm: i32, headshot: bool| HitVolume {
+            name: name.to_owned(),
+            from_mm: [0, 0, height_mm],
+            to_mm: [0, 0, height_mm],
+            radius_mm: 200,
+            headshot,
+            legshot: false,
+        };
+        let mob = crate::mobs::mob_entity(0);
+        let mut world = super::super::mob_shot::tests::range_with(test_ai_data());
+        let (place, _) = world.mobs.places(mob).expect("a mob");
+        let shot_at = |world: &SimWorld, height_mm: i32| {
+            let from = Position {
+                y: place.y - 10.0,
+                z: place.z + height_mm as f32 / 1_000.0 - PLAYER_CAPSULE.height_m * HALF,
+                ..place
+            };
+            let (headshot, met) = world.met_part(&BOLT, (from, NORTH), mob, &[(mob, place, BODY)]);
+            (headshot, met.map(|volume| volume.index))
+        };
+        assert_eq!(shot_at(&world, HEAD_MM), (false, None), "no volumes known");
+        world.mobs.set_bodies(Arc::new(
+            crate::mobs::MobBodies::new([], []).with_hit_volumes(
+                [],
+                [(
+                    nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                    Arc::from([ball("Back", BACK_MM, false), ball("Head", HEAD_MM, true)]),
+                )],
+            ),
+        ));
+        assert_eq!(shot_at(&world, HEAD_MM), (true, Some(1)));
+        assert_eq!(
+            shot_at(&world, BACK_MM),
+            (false, Some(0)),
+            "its top is its back"
+        );
     }
 
     #[test]

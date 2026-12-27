@@ -162,6 +162,7 @@ impl View<'_> {
         let mobs = self
             .mobs_in_reach()
             .filter(|_| named(tag) || profile.weighs_allegiance())
+            .filter(|mob| !mob.is_object || named(tag) || !profile.tag_filters.is_empty())
             .filter(|mob| mob.entity != self.others.entity)
             .filter(|mob| wanted(&|tag| mob.tags.contains(&tag)))
             .filter(|mob| named(tag) || in_sight(mob.position))
@@ -516,6 +517,7 @@ mod tests {
             entity: ALLY,
             position: east(ALLY, 5.0).position,
             tags: vec![ai.data().name_id(ROOT).expect("the tag")],
+            is_object: true,
             in_combat: false,
             health_share: 1.0,
         };

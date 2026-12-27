@@ -18,6 +18,7 @@ use nw_reflect::{TypeId, decode_type_id};
 /// `MB::DetectionVolumeEventReplicatedState`.
 pub const DETECTION_VOLUME_EVENT_TYPE_INDEX: u64 = 366;
 pub use nw_messages::BOSS_PHASE_TYPE_INDEX;
+pub use nw_messages::beam_attack::BEAM_ATTACK_TYPE_INDEX;
 /// `MB::TimelineComponentReplicatedState`.
 pub const TIMELINE_TYPE_INDEX: u64 = 1647;
 /// `MB::LootDropReplicatedState`.
@@ -28,8 +29,6 @@ pub const ENCOUNTER_TYPE_INDEX: u64 = 2133;
 pub const SPELL_TYPE_INDEX: u64 = 2912;
 /// `MB::InteractReplicatedState`.
 pub const INTERACT_TYPE_INDEX: u64 = 2930;
-/// `MB::BeamAttackComponentReplicatedState`.
-pub const BEAM_ATTACK_TYPE_INDEX: u64 = 2947;
 /// `MB::FtueIslandComponentReplicatedState`.
 pub const FTUE_ISLAND_TYPE_INDEX: u64 = 3194;
 /// `MB::OwnershipComponentReplicatedState`.

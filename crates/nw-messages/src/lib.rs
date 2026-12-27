@@ -14,6 +14,7 @@ pub mod alc;
 pub mod appearance;
 pub mod arena;
 pub mod attributes;
+pub mod beam_attack;
 pub mod buildables;
 pub mod bundle;
 pub mod categorical;

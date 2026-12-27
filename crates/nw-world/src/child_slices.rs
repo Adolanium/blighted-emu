@@ -42,7 +42,7 @@ use crate::records::{
 };
 use crate::refresh_zones::set_refresh_zones;
 use crate::slice_data::MAX_SPAWN_DEPTH;
-use crate::spawner_mobs::{SpawnerMob, spawner_mobs};
+use crate::spawner_mobs::{SpawnerMob, WorldPlace, spawner_mobs};
 use crate::spawner_slices::SpawnerSlice;
 
 /// The folder of the flat copies.
@@ -179,6 +179,10 @@ pub struct PlacedGroup {
     pub at: Position,
     /// The world places of its mobs.
     pub places: Vec<Position>,
+    /// The way each of its mobs faces ([`Transform::facing_rad`]); empty in a file written before
+    /// this was read.
+    #[serde(default)]
+    pub yaws_rad: Vec<f32>,
     /// The point spawner of each of its mobs ([`MobGroup::members`]), its path in the world.
     pub members: Vec<MemberSpawner>,
     /// The slice that holds its spawner.
@@ -232,6 +236,11 @@ impl MobGroup {
                 .places
                 .iter()
                 .map(|place| position_of(&placed.then(place)))
+                .collect(),
+            yaws_rad: self
+                .places
+                .iter()
+                .map(|place| placed.then(place).facing_rad())
                 .collect(),
             members: self
                 .members
@@ -403,6 +412,11 @@ pub fn stand_groups(world: &mut WorldFile, groups: &[PlacedGroup]) {
         for (member, place) in group.places.iter().enumerate() {
             let mut spawn = VitalsSpawn {
                 position: *place,
+                yaw_rad: group
+                    .yaws_rad
+                    .get(member)
+                    .copied()
+                    .unwrap_or(listed.yaw_rad),
                 ..listed.clone()
             };
             let mut ai = listed_ai.clone();
@@ -441,7 +455,7 @@ pub struct SliceChildren {
 
 /// The world place of `placed`.
 #[allow(clippy::cast_possible_truncation, reason = "world metres")]
-fn position_of(placed: &Transform) -> Position {
+pub(crate) fn position_of(placed: &Transform) -> Position {
     placed.translation.map(|value| value as f32)
 }
 
@@ -474,13 +488,17 @@ impl SliceChildren {
 
     /// The mobs that the spawners of slice `slice` placed at `placed` and of every slice under it
     /// name, at their world places.
-    pub fn spawner_mobs_under(&self, slice: &str, placed: &Transform) -> Vec<SpawnerMob<Position>> {
-        let mobs_of = |slice: &str, placed: &Transform| -> Vec<SpawnerMob<Position>> {
+    pub fn spawner_mobs_under(
+        &self,
+        slice: &str,
+        placed: &Transform,
+    ) -> Vec<SpawnerMob<WorldPlace>> {
+        let mobs_of = |slice: &str, placed: &Transform| -> Vec<SpawnerMob<WorldPlace>> {
             self.spawner_mobs
                 .get(slice)
                 .into_iter()
                 .flatten()
-                .map(|mob| mob.placed_at(position_of(&placed.then(&mob.at))))
+                .map(|mob| mob.placed_at(placed))
                 .collect()
         };
         let mut found = mobs_of(slice, placed);
@@ -706,7 +724,10 @@ mod tests {
         );
         assert_eq!(
             children.spawner_mobs_under("capital", &moved([100.0, 200.0, 10.0])),
-            [mob([104.0, 203.0, 10.0])]
+            [mob(WorldPlace {
+                position: [104.0, 203.0, 10.0],
+                yaw_rad: 0.0,
+            })]
         );
     }
 

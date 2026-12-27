@@ -118,6 +118,7 @@ fn land(track: &mut MobTrack, chain: &Chain, row: &AttackRow, blocked: bool) {
         staggers: chain.staggers,
         stunned: false,
         promoted_elite: false,
+        hard_fall_immune: false,
         breakout,
         push_m: 0.0,
         push_decay: 0.0,
@@ -138,6 +139,7 @@ fn reels(
         facing: None,
         stood_up: true,
         turn_rad: None,
+        stunned: false,
     };
     let mut answers = Vec::new();
     let mut events = (0u32..).zip(&chain.events).peekable();

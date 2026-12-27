@@ -139,9 +139,9 @@ const fn uuid(value: u128) -> [u8; 16] {
 const SNAP_TO_TERRAIN: [u8; 16] = uuid(0x861f_0d51_7058_4f27_acdb_5eb5_a9a9_bca8);
 pub(crate) const TURRET: [u8; 16] = uuid(0x19e7_311e_d60b_4049_a589_c519_d868_80c3);
 const ITEM_GENERATOR: [u8; 16] = uuid(0x9a4e_9675_05b6_41a5_8cc9_fd42_bc16_eeb0);
-const EXPLOSION: [u8; 16] = uuid(0x7c72_56b3_cad2_4782_a5fd_7edf_e8d9_e311);
-pub(crate) const DAMAGE_VOLUME: [u8; 16] = uuid(0x600b_d47c_b128_4473_9f63_eb2e_30f7_2c5c);
-const SPHERE_SHAPE: [u8; 16] = uuid(0xe24c_bff0_2531_4f8d_a8ab_47af_4d54_bcd2);
+pub(crate) const EXPLOSION: [u8; 16] = uuid(0x7c72_56b3_cad2_4782_a5fd_7edf_e8d9_e311);
+pub(crate) const DAMAGE_VOLUME: [u8; 16] = nw_world::level_script::PULSE_VOLUME_TYPE;
+pub(crate) const SPHERE_SHAPE: [u8; 16] = uuid(0xe24c_bff0_2531_4f8d_a8ab_47af_4d54_bcd2);
 const AREA_CAST: [u8; 16] = uuid(0x41bc_3bb3_ef30_41e4_b751_12c4_eab9_7c0e);
 
 /// What `war-forts` wrote.
@@ -309,7 +309,7 @@ impl Slice {
     }
 
     /// The main entity: the first one, below the slice's own wrapper.
-    fn main_entity(&self) -> Result<u64, ToolError> {
+    pub(crate) fn main_entity(&self) -> Result<u64, ToolError> {
         self.parts()
             .first()
             .map(|part| part.entity_id)
@@ -372,17 +372,33 @@ impl Slice {
 
     /// Whether entity `id` or one it hangs on is in `entities`.
     pub(crate) fn hangs_on(&self, id: u64, entities: &HashSet<u64>) -> bool {
-        let mut next = Some(id);
-        for _ in 0..=self.script.entities.len() {
-            let Some(entity) = next else {
-                return false;
-            };
-            if entities.contains(&entity) {
-                return true;
-            }
-            next = self.script.entity(entity).and_then(|entity| entity.parent);
-        }
-        false
+        entities
+            .iter()
+            .any(|entity| self.script.is_under(id, *entity))
+    }
+
+    /// When entity `id` is on, seconds from the slice's start: from its load or the first timer
+    /// that turns it on, until the first timer that turns it or one it hangs on off; `None` when it
+    /// never comes on.
+    pub(crate) fn time_on(&self, id: u64) -> Option<(f32, Option<f32>)> {
+        let first = |wanted: u32| {
+            self.parts()
+                .iter()
+                .filter(|part| part.class == DELAYED_EVENT && part.flag("m_startDelayOnInit"))
+                .filter(|part| part.number("m_type") == Some(wanted))
+                .filter(|part| {
+                    part.entity_ref("m_entityRef").is_some_and(|entity| {
+                        entity == id
+                            || part.flag("m_applyRecursively")
+                                && self.hangs_on(id, &HashSet::from([entity]))
+                    })
+                })
+                .filter_map(|part| part.float("m_timeDelaySeconds"))
+                .min_by(f32::total_cmp)
+        };
+        let waits = self.script.entity(id)?.inactive_at_load;
+        let from_s = if waits { first(TURNS_ON)? } else { 0.0 };
+        Some((from_s, first(TURNS_OFF)))
     }
 
     /// The entities that its completion turns off.
@@ -473,7 +489,7 @@ pub(crate) fn index_of(components: &[ReplicatedComponent], class: [u8; 16]) -> O
 }
 
 /// The table and the row that a damage reference (`m_damageData` of `part`) names.
-fn damage_of<'a>(part: &SlicePart<'a>) -> Option<(&'a str, &'a str)> {
+pub(crate) fn damage_of<'a>(part: &SlicePart<'a>) -> Option<(&'a str, &'a str)> {
     let data = part.field("m_damageData")?;
     Some((
         data.child(DAMAGE_TABLE_FIELD)?.as_string().ok()?,
@@ -1293,7 +1309,11 @@ fn area_row(slice: &Slice, asset: String) -> AreaRow {
     let parts = slice.parts();
     let of_class = |class| parts.iter().find(|part| part.class == class);
     let (once, radius_m, damage) = if let Some(explosion) = of_class(EXPLOSION) {
-        (true, explosion.float("m_radius"), area_damage(explosion))
+        (
+            true,
+            explosion.float("m_radius"),
+            area_damage(slice, explosion),
+        )
     } else if let Some(volume) = of_class(DAMAGE_VOLUME) {
         let sphere = parts
             .iter()
@@ -1301,7 +1321,7 @@ fn area_row(slice: &Slice, asset: String) -> AreaRow {
         (
             false,
             sphere.and_then(|sphere| sphere.float("radius")),
-            area_damage(volume),
+            area_damage(slice, volume),
         )
     } else {
         let cast = parts
@@ -1330,13 +1350,14 @@ fn area_row(slice: &Slice, asset: String) -> AreaRow {
     }
 }
 
-fn area_damage(part: &SlicePart) -> Option<DamageRow> {
+fn area_damage(slice: &Slice, part: &SlicePart) -> Option<DamageRow> {
     let (table, row) = damage_of(part).filter(|(_, row)| !row.is_empty())?;
     Some(DamageRow {
         table: table.to_owned(),
         row: row.to_owned(),
         base_damage: part.number("m_baseDamage")?,
         rate_s: part.float("m_damageRate")?,
+        until_s: slice.time_on(part.entity_id)?.1,
     })
 }
 

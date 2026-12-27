@@ -31,7 +31,7 @@ use content_tool::content::{
     BuildLine, BuildOptions, BuildOutcome, MADE_BY, MigratePlan, MoveKind, build_content,
     content_status, made_from, migrate, plan_migration,
 };
-use content_tool::creature_animations::{CreatureAnimationsReport, build_rows, item_weapons};
+use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
 use content_tool::dungeon_entrances::build_dungeon_entrances;
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
 use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts};
@@ -1232,13 +1232,13 @@ fn run_step(
         Step::AiData => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
             let dir = context.install.dir()?;
-            let weapons = item_weapons(&ContentBundle::load(layout)?.tables);
+            let tables = ContentBundle::load(layout)?.tables;
             let (data, report) = build_ai_data(
                 &GameSource::open(dir)?,
                 dir,
                 context.server_pak,
                 &creatures,
-                &weapons,
+                &tables,
             )?;
             let path = data.save(layout)?;
             let reloaded = nw_ai::AiData::load(layout)?;

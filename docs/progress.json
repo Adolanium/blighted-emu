@@ -5887,7 +5887,7 @@
               "proof": "live"
             },
             {
-              "check": "A jump on the mount sets the 1 s stamina regen delay.",
+              "check": "A jump at speed on the mount sets the 1 s stamina regen delay.",
               "proof": "live"
             },
             {

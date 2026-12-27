@@ -76,6 +76,7 @@ mod admin;
 mod afflictions;
 mod afk;
 mod anti_cheat;
+mod arc_shot;
 mod arena_match;
 mod attack;
 mod bag_gather;
@@ -139,6 +140,7 @@ mod invites;
 mod item_calls;
 mod kill_rewards;
 pub(crate) mod land_claims;
+mod launchers;
 mod layer;
 mod layer_switch;
 mod level_boards;
@@ -154,6 +156,7 @@ mod loot_locks;
 mod members;
 mod meta_achievements;
 mod missions;
+mod mob_beams;
 mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
@@ -167,6 +170,7 @@ mod mount;
 mod music;
 mod mutations;
 mod notifications;
+mod object_minds;
 mod outpost_rush;
 mod outpost_rush_boss;
 mod outpost_rush_doors;
@@ -1858,6 +1862,8 @@ pub struct SimWorld {
     crafts: Vec<crafting::PendingCraft>,
     /// The dead mobs that were skinned.
     skinned: HashMap<u64, u64>,
+    /// What the sims beside this one know of them.
+    corpse_share: gathering::CorpseShare,
     dice: Dice,
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
@@ -1901,7 +1907,7 @@ pub struct SimWorld {
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
     /// The balls of the Fire Cannons on their way ([`gathering::wall_cannon`]).
-    cannon_balls: Vec<gathering::wall_cannon::FlyingBall>,
+    cannon_balls: Vec<arc_shot::FlyingShot>,
     /// The duels of this sim's players ([`duel`]).
     duels: duel::Duels,
     /// The arena match of this instance sim ([`arena_match`]).
@@ -1912,6 +1918,10 @@ pub struct SimWorld {
     queue_calls: Vec<nw_bus::QueueCall>,
     /// The projectiles mobs fired, on their way to where they aimed.
     mob_shots: Vec<mob_shot::MobShot>,
+    /// The beams the mobs switched on ([`mob_beams`]).
+    mob_beams: mob_beams::MobBeams,
+    /// The shots of the machines ([`launchers`]).
+    launches: launchers::Launches,
     /// Swings that a tutorial script started, for the next tick.
     scripted_swings: Vec<MobAttackIntent>,
     /// What the players did that leaderboard stats count, since the last
@@ -2144,6 +2154,7 @@ impl SimWorld {
             kept_gathers: KeptGathers::default(),
             crafts: Vec::new(),
             skinned: HashMap::new(),
+            corpse_share: gathering::CorpseShare::default(),
             content,
             mobs,
             raw_ids: IdHolder::new(),
@@ -2179,6 +2190,8 @@ impl SimWorld {
             company_looks: company_looks::CompanyLooks::default(),
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
+            mob_beams: mob_beams::MobBeams::default(),
+            launches: launchers::Launches::default(),
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),
             anti_cheat: anti_cheat::AntiCheat::default(),
@@ -3269,8 +3282,10 @@ impl SimWorld {
     fn end_mob_ids(&mut self) {
         for entity in self.mobs.take_left() {
             nw_messages::release_raw_id(self.raw_ids, entity);
+            self.take_launchers_of(entity);
         }
         for entity in self.mobs.take_respawned() {
+            self.take_launchers_of(entity);
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);
@@ -3304,8 +3319,10 @@ impl SimWorld {
                 child: trigger.child,
                 component: trigger.component,
             };
-            let message =
-                ServerMessage::SyncExecuteEntities(SyncExecuteEntitiesMsg::of(address, mob));
+            let message = ServerMessage::SyncExecuteEntities(SyncExecuteEntitiesMsg::of_facet(
+                address,
+                self.facet_of(mob),
+            ));
             for (connection, shown) in &viewers {
                 if shown.contains(&mob) {
                     self.send_reliable(connection.clone(), &message);
@@ -3482,7 +3499,11 @@ impl SimWorld {
         swings.append(&mut self.scripted_swings);
         let intents = self.swings_landing(swings, now_ms, server_time);
         let mut mob_hits = self.mob_hits(intents, now_ms);
+        // after its swings of the same moment: a dead mob hits nobody
+        mob_hits.extend(self.mob_self_hits(now_ms));
         mob_hits.extend(self.mob_shots_due(now_ms));
+        mob_hits.extend(self.tick_mob_beams(now_ms));
+        mob_hits.extend(self.tick_launchers(now_ms));
         mob_hits.extend(self.tick_gimmick_spawns(now_ms));
         let mob_seconds = mobs_started.elapsed().as_secs_f64();
         let gameplay_started = Instant::now();
@@ -3596,36 +3617,47 @@ impl SimWorld {
         })
     }
 
-    /// Runs the mobs with the living players of this sim and the player ghosts of others; each
-    /// mob reads the status effects held on it, and those its tree put on it join them.
-    fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
-        let mut seen: Vec<Seen> = Vec::new();
+    /// The players a mob may meet, of this sim and of the ghosts near it: a downed one too, as a
+    /// mob's hit finishes it (retail `NH-MSQ-5.1`), but no dead one.
+    fn players_seen(&mut self) -> Vec<Seen> {
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        for (player, body, vitals) in query.iter(&self.world) {
-            // A downed player stays a target: a mob's hit finishes it (retail `NH-MSQ-5.1`).
-            if vitals.health.is_dead() && !vitals.downed() {
-                continue;
-            }
-            seen.push(Seen {
+        let own = query
+            .iter(&self.world)
+            .filter(|(_, _, vitals)| !vitals.health.is_dead() || vitals.downed())
+            .map(|(player, body, _)| Seen {
                 entity: player.number,
                 position: body.motion.position(),
             });
-        }
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
-        // A ghost player that died is no one's target either.
-        for ghost in ghosts.filter(|ghost| {
-            ghost.mob.is_none() && ghost.player.as_ref().is_none_or(|player| player.health > 0)
-        }) {
-            seen.push(Seen {
+        let next_door = ghosts
+            .filter(|ghost| {
+                ghost.mob.is_none() && ghost.player.as_ref().is_none_or(|player| player.health > 0)
+            })
+            .map(|ghost| Seen {
                 entity: ghost.entity,
                 position: ghost.position,
             });
-        }
+        own.chain(next_door).collect()
+    }
+
+    /// Runs the mobs with the living players of this sim and the player ghosts of others; each
+    /// mob reads the status effects held on it, and those its tree put on it join them.
+    fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
+        let seen = self.players_seen();
+        self.forget_gone_objects();
         self.share_mob_effects();
+        let stealthed = self
+            .world
+            .query::<&Player>()
+            .iter(&self.world)
+            .filter(|player| player.stealthed)
+            .map(|player| player.number)
+            .collect();
+        self.mobs.set_stealthed(stealthed);
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
-        self.add_tree_statuses();
+        self.add_tree_statuses(now_ms);
         self.cast_mob_spells(now_ms);
         intents
     }
@@ -4292,6 +4324,25 @@ impl SimWorld {
                     pending.extend(quest.run.event(Event::AchievementSet(&id), now_ms));
                 }
             }
+        }
+    }
+
+    /// Drops each running quest of player `number` whose row says that it resets at a change of
+    /// faction (`ShouldResetOnFactionChange`: the rank stories and the PvP missions), as a drop by
+    /// its player. The done list stays (Observed, retail `Change-Faction` 190.102 s, 32 ms after the
+    /// pick: the running quests written again, among them the rank quest of the new faction and none
+    /// of another, and no done list).
+    fn reset_quests_of_old_faction(&mut self, number: u64) {
+        let ended: Vec<u64> = self
+            .quests
+            .get(&number)
+            .into_iter()
+            .flatten()
+            .filter(|quest| quest.def.resets_on_faction_change)
+            .map(|quest| instance_of(&quest.def.id, number))
+            .collect();
+        for instance in ended {
+            self.abandon_quest(number, instance);
         }
     }
 
@@ -8939,14 +8990,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_open_world_mob_sends_no_look_target() {
+    fn an_open_world_mob_sends_its_look_target() {
         const TICKS: u64 = 10;
         let x = CELL_M / 2.0;
-        // A prefab look, so its groups go the prefab way.
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "drawn_members":[]}}]"#,
+                "alc_component":5,"vitals_component":9,"look_component":6,"first_members":[],
+                "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB)
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -8977,10 +9027,10 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(world.mobs.target(mob), Some(1), "it fights the player");
-        assert!(
-            !classes.contains(&nw_messages::LOOK_TARGETING_TYPE_INDEX),
-            "its prefab's component 4 may hold another state: {classes:?}"
-        );
+        let looks = classes
+            .iter()
+            .filter(|class| **class == nw_messages::LOOK_TARGETING_TYPE_INDEX);
+        assert_eq!(looks.count(), 1, "one time for its one pick: {classes:?}");
     }
 
     #[test]
@@ -16516,7 +16566,7 @@ pub(crate) mod tests {
         tick(&mut world, NOW + TICK_MS);
         let wolf = crate::objectives::Event::Killed {
             vitals_id: "Wolf_Grey",
-            categories: &[],
+            categories: &["Wolf".to_owned()],
             spawn_categories: &[],
         };
         world.quest_event(1, wolf, NOW + 2 * TICK_MS);

@@ -825,8 +825,6 @@ pub struct MountMotion {
     pub auto_dash: bool,
     /// The dash key in the newest record.
     pub dash_held: bool,
-    /// The jump key in the newest record.
-    pub jump_held: bool,
     /// The mount dashes.
     pub dashing: bool,
     /// The body moved in the last tick.
@@ -3067,7 +3065,6 @@ mod tests {
                     dash_toggle: true,
                     auto_dash: true,
                     dash_held: false,
-                    jump_held: false,
                     dashing: true,
                     moving: true,
                     slow_walk: true,
