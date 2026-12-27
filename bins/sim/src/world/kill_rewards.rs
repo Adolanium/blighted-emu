@@ -204,6 +204,7 @@ fn kill_share(kind: Option<InstanceKind>, players: usize) -> f32 {
 impl SimWorld {
     /// mob `mob` is the kill of player `killer`: its loot, its quest kill, the scripts, its rewards
     pub(super) fn mob_killed(&mut self, mob: u64, killer: u64, now_ms: u64) {
+        self.mobs.note_killed(mob);
         self.drop_loot(mob, killer, now_ms);
         self.quest_kill(mob, killer, now_ms);
         self.note_kill(mob, killer);

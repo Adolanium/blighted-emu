@@ -239,6 +239,11 @@ pub(super) trait ScriptHost {
     fn brought_creatures(&self) -> Vec<BroughtCreature> {
         Vec::new()
     }
+    /// Whether the brought creature `entity` is dead by a player's kill; a host without trees has
+    /// none.
+    fn was_killed(&self, _entity: u64) -> bool {
+        false
+    }
     /// The boss phase of mob `entity` that a `BossPhase` objective waits for: how many of its
     /// `Boss_Phase` phases ended ([`super::boss_phases`]), else its card's phase, else its tree's
     /// `Boss_Phase` fact.
@@ -566,8 +571,8 @@ struct EncounterRun {
     top: usize,
     stages: Vec<StageRun>,
     mobs: Vec<EncounterMob>,
-    /// The creatures that the trees of its mobs brought out, each with when it died. An objective
-    /// that waits for their slice or vitals row counts them; no stage owns them.
+    /// The creatures that the trees of its mobs brought out, each with when a player killed it. An
+    /// objective that waits for their slice or vitals row counts them; no stage owns them.
     brought: Vec<(BroughtCreature, Option<u64>)>,
     /// The standing cards of its mob slices that run an encounter of their own.
     nested: Vec<NestedEncounter>,
@@ -2409,24 +2414,24 @@ fn note_deaths(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
     }
 }
 
-/// Notes the deaths of the creatures that the mobs of `run` brought out, and takes in the new
-/// ones.
+/// Notes the kills of the creatures that the mobs of `run` brought out, and takes in the new
+/// ones. One that was taken away or died by an order of its caller is no kill.
 fn note_brought(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
-    for (creature, died_ms) in &mut run.brought {
-        if died_ms.is_none()
-            && host
-                .health(creature.entity)
-                .is_none_or(|health| health == 0)
-        {
-            *died_ms = Some(now_ms);
+    run.brought.retain_mut(|(creature, killed_ms)| {
+        let lives = host
+            .health(creature.entity)
+            .is_some_and(|health| health > 0);
+        if !lives && killed_ms.is_none() && host.was_killed(creature.entity) {
+            *killed_ms = Some(now_ms);
         }
-    }
+        lives || killed_ms.is_some()
+    });
     for creature in host.brought_creatures() {
         let ours = run.mobs.iter().any(|mob| mob.entity == creature.owner);
         let known = run
             .brought
             .iter()
-            .any(|(known, died_ms)| known.entity == creature.entity && died_ms.is_none());
+            .any(|(known, killed_ms)| known.entity == creature.entity && killed_ms.is_none());
         if ours && !known {
             run.brought.push((creature, None));
         }
@@ -3769,8 +3774,8 @@ fn objective_count(
             let brought = run
                 .brought
                 .iter()
-                .filter(|(creature, died_ms)| {
-                    died_ms.is_some_and(|died| died >= started_ms)
+                .filter(|(creature, killed_ms)| {
+                    killed_ms.is_some_and(|killed| killed >= started_ms)
                         && target.is_some_and(|target| is_brought_of(encounter, creature, target))
                 })
                 .count();
@@ -4086,7 +4091,7 @@ impl ScriptHost for SimHost<'_> {
             let now_ms = self.world.last_now_ms;
             self.world.encounter_objects.take_down(entity, now_ms);
         } else {
-            self.world.remove_gm(&[entity]);
+            self.world.mobs.dismiss(entity);
         }
     }
 
@@ -4175,6 +4180,10 @@ impl ScriptHost for SimHost<'_> {
 
     fn brought_creatures(&self) -> Vec<BroughtCreature> {
         self.world.mobs.brought_creatures()
+    }
+
+    fn was_killed(&self, entity: u64) -> bool {
+        self.world.mobs.was_killed(entity)
     }
 
     fn boss_phase(&self, entity: u64) -> Option<u32> {
@@ -4728,6 +4737,8 @@ mod tests {
         engaged: Vec<(u64, u64)>,
         /// The creatures the trees of the mobs brought out.
         brought: Vec<BroughtCreature>,
+        /// The brought creatures that a player killed.
+        killed: std::collections::HashSet<u64>,
     }
 
     impl ScriptHost for Host {
@@ -4743,8 +4754,15 @@ mod tests {
             Some(self.next)
         }
         fn brought_creatures(&self) -> Vec<BroughtCreature> {
-            let lives = |creature: &&BroughtCreature| self.health[&creature.entity] > 0;
+            let lives = |creature: &&BroughtCreature| {
+                self.health
+                    .get(&creature.entity)
+                    .is_some_and(|health| *health > 0)
+            };
             self.brought.iter().filter(lives).copied().collect()
+        }
+        fn was_killed(&self, entity: u64) -> bool {
+            self.killed.contains(&entity)
         }
         fn spawn_object(
             &mut self,
@@ -5007,8 +5025,28 @@ mod tests {
         };
         assert_eq!(counts(&run), [Some(0); 2]);
 
-        for entity in [1, 2] {
+        // one dies by the order of its caller, one is taken away
+        host.health.insert(1, 0);
+        host.health.remove(&2);
+        note_deaths(&mut run, &host, STARTED_MS);
+        assert_eq!(counts(&run), [Some(0); 2], "only a kill counts");
+        assert_eq!(run.brought.len(), 2, "the two others");
+
+        // she brings two again
+        for entity in [5, 6] {
+            host.health.insert(entity, 100);
+            host.brought.push(BroughtCreature {
+                entity,
+                ..host.brought[0]
+            });
+        }
+        note_deaths(&mut run, &host, STARTED_MS);
+        let kill = |host: &mut Host, entity: u64| {
             host.health.insert(entity, 0);
+            host.killed.insert(entity);
+        };
+        for entity in [5, 6] {
+            kill(&mut host, entity);
         }
         note_deaths(&mut run, &host, STARTED_MS);
         note_deaths(&mut run, &host, STARTED_MS);
@@ -5019,10 +5057,14 @@ mod tests {
         );
 
         for entity in [3, 4] {
-            host.health.insert(entity, 0);
+            kill(&mut host, entity);
         }
         note_deaths(&mut run, &host, STARTED_MS);
         assert_eq!(counts(&run), [Some(REQUIRED); 2]);
+
+        reset(&mut run, &mut host);
+        note_deaths(&mut run, &host, STARTED_MS);
+        assert!(run.brought.is_empty(), "the next try starts with none");
     }
 
     /// The level script of the encounter hears its wave and its mob once, and a start over once.

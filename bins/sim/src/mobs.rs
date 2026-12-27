@@ -1191,6 +1191,8 @@ struct Summoned {
     stands_up_until_ms: Option<u64>,
     /// It stood up after it was summoned.
     stood_up: bool,
+    /// It is a player's kill ([`Mobs::note_killed`]).
+    killed: bool,
 }
 
 /// A living creature that the tree of a mob brought out.
@@ -1924,8 +1926,25 @@ impl Mobs {
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
+        self.dismiss_called(entity);
         self.leaves(entity);
         true
+    }
+
+    /// the creatures that mob `caller` or one of its own objects called go with it: it was taken
+    /// away. one that dies or walks home ends them by the moves of its action list
+    fn dismiss_called(&mut self, caller: u64) {
+        let mut callers = self.objects_of(caller);
+        callers.push(caller);
+        let called = self.summoned.iter();
+        let called: Vec<u32> = called
+            .filter(|(_, summoned)| callers.contains(&summoned.owner))
+            .map(|(index, _)| *index)
+            .collect();
+        for index in called {
+            self.dismiss_called(mob_entity(index));
+            self.unsummon(index);
+        }
     }
 
     /// mob `entity` goes for good, when it is a GM mob or a summoned one
@@ -1933,6 +1952,7 @@ impl Mobs {
         if !self.remove_gm(entity)
             && let Some(index) = spawn_index(entity)
         {
+            self.dismiss_called(entity);
             self.unsummon(index);
         }
     }
@@ -1982,6 +2002,7 @@ impl Mobs {
         {
             self.live.remove(&index);
             self.awake.remove(&index);
+            self.dismiss_called(entity);
             self.leaves(entity);
         }
     }
@@ -2527,6 +2548,7 @@ impl Mobs {
                     asset,
                     stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
                     stood_up: false,
+                    killed: false,
                 },
             );
         }
@@ -2564,6 +2586,21 @@ impl Mobs {
         self.live
             .get(&index)
             .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+    }
+
+    /// summoned mob `entity` died as the kill of a player, not by an order or a move of its own
+    pub fn note_killed(&mut self, entity: u64) {
+        if let Some(summoned) = spawn_index(entity).and_then(|index| self.summoned.get_mut(&index))
+        {
+            summoned.killed = true;
+        }
+    }
+
+    /// whether summoned mob `entity` is a kill of a player
+    pub fn was_killed(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.summoned.get(&index))
+            .is_some_and(|summoned| summoned.killed)
     }
 
     /// The living creatures that trees brought out.
@@ -2634,6 +2671,7 @@ impl Mobs {
                 self.awake.remove(&index);
                 if self.live.remove(&index).is_some() {
                     changes.removed += 1;
+                    self.dismiss_called(mob_entity(index));
                     self.leaves(mob_entity(index));
                 }
             }
@@ -2708,6 +2746,7 @@ impl Mobs {
                 );
                 self.live.remove(&index);
                 self.awake.remove(&index);
+                self.dismiss_called(mob_entity(index));
                 self.leaves(mob_entity(index));
             } else if !live
                 && holds(index, false)
@@ -4464,6 +4503,53 @@ mod tests {
         mobs.bury(add);
         assert!(!mobs.live_entities().contains(&add), "gone with its corpse");
         assert!(mobs.take_left().contains(&add));
+    }
+
+    /// An encounter that starts again takes its boss away: the helpers of the boss, and theirs, go
+    /// with it, and another mob's stay.
+    #[test]
+    fn a_mob_that_is_taken_away_takes_all_that_it_called_with_it() {
+        const HELPER: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const HELPERS: u32 = 2;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), HELPER, true)],
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let boss = mobs.spawn_gm(spawn, None, None).expect("the boss");
+        let call = |mobs: &mut Mobs, caller: u64| -> Vec<u64> {
+            let before = mobs.live_entities();
+            let summon = Summon {
+                asset: HELPER,
+                count: HELPERS,
+                at: None,
+            };
+            mobs.summon(caller, summon, 0);
+            let mut called = mobs.live_entities();
+            called.retain(|mob| !before.contains(mob));
+            assert_eq!(called.len(), HELPERS as usize);
+            called
+        };
+        let mut gone = call(&mut mobs, boss);
+        gone.extend(call(&mut mobs, gone[0]));
+        gone.push(boss);
+        let others = call(&mut mobs, mob_entity(0));
+        mobs.note_killed(others[0]);
+        assert!(mobs.was_killed(others[0]) && !mobs.was_killed(gone[0]));
+
+        mobs.dismiss(boss);
+        let mut left = mobs.take_left();
+        left.sort_unstable();
+        gone.sort_unstable();
+        assert_eq!(left, gone, "each once");
+        let mut stay = mobs.live_entities();
+        stay.retain(|mob| *mob != mob_entity(0));
+        stay.sort_unstable();
+        let mut others = others;
+        others.sort_unstable();
+        assert_eq!(stay, others);
     }
 
     /// Ground that rises [`SLOPE_RISE`] metres per metre east of [`SPAWN_X`].
