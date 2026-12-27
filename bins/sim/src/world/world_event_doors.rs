@@ -878,6 +878,8 @@ mod tests {
         let layout = repo_layout();
         let encounter = open_world_encounter(&layout, SIREN_SLICE, SIREN_X, SIREN_Y);
         assert_eq!(encounter.stages.len(), SIREN_STAGES);
+        // its start area has its floor there
+        let floor_z = encounter.position[2];
         let roots_table = TownProps::load(&layout, ENCOUNTER_ROOTS).expect("roots table");
         let mut roots = EncounterRoots::build(&roots_table, std::slice::from_ref(&encounter));
         assert_eq!(roots.len(), 1, "the root of the siren's slice");
@@ -891,7 +893,7 @@ mod tests {
         let at = Position {
             x: SIREN_X,
             y: SIREN_Y,
-            z: 0.0,
+            z: floor_z,
         };
         run_until(
             &mut run,
