@@ -897,7 +897,8 @@ mod tests {
     }
 
     /// retail: 12 of 12 pit hits of the whole max health killed at once, never by death's door;
-    /// the recap names no killer and ends with the effect
+    /// the recap names no killer and ends with the effect. by the row, a cutscene's shield does
+    /// not stop it
     #[test]
     fn a_pit_kills_a_player_at_once() {
         use nw_messages::ServerMessage;
@@ -906,9 +907,12 @@ mod tests {
         const PIT: &str = "Dungeon_FallToDeath";
         for skips in [true, false] {
             let columns = serde_json::json!({
-                "health_modifier_percent": -1.0, "damage_skips_deaths_door": skips
+                "health_modifier_percent": -1.0, "damage_skips_deaths_door": skips,
+                "ignore_invulnerable": true
             });
             let (mut world, entity) = world_in_area(PIT, &columns);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.cutscene_shielded = true;
             world.tick_effect_areas();
             world.tick_status_effects(NOW);
             let vitals = world.world.get::<Vitals>(entity).expect("vitals");

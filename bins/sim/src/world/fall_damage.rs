@@ -101,7 +101,7 @@ impl SimWorld {
     /// health is a hit that runs the death. A player in god mode or in a shielding cutscene
     /// takes no fall ([`SimWorld::takes_no_damage`]).
     fn fall_hurts(&mut self, entity: Entity, number: u64, share: f64, now_ms: u64) {
-        if self.takes_no_damage(entity) {
+        if self.takes_no_damage(entity, false) {
             return;
         }
         let Some(connection) = self

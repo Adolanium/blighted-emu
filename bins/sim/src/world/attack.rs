@@ -689,6 +689,10 @@ pub(super) struct TickEffect {
     ///
     /// [`StatusEffectRule::skips_deaths_door`]: nw_content::status_effects::StatusEffectRule::skips_deaths_door
     pub(super) skips_deaths_door: bool,
+    /// it hurts a player in a cutscene too ([`StatusEffectRule::ignores_shields`])
+    ///
+    /// [`StatusEffectRule::ignores_shields`]: nw_content::status_effects::StatusEffectRule::ignores_shields
+    pub(super) ignores_shields: bool,
 }
 
 /// how damage over time of a mob lands on a player ([`SimWorld::tick_landing`])
@@ -3174,7 +3178,10 @@ impl SimWorld {
             self.content.deaths_door.delay_ms,
             now_ms,
         ) || player.frozen
-            || self.takes_no_damage(entity)
+            || self.takes_no_damage(
+                entity,
+                style.effect.is_some_and(|tick| tick.ignores_shields),
+            )
         {
             return None;
         }

@@ -18,8 +18,9 @@
 //! The client names the participant flag `PlayerCutsceneInvincibility` (bit 33,
 //! `FUN_1432d1d20`), but retail sends it in the catacombs only, so it is not what decides it.
 //! A shielded player takes no hit, no damage over time and no fall, as in god mode
-//! ([`SimWorld::takes_no_damage`]). **Inferred**: it takes no damage at all (retail recorded no
-//! hit on a shielded player).
+//! ([`SimWorld::takes_no_damage`]). **Inferred**: it takes no damage (retail recorded no hit on a
+//! shielded player) but that of the effects whose row has `IgnoreInvulnerable`, such as
+//! `Dungeon_FallToDeath`.
 
 use bevy_ecs::entity::Entity;
 
@@ -52,13 +53,16 @@ impl SimWorld {
         }
     }
 
-    /// Whether player `entity` takes no damage: god mode or its cutscene's shield.
-    pub(super) fn takes_no_damage(&self, entity: Entity) -> bool {
+    /// Whether player `entity` takes no damage: god mode, or its cutscene's shield but for damage
+    /// that `ignores_shields` (`IgnoreInvulnerable`: the kill pits). God mode is our own tool for
+    /// a game master, not a retail shield: nothing goes through it.
+    pub(super) fn takes_no_damage(&self, entity: Entity, ignores_shields: bool) -> bool {
         self.is_god(entity)
-            || self
-                .world
-                .get::<Player>(entity)
-                .is_some_and(|player| player.cutscene_shielded)
+            || !ignores_shields
+                && self
+                    .world
+                    .get::<Player>(entity)
+                    .is_some_and(|player| player.cutscene_shielded)
     }
 }
 
@@ -139,6 +143,21 @@ mod tests {
             world.apply_hit(PLAYER, PLAYER, LETHAL, 0, NOW).is_some(),
             "the hit lands after the cutscene"
         );
+    }
+
+    /// a pit's damage goes through the shield of a cutscene, a plain burn's does not, and god
+    /// mode stops both
+    #[test]
+    fn a_pit_goes_through_the_shield_but_not_through_god_mode() {
+        use crate::world::admin::GodMode;
+        let mut world = world();
+        join(&mut world, PLAYER, 0.0);
+        start(&mut world, GAWAIN_PRE_FIGHT);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        assert!(world.takes_no_damage(entity, false));
+        assert!(!world.takes_no_damage(entity, true));
+        world.world.entity_mut(entity).insert(GodMode);
+        assert!(world.takes_no_damage(entity, true));
     }
 
     /// The tutorial, the Thorpe vignette and a nameless cutscene give no shield (module text).

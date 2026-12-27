@@ -2466,7 +2466,15 @@ impl SimWorld {
         // Health values of a few thousand.
         let dealt = (tick.health.abs() * landing.map_or(1.0, |lands| lands.dealt)).round() as u32;
         let amount = (f64::from(dealt) * landing.map_or(1.0, |lands| lands.through)).round() as u32;
-        let damage_proof = self.takes_no_damage(entity);
+        let effect = {
+            let rule = self.content.status_effects.get(tick.effect);
+            TickEffect {
+                crc: tick.effect,
+                skips_deaths_door: rule.is_some_and(|rule| rule.skips_deaths_door),
+                ignores_shields: rule.is_some_and(|rule| rule.ignores_shields),
+            }
+        };
+        let damage_proof = self.takes_no_damage(entity, effect.ignores_shields);
         let floor = self.health_floor(entity);
         // The max health after a damage that does not kill; `None` for a kill.
         let survived = {
@@ -2497,14 +2505,6 @@ impl SimWorld {
             self.run_own_passives(entity, (Trigger::SelfDamage, EventCause::default()), now_ms);
         }
         let Some(max_health) = survived else {
-            let effect = TickEffect {
-                crc: tick.effect,
-                skips_deaths_door: self
-                    .content
-                    .status_effects
-                    .get(tick.effect)
-                    .is_some_and(|rule| rule.skips_deaths_door),
-            };
             let style = MobHitStyle::of_tick(landing, effect);
             self.apply_hit_with(number, tick.source, dealt, 0, now_ms, Some(&style));
             return;
