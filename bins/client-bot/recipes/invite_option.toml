@@ -1,0 +1,54 @@
+name = "invite_option"
+action = "invite_option"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0058 - Entering an expedition, trial or arena + Queue for a game mode + Trading post - buying or selling/ledger.bin"
+connection = "1759686167776:0"
+from_ms = 1794066174000
+to_ms = 1794066174330
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the settings, the activity and the switch (checked by the gate)",
+]
+note = "the switch 'block trade invites' of the options screen; the stretch turns it on, lyshineui/options/options.lua sends the same call with true to turn it off; recorded inputs: 107 unnamed, 171 unnamed, 344 unnamed, 439 unnamed"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4142
+record = 4287
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 3407
+record = 4287
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

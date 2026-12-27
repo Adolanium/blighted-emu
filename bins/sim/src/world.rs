@@ -11749,7 +11749,7 @@ pub(crate) mod tests {
             .and_then(|entity| world.world.get::<Body>(entity))
             .map(|body| body.motion.position())
             .expect("reader");
-        let manifest = crate::player_content::LoreNote::of(
+        let manifest = nw_content::lore::LoreNote::of(
             "00_Aeternum_31_01",
             &String::from_utf8_lossy(MANIFEST),
             Some(MANIFEST_LORE),

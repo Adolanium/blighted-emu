@@ -15,7 +15,7 @@ use crate::world::World;
 /// The recipe of a revive.
 pub const REVIVE_RECIPE: &str = "revive";
 /// How far away a downed player the bot goes to may lie, m.
-const RESCUE_M: f32 = 30.0;
+pub(crate) const RESCUE_M: f32 = 30.0;
 /// The time until the bot tries the same player again, ms: longer than the held key of the
 /// recipe (99 inputs, 3.3 s), so the answer of the first try can come.
 const AGAIN_MS: u64 = 5_000;
@@ -51,7 +51,7 @@ impl Rescue {
             .min_by(|(_, _, a), (_, _, b)| distance(here, *a).total_cmp(&distance(here, *b)))?;
         if distance(here, place) > USE_REACH_M {
             return Some(QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m: USE_REACH_M,
             });
         }
@@ -75,6 +75,7 @@ impl Rescue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ways::Goal;
 
     const FRIEND: u64 = 9;
 
@@ -85,7 +86,10 @@ mod tests {
         assert!(matches!(
             rescue.next(&world, [0.0, 0.0], 0),
             Some(QuestNext::Walk {
-                to: [10.0, 0.0],
+                to: Goal {
+                    place: [10.0, 0.0],
+                    ..
+                },
                 ..
             })
         ));

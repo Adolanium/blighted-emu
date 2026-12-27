@@ -268,17 +268,28 @@ pub const CHARGE_COMPONENT: u64 = 48;
 
 /// The heart rune charge, percent, of the charge state body `body`.
 pub fn charge_in(body: &[u8]) -> Option<u8> {
+    child_0_in(body)
+}
+
+/// Whether the incapacitated state body `body` is on: the player lies at death's door.
+pub fn incapacitated_in(body: &[u8]) -> Option<bool> {
+    child_0_in(body).map(|enabled| enabled != 0)
+}
+
+/// The byte of a state body that holds slot 0 child 0 alone (what [`child_0_member`] writes).
+fn child_0_in(body: &[u8]) -> Option<u8> {
     match body {
-        [crate::slots::SLOT_0, CHILD_0, percent] => Some(*percent),
+        [crate::slots::SLOT_0, CHILD_0, value] => Some(*value),
         _ => None,
     }
 }
+
 /// Type index of `MB::AudioProxyComponentReplicatedState` (component 13).
 const AUDIO_PROXY_TYPE_INDEX: u64 = 603;
 /// Type index of `MB::IncapacitatedReplicatedState`: slot 0 child 0 `enabled`.
-const INCAPACITATED_TYPE_INDEX: u64 = 670;
+pub const INCAPACITATED_TYPE_INDEX: u64 = 670;
 /// The own player component of the incapacitated state (retail own cards: 64).
-const INCAPACITATED_COMPONENT: u64 = 64;
+pub const INCAPACITATED_COMPONENT: u64 = 64;
 /// The child byte bit of child 0 of a slot-0 state that holds one byte there (the
 /// incapacitated `enabled` and the four states below).
 const CHILD_0: u8 = 0x01;
@@ -2413,6 +2424,9 @@ mod tests {
                 }
             ))
         );
+        assert_eq!(incapacitated_in(&[0x01, 0x01, 0x01]), Some(true));
+        assert_eq!(incapacitated_in(&[0x01, 0x01, 0x00]), Some(false));
+        assert_eq!(incapacitated_in(&[]), None);
     }
 
     #[test]

@@ -71,6 +71,10 @@ pub struct QuestGuide {
     /// empty for the open world.
     #[serde(default)]
     pub enemies: Vec<[f32; 2]>,
+    /// Where the enemies that a task or a source names spawn, east and north, m, by the lowercase
+    /// kill type (`KillEnemyType`).
+    #[serde(default)]
+    pub spawns: BTreeMap<String, Vec<[f32; 2]>>,
     /// The gates of each level script that a capital of the level places.
     #[serde(default)]
     pub gates: Vec<GuideGates>,
@@ -84,6 +88,9 @@ pub struct QuestGuide {
     /// The game modes a player can enter, by `GameModeID`.
     #[serde(default)]
     pub modes: Vec<GuideMode>,
+    /// The camps, the lowest rank first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub camps: Vec<GuideCamp>,
     /// The price of each reward of the reward tracks (`BuyCategoricalProgressionCost`), by
     /// `RewardId`.
     #[serde(default)]
@@ -289,6 +296,26 @@ impl QuestGuide {
         self.achievements.get(&id.to_lowercase()).copied()
     }
 
+    /// Where the enemies of kill type `enemy` (any case) spawn, east and north, m.
+    pub fn spawns_of(&self, enemy: &str) -> &[[f32; 2]] {
+        self.spawns
+            .get(&enemy.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The places of `task`, and for a kill that counts everywhere the spawn places of its enemy
+    /// after them.
+    pub fn places_of<'a>(&'a self, task: &'a GuideTask) -> impl Iterator<Item = [f32; 2]> + 'a {
+        let spawns = match &task.kind {
+            TaskKind::Kill {
+                enemy,
+                bound: false,
+            } => self.spawns_of(enemy),
+            _ => &[],
+        };
+        task.places.iter().chain(spawns).copied()
+    }
+
     /// The objective whose lowercase id has the CRC-32 `crc`.
     pub fn objective_of_crc(&self, crc: u32) -> Option<&GuideObjective> {
         self.objectives
@@ -316,6 +343,11 @@ impl QuestGuide {
     /// The NPC of id `id` (any case).
     pub fn npc(&self, id: &str) -> Option<&GuideNpc> {
         by_id(&self.npcs, id, |npc| &npc.id)
+    }
+
+    /// The best camp of the camping rank `rank`.
+    pub fn camp(&self, rank: u32) -> Option<&GuideCamp> {
+        self.camps.iter().rev().find(|camp| camp.rank <= rank)
     }
 
     /// The gatherable of id `id` (any case).
@@ -506,8 +538,6 @@ pub enum GuideSource {
     Kill {
         /// The kill type.
         enemy: String,
-        /// Where they spawn, east and north, m (at most 20).
-        places: Vec<[f32; 2]>,
     },
     /// Skin the remains of enemies of `enemy`, whose gatherable is `gatherable`.
     Skin {
@@ -515,8 +545,6 @@ pub enum GuideSource {
         enemy: String,
         /// The `GatherableID` of the remains.
         gatherable: String,
-        /// Where they spawn, east and north, m (at most 20).
-        places: Vec<[f32; 2]>,
     },
     /// Gather an object of `gatherable` ([`QuestGuide::gatherable`]); when `tag` is set, one
     /// that carries that interact tag, if any of its objects does.
@@ -566,6 +594,26 @@ pub enum GuideSource {
         /// `GameModeID`.
         mode: String,
     },
+    /// Put a lore note into the journal.
+    Lore {
+        /// The name the interaction with it carries (`Title` of its `LoreData` row).
+        name: String,
+        /// The note.
+        object: GuideObject,
+    },
+    /// Build the own camp near the task's places ([`QuestGuide::camps`]).
+    Camp,
+}
+
+/// The camp of one rank of the camping skill.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuideCamp {
+    /// The rank that opens it, 1 for the first camp.
+    pub rank: u32,
+    /// `BlueprintID` (`CampT1`): the skin its placement names.
+    pub id: String,
+    /// What it is built with.
+    pub cost: Vec<GuideIngredient>,
 }
 
 /// One recipe.
@@ -764,6 +812,9 @@ pub struct GuideObjective {
     pub kind: String,
     /// `RequiredLevel`.
     pub required_level: Option<u32>,
+    /// `DifficultyLevel`: the level it is made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<u32>,
     /// `RequiredAchievementId`.
     pub required_achievement: Option<String>,
     /// `RequiredFaction`.
@@ -841,6 +892,10 @@ pub enum TaskKind {
     Kill {
         /// `KillEnemyType`.
         enemy: String,
+        /// Whether only kills at the places of the task count (`EnforceLocationRequirement`); else
+        /// every spawn place of the enemy does ([`QuestGuide::places_of`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bound: bool,
     },
     /// Talk with the NPC `npc` (`NPCId`), about the conversation topic `topic` when the talk
     /// has one.
@@ -1069,6 +1124,7 @@ mod tests {
                         id: "01_Intro_Kill".to_owned(),
                         kind: TaskKind::Kill {
                             enemy: "Undead_Grunt".to_owned(),
+                            bound: false,
                         },
                         count: 3,
                         places: vec![[10.0, 20.0]],
@@ -1133,6 +1189,23 @@ mod tests {
         );
         assert_eq!(back.item_sources("woodt1"), [GuideSource::Chest]);
         assert!(back.item_sources("WoodT2").is_empty());
+    }
+
+    #[test]
+    fn a_rank_opens_its_camp_and_those_below() {
+        let camp = |rank: u32| GuideCamp {
+            rank,
+            id: format!("CampT{rank}"),
+            ..GuideCamp::default()
+        };
+        let guide = QuestGuide {
+            camps: vec![camp(1), camp(2)],
+            ..QuestGuide::default()
+        };
+        let id = |rank| guide.camp(rank).map(|camp| camp.id.as_str());
+        assert_eq!(id(0), None);
+        assert_eq!(id(1), Some("CampT1"));
+        assert_eq!(id(5), Some("CampT2"));
     }
 
     #[test]

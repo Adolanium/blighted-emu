@@ -644,7 +644,7 @@ pub fn battle(world: &World, here: [f32; 2]) -> Option<QuestNext> {
     if let Some((away, to)) = nearest(world.open_capture_points(own_raid)) {
         return Some(if away > POINT_REACH_M {
             QuestNext::Walk {
-                to,
+                to: to.into(),
                 arrive_m: POINT_REACH_M,
             }
         } else {

@@ -13,13 +13,13 @@
 //!   own parents, is left out; a task with no sub-task left is a leaf.
 //! - Each task's places, east and north, in this order: its `OverrideLocation`, its map marker,
 //!   the centres of the level's quest volumes of its `TP_TargetTag` or `POITag`, a spot of each
-//!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and the
-//!   vitals spawns of the mobs that count as the `KillEnemyType` of a kill
-//!   ([`KillTypes::spawn_counts`], the sim's rule; with `EnforceLocationRequirement`, only the
-//!   spawns in the territories of its `POITag`). Where the level's spawns give a kill or an item's
-//!   enemy no place, the places are those of the dungeon scripts of the task's game mode (of each
-//!   mode of the level for a task without one). At most
-//!   [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
+//!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and for a
+//!   kill with `EnforceLocationRequirement` the spawns of its enemy in the territories of its
+//!   `POITag`. Where the level's spawns give a kill or an item's enemy no place, the places are
+//!   those of the dungeon scripts of the task's game mode (of each mode of the level for a task
+//!   without one). At most [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
+//! - Every vitals spawn of the mobs that count as the `KillEnemyType` of any other kill, by that
+//!   type ([`KillTypes::spawn_counts`], the sim's rule).
 //! - Each NPC that gives, takes or talks in an objective and has a place in the level: its
 //!   `NPCData.GenericName` and the place of its first NPC record (else of a capital whose variant
 //!   is a `VariationData` row of that `NPCId`).
@@ -36,14 +36,16 @@ use std::path::Path;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{
-    AreaSwitch, FactionNeed, FishStep, GateWork, GuideArea, GuideEvent, GuideGates, GuideHouse,
-    GuideLandmark, GuideMission, GuideMode, GuideNote, GuideNpc, GuideObject, GuideObjective,
-    GuideService, GuideSheet, GuideSong, GuideSource, GuideStation, GuideStep, GuideTask,
-    GuideTool, QuestGuide, ServiceKind, TaskKind,
+    AreaSwitch, FactionNeed, FishStep, GateWork, GuideArea, GuideCamp, GuideEvent, GuideGates,
+    GuideHouse, GuideIngredient, GuideLandmark, GuideMission, GuideMode, GuideNote, GuideNpc,
+    GuideObject, GuideObjective, GuideService, GuideSheet, GuideSong, GuideSource, GuideStation,
+    GuideStep, GuideTask, GuideTool, QuestGuide, ServiceKind, TaskKind,
 };
 
 use crate::Tables;
 use crate::achievements::AchievementIndexes;
+use crate::camps::default_camp;
+use crate::crafting::StructureCosts;
 use crate::dungeon_entrances::entrance_mode;
 use crate::factions::faction_named;
 use crate::generated::{MissionData, NPAData, NPCData, ObjectiveTasks, Objectives};
@@ -166,7 +168,9 @@ pub struct LevelRecords {
     /// The vitals spawns.
     pub spawns: Vec<LevelSpawn>,
     /// The slices the capitals spawn: the GDE id and the place.
-    pub slices: Vec<(u64, Place)>,
+    pub slices: Vec<PlacedSlice>,
+    /// The respawn points, the inns among them: the GDE id and the place.
+    pub respawn_points: Vec<(u64, Place)>,
     /// The capitals and the slices they spawn, as objects a player may use.
     pub objects: Vec<LevelObject>,
     /// The gates of the level scripts that the level's capitals place.
@@ -181,6 +185,8 @@ pub struct LevelRecords {
     pub event_objects: BTreeMap<String, String>,
     /// The gather points.
     pub gather_points: Vec<GatherPoint>,
+    /// The lore points: the CRC-32 of the lowercase lore id and the place.
+    pub lore: Vec<(u32, Place)>,
     /// The crafting stations.
     pub stations: Vec<GuideStation>,
     /// The storage sheds and the project boards of the towns.
@@ -286,10 +292,21 @@ fn flat(place: Place) -> [f32; 2] {
 /// The CRC-32s of a spawn's lowercase vitals id and spawner category.
 type SpawnKind = (u32, u32);
 
+/// A slice that a level spawns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlacedSlice {
+    /// Its GDE id.
+    pub id: u64,
+    /// Its place.
+    pub place: Place,
+    /// Its variant, empty for none.
+    pub variant: String,
+}
+
 /// The level joins the guide reads: places by NPC, territory, volume tag and enemy.
 struct LevelIndex<'a> {
     npc_places: HashMap<u32, Place>,
-    actors: HashMap<[i64; 3], Vec<u64>>,
+    actors: HashMap<[i64; 3], Vec<&'a PlacedSlice>>,
     territory_spots: HashMap<u32, Place>,
     volumes: &'a [(String, Place)],
     /// The spawns of each vitals id and spawner category, in level order.
@@ -359,9 +376,12 @@ impl<'a> LevelIndex<'a> {
             });
             spawns[at].1.push(spawn);
         }
-        let mut actors: HashMap<[i64; 3], Vec<u64>> = HashMap::new();
-        for (id, place) in &level.slices {
-            actors.entry(place_cell(*place)).or_default().push(*id);
+        let mut actors: HashMap<[i64; 3], Vec<&PlacedSlice>> = HashMap::new();
+        for slice in &level.slices {
+            actors
+                .entry(place_cell(slice.place))
+                .or_default()
+                .push(slice);
         }
         Self {
             npc_places,
@@ -420,10 +440,8 @@ impl<'a> LevelIndex<'a> {
         categories_of(row.item_drop_vc.as_deref().unwrap_or_default())
             .into_iter()
             .filter(|enemy| self.spawns_of(enemy).next().is_none())
-            .filter_map(|enemy| {
-                let places = self.script_places(&enemy, mode, None);
-                (!places.is_empty()).then_some(GuideSource::Kill { enemy, places })
-            })
+            .filter(|enemy| !self.script_places(enemy, mode, None).is_empty())
+            .map(|enemy| GuideSource::Kill { enemy })
             .collect()
     }
 
@@ -431,11 +449,17 @@ impl<'a> LevelIndex<'a> {
         self.npc_places.get(&lowercase_crc32(npc)).copied()
     }
 
-    /// The GDE id of the one slice spawned at `place`; `None` when no slice or more than one
-    /// is (which one is the NPC is then Unknown).
-    fn actor(&self, place: Place) -> Option<u64> {
-        match self.actors.get(&place_cell(place))?.as_slice() {
-            [only] => Some(*only),
+    /// The GDE id of the slice spawned at `place` that is the NPC `npc`: the only one there, or the
+    /// one with the variant of its id (retail: `@01_Aelstrom` on the beach has the id of
+    /// `01_aelstrommb_01`, `newchar-linux-2026-09-12` at 1792415762766 ms). `None` when no slice
+    /// is, or when more than one is there and none has its name.
+    fn actor(&self, npc: &str, place: Place) -> Option<u64> {
+        let here = self.actors.get(&place_cell(place))?;
+        let named = here
+            .iter()
+            .find(|slice| slice.variant.eq_ignore_ascii_case(npc));
+        match (named, here.as_slice()) {
+            (Some(slice), _) | (None, [slice]) => Some(slice.id),
             _ => None,
         }
     }
@@ -695,7 +719,9 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         .iter()
         .flat_map(|table| &table.rows)
         .map(|row| objective(row, None, &index, &places, &sources))
-        .filter(|objective| level.level == OPEN_WORLD_LEVEL || plays_in(objective, &places))
+        .filter(|objective| {
+            level.level == OPEN_WORLD_LEVEL || plays_in(objective, &places, &sources)
+        })
         .collect();
     let npcs = named_npcs(&objectives, &index, &places);
     let missions = if level.level == OPEN_WORLD_LEVEL {
@@ -719,6 +745,11 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
             _ => None,
         }),
     );
+    let camps = if tasks().any(|task| task.sources.contains(&GuideSource::Camp)) {
+        camps(tables)
+    } else {
+        Vec::new()
+    };
     let works: Vec<GuideSource> = level
         .gates
         .iter()
@@ -753,12 +784,39 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
             .chain(tools.iter().map(|tool| tool.item.as_str()))
             .chain(match_resources(&level.level).iter().copied())
             .chain(
+                camps
+                    .iter()
+                    .flat_map(|camp| &camp.cost)
+                    .flat_map(|cost| cost.items.iter().map(String::as_str)),
+            )
+            .chain(
                 songs
                     .iter()
                     .flat_map(|song| &song.sheets)
                     .map(|sheet| sheet.instrument.item.as_str()),
             ),
     );
+    let hunted = tasks()
+        .filter_map(|task| match &task.kind {
+            TaskKind::Kill {
+                enemy,
+                bound: false,
+            } => Some(enemy.as_str()),
+            _ => None,
+        })
+        .chain(
+            tasks()
+                .flat_map(|task| &task.sources)
+                .chain(items.iter().flat_map(|item| &item.sources))
+                .filter_map(|source| match source {
+                    GuideSource::Kill { enemy } | GuideSource::Skin { enemy, .. } => {
+                        Some(enemy.as_str())
+                    }
+                    _ => None,
+                }),
+        );
+    let mut spawns = sources.spawn_places(hunted);
+    add_script_places(&mut spawns, tasks(), &places);
     let chest_places: Vec<[f32; 2]> = tasks()
         .filter(|task| task.sources.contains(&GuideSource::Chest))
         .flat_map(|task| task.places.iter().copied())
@@ -781,7 +839,7 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         items,
         recipes,
         stations: level.stations.clone(),
-        services: inns(&index, &places)
+        services: inns(&index, &places, &level.respawn_points)
             .chain(faction_boards(&index, &places))
             .chain(level.services.iter().cloned())
             .collect(),
@@ -790,11 +848,13 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         houses: houses(tables, &level.plots),
         missions,
         enemies: enemy_places(level),
+        spawns,
         landmarks: landmarks(tables, level),
         gates: level.gates.clone(),
         events: level.events.clone(),
         event_objects: level.event_objects.clone(),
         modes: game_modes(tables, level),
+        camps,
         track_rewards: track_rewards(tables),
         track_points: track_points(tables),
         achievements,
@@ -803,6 +863,58 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         areas: level.areas.clone(),
         slice_areas: level.slice_areas.clone(),
     }
+}
+
+/// adds to `spawns` the places of the enemies of the kill sources of `tasks` that only the level's
+/// dungeon scripts bring, each for the game mode of its task
+fn add_script_places<'t>(
+    spawns: &mut BTreeMap<String, Vec<[f32; 2]>>,
+    tasks: impl Iterator<Item = &'t GuideTask>,
+    places: &LevelIndex<'_>,
+) {
+    let mut scripted: BTreeMap<String, Vec<[f32; 2]>> = BTreeMap::new();
+    for task in tasks {
+        for source in &task.sources {
+            let GuideSource::Kill { enemy } = source else {
+                continue;
+            };
+            let enemy = enemy.to_lowercase();
+            if spawns.contains_key(&enemy) {
+                continue;
+            }
+            let own = places.script_places(&enemy, task.mode.as_deref(), None);
+            let known = scripted.entry(enemy).or_default();
+            for place in own {
+                if !known.contains(&place) {
+                    known.push(place);
+                }
+            }
+        }
+    }
+    spawns.extend(scripted.into_iter().filter(|(_, own)| !own.is_empty()));
+}
+
+/// The default camp of each rank of the camping skill and what it is built with.
+fn camps(tables: &Tables) -> Vec<GuideCamp> {
+    let costs = StructureCosts::from_tables(tables);
+    (1..)
+        .map(|rank| {
+            let id = default_camp(rank);
+            let cost = costs
+                .of(&id)
+                .iter()
+                .map(|(item, quantity)| GuideIngredient {
+                    items: vec![item.clone()],
+                    quantity: *quantity,
+                });
+            GuideCamp {
+                rank,
+                cost: cost.collect(),
+                id,
+            }
+        })
+        .take_while(|camp| !camp.cost.is_empty())
+        .collect()
 }
 
 /// The houses of `plots` whose type `tables` knows, the cheapest first.
@@ -873,16 +985,24 @@ fn songs<'a>(
 
 /// Whether a player does a part of `objective` in the level of `places`: a task has a place there,
 /// an NPC of it stands there, or it asks for a game mode.
-fn plays_in(objective: &GuideObjective, places: &LevelIndex<'_>) -> bool {
+fn plays_in(
+    objective: &GuideObjective,
+    places: &LevelIndex<'_>,
+    sources: &SourceIndex<'_>,
+) -> bool {
     objective
         .givers
         .iter()
         .chain(&objective.turn_in)
         .any(|npc| places.npc(npc).is_some())
-        || objective
-            .tasks
-            .iter()
-            .any(|task| !task.places.is_empty() || matches!(task.kind, TaskKind::Play))
+        || objective.tasks.iter().any(|task| match &task.kind {
+            TaskKind::Play => true,
+            TaskKind::Kill {
+                enemy,
+                bound: false,
+            } if sources.spawns(enemy) => true,
+            _ => !task.places.is_empty(),
+        })
 }
 
 /// The landmarks of `level` whose territory has an achievement for its discovery: the smallest
@@ -938,8 +1058,9 @@ fn enemy_places(level: &LevelRecords) -> Vec<[f32; 2]> {
     places
 }
 
-/// The items a player brings to the structures of a level of Outpost Rush, and the one its
-/// armories take; none in any other level.
+/// The items a player brings to the structures of a level of Outpost Rush, the one its armories
+/// take, the structure a bot buys there and the stones of its summoning circles; none in any other
+/// level.
 fn match_resources(level: &str) -> &'static [&'static str] {
     const OUTPOST_RUSH_LEVELS: &str = "nw_opr_";
     if level.starts_with(OUTPOST_RUSH_LEVELS) {
@@ -948,6 +1069,10 @@ fn match_resources(level: &str) -> &'static [&'static str] {
             "OutpostRushOre",
             "OutpostRushRawhide",
             "OutpostRushAzothEssence",
+            "OR_Bulwark",
+            "OR_SummonStoneBear",
+            "OR_SummonStoneWraiths",
+            "OR_SummonStoneBrute",
         ]
     } else {
         &[]
@@ -1139,6 +1264,9 @@ fn objective(
         required_level: row
             .required_level
             .and_then(|level| u32::try_from(level).ok()),
+        difficulty: row
+            .difficulty_level
+            .and_then(|level| u32::try_from(level).ok()),
         required_achievement: owned(row.required_achievement_id.as_ref()),
         required_faction: filled(row.required_faction.as_ref()).and_then(faction_need),
         can_be_abandoned: row.can_be_abandoned,
@@ -1173,7 +1301,7 @@ fn guide_task(
     places: &LevelIndex<'_>,
     joins: &SourceIndex<'_>,
 ) -> GuideTask {
-    let kind = task_kind(row, index, places, joins);
+    let mut kind = task_kind(row, index, places, joins);
     let mut found = Vec::new();
     if let Some(location) = filled(row.override_location.as_ref()).and_then(location_of) {
         found.push(flat(location));
@@ -1214,6 +1342,9 @@ fn guide_task(
         .then_some(tag_territories.as_slice())
         .filter(|territories| !territories.is_empty());
     let mut scripted = Vec::new();
+    if let TaskKind::Kill { bound, .. } = &mut kind {
+        *bound = kill_territories.is_some();
+    }
     let territories = tag_territories.iter().copied().chain(territory_of(row));
     found.extend(
         territories
@@ -1221,7 +1352,7 @@ fn guide_task(
     );
     match &kind {
         TaskKind::Talk { npc, .. } => found.extend(places.npc(npc).map(flat)),
-        TaskKind::Kill { enemy } => {
+        TaskKind::Kill { enemy, bound } => {
             let mut spawned = places
                 .spawns_of(enemy)
                 .filter(|spawn| in_territories(spawn, kill_territories))
@@ -1231,7 +1362,10 @@ fn guide_task(
                 let mode = filled(row.game_mode_id.as_ref());
                 scripted = places.script_places(enemy, mode, kill_territories);
             }
-            found.extend(spawned);
+            // the guide lists the spawns of every other kill by its type
+            if *bound {
+                found.extend(spawned);
+            }
         }
         _ => {}
     }
@@ -1292,7 +1426,9 @@ fn task_sources(
                 .chest_drop_probability
                 .is_some_and(|percent| percent > 0),
         }),
-        TaskKind::Kill { enemy } if unplaced => joins.modes_with(enemy),
+        TaskKind::Kill { enemy, bound } if unplaced && (*bound || !joins.spawns(enemy)) => {
+            joins.modes_with(enemy)
+        }
         TaskKind::Event { event } => joins.of_event(event),
         TaskKind::Achievement { expression } => joins.of_achievement(expression),
         TaskKind::Cyclic { cyclic, .. } => joins.of_cyclic(cyclic),
@@ -1322,6 +1458,7 @@ fn task_kind(
     if let Some(enemy) = filled(row.kill_enemy_type.as_ref()).filter(|_| is(&KILL_TYPES)) {
         return TaskKind::Kill {
             enemy: enemy.to_owned(),
+            bound: false,
         };
     }
     if is(&TOPIC_TYPES) {
@@ -1484,7 +1621,7 @@ fn placed_npc(id: &str, index: &TableIndex<'_>, places: &LevelIndex<'_>) -> Opti
         id: row.npc_id.clone(),
         name: row.generic_name.clone(),
         place,
-        actor: places.actor(place),
+        actor: places.actor(id, place),
     })
 }
 
@@ -1523,10 +1660,13 @@ fn shop_sellers(
     sellers
 }
 
-/// The innkeepers that have a place, by `NPCId`.
+/// The innkeepers that have a place, by `NPCId`. A capital places some of them with no slice:
+/// their id is that of the respawn point in `respawn_points` at their place (retail names
+/// `@12_InnkeepBiton` with the id of `@12_InnName`, three captures).
 fn inns<'a>(
     index: &TableIndex<'a>,
     places: &'a LevelIndex<'_>,
+    respawn_points: &'a [(u64, Place)],
 ) -> impl Iterator<Item = GuideService> {
     let mut rows: Vec<&str> = index
         .npc_rows
@@ -1542,7 +1682,12 @@ fn inns<'a>(
             name: keeper.name,
             object: GuideObject {
                 place: keeper.place,
-                id: keeper.actor,
+                id: keeper.actor.or_else(|| {
+                    respawn_points
+                        .iter()
+                        .find(|(_, place)| place_cell(*place) == place_cell(keeper.place))
+                        .map(|(id, _)| *id)
+                }),
                 tags: Vec::new(),
             },
             faction: None,
@@ -1834,12 +1979,21 @@ mod tests {
             }])
             .collect(),
             slices: vec![
-                (
-                    GIVER_ACTOR,
-                    [GIVER_PLACE[0] + 0.05, GIVER_PLACE[1], GIVER_PLACE[2]],
-                ),
-                (TALKER_ACTOR, TALKER_PLACE),
-                (TALKER_ACTOR + 1, TALKER_PLACE),
+                PlacedSlice {
+                    id: GIVER_ACTOR,
+                    place: [GIVER_PLACE[0] + 0.05, GIVER_PLACE[1], GIVER_PLACE[2]],
+                    ..PlacedSlice::default()
+                },
+                PlacedSlice {
+                    id: TALKER_ACTOR,
+                    place: TALKER_PLACE,
+                    variant: TALKER.to_lowercase(),
+                },
+                PlacedSlice {
+                    id: TALKER_ACTOR + 1,
+                    place: TALKER_PLACE,
+                    variant: "npc_hidden".to_owned(),
+                },
             ],
             ..LevelRecords::default()
         }
@@ -1889,8 +2043,8 @@ mod tests {
         assert_eq!(tasks[0].places, [at]);
         let kill = GuideSource::Kill {
             enemy: BOSS.to_owned(),
-            places: vec![at],
         };
+        assert_eq!(guide.spawns_of(BOSS), [at], "the script of its mode alone");
         let have = tasks
             .iter()
             .find(|task| task.id == "01_Intro_Have")
@@ -1907,6 +2061,140 @@ mod tests {
             tasks[0].places,
             [[GIVER_PLACE[0], GIVER_PLACE[1]]],
             "a spawn of the level stands for the script's"
+        );
+    }
+
+    #[test]
+    fn an_innkeeper_with_no_slice_has_the_id_of_the_inn_at_its_place() {
+        const KEEPER: &str = "12_InnkeepBiton";
+        const INN: u64 = 0xf55e_98cd_3c71_8923;
+        const INN_PLACE: Place = [7383.5, 3732.5, 112.669];
+        let mut tables = tables();
+        tables.npc_data = table(vec![row(json!({
+            "npc_id": KEEPER, "generic_name": "@12_InnkeepBiton", "conversation_state_id": {}
+        }))]);
+        let mut level = level();
+        level.npcs.push((lowercase_crc32(KEEPER), INN_PLACE));
+        level.respawn_points = vec![(INN + 1, GIVER_PLACE), (INN, INN_PLACE)];
+        let guide = from_tables(&tables, &level);
+        let keeper = guide
+            .services
+            .iter()
+            .find(|service| service.kind == ServiceKind::Inn)
+            .expect("the innkeeper");
+        assert_eq!(keeper.object.id, Some(INN));
+    }
+
+    /// The tables with an objective of the one task `only`, which gives it its id.
+    fn tables_with(only: ObjectiveTasks) -> Tables {
+        let id = only.task_id.clone();
+        let mut tables = tables();
+        tables.objectives.push(Table {
+            rows: vec![row(
+                json!({ "objective_id": id, "task": id, "type": "Side" }),
+            )],
+            ..tables.objectives[0].clone()
+        });
+        tables.objective_tasks.push(Table {
+            rows: vec![only],
+            ..tables.objective_tasks[0].clone()
+        });
+        tables
+    }
+
+    #[test]
+    fn a_journal_step_comes_from_its_lore_note() {
+        const READ: &str = "04_Read";
+        const TITLE: &str = "@13_WeaversFen_Title_11_01";
+        const NOTE: u64 = 0x7855_d3a4_39d9_a0d3;
+        let mut tables = tables_with(task(
+            READ,
+            "TaskAchievement",
+            json!({ "item_name": "Lore_unlock_13_WeaversFen_Title_11_01\r\n" }),
+        ));
+        tables.lore_data = table(vec![row(json!({
+            "lore_id": "Fen_Note", "order": 1, "title": TITLE, "type": "Default"
+        }))]);
+        let mut level = level();
+        level.lore = vec![(lowercase_crc32("fen_note"), TALKER_PLACE)];
+        level.objects = vec![LevelObject {
+            id: Some(NOTE),
+            place: TALKER_PLACE,
+            ..LevelObject::default()
+        }];
+        let guide = from_tables(&tables, &level);
+        assert_eq!(
+            guide.objective(READ).expect("the objective").tasks[0].sources,
+            [GuideSource::Lore {
+                name: TITLE.to_owned(),
+                object: GuideObject {
+                    place: TALKER_PLACE,
+                    id: Some(NOTE),
+                    tags: Vec::new(),
+                },
+            }]
+        );
+        assert!(guide.camps.is_empty(), "no task asks for a camp");
+    }
+
+    #[test]
+    fn a_camp_step_brings_the_camps_and_their_cost() {
+        const BUILD: &str = "05_Build";
+        let mut tables = tables_with(task(
+            BUILD,
+            "TaskGameEvent",
+            json!({ "kill_enemy_type": "BindCamp" }),
+        ));
+        tables.blueprint_item_definitions = table(vec![row(json!({
+            "blueprint_id": "CampT1", "name": "",
+            "structure_cost_ingredient1": "WoodT1", "structure_cost_qty1": 5,
+            "structure_cost_ingredient2": "FlintT1", "structure_cost_qty2": 1
+        }))]);
+        let guide = from_tables(&tables, &level());
+        assert_eq!(
+            guide.objective(BUILD).expect("the objective").tasks[0].sources,
+            [GuideSource::Camp]
+        );
+        let cost = |item: &str, quantity| GuideIngredient {
+            items: vec![item.to_owned()],
+            quantity,
+        };
+        assert_eq!(
+            guide.camps,
+            [GuideCamp {
+                rank: 1,
+                id: "CampT1".to_owned(),
+                cost: vec![cost("WoodT1", 5), cost("FlintT1", 1)],
+            }]
+        );
+        assert!(guide.items.iter().any(|item| item.id == "WoodT1"));
+    }
+
+    #[test]
+    fn an_item_of_remains_comes_from_skinning_before_the_kill() {
+        const HUNT: &str = "03_Hunt";
+        const HIDE: &str = "Hide";
+        let mut tables = tables_with(task(
+            HUNT,
+            "TaskGatherItems",
+            json!({ "item_name": HIDE, "item_drop_vc": ENEMY }),
+        ));
+        tables.gatherable_data = table(vec![row(
+            json!({ "gatherable_id": ENEMY, "tradeskill": "Skinning", "base_gather_time": 0.0,
+                    "max_respawn_rate": 0.0, "min_respawn_rate": 0.0 }),
+        )]);
+        let guide = from_tables(&tables, &level());
+        assert_eq!(
+            guide.objective(HUNT).expect("the hunt").tasks[0].sources,
+            [
+                GuideSource::Skin {
+                    enemy: ENEMY.to_owned(),
+                    gatherable: ENEMY.to_owned(),
+                },
+                GuideSource::Kill {
+                    enemy: ENEMY.to_owned(),
+                },
+            ]
         );
     }
 
@@ -1949,7 +2237,8 @@ mod tests {
             kinds,
             [
                 &TaskKind::Kill {
-                    enemy: ENEMY.to_owned()
+                    enemy: ENEMY.to_owned(),
+                    bound: false,
                 },
                 &TaskKind::Talk {
                     npc: TALKER.to_owned(),
@@ -2005,22 +2294,21 @@ mod tests {
     fn each_task_has_the_places_its_data_gives_and_no_other() {
         let guide = guide();
         let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
-        let kill = &tasks[0].places;
-        assert_eq!(kill.len(), MAX_TASK_PLACES);
         assert_eq!(
-            kill[0],
-            [SHRINE_SPOT[0], SHRINE_SPOT[1]],
+            tasks[0].places,
+            [[SHRINE_SPOT[0], SHRINE_SPOT[1]]],
             "the first record of the territory"
         );
-        assert_eq!(
-            kill[1],
-            [SPAWNER_PLACE[0], SPAWNER_PLACE[1]],
-            "then a mob from a spawner of the enemy's category"
+        let kill: Vec<[f32; 2]> = guide.places_of(&tasks[0]).skip(1).collect();
+        assert_eq!(kill, guide.spawns_of(ENEMY));
+        assert!(kill.len() > MAX_TASK_PLACES, "every spawn of the enemy");
+        assert!(
+            kill.contains(&[SPAWNER_PLACE[0], SPAWNER_PLACE[1]]),
+            "with a mob from a spawner of the enemy's category"
         );
-        assert_eq!(
-            kill[2],
-            [0.0, 0.0],
-            "then the enemy's own spawns, in any case"
+        assert!(
+            kill.contains(&[0.0, 0.0]),
+            "with the enemy's own spawns, in any case"
         );
         assert_eq!(tasks[1].places, [[TALKER_PLACE[0], TALKER_PLACE[1]]]);
         assert_eq!(
@@ -2056,8 +2344,8 @@ mod tests {
         );
         assert_eq!(
             guide.npc(TALKER).expect("the talker").actor,
-            None,
-            "two slices share its cell: which one is it is Unknown"
+            Some(TALKER_ACTOR),
+            "two slices share its cell, and one has its name"
         );
     }
 

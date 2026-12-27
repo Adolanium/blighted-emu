@@ -27,6 +27,7 @@ use nw_messages::fishing::FISHING_TYPE_INDEX;
 use nw_messages::game_mode::{
     ROLE_SELECTION_CANCELED_TYPE_INDEX, START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX,
 };
+use nw_messages::generic_invite::INVITE_FAILED_TYPE_INDEX;
 use nw_messages::interactor::INTERACTOR_TYPE_INDEX;
 use nw_messages::item_calls::REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX;
 use nw_messages::items::ITEM_LOCKED;
@@ -71,16 +72,19 @@ use nw_messages::war_signup::{
     SET_ROSTER_RESPONSE_RECEIVED_TYPE_INDEX, SIGNUP_COUNT_RECEIVED_TYPE_INDEX, WarPlayer,
 };
 
+use crate::body_state;
 use crate::brain::{
     CATACOMB_QUEUE, DISMOUNT, EXPEDITION_LEAVE, EXPEDITION_QUEUE, RESPAWN, SUMMON, USE_CONSUMABLE,
     distance,
 };
+use crate::deaths_door::GIVE_UP_RECIPE;
 use crate::duet::{DUEL_MODE, FRIEND_ACCEPT};
 use crate::errand::GATHER_TOOL_RECIPE;
 use crate::fish::POLE_RECIPE;
 use crate::growth::Progress;
 use crate::holdings::Sign;
 use crate::loot::LOOT_RECIPE;
+use crate::quest::{EMOTE_RECIPE, SKIP_TUTORIAL_RECIPE};
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
 use crate::rescue::REVIVE_RECIPE;
 use crate::sends::Fill;
@@ -152,6 +156,10 @@ enum Expect {
     Near([f32; 2]),
     /// The bot lives.
     Alive,
+    /// The bot does not lie at death's door any more.
+    OffDeathsDoor,
+    /// The own body is in this state ([`crate::body_state`]).
+    Body(u64),
     /// The player of this facet entity, who was down, lives.
     Raised(u64),
     /// This point of this pool holds a point.
@@ -381,6 +389,8 @@ impl Expect {
                 .own_place()
                 .is_some_and(|here| distance([here.x, here.y], *place) <= ARRIVAL_M),
             Self::Alive => world.own_dead() == Some(false),
+            Self::OffDeathsDoor => !world.own_downed(),
+            Self::Body(state) => world.own_state().and_then(body_state::of) == Some(*state),
             Self::Raised(player) => world.lives(*player),
             Self::Point { pool, point } => world.owns_point(*pool, *point),
             Self::AttributesLeft(points) => world.unspent_attributes() == Some(*points),
@@ -591,6 +601,8 @@ impl fmt::Display for Expect {
             Self::TasksMoved(_) => write!(out, "a task of the journal moves on"),
             Self::Near([x, y]) => write!(out, "the bot stands near {x:.0}, {y:.0}"),
             Self::Alive => write!(out, "the bot lives"),
+            Self::OffDeathsDoor => write!(out, "the bot is not at death's door any more"),
+            Self::Body(state) => write!(out, "the own body is in state {state}"),
             Self::Raised(player) => write!(out, "player {player:016x} lives again"),
             Self::Point { pool, point } => write!(out, "pool {pool} holds point {point}"),
             Self::AttributesLeft(points) => write!(out, "{points} attribute points are left"),
@@ -1390,8 +1402,10 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "finder_add" => return came(Sign::Message(ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX)),
         "queue_leave" | "queue_leave_all" => return vec![Expect::InQueue(false)],
         // `99a_msq_15` 1790416574000 ms, 14 of 14, 434 ms; CAP-0196 1793962031892 ms, 13 of 13,
-        // 451 ms; the end of the tutorial, 13 of 13 after its film of 3 to 51 s.
-        "dungeon_leave" | EXPEDITION_LEAVE | "match_exit" | "leave_tutorial" => {
+        // 451 ms; the end of the tutorial, 13 of 13 after its film of 3 to 51 s; its skip asks for the
+        // same.
+        "dungeon_leave" | EXPEDITION_LEAVE | "match_exit" | "leave_tutorial"
+        | SKIP_TUTORIAL_RECIPE => {
             return vec![Expect::EntriesAbove(world.entries())];
         }
         // CAP-0093 1794667584409 ms, 14 of 14, 201 ms.
@@ -1450,6 +1464,7 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "trade_invite" | "duel" => return vec![Expect::Invited(true)],
         // `trading_between_players`: 2652 to both sides after the answer, 2179 with 17 to both
         // sides after a cancel; the refused invite is gone after 50 ms.
+        "trade_ask_blocked" => return came(Sign::Message(INVITE_FAILED_TYPE_INDEX)),
         "trade_accept" => return vec![Expect::Trading(true)],
         "trade_refuse" => return vec![Expect::Invited(false)],
         "trade_lock" => return vec![Expect::OfferLocked],
@@ -1479,11 +1494,14 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         // 50 `fast_travel_discover_shrine` 1781366325877 ms, 40 of 40, 25 ms;
         // 47 `Arcana-Card-18` 1793365921857 ms, 40 of 40, 40 ms;
         // 54 CAP-0089 1793943093445 ms, 3 of 3, 167 ms ([`desk_access`]);
-        // 76 `opr_match_4` 1782163742406 ms, 1 of 1, 46 ms.
+        // 76 `opr_match_4` 1782163742406 ms, 1 of 1, 46 ms;
+        // 53 with a stone, the same circle, 1782163744274 ms, 1 of 1;
+        // 62 `fort-equipements-territory` 1782906268416 ms, 17 of 17, 34 ms.
         "interact" | "talk" | "talk_topic" | "use_inn" | "use_object" | "give_resources"
         | "storage_open" | "use_storage" | "town_board_open" | "use_town_board"
         | "faction_board_open" | "trading_post_open" | "use_trading_post" | "territory_board"
-        | "camp_edit" | "add_to_journal" | "read_lore" | "summoning_circle" | DESK_RECIPE => {
+        | "camp_edit" | "add_to_journal" | "read_lore" | "summoning_circle" | "summoning_call"
+        | "siege_build" | DESK_RECIPE => {
             return came(Sign::Interaction);
         }
         // `99a_msq_15` 1790416404307 ms, 34 of 34, 36 ms; the lobby counts: `join_covenant`
@@ -1529,11 +1547,11 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "turret_fire" => return came(Sign::Message(AUTHORITATIVE_PROJECTILE_TYPE_INDEX)),
         // `joining_defending_war_2` 1781982110847 ms, 10 of 11, 640 ms.
         "repeater_fire" => return came(Sign::Message(TURRET_HITSCAN_RESULT_TYPE_INDEX)),
-        // `Valoth Retail Fight` 1793044634077 ms: the answer of a shot.
+        // `WEAPON-CODEX` 1789546459230 ms, 40 ms: 3,941 of 3,966 shots.
         SPREAD_SHOT_RECIPE => return came(Sign::Message(SPREADSHOT_PROCESSED_TYPE_INDEX)),
         // CAP-0009 1793933633793 ms, 19 of 19, 68 ms.
         "match_ready" => return vec![Expect::Ready],
-        // `Valoth Retail Fight` 1793044282686 ms, 18 of 18, 55 ms.
+        // `newchar-retail-2026-09-18` 1792695766317 ms, 45 ms; `newchar-linux-2026-09-12`, 42 ms.
         "tutorial_lesson" => return came(Sign::Encounter),
         // `gorgon_arva_2` 1782932618726 ms, 26 of 26, 29 to 152 ms.
         "spectate_stop" => return came(Sign::State(SPECTATOR_CAM_TYPE_INDEX)),
@@ -1549,6 +1567,9 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         SUMMON => vec![Expect::Mounted(true)],
         DISMOUNT | "mount_dismiss" => vec![Expect::Mounted(false)],
         RESPAWN => vec![Expect::Alive],
+        // CAP-0136, 0.09 s: the dead block comes.
+        GIVE_UP_RECIPE => vec![Expect::OffDeathsDoor],
+        EMOTE_RECIPE => vec![Expect::Body(body_state::EMOTE)],
         USE_CONSUMABLE => world
             .worn(POTION_SLOT)
             .map(|potion| Expect::WornFewer {
@@ -1565,6 +1586,9 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
 fn doubt_of(recipe: &Recipe, expects: &[Expect], world: &World) -> Option<String> {
     if recipe.status == RecipeStatus::Catalog {
         return Some(NOT_FROM_RETAIL.to_owned());
+    }
+    if recipe.name == SKIP_TUTORIAL_RECIPE {
+        return Some("no retail capture holds a skip of the tutorial".to_owned());
     }
     let gains = || {
         expects
@@ -1584,6 +1608,7 @@ fn doubt_of(recipe: &Recipe, expects: &[Expect], world: &World) -> Option<String
     let doubt = match recipe.name.as_str() {
         DESK_RECIPE => return desk_access(world).err(),
         "take_all" => "an empty container gives nothing",
+        "trade_ask_blocked" => "no capture shows the answer to a blocked invite",
         "storage_put_class" | "storage_take_class" => "nothing of the class may be there",
         // `taxes_due_ns` is 7 days after the purchase or the last payment
         "house_pay_taxes" if due(|house| house.taxes_due_ns) => "no tax may be due yet",
@@ -1881,6 +1906,16 @@ mod tests {
         let lines = judge.lines();
         assert_eq!(lines[0], "talk: pass 1 fail 1 unknown 0");
         assert!(lines[1].ends_with("talk: not seen: objective 11 is in the journal"));
+    }
+
+    #[test]
+    fn an_emote_shows_at_the_own_body_and_a_given_up_stay_ends() {
+        let emote = Expect::Body(body_state::EMOTE);
+        assert!(!emote.met(&World::default()));
+        assert!(!emote.met(&World::default().in_body_state(body_state::IDLE)));
+        assert!(emote.met(&World::default().in_body_state(body_state::EMOTE)));
+        assert!(Expect::OffDeathsDoor.met(&World::default()));
+        assert!(!Expect::OffDeathsDoor.met(&World::default().at_deaths_door()));
     }
 
     #[test]

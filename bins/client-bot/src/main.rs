@@ -236,6 +236,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     )?;
     let kit = kit
         .with_group_size(config.fleet.group_size)
+        .with_tutorial_skip(config.fleet.skip_tutorial)
         .with_tour(config.fleet.tour)
         .with_dungeon_vote(config.fleet.dungeon_vote)
         .with_duet(config.fleet.together)?
@@ -264,6 +265,10 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     };
     let kit = match &config.fleet.hit_volumes_file {
         Some(path) => kit.with_hit_volumes(path)?,
+        None => kit,
+    };
+    let kit = match &config.fleet.territory_plots_file {
+        Some(path) => kit.with_territory_plots(path)?,
         None => kit,
     };
     let kit = Arc::new(
@@ -300,8 +305,9 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let run = runtime.block_on(async {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         if settings.duration.is_none() {
-            tokio::spawn(stop_when_stdin_closes(stop));
+            tokio::spawn(stop_when_stdin_closes(stop.clone()));
         }
+        tokio::spawn(stop_on_signal(stop));
         let before = ProcessUse::now();
         let started = Instant::now();
         let run = run_fleet(
@@ -320,6 +326,8 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         }
         (run, checks, before, after, took)
     });
+    // A read of an open standard input would hold the end of the program.
+    runtime.shutdown_background();
     print_run(&run.0, &run.1, run.2, run.3, run.4)
 }
 
@@ -361,6 +369,18 @@ async fn stop_when_stdin_closes(stop: tokio::sync::watch::Sender<bool>) {
     // The copy ends at the end of the input, or at its first error: both mean stop.
     let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut sink).await;
     let _ = stop.send(true);
+}
+
+/// Sets `stop` on Ctrl-C or SIGTERM, also in a timed run: every bot logs out and reports.
+async fn stop_on_signal(stop: tokio::sync::watch::Sender<bool>) {
+    match nw_common::shutdown::stop_signal().await {
+        Ok(()) => {
+            println!("stopping: every bot logs out");
+            // The receivers live as long as the run.
+            let _ = stop.send(true);
+        }
+        Err(error) => println!("no stop signal: {error}"),
+    }
 }
 
 /// Prints each bot's errors, the sim checks and the process use; fails when a bot did not
@@ -405,6 +425,9 @@ fn print_run(
         }
         for quest in &bot.quests {
             println!("bot {seat} quest {quest}");
+        }
+        for step in &bot.diary {
+            println!("bot {seat} step {step}");
         }
         for seen in &bot.sight {
             println!("bot {seat} saw {seen}");

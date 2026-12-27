@@ -39,7 +39,10 @@ use nw_messages::music::{NO_PERFORMANCE, PerformanceStage};
 use nw_messages::objective_interactor::MissionParams;
 use nw_messages::objectives::{ObjectiveRecord, TaskEntry};
 use nw_messages::paperdoll::{ItemVisual, SlotBits, slot};
-use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, charge_in};
+use nw_messages::player_components::{
+    CHARGE_COMPONENT, CHARGE_TYPE_INDEX, INCAPACITATED_COMPONENT, INCAPACITATED_TYPE_INDEX,
+    charge_in, incapacitated_in,
+};
 use nw_messages::position::Rotation;
 use nw_messages::quick_course_state::{
     QUICK_COURSE_STATE_COMPONENT, QUICK_COURSE_STATE_TYPE_INDEX, QuickCourseState,
@@ -78,6 +81,7 @@ use crate::brain::distance;
 use crate::claims::Claims;
 use crate::growth::Growth;
 use crate::holdings::Holdings;
+use crate::last_lines::LastLines;
 use crate::leave_vote::VoteNews;
 use crate::matches::{MatchKind, MatchView};
 use crate::quest::flat;
@@ -85,6 +89,7 @@ use crate::run_map::RunMap;
 use crate::sends::{ObjectRef, SyncedClock};
 use crate::social::{self, Social};
 use crate::store::Catalog;
+use crate::territories::SectorPhases;
 use crate::war::WarNews;
 
 /// The two weapon slots of a player, 24 and 25.
@@ -206,6 +211,11 @@ pub enum InteractionAnswer {
 const FOUNDATION_STATE: u8 = 4;
 const RUIN_STATE: u8 = 6;
 
+/// How many levels above its own a mob may be that a player starts a fight with on its way (our
+/// choice; live 2026-12-25 23:40:24 UTC: an animal of 18658 health killed a bot 9 times that
+/// hit it for 12 each time it walked past).
+pub const OUTMATCH_LEVELS: u32 = 5;
+
 /// An entity in view.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Seen {
@@ -243,6 +253,8 @@ pub struct Seen {
     pub health: Option<f32>,
     /// Its most health.
     pub health_max: Option<f32>,
+    /// Its level, as the client shows it over a mob.
+    pub level: Option<u32>,
     /// Of a player: how its body holds itself.
     pub posture: Option<AlcPosture>,
     /// Of a musical performance: its song.
@@ -260,6 +272,12 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Whether it is a foundation or a ruin, which takes resources.
+    fn takes_resources(&self) -> bool {
+        self.build_state
+            .is_some_and(|state| [FOUNDATION_STATE, RUIN_STATE].contains(&state))
+    }
+
     /// Its visible gear, by paperdoll slot.
     pub fn visible_gear(&self) -> BTreeMap<u32, u32> {
         let items = self.visuals.iter().map(|visual| visual.item_index);
@@ -287,6 +305,7 @@ impl Seen {
                     if let Some(slot) = &state.slot_0 {
                         self.health = slot.health_amount.or(self.health);
                         self.health_max = slot.health_max.or(self.health_max);
+                        self.level = slot.vitals_level.or(self.level);
                     }
                 }
                 MemberState::Alc(state) => {
@@ -463,8 +482,13 @@ pub struct World {
     board_owed: bool,
     /// What the own vitals said last: dead or alive.
     own_dead: Option<bool>,
-    /// Whether the bot lies at death's door.
+    /// Whether the own vitals said last that the bot lies at death's door.
     own_downed: bool,
+    /// Whether the own incapacitated state is on.
+    own_incapacitated: bool,
+    /// Whether the last life block of the own vitals was the dead one, and how many came.
+    own_dead_block: bool,
+    own_deaths: u32,
     own_states: OwnStateReader,
     /// The own player's last state, by the kept-value rule.
     own_state: Option<KeptState>,
@@ -488,8 +512,8 @@ pub struct World {
     own_tasks: Vec<TaskEntry>,
     /// The own `lastTeamIndex`.
     own_team: Option<u8>,
-    /// The bodies of the system chat lines (lines with no sender) not taken yet.
-    system_lines: Vec<String>,
+    /// The bodies of the last system chat lines (lines with no sender) not taken yet.
+    system_lines: LastLines,
     /// The own bag, by bag slot.
     bag: Vec<ItemRecord>,
     /// The bags of the own loot tracker: the loot of the own kills.
@@ -526,6 +550,8 @@ pub struct World {
     level_folder: Option<&'static str>,
     /// The phase of the private instance the character is in; 0 outside one.
     instance_phase: u64,
+    /// The phases of the sectors of the world ([`SectorPhases`]).
+    sectors: SectorPhases,
     /// Whether the own character rides.
     mounted: bool,
     /// The own mount (CRC-32 of its lowercase id; 0: none), once a state named it.
@@ -725,6 +751,7 @@ impl World {
                 });
             }
             ServerMessage::UpdatePhasing(phasing) => {
+                self.sectors.read(&phasing.entries);
                 self.instance_phase = phasing
                     .entries
                     .iter()
@@ -873,7 +900,7 @@ impl World {
                 if let Some(dead) = vitals_dead(update) {
                     self.own_dead = Some(dead);
                 }
-                self.own_downed = vitals_downed(update).unwrap_or(self.own_downed);
+                self.read_own_end(update);
                 self.read_own_invites(update);
                 self.read_own_goals(update);
                 self.read_own_build(update);
@@ -929,6 +956,23 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Reads whether the bot lies at death's door and whether it died. Two states say the first
+    /// (retail `12a_msq_20_collectcrown`: the incapacitated state goes with the death's door
+    /// block): one of them is enough. Only the dead block says the second.
+    fn read_own_end(&mut self, update: &SlotUpdate) {
+        self.own_downed = vitals_downed(update).unwrap_or(self.own_downed);
+        if let Some(on) = recorded(update, INCAPACITATED_COMPONENT, INCAPACITATED_TYPE_INDEX)
+            .filter_map(incapacitated_in)
+            .last()
+        {
+            self.own_incapacitated = on;
+        }
+        if let Some(dead) = vitals_blocks(update).map(VitalsData::is_dead).last() {
+            self.own_deaths += u32::from(dead && !self.own_dead_block);
+            self.own_dead_block = dead;
+        }
     }
 
     /// Keeps the own objectives, their task states and their POIs (a full list replaces them;
@@ -1198,6 +1242,14 @@ impl World {
         }
     }
 
+    /// Every creature in view dies.
+    #[cfg(test)]
+    pub(crate) fn kill_all(&mut self) {
+        for seen in self.entities.values_mut() {
+            seen.dead = true;
+        }
+    }
+
     /// A world with one living creature of the slice `asset` and the raw id `id` at `place`.
     #[cfg(test)]
     pub(crate) fn with_creature(
@@ -1213,6 +1265,15 @@ impl World {
         world
     }
 
+    /// This world with every creature in view of the level `level`.
+    #[cfg(test)]
+    pub(crate) fn of_level(mut self, level: u32) -> Self {
+        for seen in self.entities.values_mut() {
+            seen.level = Some(level);
+        }
+        self
+    }
+
     /// A world whose own character is in the group `group` and stands at `place`.
     #[cfg(test)]
     pub(crate) fn in_group_at(group: [u8; RAW_ID_LEN], [x, y]: [f32; 2]) -> Self {
@@ -1223,6 +1284,46 @@ impl World {
                 ..KeptState::default()
             }),
             ..Self::default()
+        }
+    }
+
+    /// This world with the own body in the state `state` ([`crate::body_state`]).
+    #[cfg(test)]
+    pub(crate) fn in_body_state(self, state: u64) -> Self {
+        Self {
+            own_state: Some(crate::body_state::kept(state)),
+            ..self
+        }
+    }
+
+    /// This world with the bot at death's door.
+    #[cfg(test)]
+    pub(crate) fn at_deaths_door(self) -> Self {
+        Self {
+            own_downed: true,
+            ..self
+        }
+    }
+
+    /// This world with the share `share` of the own health left.
+    #[cfg(test)]
+    pub(crate) fn in_health(self, share: f32) -> Self {
+        Self {
+            own_health: Some(share),
+            own_health_max: Some(1.0),
+            ..self
+        }
+    }
+
+    /// This world with the own feet `ground_distance` over the floor.
+    #[cfg(test)]
+    pub(crate) fn over_floor(self, ground_distance: u8) -> Self {
+        Self {
+            own_state: Some(KeptState {
+                ground_distance: Some(ground_distance),
+                ..KeptState::default()
+            }),
+            ..self
         }
     }
 
@@ -1259,6 +1360,56 @@ impl World {
                     ..ItemRecord::EMPTY_SLOT
                 })
                 .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// A world whose character has the rank `rank` of the skill `skill`, stands at the origin and
+    /// holds `bag` (item index, count); `camped`: its camp takes resources at the origin.
+    #[cfg(test)]
+    pub(crate) fn of_camper(skill: &str, rank: u16, bag: &[(u32, u32)], camped: bool) -> Self {
+        use nw_messages::categorical::{CategoricalProgressionState, MasteryEntry};
+        use nw_messages::travel_states::{CampRef, CampingState};
+
+        let mut world = Self::with_foundation(0, [0.0; 2], bag);
+        world.own_state = Some(KeptState {
+            place: InputPosition::from_metres(0.0, 0.0, 0.0),
+            ..KeptState::default()
+        });
+        world.holdings.enter([2; RAW_ID_LEN]);
+        let entry = MasteryEntry {
+            progression_id: lowercase_crc32(skill),
+            rank,
+            points: 0,
+        };
+        let ranks = CategoricalProgressionState::full(1, &[entry]);
+        let ranks = MemberState::CategoricalProgression(ranks);
+        world.growth.read(&tests::own_update(vec![ranks]));
+        if camped {
+            world.holdings.read(&MemberState::Camping(CampingState {
+                current_camp: Some(CampRef {
+                    id: [1; RAW_ID_LEN],
+                    facet: 1,
+                }),
+                ..CampingState::default()
+            }));
+        }
+        world
+    }
+
+    /// A world with the card of the used plant of the level id `id`, as the server sends it: with
+    /// no place.
+    #[cfg(test)]
+    pub(crate) fn with_used_plant(id: u64) -> Self {
+        let mut raw = [0; RAW_ID_LEN];
+        raw[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
+        let seen = Seen {
+            id: Some(raw),
+            gatherable: Some(nw_messages::DEPLETED_GATHERABLE),
+            ..Seen::default()
+        };
+        Self {
+            entities: [(id, seen)].into(),
             ..Self::default()
         }
     }
@@ -2088,11 +2239,14 @@ impl World {
     /// foundation or a ruin.
     pub fn unbuilt_structure(&self, own_raid: u64, here: [f32; 2]) -> Option<GuideObject> {
         self.nearest_where(here, |seen| {
-            seen.owner_raid == Some(own_raid)
-                && seen
-                    .build_state
-                    .is_some_and(|state| [FOUNDATION_STATE, RUIN_STATE].contains(&state))
+            seen.owner_raid == Some(own_raid) && seen.takes_resources()
         })
+    }
+
+    /// The own camp in view, while it takes resources.
+    pub fn unbuilt_camp(&self, here: [f32; 2]) -> Option<GuideObject> {
+        let camp = self.holdings.camp()?;
+        self.nearest_where(here, |seen| seen.id == Some(camp) && seen.takes_resources())
     }
 
     /// The damaged structure of the raid `own_raid` in view nearest to `here`.
@@ -2132,6 +2286,19 @@ impl World {
             .is_some_and(|state| state != HEALTHY_GATHERABLE)
     }
 
+    /// Whether `object` is a gatherable in view that is spent. The card of a used plant or stone
+    /// names no place, only the object's id.
+    pub fn is_spent(&self, object: &GuideObject, within_m: f32) -> bool {
+        let of_card = object.id.and_then(|id| {
+            let prefix = id.to_le_bytes();
+            let mut seen = self.entities.values();
+            seen.find(|seen| seen.id.is_some_and(|id| id.starts_with(&prefix)))?
+                .gatherable
+        });
+        of_card.is_some_and(|state| state != HEALTHY_GATHERABLE)
+            || self.spent_at(object.place, within_m)
+    }
+
     /// Whether the gatherable in view at `place`, within `within_m`, is whole: a plant to gather,
     /// a lever nobody used, a closed gate.
     pub fn whole_at(&self, place: [f32; 3], within_m: f32) -> bool {
@@ -2163,6 +2330,25 @@ impl World {
             .filter(|(_, seen)| seen.mob && !seen.dead && seen.place.is_some())
             .map(|(entity, seen)| (*entity, seen))
             .chain(self.opponents())
+    }
+
+    /// Whether `entity` in view is more than [`OUTMATCH_LEVELS`] above the own character.
+    pub fn outmatched_by(&self, entity: u64) -> bool {
+        self.entities
+            .get(&entity)
+            .and_then(|seen| seen.level)
+            .is_some_and(|level| level > self.level() + OUTMATCH_LEVELS)
+    }
+
+    /// Whether a mob lies dead within `within_m` of `place`.
+    pub fn has_dead_mob(&self, place: [f32; 2], within_m: f32) -> bool {
+        self.entities.values().any(|seen| {
+            seen.mob
+                && seen.dead
+                && seen
+                    .place
+                    .is_some_and(|at| distance([at.x, at.y], place) <= within_m)
+        })
     }
 
     /// Keeps the invites of the own groups state (a full list replaces the last one) and of the
@@ -2494,9 +2680,9 @@ impl World {
         self.own_entity
     }
 
-    /// The system chat lines that came since the last take, oldest first.
+    /// The last system chat lines that came since the last take, oldest first.
     pub fn take_system_lines(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.system_lines)
+        self.system_lines.take()
     }
 
     /// Whether the player is in a match or a war with a score board.
@@ -2525,6 +2711,11 @@ impl World {
     /// The phase of the private instance the character is in; 0 outside one.
     pub const fn instance_phase(&self) -> u64 {
         self.instance_phase
+    }
+
+    /// The phases of the sectors of the world.
+    pub const fn sectors(&self) -> &SectorPhases {
+        &self.sectors
     }
 
     /// The own player's place, as the server told it last.
@@ -2563,9 +2754,15 @@ impl World {
     }
 
     /// Whether the bot lies at death's door: another player can raise it, and it cannot ask to
-    /// respawn yet.
+    /// respawn yet. A dead body does not, whatever the incapacitated state says.
     pub const fn own_downed(&self) -> bool {
-        self.own_downed
+        (self.own_downed || self.own_incapacitated) && !self.own_dead_block
+    }
+
+    /// How many deaths of the own character the server told: each one starts with a dead block,
+    /// after death's door too.
+    pub const fn own_deaths(&self) -> u32 {
+        self.own_deaths
     }
 
     /// The entities in view, by entity number.
@@ -2662,16 +2859,18 @@ pub fn is_mob_card(update: &SlotUpdate) -> bool {
 /// Whether the vitals of `update` say that its player lies at death's door; `None` when they do
 /// not say.
 fn vitals_downed(update: &SlotUpdate) -> Option<bool> {
+    vitals_blocks(update)
+        .map(VitalsData::is_at_deaths_door)
+        .last()
+}
+
+/// The life blocks of the vitals of `update`, in order.
+fn vitals_blocks(update: &SlotUpdate) -> impl Iterator<Item = &VitalsData> {
     update
         .members
         .iter()
-        .find_map(|member| match &member.state {
-            MemberState::Vitals(vitals) => vitals
-                .slot_0
-                .as_ref()?
-                .vitals_data
-                .as_ref()
-                .map(VitalsData::is_at_deaths_door),
+        .filter_map(|member| match &member.state {
+            MemberState::Vitals(vitals) => vitals.slot_0.as_ref()?.vitals_data.as_ref(),
             _ => None,
         })
 }
@@ -2720,6 +2919,7 @@ pub(crate) mod tests {
     use nw_messages::social::CharacterRef;
     use nw_messages::social::states::GroupInviteData;
     use nw_messages::territory_upkeep::{ACCESS_OF_A_MEMBER, TERRITORY_FACET_READY_TYPE_INDEX};
+    use nw_messages::vitals::VitalsState;
     use nw_messages::{BodyCodec, BundleMember, FullList, ReplicatedList};
     use nw_reflect::{Envelope, TypeId};
 
@@ -2775,6 +2975,42 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_fall_a_death_and_a_new_life_are_told_apart() {
+        const SPAWNED_MS: u64 = 842_881_859_891;
+        const DOOR_MS: u64 = 1_300;
+        let vitals = |health, life| MemberState::Vitals(VitalsState::player_life(health, life));
+        let incapacitated = |on: bool| {
+            let mut update = own_update(vec![MemberState::Recorded {
+                class: INCAPACITATED_TYPE_INDEX,
+                body: vec![1, 1, u8::from(on)],
+            }]);
+            update.members[0].component = INCAPACITATED_COMPONENT;
+            update
+        };
+        let life = |world: &World| (world.own_downed(), world.own_deaths());
+        let mut world = World::default();
+        let door = own_update(vec![vitals(
+            0,
+            VitalsData::player_at_deaths_door(SPAWNED_MS),
+        )]);
+        world.read_own_end(&door);
+        assert_eq!(life(&world), (true, 0));
+        let dead = VitalsData::player_dead_after_door(SPAWNED_MS, DOOR_MS);
+        world.read_own_end(&own_update(vec![vitals(0, dead)]));
+        assert_eq!(life(&world), (false, 1));
+        world.read_own_end(&own_update(vec![vitals(0, dead)]));
+        assert_eq!(life(&world), (false, 1), "the same death told twice");
+        world.read_own_end(&own_update(vec![vitals(9, VitalsData::player_alive(1))]));
+        world.read_own_end(&incapacitated(true));
+        assert_eq!(life(&world), (true, 1), "the incapacitated state alone");
+        world.read_own_end(&own_update(vec![vitals(0, dead)]));
+        assert_eq!(life(&world), (false, 2), "dead with the state still on");
+        world.read_own_end(&incapacitated(false));
+        world.read_own_end(&own_update(vec![vitals(9, VitalsData::player_alive(1))]));
+        assert_eq!(life(&world), (false, 2));
     }
 
     #[test]

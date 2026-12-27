@@ -33,6 +33,7 @@ use nw_content::kill_rewards::KillRewards;
 use nw_content::leaderboards::LeaderboardStats;
 use nw_content::loot::{LootTables, MobLoot, PlayerLootLevels};
 use nw_content::loot_limits::{LootLimitRules, LootLimits};
+use nw_content::lore::{self, LoreNote, plain_title};
 use nw_content::meta_achievements::MetaAchievementRules;
 use nw_content::mission_weights::MissionWeights;
 use nw_content::mounts::MountRules;
@@ -1119,54 +1120,10 @@ impl MobLooks {
     }
 }
 
-/// Starts a localized name, such as a `LoreData` title and the title a client reads.
-const LOCALIZED_MARK: char = '@';
-/// Starts the achievement of a lore note whose `LoreData` row names none; the rest is its title
-/// without the [`LOCALIZED_MARK`] (Inferred: the client names `@00_Aeternum_Title_31_01`, the
-/// ship's manifest task of Lessons of a Pirate's Life waits for
-/// `Lore_unlock_00_Aeternum_Title_31_01`, and every `Lore_unlock_` achievement has the game event
-/// `Read_LoreItem`).
-const LORE_ACHIEVEMENT_PREFIX: &str = "Lore_unlock_";
-
 /// The key of a lore title in [`LoreNotes`]: lowercase, without the localized mark `@` the
 /// client and `LoreData` start it with.
 pub(crate) fn lore_title_key(title: &str) -> String {
-    title.trim_start_matches(LOCALIZED_MARK).to_lowercase()
-}
-
-/// A `LoreData` note: what a read of it sets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoreNote {
-    /// The lore id: the CRC-32 of the lowercase `LoreID`, as the level's lore points name it.
-    pub id: u32,
-    /// The title without its localized mark, in the case of the row.
-    pub title: String,
-    /// The achievement a read sets: the row's `AchievementId` (Observed, bundle 25810808: the
-    /// plaque `@99A_MSQ_SoulwardenIntro_Title_01_01` names
-    /// `Lore_unlock_99A_MSQ_SoulwardenIntro_01_01`, the achievement
-    /// `99A_MSQ_01_LearnSoulwardens` waits for), or [`LORE_ACHIEVEMENT_PREFIX`] and the title
-    /// when the row names none.
-    pub achievement: String,
-}
-
-impl LoreNote {
-    /// The note of lore id `lore_id` and title `title`, whose row names achievement
-    /// `achievement_id` (`None` or blank: none).
-    pub fn of(lore_id: &str, title: &str, achievement_id: Option<&str>) -> Self {
-        let title = title.trim_start_matches(LOCALIZED_MARK).to_owned();
-        let achievement = achievement_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map_or_else(
-                || format!("{LORE_ACHIEVEMENT_PREFIX}{title}"),
-                str::to_owned,
-            );
-        Self {
-            id: lowercase_crc32(lore_id),
-            title,
-            achievement,
-        }
-    }
+    plain_title(title).to_lowercase()
 }
 
 /// The `LoreData` notes, by title and by the achievement a read sets.
@@ -2280,15 +2237,7 @@ impl PlayerContent {
                     .iter()
                     .map(|point| (point.lore_id, Position::of_point(point.position))),
             ),
-            lore_notes: LoreNotes::build(
-                tables
-                    .lore_data
-                    .iter()
-                    .flat_map(|table| &table.rows)
-                    .map(|row| {
-                        LoreNote::of(&row.lore_id, &row.title, row.achievement_id.as_deref())
-                    }),
-            ),
+            lore_notes: LoreNotes::build(lore::notes(tables)),
             recipes: Recipes::from_tables(tables),
             rewards: Rewards::from_tables(tables),
             loot: LootTables::from_tables(tables),

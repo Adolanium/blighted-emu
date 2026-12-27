@@ -159,6 +159,25 @@ impl PhasingEntry {
         }
     }
 
+    /// Whether the entry is for the phasing area `area` (its `TerritoryID`).
+    pub const fn is_of_area(&self, area: u32) -> bool {
+        self.key_type == AREA_KEY_TYPE && self.key_id == area
+    }
+
+    /// Whether the entry is for the grid cell of `level` that holds the ground point (`x`, `y`).
+    pub fn is_of_cell_at(&self, level: &LevelSpec, x: f32, y: f32) -> bool {
+        let [origin_x, origin_y] = level.phasing_origin;
+        let cell = |at: f32, origin: f32| ((at - origin) / PHASING_CELL_M).floor();
+        // A cell number is at most a few dozen, exact in `f32`.
+        let holds = |number: u32, cell: f32| number as f32 == cell;
+        self.key_type == GRID_KEY_TYPE
+            && holds(self.key_id >> GRID_KEY_Y_SHIFT, cell(y, origin_y))
+            && holds(
+                self.key_id & ((1 << GRID_KEY_Y_SHIFT) - 1),
+                cell(x, origin_x),
+            )
+    }
+
     /// The open-world entries of a player at (`x`, `y`) in `phase_id`: the level's phasing
     /// areas `areas` and the 2 x 2 grid cells nearest the player inside the grid of `level`. A
     /// sector around the player without an entry makes the client show "You cannot access this
@@ -423,6 +442,19 @@ mod tests {
         let body = message.encode().expect("encode");
         assert_eq!(body.len(), OPEN_WORLD_BODY_LEN);
         assert_eq!(LevelInfoChangedMsg::decode(&body), Ok(message));
+    }
+
+    #[test]
+    fn an_entry_is_of_its_area_or_of_the_cell_of_a_place() {
+        let entries = PhasingEntry::open_world(&OPEN_WORLD_LEVEL, 7305.0, 3093.0, 1, &[30_155]);
+        let of_cell: Vec<u32> = entries
+            .iter()
+            .filter(|entry| entry.is_of_cell_at(&OPEN_WORLD_LEVEL, 7305.0, 3093.0))
+            .map(|entry| entry.key_id)
+            .collect();
+        assert_eq!(of_cell, [(12 << GRID_KEY_Y_SHIFT) | 20]);
+        let of_area = entries.iter().filter(|entry| entry.is_of_area(30_155));
+        assert_eq!(of_area.count(), 1);
     }
 
     #[test]

@@ -148,6 +148,8 @@ pub enum Hold {
     For(Duration),
     /// Until the value turns `true` (also before the response).
     UntilStopped(tokio::sync::watch::Receiver<bool>),
+    /// This long after the response, or until the value turns `true`: what comes first.
+    AtMost(Duration, tokio::sync::watch::Receiver<bool>),
 }
 
 impl Hold {
@@ -156,6 +158,7 @@ impl Hold {
         match self {
             Self::For(hold) => held.is_some_and(|held| held >= *hold),
             Self::UntilStopped(stop) => *stop.borrow(),
+            Self::AtMost(hold, stop) => *stop.borrow() || held.is_some_and(|held| held >= *hold),
         }
     }
 }
@@ -502,6 +505,18 @@ mod tests {
         let hold = Hold::UntilStopped(stopped);
         assert!(!hold.is_over(Some(HOLD * 10)), "no time limit");
         assert!(!hold.is_over(None));
+        stop.send(true).expect("send");
+        assert!(hold.is_over(Some(Duration::ZERO)));
+        assert!(hold.is_over(None), "also before the registration");
+    }
+
+    #[test]
+    fn a_timed_client_stops_at_its_time_or_when_told() {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let hold = Hold::AtMost(HOLD, stopped);
+        assert!(!hold.is_over(None), "the registration timeout decides then");
+        assert!(!hold.is_over(Some(HOLD - Duration::from_millis(1))));
+        assert!(hold.is_over(Some(HOLD)));
         stop.send(true).expect("send");
         assert!(hold.is_over(Some(Duration::ZERO)));
         assert!(hold.is_over(None), "also before the registration");

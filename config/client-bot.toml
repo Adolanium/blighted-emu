@@ -82,6 +82,9 @@ course = ["stand", "walk_forward", "stand"]
 # Whether each bot also does the tour of the systems no quest needs (storage, trading post,
 # loadouts and the others), one stop at a time between its quests. It needs quest_guides.
 # tour = true
+# Whether each bot leaves the tutorial at once, as a player does with the button of the menu. It
+# needs quest_guides. Left out: false, the bot plays the tutorial.
+# skip_tutorial = true
 # Matches: the game modes each bot queues for after its course, in order. The bots must meet the
 # level of the mode, and the queue needs as many players as [instances] of
 # config/world-director.toml says. With a partner_course each bot joins with its group.
@@ -140,5 +143,8 @@ arrive_m = 2.0
 # The hit volumes of the creatures (`content-tool hit-volumes` writes them): a bot names by them
 # what its blunderbuss hits. Left out, it fires no pellets.
 # hit_volumes_file = "local-data/content/25810808/combat/hit-volumes.json"
+# The territories of the open world (`content-tool territory-plots` writes them): a bot reports each
+# one it goes into and out of, as the client does. Left out, it reports none.
+# territory_plots_file = "local-data/content/25810808/open-world/territory-plots.json"
 # The seed of the builds: bot n picks with this seed plus n. Another seed gives other builds.
 # build_seed = 0

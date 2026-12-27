@@ -2,8 +2,7 @@
 //! The spread shot of a blunderbuss, as the client fires it (2719): the client itself throws the
 //! pellets and names the bodies they hit; the server answers.
 //!
-//! Observed in 1,988 own shots of 19 retail captures (`Valoth Retail Fight` 1793044634077 ms is
-//! one):
+//! Observed in 3,966 own shots of 29 retail captures (`WEAPON-CODEX` 1789546476696 ms is one):
 //!
 //! - The frame of the call is the counter of the newest input, and its low byte the seed.
 //! - The shot starts at the muzzle and goes to the point in the middle of the view.

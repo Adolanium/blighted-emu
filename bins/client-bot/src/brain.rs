@@ -30,6 +30,8 @@ use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::{aim_at, yaw_toward};
 use crate::catacombs::Delve;
 use crate::chests::ChestRun;
+use crate::climb::Climb;
+use crate::deaths_door::{DeathsDoor, GIVE_UP_RECIPE, help_near};
 use crate::detour::Detour;
 use crate::dress::{Dress, bag_place};
 use crate::duet::Duet;
@@ -50,12 +52,12 @@ use crate::spectator::Spectator;
 use crate::spread::{SPREAD_SHOT_RECIPE, Shell, ShotPlan};
 use crate::travel::{Travel, Traveller};
 use crate::war::War;
-use crate::wardrobe::Wardrobe;
-use crate::ways::{Heading, Way, WayFinder};
+use crate::wardrobe::{Drink, Wardrobe};
+use crate::ways::{Goal, Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 312] = [
+pub const ACTIONS: [&str; 319] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -164,6 +166,7 @@ pub const ACTIONS: [&str; 312] = [
     "furniture_use",
     "gather_tool",
     "give_resources",
+    GIVE_UP_RECIPE,
     "governor_desk",
     "group_kick",
     "group_leave",
@@ -184,6 +187,7 @@ pub const ACTIONS: [&str; 312] = [
     "house_travel",
     "house_travel_reset",
     "house_view",
+    "invite_option",
     "item_lock",
     "leave_tutorial",
     "loadout_add",
@@ -206,6 +210,7 @@ pub const ACTIONS: [&str; 312] = [
     "skin_hide",
     "skin_off",
     "skin_on",
+    "skip_tutorial",
     "worn_dye",
     "loadout_remove",
     "loadout_remove_all",
@@ -282,7 +287,9 @@ pub const ACTIONS: [&str; 312] = [
     "storage_put_class",
     "storage_take",
     "storage_take_class",
+    "summoning_call",
     "summoning_circle",
+    "summoning_close",
     "swim_dash",
     "trade_equip",
     "trade_unequip",
@@ -297,6 +304,7 @@ pub const ACTIONS: [&str; 312] = [
     "repeater_leave",
     "repeater_use",
     "rune_ability",
+    "siege_build",
     "siege_pick_up",
     "siege_place",
     "siege_repair",
@@ -319,6 +327,7 @@ pub const ACTIONS: [&str; 312] = [
     "trade_cancel",
     "trade_coins",
     "trade_confirm",
+    "trade_ask_blocked",
     "trade_invite",
     "trade_items",
     "trade_lock",
@@ -424,7 +433,8 @@ pub const DISMOUNT: &str = "dismount";
 pub const CLIMB: &str = "climb_ledge";
 /// The recipe that jumps off the pad under the bot.
 pub const PAD_JUMP: &str = "pad_jump";
-/// The recipe that jumps over a gap in a run: the only leaps of a level made of tiles.
+/// The recipe that jumps on the run: over a gap, the only leaps of a level made of tiles, or over
+/// something low that holds the bot.
 pub const GAP_JUMP: &str = "gap_jump";
 /// Fast travel.
 pub const FAST_TRAVEL: &str = "fast_travel";
@@ -458,11 +468,21 @@ pub const DUNGEON_LEAVE: &str = "dungeon_leave";
 /// A bot that walks at goals for this long and comes no farther than [`CHASE_PROGRESS_M`] gives
 /// up on the goal it walks at, as a player gives up on a goal behind a wall or a ledge, ms.
 pub const CHASE_GIVE_UP_MS: u64 = 10_000;
-/// How far a bot that walks at goals must come to count as progress, m.
-pub const CHASE_PROGRESS_M: f32 = 1.0;
+/// A bot that walks straight at a goal for this long and comes no farther than
+/// [`CHASE_PROGRESS_M`] goes on by the way map, before it jumps at what is in its way, ms.
+pub const CHASE_WAY_MS: u64 = 2_000;
+/// How far a bot that walks at goals must come to count as progress, m (over the 4.7 m of rock
+/// along which a bot slid to and fro for 3 minutes while an enemy 16 m away shot at it).
+pub const CHASE_PROGRESS_M: f32 = 5.0;
 /// A goal the bot gave up on is a goal again within this distance, m: a mob that comes round the
 /// wall to the bot gets fought.
 pub const CHASE_AGAIN_M: f32 = 6.0;
+/// A foe more than this above or under the feet is out of the swing of a hand weapon once
+/// [`SWING_GIVE_UP_MS`] of blows took no health from it (our choice; live 2026-12-26 02:55 to 03:17
+/// UTC: a bot struck for 22 minutes under a thrower that stood 3.9 m above it).
+pub const SWING_HEIGHT_M: f32 = 2.5;
+/// How long a bot strikes at such a foe before it leaves it, ms.
+pub const SWING_GIVE_UP_MS: u64 = 10_000;
 /// A bot fights only the enemies within this height of its feet, m: a player fights what stands
 /// on its own floor, not a mob on the floor of a hall far under a ledge.
 pub const FIGHT_HEIGHT_M: f32 = 5.0;
@@ -690,8 +710,8 @@ impl Activity {
     }
 }
 
-/// Steers `body` from `here` toward `target` with forward held, and a side key while
-/// `sidestep` steps round an obstacle; an open-world walk also turns off its goal while its
+/// Steers `body` from `here` toward `target` with forward held, or with the keys of `sidestep`
+/// while it gets round an obstacle; an open-world walk also turns off its goal while its
 /// `detour` goes round a wall. `false` once `here` is within `arrive_m`.
 fn walk(
     sidestep: &mut Sidestep,
@@ -708,8 +728,8 @@ fn walk(
     if let Some(detour) = detour {
         steady.view[0] += detour.turn(here, now_ms);
     }
-    let controls = match sidestep.key(here, now_ms) {
-        Some(side) => steady.controls.with_keys(&[ClientKey::Forward, side]),
+    let controls = match sidestep.keys(here, now_ms) {
+        Some(keys) => ClientControls::new(body.device()).with_keys(keys),
         None => steady.controls,
     };
     body.steer(Steady { controls, ..steady });
@@ -867,6 +887,7 @@ pub struct Brain {
     then: Option<Then>,
     arrived: bool,
     revival: Revival,
+    deaths_door: DeathsDoor,
     fight: Fight,
     /// The hit volumes of the creatures: with none the bot fires no blunderbuss.
     hit_volumes: Option<Arc<HitVolumes>>,
@@ -915,36 +936,48 @@ pub const SIDESTEP_MS: u64 = 500;
 /// obstacle starts again, ms.
 pub const WALK_BREAK_MS: u64 = 250;
 
-/// A player's way round a door post, a rock or a ledge on its way: with forward held, it holds a side
-/// key for a moment when it stops coming on, the other side each time.
+/// How far a bot that slides along a wall must come before its next tries start with a side step
+/// again, m (over the 3.2 m of rock along which a bot slid to and fro in the open world).
+pub const FREE_AFTER_M: f32 = 4.0;
+/// The keys a player tries in turn when the body stops coming on: round it on one side, on the
+/// other, over it, and back from it.
+pub const WAYS_FREE: [&[ClientKey]; 4] = [
+    &[ClientKey::Forward, ClientKey::Left],
+    &[ClientKey::Forward, ClientKey::Right],
+    &[ClientKey::Forward, ClientKey::Jump],
+    &[ClientKey::Back],
+];
+
+/// A player's way round a door post, a rock or a ledge on its way: it holds the next keys of
+/// [`WAYS_FREE`] for a moment each time it stops coming on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sidestep {
     /// Where the bot stood when it last came on, and when, ms.
     anchor: Option<([f32; 2], u64)>,
-    /// The side key held, and until when, ms.
-    side: Option<(ClientKey, u64)>,
-    /// Whether the next step goes right.
-    right_next: bool,
+    /// The keys held, and until when, ms.
+    held: Option<(&'static [ClientKey], u64)>,
+    /// Where the first try of the row was made, and how many were made.
+    tries: Option<([f32; 2], usize)>,
     /// When the walk last took a step, ms.
     stepped_ms: Option<u64>,
 }
 
 impl Sidestep {
-    /// The side key to hold with forward at `here` at `now_ms`, if any.
-    pub fn key(&mut self, here: [f32; 2], now_ms: u64) -> Option<ClientKey> {
+    /// The keys to hold instead of forward at `here` at `now_ms`, if any.
+    pub fn keys(&mut self, here: [f32; 2], now_ms: u64) -> Option<&'static [ClientKey]> {
         if self
             .stepped_ms
             .is_some_and(|stepped_ms| now_ms.saturating_sub(stepped_ms) > WALK_BREAK_MS)
         {
             self.anchor = None;
-            self.side = None;
+            self.held = None;
         }
         self.stepped_ms = Some(now_ms);
-        if let Some((key, until_ms)) = self.side {
+        if let Some((keys, until_ms)) = self.held {
             if now_ms < until_ms {
-                return Some(key);
+                return Some(keys);
             }
-            self.side = None;
+            self.held = None;
             self.anchor = Some((here, now_ms));
         }
         match self.anchor {
@@ -952,14 +985,14 @@ impl Sidestep {
                 if now_ms.saturating_sub(since_ms) < STUCK_AFTER_MS {
                     return None;
                 }
-                let key = if self.right_next {
-                    ClientKey::Right
-                } else {
-                    ClientKey::Left
-                };
-                self.right_next = !self.right_next;
-                self.side = Some((key, now_ms + SIDESTEP_MS));
-                Some(key)
+                let (first, made) = self
+                    .tries
+                    .filter(|(first, _)| distance(*first, here) < FREE_AFTER_M)
+                    .unwrap_or((here, 0));
+                let keys = WAYS_FREE[made % WAYS_FREE.len()];
+                self.tries = Some((first, made + 1));
+                self.held = Some((keys, now_ms + SIDESTEP_MS));
+                Some(keys)
             }
             _ => {
                 self.anchor = Some((here, now_ms));
@@ -974,10 +1007,37 @@ impl Sidestep {
 struct Chase {
     /// Where the bot stood when it last came on, and when, ms.
     anchor: Option<([f32; 2], u64)>,
+    /// The goal that no straight walk leads to.
+    by_way: Option<u64>,
     given_up: BTreeSet<u64>,
+    /// The foe far above or under the feet that the bot strikes at, its health, and since when, ms.
+    swing: Option<(u64, Option<f32>, u64)>,
+    /// The foes its blows did not reach.
+    in_vain: BTreeSet<u64>,
 }
 
 impl Chase {
+    /// Whether the blows of the bot do not reach `entity`, `rise_m` above or under its feet.
+    fn is_out_of_swing(&self, entity: u64, rise_m: f32) -> bool {
+        rise_m > SWING_HEIGHT_M && self.in_vain.contains(&entity)
+    }
+
+    /// The bot strikes at `entity`, `rise_m` above or under its feet and with `health` left.
+    fn strikes_at(&mut self, entity: u64, rise_m: f32, health: Option<f32>, now_ms: u64) {
+        if rise_m <= SWING_HEIGHT_M {
+            self.swing = None;
+            return;
+        }
+        match self.swing {
+            Some((foe, before, since_ms)) if (foe, before) == (entity, health) => {
+                if now_ms.saturating_sub(since_ms) >= SWING_GIVE_UP_MS {
+                    self.in_vain.insert(entity);
+                }
+            }
+            _ => self.swing = Some((entity, health, now_ms)),
+        }
+    }
+
     /// Whether the bot passes over `entity`, `distance_m` away: it gave up on it and it is
     /// farther than [`CHASE_AGAIN_M`].
     fn skips(&self, entity: u64, distance_m: f32) -> bool {
@@ -990,7 +1050,11 @@ impl Chase {
     fn walk_at(&mut self, entity: u64, here: [f32; 2], now_ms: u64) {
         match self.anchor {
             Some((from, since_ms)) if distance(from, here) < CHASE_PROGRESS_M => {
-                if now_ms.saturating_sub(since_ms) >= CHASE_GIVE_UP_MS {
+                let held_ms = now_ms.saturating_sub(since_ms);
+                if held_ms >= CHASE_WAY_MS {
+                    self.by_way = Some(entity);
+                }
+                if held_ms >= CHASE_GIVE_UP_MS {
                     self.given_up.insert(entity);
                     self.anchor = Some((here, now_ms));
                 }
@@ -1002,6 +1066,7 @@ impl Chase {
     /// The bot stands at its goal.
     const fn arrived(&mut self) {
         self.anchor = None;
+        self.by_way = None;
     }
 }
 
@@ -1024,6 +1089,25 @@ pub struct Hunt {
     pub arrive_m: f32,
 }
 
+/// Where a hunt has its goals, east and north, m.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ground {
+    /// Within [`DEFEND_M`] of a bot that walks on: it leaves a mob far above it alone.
+    Way { here: [f32; 2] },
+    /// Within [`KILL_AREA_M`] of the place of a fight.
+    Fight { at: [f32; 2] },
+}
+
+impl Ground {
+    /// Whether `entity` of `world` at `goal` is a goal here.
+    fn has(self, world: &World, entity: u64, goal: [f32; 2]) -> bool {
+        match self {
+            Self::Way { here } => distance(here, goal) <= DEFEND_M && !world.outmatched_by(entity),
+            Self::Fight { at } => distance(at, goal) <= KILL_AREA_M,
+        }
+    }
+}
+
 /// The first built recipe of `action` for the input device `device`.
 pub fn built_recipe<'a>(
     recipes: &'a [Recipe],
@@ -1035,19 +1119,34 @@ pub fn built_recipe<'a>(
     })
 }
 
-/// When a dead bot asks to live again: [`RESPAWN_PAUSE_MS`] after the death it sees, then again
-/// every [`RESPAWN_PAUSE_MS`] while it stays dead.
+/// When a dead bot asks to live again: [`RESPAWN_PAUSE_MS`] after the last death it sees, then
+/// again every [`RESPAWN_PAUSE_MS`] while it stays dead.
 #[derive(Debug, Default)]
 struct Revival {
     dead_since_ms: Option<u64>,
+    /// How many deaths the server told by then ([`World::own_deaths`]).
+    deaths: u32,
     asked_ms: Option<u64>,
     respawns: u32,
 }
 
 impl Revival {
+    /// Whether `deaths` tells a death that [`Self::due`] did not read yet: a health of zero alone
+    /// comes before death's door too.
+    const fn is_new_death(&self, deaths: u32) -> bool {
+        deaths != self.deaths
+    }
+
     /// Reads the own life at `now_ms`; returns whether the bot asks to respawn now. A bot that
-    /// asked and lives again counts one respawn.
-    fn due(&mut self, dead: bool, now_ms: u64) -> bool {
+    /// asked and lives again counts one respawn. The wait starts again when the server tells a
+    /// death (`deaths` changes): the health was gone before it, at death's door (live 2026-12-26
+    /// 02:51:56 to 02:51:59 UTC: 3.2 s after the fall and 1.9 s after the death the ask came too
+    /// soon).
+    fn due(&mut self, dead: bool, deaths: u32, now_ms: u64) -> bool {
+        if std::mem::replace(&mut self.deaths, deaths) != deaths && dead {
+            self.dead_since_ms = Some(now_ms);
+            self.asked_ms = None;
+        }
         if !dead {
             if self.dead_since_ms.take().is_some() && self.asked_ms.take().is_some() {
                 self.respawns += 1;
@@ -1191,7 +1290,11 @@ impl Brain {
         self.chase = Chase::default();
         self.sidestep = Sidestep::default();
         self.detour = Detour::default();
-        self.revival = Revival::default();
+        self.revival = Revival {
+            respawns: self.revival.respawns,
+            ..Revival::default()
+        };
+        self.deaths_door = DeathsDoor::default();
     }
 
     /// Why each connection ended before the bot logged in again, in order.
@@ -1245,7 +1348,27 @@ impl Brain {
             spectator.dies();
         }
         // At death's door there is no respawn to ask for: the bot is raised, or it dies there.
-        let respawn_due = self.revival.due(dead && !body.world().own_downed(), now_ms);
+        let downed = dead && body.world().own_downed();
+        let died = dead && !downed;
+        let gives_up = self
+            .deaths_door
+            .due(downed, downed && help_near(body.world()), now_ms);
+        if died && self.revival.is_new_death(body.world().own_deaths()) {
+            if let (Some(way), Some(level), Some(place)) = (
+                self.way.as_mut(),
+                body.world().level_folder(),
+                body.world().own_place(),
+            ) {
+                way.died_at(level, [place.x, place.y]);
+            }
+            // A run and its boss have their own rules.
+            if self.run.is_none()
+                && let Some(quester) = self.quester.as_mut()
+            {
+                quester.died(now_ms);
+            }
+        }
+        let respawn_due = self.revival.due(died, body.world().own_deaths(), now_ms);
         if dead {
             stop(body);
         }
@@ -1258,6 +1381,12 @@ impl Brain {
             partner_character: partner.character.clone(),
         };
         if dead {
+            if gives_up {
+                let recipe = find(recipes, GIVE_UP_RECIPE)?;
+                body.play(recipe, sends, &known, None, &Choices::default())?;
+                self.played.push(recipe.name.clone());
+                self.deaths_door.pressed(now_ms);
+            }
             if respawn_due {
                 let recipe = built_recipe(recipes, RESPAWN, body.device())
                     .ok_or_else(|| no_recipe_for_device(RESPAWN))?;
@@ -1306,11 +1435,15 @@ impl Brain {
                 }
             }
         }
-        if self
+        let drink = self
             .wardrobe
             .as_mut()
-            .is_some_and(|wardrobe| wardrobe.drinks(body.world(), now_ms))
-        {
+            .map_or(Drink::No, |wardrobe| wardrobe.drink(body.world(), now_ms));
+        if drink == Drink::Hold {
+            stop(body);
+            return Ok(());
+        }
+        if drink == Drink::Now {
             let recipe = built_recipe(recipes, USE_CONSUMABLE, body.device())
                 .ok_or_else(|| no_recipe_for_device(USE_CONSUMABLE))?;
             body.play(recipe, sends, &known, None, &Choices::default())?;
@@ -1369,8 +1502,14 @@ impl Brain {
             .games
             .iter()
             .any(|game| matches!(game, Game::Duet(duet) if !duet.over()));
+        let tour_acts = self.chore.is_none()
+            && self
+                .quester
+                .as_ref()
+                .is_some_and(|quester| quester.tour_acts(now_ms));
         if !fights
             && !with_partner
+            && !tour_acts
             && !body.world().mounted()
             && self.chores(body, recipes, sends, now_ms)?
         {
@@ -1542,13 +1681,13 @@ struct Moment<'a> {
 
 impl Brain {
     /// One step of `hunt`: the bot takes a bag of its own kills nearer than the next goal, walks
-    /// toward the nearest goal or plays the hunt's recipe at it. `near`: only the goals within
-    /// this distance of this place (east and north, m). Returns `false` when no goal and no bag
+    /// toward the nearest goal or plays the hunt's recipe at it. `near`: only the goals of this
+    /// ground. Returns `false` when no goal and no bag
     /// is there: the body is not steered.
     fn hunt(
         &mut self,
         hunt: Hunt,
-        near: Option<([f32; 2], f32)>,
+        near: Option<Ground>,
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<bool, BodyError> {
@@ -1576,8 +1715,8 @@ impl Brain {
             .goals(body.world())
             .into_iter()
             .filter(|(_, goal)| hunt.goals.goes_after_at(goal[2], feet[2]))
-            .filter(|(_, goal)| {
-                near.is_none_or(|(at, within_m)| distance(at, [goal[0], goal[1]]) <= within_m)
+            .filter(|(entity, goal)| {
+                near.is_none_or(|ground| ground.has(body.world(), *entity, flat(*goal)))
             })
             .filter_map(|(entity, goal)| {
                 // A run fights from its path; any other hunt walks up to the goal.
@@ -1590,6 +1729,9 @@ impl Brain {
                 Some((entity, goal, stand))
             })
             .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, flat(*goal))))
+            .filter(|(entity, goal, _)| {
+                hands.ranged || !chase.is_out_of_swing(*entity, (goal[2] - feet[2]).abs())
+            })
             .min_by(|(_, a, _), (_, b, _)| {
                 distance(here, flat(*a)).total_cmp(&distance(here, flat(*b)))
             });
@@ -1625,7 +1767,13 @@ impl Brain {
         if distance(here, goal) > reach_m {
             // Out of reach: walk to the place to fight from, or wait there for the goal to
             // come; no progress gives up on it.
-            if !walk(
+            if self.chase.by_way == Some(entity) && hunt.goals != GoalSource::Dungeon {
+                let to = Goal {
+                    place: stand,
+                    height_m: Some(target[2]),
+                };
+                self.go_by(Travel::Go, to, body, moment)?;
+            } else if !walk(
                 &mut self.sidestep,
                 None,
                 here,
@@ -1647,6 +1795,14 @@ impl Brain {
                 });
             } else {
                 face(here, goal, body);
+                if hunt.goals.action() == LIGHT_ATTACK {
+                    let mut enemies = body.world().enemies();
+                    let health = enemies
+                        .find(|(foe, _)| *foe == entity)
+                        .and_then(|(_, seen)| seen.health);
+                    let rise_m = (target[2] - feet[2]).abs();
+                    self.chase.strikes_at(entity, rise_m, health, now_ms);
+                }
             }
             if hunt.goals.action() == LIGHT_ATTACK
                 && let Some(id) = body.world().raw_id_of(entity)
@@ -1784,19 +1940,19 @@ impl Brain {
     /// `false`, with the body standing, once the place is within `arrive_m`.
     fn go_to(
         &mut self,
-        to: [f32; 2],
+        to: Goal,
         arrive_m: f32,
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<bool, BodyError> {
         let (here, now_ms) = (moment.here, moment.now_ms);
-        if distance(here, to) <= arrive_m {
+        if distance(here, to.place) <= arrive_m && to.is_on_floor(moment.feet[2]) {
             stop(body);
             return Ok(false);
         }
         let travel = self.quester.as_ref().map_or(Travel::Go, |quester| {
             self.traveller
-                .step(quester.guide(), body.world(), here, to, now_ms)
+                .step(quester.guide(), body.world(), here, to.place, now_ms)
         });
         self.go_by(travel, to, body, moment)
     }
@@ -1806,7 +1962,7 @@ impl Brain {
     fn go_by(
         &mut self,
         travel: Travel,
-        to: [f32; 2],
+        to: Goal,
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<bool, BodyError> {
@@ -1850,7 +2006,7 @@ impl Brain {
                 way.lay(body.world().run_map());
                 way.heading(level, moment.feet, to, now_ms)
             }
-            _ => Heading::Toward(to),
+            _ => Heading::Toward(to.place),
         };
         match heading {
             Heading::Wait => stop(body),
@@ -1871,21 +2027,34 @@ impl Brain {
                     self.play(how.recipe, &choices, body, moment)?;
                 }
             }
-            Heading::Climb(to) | Heading::Leap(to) => {
-                if body.world().mounted() {
-                    stop(body);
-                    self.play(DISMOUNT, &Choices::default(), body, moment)?;
-                } else {
-                    face(here, to, body);
-                    let recipe = match heading {
-                        Heading::Leap(_) if body.world().run_map().is_empty() => PAD_JUMP,
-                        Heading::Leap(_) => GAP_JUMP,
-                        _ => CLIMB,
-                    };
-                    self.play(recipe, &Choices::default(), body, moment)?;
-                }
+            Heading::Climb(_) | Heading::Leap(_) if body.world().mounted() => {
+                stop(body);
+                self.play(DISMOUNT, &Choices::default(), body, moment)?;
             }
-            Heading::Toward(place) => {
+            Heading::Climb(top) => {
+                let climb = Climb::onto(moment.feet, top);
+                if climb.jumps() {
+                    face(here, flat(top), body);
+                    self.play(CLIMB, &Choices::default(), body, moment)?;
+                } else if let Some(steady) = steer(here, flat(top), 0.0, body) {
+                    body.steer(steady);
+                }
+                body.climb_to(top, climb.jumps());
+            }
+            Heading::Leap(landing) => {
+                face(here, landing, body);
+                let recipe = if body.world().run_map().is_empty() {
+                    PAD_JUMP
+                } else {
+                    GAP_JUMP
+                };
+                self.play(recipe, &Choices::default(), body, moment)?;
+            }
+            Heading::Hop(place) if !body.world().mounted() && !body.world().swims() => {
+                face(here, place, body);
+                self.play(GAP_JUMP, &Choices::default(), body, moment)?;
+            }
+            Heading::Toward(place) | Heading::Hop(place) => {
                 walk(
                     &mut self.sidestep,
                     Some(&mut self.detour),
@@ -1895,6 +2064,9 @@ impl Brain {
                     now_ms,
                     body,
                 );
+                if self.detour.hops() && !body.world().mounted() && !body.world().swims() {
+                    self.play(GAP_JUMP, &Choices::default(), body, moment)?;
+                }
             }
         }
         Ok(true)
@@ -1915,7 +2087,13 @@ impl Brain {
         quester.open_gate(body.world(), moment.here, moment.now_ms, mode, &ahead)
     }
 
-    /// Carries out what the quests ask (`next`), after the gate that bars the way to it; a
+    /// The step that opens the wall the bot's way stopped at; `None` when it stopped at none.
+    fn open_wall(&mut self, body: &Body, moment: &Moment<'_>) -> Option<QuestNext> {
+        let (quester, way) = (self.quester.as_mut()?, self.way.as_mut()?);
+        quester.open_wall(body.world(), moment.here, moment.now_ms, way)
+    }
+
+    /// Carries out what the quests ask (`next`), after the gate or the wall that bars the way to it; a
     /// quest's fight is a step of `hunt` near the task's place.
     fn quest_move(
         &mut self,
@@ -1930,6 +2108,7 @@ impl Brain {
         );
         let open = if moves {
             self.open_gate(body, moment)
+                .or_else(|| self.open_wall(body, moment))
         } else {
             None
         };
@@ -1957,7 +2136,7 @@ impl Brain {
             QuestNext::Walk { to, arrive_m } => {
                 // A rider rides on past an enemy.
                 if !body.world().mounted()
-                    && self.hunt(hunt, Some((here, DEFEND_M)), body, moment)?
+                    && self.hunt(hunt, Some(Ground::Way { here }), body, moment)?
                 {
                     return Ok(());
                 }
@@ -1965,13 +2144,13 @@ impl Brain {
             }
             QuestNext::Race { to, mounted } => {
                 let travel = self.traveller.ride(body.world(), mounted, moment.now_ms);
-                self.go_by(travel, to, body, moment)?;
+                self.go_by(travel, to.into(), body, moment)?;
             }
             QuestNext::Fight { at } => {
                 if body.world().mounted() && distance(here, at) > KILL_AREA_M
-                    || !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
+                    || !self.hunt(hunt, Some(Ground::Fight { at }), body, moment)?
                 {
-                    self.go_to(at, hunt.arrive_m, body, moment)?;
+                    self.go_to(at.into(), hunt.arrive_m, body, moment)?;
                 }
             }
             QuestNext::Play {
@@ -1990,7 +2169,7 @@ impl Brain {
                 self.played.push(recipe.name.clone());
             }
             QuestNext::Strike { at } => {
-                if !self.go_to(at, hunt.arrive_m, body, moment)? {
+                if !self.go_to(at.into(), hunt.arrive_m, body, moment)? {
                     face(here, at, body);
                     let hands = self.hands(body.world());
                     self.press(Press::Action(LIGHT_ATTACK), hands, body, moment)?;
@@ -2027,7 +2206,7 @@ impl Brain {
                 index,
             } => {
                 stop(body);
-                let Some((bag_slot, instance)) = bag_place(body.world().bag(), index) else {
+                let Some((bag_slot, item)) = bag_place(body.world().bag(), index) else {
                     return Ok(());
                 };
                 let (recipe, type_index, fill) = if act == ItemAct::Use {
@@ -2042,7 +2221,7 @@ impl Brain {
                         INITIATE_SALVAGE_TYPE_INDEX,
                         Fill::Salvage {
                             bag_slot,
-                            instance,
+                            instance: item.instance,
                             quantity: 1,
                         },
                     )
@@ -2105,9 +2284,10 @@ pub fn distance(from: [f32; 2], to: [f32; 2]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::{InputDevice, InputHead};
+    use nw_messages::{InputDevice, InputHead, RAW_ID_LEN};
 
     use super::*;
+    use crate::world::OUTMATCH_LEVELS;
 
     #[test]
     fn a_bot_fights_only_the_enemies_on_its_own_floor() {
@@ -2116,6 +2296,39 @@ mod tests {
         assert!(GoalSource::Dungeon.goes_after_at(FEET_Z + FIGHT_HEIGHT_M, FEET_Z));
         assert!(!GoalSource::Dungeon.goes_after_at(HALL_UNDER_Z, FEET_Z));
         assert!(GoalSource::QuestPlaces.goes_after_at(HALL_UNDER_Z, FEET_Z));
+    }
+
+    #[test]
+    fn a_walking_bot_leaves_a_mob_far_above_it_alone() {
+        const AT: [f32; 3] = [1.0, 0.0, 0.0];
+        let has = |ground: Ground, level: u32| {
+            let world = World::with_creature([1; RAW_ID_LEN], [2; RAW_ID_LEN], AT).of_level(level);
+            let (entity, _) = world.enemies().next().expect("the creature");
+            ground.has(&world, entity, flat(AT))
+        };
+        let way = Ground::Way { here: [0.0, 0.0] };
+        let most = World::default().level() + OUTMATCH_LEVELS;
+        assert!(has(way, most));
+        assert!(!has(way, most + 1));
+        assert!(has(Ground::Fight { at: [0.0, 0.0] }, most + 1));
+    }
+
+    #[test]
+    fn a_bot_leaves_a_foe_that_its_blows_do_not_reach() {
+        const THROWER: u64 = 7;
+        const RISE_M: f32 = 3.9;
+        let blows = |rise_m: f32, healths: [f32; 2]| {
+            let mut chase = Chase::default();
+            for (health, now_ms) in healths.into_iter().zip([0, SWING_GIVE_UP_MS]) {
+                chase.strikes_at(THROWER, rise_m, Some(health), now_ms);
+            }
+            chase
+        };
+        let in_vain = blows(RISE_M, [9.0, 9.0]);
+        assert!(in_vain.is_out_of_swing(THROWER, RISE_M));
+        assert!(!in_vain.is_out_of_swing(THROWER, 0.0), "it came down");
+        assert!(!blows(RISE_M, [9.0, 8.0]).is_out_of_swing(THROWER, RISE_M));
+        assert!(!blows(1.0, [9.0, 9.0]).is_out_of_swing(THROWER, RISE_M));
     }
 
     #[test]
@@ -2132,6 +2345,10 @@ mod tests {
         assert!(!chase.skips(MOB, FAR_M), "coming on starts the wait again");
         chase.walk_at(MOB, ON, CHASE_GIVE_UP_MS * 2);
         assert!(
+            chase.by_way == Some(MOB),
+            "a goal behind a wall is walked round to"
+        );
+        assert!(
             chase.skips(MOB, FAR_M) && !chase.skips(OTHER, FAR_M),
             "no way on for the whole wait, though the goal changed"
         );
@@ -2142,40 +2359,79 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_that_stops_coming_on_steps_aside_one_side_then_the_other() {
+    fn a_bot_that_slides_to_and_fro_at_a_rock_goes_round_it() {
+        const MOB: u64 = 7;
+        const SLIDE_MS: usize = 1_000;
+        const ENDS: [[f32; 2]; 2] = [[7718.3, 3757.0], [7721.4, 3760.5]];
+        let mut chase = Chase::default();
+        for (at, now_ms) in ENDS
+            .iter()
+            .cycle()
+            .zip((0..=CHASE_WAY_MS).step_by(SLIDE_MS))
+        {
+            assert_eq!(chase.by_way, None);
+            chase.walk_at(MOB, *at, now_ms);
+        }
+        assert_eq!(chase.by_way, Some(MOB));
+    }
+
+    #[test]
+    fn a_bot_that_stops_coming_on_tries_each_side_a_jump_and_a_step_back() {
         const FRAME_MS: u64 = 33;
         const ON: [f32; 2] = [5.0, 6.0];
+        const FREE: [f32; 2] = [ON[0] + FREE_AFTER_M, ON[1]];
         let mut sidestep = Sidestep::default();
-        // The keys of a walk that stands at `ON` every frame from `from_ms` to `to_ms`.
-        let mut stand = |from_ms: u64, to_ms: u64| {
+        // The keys of a walk that stands at `place` every frame from `from_ms` to `to_ms`.
+        let mut stand = |place: [f32; 2], from_ms: u64, to_ms: u64| {
             (from_ms..=to_ms)
                 .step_by(usize::try_from(FRAME_MS).expect("small"))
-                .map(|now_ms| sidestep.key(ON, now_ms))
+                .map(|now_ms| sidestep.keys(place, now_ms))
                 .collect::<Vec<_>>()
         };
-        let first_watch = stand(0, STUCK_AFTER_MS - FRAME_MS);
-        assert!(
-            first_watch.iter().all(Option::is_none),
-            "it may still come on"
-        );
-        let step = stand(STUCK_AFTER_MS, STUCK_AFTER_MS + SIDESTEP_MS - FRAME_MS);
-        assert!(
-            step.iter().all(|key| *key == Some(ClientKey::Left)),
-            "held for the step: {step:?}"
-        );
-        let after_ms = STUCK_AFTER_MS + SIDESTEP_MS + FRAME_MS;
-        let second_watch = stand(after_ms, after_ms + STUCK_AFTER_MS + FRAME_MS);
+        let mut from_ms = 0;
+        for keys in WAYS_FREE.into_iter().chain([WAYS_FREE[0], WAYS_FREE[1]]) {
+            let watch = stand(ON, from_ms, from_ms + STUCK_AFTER_MS - FRAME_MS);
+            assert!(watch.iter().all(Option::is_none), "it may still come on");
+            from_ms += STUCK_AFTER_MS;
+            let step = stand(ON, from_ms, from_ms + SIDESTEP_MS - FRAME_MS);
+            assert!(
+                step.iter().all(|held| *held == Some(keys)),
+                "held for the step: {step:?}"
+            );
+            from_ms += SIDESTEP_MS;
+        }
+        stand(FREE, from_ms, from_ms + STUCK_AFTER_MS - FRAME_MS);
+        from_ms += STUCK_AFTER_MS;
         assert_eq!(
-            second_watch.last(),
-            Some(&Some(ClientKey::Right)),
-            "still stuck: the other side"
+            stand(FREE, from_ms, from_ms),
+            [Some(WAYS_FREE[0])],
+            "it came on, so the row starts again"
         );
-        let after_fight_ms = after_ms + STUCK_AFTER_MS * 10;
+        let after_fight_ms = from_ms + STUCK_AFTER_MS * 10;
         assert_eq!(
-            stand(after_fight_ms, after_fight_ms).first(),
-            Some(&None),
+            stand(FREE, after_fight_ms, after_fight_ms),
+            [None],
             "a break in the walk starts the watch again"
         );
+    }
+
+    #[test]
+    fn a_bot_that_slides_to_and_fro_along_a_rock_gets_to_the_jump() {
+        /// Where a live bot stopped at one rock, in turn.
+        const STOPS: [[f32; 2]; 3] = [[7142.11, 3262.90], [7141.13, 3262.13], [7143.82, 3263.92]];
+        const FRAME_MS: u64 = 100;
+        let mut sidestep = Sidestep::default();
+        let mut held = Vec::new();
+        for (stop, at) in (0u64..).zip(STOPS) {
+            let from_ms = stop * (STUCK_AFTER_MS + SIDESTEP_MS);
+            for now_ms in
+                (from_ms..from_ms + STUCK_AFTER_MS + SIDESTEP_MS).step_by(FRAME_MS as usize)
+            {
+                held.extend(sidestep.keys(at, now_ms));
+            }
+        }
+        held.dedup();
+        assert_eq!(held, WAYS_FREE[..STOPS.len()]);
     }
 
     #[test]
@@ -2241,34 +2497,49 @@ mod tests {
     fn a_dead_bot_asks_after_the_pause_and_again_while_it_stays_dead() {
         const DIED_MS: u64 = 10_000;
         let mut revival = Revival::default();
-        assert!(!revival.due(false, 0), "a living bot never asks");
-        assert!(!revival.due(true, DIED_MS), "not at the death");
-        assert!(!revival.due(true, DIED_MS + RESPAWN_PAUSE_MS - 1));
-        assert!(revival.due(true, DIED_MS + RESPAWN_PAUSE_MS));
+        assert!(!revival.due(false, 0, 0), "a living bot never asks");
+        assert!(!revival.due(true, 1, DIED_MS), "not at the death");
+        assert!(!revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS - 1));
+        assert!(revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS));
         revival.asked(DIED_MS + RESPAWN_PAUSE_MS);
         assert!(
-            !revival.due(true, DIED_MS + RESPAWN_PAUSE_MS + 1),
+            !revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS + 1),
             "one ask per pause"
         );
         assert!(
-            revival.due(true, DIED_MS + 2 * RESPAWN_PAUSE_MS),
+            revival.due(true, 1, DIED_MS + 2 * RESPAWN_PAUSE_MS),
             "still dead: ask again"
         );
         assert_eq!(revival.respawns, 0);
-        assert!(!revival.due(false, DIED_MS + 2 * RESPAWN_PAUSE_MS + 1));
+        assert!(!revival.due(false, 1, DIED_MS + 2 * RESPAWN_PAUSE_MS + 1));
         assert_eq!(revival.respawns, 1, "asked and lives again");
         assert!(
-            !revival.due(true, DIED_MS * 3),
+            !revival.due(true, 2, DIED_MS * 3),
             "a second death waits again"
         );
-        assert!(revival.due(true, DIED_MS * 3 + RESPAWN_PAUSE_MS));
+        assert!(revival.due(true, 2, DIED_MS * 3 + RESPAWN_PAUSE_MS));
+    }
+
+    #[test]
+    fn the_wait_of_a_dead_bot_starts_at_the_death_and_not_at_deaths_door() {
+        const FELL_MS: u64 = 10_000;
+        const DOOR_MS: u64 = 1_300;
+        const DIED_MS: u64 = FELL_MS + DOOR_MS;
+        let mut revival = Revival::default();
+        assert!(!revival.is_new_death(0));
+        assert!(!revival.due(true, 0, FELL_MS), "its health is gone");
+        assert!(revival.is_new_death(1));
+        assert!(!revival.due(true, 1, DIED_MS), "the dead block came");
+        assert!(!revival.is_new_death(1), "one death counts once");
+        assert!(!revival.due(true, 1, FELL_MS + RESPAWN_PAUSE_MS));
+        assert!(revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS));
     }
 
     #[test]
     fn a_bot_that_lives_again_without_asking_counts_no_respawn() {
         let mut revival = Revival::default();
-        assert!(!revival.due(true, 0));
-        assert!(!revival.due(false, 1));
+        assert!(!revival.due(true, 1, 0));
+        assert!(!revival.due(false, 1, 1));
         assert_eq!(revival.respawns, 0);
     }
 }

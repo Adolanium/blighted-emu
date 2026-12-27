@@ -4,34 +4,53 @@ status = "built"
 pad = false
 
 [proof]
-ledger = "own/retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator/ledger.bin"
-connection = "1214014336:0"
-from_ms = 1794846463187
-to_ms = 1794846463487
+ledger = "ow captures extracted/dungeon_great_cleave-springs-d4b226ebf1b36acb/dungeon_great_cleave-springs/dtls/ledger.bin"
+connection = "1872711388032:0"
+from_ms = 1781889983029
+to_ms = 1781889983329
 functions = [
     "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
     "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole ping (checked by the gate)",
 ]
-note = "a ping for the group"
+note = "a ping for the group; recorded inputs: 7 unnamed, 107 unnamed, 171 unnamed, 439 unnamed, 585 unnamed"
 
 [[steps]]
 kind = "frames"
-frames = 5
+frames = 2
 keys = []
 activity = "idle"
 interaction = false
 stretch = false
 
 [[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
 kind = "send"
 type_index = 2407
-record = 258136
+record = 143998
 after_frame = 4
 
 [[steps]]
 kind = "frames"
-frames = 5
+frames = 4
 keys = []
 activity = "idle"
 interaction = false
+recorded = [7, 107, 171, 439, 585]
 stretch = false

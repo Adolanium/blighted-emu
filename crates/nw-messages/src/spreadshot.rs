@@ -32,8 +32,8 @@ pub struct SpreadHit {
     /// The target's facet entity: the first 8 bytes of its raw id, little-endian.
     pub facet_entity: u64,
     /// The facet target of the hit volume: the facet entity XOR the child that holds the volume,
-    /// plus the id of its component in the target's slice (Observed: 1,644 of 1,735 retail
-    /// targets and volumes of 19 captures).
+    /// plus the id of its component in the target's slice (Observed: 1,629 of 1,720 retail
+    /// targets and volumes of 18 captures).
     pub extra: u64,
 }
 

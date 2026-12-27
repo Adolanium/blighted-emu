@@ -378,6 +378,8 @@ content_files! {
     PLAYER_ABILITIES: BuildFile = "player-abilities", Combat, "player-abilities.json", Scope::Build, Install;
     /// The hit volumes of the creatures (the light client bot).
     HIT_VOLUMES: BuildFile = "hit-volumes", Combat, "hit-volumes.json", Scope::Build, Install;
+    /// The level objects a client names as it goes into and out of a territory (the light client bot).
+    TERRITORY_PLOTS: BuildFile = "territory-plots", OpenWorld, "territory-plots.json", Scope::Build, Install;
     /// What a character can wear and spend its weapon points on (the light client bot).
     PLAYER_BUILDS: BuildFile = "player-builds", Combat, "player-builds.json", Scope::Build, Derived;
     /// The recipes of the client's player Slayer sequences, read out of the game program.
@@ -519,6 +521,8 @@ pub enum Step {
     PlayerAbilities,
     /// `hit-volumes`.
     HitVolumes,
+    /// `territory-plots`.
+    TerritoryPlots,
     /// `player-builds`.
     PlayerBuilds,
     /// `quest-guide`.
@@ -670,7 +674,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 53] = [
+pub const STEPS: [StepSpec; 54] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -1004,6 +1008,24 @@ pub const STEPS: [StepSpec; 53] = [
             StepFile::Build(BUNDLE),
         ],
     ),
+    install_step(
+        Step::TerritoryPlots,
+        "territory-plots",
+        StepLevels::None,
+        &[StepFile::Build(TERRITORY_PLOTS)],
+        &[
+            StepFile::Level(WORLD),
+            StepFile::Level(TERRITORY_AREAS),
+            StepFile::Build(BUNDLE),
+        ],
+    ),
+    install_step(
+        Step::FtueEntities,
+        "ftue-entities",
+        StepLevels::None,
+        &[StepFile::Build(FTUE_ENTITIES)],
+        &[StepFile::Build(BUNDLE)],
+    ),
     StepSpec {
         step: Step::QuestGuide,
         command: "quest-guide",
@@ -1016,6 +1038,7 @@ pub const STEPS: [StepSpec; 53] = [
             StepFile::Build(DUNGEON_GATES),
             StepFile::Build(DUNGEON_SCRIPTS),
             StepFile::Build(QUICK_COURSES),
+            StepFile::Build(FTUE_ENTITIES),
             StepFile::Level(WORLD),
             StepFile::Level(QUEST_VOLUMES),
         ],
@@ -1074,13 +1097,6 @@ pub const STEPS: [StepSpec; 53] = [
         StepLevels::None,
         &[StepFile::Build(DUNGEON_ENTRANCES)],
         &[],
-    ),
-    install_step(
-        Step::FtueEntities,
-        "ftue-entities",
-        StepLevels::None,
-        &[StepFile::Build(FTUE_ENTITIES)],
-        &[StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::EffectAreas,

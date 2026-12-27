@@ -20,6 +20,7 @@ use nw_formats::player_builds::{
 use nw_messages::ItemRecord;
 use nw_messages::paperdoll::slot;
 
+use crate::body_state;
 use crate::build::{Tree, attribute_shares};
 use crate::dress::{EMPTY_ABILITY, Task};
 use crate::fight::{Gun, Hands, Skill};
@@ -38,6 +39,10 @@ pub const HEAL_BELOW: f32 = 0.45;
 const MS_PER_S: u64 = 1_000;
 /// The shortest wait between two drinks, ms: a press the server did not take is tried again.
 pub const DRINK_AGAIN_MS: u64 = 5_000;
+/// How long a bot that wants to drink holds its blows until its hands are free
+/// ([`body_state::is_free`]), ms (our choice); then it fights
+/// on and tries again after [`DRINK_AGAIN_MS`].
+const HANDS_FREE_WAIT_MS: u64 = 1_500;
 /// The paperdoll slots of the amulet, the earring and the ring, and of the tools: the client
 /// enum `PaperdollSlotTypes` (`FUN_145cac380`, build 25810808).
 const AMULET_SLOT: u32 = 5;
@@ -57,6 +62,10 @@ pub(crate) const AZOTH_STAFF_SLOT: u32 = 38;
 /// (`RewardMilestoneData` `RingSlot` and `EarringSlot`).
 const RING_LEVEL: u32 = 20;
 const EARRING_LEVEL: u32 = 40;
+/// The mastery pools of the weapons that fly only with an ability: the table counts them as ranged,
+/// but their attacks strike at hand (live 2026-12-25 19:28:39 UTC: a bot swung its hatchet for 2
+/// minutes at an enemy 12 m away).
+const THROWN_POOLS: [&str; 2] = ["HatchetAbilityTable", "SpearAbilityTable"];
 /// The mastery pool of the blunderbuss, its azoth shrapnel blast and the two upgrades that change
 /// the shot (`rangedattackdatabase.radb` 224, 225 and 226).
 const BLUNDERBUSS_POOL: &str = "BlunderbussAbilityTable";
@@ -119,8 +128,21 @@ pub struct Wardrobe {
     looked_ms: Option<u64>,
     /// When the bot drank its last potion, ms.
     drank_ms: Option<u64>,
+    /// Since when the bot holds its blows to drink, ms.
+    holds_ms: Option<u64>,
     /// The tasks the server did not take, by name, and until when each is left alone, ms.
     refused: BTreeMap<String, u64>,
+}
+
+/// What a bot does about its health now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drink {
+    /// Nothing: it is well, no potion is ready, or its hands did not come free.
+    No,
+    /// It stands still until its hands are free.
+    Hold,
+    /// It presses the key of the potion.
+    Now,
 }
 
 impl Wardrobe {
@@ -132,6 +154,7 @@ impl Wardrobe {
             rng: Rng::new(seed),
             looked_ms: None,
             drank_ms: None,
+            holds_ms: None,
             refused: BTreeMap::new(),
         }
     }
@@ -156,18 +179,24 @@ impl Wardrobe {
             }),
             hurt: is_hurt(world),
             rune: world.worn(HEART_RUNE_SLOT).is_some() && world.rune_charge() >= FULL_CHARGE,
-            ranged: mastery.is_some_and(|pool| {
-                self.table
-                    .weapons
-                    .iter()
-                    .any(|mastery| mastery.ranged && mastery.pool.eq_ignore_ascii_case(pool))
-            }),
+            ranged: mastery.is_some_and(|pool| self.shoots(pool)),
             second_weapon: WEAPON_SLOTS.iter().all(|slot| world.worn(*slot).is_some()),
             gun: mastery
                 .filter(|pool| pool.eq_ignore_ascii_case(BLUNDERBUSS_POOL))
                 .filter(|_| world.loaded_shots() > 0)
                 .map(|pool| self.gun(world, lowercase_crc32(pool))),
         }
+    }
+
+    /// Whether the attacks of the weapons of the mastery pool `pool` fly.
+    fn shoots(&self, pool: &str) -> bool {
+        let is_pool = |other: &str| other.eq_ignore_ascii_case(pool);
+        !THROWN_POOLS.into_iter().any(is_pool)
+            && self
+                .table
+                .weapons
+                .iter()
+                .any(|mastery| mastery.ranged && is_pool(&mastery.pool))
     }
 
     /// The loaded blunderbuss of the mastery pool `pool`.
@@ -203,26 +232,41 @@ impl Wardrobe {
             })
     }
 
-    /// Whether the bot drinks the potion of its quick slot at `now_ms`: its health is below
-    /// [`HEAL_BELOW`], a healing potion is in the slot and the last one's wait is over. Counts one
-    /// drink.
-    pub fn drinks(&mut self, world: &World, now_ms: u64) -> bool {
-        let hurt = is_hurt(world);
-        let cooldown_ms = world
+    /// What the bot does about its health at `now_ms`: it drinks the potion of its quick slot when
+    /// its health is below [`HEAL_BELOW`] and the last one's wait is over, once its hands are free.
+    /// Counts one drink.
+    pub fn drink(&mut self, world: &World, now_ms: u64) -> Drink {
+        let ready = is_hurt(world) && !self.waits_for_potion(world, now_ms);
+        if !ready {
+            self.holds_ms = None;
+            return Drink::No;
+        }
+        if world.own_state().is_some_and(body_state::is_free) {
+            self.holds_ms = None;
+            self.drank_ms = Some(now_ms);
+            return Drink::Now;
+        }
+        let since_ms = *self.holds_ms.get_or_insert(now_ms);
+        let held_ms = now_ms.saturating_sub(since_ms);
+        if held_ms >= HANDS_FREE_WAIT_MS + DRINK_AGAIN_MS {
+            self.holds_ms = Some(now_ms);
+        } else if held_ms >= HANDS_FREE_WAIT_MS {
+            return Drink::No;
+        }
+        Drink::Hold
+    }
+
+    /// Whether no potion is in the quick slot, or the last one's wait is not over at `now_ms`.
+    fn waits_for_potion(&self, world: &World, now_ms: u64) -> bool {
+        let Some(potion) = world
             .worn(POTION_SLOT)
             .and_then(|potion| self.table.healing.get(&potion.item_index))
-            .map(|potion| potion.cooldown_ms.max(DRINK_AGAIN_MS));
-        let Some(cooldown_ms) = cooldown_ms.filter(|_| hurt) else {
-            return false;
+        else {
+            return true;
         };
-        if self
-            .drank_ms
-            .is_some_and(|drank| now_ms.saturating_sub(drank) < cooldown_ms)
-        {
-            return false;
-        }
-        self.drank_ms = Some(now_ms);
-        true
+        let wait_ms = potion.cooldown_ms.max(DRINK_AGAIN_MS);
+        self.drank_ms
+            .is_some_and(|drank| now_ms.saturating_sub(drank) < wait_ms)
     }
 
     /// The next thing to do at `now_ms`, once every [`LOOK_EVERY_MS`]. `artifacts` gives the
@@ -520,6 +564,46 @@ mod tests {
         }
     }
 
+    /// A hurt bot with a potion in its quick slot, in the body state `state`.
+    fn hurt(state: u64) -> World {
+        World::with_items([(POTION_SLOT, record(POTION, 0))], Vec::new())
+            .in_health(HEAL_BELOW / 2.0)
+            .in_body_state(state)
+    }
+
+    #[test]
+    fn a_hurt_bot_drinks_once_its_hands_are_free() {
+        const SWING: u64 = 10;
+        let mut wardrobe = Wardrobe::new(table(), 1);
+        assert_eq!(wardrobe.drink(&hurt(SWING), 0), Drink::Hold);
+        assert_eq!(wardrobe.drink(&hurt(body_state::IDLE), 100), Drink::Now);
+        assert_eq!(
+            wardrobe.drink(&hurt(body_state::IDLE), 100 + DRINK_AGAIN_MS - 1),
+            Drink::No,
+            "one drink per wait"
+        );
+        assert_eq!(
+            wardrobe.drink(&hurt(body_state::RUN), 100 + DRINK_AGAIN_MS),
+            Drink::Now
+        );
+        let well = hurt(body_state::IDLE).in_health(1.0);
+        assert_eq!(wardrobe.drink(&well, 3 * DRINK_AGAIN_MS), Drink::No);
+    }
+
+    #[test]
+    fn a_bot_whose_hands_stay_busy_fights_on_between_its_tries() {
+        const SWING: u64 = 10;
+        let mut wardrobe = Wardrobe::new(table(), 1);
+        let world = hurt(SWING);
+        assert_eq!(wardrobe.drink(&world, 0), Drink::Hold);
+        assert_eq!(wardrobe.drink(&world, HANDS_FREE_WAIT_MS - 1), Drink::Hold);
+        assert_eq!(wardrobe.drink(&world, HANDS_FREE_WAIT_MS), Drink::No);
+        assert_eq!(
+            wardrobe.drink(&world, HANDS_FREE_WAIT_MS + DRINK_AGAIN_MS),
+            Drink::Hold
+        );
+    }
+
     fn slots(tasks: &[Task]) -> Vec<(u32, u32)> {
         tasks
             .iter()
@@ -528,6 +612,29 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_bow_shoots_and_a_hatchet_strikes_at_hand() {
+        let table = PlayerBuilds {
+            weapons: ["BowAbilityTable", "HatchetAbilityTable"]
+                .map(|pool| WeaponMastery {
+                    pool: pool.to_owned(),
+                    max_rank: 1,
+                    point_cap: 1,
+                    items: Vec::new(),
+                    takes_shield: false,
+                    ranged: true,
+                    attribute: Attribute::Dexterity,
+                    nodes: Vec::new(),
+                })
+                .into(),
+            ..PlayerBuilds::default()
+        };
+        let wardrobe = Wardrobe::new(Arc::new(table), 1);
+        assert!(wardrobe.shoots("bowabilitytable"));
+        assert!(!wardrobe.shoots("HatchetAbilityTable"));
+        assert!(!wardrobe.shoots("SwordAbilityTable"));
     }
 
     #[test]

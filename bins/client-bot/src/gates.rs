@@ -11,14 +11,21 @@
 //! the levers and plates near it, the nearest first. A lever behind another closed gate comes
 //! after that gate. What the bot tries stays out for a while; a gate that nothing opened is
 //! reported.
+//!
+//! In the gorgon raid some gates open after a talk with Perseus, so the bot talks to him where he
+//! stands near its way ([`PERSEUS`]), once in a run and with no wait where he is not in view.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{GateOpener, GateWork, GuideGate, GuideGates};
+use nw_messages::client_input::TALK_KIND;
+use nw_messages::conversation_client::{FINISHED_TOPICS_TYPE_INDEX, REQUEST_TOPIC_TYPE_INDEX};
 
 use crate::brain::distance;
-use crate::errand::{Errands, OBJECT_MATCH_M, Scene};
-use crate::quest::{QuestNext, flat};
+use crate::errand::{Errands, OBJECT_MATCH_M, ObjectUse, Scene};
+use crate::quest::{QuestNext, TOPIC_RECIPE, flat};
+use crate::sends::Fill;
 
 /// A closed gate this near the bot is one it stands at, m.
 pub const GATE_AHEAD_M: f32 = 8.0;
@@ -37,6 +44,23 @@ const FIGHT_WAIT_MS: u64 = 180_000;
 /// How long what did not open a gate stays out, ms.
 const TRY_AGAIN_MS: u64 = 300_000;
 
+/// Perseus in the gorgon raid: the level id of his card in each chapter and the topic he talks
+/// about there (`C10A_Perseus` topics). The level script opens `GateCh01Entry` and
+/// `GateCh02MazeEntry` when his talk ends (`StateCh01Entry`, `FUN_140f96f00`; `StateCh02Perseus`,
+/// `FUN_140f97590`); no gate is known for the third talk. Retail talks, topic pick:
+/// `gorgon_arva_1` 1782930320572 and 1782932233307 ms, `gorgon_arva_2` 1782934427603 ms.
+const PERSEUS: [(u64, &str); 3] = [
+    (0x119e_109c_93bf_2e1a, "C10A_Perseus_1_a"),
+    (0xb6f2_309d_a088_1ff8, "C10A_Perseus_2_a"),
+    (0x5fd6_f03c_4a14_9dc8, "C10A_Perseus_3_a"),
+];
+const PERSEUS_NAME: &str = "@Raid_CutlassKeys00_Perseus";
+/// The bot goes to him from this near, m: the retail players talked 6 to 10 m from a gate, and the
+/// bot stops at most [`GATE_AHEAD_M`] before one.
+const PERSEUS_NEAR_M: f32 = 20.0;
+/// How long the bot tries to come to him before it goes on, ms.
+const TALK_WAIT_MS: u64 = 30_000;
+
 /// What the bot tries for the gates of one level script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateKeeper {
@@ -47,6 +71,8 @@ pub struct GateKeeper {
     since: BTreeMap<String, u64>,
     /// The openers that did not help, by key, and until when each stays out, ms.
     out: BTreeMap<String, u64>,
+    /// The level ids of the cards of Perseus that the bot talked to.
+    talked: BTreeSet<u64>,
     leads: BTreeSet<String>,
 }
 
@@ -84,6 +110,38 @@ impl GateKeeper {
         self.in_hand.clear();
         self.since.clear();
         self.out.clear();
+        self.talked.clear();
+    }
+
+    /// The step to Perseus and the talk with him; `None` when he is not near or the bot talked to
+    /// him.
+    fn talk_to_perseus(&mut self, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
+        let (id, topic, perseus) = PERSEUS
+            .into_iter()
+            .filter(|(id, _)| !self.talked.contains(id))
+            .find_map(|(id, topic)| {
+                let perseus = scene.world.nearest_of_id(id, scene.here)?;
+                (distance(scene.here, flat(perseus.place)) <= PERSEUS_NEAR_M)
+                    .then_some((id, topic, perseus))
+            })?;
+        let how = ObjectUse {
+            recipe: TOPIC_RECIPE,
+            kind: TALK_KIND,
+            name: PERSEUS_NAME,
+            gatherable: None,
+            hold_ms: 0,
+        };
+        let fill = Fill::Topic(lowercase_crc32(topic));
+        let topics = vec![
+            (REQUEST_TOPIC_TYPE_INDEX, fill.clone()),
+            (FINISHED_TOPICS_TYPE_INDEX, fill),
+        ];
+        let next = errands.use_object(scene, &perseus, how, topics).ok()?;
+        if matches!(next, QuestNext::Play { .. }) {
+            self.talked.insert(id);
+            return Some(next);
+        }
+        self.try_for(topic.to_owned(), TALK_WAIT_MS, scene.now_ms, || next)
     }
 
     /// The step that opens the closed gate of `script` on the way `ahead` (east and north, m)
@@ -96,6 +154,9 @@ impl GateKeeper {
         scene: &Scene<'_>,
         ahead: &[[f32; 2]],
     ) -> Option<QuestNext> {
+        if let Some(talk) = self.talk_to_perseus(errands, scene) {
+            return Some(talk);
+        }
         self.in_hand.retain(|name| {
             gate_of(script, name)
                 .is_some_and(|gate| !scene.world.spent_at(gate.place, OBJECT_MATCH_M))
@@ -220,7 +281,7 @@ impl GateKeeper {
         };
         if distance(scene.here, place) > arrive_m && !self.since.contains_key(&key) {
             return Some(QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m,
             });
         }
@@ -294,7 +355,7 @@ mod tests {
     use std::sync::Arc;
 
     use nw_formats::quest_guide::{GuideGatherable, QuestGuide};
-    use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
+    use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, RAW_ID_LEN};
 
     use super::*;
     use crate::errand::USE_REACH_M;
@@ -363,7 +424,7 @@ mod tests {
         let (mut keeper, mut errands) = (GateKeeper::default(), errands());
         let closed = world(HEALTHY_GATHERABLE, HEALTHY_GATHERABLE);
         let to_lever = Some(QuestNext::Walk {
-            to: flat(LEVER_PLACE),
+            to: LEVER_PLACE.into(),
             arrive_m: USE_REACH_M,
         });
         let first = keeper.step(&script, &mut errands, &scene(&closed, START, 0), &AHEAD);
@@ -409,6 +470,45 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_talks_to_perseus_once_and_does_not_wait_for_him() {
+        // The topic of the retail talk, `gorgon_arva_1` 1782930320572 ms.
+        const TOPIC: u32 = 0x0716_8fc5;
+        const PLACE: [f32; 3] = [5.0, 0.0, 0.0];
+        let (id, _) = PERSEUS[0];
+        let mut card = [0; RAW_ID_LEN];
+        card[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
+        let world = World::with_target(card, PLACE, false);
+        let script = GuideGates::default();
+        let mut errands = errands();
+        let mut step = |keeper: &mut GateKeeper, world: &World, here: [f32; 2], now_ms: u64| {
+            keeper.step(&script, &mut errands, &scene(world, here, now_ms), &AHEAD)
+        };
+        let mut keeper = GateKeeper::default();
+        assert_eq!(step(&mut keeper, &World::default(), START, 0), None);
+        let far = [PLACE[0] + PERSEUS_NEAR_M + 1.0, 0.0];
+        assert_eq!(step(&mut keeper, &world, far, 0), None);
+        let to_him = step(&mut keeper, &world, START, 0);
+        assert!(matches!(
+            to_him,
+            Some(QuestNext::Walk { to, arrive_m: USE_REACH_M }) if to.place == flat(PLACE)
+        ));
+        let mut kept_away = keeper.clone();
+        assert_eq!(step(&mut kept_away, &world, START, TALK_WAIT_MS), None);
+        let Some(QuestNext::Play {
+            recipe, choices, ..
+        }) = step(&mut keeper, &world, flat(PLACE), 1)
+        else {
+            panic!("the bot talks to him");
+        };
+        assert_eq!(recipe, TOPIC_RECIPE);
+        assert_eq!(
+            choices.fill(REQUEST_TOPIC_TYPE_INDEX),
+            Some(&Fill::Topic(TOPIC))
+        );
+        assert_eq!(step(&mut keeper, &world, flat(PLACE), 2), None);
+    }
+
+    #[test]
     fn a_door_off_the_way_stays_closed() {
         let script = script(GateWork::Step, vec![GateOpener::Gate(LEVER.to_owned())]);
         let closed = world(HEALTHY_GATHERABLE, HEALTHY_GATHERABLE);
@@ -435,7 +535,7 @@ mod tests {
         assert_eq!(
             step(START, 0),
             Some(QuestNext::Walk {
-                to: flat(LEVER_PLACE),
+                to: flat(LEVER_PLACE).into(),
                 arrive_m: PLATE_ARRIVE_M
             })
         );

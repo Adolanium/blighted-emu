@@ -84,6 +84,22 @@ pub const DECLINE_REASON_ALREADY_IN_LOBBY: u8 = 1;
 pub const DECLINE_REASON_ON_BLOCKED_LIST: u8 = 3;
 /// See [`DECLINE_REASON_ALREADY_IN_LOBBY`]: below what the listing asks for.
 pub const DECLINE_REASON_REQUIREMENTS_NOT_MET: u8 = 7;
+/// The names of `eGroupFinderDeclineReason` by number (see [`DECLINE_REASON_ALREADY_IN_LOBBY`]).
+const DECLINE_REASON_NAMES: [&str; 8] = [
+    "ManualReject",
+    "AlreadyInLobby",
+    "PVPFlagsNotIdentical",
+    "OnBlockedList",
+    "AtDungeonLimit",
+    "FactionsNotIdentical",
+    "MutationLevel",
+    "RequirementsNotMet",
+];
+
+/// The client's name of a decline reason; `None` for a number it has no name for.
+pub fn decline_reason_name(reason: u8) -> Option<&'static str> {
+    DECLINE_REASON_NAMES.get(usize::from(reason)).copied()
+}
 /// `eGroupFinderRole_Pending`: the member has not picked its role yet (Observed: registered in
 /// `FUN_144f418b0` at 0x144f49636 with the value helper of 1).
 pub const GROUP_FINDER_ROLE_PENDING: u8 = 1;
@@ -1294,6 +1310,25 @@ mod tests {
         target: 0x0102_0304_0506_0708,
         entity: 0x1112_1314_1516_1718,
     };
+
+    #[test]
+    fn a_decline_reason_has_the_name_of_the_client() {
+        assert_eq!(
+            [
+                DECLINE_REASON_ALREADY_IN_LOBBY,
+                DECLINE_REASON_ON_BLOCKED_LIST,
+                DECLINE_REASON_REQUIREMENTS_NOT_MET,
+                DECLINE_REASON_REQUIREMENTS_NOT_MET + 1,
+            ]
+            .map(decline_reason_name),
+            [
+                Some("AlreadyInLobby"),
+                Some("OnBlockedList"),
+                Some("RequirementsNotMet"),
+                None,
+            ]
+        );
+    }
 
     fn sample_metadata() -> GroupFinderGroupMetadata {
         GroupFinderGroupMetadata {

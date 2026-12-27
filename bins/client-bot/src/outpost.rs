@@ -2,31 +2,29 @@
 //! The work of a bot in Outpost Rush between its fights: it brings wood, ore and hides from the
 //! level's nodes and animals, puts them into the foundations and ruins of its own team, buys a
 //! health potion at its team's armory, and once a match a bulwark that it places and takes back,
-//! and a look at the summoning circle.
+//! a look at the summoning circle, and the call of a creature there when it holds a stone.
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{GuideObject, QuestGuide};
-use nw_messages::RAW_ID_LEN;
-use nw_messages::client_input::{APPLY_ALL_RESOURCES_KIND, PICKUP_BUILDABLE_KIND};
-use nw_messages::facet::EQUIP_ITEM_TYPE_INDEX;
+use nw_messages::client_input::{
+    Bit8, INTERACT_WITH_ITEM_COST_KIND, InteractionAction, InteractionRequest, InteractionShape,
+    PICKUP_BUILDABLE_KIND,
+};
+use nw_messages::facet::{CANCEL_INTERACTION_TYPE_INDEX, EQUIP_ITEM_TYPE_INDEX};
 use nw_messages::paperdoll::slot;
 use nw_messages::travel::PLACE_STRUCTURE_TYPE_INDEX;
+use nw_messages::{RAW_ID_LEN, facet_of_raw_id};
 
 use crate::armory;
 use crate::brain::{EQUIP_ITEM, distance};
+use crate::camp::GIVE_RESOURCES;
 use crate::dress::bag_place;
-use crate::errand::{Errands, ObjectUse, Scene};
+use crate::errand::{Errands, ObjectUse, Scene, USE_REACH_M};
 use crate::matches::play;
 use crate::quest::{FIRST_DEPTH, QuestNext, flat};
-use crate::sends::Fill;
+use crate::sends::{Choices, Fill};
 use crate::tour::{STRUCTURE_NORTH_M, STRUCTURE_ROTATION, own_id, own_place};
 
-/// The recipe that puts every resource of the bag into a structure.
-const BUILD_RECIPE: &str = "give_resources";
-/// How long its key is held, ms: the server takes a part of the resources 1.35 s after the press
-/// and then one each 0.75 s, and the longest retail build took this long (`opr_match_4`
-/// 642.053 s, 60 hides).
-const BUILD_HOLD_MS: u64 = 5_300;
 /// The slice assets of the armory a team builds, one for each tier (`or_armory_t1` to `t3`).
 const ARMORY_ASSETS: [[u8; RAW_ID_LEN]; 3] = [
     [
@@ -80,49 +78,188 @@ const BULWARK_MATCH_M: f32 = 1.0;
 /// three times, `nighthaven_defensive_war` 1782155751619 ms).
 const BULWARK_PLAYS: u8 = 6;
 
-/// The recipe that opens the summoning circle and closes it with no creature called: no capture
-/// shows the call.
+/// The recipes of the summoning circle: its choice opens, it takes a stone, its choice closes. All
+/// three are under one interaction (`opr_match_4` 1782163742406, 1782163744274 and 1782163744439
+/// ms, the one use in the captures).
 const CIRCLE_RECIPE: &str = "summoning_circle";
+const CIRCLE_CALL_RECIPE: &str = "summoning_call";
+const CIRCLE_CLOSE_RECIPE: &str = "summoning_close";
 const CIRCLE_KIND: u8 = 76;
 const CIRCLE_NAME: &str = "@ui_outpost_rush_summoning_circle";
-/// The team that opened it in retail, and where its player stood (`opr_match_4` 1782163742406 ms,
-/// the one use in the captures).
+/// The team that opened it in retail, and where its player stood (`opr_match_4` 1782163742406 ms).
 const CIRCLE_TEAM: u8 = 0;
 const CIRCLE_PLACE: [f32; 3] = [930.04, 1061.22, 0.0];
-/// The level id of the match's own entity on that map: the interaction names it as its object.
-const CIRCLE_MATCH: u64 = 0x5818_28d4_11cf_ec1b;
+/// How far from the circle a player may be to use it, m (`m_interactRangeSq` 36 of its slice).
+const CIRCLE_RANGE_M: f32 = 6.0;
+/// The level id of the object that the interaction names.
+const CIRCLE_ID: u64 = 0x5818_28d4_11cf_ec1b;
+/// The stones a circle takes and the interact option of each: the items of the client's
+/// `outpostrushsummonpopup.lua` and the options of `gamemode_outpostrush_005_vertical` (Observed in
+/// `opr_match_4`: the bear's).
+const STONES: [(&str, &str); 3] = [
+    ("OR_SummonStoneBear", "AddSummoningStoneBear"),
+    ("OR_SummonStoneWraiths", "AddSummoningStoneWraith"),
+    ("OR_SummonStoneBrute", "AddSummoningStoneBrute"),
+];
+/// The interact option that opens the choice; its request names the stone of the bear.
+const CIRCLE_OPTION: &str = "AddSummoningStone";
+/// Step 15 of the request with a stone, and of the one that opens the choice.
+const CALL_STEP_15: f32 = 1.0;
+const OPEN_STEP_15: f32 = 0.0;
 
 /// What the bot does once in a match.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MatchWork {
     bulwark: Bulwark,
-    /// Whether it opened the summoning circle.
-    circle_opened: bool,
+    circle: Circle,
 }
 
-impl MatchWork {
-    /// The next step to the summoning circle; `None` once it was open, for the other team and on
-    /// another map.
-    fn open_circle(&mut self, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
-        if self.circle_opened || scene.world.own_team() != Some(CIRCLE_TEAM) {
+/// The bot's use of the summoning circle in one match.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Circle {
+    /// The interaction under which its choice is open.
+    open: Option<CircleUse>,
+    /// Whether the bot opened it.
+    seen: bool,
+    /// Whether it took a stone.
+    called: bool,
+}
+
+impl Circle {
+    /// The next step to the summoning circle: it opens once, and once more for a stone that came
+    /// later; `None` when there is nothing to do there, for the other team and on another map.
+    fn step(
+        &mut self,
+        guide: &QuestGuide,
+        errands: &mut Errands,
+        scene: &Scene<'_>,
+    ) -> Option<QuestNext> {
+        let stone = STONES.iter().filter(|_| !self.called).find(|(stone, _)| {
+            guide
+                .item_index(stone)
+                .is_some_and(|index| scene.world.count_of(index) > 0)
+        });
+        if let Some(circle) = self.open {
+            if let Some((stone, option)) = stone
+                && distance(scene.here, flat(CIRCLE_PLACE)) <= CIRCLE_RANGE_M
+            {
+                self.called = true;
+                return Some(circle.call(stone, option));
+            }
+            self.open = None;
+            return Some(circle.close());
+        }
+        if self.called
+            || self.seen && stone.is_none()
+            || scene.world.own_team() != Some(CIRCLE_TEAM)
+        {
             return None;
         }
-        scene.world.card_of(CIRCLE_MATCH)?;
-        let circle = GuideObject {
-            place: CIRCLE_PLACE,
-            id: Some(CIRCLE_MATCH),
-            ..GuideObject::default()
+        let target = scene.world.card_of(CIRCLE_ID)?;
+        if !errands.reached(
+            scene.world,
+            scene.here,
+            scene.now_ms,
+            CIRCLE_PLACE,
+            USE_REACH_M,
+        ) {
+            return Some(QuestNext::Walk {
+                to: CIRCLE_PLACE.into(),
+                arrive_m: USE_REACH_M,
+            });
+        }
+        let circle = CircleUse {
+            target,
+            interaction: errands.interaction_id(),
         };
-        let how = ObjectUse {
-            recipe: CIRCLE_RECIPE,
-            kind: CIRCLE_KIND,
-            name: CIRCLE_NAME,
+        self.seen = true;
+        self.open = Some(circle);
+        Some(circle.open())
+    }
+}
+
+/// One interaction with the summoning circle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CircleUse {
+    target: [u8; RAW_ID_LEN],
+    interaction: u64,
+}
+
+impl CircleUse {
+    fn open(self) -> QuestNext {
+        self.play(CIRCLE_RECIPE, self.choice(), Vec::new())
+    }
+
+    /// The circle takes the item `stone` by its interact option `option`.
+    fn call(self, stone: &str, option: &str) -> QuestNext {
+        let shape = InteractionShape {
+            second_kind: CIRCLE_KIND,
+            step_15: CALL_STEP_15,
+            action: InteractionAction {
+                item: lowercase_crc32(stone),
+                count: 1,
+                action: lowercase_crc32(option),
+            },
+        };
+        let body = self.body(INTERACT_WITH_ITEM_COST_KIND, shape);
+        self.play(CIRCLE_CALL_RECIPE, body, Vec::new())
+    }
+
+    fn close(self) -> QuestNext {
+        let end = Fill::InteractionEnd {
+            target: self.target,
+            target_entity: facet_of_raw_id(&self.target),
+            interaction: self.interaction,
+        };
+        self.play(
+            CIRCLE_CLOSE_RECIPE,
+            self.choice(),
+            vec![(CANCEL_INTERACTION_TYPE_INDEX, end)],
+        )
+    }
+
+    /// The request that holds the choice open.
+    fn choice(self) -> Option<Bit8> {
+        let [(bear, _), ..] = STONES;
+        let shape = InteractionShape {
+            second_kind: CIRCLE_KIND,
+            step_15: OPEN_STEP_15,
+            action: InteractionAction {
+                item: lowercase_crc32(bear),
+                count: 0,
+                action: lowercase_crc32(CIRCLE_OPTION),
+            },
+        };
+        self.body(CIRCLE_KIND, shape)
+    }
+
+    fn body(self, kind: u8, shape: InteractionShape) -> Option<Bit8> {
+        let request = InteractionRequest {
+            target: self.target,
+            target_entity: facet_of_raw_id(&self.target),
+            interaction: self.interaction,
+            kind,
             gatherable: None,
-            hold_ms: 0,
         };
-        let next = errands.use_object(scene, &circle, how, Vec::new()).ok()?;
-        self.circle_opened = matches!(next, QuestNext::Play { .. });
-        Some(next)
+        Bit8::of_shape(request, CIRCLE_NAME.as_bytes(), shape).ok()
+    }
+
+    fn play(
+        self,
+        recipe: &'static str,
+        interaction: Option<Bit8>,
+        fills: Vec<(u64, Fill)>,
+    ) -> QuestNext {
+        QuestNext::Play {
+            recipe,
+            choices: Choices {
+                interaction,
+                fills,
+                ..Choices::default()
+            },
+            face: flat(CIRCLE_PLACE),
+            hold_ms: None,
+        }
     }
 }
 
@@ -153,11 +290,12 @@ impl Bulwark {
             self.place(scene)
         } else if let Some(place) = self.placed {
             self.take_back(errands, scene, place)
-        } else if let Some((bag_slot, instance)) = bag_place(scene.world.bag(), index) {
+        } else if let Some((bag_slot, item)) = bag_place(scene.world.bag(), index) {
             let equip = Fill::Equip {
                 bag_slot,
                 equip_slot: BULWARK_SLOT,
-                instance,
+                quantity: item.quantity,
+                instance: item.instance,
             };
             Some(play(
                 EQUIP_ITEM,
@@ -233,10 +371,13 @@ pub fn work(
             .map_or(0, |index| scene.world.count_of(index))
     };
     let essence = holds(ESSENCE);
+    if once.circle.open.is_some() {
+        return once.circle.step(guide, errands, scene);
+    }
     if let Some(next) = once.bulwark.step(guide, errands, scene, essence) {
         return Some(next);
     }
-    if let Some(next) = once.open_circle(errands, scene) {
+    if let Some(next) = once.circle.step(guide, errands, scene) {
         return Some(next);
     }
     if essence >= ARMORY_PRICE
@@ -248,14 +389,9 @@ pub fn work(
         let structure = own_raid
             .and_then(|raid| scene.world.unbuilt_structure(raid, scene.here))
             .filter(|structure| errands.may_use(scene, structure))?;
-        let how = ObjectUse {
-            recipe: BUILD_RECIPE,
-            kind: APPLY_ALL_RESOURCES_KIND,
-            name: "",
-            gatherable: None,
-            hold_ms: BUILD_HOLD_MS,
-        };
-        return errands.use_object(scene, &structure, how, Vec::new()).ok();
+        return errands
+            .use_object(scene, &structure, GIVE_RESOURCES, Vec::new())
+            .ok();
     }
     RESOURCES
         .iter()
@@ -318,38 +454,126 @@ mod tests {
                 plays: BULWARK_PLAYS,
                 ..Bulwark::default()
             },
-            circle_opened: true,
+            circle: Circle {
+                seen: true,
+                ..Circle::default()
+            },
         };
         work(guide, errands, scene, own_raid, &mut over)
     }
 
-    #[test]
-    fn the_summoning_circle_opens_once_for_the_team_of_the_capture() {
-        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 1);
+    /// The card id of the summoning circle.
+    fn circle_card() -> [u8; RAW_ID_LEN] {
         let mut id = [0; RAW_ID_LEN];
-        id[..size_of::<u64>()].copy_from_slice(&CIRCLE_MATCH.to_le_bytes());
-        let of_team = |team| World::with_target(id, CIRCLE_PLACE, false).on_team(team);
-        let (own, other) = (of_team(CIRCLE_TEAM), of_team(CIRCLE_TEAM + 1));
-        let mut step = |once: &mut MatchWork, world: &World| {
-            let scene = Scene {
-                world,
-                here: flat(CIRCLE_PLACE),
-                now_ms: 0,
-                near: &[],
-            };
-            once.open_circle(&mut errands, &scene)
+        id[..size_of::<u64>()].copy_from_slice(&CIRCLE_ID.to_le_bytes());
+        id
+    }
+
+    /// The step of `circle` for a bot at `here` in `world`: the recipe, the item, count and action
+    /// of its interaction, and the interaction id.
+    fn circle_step(
+        circle: &mut Circle,
+        guide: &QuestGuide,
+        world: &World,
+        here: [f32; 2],
+    ) -> Option<(&'static str, InteractionAction, u64)> {
+        let mut errands = Errands::new(Arc::new(guide.clone()), 1);
+        let scene = Scene {
+            world,
+            here,
+            now_ms: 0,
+            near: &[],
         };
-        let mut once = MatchWork::default();
-        assert_eq!(step(&mut once, &other), None);
-        assert_eq!(step(&mut once, &World::default()), None);
-        assert!(matches!(
-            step(&mut once, &own),
-            Some(QuestNext::Play {
-                recipe: CIRCLE_RECIPE,
-                ..
-            })
-        ));
-        assert_eq!(step(&mut once, &own), None);
+        match circle.step(guide, &mut errands, &scene)? {
+            QuestNext::Play {
+                recipe, choices, ..
+            } => {
+                let body = choices.interaction.expect("a body");
+                Some((
+                    recipe,
+                    body.interaction_action().expect("an action"),
+                    body.interaction().expect("a request").interaction,
+                ))
+            }
+            next => panic!("no play: {next:?}"),
+        }
+    }
+
+    /// The choice as `opr_match_4` 1782163742406 ms names it.
+    const CHOICE: InteractionAction = InteractionAction {
+        item: 0xe861_084d,
+        count: 0,
+        action: 0x6e65_2796,
+    };
+
+    #[test]
+    fn the_summoning_circle_opens_and_closes_once_for_the_team_of_the_capture() {
+        let guide = QuestGuide::default();
+        let at = flat(CIRCLE_PLACE);
+        let of_team = |team| World::with_target(circle_card(), CIRCLE_PLACE, false).on_team(team);
+        let (own, other) = (of_team(CIRCLE_TEAM), of_team(CIRCLE_TEAM + 1));
+        let mut circle = Circle::default();
+        assert_eq!(circle_step(&mut circle, &guide, &other, at), None);
+        assert_eq!(
+            circle_step(&mut circle, &guide, &World::default(), at),
+            None
+        );
+        let open = circle_step(&mut circle, &guide, &own, at).expect("it opens");
+        assert_eq!((open.0, open.1), (CIRCLE_RECIPE, CHOICE));
+        assert_eq!(
+            circle_step(&mut circle, &guide, &own, at),
+            Some((CIRCLE_CLOSE_RECIPE, CHOICE, open.2))
+        );
+        assert_eq!(circle_step(&mut circle, &guide, &own, at), None);
+    }
+
+    #[test]
+    fn the_circle_takes_a_stone_of_the_bag_once_within_its_range() {
+        const INDEX: u32 = 7;
+        let guide = QuestGuide {
+            items: vec![GuideItem {
+                id: "OR_SummonStoneBear".to_owned(),
+                index: Some(INDEX),
+                ..GuideItem::default()
+            }],
+            ..QuestGuide::default()
+        };
+        let stone = ItemRecord {
+            item_index: INDEX,
+            quantity: 1,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let world = World::with_items([], vec![stone]).on_team(CIRCLE_TEAM);
+        let at = flat(CIRCLE_PLACE);
+        let open = CircleUse {
+            target: circle_card(),
+            interaction: 9,
+        };
+        let opened = Circle {
+            open: Some(open),
+            seen: true,
+            called: false,
+        };
+        // `opr_match_4` 1782163744274 ms
+        let bear = InteractionAction {
+            item: 0xe861_084d,
+            count: 1,
+            action: 0x2b33_9e09,
+        };
+        let mut circle = opened;
+        assert_eq!(
+            circle_step(&mut circle, &guide, &world, at),
+            Some((CIRCLE_CALL_RECIPE, bear, open.interaction))
+        );
+        let close = Some((CIRCLE_CLOSE_RECIPE, CHOICE, open.interaction));
+        assert_eq!(circle_step(&mut circle, &guide, &world, at), close);
+        assert_eq!(circle_step(&mut circle, &guide, &world, at), None);
+        let away = [at[0] + CIRCLE_RANGE_M + 1.0, at[1]];
+        assert_eq!(
+            circle_step(&mut { opened }, &guide, &world, away),
+            close,
+            "too far away to call"
+        );
     }
 
     #[test]
@@ -429,10 +653,7 @@ mod tests {
         assert_eq!(work_of(&guide, &mut errands, &scene, Some(RAID + 1)), None);
         assert!(matches!(
             work_of(&guide, &mut errands, &scene, Some(RAID)),
-            Some(QuestNext::Play {
-                recipe: BUILD_RECIPE,
-                ..
-            })
+            Some(QuestNext::Play { recipe, .. }) if recipe == GIVE_RESOURCES.recipe
         ));
         assert_eq!(
             work_of(&guide, &mut errands, &scene, Some(RAID)),

@@ -12,7 +12,8 @@
 use std::collections::BTreeSet;
 
 use nw_formats::objectstream::lowercase_crc32;
-use nw_formats::quest_guide::QuestGuide;
+use nw_formats::quest_guide::{GuideEvent, QuestGuide};
+use nw_messages::global_map_data::MapPoint;
 
 use crate::brain::distance;
 use crate::errand::{Errands, Scene};
@@ -175,26 +176,7 @@ impl Events {
             self.at = None;
             return QuestNext::Stand;
         }
-        let foe = world
-            .enemies()
-            .filter_map(|(_, seen)| seen.place)
-            .map(|foe| [foe.x, foe.y])
-            .filter(|foe| distance(*foe, place) <= EVENT_AREA_M)
-            .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)));
-        if distance(here, place) > EVENT_AREA_M {
-            return QuestNext::Walk {
-                to: place,
-                arrive_m: KILL_AREA_M,
-            };
-        }
-        if let Some(at) = foe {
-            return QuestNext::Fight { at };
-        }
-        let left = world.whole_object_of(here, (place, EVENT_AREA_M), |asset, _| {
-            guide.event_objects.get(&hex(asset)).map(String::as_str)
-        });
-        left.and_then(|(at, gatherable)| errands.gather_at(scene, gatherable, at).ok())
-            .unwrap_or(QuestNext::Stand)
+        work_at(guide, errands, scene, place)
     }
 
     /// The nearest event on the map that the bot was not at and whose creatures it can beat.
@@ -203,14 +185,7 @@ impl Events {
             .map_points()
             .values()
             .filter(|point| !self.tried.contains(&point.key))
-            .filter(|point| {
-                guide.event(point.kind).is_some_and(|event| {
-                    event.levels.get(&point.number).map_or_else(
-                        || world.level() >= TOP_LEVEL,
-                        |level| *level <= world.level() + LEVELS_ABOVE,
-                    )
-                })
-            })
+            .filter(|point| beatable(guide, world, point).is_some())
             .min_by(|a, b| distance(here, [a.x, a.y]).total_cmp(&distance(here, [b.x, b.y])))
             .map(|point| AtEvent {
                 key: point.key,
@@ -224,13 +199,71 @@ impl Events {
     }
 }
 
+/// The event of `point`, when the bot of `world` can beat its creatures.
+fn beatable<'g>(guide: &'g QuestGuide, world: &World, point: &MapPoint) -> Option<&'g GuideEvent> {
+    guide.event(point.kind).filter(|event| {
+        event.levels.get(&point.number).map_or_else(
+            || world.level() >= TOP_LEVEL,
+            |level| *level <= world.level() + LEVELS_ABOVE,
+        )
+    })
+}
+
+/// The place of the nearest event on the map that ends with the game event `reward` and whose
+/// creatures the bot can beat.
+pub fn place_of_reward(
+    guide: &QuestGuide,
+    world: &World,
+    here: [f32; 2],
+    reward: &str,
+) -> Option<[f32; 2]> {
+    let gives = |event: &GuideEvent| {
+        let mut rewards = event.rewards.iter();
+        rewards.any(|known| known.eq_ignore_ascii_case(reward))
+    };
+    world
+        .map_points()
+        .values()
+        .filter(|point| beatable(guide, world, point).is_some_and(gives))
+        .map(|point| [point.x, point.y])
+        .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
+}
+
+/// The next step of the bot at the event of `place`: the way there, the fight, then the gather of
+/// what the fight leaves.
+pub fn work_at(
+    guide: &QuestGuide,
+    errands: &mut Errands,
+    scene: &Scene<'_>,
+    place: [f32; 2],
+) -> QuestNext {
+    let Scene { world, here, .. } = *scene;
+    if distance(here, place) > EVENT_AREA_M {
+        return QuestNext::Walk {
+            to: place.into(),
+            arrive_m: KILL_AREA_M,
+        };
+    }
+    let foe = world
+        .enemies()
+        .filter_map(|(_, seen)| seen.place)
+        .map(|foe| [foe.x, foe.y])
+        .filter(|foe| distance(*foe, place) <= EVENT_AREA_M)
+        .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)));
+    if let Some(at) = foe {
+        return QuestNext::Fight { at };
+    }
+    let left = world.whole_object_of(here, (place, EVENT_AREA_M), |asset, _| {
+        guide.event_objects.get(&hex(asset)).map(String::as_str)
+    });
+    left.and_then(|(at, gatherable)| errands.gather_at(scene, gatherable, at).ok())
+        .unwrap_or(QuestNext::Stand)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-
-    use nw_formats::quest_guide::GuideEvent;
-    use nw_messages::global_map_data::MapPoint;
 
     use super::*;
 
@@ -280,7 +313,7 @@ mod tests {
         assert_eq!(
             step(&mut events, &world, [0.0, 0.0], 0),
             QuestNext::Walk {
-                to: PLACE,
+                to: PLACE.into(),
                 arrive_m: KILL_AREA_M
             }
         );
@@ -290,6 +323,14 @@ mod tests {
         assert!(events.won_all(), "{}", events.line());
         step(&mut events, &world, PLACE, 3);
         assert!(events.over());
+    }
+
+    #[test]
+    fn a_reward_is_looked_for_at_an_event_the_bot_can_beat() {
+        let world = World::with_map_points([point(1, 2, 100.0), point(2, 1, PLACE[0])]);
+        let place = |reward: &str| place_of_reward(&guide(), &world, [0.0, 0.0], reward);
+        assert_eq!(place(&REWARD.to_lowercase()), Some(PLACE));
+        assert_eq!(place("Another_Reward"), None);
     }
 
     #[test]

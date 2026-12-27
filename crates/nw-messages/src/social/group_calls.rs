@@ -26,6 +26,22 @@ pub const ABANDON_RESULT_TYPE_INDEX: u64 = 6304;
 /// The result of a vote that closed its match (Inferred: the one value seen, 10.0 s before the
 /// match closed, `CAP-0029` 1794131846110 ms).
 pub const ABANDON_VOTE_PASSED: u32 = 5;
+/// The names of the results of 6304 by number: the client's `eAbandonGameModeResult`, which
+/// `OnAbandonGameModeResult` of `socialscreen.luac` compares the result with.
+const ABANDON_RESULT_NAMES: [&str; 6] = [
+    "InProgress",
+    "TooFrequent",
+    "AlreadyVoted",
+    "NotEnoughVotes",
+    "Timeout",
+    "VoteSuccess",
+];
+
+/// The client's name of the result of a 6304; `None` for a number it has no name for.
+pub fn abandon_result_name(result: u32) -> Option<&'static str> {
+    let index = usize::try_from(result).ok()?;
+    ABANDON_RESULT_NAMES.get(index).copied()
+}
 
 /// The three calls, routed through `SocialCall::Groups`.
 pub(crate) const CALL_TYPES: [u64; 3] = [
@@ -261,6 +277,11 @@ mod tests {
             AbandonPush::decode(ABANDON_RESULT_TYPE_INDEX, &result),
             Some(Ok(AbandonPush::Result(ABANDON_VOTE_PASSED)))
         );
+        assert_eq!(
+            abandon_result_name(ABANDON_VOTE_PASSED),
+            Some("VoteSuccess")
+        );
+        assert_eq!(abandon_result_name(ABANDON_VOTE_PASSED + 1), None);
         assert!(AbandonPush::decode(0, &[]).is_none());
         for (type_index, body) in [
             (ABANDON_VOTE_STARTED_TYPE_INDEX, started),

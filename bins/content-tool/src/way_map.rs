@@ -7,7 +7,8 @@
 //!
 //! The map says where to try to walk and judges nothing. A gate or a barrier that opens is no
 //! wall in it, and a door that a player passes by its use joins its two sides ([`WayDoor`]): the
-//! bot opens both as a player does. A jump pad joins its place to its landings ([`pads_of`]).
+//! bot opens both as a player does. A jump pad joins its place to its landings ([`pads_of`]), and
+//! a narrow opening joins two floors that no straight step joins ([`gaps_of`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -41,6 +42,7 @@ use nw_world::water::WaterMap;
 use crate::effect_areas::EffectAreasBuildError;
 use crate::error::ToolError;
 use crate::level_doors::LevelDoorsBuildError;
+use crate::way_gaps::gaps_of;
 use crate::way_pads::pads_of;
 
 /// The side of a cell of the open world and of every other level, m: a room's door is about 2 m
@@ -69,7 +71,7 @@ pub(crate) const WALL_HEIGHTS_M: [f32; 2] = [AUTO_STEP_UP_M + 0.1, BODY_HEIGHT_M
 /// open world are flatter).
 const MAX_RISE_PER_M: f32 = 1.0;
 /// The deepest ledge a walk goes down at once, m (Inferred: a low wall's height).
-const MAX_DROP_M: f32 = 1.5;
+pub(crate) const MAX_DROP_M: f32 = 1.5;
 /// The floor is looked at this often along a step, m.
 const SAMPLE_M: f32 = 0.5;
 /// How far the feet of a swimmer are under the water's surface, m (Observed: the retail feet at
@@ -105,6 +107,8 @@ pub struct WayMapReport {
     pub water: usize,
     /// The climbs over an edge.
     pub climbs: usize,
+    /// The narrow openings.
+    pub gaps: usize,
     /// The doors.
     pub doors: usize,
     /// The jump pads.
@@ -360,6 +364,8 @@ pub fn write_way_map(layout: &ContentLayout, level: &str) -> Result<WayMapReport
     let doors = doors_of(layout, level, &world)?;
     let land = LevelLand::load(layout, level, world)?;
     let map = way_map(&land, &regions, region_m, cell_m).with_doors(doors);
+    let gaps = gaps_of(&land, &map);
+    let map = map.with_gaps(gaps);
     let areas = EffectAreas::load(layout).map_err(EffectAreasBuildError::from)?;
     let pads = pads_of(areas.of_level(level), &land, &map);
     let map = map.with_pads(pads);
@@ -380,6 +386,7 @@ pub(crate) fn report(path: PathBuf, bytes: usize, map: &WayMap) -> WayMapReport 
         roads: 0,
         water: 0,
         climbs: 0,
+        gaps: map.gaps().values().map(Vec::len).sum(),
         doors: map.doors().len(),
         pads: map.pads().len(),
         landings: map.pads().iter().map(|pad| pad.landings.len()).sum(),
@@ -450,7 +457,7 @@ pub(crate) fn way_map(
 }
 
 /// `work` on every one of `keys`, on some threads.
-fn on_threads<T: Send>(
+pub(crate) fn on_threads<T: Send>(
     keys: &[[u16; 2]],
     work: impl Fn([u16; 2]) -> T + Sync,
 ) -> Vec<([u16; 2], T)> {
@@ -487,11 +494,7 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
     };
     let mut swim = swim_floor(land, [x, y, LEVEL_TOP_M]);
     let mut swims = false;
-    let fits = |height: f32| {
-        let over = |above: f32| [x, y, height + above];
-        !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
-            && !land.inside_solid(over(BODY_HEIGHT_M / 2.0))
-    };
+    let fits = |height: f32| stands(land, [x, y, height]);
     let mut floors: Vec<Floor> = Vec::new();
     let mut under = LEVEL_TOP_M;
     while floors.len() < MAX_FLOORS
@@ -517,8 +520,15 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
     floors
 }
 
+/// Whether a standing player with the feet at `feet` fits.
+pub(crate) fn stands(land: &impl Land, [x, y, height]: Vec3) -> bool {
+    let over = |above: f32| [x, y, height + above];
+    !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
+        && !land.inside_solid(over(BODY_HEIGHT_M / 2.0))
+}
+
 /// Where the feet of a swimmer are in the water at or under `feet`, where it is deep enough.
-fn swim_floor(land: &impl Land, feet: Vec3) -> Option<f32> {
+pub(crate) fn swim_floor(land: &impl Land, feet: Vec3) -> Option<f32> {
     let [x, y, _] = feet;
     let swim = land.water_at(feet)? - SWIM_DEPTH_M;
     land.water_at([x, y, swim]).map(|_| swim)
@@ -590,7 +600,7 @@ fn climbs(land: &impl Land, foot: ([f32; 2], f32), top: ([f32; 2], f32)) -> bool
 
 /// Whether a player walks straight from the floor `from` to the floor `to` (each a place, east
 /// and north, and a height, m).
-fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
+pub(crate) fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
     let ([x, y], start_m) = from;
     let (dx, dy) = (to.0[0] - x, to.0[1] - y);
     let length = dx.hypot(dy);
@@ -626,9 +636,11 @@ fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
                         feet + height,
                     ]
                 };
+                // The line never rises with the floor: it would pass over the edge of a slab that
+                // slopes down behind it.
                 land.walled(
                     line(before, feet),
-                    line(at, floor.max(feet - AUTO_STEP_UP_M)),
+                    line(at, floor.clamp(feet - AUTO_STEP_UP_M, feet)),
                 )
             })
         });
@@ -795,6 +807,51 @@ mod tests {
         assert!((cave.height_m() - CAVE_M).abs() < SAMPLE_M);
         assert!(cave.steps & 1 != 0, "a walk in the cave");
         assert!(lake.steps & 1 != 0, "a swim in the lake");
+    }
+
+    #[test]
+    fn a_slab_that_leans_up_to_an_edge_is_walked_from_behind_and_not_over_its_edge() {
+        /// East of the edge the slab slopes down to the floor.
+        const EDGE_X: f32 = 1.1;
+        const EDGE_M: f32 = 0.85;
+        const FOOT_X: f32 = 2.2;
+        let slab = [
+            [EDGE_X, -5.0, EDGE_M],
+            [FOOT_X, -5.0, 0.0],
+            [FOOT_X, 5.0, 0.0],
+            [EDGE_X, 5.0, EDGE_M],
+            [EDGE_X + 0.3, -5.0, 0.0],
+            [EDGE_X + 0.3, 5.0, 0.0],
+        ];
+        let flat = Geometry::Box {
+            half_extents: [20.0, 20.0, 1.0],
+        };
+        let mut under = IDENTITY_AFFINE;
+        under[2][3] = -1.0;
+        let solids = LevelCollision {
+            geometries: vec![
+                flat,
+                Geometry::Mesh {
+                    points: slab.to_vec(),
+                    triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 5], [0, 5, 4]],
+                },
+            ],
+            bodies: vec![
+                Body {
+                    geometry: 0,
+                    place: under,
+                },
+                Body {
+                    geometry: 1,
+                    place: IDENTITY_AFFINE,
+                },
+            ],
+            ..LevelCollision::default()
+        };
+        let land = LevelLand::of_solids(Arc::new(CollisionIndex::new(solids)));
+        let on_slab = (FOOT_X - 1.5) / (FOOT_X - EDGE_X) * EDGE_M;
+        assert!(walks(&land, ([3.0, 0.0], 0.0), ([1.5, 0.0], on_slab)));
+        assert!(!walks(&land, ([0.0, 0.0], 0.0), ([3.0, 0.0], 0.0)));
     }
 
     #[test]

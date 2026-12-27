@@ -75,9 +75,9 @@ use nw_messages::transmog::{
 };
 use nw_messages::travel::{
     ENTER_PLOT_TYPE_INDEX, EXIT_PLOT_TYPE_INDEX, FAST_TRAVEL_HOME_TYPE_INDEX, ItemPlacement,
-    MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, PLACE_STRUCTURE_TYPE_INDEX,
-    REMOVE_ITEM_TYPE_INDEX, RESET_COOLDOWN_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX,
-    SET_WAYPOINT_TYPE_INDEX, TAXES_DUE_REQUEST_TYPE_INDEX,
+    MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, REMOVE_ITEM_TYPE_INDEX,
+    RESET_COOLDOWN_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX, SET_WAYPOINT_TYPE_INDEX,
+    TAXES_DUE_REQUEST_TYPE_INDEX,
 };
 use nw_messages::travel_states::OwnedHouse;
 use nw_messages::war_signup::{
@@ -87,12 +87,14 @@ use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
 
 use crate::army;
 use crate::brain::{SUMMON, distance};
+use crate::camp;
 use crate::duet::DuetNotes;
 use crate::errand::{
     self, Counter, Errands, ObjectUse, Scene, UNEQUIP_RECIPE, USE_REACH_M, object_raw_id,
 };
 use crate::fish::{self, POLE_RECIPE};
 use crate::governor;
+use crate::hang::is_over_floor;
 use crate::quest::{ItemAct, MAIN_STORY_KIND, QuestNext, flat};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
@@ -153,8 +155,8 @@ pub(crate) struct Notes {
     pub(crate) recruit: Option<String>,
     /// The worn slot of the bot's new skin.
     skinned: Option<u32>,
-    /// The stack the bot put into the storage.
-    stored: Option<[u8; RAW_ID_LEN]>,
+    /// The item whose stack the bot put into the storage.
+    stored: Option<u32>,
     /// When the last recipe started, ms.
     pub(crate) played_ms: u64,
     /// The time before which the bot plays no recipe, ms.
@@ -203,6 +205,8 @@ enum At {
     InHouse(Option<fn(u32) -> bool>),
     /// At this place, east and north, m.
     Place([f32; 2]),
+    /// On [`OPEN_GROUND`], and back there before each act, for recorded moves that run far.
+    Open,
     /// At a refining station of this type, once a craft there gave its item and its points.
     Refinery(&'static str),
     /// At a crafting station, once a quest from one of its recipes is in the journal.
@@ -266,8 +270,6 @@ const MOST_READ: usize = 10;
 const TERRITORIES: std::ops::RangeInclusive<u32> = 2..=20;
 /// The standing bonus the bot takes (Observed: 20 of 177 retail picks).
 const STANDING_BONUS: &str = "TB_GainXP";
-/// The camp of a new player (Observed: a retail placement names it as its skin).
-const FIRST_CAMP: &str = "CampT1";
 /// How far north of the bot its camp goes, m.
 pub(crate) const STRUCTURE_NORTH_M: f32 = 2.0;
 /// The rotation of the camp: none.
@@ -377,6 +379,21 @@ const ENTERED_PLACE: [f32; 2] = [7597.62, 3897.08];
 const MOST_WAY_M: f32 = 1_500.0;
 const NEAR_PLACE_M: f32 = 25.0;
 const ARRIVE_M: f32 = 1.5;
+/// Flat ground where the recorded moves run free, east and north, m: the way map has no wall, edge
+/// or water from it to 62 m north, 36 m west and 8 m east (live 2026-12-26 05:39:50 UTC: at the
+/// town's shrine a bot ran against a wall for 10 s, and the stop rule ended the session).
+const OPEN_GROUND: [f32; 2] = [7181.0, 3793.0];
+const OPEN_GROUND_NEAR_M: f32 = 3.0;
+/// How near the bot goes to the floor it stood on before it plays an act, m.
+const FLOOR_ARRIVE_M: f32 = 0.3;
+/// How far ahead its goal is on that walk, m: near enough for the bot to go there with no search.
+const STRAIGHT_M: f32 = 2.5;
+/// How long it tries, ms: shorter than the stop rule waits.
+const OFF_A_THING_MS: u64 = 5_000;
+/// How long after its last step a stop still counts as going on, ms: longer than a recipe plays
+/// (live 2026-12-26 02:22:48 UTC: the wardrobe put a helmet on again 0.3 s after the tour took it
+/// off).
+const ACTING_MS: u64 = 5_000;
 /// The recipe that walks on straight.
 const WALK_RECIPE: &str = "walk_forward";
 /// The pool of the retail swim capture (`Swimming-53e93f2e030af49a` 83.0 to 103.0 s): its bank,
@@ -488,7 +505,7 @@ const STOPS: &[Stop] = &[
     },
     Stop {
         name: "moves",
-        at: At::Anywhere,
+        at: At::Open,
         acts: &[
             |_, _| Ok(play("stand", Vec::new())),
             |_, _| Ok(play("sprint", Vec::new())),
@@ -623,7 +640,7 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "camp",
         at: At::Anywhere,
-        acts: &[camp, camp_edit, camp_skin, camp_cancel],
+        acts: &[place_camp, camp_edit, camp_skin, camp_cancel],
     },
     Stop {
         name: "company",
@@ -736,7 +753,7 @@ const STOPS: &[Stop] = &[
         name: "war army",
         at: At::Anywhere,
         acts: &[
-            |_, _| Ok(play("war_roster", Vec::new())),
+            |_, _| Ok(play("war_roster", vec![signup_page()])),
             army::roster_add,
             army::roster_added,
             army::roster_officer,
@@ -1049,11 +1066,12 @@ fn take_off_armor(
 
 fn wear_again(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     let (equip_slot, instance) = notes.taken_off.ok_or("the bot took nothing off")?;
-    let (bag_slot, _) = bag_stack(scene, |item| item.instance == instance)
+    let (bag_slot, item) = bag_stack(scene, |item| item.instance == instance)
         .ok_or("the item the bot took off is not in the bag")?;
     let equip = Fill::Equip {
         bag_slot,
         equip_slot,
+        quantity: item.quantity,
         instance,
     };
     Ok(play("equip_item", vec![(EQUIP_ITEM_TYPE_INDEX, equip)]))
@@ -1763,7 +1781,7 @@ fn storage(scene: &Scene<'_>) -> Result<nw_messages::ContainerRef, String> {
 fn store(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     let (_, item) =
         bag_stack(scene, |item| item.max_durability == 0).ok_or("the bag has no stack to store")?;
-    notes.stored = Some(item.instance);
+    notes.stored = Some(item.item_index);
     let stack = Fill::MoveStack {
         container: storage(scene)?,
         instance: item.instance,
@@ -1772,18 +1790,18 @@ fn store(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(play("storage_put", vec![(GIVE_ITEM_TYPE_INDEX, stack)]))
 }
 
-/// Takes the stack back. A stack that joined another one in the storage has no own instance any
-/// more.
+/// Takes the stack back. It has another instance in the storage (Observed:
+/// `storage_open_deposit_withdraw_transfer` 19.6 s, each stack with no durability).
 fn take_back(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
-    let instance = notes.stored.ok_or("the bot stored nothing")?;
+    let index = notes.stored.ok_or("the bot stored nothing")?;
     let item = scene
         .world
         .holdings()
-        .stored(&instance)
+        .stored_of(index)
         .ok_or("the stored stack is not in the storage list")?;
     let stack = Fill::MoveStack {
         container: storage(scene)?,
-        instance,
+        instance: item.instance,
         quantity: item.quantity,
     };
     Ok(play("storage_take", vec![(TAKE_ITEM_TYPE_INDEX, stack)]))
@@ -1961,22 +1979,10 @@ fn faction_member(scene: &Scene<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The camp skin in use, or the first camp.
-fn own_camp_skin(scene: &Scene<'_>) -> u32 {
-    let skin = scene.world.holdings().camp_skin();
-    skin.unwrap_or_else(|| lowercase_crc32(FIRST_CAMP))
-}
-
-fn camp(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let [x, y, z] = own_place(scene)?;
-    let camp = Fill::Structure {
-        place: [x, y + STRUCTURE_NORTH_M, z],
-        rotation: STRUCTURE_ROTATION,
-        what: own_camp_skin(scene),
-        slot: None,
-        own_id: own_id(scene)?,
-    };
-    Ok(play("camp", vec![(PLACE_STRUCTURE_TYPE_INDEX, camp)]))
+fn place_camp(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let placement = camp::placement(&guide, scene)?;
+    Ok(play(camp::CAMP_RECIPE, vec![placement]))
 }
 
 /// Opens the skin screen of the own camp.
@@ -1997,11 +2003,12 @@ fn camp_edit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     }))
 }
 
-fn camp_skin(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+fn camp_skin(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     if !scene.world.holdings().camped() {
         return Err("the bot has no camp".to_owned());
     }
-    let skin = Fill::CampSkin(own_camp_skin(scene));
+    let guide = guide_of(notes)?;
+    let skin = Fill::CampSkin(camp::skin(&guide, scene.world)?);
     Ok(play("camp_skin", vec![(SET_CAMP_SKIN_TYPE_INDEX, skin)]))
 }
 
@@ -2333,10 +2340,20 @@ fn queue_join(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     ))
 }
 
+/// Takes the next pronoun. The screen sends the title with it (`Playthrough_Part_21`
+/// 1793814810179 ms), and the bot keeps its own.
 fn pronoun(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let own = scene.world.holdings().pronoun().unwrap_or_default();
+    let held = scene.world.holdings();
+    let own = held.pronoun().unwrap_or_default();
     let next = Fill::Pronoun((own + 1) % PRONOUN_TYPE_COUNT);
-    Ok(play("pronoun", vec![(SET_PRONOUN_TYPE_INDEX, next)]))
+    let title = Fill::Title(held.title().unwrap_or_default());
+    Ok(play(
+        "pronoun",
+        vec![
+            (SET_TITLE_TYPE_INDEX, title),
+            (SET_PRONOUN_TYPE_INDEX, next),
+        ],
+    ))
 }
 
 fn ride(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
@@ -2591,9 +2608,13 @@ fn war_joined(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(result(scene, notes, joined, "the war sign-up did not come"))
 }
 
+/// The first page of the war's signup list, which each war screen asks for.
+fn signup_page() -> (u64, Fill) {
+    (REQUEST_SIGNUP_LIST_TYPE_INDEX, Fill::Page(FIRST_PAGE))
+}
+
 fn war_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let page = (REQUEST_SIGNUP_LIST_TYPE_INDEX, Fill::Page(FIRST_PAGE));
-    use_level_object(scene, "war_board", WAR_BOARD, vec![page])
+    use_level_object(scene, "war_board", WAR_BOARD, vec![signup_page()])
 }
 
 fn buy_horse(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
@@ -3093,11 +3114,21 @@ impl At {
             Self::Place(place) => match distance(scene.here, place) {
                 near if near <= NEAR_PLACE_M => Ok(None),
                 way if way <= MOST_WAY_M => Ok(Some(QuestNext::Walk {
-                    to: place,
+                    to: place.into(),
                     arrive_m: ARRIVE_M,
                 })),
                 way => Err(format!("its place is {way:.0} m away")),
             },
+            Self::Open => {
+                let way = Self::Place(OPEN_GROUND).way(errands, scene)?;
+                let left_m = distance(scene.here, OPEN_GROUND);
+                Ok(way.or_else(|| {
+                    (left_m > OPEN_GROUND_NEAR_M).then_some(QuestNext::Walk {
+                        to: OPEN_GROUND.into(),
+                        arrive_m: ARRIVE_M,
+                    })
+                }))
+            }
             Self::Anywhere | Self::HouseOwner => Ok(None),
         }
     }
@@ -3140,7 +3171,10 @@ impl Visit {
                     hold_ms,
                 }
             }
-            Doing::Walk(to, arrive_m) => QuestNext::Walk { to, arrive_m },
+            Doing::Walk(to, arrive_m) => QuestNext::Walk {
+                to: to.into(),
+                arrive_m,
+            },
             Doing::Fight(at) => QuestNext::Fight { at },
             Doing::Wait => QuestNext::Stand,
             Doing::Seen => {
@@ -3175,6 +3209,12 @@ pub struct Tour {
     notes: Notes,
     /// The time before which it plays no way to a stop, ms.
     way_from_ms: u64,
+    /// When it was last between two acts of one stop, ms.
+    acting_ms: Option<u64>,
+    /// Where it last stood on the floor.
+    floor: Option<[f32; 2]>,
+    /// Since when it goes back there, ms.
+    off_since_ms: Option<u64>,
 }
 
 impl Default for Tour {
@@ -3183,6 +3223,9 @@ impl Default for Tour {
             visits: vec![Visit::default(); STOPS.len()],
             notes: Notes::default(),
             way_from_ms: 0,
+            acting_ms: None,
+            floor: None,
+            off_since_ms: None,
         }
     }
 }
@@ -3199,9 +3242,41 @@ impl Tour {
         }
     }
 
+    /// The way back to the floor of a bot that stands on a thing over it (live 2026-12-26
+    /// 02:50:40 UTC: it stood still on a leaning beam, and the stop rule ended the session). It
+    /// goes straight there, for the way finder knows no floor beside such a thing.
+    fn off_a_thing(&mut self, scene: &Scene<'_>) -> Option<QuestNext> {
+        let over_floor = scene.world.own_state().is_some_and(is_over_floor)
+            && !scene.world.swims()
+            && !scene.world.mounted();
+        if !over_floor && self.off_since_ms.is_none() {
+            self.floor = Some(scene.here);
+            return None;
+        }
+        let since_ms = *self.off_since_ms.get_or_insert(scene.now_ms);
+        let left = self
+            .floor
+            .map(|floor| (floor, distance(scene.here, floor)))
+            .filter(|(_, left_m)| *left_m > FLOOR_ARRIVE_M);
+        // out of time it goes on, and tries again only after it was on the floor
+        let gives_up = scene.now_ms.saturating_sub(since_ms) >= OFF_A_THING_MS;
+        if left.is_none() || gives_up && !over_floor {
+            self.off_since_ms = None;
+        }
+        let (floor, left_m) = left.filter(|_| !gives_up)?;
+        let part = (STRAIGHT_M / left_m).min(1.0);
+        let [x, y] = scene.here;
+        let to = [x + (floor[0] - x) * part, y + (floor[1] - y) * part];
+        Some(QuestNext::Walk {
+            to: to.into(),
+            arrive_m: FLOOR_ARRIVE_M,
+        })
+    }
+
     /// The next step of the tour; `None` when no stop is due.
     pub fn step(&mut self, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
         self.notes.guide = Some(Arc::clone(errands.guide()));
+        let off = self.off_a_thing(scene);
         for (stop, visit) in STOPS.iter().zip(&mut self.visits) {
             let Some(act) = stop.acts.get(visit.played) else {
                 continue;
@@ -3232,6 +3307,9 @@ impl Tour {
                     }
                     Ok(next)
                 }
+                Ok(None) if off.is_some() && matches!(stop.at, At::Anywhere) => {
+                    return off;
+                }
                 Ok(None) if scene.now_ms < self.notes.from_ms => Ok(QuestNext::Stand),
                 Ok(None) => visit.play(*act, scene, &mut self.notes),
                 Err(why) => Err(why),
@@ -3239,6 +3317,9 @@ impl Tour {
             match next {
                 Ok(next) => {
                     visit.put_off = None;
+                    self.acting_ms = (1..stop.acts.len())
+                        .contains(&visit.played)
+                        .then_some(scene.now_ms);
                     return Some(next);
                 }
                 Err(why) => visit.put_off = Some((why, scene.now_ms + AGAIN_MS)),
@@ -3251,6 +3332,12 @@ impl Tour {
         }
         self.way_from_ms = scene.now_ms + WAY_AGAIN_MS;
         Some(out)
+    }
+
+    /// Whether the bot is between two acts of a stop, which its other chores would undo.
+    pub fn acts(&self, now_ms: u64) -> bool {
+        self.acting_ms
+            .is_some_and(|acting_ms| now_ms.saturating_sub(acting_ms) <= ACTING_MS)
     }
 
     /// One report line for each stop.
@@ -3281,6 +3368,9 @@ mod tests {
     use nw_messages::travel::PlotRef;
     use nw_messages::travel_states::{CampRef, CampingState, HouseDataRef, PlayerHousingState};
     use nw_messages::war_signup::SIDE_DEFENDER;
+
+    use crate::hang::HANG_DISTANCE;
+    use crate::sends::Need;
 
     use super::*;
     use crate::brain::ACTIONS;
@@ -4072,6 +4162,153 @@ mod tests {
                 (false, _) => panic!("{name} is listed more than once"),
             }
         }
+    }
+
+    /// Live 2026-12-26 02:23:41 UTC: a recipe with no value for its message ended the session.
+    #[test]
+    fn an_act_gives_each_value_that_its_recipe_needs() {
+        let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
+        let world = World::default();
+        let mut played = 0;
+        for act in STOPS.iter().flat_map(|stop| stop.acts) {
+            let Ok(Doing::Play(play)) = act_in(*act, &world, &mut Notes::default()) else {
+                continue;
+            };
+            played += 1;
+            let recipe = recipes
+                .iter()
+                .find(|recipe| recipe.name == play.recipe)
+                .expect("a recipe");
+            for (type_index, ..) in recipe.sends() {
+                let given = !play.choices.sends(type_index)
+                    || play.choices.fill(type_index).is_some()
+                    || Need::of(type_index) != Some(Need::Own);
+                assert!(given, "{}: {type_index} has no value", recipe.name);
+            }
+        }
+        assert!(played > 1);
+    }
+
+    #[test]
+    fn a_bot_goes_back_to_the_floor_before_an_act() {
+        const FLOOR: [f32; 2] = [5.0, 5.0];
+        const BEAM: [f32; 2] = [9.0, 5.0];
+        const HALF_WAY: [f32; 2] = [7.0, 5.0];
+        let on_floor = World::default().over_floor(HANG_DISTANCE - 1);
+        let on_beam = World::default().over_floor(HANG_DISTANCE);
+        let steps = |walk: &[(&World, [f32; 2], u64)]| {
+            let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+            let mut tour = Tour::default();
+            let mut step = |(world, here, now_ms): (&World, [f32; 2], u64)| {
+                let scene = Scene {
+                    world,
+                    here,
+                    now_ms,
+                    near: &[],
+                };
+                match tour.step(&mut errands, &scene) {
+                    Some(QuestNext::Walk { to, .. }) => Some(to.place),
+                    Some(QuestNext::Play { .. }) => None,
+                    next => panic!("neither a walk nor an act: {next:?}"),
+                }
+            };
+            walk.iter().map(|at| step(*at)).collect::<Vec<_>>()
+        };
+        let then = ACT_PAUSE_MS;
+        assert_eq!(
+            steps(&[
+                (&on_floor, FLOOR, 0),
+                (&on_beam, BEAM, then),
+                (&on_floor, HALF_WAY, then + 1),
+                (&on_floor, FLOOR, then + 2),
+            ]),
+            [
+                None,
+                Some([BEAM[0] - STRAIGHT_M, BEAM[1]]),
+                Some(FLOOR),
+                None
+            ],
+            "a flat place on the way does not end the walk"
+        );
+        assert_eq!(
+            steps(&[
+                (&on_floor, FLOOR, 0),
+                (&on_beam, BEAM, then),
+                (&on_beam, BEAM, then + OFF_A_THING_MS),
+            ])[2],
+            None,
+            "it goes on where it cannot get off"
+        );
+        let mut tour = Tour::default();
+        let late = then + OFF_A_THING_MS;
+        let mut walks = |world: &World, here: [f32; 2], now_ms: u64| {
+            let scene = Scene {
+                world,
+                here,
+                now_ms,
+                near: &[],
+            };
+            tour.off_a_thing(&scene).is_some()
+        };
+        assert!(!walks(&on_floor, FLOOR, 0));
+        assert!(walks(&on_beam, BEAM, then));
+        assert!(!walks(&on_beam, BEAM, late));
+        assert!(!walks(&on_beam, BEAM, late + 1), "no new try from there");
+        assert!(!walks(&on_floor, FLOOR, late + 2));
+        assert!(walks(&on_beam, BEAM, late + 3), "it was on the floor");
+    }
+
+    #[test]
+    fn a_bot_goes_back_to_the_open_ground_before_each_move() {
+        const FAR_M: f32 = 60.0;
+        let world = World::default();
+        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+        let mut tour = Tour::default();
+        let [east, north] = OPEN_GROUND;
+        for (now_ms, off_m) in [(0, 0.0), (1, FAR_M), (2, NEAR_PLACE_M - 1.0), (3, ARRIVE_M)] {
+            let scene = Scene {
+                world: &world,
+                here: [east, north + off_m],
+                now_ms: now_ms * ACT_PAUSE_MS,
+                near: &[],
+            };
+            let next = tour.step(&mut errands, &scene);
+            if off_m > OPEN_GROUND_NEAR_M {
+                let Some(QuestNext::Walk { to, .. }) = next else {
+                    panic!("no walk back from {off_m} m: {next:?}");
+                };
+                assert_eq!(to.place, OPEN_GROUND);
+            } else {
+                assert!(matches!(next, Some(QuestNext::Play { .. })), "{next:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_chore_comes_between_two_acts_of_a_stop() {
+        let world = World::default();
+        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+        let mut tour = Tour::default();
+        let mut acts = Vec::new();
+        let mut now_ms = 0;
+        while acts.len() < 2 {
+            let scene = Scene {
+                world: &world,
+                here: OPEN_GROUND,
+                now_ms,
+                near: &[],
+            };
+            if let Some(QuestNext::Play { .. }) = tour.step(&mut errands, &scene) {
+                acts.push(tour.acts(now_ms));
+            }
+            now_ms += ACT_PAUSE_MS;
+        }
+        assert_eq!(
+            acts,
+            [false, true],
+            "the emote is one act, the moves are more"
+        );
+        assert!(!tour.acts(now_ms + ACTING_MS));
     }
 
     #[test]

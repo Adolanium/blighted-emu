@@ -10,14 +10,17 @@
 //! the forward key ([`WayMap::climb`]).
 //!
 //! A door that a player passes by its use ([`WayDoor`]) joins two places that no step joins, and
-//! so does a jump pad ([`WayPad`]).
+//! so does a jump pad ([`WayPad`]). A narrow opening that lies between the middles of the cells
+//! joins two floors as well ([`WayGap`]).
 //!
 //! The file is [`WAY_MAP_MAGIC`], [`WAY_MAP_VERSION`], then a zlib stream: the number of doors,
 //! and per door its id, its name ([`DoorName`]), its place and the places on its two sides; the
 //! number of jump pads, and per pad its place, the number of its landings and each of them; then
 //! the cell size, the number of chunks, and per chunk its column and row, the number of floors of
 //! each cell, row by row from the south, and the floors (height in decimetres, step bits, climb
-//! bits, [`GroundKind`]). All numbers are little-endian.
+//! bits, [`GroundKind`]); then the number of floors with gaps, and per floor its cell, its index,
+//! the number of its gaps, and per gap the cell and the index of the floor it leads to, the
+//! number of its corners and each of them. All numbers are little-endian.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -30,7 +33,7 @@ use thiserror::Error;
 /// The first 4 bytes of a way map file.
 pub const WAY_MAP_MAGIC: [u8; 4] = *b"NWWY";
 /// The version of the file format.
-pub const WAY_MAP_VERSION: u16 = 6;
+pub const WAY_MAP_VERSION: u16 = 7;
 /// Cells on a side of a chunk.
 pub const CHUNK_SIDE: usize = 32;
 /// Cells of a chunk.
@@ -228,6 +231,15 @@ pub struct WayPad {
     pub landings: Vec<[f32; 3]>,
 }
 
+/// A narrow opening that a player walks through, though no straight step leads through it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WayGap {
+    /// The floor it leads to.
+    pub to: FloorRef,
+    /// The corners of the walk to that floor, east and north, m.
+    pub through: Vec<[f32; 2]>,
+}
+
 /// The way map of a level.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WayMap {
@@ -236,6 +248,8 @@ pub struct WayMap {
     chunks: BTreeMap<[u16; 2], Chunk>,
     doors: Vec<WayDoor>,
     pads: Vec<WayPad>,
+    /// By the floor they start at.
+    gaps: BTreeMap<FloorRef, Vec<WayGap>>,
 }
 
 /// The chunk of `cell` and the cell's index in it; `None` for a cell outside every map.
@@ -266,6 +280,7 @@ impl WayMap {
             chunks: BTreeMap::new(),
             doors: Vec::new(),
             pads: Vec::new(),
+            gaps: BTreeMap::new(),
         }
     }
 
@@ -289,6 +304,17 @@ impl WayMap {
     /// The jump pads.
     pub fn pads(&self) -> &[WayPad] {
         &self.pads
+    }
+
+    /// The same map with the gaps `gaps`, by the floor they start at.
+    #[must_use]
+    pub fn with_gaps(self, gaps: BTreeMap<FloorRef, Vec<WayGap>>) -> Self {
+        Self { gaps, ..self }
+    }
+
+    /// The gaps, by the floor they start at.
+    pub const fn gaps(&self) -> &BTreeMap<FloorRef, Vec<WayGap>> {
+        &self.gaps
     }
 
     /// Sets the floors of the chunk `key`: those of each cell of [`cells_of`], lowest first, at
@@ -414,8 +440,7 @@ impl WayMap {
         let mut bytes = WAY_MAP_MAGIC.to_vec();
         bytes.extend(WAY_MAP_VERSION.to_le_bytes());
         let mut out = ZlibEncoder::new(bytes, Compression::default());
-        let doors = u32::try_from(self.doors.len()).unwrap_or(u32::MAX);
-        out.write_all(&doors.to_le_bytes())?;
+        write_count(&mut out, self.doors.len())?;
         for door in &self.doors {
             out.write_all(&door.id.to_le_bytes())?;
             out.write_all(&[door.name as u8])?;
@@ -423,21 +448,18 @@ impl WayMap {
                 out.write_all(&part.to_le_bytes())?;
             }
         }
-        let pads = u32::try_from(self.pads.len()).unwrap_or(u32::MAX);
-        out.write_all(&pads.to_le_bytes())?;
+        write_count(&mut out, self.pads.len())?;
         for pad in &self.pads {
-            let landings = u32::try_from(pad.landings.len()).unwrap_or(u32::MAX);
             for part in pad.place {
                 out.write_all(&part.to_le_bytes())?;
             }
-            out.write_all(&landings.to_le_bytes())?;
+            write_count(&mut out, pad.landings.len())?;
             for part in pad.landings.as_flattened() {
                 out.write_all(&part.to_le_bytes())?;
             }
         }
         out.write_all(&self.cell_m.to_le_bytes())?;
-        let count = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
-        out.write_all(&count.to_le_bytes())?;
+        write_count(&mut out, self.chunks.len())?;
         for (key, chunk) in &self.chunks {
             for part in key {
                 out.write_all(&part.to_le_bytes())?;
@@ -449,6 +471,18 @@ impl WayMap {
             for floor in &chunk.floors {
                 let [low, high] = floor.height.to_le_bytes();
                 out.write_all(&[low, high, floor.steps, floor.climbs, floor.kind as u8])?;
+            }
+        }
+        write_count(&mut out, self.gaps.len())?;
+        for (from, gaps) in &self.gaps {
+            write_floor_ref(&mut out, *from)?;
+            write_count(&mut out, gaps.len())?;
+            for gap in gaps {
+                write_floor_ref(&mut out, gap.to)?;
+                write_count(&mut out, gap.through.len())?;
+                for part in gap.through.as_flattened() {
+                    out.write_all(&part.to_le_bytes())?;
+                }
             }
         }
         Ok(out.finish()?)
@@ -517,8 +551,42 @@ impl WayMap {
                 return Err(WayMapError::ChunkTwice(key));
             }
         }
+        for _ in 0..u32::from_le_bytes(array(&mut stream)?) {
+            let from = floor_ref(&mut stream)?;
+            let gaps = (0..u32::from_le_bytes(array(&mut stream)?))
+                .map(|_| {
+                    let to = floor_ref(&mut stream)?;
+                    let through = (0..u32::from_le_bytes(array(&mut stream)?))
+                        .map(|_| floats(&mut stream))
+                        .collect::<io::Result<_>>()?;
+                    Ok(WayGap { to, through })
+                })
+                .collect::<io::Result<_>>()?;
+            map.gaps.insert(from, gaps);
+        }
         Ok(map)
     }
+}
+
+/// Writes the number of the parts that follow.
+fn write_count(out: &mut impl Write, count: usize) -> io::Result<()> {
+    out.write_all(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes())
+}
+
+fn write_floor_ref(out: &mut impl Write, at: FloorRef) -> io::Result<()> {
+    for part in at.cell {
+        out.write_all(&part.to_le_bytes())?;
+    }
+    out.write_all(&[at.floor])
+}
+
+fn floor_ref(stream: &mut impl Read) -> io::Result<FloorRef> {
+    let cell = [
+        i32::from_le_bytes(array(stream)?),
+        i32::from_le_bytes(array(stream)?),
+    ];
+    let [floor] = array(stream)?;
+    Ok(FloorRef { cell, floor })
 }
 
 /// The next `N` bytes of `stream`.
@@ -572,6 +640,19 @@ mod tests {
             place: [65.0, 1.0, 10.0],
             landings: vec![[67.0, 1.0, 10.4], [69.0, 1.0, 12.9]],
         }])
+        .with_gaps(BTreeMap::from([(
+            FloorRef {
+                cell: [33, 0],
+                floor: 1,
+            },
+            vec![WayGap {
+                to: FloorRef {
+                    cell: [34, 0],
+                    floor: 0,
+                },
+                through: vec![[67.5, 1.5], [68.0, 1.5]],
+            }],
+        )]))
     }
 
     #[test]

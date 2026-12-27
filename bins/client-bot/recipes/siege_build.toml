@@ -1,0 +1,138 @@
+name = "siege_build"
+action = "siege_build"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/fort-equipements-territory-f3f87c484f8040ed/fort-equipements-territory/dtls/ledger.bin"
+connection = "2122518862816:0"
+from_ms = 1782906268380
+to_ms = 1782906269680
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages (turrets) reads the 2646 and writes it back; the bot fills the structure, the facet target of its DefensiveStructureInteractionComponent and the weapon",
+]
+note = "a defender builds another weapon in the place of a ballista of its fort: the interaction (kind 62 OpenTurretSelection, no name) opens the weapon screen (2617), the choice goes out as 2646, and the screen ends the interaction (2473); recorded inputs: 59 ui_click, 107 rotate_yaw_mouse, 159 fishing_primary_release, 171 rotate_pitch_mouse, 315 aim_shoot_hold, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 439 rotate_character, 536 fishing_primary_hold, 567 attack_primary_release, 590 aim_shoot_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 2933
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 15
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2646
+record = 3015
+after_frame = 26
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 3037
+after_frame = 34
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

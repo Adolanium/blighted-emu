@@ -549,6 +549,14 @@ impl Holdings {
             .find(|item| item.quantity > 0 && item.instance == *instance)
     }
 
+    /// A stack of the item `index` in a storage.
+    pub fn stored_of(&self, index: u32) -> Option<&ItemRecord> {
+        self.storages
+            .values()
+            .flatten()
+            .find(|item| item.quantity > 0 && item.item_index == index)
+    }
+
     /// The own gear set of the number `loadout`, once its state came.
     pub fn loadout(&self, loadout: u8) -> Option<&Loadout> {
         self.loadouts.get(usize::from(loadout))
@@ -773,13 +781,17 @@ mod tests {
                 ..GlobalStorageState::default()
             })
         };
+        const ITEM: u32 = 7;
         let stack = ItemRecord {
+            item_index: ITEM,
             quantity: 3,
             instance: STACK,
             ..ItemRecord::EMPTY_SLOT
         };
         held.read(&storage(KeyedList::full(1, vec![(STORAGE, vec![stack])])));
         assert_eq!(held.stored(&STACK).map(|item| item.quantity), Some(3));
+        assert_eq!(held.stored_of(ITEM).map(|item| item.instance), Some(STACK));
+        assert_eq!(held.stored_of(ITEM + 1), None);
         held.read(&storage(KeyedList::Changes(vec![MapChange {
             key: STORAGE,
             version: Some(2),

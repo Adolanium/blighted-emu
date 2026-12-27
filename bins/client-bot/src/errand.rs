@@ -21,7 +21,7 @@ use nw_formats::quest_guide::{
     QuestGuide, ServiceKind, station_type,
 };
 use nw_messages::client_input::{
-    Bit8, CRAFTING_STATION_KIND, GATHER_KIND, InteractionRequest, LOOT_KIND,
+    ADD_TO_JOURNAL_KIND, Bit8, CRAFTING_STATION_KIND, GATHER_KIND, InteractionRequest, LOOT_KIND,
     OPEN_DUNGEON_MENU_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
 };
 use nw_messages::contracts::SEARCH_CONTRACTS_TYPE_INDEX;
@@ -38,6 +38,7 @@ use nw_messages::shop::PURCHASE_ITEM_TYPE_INDEX;
 use nw_messages::{RAW_ID_LEN, facet_of_raw_id};
 
 use crate::brain::distance;
+use crate::camp;
 use crate::dungeon::WayIn;
 use crate::growth::Progress;
 use crate::pairs::ALONE;
@@ -46,6 +47,7 @@ use crate::quest::{
 };
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
+use crate::ways::Goal;
 use crate::world::World;
 
 /// The recipe of a use of an object by hand.
@@ -94,6 +96,9 @@ const STORAGE_CLOSE_RECIPE: &str = "storage_close";
 const BOARD_ANSWER_MS: u64 = 2_000;
 /// The recipe of a purchase from an NPC's shop.
 pub const SHOP_RECIPE: &str = "shop_buy";
+/// The recipe that puts a lore note into the journal (Observed: 10 of 10 quest notes of
+/// `99c_msq_01_periville`, `99d_msq_03_thorpebackstory` and `1126_0103_amateuradventurer`).
+const LORE_RECIPE: &str = "add_to_journal";
 /// The satchel on the beach of the tutorial: the level id at the start of its card id, the name
 /// its interaction carries, and what its container's facet target adds to its entity (retail
 /// `newchar-retail-2026-09-18` 1792695863085; the same in 23 takes of 11 characters).
@@ -169,12 +174,37 @@ const SOLO_CAPACITY: u32 = 1;
 pub const USE_REACH_M: f32 = 1.5;
 /// A card this near the place of a guide object is that object, m.
 pub const OBJECT_MATCH_M: f32 = 2.0;
+/// How near a player uses a big object that its own body keeps them off, m (Observed: the
+/// `InteractionRadius` of the navigator's altar in `VariationData`).
+const BIG_OBJECT_M: f32 = 3.25;
+/// How long a bot that near on the floor of an object tries to come nearer, ms (our choice: a run
+/// of that length takes 0.6 s).
+const BIG_OBJECT_MS: u64 = 2_000;
+/// How long the bot looks for the way to an object on the floor over or under it before it uses it
+/// from there, ms (our choice, less than the wait of the stop rule, [`crate::hang`]).
+const OTHER_FLOOR_MS: u64 = 5_000;
 /// How long an object the bot used stays out of its choice, ms.
 pub const OBJECT_AGAIN_MS: u64 = 15_000;
+/// How much farther an object counts for each try the bot made at it within [`TRIED_FOR_MS`], m:
+/// the bot goes on to a fresh one, and a lone object is no worse off (live 2026-12-26 01:59:59
+/// UTC: a bot went 24 times to two crates it had opened, and more stood behind them).
+const TRY_COSTS_M: f32 = 100.0;
+/// How long the bot keeps such a try in mind, ms.
+const TRIED_FOR_MS: u64 = 300_000;
+/// How long the bot strikes at an object that does not break before it leaves it alone, ms, and
+/// how near it stands then, m (live 2026-12-26 01:58:16 UTC: a bot struck 5 minutes at an anchor
+/// that was gone).
+const STRIKE_FOR_MS: u64 = 30_000;
+const STRIKE_NEAR_M: f32 = 5.0;
+/// How long a spent object stays out after the bot saw it so, ms: the bot goes on to others that
+/// are farther than its view (retail's flint grows back in 60 to 90 s, a wall cannon in 31 s).
+const SPENT_AGAIN_MS: u64 = 30_000;
 /// How long a source may give nothing before the bot tries the next one, ms.
 pub const SOURCE_WAIT_MS: u64 = 300_000;
 /// How long a source that gave nothing stays out, ms.
 pub const SOURCE_AGAIN_MS: u64 = 900_000;
+/// How long a held item may take to count for its task before the bot gets it again, ms.
+pub const HELD_COUNT_MS: u64 = 5_000;
 /// An object this near one of the task's places is preferred to one elsewhere, m.
 pub const TASK_AREA_M: f32 = 120.0;
 /// The share of a recipe's fee a station takes: one of this many parts ([`station_fee`]).
@@ -199,6 +229,10 @@ const TOOL_WEAR_MS: u64 = 30_000;
 /// How long the result of a refining may take, ms: the craft plays, and its item and its points
 /// come 1.1 s after its call (Observed: 30 of 30 retail refinings).
 const REFINE_RESULT_MS: u64 = 20_000;
+/// Another place must be this much nearer than the one the bot goes to before the bot turns to it,
+/// m (our choice; live 2026-12-26 02:40:03 to 02:40:50 UTC: a bot turned to and fro between two
+/// stations, each 104 m off).
+const KEEPS_M: f32 = 30.0;
 /// Marks the key of a step beside the keys of the items.
 const STEP_KEY: char = '#';
 /// The bytes of a GDE id at the start of an object id.
@@ -211,6 +245,8 @@ pub struct Rounds {
     tried: Vec<usize>,
     /// Since when the bot stands at the current place, ms.
     arrived_ms: Option<u64>,
+    /// When the first place was tried with no progress, ms.
+    missed_ms: Option<u64>,
 }
 
 /// How [`Rounds`] goes through its places.
@@ -262,8 +298,15 @@ impl Rounds {
         } else if now_ms.saturating_sub(*self.arrived_ms.get_or_insert(now_ms)) >= rule.wait_ms {
             self.tried.push(index);
             self.arrived_ms = None;
+            self.missed_ms.get_or_insert(now_ms);
         }
         Some(place)
+    }
+
+    /// How long ago the first place was tried with no progress, ms; `None` when none was yet.
+    pub fn missed_for(&self, now_ms: u64) -> Option<u64> {
+        self.missed_ms
+            .map(|missed_ms| now_ms.saturating_sub(missed_ms))
     }
 }
 
@@ -330,15 +373,49 @@ impl ObjectUse<'_> {
     }
 }
 
+/// How much nearer a bot must come to the place it walks to for its walk to count as progress, m.
+pub const APPROACH_M: f32 = 25.0;
+
+/// The walk of a bot to one place, for a wait that does not run while the bot still comes nearer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Approach {
+    /// The place, east and north, m.
+    to: [f32; 2],
+    /// The least distance to it that counted, m.
+    best_m: f32,
+}
+
+impl Approach {
+    /// Whether the bot at `here`, whose next step is `next`, came [`APPROACH_M`] nearer to the
+    /// place of the walk `kept` since the last time this was so; `kept` follows the walk.
+    pub fn nears(kept: &mut Option<Self>, next: &QuestNext, here: [f32; 2]) -> bool {
+        let QuestNext::Walk { to, .. } = next else {
+            return false;
+        };
+        let away_m = distance(here, to.place);
+        let same = kept.filter(|walk| walk.to == to.place);
+        if same.is_some_and(|walk| away_m > walk.best_m - APPROACH_M) {
+            return false;
+        }
+        *kept = Some(Self {
+            to: to.place,
+            best_m: away_m,
+        });
+        same.is_some()
+    }
+}
+
 /// What the bot tries for one item or step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Attempt {
     /// The index of the source it tries.
     source: usize,
     /// How many of the item it had when the source gave some last.
     have: u32,
-    /// Since when, ms.
+    /// Since when, ms; the bot's approach to its place starts it over.
     since_ms: u64,
+    /// That approach.
+    approach: Option<Approach>,
 }
 
 /// Something a player opens in the world and works in until it closes it.
@@ -386,9 +463,13 @@ pub struct Errands {
     /// The objects the bot used, by the bits of their east and north, and until when each stays
     /// out, ms.
     used: BTreeMap<[u32; 2], u64>,
+    /// How many times the bot tried the object at a place, and when it did last, ms.
+    tries: BTreeMap<[u32; 2], (u16, u64)>,
     /// What the bot tries for each item, by lowercase id, and for each step, by [`STEP_KEY`] and
     /// its lowercase id.
     attempts: BTreeMap<String, Attempt>,
+    /// The step whose item is in the bag and does not count yet, and since when, ms.
+    held: Option<(String, u64)>,
     /// The sources that gave nothing, by lowercase item id and source index, and until when
     /// each stays out, ms.
     dry: BTreeMap<(String, usize), u64>,
@@ -407,6 +488,16 @@ pub struct Errands {
     /// The quest from a recipe the bot asked for (its objective), and when, ms.
     recipe_quest: Option<(u32, u64)>,
     refined: BTreeSet<String>,
+    /// When the bot last did a part of the work at its camp ([`camp::build`]), ms.
+    camp_ms: Option<u64>,
+    /// The object the bot is near and has not reached, and since when it is that near, ms.
+    beside: Option<([f32; 3], u64)>,
+    /// The place of the object the bot goes to or is at, east and north, m.
+    bound: Option<[f32; 2]>,
+    /// The place of the object the bot strikes, east and north, m.
+    struck: Option<[f32; 2]>,
+    /// The object the bot stands at and strikes, and since when, ms.
+    striking: Option<([f32; 2], u64)>,
     /// The nodes and recipes the bot turned down, each with why.
     turned_down: BTreeMap<String, String>,
 }
@@ -419,7 +510,9 @@ impl Errands {
             guide,
             rng: Rng::new(seed),
             used: BTreeMap::new(),
+            tries: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            held: None,
             dry: BTreeMap::new(),
             door: None,
             talked: None,
@@ -429,6 +522,11 @@ impl Errands {
             refining: None,
             recipe_quest: None,
             refined: BTreeSet::new(),
+            camp_ms: None,
+            beside: None,
+            bound: None,
+            struck: None,
+            striking: None,
             turned_down: BTreeMap::new(),
         }
     }
@@ -473,7 +571,9 @@ impl Errands {
     pub fn enter_level(&mut self, guide: Arc<QuestGuide>) {
         self.guide = guide;
         self.used.clear();
+        self.tries.clear();
         self.attempts.clear();
+        self.held = None;
         self.dry.clear();
         self.door = None;
         self.talked = None;
@@ -482,6 +582,10 @@ impl Errands {
         self.tool_waits.clear();
         self.refining = None;
         self.recipe_quest = None;
+        self.camp_ms = None;
+        self.beside = None;
+        self.struck = None;
+        self.striking = None;
     }
 
     /// The guide of the level the bot is in.
@@ -494,6 +598,70 @@ impl Errands {
         self.rng.next()
     }
 
+    /// Whether the bot at `here` is within `reach_m` of `place`, on its floor. When it comes no
+    /// nearer, it is there after [`BIG_OBJECT_MS`] within [`BIG_OBJECT_M`], and on another floor
+    /// after [`OTHER_FLOOR_MS`]: then no way led on.
+    pub fn reached(
+        &mut self,
+        world: &World,
+        here: [f32; 2],
+        now_ms: u64,
+        place: [f32; 3],
+        reach_m: f32,
+    ) -> bool {
+        self.bound = Some(flat(place));
+        let away_m = distance(here, flat(place));
+        let on_floor = world
+            .own_place()
+            .is_none_or(|own| Goal::from(place).is_on_floor(own.z()));
+        let (near_m, wait_ms) = if on_floor {
+            (reach_m.max(BIG_OBJECT_M), BIG_OBJECT_MS)
+        } else {
+            (reach_m, OTHER_FLOOR_MS)
+        };
+        if away_m > near_m || on_floor && away_m <= reach_m {
+            self.beside = None;
+            return away_m <= near_m;
+        }
+        let known = self.beside.filter(|(known, _)| *known == place);
+        let (_, since_ms) = *self.beside.insert(known.unwrap_or((place, now_ms)));
+        now_ms.saturating_sub(since_ms) >= wait_ms
+    }
+
+    /// How far `place` is from `here` for a choice among places, m: the one the bot goes to already
+    /// counts as nearer ([`KEEPS_M`]).
+    fn way_m(&self, here: [f32; 2], place: [f32; 3]) -> f32 {
+        let place = flat(place);
+        let kept_m = if self.bound == Some(place) {
+            KEEPS_M
+        } else {
+            0.0
+        };
+        distance(here, place) - kept_m
+    }
+
+    /// The nearest station of `guide` of a kind that `wanted` takes, with the name of that kind
+    /// and the kind.
+    fn nearest_station<'g>(
+        &self,
+        guide: &'g QuestGuide,
+        here: [f32; 2],
+        wanted: impl Fn(&str) -> bool,
+    ) -> Option<(&'g GuideStation, &'g str, &'g str)> {
+        guide
+            .stations
+            .iter()
+            .filter_map(|station| {
+                let index = station.kinds.iter().position(|kind| wanted(kind))?;
+                let name = station.names.get(index)?.as_str();
+                Some((station, name, station.kinds[index].as_str()))
+            })
+            .min_by(|(a, ..), (b, ..)| {
+                self.way_m(here, a.object.place)
+                    .total_cmp(&self.way_m(here, b.object.place))
+            })
+    }
+
     /// The walk to `object` and its use `how`: the interaction names the object, and its end
     /// names the same interaction; `more` are the other values of the recipe's messages.
     pub fn use_object(
@@ -503,15 +671,20 @@ impl Errands {
         how: ObjectUse<'_>,
         more: Vec<(u64, Fill)>,
     ) -> Result<QuestNext, String> {
-        let place = flat(object.place);
-        if distance(scene.here, place) > USE_REACH_M {
+        if !self.reached(
+            scene.world,
+            scene.here,
+            scene.now_ms,
+            object.place,
+            USE_REACH_M,
+        ) {
             return Ok(QuestNext::Walk {
-                to: place,
+                to: object.place.into(),
                 arrive_m: USE_REACH_M,
             });
         }
-        self.used
-            .insert(place.map(f32::to_bits), scene.now_ms + OBJECT_AGAIN_MS);
+        let place = flat(object.place);
+        self.leave_alone(place, scene.now_ms);
         let target = object_raw_id(scene.world, object.id, object.place)
             .ok_or_else(|| format!("no object is in view at {place:?} and the data has no id"))?;
         Ok(QuestNext::Play {
@@ -520,6 +693,34 @@ impl Errands {
             face: place,
             hold_ms: Some(how.hold_ms).filter(|hold_ms| *hold_ms > 0),
         })
+    }
+
+    /// Keeps the object at `place`, which the bot tried now, out of the choice for
+    /// [`OBJECT_AGAIN_MS`].
+    pub fn leave_alone(&mut self, place: [f32; 2], now_ms: u64) {
+        self.leave_out(place, now_ms + OBJECT_AGAIN_MS);
+        let times = self.tries_at(place, now_ms).saturating_add(1);
+        self.tries.insert(place.map(f32::to_bits), (times, now_ms));
+    }
+
+    /// How many times the bot tried the object at `place` in the last [`TRIED_FOR_MS`].
+    fn tries_at(&self, place: [f32; 2], now_ms: u64) -> u16 {
+        self.tries
+            .get(&place.map(f32::to_bits))
+            .filter(|(_, last_ms)| now_ms.saturating_sub(*last_ms) <= TRIED_FOR_MS)
+            .map_or(0, |(times, _)| *times)
+    }
+
+    /// Keeps the object at `place` out of the choice until `until_ms`.
+    fn leave_out(&mut self, place: [f32; 2], until_ms: u64) {
+        self.used.insert(place.map(f32::to_bits), until_ms);
+    }
+
+    /// The task counted: the object the bot strikes broke, and the bot goes on to the next one.
+    pub fn counted(&mut self, now_ms: u64) {
+        if let Some(place) = self.struck.take() {
+            self.leave_alone(place, now_ms);
+        }
     }
 
     /// The choices of the use `how` of the object `target`.
@@ -538,11 +739,12 @@ impl Errands {
         self.used
             .get(&flat(object.place).map(f32::to_bits))
             .is_none_or(|until| scene.now_ms >= *until)
-            && !scene.world.spent_at(object.place, OBJECT_MATCH_M)
+            && !scene.world.is_spent(object, OBJECT_MATCH_M)
     }
 
     /// The nearest of `objects` the bot can use now: one near the task's places before one
-    /// elsewhere, none that it used a moment ago or that is spent.
+    /// elsewhere, none that it used a moment ago or that is spent, and a fresh one before one that
+    /// it tried ([`TRY_COSTS_M`]).
     fn pick<'o>(
         &self,
         scene: &Scene<'_>,
@@ -559,7 +761,9 @@ impl Errands {
             .into_iter()
             .filter(|object| self.may_use(scene, object))
             .map(|object| {
-                let away = distance(scene.here, flat(object.place));
+                let place = flat(object.place);
+                let tried_m = f32::from(self.tries_at(place, scene.now_ms)) * TRY_COSTS_M;
+                let away = self.way_m(scene.here, object.place) + tried_m;
                 (far_from_task(object), away, object)
             })
             .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
@@ -626,6 +830,22 @@ impl Errands {
         self.gather_of(scene, gatherable, std::iter::once(&object), 0)
     }
 
+    /// The object the bot strikes for [`STRIKE_FOR_MS`] now, and it still did not break.
+    fn strikes_in_vain(&mut self, scene: &Scene<'_>) -> Option<[f32; 2]> {
+        let at = self
+            .struck
+            .filter(|at| distance(scene.here, *at) <= STRIKE_NEAR_M);
+        let known = self.striking.filter(|(known, _)| Some(*known) == at);
+        self.striking = at.map(|at| known.unwrap_or((at, scene.now_ms)));
+        let (at, since_ms) = self.striking?;
+        if scene.now_ms.saturating_sub(since_ms) < STRIKE_FOR_MS {
+            return None;
+        }
+        self.struck = None;
+        self.striking = None;
+        Some(at)
+    }
+
     /// The gather of one of `objects`, which are of `gatherable`.
     fn gather_of<'o>(
         &mut self,
@@ -650,17 +870,28 @@ impl Errands {
         {
             return Ok(next);
         }
-        let mut objects = objects.peekable();
-        if objects.peek().is_none() {
+        let objects: Vec<&GuideObject> = objects.collect();
+        if objects.is_empty() {
             return Err(format!("{} has no object in the level", gatherable.id));
+        }
+        for object in &objects {
+            let place = flat(object.place);
+            if distance(scene.here, place) <= TASK_AREA_M
+                && scene.world.is_spent(object, OBJECT_MATCH_M)
+            {
+                self.leave_out(place, scene.now_ms + SPENT_AGAIN_MS);
+            }
+        }
+        if let Some(at) = self.strikes_in_vain(scene) {
+            self.leave_alone(at, scene.now_ms);
         }
         let Some(object) = self.pick(scene, objects) else {
             return Ok(QuestNext::Stand);
         };
         if gatherable.strike {
-            return Ok(QuestNext::Strike {
-                at: flat(object.place),
-            });
+            let at = flat(object.place);
+            self.struck = Some(at);
+            return Ok(QuestNext::Strike { at });
         }
         let (how, films) =
             object_film(&gatherable.id).unwrap_or_else(|| (gather_use(gatherable), Vec::new()));
@@ -737,16 +968,17 @@ impl Errands {
     }
 
     /// The fight with the enemies of kill type `enemy`, which spawn at `places`.
-    fn kill(
-        &mut self,
-        scene: &Scene<'_>,
-        enemy: &str,
-        places: &[[f32; 2]],
-    ) -> Result<QuestNext, String> {
+    fn kill(&mut self, scene: &Scene<'_>, enemy: &str) -> Result<QuestNext, String> {
+        let guide = Arc::clone(&self.guide);
         self.rounds
             .entry(enemy.to_lowercase())
             .or_default()
-            .next(places, KILL_ROUNDS, scene.here, scene.now_ms)
+            .next(
+                guide.spawns_of(enemy),
+                KILL_ROUNDS,
+                scene.here,
+                scene.now_ms,
+            )
             .map(|at| QuestNext::Fight { at })
             .ok_or_else(|| format!("{enemy} has no spawn place in the data"))
     }
@@ -821,8 +1053,8 @@ impl Errands {
                         .is_none_or(|faction| faction == scene.world.faction())
             })
             .min_by(|a, b| {
-                distance(scene.here, flat(a.object.place))
-                    .total_cmp(&distance(scene.here, flat(b.object.place)))
+                self.way_m(scene.here, a.object.place)
+                    .total_cmp(&self.way_m(scene.here, b.object.place))
             })
             .ok_or_else(|| format!("the level has no {kind:?}"))?;
         // A player talks with a keeper before its screen comes.
@@ -912,8 +1144,8 @@ impl Errands {
             .iter()
             .filter(|house| house.cost <= coins && house.standing <= cheapest.standing)
             .min_by(|a, b| {
-                distance(scene.here, flat(a.object.place))
-                    .total_cmp(&distance(scene.here, flat(b.object.place)))
+                self.way_m(scene.here, a.object.place)
+                    .total_cmp(&self.way_m(scene.here, b.object.place))
             })
             .ok_or_else(|| {
                 format!(
@@ -966,7 +1198,7 @@ impl Errands {
         let place = flat(object.place);
         if distance(scene.here, place) > USE_REACH_M {
             return Ok(QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m: USE_REACH_M,
             });
         }
@@ -997,9 +1229,9 @@ impl Errands {
     /// The way to the nearest station of type `station` and its use, with no craft.
     fn station(&mut self, scene: &Scene<'_>, station: &str) -> Result<QuestNext, String> {
         let guide = Arc::clone(&self.guide);
-        let (found, name, _) =
-            nearest_station(&guide, scene.here, |kind| station_type(kind) == station)
-                .ok_or_else(|| format!("the level has no {station} station"))?;
+        let (found, name, _) = self
+            .nearest_station(&guide, scene.here, |kind| station_type(kind) == station)
+            .ok_or_else(|| format!("the level has no {station} station"))?;
         let search = self.station_search(station);
         let mut next = self.use_object(scene, &found.object, station_use(name), vec![search])?;
         if let QuestNext::Play { choices, .. } = &mut next {
@@ -1045,7 +1277,7 @@ impl Errands {
             return Err("no trading post is in view at the task's place".to_owned());
         }
         Ok(QuestNext::Walk {
-            to: *to,
+            to: (*to).into(),
             arrive_m: USE_REACH_M,
         })
     }
@@ -1069,7 +1301,8 @@ impl Errands {
         let seller = sellers
             .iter()
             .min_by(|a, b| {
-                distance(scene.here, flat(a.place)).total_cmp(&distance(scene.here, flat(b.place)))
+                self.way_m(scene.here, a.place)
+                    .total_cmp(&self.way_m(scene.here, b.place))
             })
             .ok_or_else(|| format!("no NPC sells {offer}"))?;
         self.use_object(
@@ -1135,12 +1368,8 @@ impl Errands {
         depth: usize,
     ) -> Result<QuestNext, String> {
         match source {
-            GuideSource::Kill { enemy, places } => self.kill(scene, enemy, places),
-            GuideSource::Skin {
-                enemy,
-                gatherable,
-                places,
-            } => {
+            GuideSource::Kill { enemy } => self.kill(scene, enemy),
+            GuideSource::Skin { enemy, gatherable } => {
                 let guide = Arc::clone(&self.guide);
                 let remains = guide
                     .gatherable(gatherable)
@@ -1167,7 +1396,7 @@ impl Errands {
                     .collect();
                 match self.pick(scene, &bodies) {
                     Some(body) => self.use_object(scene, body, gather_use(remains), Vec::new()),
-                    None => self.kill(scene, enemy, places),
+                    None => self.kill(scene, enemy),
                 }
             }
             GuideSource::Gather { gatherable, tag } => {
@@ -1213,6 +1442,30 @@ impl Errands {
             ),
             GuideSource::Chest => self.open_chest(scene),
             GuideSource::Play { mode } => self.enter(scene, mode),
+            GuideSource::Lore { name, object } => {
+                if !self.may_use(scene, object) {
+                    return Ok(QuestNext::Stand);
+                }
+                self.use_object(
+                    scene,
+                    object,
+                    ObjectUse {
+                        recipe: LORE_RECIPE,
+                        kind: ADD_TO_JOURNAL_KIND,
+                        name,
+                        gatherable: None,
+                        hold_ms: 0,
+                    },
+                    Vec::new(),
+                )
+            }
+            GuideSource::Camp => {
+                let guide = Arc::clone(&self.guide);
+                let mut acted_ms = self.camp_ms;
+                let next = camp::build(&guide, self, scene, &mut acted_ms);
+                self.camp_ms = acted_ms;
+                next
+            }
         }
     }
 
@@ -1226,13 +1479,50 @@ impl Errands {
         sources: &[GuideSource],
         count: u32,
     ) -> Result<QuestNext, String> {
+        let guide = Arc::clone(&self.guide);
+        let sources = near_first(&guide, scene.near, sources);
         self.first_working(
             scene,
-            &format!("{STEP_KEY}{}", step.to_lowercase()),
+            &step_key(step),
             progress,
-            sources.iter(),
+            sources.into_iter(),
             count,
-            0,
+            FIRST_DEPTH,
+        )
+    }
+
+    /// The next step of the step `step` that wants `count` of item `item`, of which `progress`
+    /// counted. A gather task counts what the player gets, not what the bag held before it
+    /// (`TaskGatherItems`): the bot gets those again.
+    pub fn collect(
+        &mut self,
+        scene: &Scene<'_>,
+        (step, progress): (&str, u32),
+        (item, count): (&str, u32),
+        own: &[GuideSource],
+    ) -> Result<QuestNext, String> {
+        if let Some(next) = self.obtain(scene, item, count, own, FIRST_DEPTH)? {
+            self.held = None;
+            return Ok(next);
+        }
+        let since_ms = match &self.held {
+            Some((held, since_ms)) if held == step => *since_ms,
+            _ => {
+                self.held = Some((step.to_owned(), scene.now_ms));
+                scene.now_ms
+            }
+        };
+        if scene.now_ms.saturating_sub(since_ms) < HELD_COUNT_MS {
+            return Ok(QuestNext::Stand);
+        }
+        let guide = Arc::clone(&self.guide);
+        self.first_working(
+            scene,
+            &step_key(step),
+            progress,
+            own.iter().chain(guide.item_sources(item)),
+            count.saturating_sub(progress).max(1),
+            FIRST_DEPTH,
         )
     }
 
@@ -1294,6 +1584,7 @@ impl Errands {
                 source: index,
                 have,
                 since_ms: scene.now_ms,
+                approach: None,
             };
             let attempt = self
                 .attempts
@@ -1312,7 +1603,14 @@ impl Errands {
                 self.work(scene, source, count, depth)
             };
             match worked {
-                Ok(next) => return Ok(next),
+                Ok(next) => {
+                    if let Some(attempt) = self.attempts.get_mut(key)
+                        && Approach::nears(&mut attempt.approach, &next, scene.here)
+                    {
+                        attempt.since_ms = scene.now_ms;
+                    }
+                    return Ok(next);
+                }
                 Err(reason) => {
                     why = reason;
                     self.dry.insert(dry_key, scene.now_ms + SOURCE_AGAIN_MS);
@@ -1360,7 +1658,7 @@ impl Errands {
                     .iter()
                     .map(|ingredient| ingredient.items.first().map(|item| lowercase_crc32(item)))
                     .collect::<Option<_>>()?;
-                let (station, name, _) = nearest_station(&guide, scene.here, |kind| {
+                let (station, name, _) = self.nearest_station(&guide, scene.here, |kind| {
                     recipe
                         .stations
                         .iter()
@@ -1534,7 +1832,8 @@ impl Errands {
             return Err(why);
         }
         let made_at = |kind: &str| recipe.stations.iter().any(|wanted| makes(kind, wanted));
-        let (station, name, kind) = nearest_station(&guide, scene.here, made_at)
+        let (station, name, kind) = self
+            .nearest_station(&guide, scene.here, made_at)
             .ok_or_else(|| format!("no station of recipe {} is in the level", recipe.id))?;
         if let Some(slot) = worn
             && distance(scene.here, flat(station.object.place)) <= USE_REACH_M
@@ -1577,6 +1876,43 @@ impl Errands {
             Fill::StationSearch { search, station },
         )
     }
+}
+
+/// `sources` in their order, but the gathers and notes with no object near `places` last when
+/// another one has one there (the two cannons of `12A_MSQ_08_DestroyRune`: 5 m and 670 m from its
+/// place).
+fn near_first<'s>(
+    guide: &QuestGuide,
+    places: &[[f32; 2]],
+    sources: &'s [GuideSource],
+) -> Vec<&'s GuideSource> {
+    let is_there = |object: &GuideObject| {
+        places
+            .iter()
+            .any(|place| distance(*place, flat(object.place)) <= TASK_AREA_M)
+    };
+    let is_near = |source: &GuideSource| match source {
+        GuideSource::Gather { gatherable, .. } => guide
+            .gatherable(gatherable)
+            .is_some_and(|gatherable| gatherable.objects.iter().any(is_there)),
+        GuideSource::Lore { object, .. } => is_there(object),
+        _ => false,
+    };
+    let mut ordered: Vec<_> = sources.iter().collect();
+    if sources.iter().any(is_near) {
+        ordered.sort_by_key(|source| {
+            matches!(
+                source,
+                GuideSource::Gather { .. } | GuideSource::Lore { .. }
+            ) && !is_near(source)
+        });
+    }
+    ordered
+}
+
+/// The key of step `step` in [`Errands::attempts`].
+fn step_key(step: &str) -> String {
+    format!("{STEP_KEY}{}", step.to_lowercase())
 }
 
 /// The recipe the step `next` crafts; `None` for a step that crafts nothing.
@@ -1694,26 +2030,6 @@ const fn station_use(name: &str) -> ObjectUse<'_> {
         gatherable: None,
         hold_ms: 0,
     }
-}
-
-/// The nearest station of `guide` of a kind that `wanted` takes, with the name of that kind and
-/// the kind.
-fn nearest_station(
-    guide: &QuestGuide,
-    here: [f32; 2],
-    wanted: impl Fn(&str) -> bool,
-) -> Option<(&GuideStation, &str, &str)> {
-    guide
-        .stations
-        .iter()
-        .filter_map(|station| {
-            let index = station.kinds.iter().position(|kind| wanted(kind))?;
-            let name = station.names.get(index)?.as_str();
-            Some((station, name, station.kinds[index].as_str()))
-        })
-        .min_by(|(a, ..), (b, ..)| {
-            distance(here, flat(a.object.place)).total_cmp(&distance(here, flat(b.object.place)))
-        })
 }
 
 /// The id an interaction names the object at `place` by, with the GDE id `id`: that of its card
@@ -1848,6 +2164,166 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_on_its_way_to_one_of_two_stations_does_not_turn_to_the_other() {
+        const OTHER_PLACE: [f32; 3] = [200.0, 50.0, 5.0];
+        let one = guide();
+        let mut other = one.stations[0].clone();
+        other.object.place = OTHER_PLACE;
+        let both = Arc::new(QuestGuide {
+            stations: vec![one.stations[0].clone(), other],
+            ..QuestGuide::clone(&one)
+        });
+        let mut errands = Errands::new(both, 1);
+        let world = World::default();
+        let middle = f32::midpoint(SMELTER_PLACE[0], OTHER_PLACE[0]);
+        let mut goes_to = |off_m: f32| {
+            let at = [middle + off_m, SMELTER_PLACE[1], SMELTER_PLACE[2]];
+            match errands.station(&scene(&world, at, 0), "smelting") {
+                Ok(QuestNext::Walk { to, .. }) => to.place,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(goes_to(-1.0), flat(SMELTER_PLACE));
+        assert_eq!(goes_to(1.0), flat(SMELTER_PLACE), "it keeps on");
+        assert_eq!(goes_to(KEEPS_M), flat(OTHER_PLACE), "far nearer");
+    }
+
+    /// Live 2026-12-26 00:37:45 UTC: a bot pulled nine times at two used bushes.
+    #[test]
+    fn a_used_plant_stays_out_though_its_card_has_no_place() {
+        const PLANT_ID: u64 = 505_070_105;
+        let plant = GuideObject {
+            place: VEIN_PLACE,
+            id: Some(PLANT_ID),
+            tags: Vec::new(),
+        };
+        let gatherable = GuideGatherable {
+            id: "BushSmall".to_owned(),
+            ..GuideGatherable::default()
+        };
+        let mut errands = Errands::new(guide(), 1);
+        let mut gather = |world: &World, now_ms| {
+            let scene = scene(world, VEIN_PLACE, now_ms);
+            errands.gather_of(&scene, &gatherable, std::iter::once(&plant), 0)
+        };
+        let (used, out_of_view) = (World::with_used_plant(PLANT_ID), World::default());
+        assert_eq!(gather(&used, 0), Ok(QuestNext::Stand));
+        assert_eq!(
+            gather(&out_of_view, SPENT_AGAIN_MS - 1),
+            Ok(QuestNext::Stand),
+            "the bot remembers it"
+        );
+        assert!(matches!(
+            gather(&out_of_view, SPENT_AGAIN_MS),
+            Ok(QuestNext::Play { .. })
+        ));
+    }
+
+    #[test]
+    fn a_source_the_bot_still_walks_to_is_not_given_up() {
+        const FAR_M: f32 = 2_000.0;
+        const STEP_MS: u64 = SOURCE_WAIT_MS / 2;
+        let empty = world(0);
+        let mut errands = Errands::new(guide(), 1);
+        let mut from = |away_m: f32, now_ms| {
+            let place = [VEIN_PLACE[0] + away_m, VEIN_PLACE[1], VEIN_PLACE[2]];
+            errands.obtain(&scene(&empty, place, now_ms), ORE, 1, &[], FIRST_DEPTH)
+        };
+        for step in 0..4_u8 {
+            let next = from(
+                FAR_M - APPROACH_M * f32::from(step),
+                STEP_MS * u64::from(step),
+            );
+            assert!(matches!(next, Ok(Some(QuestNext::Walk { .. }))), "{next:?}");
+        }
+        let held_m = FAR_M - APPROACH_M * 3.0;
+        assert!(from(held_m, STEP_MS * 3 + SOURCE_WAIT_MS).is_err());
+    }
+
+    #[test]
+    fn a_gather_near_the_task_comes_before_one_far_away() {
+        const FAR_VEIN: &str = "FarVein";
+        const FAR_PLACE: [f32; 3] = [900.0, 0.0, 5.0];
+        let mut with_far = (*guide()).clone();
+        with_far.gatherables.push(GuideGatherable {
+            id: FAR_VEIN.to_owned(),
+            objects: vec![GuideObject {
+                place: FAR_PLACE,
+                ..GuideObject::default()
+            }],
+            ..GuideGatherable::default()
+        });
+        let gather = |id: &str| GuideSource::Gather {
+            gatherable: id.to_owned(),
+            tag: None,
+        };
+        let sources = [gather(FAR_VEIN), gather("Vein")];
+        let order = |place: [f32; 3]| -> Vec<GuideSource> {
+            near_first(&with_far, &[flat(place)], &sources)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(order(VEIN_PLACE), [gather("Vein"), gather(FAR_VEIN)]);
+        assert_eq!(order(FAR_PLACE), sources);
+        assert_eq!(order([5000.0, 0.0, 0.0]), sources, "none is near");
+    }
+
+    /// Live 2026-12-25 21:34:44 UTC: a bot with the flag of a quest it took again stood 5 minutes.
+    #[test]
+    fn an_item_the_bag_held_before_its_gather_step_is_got_again() {
+        const STEP: &str = "Gather_Ore";
+        let held = world(1);
+        let mut errands = Errands::new(guide(), 1);
+        let mut collect = |now_ms| {
+            errands.collect(
+                &scene(&held, SMELTER_PLACE, now_ms),
+                (STEP, 0),
+                (ORE, 1),
+                &[],
+            )
+        };
+        assert_eq!(collect(0), Ok(QuestNext::Stand));
+        assert_eq!(collect(HELD_COUNT_MS - 1), Ok(QuestNext::Stand));
+        assert_ne!(collect(HELD_COUNT_MS), Ok(QuestNext::Stand));
+    }
+
+    #[test]
+    fn an_object_on_the_deck_above_is_not_reached_from_below() {
+        const DECK_M: f32 = 4.0;
+        let place = [10.0, 0.0, DECK_M];
+        let mut errands = Errands::new(guide(), 1);
+        let mut reached = |height_m, now_ms| {
+            let world = World::default().in_instance("a", 0, [10.0, 0.0, height_m]);
+            errands.reached(&world, flat(place), now_ms, place, USE_REACH_M)
+        };
+        assert!(reached(DECK_M, 0));
+        assert!(!reached(0.0, 0), "it is over the bot");
+        assert!(!reached(0.0, OTHER_FLOOR_MS - 1));
+        assert!(reached(0.0, OTHER_FLOOR_MS), "no way led up");
+        assert!(reached(DECK_M, OTHER_FLOOR_MS + 1));
+        assert!(!reached(0.0, OTHER_FLOOR_MS + 2), "the wait starts over");
+    }
+
+    /// The wheel of a shipwreck kept a bot 2.6 m off (live 2026-12-25 19:26:50 UTC).
+    #[test]
+    fn a_big_object_that_keeps_the_bot_off_is_used_from_there() {
+        const OFF_M: f32 = 2.6;
+        let place = [10.0, 0.0, 0.0];
+        let world = World::default().in_instance("a", 0, place);
+        let mut errands = Errands::new(guide(), 1);
+        let mut reached = |off_m, now_ms| {
+            errands.reached(&world, [10.0 + off_m, 0.0], now_ms, place, USE_REACH_M)
+        };
+        assert!(!reached(OFF_M, 0), "it may come nearer");
+        assert!(!reached(OFF_M, BIG_OBJECT_MS - 1));
+        assert!(reached(OFF_M, BIG_OBJECT_MS));
+        assert!(!reached(BIG_OBJECT_M + 0.1, BIG_OBJECT_MS));
+        assert!(!reached(OFF_M, BIG_OBJECT_MS + 1), "the wait starts over");
+        assert!(reached(USE_REACH_M, BIG_OBJECT_MS + 2));
+    }
+
+    #[test]
     fn an_object_with_a_film_is_watched_and_not_gathered() {
         const TEMPEST_RECKONING: u32 = 0x0e13_08e1;
         let id = "0726_BookOfIsabella";
@@ -1884,13 +2360,41 @@ mod tests {
     }
 
     #[test]
+    fn a_lore_note_goes_into_the_journal_by_its_title() {
+        const TITLE: &str = "@13_WeaversFen_Title_11_01";
+        let source = GuideSource::Lore {
+            name: TITLE.to_owned(),
+            object: GuideObject {
+                place: VEIN_PLACE,
+                id: Some(VEIN_ID),
+                ..GuideObject::default()
+            },
+        };
+        let mut errands = Errands::new(guide(), 1);
+        let world = world(0);
+        let mut work = |place, now_ms| {
+            let scene = scene(&world, place, now_ms);
+            errands.work(&scene, &source, 1, FIRST_DEPTH)
+        };
+        assert!(matches!(
+            work(DOOR_PLACE, 0),
+            Ok(QuestNext::Walk { to, .. }) if to == VEIN_PLACE.into()
+        ));
+        assert!(matches!(
+            work(VEIN_PLACE, 1),
+            Ok(QuestNext::Play { recipe: LORE_RECIPE, choices, .. }) if choices.interaction.is_some()
+        ));
+        assert_eq!(work(VEIN_PLACE, 2), Ok(QuestNext::Stand), "read");
+    }
+
+    #[test]
     fn a_craft_gathers_its_ingredient_first_and_then_goes_to_the_station() {
         let mut errands = Errands::new(guide(), 1);
         let empty = world(0);
         assert_eq!(
             obtain(&mut errands, &scene(&empty, SMELTER_PLACE, 0)),
             Ok(Some(QuestNext::Walk {
-                to: flat(VEIN_PLACE),
+                to: VEIN_PLACE.into(),
                 arrive_m: USE_REACH_M
             }))
         );
@@ -2058,6 +2562,83 @@ mod tests {
         assert_eq!(errands.lines().count(), 1);
     }
 
+    /// Live 2026-12-25 18:38:44 UTC: a bot broke one growth four times, with half a minute until it
+    /// stood again each time, and three more stood beside it.
+    #[test]
+    fn a_growth_that_broke_leads_to_the_next_one() {
+        const NEAR: [f32; 3] = [1.0, 0.0, 0.0];
+        const NEXT: [f32; 3] = [5.0, 0.0, 0.0];
+        let growth = |place| GuideObject {
+            place,
+            ..GuideObject::default()
+        };
+        let guide = QuestGuide {
+            gatherables: vec![GuideGatherable {
+                id: "Growth".to_owned(),
+                strike: true,
+                objects: vec![growth(NEAR), growth(NEXT)],
+                ..GuideGatherable::default()
+            }],
+            ..QuestGuide::default()
+        };
+        let mut errands = Errands::new(Arc::new(guide), 1);
+        let world = World::default();
+        let strike = |errands: &mut Errands, now_ms| {
+            errands.gather(
+                &scene(&world, [0.0; 3], now_ms),
+                "Growth",
+                None,
+                FIRST_DEPTH,
+            )
+        };
+        let at = |place| Ok(QuestNext::Strike { at: flat(place) });
+        assert_eq!(strike(&mut errands, 0), at(NEAR));
+        assert_eq!(strike(&mut errands, 1), at(NEAR), "it still stands");
+        errands.counted(2);
+        assert_eq!(strike(&mut errands, 3), at(NEXT));
+        errands.counted(4);
+        assert_eq!(strike(&mut errands, 5), Ok(QuestNext::Stand));
+        assert_eq!(strike(&mut errands, 2 + OBJECT_AGAIN_MS), at(NEAR));
+    }
+
+    /// Live 2026-12-26 01:57:51 UTC: two anchors were broken and did not come back, and the third
+    /// stood 74 m on.
+    #[test]
+    fn a_bot_goes_on_to_an_object_that_it_did_not_try() {
+        const NEAR: [f32; 3] = [1.0, 0.0, 0.0];
+        const FRESH: [f32; 3] = [70.0, 0.0, 0.0];
+        let anchor = |place| GuideObject {
+            place,
+            ..GuideObject::default()
+        };
+        let (both, alone) = ([anchor(NEAR), anchor(FRESH)], [anchor(NEAR)]);
+        let gatherable = GuideGatherable {
+            id: "Anchor".to_owned(),
+            strike: true,
+            ..GuideGatherable::default()
+        };
+        let world = World::default();
+        let strike = |errands: &mut Errands, objects: &[GuideObject], now_ms| {
+            let scene = scene(&world, [0.0; 3], now_ms);
+            errands.gather_of(&scene, &gatherable, objects.iter(), FIRST_DEPTH)
+        };
+        let at = |place| Ok(QuestNext::Strike { at: flat(place) });
+        let mut errands = Errands::new(guide(), 1);
+        assert_eq!(strike(&mut errands, &both, 0), at(NEAR));
+        errands.counted(1);
+        assert_eq!(strike(&mut errands, &both, 2 + OBJECT_AGAIN_MS), at(FRESH));
+        assert_eq!(strike(&mut errands, &alone, 2 + OBJECT_AGAIN_MS), at(NEAR));
+
+        let mut errands = Errands::new(guide(), 1);
+        assert_eq!(strike(&mut errands, &both, 0), at(NEAR));
+        assert_eq!(strike(&mut errands, &both, 1), at(NEAR));
+        assert_eq!(
+            strike(&mut errands, &both, 1 + STRIKE_FOR_MS),
+            at(FRESH),
+            "it does not break"
+        );
+    }
+
     #[test]
     fn a_tool_that_does_not_go_on_ends_the_wait_for_it() {
         let mut errands = Errands::new(mining_guide(0), 1);
@@ -2100,7 +2681,7 @@ mod tests {
         assert_eq!(
             errands.enter(&scene(&world, VEIN_PLACE, 0), TRIAL),
             Ok(QuestNext::Walk {
-                to: flat(DOOR_PLACE),
+                to: DOOR_PLACE.into(),
                 arrive_m: USE_REACH_M
             })
         );
@@ -2171,7 +2752,7 @@ mod tests {
         let worn = World::with_items([(HAND, blade)], Vec::new());
         assert!(matches!(
             craft(&worn, VEIN_PLACE),
-            QuestNext::Walk { to, .. } if to == flat(SMELTER_PLACE)
+            QuestNext::Walk { to, .. } if to == SMELTER_PLACE.into()
         ));
         let QuestNext::Play {
             recipe, choices, ..
@@ -2195,7 +2776,7 @@ mod tests {
         let far = [SATCHEL_PLACE[0] + 50.0, SATCHEL_PLACE[1], 0.0];
         assert!(matches!(
             errands.take_satchel(&scene(&empty, far, 0)),
-            Ok(QuestNext::Walk { to, .. }) if to == flat(SATCHEL_PLACE)
+            Ok(QuestNext::Walk { to, .. }) if to.place == flat(SATCHEL_PLACE)
         ));
         assert!(
             errands

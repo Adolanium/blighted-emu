@@ -4,7 +4,8 @@
 //! and the shape of a tile says on which sides it is open ([`doors`]). In each room the bot
 //!
 //! 1. fights what is there;
-//! 2. pulls the levers, uses the open locks and gathers the chests ([`THINGS`]);
+//! 2. pulls the levers, uses the open locks, closes the portals and summoning circles with its
+//!    azoth staff and gathers the chests ([`THINGS`]);
 //! 3. in a boss room starts the extraction, and holds out until the exit opens (Observed: 60.1
 //!    and 60.2 s later);
 //! 4. stands in the exit, which ends its run.
@@ -25,6 +26,7 @@ use crate::brain::distance;
 use crate::errand::{Errands, OBJECT_MATCH_M, Scene};
 use crate::quest::{QuestNext, flat};
 use crate::run_map::{RunMap, RunTile};
+use crate::wardrobe::AZOTH_STAFF_SLOT;
 use crate::world::World;
 
 /// The sides of a tile, clockwise from north: the bit of each in [`doors`].
@@ -112,6 +114,8 @@ enum Needs {
     Souls,
     /// The hidden gate of the room open.
     OpenSecret,
+    /// An azoth staff worn (`Restriction` `ToolRequired`, `Tradeskill` `AzothStaff`).
+    Staff,
 }
 
 /// A thing of a room that a player uses.
@@ -150,7 +154,8 @@ const fn once(asset: u128, gatherable: &'static str, gather_ms: u64) -> Thing {
     thing
 }
 
-const fn silver(
+/// A chest whose use gives the name `name`.
+const fn named(
     asset: u128,
     gatherable: &'static str,
     name: &'static str,
@@ -169,6 +174,13 @@ const fn power_up(asset: u128, gatherable: &'static str) -> Thing {
     thing
 }
 
+/// A thing that only an azoth staff ends; the gates of its room open after it.
+const fn corruption(asset: u128, gatherable: &'static str, gather_ms: u64) -> Thing {
+    let mut thing = thing(asset, gatherable, gather_ms, Turn::Lever);
+    thing.needs = Needs::Staff;
+    thing
+}
+
 /// `catacombs_gatherable_levelup`: it stays, and each use takes the souls.
 const LEVEL_UP: Thing = {
     let mut thing = thing(
@@ -184,9 +196,9 @@ const LEVEL_UP: Thing = {
 const LEVER: &str = "Raid_CutlassKeys00_SplitSwitch";
 
 /// The things of the rooms. The retail uses are of interaction kind 14 with the gatherable of
-/// the slice; only the silver chests give a name. The hazard lever and the power-ups that no
-/// ledger uses are read from the client's slices and sheets in the same way.
-const THINGS: [Thing; 29] = [
+/// the slice; only the silver chests give a name. The hazard lever, the key chest and the power-ups
+/// that no ledger uses are read from the client's slices and sheets in the same way.
+const THINGS: [Thing; 32] = [
     // interactobject_catacombs_lever_locked
     thing(
         0x1388_1b16_c2d9_58fc_8862_27e1_2b5c_21bd,
@@ -208,6 +220,21 @@ const THINGS: [Thing; 29] = [
         2_000,
         Turn::Lever,
     ),
+    // catacombs_gatherable_summoningcircle: its end calls the named foe of the room, whose death
+    // opens the gates (`CATACOMBS6` 1790420045501, 1790420052653 and 1790420075251 ms; 4 of 4 uses
+    // end after 7.15 s)
+    corruption(
+        0x62c0_37e9_927d_5091_9a8c_171a_ba2d_3c97,
+        "DarknessMinorSummoningCircleDT1",
+        7_000,
+    ),
+    // darkness_core_minor_portal_dt1 (`CATACOMBS6` 1790420766639 ms: 5.15 s, and the gate opens
+    // 3.5 s after it)
+    corruption(
+        0xbfe8_fc92_b687_53b2_9cd1_16c5_1dd7_7035,
+        "DarknessMinorPortalDT1",
+        5_000,
+    ),
     // interactobject_gate_wood_catacombs_requirekey
     thing(
         u128::from_be_bytes(LOCKED_GATE),
@@ -222,19 +249,28 @@ const THINGS: [Thing; 29] = [
         2_000,
         Turn::Onward,
     ),
-    silver(
+    named(
         0x4f02_cd28_5a91_5193_bb49_a98e_5ca0_ab49,
         "DG_Catacombs_CursedSilver_Chest_S",
         "@DG_Catacombs_CursedSilver_Chest_S_DisplayName",
         1_000,
         Needs::Nothing,
     ),
-    silver(
+    named(
         0xc24b_6bbe_5e3e_506f_9039_dbe5_03ee_27ef,
         "DG_Catacombs_CursedSilver_Chest_L",
         "@DG_Catacombs_CursedSilver_Chest_L_DisplayName",
         2_000,
         Needs::OpenSecret,
+    ),
+    // chest_catacombs_key: chest_catacombs_key_locked is a shell with no use of its own, and spawns
+    // this one when its state goes from locked to healthy
+    named(
+        0xd08c_f767_a5c9_5729_a7e8_0415_d862_9415,
+        "AmrineDungeon_HallowedCandle",
+        "@dungeon_everfall00_chestobeliskkey",
+        10_000,
+        Needs::Nothing,
     ),
     // catacombs_lootcontainer_gold_stack_500
     thing(
@@ -575,7 +611,7 @@ impl Delve {
         }
         Ok(Some(if distance(scene.here, to) > HOLD_REACH_M {
             QuestNext::Walk {
-                to,
+                to: to.into(),
                 arrive_m: HOLD_REACH_M,
             }
         } else {
@@ -595,6 +631,7 @@ impl Delve {
                     .held_items()
                     .get(&SOULS)
                     .is_some_and(|souls| *souls >= LEVEL_UP_SOULS),
+                Needs::Staff => world.worn(AZOTH_STAFF_SLOT).is_some(),
                 Needs::OpenSecret => {
                     let room = map.tile_at(flat(place));
                     !self
@@ -674,7 +711,7 @@ impl Delve {
             if let Some((cell, to)) = to {
                 if self.goes_for(Aim::Room(cell), None, scene.now_ms, AIM_TRY_MS) {
                     return Ok(QuestNext::Walk {
-                        to,
+                        to: to.into(),
                         arrive_m: OBJECT_MATCH_M,
                     });
                 }
@@ -800,17 +837,28 @@ mod tests {
         now_ms: u64,
     ) -> Result<QuestNext, String> {
         let map = RunMap::of([3, 1], &HALLS);
+        let world = World::in_made_run(map, MatchView::default(), objects);
+        step_in(delve, &world, here, now_ms)
+    }
+
+    /// A bot at `here` in `world` at `now_ms`.
+    fn step_in(
+        delve: &mut Delve,
+        world: &World,
+        here: [f32; 2],
+        now_ms: u64,
+    ) -> Result<QuestNext, String> {
         delve.step(&Scene {
-            world: &World::in_made_run(map, MatchView::default(), objects),
+            world,
             here,
             now_ms,
             near: &[],
         })
     }
 
-    const fn walk(to: [f32; 2]) -> QuestNext {
+    fn walk(to: [f32; 2]) -> QuestNext {
         QuestNext::Walk {
-            to,
+            to: to.into(),
             arrive_m: OBJECT_MATCH_M,
         }
     }
@@ -864,7 +912,7 @@ mod tests {
         let ready = [(LOCKED_GATE, Some(HEALTHY_GATHERABLE), gate)];
         assert!(matches!(
             step(&mut delve, &ready, FIRST, 1),
-            Ok(QuestNext::Walk { to, .. }) if to == gate
+            Ok(QuestNext::Walk { to, .. }) if to.place == gate
         ));
         let beside = [79.5, 64.0];
         assert!(matches!(
@@ -906,6 +954,52 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_and_a_portal_are_ended_with_the_staff_only() {
+        for (gatherable, gather_ms) in [
+            ("DarknessMinorSummoningCircleDT1", 7_000),
+            ("DarknessMinorPortalDT1", 5_000),
+        ] {
+            let world = |state| {
+                World::in_made_run(
+                    RunMap::of([3, 1], &HALLS),
+                    MatchView::default(),
+                    &[(asset_of(gatherable), Some(state), FIRST)],
+                )
+            };
+            let (whole, ended) = (HEALTHY_GATHERABLE, OPEN_STATE);
+            let bare = step_in(&mut Delve::new(1), &world(whole), FIRST, 0);
+            assert_eq!(bare, Ok(walk(SECOND)), "no staff is worn");
+            let mut delve = Delve::new(1);
+            let with_staff = |state| world(state).wearing(AZOTH_STAFF_SLOT, 1);
+            assert!(matches!(
+                step_in(&mut delve, &with_staff(whole), FIRST, 0),
+                Ok(QuestNext::Play { hold_ms: Some(hold_ms), .. }) if hold_ms == gather_ms
+            ));
+            assert_eq!(
+                step_in(&mut delve, &with_staff(ended), FIRST, 1),
+                Ok(walk(SECOND))
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_chest_is_gathered_once_it_stands() {
+        let mut delve = Delve::new(1);
+        let objects = [(
+            asset_of("AmrineDungeon_HallowedCandle"),
+            Some(HEALTHY_GATHERABLE),
+            FIRST,
+        )];
+        assert!(matches!(
+            step(&mut delve, &objects, FIRST, 0),
+            Ok(QuestNext::Play {
+                hold_ms: Some(10_000),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn a_shrine_that_stays_whole_is_used_once() {
         let mut delve = Delve::new(1);
         let objects = [(
@@ -936,7 +1030,7 @@ mod tests {
         let away = [84.0, 64.0];
         assert!(matches!(
             step(&mut delve, &used, away, 2),
-            Ok(QuestNext::Walk { to, .. }) if to == FIRST
+            Ok(QuestNext::Walk { to, .. }) if to.place == FIRST
         ));
         let exit = [(EXIT, None, FIRST)];
         assert_eq!(

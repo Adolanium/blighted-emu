@@ -18,6 +18,9 @@ pub const DETOUR_MS: u64 = 3_000;
 /// The turns off the goal, radians, in the order they are tried: left and right of 60
 /// degrees, then of 90 degrees.
 pub const DETOUR_TURNS: [f32; 4] = [FRAC_PI_3, -FRAC_PI_3, FRAC_PI_2, -FRAC_PI_2];
+/// How far a bot must come from the place where its first detour began before the detours count
+/// as a success, m (over the 4.5 m of a rock hollow in which a bot slid to and fro).
+pub const DETOUR_FREE_M: f32 = 10.0;
 /// Detours in a row with no progress at the goal before the bot asks for the unstuck.
 pub const DETOURS_BEFORE_UNSTUCK: u32 = 4;
 
@@ -32,6 +35,10 @@ pub struct Detour {
     next: usize,
     /// Detours since the bot last came on toward its goal.
     failed: u32,
+    /// Where the bot stood when the first of them began.
+    blocked: Option<[f32; 2]>,
+    /// The bot turned and did not jump yet.
+    hop: bool,
     /// When the walk last took a step, ms.
     stepped_ms: Option<u64>,
     /// When the bot last asked for the unstuck, ms.
@@ -47,6 +54,7 @@ impl Detour {
         {
             self.anchor = None;
             self.turn = None;
+            self.hop = false;
         }
         self.stepped_ms = Some(now_ms);
         if let Some((turn, until_ms)) = self.turn {
@@ -54,6 +62,7 @@ impl Detour {
                 return turn;
             }
             self.turn = None;
+            self.hop = true;
             self.anchor = Some((here, now_ms));
             return 0.0;
         }
@@ -65,13 +74,21 @@ impl Detour {
                 let turn = DETOUR_TURNS[self.next % DETOUR_TURNS.len()];
                 self.next += 1;
                 self.failed += 1;
+                self.blocked.get_or_insert(here);
                 self.turn = Some((turn, now_ms + DETOUR_MS));
+                self.hop = true;
                 turn
             }
             Some(_) => {
-                // It came on toward its goal: the detours worked.
-                self.failed = 0;
-                self.next = 0;
+                if self
+                    .blocked
+                    .is_some_and(|from| distance(from, here) >= DETOUR_FREE_M)
+                {
+                    // It came on toward its goal: the detours worked.
+                    self.failed = 0;
+                    self.next = 0;
+                    self.blocked = None;
+                }
                 self.anchor = Some((here, now_ms));
                 0.0
             }
@@ -80,6 +97,12 @@ impl Detour {
                 0.0
             }
         }
+    }
+
+    /// Whether the bot jumps where it faces now: once as it turns off its goal and once as it
+    /// turns back, for the lip of a hollow that no walk passes.
+    pub fn hops(&mut self) -> bool {
+        std::mem::take(&mut self.hop)
     }
 
     /// Whether the bot asks for the unstuck at `now_ms`: its last [`DETOURS_BEFORE_UNSTUCK`]
@@ -157,9 +180,41 @@ mod tests {
         stand(&mut detour, AT, 0, DETOUR_AFTER_MS);
         let back_ms = DETOUR_AFTER_MS + DETOUR_MS + FRAME_MS;
         stand(&mut detour, AT, DETOUR_AFTER_MS + FRAME_MS, back_ms);
-        let farther = [AT[0] + DETOUR_MOVE_M * 2.0, AT[1]];
+        let farther = [AT[0] + DETOUR_FREE_M, AT[1]];
         assert_eq!(detour.turn(farther, back_ms + FRAME_MS), 0.0);
         assert_eq!(detour.failed, 0, "it came on toward the goal");
         assert_eq!(detour.next, 0, "the next detour starts at the first turn");
+    }
+
+    #[test]
+    fn a_blocked_walk_jumps_once_as_it_turns_off_and_once_as_it_turns_back() {
+        let mut detour = Detour::default();
+        let mut hops = Vec::new();
+        for now_ms in (0..=DETOUR_AFTER_MS + DETOUR_MS + FRAME_MS)
+            .step_by(usize::try_from(FRAME_MS).expect("small"))
+        {
+            let turned = detour.turn(AT, now_ms) != 0.0;
+            if detour.hops() {
+                hops.push(turned);
+            }
+        }
+        assert_eq!(hops, [true, false]);
+    }
+
+    #[test]
+    fn a_bot_that_slides_to_and_fro_in_a_hollow_asks_unstuck() {
+        // Observed 2026-12-25: 4.5 m of rock, 10 minutes.
+        const OTHER_END: [f32; 2] = [AT[0] + 4.5, AT[1]];
+        let mut detour = Detour::default();
+        let mut now_ms = 0;
+        let mut asked = false;
+        for _ in 0..DETOURS_BEFORE_UNSTUCK {
+            for at in [AT, OTHER_END] {
+                stand(&mut detour, at, now_ms, now_ms + DETOUR_MS);
+                now_ms += DETOUR_MS + FRAME_MS;
+                asked |= detour.asks_unstuck(now_ms);
+            }
+        }
+        assert!(asked);
     }
 }

@@ -89,7 +89,7 @@ impl ChestRun {
         let place = flat(at.place);
         if at.since_ms.is_none() && distance(scene.here, place) > GUARD_M {
             return QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m: GUARD_M,
             };
         }

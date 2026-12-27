@@ -42,7 +42,8 @@ use nw_messages::facet::{
 use nw_messages::fishing::{self, FishingClientMsg};
 use nw_messages::game_mode::{self, CATACOMBS_ACTIVITY, GameModeClientMsg};
 use nw_messages::generic_invite::{
-    InviteCall, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX, SEND_NEW_INVITE_TYPE_INDEX,
+    InviteCall, OPTION_CHANGED_TYPE_INDEX, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX,
+    SEND_NEW_INVITE_TYPE_INDEX,
 };
 use nw_messages::item_calls::DropEntry;
 use nw_messages::item_descriptor::ShortItemDescriptor;
@@ -68,7 +69,9 @@ use nw_messages::territory_upkeep::{self, PayUpkeepCostMsg};
 use nw_messages::title_choice::{self, SetChattingStateRequest, SetPronounRequest};
 use nw_messages::transmog::{self, DyeEntry};
 use nw_messages::travel::{self, ItemPlacement, LandmarkRef, TravelClientMsg};
-use nw_messages::turrets::{self, TurretAim, TurretClientMsg, gde_ref_of};
+use nw_messages::turrets::{
+    self, BuildDefensiveStructureMsg, TurretAim, TurretClientMsg, gde_ref_of,
+};
 use nw_messages::war_signup::{self, RosterPlace, SetBackfillMsg, WarPlayer, WarSignupClientMsg};
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientOptionMsg, ContainerRef, EconomyCall, FacetHeader,
@@ -86,6 +89,10 @@ use crate::recipe::{MADE_CALL_CARRIER, MadeCall, Recipe};
 use crate::scan::{ClientSend, client_sends};
 use crate::spread::{ShotPlan, SpreadShot, View};
 use crate::world::World;
+
+/// The flag of 502 for a player who leaves the tutorial before its end (Inferred: the client sends
+/// the argument of `ProceedToNewWorld`, true for the button of its menu; `FUN_146918aa0`).
+const SKIPS_TUTORIAL: u8 = 1;
 
 /// How the fields of a retail message are known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +280,8 @@ impl Need {
             | players::SET_SOCIAL_BLOCK_TYPE_INDEX
             | players::CLEAR_SOCIAL_BLOCK_TYPE_INDEX
             | players::SEARCH_PLAYERS_TYPE_INDEX
+            | players::STREAMER_MODE_SYNC_TYPE_INDEX
+            | OPTION_CHANGED_TYPE_INDEX
             | chat::SET_CHAT_MUTE_TYPE_INDEX
             | chat::CLEAR_CHAT_MUTE_TYPE_INDEX
             | players::FRIEND_STATUS_CHANGE_TYPE_INDEX
@@ -304,6 +313,7 @@ impl Need {
             | turrets::TURRET_INPUT_TYPE_INDEX
             | turrets::TURRET_FIRE_PROJECTILE_TYPE_INDEX
             | turrets::TURRET_REPEATER_INPUT_TYPE_INDEX
+            | turrets::BUILD_DEFENSIVE_STRUCTURE_TYPE_INDEX
             | UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
@@ -380,12 +390,21 @@ pub enum Fill {
     Character(String),
     /// The invite the accept answers.
     GroupInvite([u8; RAW_ID_LEN]),
-    /// An equip (3895): the item's bag slot and instance and the paperdoll slot.
+    /// Whether the player takes invites to an activity (3407).
+    InviteOption {
+        /// The CRC-32 of the lowercase activity.
+        activity: u32,
+        /// Whether they are let through.
+        enabled: bool,
+    },
+    /// An equip (3895): the item's bag slot, units and instance and the paperdoll slot.
     Equip {
         /// The bag slot.
         bag_slot: u32,
         /// The paperdoll slot.
         equip_slot: u32,
+        /// The units: the whole stack (Observed: retail put on 2 of its 2 potions).
+        quantity: u32,
         /// The item instance id.
         instance: [u8; RAW_ID_LEN],
     },
@@ -652,6 +671,8 @@ pub enum Fill {
     Scene(u32),
     /// A finished tutorial key prompt (6638; CRC-32 of the lowercase name of its sequence).
     Prompt(u32),
+    /// The way out of the tutorial before its end (502): the recorded flag is that of its end.
+    SkipTutorial,
     /// The object of a trigger area (560) or of a take of every item (2939), or the plot of a
     /// house call (3712, 3716, 3081, 1998, 2149).
     Object(ObjectRef),
@@ -894,6 +915,13 @@ pub enum Fill {
         /// a ballista (Observed: 34 of 34 retail shots; the name of the field is Unknown).
         shot: u8,
     },
+    /// A weapon that a defender builds in the place of a structure of its fort (2646).
+    SiegeBuild {
+        /// The structure, with the facet target of its `DefensiveStructureInteractionComponent`.
+        structure: ObjectRef,
+        /// The weapon (`turrets::siege_weapon`).
+        weapon: u32,
+    },
     /// A company, group, raid, group finder, ping or chat (1291) call: every argument is the bot's own.
     Social(SocialCall),
 }
@@ -932,7 +960,7 @@ impl Choices {
 }
 
 /// The call families [`rewritten`] knows.
-const READER_COUNT: usize = 31;
+const READER_COUNT: usize = 32;
 
 /// Every fill holds places, angles and lengths the bot worked out, never a NaN.
 impl Eq for Fill {}
@@ -997,6 +1025,7 @@ fn rewritten(
         rewritten_as::<WarSignupClientMsg>,
         rewritten_as::<WarClientMsg>,
         rewritten_as::<TurretClientMsg>,
+        rewritten_as::<BuildDefensiveStructureMsg>,
         rewritten_as::<MountClientMsg>,
         rewritten_as::<GameModeClientMsg>,
         rewritten_as::<FishingClientMsg>,
@@ -1176,6 +1205,18 @@ impl ClientCall for EconomyCall {
         match (fill, self) {
             (Fill::Character(character), Self::Invite(InviteCall::Send { target, .. })) => {
                 *target = character.clone().into_bytes();
+            }
+            (
+                Fill::InviteOption {
+                    activity: of,
+                    enabled: state,
+                },
+                Self::Invite(InviteCall::OptionChanged {
+                    activity, enabled, ..
+                }),
+            ) => {
+                *activity = *of;
+                *enabled = *state;
             }
             (Fill::ShopBuy { conversion, count }, Self::Shop(call)) => {
                 call.conversion = *conversion;
@@ -1548,17 +1589,20 @@ impl ClientCall for ClientFacetMsg {
                 Fill::Equip {
                     bag_slot: from,
                     equip_slot: to,
+                    quantity: units,
                     instance: item,
                 },
                 Self::EquipItem {
                     bag_slot,
                     equip_slot,
+                    quantity,
                     instance,
                     ..
                 },
             ) => {
                 *bag_slot = *from;
                 *equip_slot = *to;
+                *quantity = *units;
                 *instance = *item;
             }
             (
@@ -1691,6 +1735,7 @@ impl ClientCall for ClientFacetMsg {
                 },
             ) => *scene = *value,
             (Fill::Prompt(value), Self::QteCompleted { sequence, .. }) => *sequence = *value,
+            (Fill::SkipTutorial, Self::ReturnToMainWorld { flag, .. }) => *flag = SKIPS_TUTORIAL,
             (
                 Fill::Object(of),
                 Self::TriggerAreaPassthrough {
@@ -2054,6 +2099,26 @@ impl ClientCall for TurretClientMsg {
                 *frame_s = *frame;
             }
         }
+        true
+    }
+}
+
+impl ClientCall for BuildDefensiveStructureMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        let Fill::SiegeBuild { structure, weapon } = fill else {
+            return false;
+        };
+        self.structure = gde_ref_of(structure.id, structure.entity);
+        self.facet = structure.target;
+        self.choice = *weapon;
         true
     }
 }
@@ -2806,6 +2871,7 @@ mod tests {
         let filled = Fill::Equip {
             bag_slot: 3,
             equip_slot: 0,
+            quantity: 2,
             instance: INVITE,
         }
         .apply(
@@ -2817,7 +2883,7 @@ mod tests {
             header: RETAIL_HEADER,
             bag_slot: 3,
             equip_slot: 0,
-            quantity: 1,
+            quantity: 2,
             instance: INVITE,
             flag: 0,
         };
@@ -2973,6 +3039,9 @@ mod tests {
                     request: 1,
                     character,
                 }),
+                SocialCall::Player(PlayerCall::StreamerMode {
+                    settings: [0x10, 0],
+                }),
             ]
         };
         for (retail, own) in of("retail").iter().zip(of(PARTNER)) {
@@ -3022,6 +3091,21 @@ mod tests {
             answer: 1,
         });
         assert_eq!(filled, expected.encode(header).expect("encodes"));
+        let option = |activity, enabled| InviteCall::OptionChanged {
+            header: FacetHeader::of(component::TIME, 7),
+            activity,
+            enabled,
+        };
+        let own = Fill::InviteOption {
+            activity: 4,
+            enabled: true,
+        };
+        let retail = option(3, false).encode().expect("encodes");
+        assert_eq!(
+            own.apply(OPTION_CHANGED_TYPE_INDEX, &retail)
+                .expect("fills"),
+            option(4, true).encode().expect("encodes")
+        );
         let challenge = InviteCall::Send {
             header: FacetHeader::of(component::TIME, 7),
             activity: 3,
@@ -3405,6 +3489,11 @@ mod tests {
                 "a1a2a3a4".to_owned(),
             ),
             (
+                facet::RETURN_TO_MAIN_WORLD_TYPE_INDEX,
+                Fill::SkipTutorial,
+                "01".to_owned(),
+            ),
+            (
                 facet::TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX,
                 Fill::Object(OBJECT),
                 object.clone(),
@@ -3673,6 +3762,14 @@ mod tests {
                 "111221".to_owned(),
             ),
             (
+                turrets::BUILD_DEFENSIVE_STRUCTURE_TYPE_INDEX,
+                Fill::SiegeBuild {
+                    structure: OBJECT,
+                    weapon: COUNT,
+                },
+                format!("{object}c1c2c3c4"),
+            ),
+            (
                 item_calls::TRADE_EQUIP_ITEM_TYPE_INDEX,
                 worn_move.clone(),
                 format!("{object}03{id}21"),
@@ -3781,12 +3878,14 @@ mod tests {
             .map(|(type_index, fill, _)| (*type_index, bytes_put(*type_index, fill)))
             .collect();
         assert_eq!(put, expected);
-        assert!(
-            cases
-                .iter()
-                .all(|(type_index, ..)| Need::of(*type_index) == Some(Need::Own)
-                    || *type_index == facet::UI_SCREEN_OPENED_TYPE_INDEX)
-        );
+        assert!(cases.iter().all(|(type_index, ..)| {
+            Need::of(*type_index) == Some(Need::Own)
+                || [
+                    facet::UI_SCREEN_OPENED_TYPE_INDEX,
+                    facet::RETURN_TO_MAIN_WORLD_TYPE_INDEX,
+                ]
+                .contains(type_index)
+        }));
     }
 
     #[test]
