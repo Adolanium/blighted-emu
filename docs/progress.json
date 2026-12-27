@@ -3330,7 +3330,15 @@
               "proof": "code"
             },
             {
-              "check": "Many harmful ground areas of creatures do nothing to a player yet, such as the poison pool of the naga and the ice storm of the evil knight (2026-12-27, not done).",
+              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start of a level stays off.",
+              "proof": "code"
+            },
+            {
+              "check": "A kill pit of an expedition kills a player at once, past death's door, and the death message names no killer (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Harmful grounds that a creature carries with it, and grounds that only reach creatures, do nothing yet (2026-12-27, not done).",
               "proof": "none"
             },
             {
@@ -4279,7 +4287,15 @@
               "proof": "code"
             },
             {
-              "check": "Called mobs die when their caller has lost its target, dies or resets (2026-12-27, written, not built and not tested). Not done: the orders that a mob gives by a hit reaction.",
+              "check": "Called mobs die when their caller has lost its target, dies or resets, also by the order of a hit reaction or of a death move (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Creatures count the stacks of an effect, such as the hits that a gorilla boss takes before it changes its move (2026-12-27, written, not built and not tested). Not done: the auras that tell two boss guards who stands near them.",
+              "proof": "code"
+            },
+            {
+              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it (2026-12-27, written, not built and not tested).",
               "proof": "code"
             },
             {
@@ -8285,5 +8301,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-27",
-  "lastCommit": "d9991600"
+  "lastCommit": "46b7c641"
 }
