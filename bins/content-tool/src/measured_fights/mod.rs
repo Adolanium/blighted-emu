@@ -13,10 +13,22 @@
 //! their time, has only those here ([`timed_rounds`]).
 
 mod echidna;
+mod empress;
 mod lost_thorpe;
 mod monarch;
 mod table;
 mod twin_jesters;
+
+pub use empress::{Interlude, interlude};
+
+/// the fights that are not in [`table::MEASURED_FIGHTS`]
+const OWN_FIGHTS: [&MeasuredFight; 5] = [
+    &echidna::FIGHT,
+    &twin_jesters::FIGHT,
+    &empress::FIGHT,
+    &empress::PEDESTAL_FIGHTS[0],
+    &empress::PEDESTAL_FIGHTS[1],
+];
 
 /// The part of a boss's fight in which it plays a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +159,7 @@ pub fn measured_fight(
 ) -> Option<&'static MeasuredFight> {
     table::MEASURED_FIGHTS
         .iter()
-        .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
+        .chain(OWN_FIGHTS)
         .find(|fight| fight.tree == tree && fight.tag.is_none_or(&has_tag))
 }
 
@@ -293,10 +305,7 @@ mod tests {
         for tree in [lost_thorpe::TREE, monarch::TREE] {
             can_be_played(tree, timed_rounds(tree));
         }
-        for fight in table::MEASURED_FIGHTS
-            .iter()
-            .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
-        {
+        for fight in table::MEASURED_FIGHTS.iter().chain(OWN_FIGHTS) {
             let (from_m, until_m) = fight.run_m;
             assert!(from_m > until_m, "{}: {:?}", fight.tree, fight.run_m);
             assert!((0.0..=1.0).contains(&fight.chained), "{}", fight.tree);

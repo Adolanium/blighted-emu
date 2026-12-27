@@ -35,7 +35,8 @@ use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
 use crate::measured_fights::{
-    FightPhase, MeasuredAttack, MeasuredFight, MeasuredRound, measured_fight, timed_rounds,
+    FightPhase, Interlude, MeasuredAttack, MeasuredFight, MeasuredRound, interlude, measured_fight,
+    timed_rounds,
 };
 use crate::player_attacks::CAST_CLIP;
 use crate::unseen_moves::never_picked;
@@ -998,20 +999,103 @@ fn move_conditions(
         conditions.push(cond_float(dist_key, CompareOp::LessThanOrEqual, most_m));
     }
     if let Some(phase) = phase {
-        let ended = Value::Int(i64::from(phase.ended));
-        conditions.push(Condition {
-            // no fact yet: no phase ended
-            left: Param {
-                key: Some(decoder.key(phase.key)),
-                value: Some(Value::Int(0)),
-            },
-            op: CompareOp::Equal,
-            right: Param::literal(ended),
-            auto_plan: false,
-            allow_dynamic_scaling: false,
-        });
+        conditions.push(phases_ended(decoder, phase.key, i64::from(phase.ended)));
     }
     conditions
+}
+
+/// that `count` phases of the key `key` ended
+fn phases_ended(decoder: &mut TreeDecoder, key: &str, count: i64) -> Condition {
+    Condition {
+        // no fact yet: no phase ended
+        left: Param {
+            key: Some(decoder.key(key)),
+            value: Some(Value::Int(0)),
+        },
+        op: CompareOp::Equal,
+        right: Param::literal(Value::Int(count)),
+        auto_plan: false,
+        allow_dynamic_scaling: false,
+    }
+}
+
+/// `child` while `count` phases of the key `key` ended
+fn in_interlude(
+    decoder: &mut TreeDecoder,
+    child: NodeId,
+    (key, count): (&str, i64),
+) -> Result<NodeId, DecodeError> {
+    let conditions = vec![phases_ended(decoder, key, count)];
+    let name = decoder.intern("InterludeGate");
+    decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::BlackboardCondition {
+            child: Some(child),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions,
+                },
+                continuation: ConditionGroup::default(),
+                interrupt: ConditionGroup::default(),
+            }),
+        },
+    })
+}
+
+/// the two moves of an interlude that stand before all other combat: in its phase, its start once
+/// and then its held move again and again, and after it its end once; and the count of their
+/// nodes. `None` when the creature cannot play one of its tasks
+fn interlude_moves(
+    decoder: &mut TreeDecoder,
+    archetype: &Archetype,
+    (grid, actions): (&Grid, &[CageAction]),
+    interlude: &Interlude,
+    empty: NameId,
+) -> Result<Option<([NodeId; 2], u32)>, DecodeError> {
+    let tasks = [interlude.enter, interlude.hold, interlude.leave];
+    let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), &tasks) else {
+        return Ok(None);
+    };
+    let cage = |decoder: &mut TreeDecoder, task: NameId| {
+        decoder.intern_node(Node {
+            name: task,
+            utility: 0.0,
+            interruptable: false,
+            kind: NodeKind::Cage(Box::new(cage_params(task, true, empty))),
+        })
+    };
+    let once = |decoder: &mut TreeDecoder, task: NameId| {
+        let child = cage(decoder, task)?;
+        decoder.intern_node(Node {
+            name: task,
+            utility: 0.0,
+            interruptable: false,
+            kind: NodeKind::CountLimiter {
+                child: Some(child),
+                max: Param::literal(Value::Int(1)),
+                count_on_success: true,
+                count_on_failure: true,
+            },
+        })
+    };
+    let enter = once(decoder, tasks[0])?;
+    let hold = cage(decoder, tasks[1])?;
+    let ways = decoder.intern_children(vec![enter, hold])?;
+    let name = decoder.intern("Interlude");
+    let during = decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::Selector(ways),
+    })?;
+    let during = in_interlude(decoder, during, (interlude.key, interlude.during))?;
+    let leave = once(decoder, tasks[2])?;
+    let after = in_interlude(decoder, leave, (interlude.key, interlude.during + 1))?;
+    // the two gates, the selector, the two limiters and the three moves
+    Ok(Some(([during, after], 8)))
 }
 
 /// `child` behind a cooldown of its own `name` and time, which a failed child does not start, with
@@ -1323,6 +1407,13 @@ fn build_grid_tree(
 
     // Combat selector children
     let mut combat_children = Vec::new();
+    if let Some(interlude) = interlude(missing_path)
+        && let Some((moves, nodes)) =
+            interlude_moves(decoder, archetype, (grid, actions), interlude, empty)?
+    {
+        combat_children.extend(moves);
+        expanded += nodes;
+    }
     if mobile && let Some(node) = subtree_node(decoder, BASEAI_TARGET_DEATH_LEASH)? {
         combat_children.push(node);
         expanded += 1;
@@ -2616,6 +2707,79 @@ mod unit_tests {
             "with no phase data no phase ended"
         );
         assert_eq!(conditions(trees.child_ids[first + 1]).len(), 2, "its range");
+    }
+
+    /// The trial's empress while her pedestals stand (retail: 5 fights): the start of her wait
+    /// once, then only its loop, 27 plays, and its end once after them.
+    #[test]
+    fn a_boss_that_waits_plays_its_start_once_its_loop_and_its_end() {
+        const WAIT: Interlude = Interlude {
+            key: "Boss_Phase",
+            during: 1,
+            enter: "Enter_CAGE_Task",
+            hold: "Hold_CAGE_Task",
+            leave: "Leave_CAGE_Task",
+        };
+        let mut decoder = TreeDecoder::default();
+        let actions = vec![make_action(
+            &mut decoder,
+            "empress/empress.actionlist",
+            "Wait",
+            WINDOW_DAMAGE,
+            &[],
+        )];
+        let mut tasks: Vec<_> = [WAIT.enter, WAIT.hold, WAIT.leave]
+            .map(|task| (decoder.intern(task), 0))
+            .into();
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("empress/empress.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "empress", "empress", Some(0), &[]);
+        let empty = decoder.intern("");
+        let ([during, after], _) = interlude_moves(
+            &mut decoder,
+            &archetype,
+            (&grid, actions.as_slice()),
+            &WAIT,
+            empty,
+        )
+        .expect("the nodes")
+        .expect("she can play them");
+
+        let trees = decoder.finish();
+        let node = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let gated = |id| match node(id) {
+            NodeKind::BlackboardCondition { child, gates } => {
+                let [only] = gates.entry.conditions.as_slice() else {
+                    panic!("the phase alone");
+                };
+                (child.expect("child"), only.right)
+            }
+            other => panic!("a gate, not {other:?}"),
+        };
+        let once = |id| match node(id) {
+            NodeKind::CountLimiter { max, .. } => *max == Param::literal(Value::Int(1)),
+            _ => false,
+        };
+        let (ways, in_phase) = gated(during);
+        assert_eq!(in_phase, Param::literal(Value::Int(1)));
+        let NodeKind::Selector(ways) = node(ways) else {
+            panic!("the start, else the loop");
+        };
+        let first = usize::try_from(ways.first).expect("a child list");
+        assert!(once(trees.child_ids[first]));
+        assert!(matches!(
+            node(trees.child_ids[first + 1]),
+            NodeKind::Cage(_)
+        ));
+        let (leave, after_phase) = gated(after);
+        assert_eq!(after_phase, Param::literal(Value::Int(2)));
+        assert!(once(leave));
     }
 
     /// The raid boss `Lost_Thorpe`: his first recall comes about 9 s into the fight, not with its
