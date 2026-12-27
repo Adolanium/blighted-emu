@@ -3299,6 +3299,37 @@ mod tests {
         assert!(!held.control.any());
     }
 
+    /// the mammoth's tree counts its elements: five effects of one category, one stack each
+    #[test]
+    fn a_category_counts_every_effect_of_it() {
+        const EMPOWERED: &str = "MammothEmpowered";
+        const ELEMENTS: [&str; 3] = [
+            "Mammoth_Arcane_Empowered",
+            "Mammoth_Fire_Empowered",
+            "Mammoth_Ice_Empowered",
+        ];
+        let empowered = |id| EffectSourceRow {
+            categories: Some(format!("AI_Neutral+{EMPOWERED}")),
+            ..row(id)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: ELEMENTS.map(empowered).to_vec(),
+            ..StatusEffectSource::default()
+        });
+        let mut mob = StatusEffects::default();
+        for (count, element) in (1..).zip(ELEMENTS) {
+            mob.add(
+                &rules,
+                crc(&rules, element),
+                Application::plain(MOB),
+                START_MS,
+            );
+            let held = mob.held_view(&rules);
+            assert_eq!(held.category_stacks(EMPOWERED), count);
+            assert_eq!(held.effect_stacks(element), 1);
+        }
+    }
+
     /// Quick Load (retail rows of build 25810808): a shot that hits two targets gives
     /// `Musket_Pass_TwoHitStack_Trigger` its second stack, which adds `Musket_ReloadStartComplete`
     /// (`AddOnStackSize` 2, `GreaterThanOrEqual`; retail `20260927-223955-324` 224.541 s). A

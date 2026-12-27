@@ -246,7 +246,10 @@ pub trait World {
     fn engine_value(&self, key: EngineKey) -> Option<Value>;
     /// How many stacks of the status effect with this id the mob holds; 0 without it.
     fn effect_stacks(&self, effect: &str) -> u32;
-    /// How many stacks of the status effects of this category the mob holds.
+    /// How many stacks of the status effects of this category the mob holds, all together. The data
+    /// needs the sum: the mammoth's `MammothEmpoweredCount` nodes ask for 1, 3 and 5 of
+    /// `MammothEmpowered`, which are five effects of one stack each. So two roots are 2 for the
+    /// `SECat_Root` = 1 of `Idle_If_Rooted`, on retail too (Inferred)
     fn category_stacks(&self, category: &str) -> u32;
     /// A position the trees name.
     fn position(&self, of: PositionType) -> Option<[f32; 3]>;
