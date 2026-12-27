@@ -569,15 +569,19 @@ mod tests {
     }
 
     /// retail: the share a player kept of mob hits (3601 item scale), by the armor rating of its
-    /// worn pieces and the mob's level gear score: four heavy starter pieces of gear score 75
-    /// against a level 1 mob (newchar-retail-2026-09-18), and two level 62 hits on tier 5 sets
+    /// worn pieces and the mob's level gear score: four heavy (newchar-retail-2026-09-18) and four
+    /// medium (newchar-linux-2026-09-12) starter pieces of gear score 75 against a level 1 mob,
+    /// and two level 62 hits on tier 5 sets
     #[test]
     fn a_player_keeps_the_retail_share_of_a_mob_hit() {
-        const STARTER_ARMOR: f64 = 0.85 * 0.874_996_5;
+        // chest, hands, legs and feet of a set, times the set's physical scale
+        const HEAVY_STARTER: f64 = 0.85 * 0.874_996_5;
+        const MEDIUM_STARTER: f64 = 0.85 * 0.481_483_5;
         const STARTER_GEAR_SCORE: u32 = 75;
         const NEAR: f64 = 0.000_5;
         let hits = [
-            (STARTER_ARMOR * armor_rating(STARTER_GEAR_SCORE), 50, 0.452_7),
+            (HEAVY_STARTER * armor_rating(STARTER_GEAR_SCORE), 50, 0.452_7),
+            (MEDIUM_STARTER * armor_rating(STARTER_GEAR_SCORE), 50, 0.600_6),
             (911.059_77, 620, 0.711_18),
             (917.842_38, 620, 0.709_65),
         ];
