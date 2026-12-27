@@ -445,7 +445,8 @@ impl SimWorld {
                 forced: blow.forced,
                 hit_volume: None,
                 angle_deg,
-                no_push: false,
+                // retail: every hit that grit holds has it, 305 of 305
+                no_push: hit.grit_holds || player.script.no_reaction,
                 way: at.map_or([0.0; 3], |at| way_of_hit(from, at)),
                 push_m,
                 push_decay,

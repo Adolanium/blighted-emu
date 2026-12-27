@@ -7035,6 +7035,24 @@ pub(super) mod tests {
         assert_eq!(struck(breaking, None).breakout, 2.0, "the second in a row");
     }
 
+    /// Retail's `reactionFlags` of a hit that grit holds: no reaction (`08`) and no push (`10`), in
+    /// 305 of 305. A plain hit has neither. The push itself stays in the state, the client clears it.
+    #[test]
+    fn a_hit_that_grit_holds_does_not_push() {
+        const HELD_FLAGS: u8 = 0x18;
+        let mut world = reacting_fight();
+        let entity = world.player_by_number(1).expect("player");
+        let mut flags = |grit: bool| {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.grit = grit;
+            world.react_to_hit(entity, mob(), shaking(2, 15), None, NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.script.hit.as_ref().expect("the hit").flags()
+        };
+        assert_eq!(flags(false), 0);
+        assert_eq!(flags(true), HELD_FLAGS);
+    }
+
     /// [`shaking`] with a full cell of the reaction count.
     const fn counted(power_level: u32, hit_stun: u32) -> Blow {
         Blow {
