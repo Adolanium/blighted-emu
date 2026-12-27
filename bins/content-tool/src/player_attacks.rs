@@ -3397,7 +3397,12 @@ mod tests {
             rows.area_spell_prefabs,
             BTreeSet::from([AREA.to_owned(), BLAST.to_owned(), SELF_DESTRUCT.to_owned()])
         );
-        assert_eq!(rows.spell_prefabs.len(), 6, "the volumes of all are read");
+        let read = tables.spell_data[0].rows.len() + tree_thing_rows().len();
+        assert_eq!(
+            rows.spell_prefabs.len(),
+            read,
+            "the volumes of all are read"
+        );
     }
 
     #[test]
