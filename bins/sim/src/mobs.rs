@@ -3752,7 +3752,7 @@ mod tests {
     pub(super) const PLAYER: u64 = 3;
     pub(super) const TICK_MS: u64 = 33;
     /// The most a mob waits after a cooldown: it plans once a second.
-    const NEXT_PLAN_MS: u64 = 1_000 + 2 * TICK_MS;
+    const NEXT_PLAN_MS: u64 = 1_000 + 3 * TICK_MS;
     const FAR_M: f32 = 5000.0;
     const MS_PER_S: f32 = 1000.0;
     pub(super) const SPAWN_X: f32 = 100.0;

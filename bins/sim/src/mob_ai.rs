@@ -5310,7 +5310,9 @@ impl TreeMind {
             }
         }
         self.end_stun(ai, now_ms, around.held);
-        self.run_own_moves(ai, *at, now_ms, around.held, &mut thought);
+        if control.may_fight() {
+            self.run_own_moves(ai, *at, now_ms, around.held, &mut thought);
+        }
         let had = self.state.target;
         let passive = self.passive(ai);
         let perceived = self.state.perceive(ai, *at, passive, around);
@@ -10650,6 +10652,25 @@ mod tests {
         mind.step(&ai, &mut at, &around(LATER_MS + 1_000, HEALED));
         mind.step(&ai, &mut at, &around(LATER_MS + 2_000, SHARE));
         assert_eq!(mind.engine_fragment(), Some(own), "healed and hurt again");
+
+        // a stun in a reaction holds the move back until the mob is free
+        let stunned = HeldEffects {
+            control: Control {
+                stunned: true,
+                ..Control::default()
+            },
+            ..HeldEffects::default()
+        };
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.reaction_action = Some(0);
+        let in_stun = Surroundings {
+            held: Some(&stunned),
+            ..around(STARTS_MS, SHARE)
+        };
+        mind.step(&ai, &mut at, &in_stun);
+        assert_eq!(mind.engine_fragment(), None, "stunned");
+        mind.step(&ai, &mut at, &around(STARTS_MS + 1, SHARE));
+        assert_eq!(mind.engine_fragment(), Some(own), "free again");
     }
 
     /// One retail guard sequence: the attacker's weapon, its blocked hits (seconds after the
