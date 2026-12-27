@@ -172,13 +172,12 @@ impl<T: Ground> Ground for LevelGround<T> {
     /// terrain, else the terrain; the terrain too far over the feet to be stepped onto is no
     /// floor where a structure is under them (a body under an overhang of the terrain).
     fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
-        let terrain = self.terrain.floor_at(x, y, z);
-        match (self.collision.floor_at(x, y, z), terrain) {
-            (Some(structure), Some(terrain)) if terrain <= z + FLOOR_SEARCH_ABOVE_M => {
-                Some(structure.max(terrain))
-            }
-            (Some(structure), _) => Some(structure),
-            (None, terrain) => terrain,
+        match self.terrain.floor_at(x, y, z) {
+            Some(terrain) if terrain <= z + FLOOR_SEARCH_ABOVE_M => self
+                .collision
+                .floor_over([x, y, z], terrain)
+                .or(Some(terrain)),
+            terrain => self.collision.floor_at(x, y, z).or(terrain),
         }
     }
 

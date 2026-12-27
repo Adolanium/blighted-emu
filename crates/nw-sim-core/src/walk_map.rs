@@ -398,7 +398,12 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     }
 
     fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.no_stand(feet) || (self.enabled && self.closed_by_the_map(feet, radius_m))
+        // a kept cell answers alone, the ground is the slow part
+        let is_kept_closed =
+            self.enabled && self.kept(Self::cell_of(feet, radius_m)) == Some(CellAnswer::Closed);
+        is_kept_closed
+            || self.ground.no_stand(feet)
+            || (self.enabled && self.closed_by_the_map(feet, radius_m))
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
