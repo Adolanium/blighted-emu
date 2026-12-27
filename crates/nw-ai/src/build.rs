@@ -151,6 +151,7 @@ impl Build {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,

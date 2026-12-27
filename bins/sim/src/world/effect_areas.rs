@@ -58,13 +58,12 @@ const ORIGIN: Position = Position {
     z: 0.0,
 };
 
+use super::status_effects::Application;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::player_content::PlayerContent;
 
-/// The potency of an area's effects.
-const AREA_POTENCY: f64 = 1.0;
-/// The source of a level area's effects: no character.
-const LEVEL_AREA_SOURCE: u64 = 0;
+/// How a level area gives its effects: as no character.
+const LEVEL_AREA: Application = Application::plain(0);
 /// The next application of a character in an area that gives its effects once per entry.
 const NEVER_MS: u64 = u64::MAX;
 
@@ -273,7 +272,7 @@ impl SimWorld {
                 area.rules,
                 now_ms,
             );
-            self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+            self.run_effect_area(area, LEVEL_AREA, &done, now_ms);
         }
         self.effect_area_runs.level_boxes = Some(boxes);
         let mut stages = std::mem::take(&mut self.effect_area_runs.stages);
@@ -281,7 +280,7 @@ impl SimWorld {
             for (area, run) in open.areas.iter().zip(&mut open.runs) {
                 let present = within(area, &area.bounds(), ORIGIN);
                 let done = step(run, &present, area.rules, now_ms);
-                self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+                self.run_effect_area(area, LEVEL_AREA, &done, now_ms);
             }
         }
         self.effect_area_runs.stages = stages;
@@ -290,16 +289,21 @@ impl SimWorld {
             for (area, run) in open.areas.iter().zip(&mut open.runs) {
                 let present = within(area, &area.bounds(), ORIGIN);
                 let done = step(run, &present, area.rules, now_ms);
-                self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+                self.run_effect_area(area, LEVEL_AREA, &done, now_ms);
             }
         }
         self.effect_area_runs.slices = slices;
-        let open: Vec<(SpellKey, Position)> = self
+        let open: Vec<(SpellKey, Position, f64)> = self
             .spell_areas
             .iter()
-            .filter_map(|spell_area| spell_area.open_slice(now_ms))
-            .filter(|(_, spell, _, _)| !areas.of_spell(spell).is_empty())
-            .map(|(source, spell, starts_ms, centre)| {
+            .filter_map(|spell_area| {
+                Some((
+                    spell_area.open_slice(now_ms)?,
+                    spell_area.slice_hit_amount(),
+                ))
+            })
+            .filter(|((_, spell, _, _), _)| !areas.of_spell(spell).is_empty())
+            .map(|((source, spell, starts_ms, centre), hit_amount)| {
                 (
                     SpellKey {
                         source,
@@ -307,19 +311,24 @@ impl SimWorld {
                         starts_ms,
                     },
                     centre,
+                    hit_amount,
                 )
             })
             .collect();
         let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.effect_area_runs.spells)
             .into_iter()
-            .partition(|(key, _)| open.iter().any(|(open, _)| open == key));
+            .partition(|(key, _)| open.iter().any(|(open, _, _)| open == key));
         self.effect_area_runs.spells = kept;
         for (key, runs) in ended {
             for (area, run) in areas.of_spell(&key.spell).iter().zip(runs) {
-                self.close_effect_area(area, key.source, &run, now_ms);
+                self.close_effect_area(area, Application::plain(key.source), &run, now_ms);
             }
         }
-        for (key, centre) in open {
+        for (key, centre, hit_amount) in open {
+            let giver = Application {
+                hit_amount,
+                ..Application::plain(key.source)
+            };
             let slice_areas = areas.of_spell(&key.spell);
             let index = match self
                 .effect_area_runs
@@ -343,7 +352,7 @@ impl SimWorld {
                     area.rules,
                     now_ms,
                 );
-                self.run_effect_area(area, key.source, &done, now_ms);
+                self.run_effect_area(area, giver, &done, now_ms);
             }
         }
     }
@@ -388,7 +397,7 @@ impl SimWorld {
         let now_ms = self.server_ms;
         for closed in closed {
             for (area, run) in closed.areas.iter().zip(&closed.runs) {
-                self.close_effect_area(area, LEVEL_AREA_SOURCE, run, now_ms);
+                self.close_effect_area(area, LEVEL_AREA, run, now_ms);
             }
         }
     }
@@ -441,17 +450,17 @@ impl SimWorld {
         let now_ms = self.server_ms;
         for closed in closed {
             for (area, run) in closed.areas.iter().zip(&closed.runs) {
-                self.close_effect_area(area, LEVEL_AREA_SOURCE, run, now_ms);
+                self.close_effect_area(area, LEVEL_AREA, run, now_ms);
             }
         }
     }
 
-    /// `area`, whose effects come from `source`, closes at `now_ms` with the players `run` in
+    /// `area`, whose effects come by `giver`, closes at `now_ms` with the players `run` in
     /// it: with `m_removeOnExit` they give back the applications it gave them.
     fn close_effect_area(
         &mut self,
         area: &EffectArea,
-        source: u64,
+        giver: Application,
         run: &[Inside<Entity>],
         now_ms: u64,
     ) {
@@ -463,16 +472,16 @@ impl SimWorld {
             again: Vec::new(),
             lost: run.iter().map(|held| (held.who, held.given)).collect(),
         };
-        self.run_effect_area(area, source, &done, now_ms);
+        self.run_effect_area(area, giver, &done, now_ms);
     }
 
-    /// Runs step `done` of `area`, whose effects come from `source`, at server ms `now_ms`:
+    /// Runs step `done` of `area`, whose effects come by `giver`, at server ms `now_ms`:
     /// the entered players lose its `removes` and get its effects, the others of `again` get
     /// its effects, and the lost players give back the applications it gave them.
     fn run_effect_area(
         &mut self,
         area: &EffectArea,
-        source: u64,
+        giver: Application,
         done: &AreaStep<Entity>,
         now_ms: u64,
     ) {
@@ -487,13 +496,9 @@ impl SimWorld {
         for entity in done.entered.iter().chain(&done.again) {
             if let Some(mut player) = self.world.get_mut::<Player>(*entity) {
                 for effect in &area.effects {
-                    player.status_effects.add_by_id(
-                        &content.status_effects,
-                        effect,
-                        AREA_POTENCY,
-                        source,
-                        now_ms,
-                    );
+                    player
+                        .status_effects
+                        .add_named(&content.status_effects, effect, giver, now_ms);
                 }
             }
         }
@@ -797,7 +802,7 @@ mod tests {
                 area.rules,
                 now_ms,
             );
-            world.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+            world.run_effect_area(area, LEVEL_AREA, &done, now_ms);
         }
     }
 

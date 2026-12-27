@@ -236,6 +236,9 @@ impl SimWorld {
             && let Some(at) = self.area_owner_at(area)
         {
             area.centre = at;
+            if let Some(number) = area.entity {
+                self.mobs.move_object(number, at);
+            }
         }
         match &mut buff {
             BuffArea::Blast => self.mob_blast_pass(area, now_ms),

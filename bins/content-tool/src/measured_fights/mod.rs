@@ -94,11 +94,6 @@ impl MeasuredAttack {
         self.phase = Some(phase);
         self
     }
-
-    const fn stands(mut self, seconds: f32) -> Self {
-        self.stands_s = Some((seconds, seconds));
-        self
-    }
 }
 
 const fn attack(

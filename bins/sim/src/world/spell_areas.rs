@@ -25,6 +25,7 @@
 //! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]), and the things
 //! that a tree makes are areas of its mob ([`tree_things`]).
 
+mod meals;
 mod mob_buff_areas;
 mod pulses;
 mod rain;
@@ -298,6 +299,8 @@ pub(super) struct SpellArea {
     ends_with_caster: bool,
     /// the mob or object whose tree made it ([`tree_things`])
     made_by: Option<u64>,
+    /// the one mob that it takes ([`nw_content::combat::SpellPlace::one_friend`])
+    friend: Option<u64>,
 }
 
 impl SpellArea {
@@ -413,6 +416,7 @@ impl SpellArea {
             pulsed: None,
             ends_with_caster: false,
             made_by: None,
+            friend: None,
         }
     }
 
@@ -719,12 +723,25 @@ impl SimWorld {
             let Some(area) = self.mob_spell_area(mob, &spell, cast.table.as_deref(), place) else {
                 continue;
             };
-            let target = cast.target.filter(|_| spell.place.on_target);
-            self.open_spell_area(match target {
-                Some((target, _)) => area.held_by(AreaHolder::Target(target)),
+            let aimed = cast.target.map(|(target, _)| target);
+            let friend = aimed
+                .filter(|_| spell.place.one_friend)
+                .and_then(|target| self.mob_aimed_at(target));
+            let area = SpellArea { friend, ..area };
+            self.open_spell_area(match aimed.filter(|_| spell.place.on_target) {
+                Some(target) => area.held_by(AreaHolder::Target(friend.unwrap_or(target))),
                 None => area,
             });
         }
+    }
+
+    /// The living mob that a cast at `target` means: itself, or the one that the spell entity
+    /// `target` goes with (`TaggedMeatbag` of a called meatbag).
+    fn mob_aimed_at(&self, target: u64) -> Option<u64> {
+        let goes_with = |area: &&SpellArea| area.entity == Some(target);
+        let owner = self.spell_areas.iter().find(goes_with);
+        let mob = owner.map_or(target, |area| area.source);
+        self.mob_lives(mob).then_some(mob)
     }
 
     /// Opens the area of `spell` of mob `mob` at `centre` from `starts_ms`: it hits with the
@@ -1634,6 +1651,10 @@ impl SimWorld {
         with_friends: bool,
         now_ms: u64,
     ) {
+        if let Some(friend) = area.friend {
+            self.mob_area_on_friend(area, table, friend, now_ms);
+            return;
+        }
         let radius = area.spell.radius_m.unwrap_or(POINT_RADIUS_M);
         let targets = area.spell.target_types.clone().unwrap_or_default();
         let effects = area.spell.status_effects.clone();
@@ -1660,6 +1681,29 @@ impl SimWorld {
                 area.mobs_in.retain(|mob| inside.contains(mob));
             }
         }
+    }
+
+    /// The area `area` of a mob, whose damage table is `table`, takes its one friend `friend`: once,
+    /// with its damage row and its effects.
+    fn mob_area_on_friend(
+        &mut self,
+        area: &mut SpellArea,
+        table: Option<&str>,
+        friend: u64,
+        now_ms: u64,
+    ) {
+        if area.mobs_in.contains(&friend) {
+            return;
+        }
+        area.mobs_in.push(friend);
+        if let Some((row, table)) = area.spell.damage_row.as_deref().zip(table) {
+            let place = (friend, area.centre);
+            let row = RowHit::of(table, row);
+            let outcome = self.mob_area_hit_on_mob(area.source, place, row, now_ms);
+            self.spell_area_mob_hits.extend(outcome);
+        }
+        let effects = area.spell.status_effects.clone();
+        self.spell_effects_on_mob(friend, &effects, (area.source, area.hit_amount), false);
     }
 
     /// the players `inside` the area `area` of a mob, whose damage table is `table`: each takes its

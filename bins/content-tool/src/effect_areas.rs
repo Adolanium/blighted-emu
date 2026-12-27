@@ -10,7 +10,8 @@
 //! ([`JUMP_PADS_CATEGORY`]: the open world jump pads' `Jump_Pad_Detection` areas, Observed in the
 //! ten slices of `slices/worldevents/universal/gimmicks/jumppads/`: `GM_JumpPad_Long` or
 //! `GM_JumpPad_High` added, `m_removeOnExit` 1, a sphere query of 1.4 m, 2.25 m on the glyph
-//! pads). The other effects, such as the `Drowning` of the coastal `Damage` areas, are left out.
+//! pads), and so does the cloud of a vampire that ate a green meatbag ([`CLOUD_EFFECT`]). The other
+//! effects, such as the `Drowning` of the coastal `Damage` areas, are left out.
 //! An area keeps its rules and the
 //! world volume of its detection entity ([`detector_volume`]). For each `SpellData` row with a
 //! `SpellPrefabPath`, the same areas of its slice are kept in the slice's own space (the
@@ -52,6 +53,8 @@ use crate::dungeon_scripts::affine_of;
 use crate::spell_slices::prefab_slice;
 use crate::world::{WorldBuildError, stream_of};
 
+/// The effect of the cloud `Upyr_Meatbag_Green_Cloud`: `m_removeOnExit` 1, no delay.
+const CLOUD_EFFECT: &str = "AI_Upyr_Green_Meatbag_Cloud";
 /// What made the file.
 const SOURCE: &str = "content-tool effect-areas (game paks and content bundle)";
 /// The slices [`read_slices`] parses at one time: `read_each` keeps every parsed slice of its
@@ -241,8 +244,8 @@ fn has_stage(root: &Element) -> bool {
     root.type_id == ENCOUNTER_STAGE_TYPE || root.children.iter().any(has_stage)
 }
 
-/// The CRC-32 of each effect an area keeps: each one whose ticks change an affliction meter and
-/// each one of [`JUMP_PADS_CATEGORY`].
+/// The CRC-32 of each effect an area keeps: each one whose ticks change an affliction meter, each
+/// one of [`JUMP_PADS_CATEGORY`] and [`CLOUD_EFFECT`].
 fn kept_effects(tables: &Tables) -> HashSet<u32> {
     let jump_pads = StatusEffectRules::from_tables(tables);
     AfflictionRules::of_tables(tables)
@@ -254,6 +257,7 @@ fn kept_effects(tables: &Tables) -> HashSet<u32> {
                 .in_category(JUMP_PADS_CATEGORY)
                 .map(|rule| rule.crc),
         )
+        .chain([lowercase_crc32(CLOUD_EFFECT)])
         .collect()
 }
 
@@ -740,6 +744,18 @@ mod tests {
             panic!("one area: {areas:?}");
         };
         assert_eq!(area.effects, vec!["GM_JumpPad_Long".to_owned()]);
+        assert!(area.rules.remove_on_exit);
+    }
+
+    #[test]
+    fn the_cloud_of_a_vampire_is_kept_and_taken_back_on_exit() {
+        let kept = kept_effects(&Tables::default());
+        let (areas, _) =
+            placed_areas(&chunk(CLOUD_EFFECT, &[]), &IDENTITY_AFFINE, &kept).expect("areas");
+        let [area] = areas.as_slice() else {
+            panic!("one area: {areas:?}");
+        };
+        assert_eq!(area.effects, vec![CLOUD_EFFECT.to_owned()]);
         assert!(area.rules.remove_on_exit);
     }
 

@@ -1089,10 +1089,45 @@ fn plain_effect(test: &StatusTest) -> Option<&str> {
     }
 }
 
+/// Whether `effect` must be on (`true`) or off for `condition` to hold; `None` when it has no say
+/// alone. `holds`: the condition itself must hold, not fail.
+fn demands(condition: &Condition, effect: &str, holds: bool) -> Option<bool> {
+    let each = |parts: &[Condition], all: bool| {
+        (all || parts.len() == 1)
+            .then(|| parts.iter().find_map(|part| demands(part, effect, holds)))
+            .flatten()
+    };
+    match condition {
+        Condition::All(parts) => each(parts, holds),
+        Condition::Any(parts) => each(parts, !holds),
+        Condition::Not(part) => demands(part, effect, !holds),
+        Condition::StatusEffect(test) => plain_effect(test)
+            .is_some_and(|tested| tested.eq_ignore_ascii_case(effect))
+            .then_some(holds),
+        _ => None,
+    }
+}
+
+/// Whether an effect that `action` puts on or takes off as it starts shuts its own activation.
+fn shuts_its_own_tests(action: &ListAction) -> bool {
+    let Some(tests) = action.activation.as_ref() else {
+        return false;
+    };
+    let shut = |effects: &[String], on: bool| {
+        effects
+            .iter()
+            .any(|it| demands(tests, it, true) == Some(!on))
+    };
+    action.effects.iter().any(|(_, change)| {
+        shut(&change.apply_on_enter, true) || shut(&change.remove_on_enter, false)
+    })
+}
+
 /// Whether `action` is a move of the mob's own ([`CageAction::own_move`]): it keeps the whole
-/// body, no task starts it, the runtime answers its tests, and it ends with its fragment.
+/// body or shuts its own tests as it starts, no task starts it, the runtime answers its tests, and
+/// it ends with its fragment.
 fn is_own_move(action: &ListAction) -> bool {
-    action.body == BodyUse::Whole
+    (action.body == BodyUse::Whole || shuts_its_own_tests(action))
         && action.tasks.is_empty()
         && testing(action.activation.as_ref()).is_some_and(answers)
         && action
@@ -3089,6 +3124,7 @@ impl<'a> CageBuilder<'a> {
                 end_offset_s(condition, own)
             }),
             own_move,
+            gives_way: own_move && action.body == BodyUse::Free,
             // a branch with a test that the runtime does not know gives nothing
             effects: action
                 .effects
@@ -3710,6 +3746,58 @@ pub(crate) mod tests {
                     CompareOp::LessThanOrEqual,
                     Value::Float(90.0)
                 ),
+            ]
+        );
+    }
+
+    /// The two moves of `upyr_thrall_meatbag_reaction.actionlist` and
+    /// `upyr_thrall_meatbag_death.actionlist` (build 25810808), trimmed, and a stun of a boss,
+    /// whose own effects leave its tests alone.
+    #[test]
+    fn a_move_that_shuts_its_own_tests_is_the_mobs_own() {
+        let action = |name: &str, tests: &str, body: &str, effects: &str| {
+            format!(
+                r#"<Action Name="{name}" FragmentName="{name}_F">
+  <ActivationCondition><And>{tests}</And></ActivationCondition>
+  <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.25"/></DeactivationCondition>
+  <Activities>{body}<ModifyStatusEffects><Default>{effects}</Default></ModifyStatusEffects></Activities>
+ </Action>"#
+            )
+        };
+        const REACTS: &str = r#"<SetReactionFragment><Default ReactionTablePath="CAGE/BaseAI_ReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment>"#;
+        let text = format!(
+            "<ActionList><Actions>{}{}{}</Actions></ActionList>",
+            action(
+                "Intro",
+                r#"<BlackboardCondition LeftOperand="%Communicator_ID%0" Operator="NotEqual" RightOperand="0"/><Not><IfHasStatusEffect StatusEffect="Sequence" OnlyCheckOwnedStatusEffects="false"/></Not>"#,
+                "",
+                r#"<EffectsToApplyOnEnter><EffectId EffectId="Sequence"/></EffectsToApplyOnEnter>"#
+            ),
+            action(
+                "Consume_Death",
+                r#"<IfHasStatusEffect StatusEffect="Consuming" OnlyCheckOwnedStatusEffects="false"/><Not><IfDead ServerOnly="true"/></Not>"#,
+                REACTS,
+                r#"<EffectsToRemoveOnEnter><EffectId EffectId="Consuming"/></EffectsToRemoveOnEnter>"#
+            ),
+            action(
+                "Stunned",
+                r#"<IfHasStatusEffect StatusEffect="Boss_Stun" OnlyCheckOwnedStatusEffects="false"/>"#,
+                REACTS,
+                r#"<EffectsToApplyOnEnter><EffectId EffectId="Other"/></EffectsToApplyOnEnter>"#
+            ),
+        );
+        let parsed = list_actions(&text).expect("list");
+        let own: Vec<(bool, BodyUse)> = parsed
+            .actions
+            .iter()
+            .map(|action| (is_own_move(action), action.body))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                (true, BodyUse::Free),
+                (true, BodyUse::Reacts),
+                (false, BodyUse::Reacts)
             ]
         );
     }

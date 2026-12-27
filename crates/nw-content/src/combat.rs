@@ -1293,12 +1293,24 @@ pub struct SpellPlace {
     /// `EndOnCasterDeath`. Observed (retail): 200 of 201 areas with it went within 0.3 s of the
     /// death of their caster, 36 of 742 without it
     pub ends_with_caster: bool,
+    /// it is for the one friend it aims at, not for its caster nor for others near
+    /// ([`ONE_FRIEND_SPELLS`])
+    pub one_friend: bool,
 }
 
 /// the `CastingTypes` of an area that opens where it is cast
 const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
+/// the spells of a vampire on its meatbag (`Friend`, `IgnoreSelf`; `Direct`, or a `Chain` of one).
+/// Observed (retail): each of 37 calls (radius 5 m) called one meatbag. Unknown for the other
+/// creatures with such a row (`Undead_Brute_Consume`, the seeds of `elephant_h`): theirs stay areas
+const ONE_FRIEND_SPELLS: [&str; 4] = [
+    "AI_Upyr_Call_Meatbag",
+    "AI_Upyr_Consume_Meatbag",
+    "AI_Upyr_Consume_Meatbag_Beam",
+    "AI_Upyr_Consume_Meatbag_Pushback",
+];
 
 impl SpellPlace {
     fn of(row: &SpellData) -> Self {
@@ -1325,6 +1337,7 @@ impl SpellPlace {
             offset_m,
             on_target: row.use_direct_target_as_attach_owner == Some(true),
             ends_with_caster: row.end_on_caster_death == Some(true),
+            one_friend: ONE_FRIEND_SPELLS.contains(&row.spell_id.as_str()),
         }
     }
 }
@@ -3222,6 +3235,19 @@ mod tests {
             "use_direct_target_as_attach_owner": true,
         }));
         assert!(!fission.on_caster && fission.on_target);
+    }
+
+    #[test]
+    fn only_the_spells_of_a_vampire_on_its_meatbag_take_one_friend() {
+        let of = |id: &str| {
+            let cells = serde_json::json!({
+                "spell_id": id, "casting_types": "Direct", "target_types": "Friend",
+                "ignore_self": true,
+            });
+            SpellPlace::of(&serde_json::from_value(cells).expect("row")).one_friend
+        };
+        assert!(ONE_FRIEND_SPELLS.into_iter().all(of));
+        assert!(!of("Undead_Brute_Consume"));
     }
 
     fn mob_bomb() -> MobSpell {

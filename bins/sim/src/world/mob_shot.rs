@@ -760,7 +760,9 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         let outcome = self.mob_takes_from_mob(mob, target, amount, now_ms)?;
         if matches!(outcome, AttackOutcome::Hit { .. }) {
-            self.player_hit_effects(target, mob, (RowKey::of(table, row), None), amount);
+            let row = RowKey::of(table, row);
+            self.run_mob_hit_by_mob((target, mob), (row, amount), now_ms);
+            self.player_hit_effects(target, mob, (row, None), amount);
         }
         Some(outcome)
     }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The volumes of a spell's slice that hit at a beat ([`PulseVolume`]): the areas of the bosses, the
 //! spinning swords of a player, and the grave digger's siphon, which an effect of the mob casts
-//! (`CastSpell`): it hangs on the mob, turns with it and goes with the effect. The effects whose
-//! spells have no such volume cast nothing here.
+//! (`CastSpell`): it hangs on the mob, turns with it and goes with the effect. The other spells that
+//! an effect of a mob casts are those of a vampire's meal ([`super::meals`]); the rest cast nothing.
 //!
 //! Observed (retail, 45 spells): a target is hit as soon as the volume is on and holds it, then at
 //! each beat of the volume; one that leaves and comes back starts anew. 33 siphons in 24
@@ -22,6 +22,7 @@ use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_world::territory_areas::polygon_holds;
 
 use super::super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame};
+use super::meals::is_meal_thing;
 use super::mob_buff_areas::{BuffArea, body_line, gap};
 use super::*;
 use crate::mobs::{Capsule, HitBox};
@@ -201,7 +202,7 @@ impl SimWorld {
             .cast_spell
             .as_deref()
             .and_then(|spell| data.spell_by_id(spell))
-            .filter(|spell| !spell.row.pulses.is_empty())
+            .filter(|spell| !spell.row.pulses.is_empty() || is_meal_thing(&spell.row.id))
         else {
             return;
         };

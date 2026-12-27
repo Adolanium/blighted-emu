@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 22;
+const SCHEMA_VERSION: u32 = 23;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1030,7 +1030,15 @@ pub struct CageAction {
     /// evaluations while in this action"; retail mobs started these moves at the health share
     /// their conditions name (`Kneeling_Start` 11 times at 0.498 to 0.507 for 0.5, the jesters'
     /// `PhaseChange` at 0.9, 0.7, 0.3 and 0.1).
+    ///
+    /// An action whose own effects shut its tests as it starts is one too, whatever part of the
+    /// body it keeps: the two moves of a called meatbag (`Meatbag_Consume_Intro`,
+    /// `Consume_Death`).
     pub own_move: bool,
+    /// A move of its own that leaves the body free: it cuts the tree's action, and the next one of
+    /// the tree takes its place at once. Observed (retail, 35 `Meatbag_Consume_Intro`): the next
+    /// action came 0.01 to 0.23 s later in 33 of them.
+    pub gives_way: bool,
     /// Its `ModifyStatusEffects` activities, in file order.
     pub effects: Vec<EffectActivity>,
     /// Its `ActivateBlock` activities.
@@ -1789,6 +1797,7 @@ mod tests {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,

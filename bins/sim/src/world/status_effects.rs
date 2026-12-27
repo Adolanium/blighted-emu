@@ -1232,26 +1232,26 @@ impl StatusEffects {
     }
 
     /// One step of a living mob of `max_health` at server time `now_ms`: its vitals changes
-    /// ([`Self::tick`]) and what became of its effects.
+    /// ([`Self::tick`]), the effects that came on it since the last step, and what became of them.
     pub(super) fn step(
         &mut self,
         rules: &StatusEffectRules,
         now_ms: u64,
         max_health: f64,
-    ) -> (Vec<VitalsTick>, Stepped) {
+    ) -> (Vec<VitalsTick>, Vec<u32>, Stepped) {
         if self.held.is_empty() {
-            return (Vec::new(), Stepped::Gone);
+            return (Vec::new(), Vec::new(), Stepped::Gone);
         }
-        // No ability of a mob runs on an effect that was put on it.
-        self.take_applied();
         let ticks = self.tick(rules, now_ms, max_health);
+        // no ability of a mob runs on an effect that was put on it, only the spell of the effect
+        let applied = self.take_applied();
         // no state goes out for a mob, so only this reads its flag
         let stepped = if std::mem::take(&mut self.changed) {
             Stepped::Changed
         } else {
             Stepped::Same
         };
-        (ticks, stepped)
+        (ticks, applied, stepped)
     }
 
     /// Whether held effect `crc`, which the holder's script put on, is over in its input record
@@ -2460,16 +2460,24 @@ impl SimWorld {
         }
         let mobs = &self.mobs;
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
+        let mut came: Vec<(u64, Vec<u32>)> = Vec::new();
         self.mob_effects.step_due(rules, server_ms, |mob, effects| {
             let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
                 return Stepped::Gone;
             };
-            let (ticks, stepped) = effects.step(rules, server_ms, alive.health.max().into());
+            let (ticks, applied, stepped) =
+                effects.step(rules, server_ms, alive.health.max().into());
+            if !applied.is_empty() {
+                came.push((mob, applied));
+            }
             due.extend(ticks.into_iter().map(|tick| (mob, tick)));
             stepped
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
+        for (mob, applied) in came {
+            self.cast_meal_spells(mob, &applied, now_ms);
+        }
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
         }

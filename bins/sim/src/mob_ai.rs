@@ -274,6 +274,12 @@ const DISABLE_STAGGER_MARKERS: [&str; 2] = ["DisableStagger", "DisableStaggerRea
 /// applied on enter, removed on exit; `StaminaRate` -100 holds the regen, and its
 /// `OnEndStatusEffect` `AI_Staggered_StaggerDamageResist` follows).
 const STAGGER_TRACKER_EFFECT: &str = "AI_Staggered_Tracker";
+/// the fact that starts `Meatbag_Consume_Intro` when it is not 0. no node of a tree and no action
+/// sets it (`baseai_reset_communication` clears it), so the engine does: here while the mob holds
+/// [`CALLED_EFFECT`]. Observed (retail, 37 calls): the move starts in the frame of the call
+const COMMUNICATOR_FACT: &str = "Communicator_ID";
+/// the effect that the spell of a vampire's call gives (`AI_Upyr_Call_Meatbag`)
+const CALLED_EFFECT: &str = "AI_Upyr_Meatbag_HasBeenCalled";
 /// How long before its fragment's end the stagger ends and its `ResetStamina` fills the
 /// stamina: its deactivation `IfFragmentDone ExitOffsetSeconds="0.1"` (Observed: the ledgers'
 /// child 44 was full 5.80 s after the zero state on the dynasty, corruption and sand heavies,
@@ -436,6 +442,8 @@ struct Names {
     enable_stagger: Option<NameId>,
     disable_stagger: [Option<NameId>; 2],
     stagger_tracker: Option<NameId>,
+    /// The fact that a mob answers the call of another ([`COMMUNICATOR_FACT`]).
+    communicator: Option<KeyId>,
     damage_clip: Option<NameId>,
     beam_bone_clip: Option<NameId>,
     beam_name: Option<NameId>,
@@ -567,6 +575,7 @@ impl MobAi {
             enable_stagger: name(ENABLE_STAGGER_EFFECT),
             disable_stagger: DISABLE_STAGGER_MARKERS.map(name),
             stagger_tracker: name(STAGGER_TRACKER_EFFECT),
+            communicator: key(COMMUNICATOR_FACT),
             damage_clip: name(DAMAGE_CLIP),
             beam_bone_clip: name(BEAM_BONE_CLIP),
             beam_name: name(BEAM_NAME),
@@ -1870,6 +1879,13 @@ pub struct HeldEffects {
 }
 
 impl HeldEffects {
+    /// Whether `effect` is among them.
+    pub fn has_effect(&self, effect: &str) -> bool {
+        self.effects
+            .iter()
+            .any(|held| held.eq_ignore_ascii_case(effect))
+    }
+
     /// The multiple of a mob's move speeds: one plus the held `MoveSpeedMod`s, at least 0
     /// (`Musket_Sticky_Slow` -0.15: "Slow reduces target's movement speed"; Inferred: the shares
     /// of two effects add, as the `StaminaRate`s do).
@@ -4952,11 +4968,7 @@ impl TreeMind {
                 .statuses
                 .iter()
                 .any(|status| ai.name(*status).eq_ignore_ascii_case(name))
-                || held.is_some_and(|held| {
-                    held.effects
-                        .iter()
-                        .any(|held| held.eq_ignore_ascii_case(name))
-                })
+                || held.is_some_and(|held| held.has_effect(name))
         };
         let playing = [
             self.state.shown.map(|shown| shown.action),
@@ -5135,6 +5147,11 @@ impl TreeMind {
         if own_moves.is_empty() || self.state.engine_move.is_some() {
             return;
         }
+        if let Some(communicator) = ai.names.communicator {
+            let called = held.is_some_and(|held| held.has_effect(CALLED_EFFECT));
+            self.brain
+                .set_fact(communicator, Value::Int(i64::from(called)));
+        }
         let ready: Vec<u32> = self.with_cage(ai, now_ms, held, |mob| {
             own_moves
                 .iter()
@@ -5157,11 +5174,44 @@ impl TreeMind {
             .find(|action| !self.state.own_moves_done.contains(action));
         if let Some(action) = next {
             self.state.own_moves_done.push(action);
+            if ai.cage_action(action).is_some_and(|cage| cage.gives_way) {
+                self.pass_own_move(ai, at, now_ms, action);
+                self.start_effects(ai, (MoveOf::Mob, action), now_ms, held);
+                self.end_effects(ai, |of| of == MoveOf::Mob);
+                return;
+            }
             self.start_own_move(ai, at, now_ms, action, thought);
             if self.state.own_move.is_some() {
                 self.start_effects(ai, (MoveOf::Mob, action), now_ms, held);
             }
         }
+    }
+
+    /// The move of its own `action` of the mob at `at` that gives way ([`CageAction::gives_way`])
+    /// starts at `now_ms`: it cuts the tree's action and shows until the tree's next one, which
+    /// the tree picks in the next step.
+    fn pass_own_move(&mut self, ai: &MobAi, at: Position, now_ms: u64, action: u32) {
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        {
+            let view = self.state.view(ai, at, now_ms, passive);
+            self.brain
+                .engine_action(&ai.runtime, &view, action, &mut out);
+        }
+        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+        self.end_effects(ai, |of| matches!(of, MoveOf::Tree { waited: false, .. }));
+        self.state.stop_moving();
+        self.state.end_attack(now_ms);
+        self.state.turn = None;
+        self.state.serial = self.state.serial.wrapping_add(1);
+        self.state.shown = Some(Shown {
+            action,
+            started_ms: now_ms,
+            serial: self.state.serial,
+            turn_rad: None,
+        });
+        // the tree goes on in the next step, so the players get to see the move
+        self.state.next_tick_ms = now_ms + 1;
     }
 
     /// The move of its own `action` of the mob at `at` starts at `now_ms`, when the length of its
@@ -7083,11 +7133,7 @@ impl World for View<'_> {
             .statuses
             .iter()
             .any(|status| self.ai.name(*status) == effect)
-            || self.held.is_some_and(|held| {
-                held.effects
-                    .iter()
-                    .any(|held| held.eq_ignore_ascii_case(effect))
-            })
+            || self.held.is_some_and(|held| held.has_effect(effect))
     }
 
     fn has_status_category(&self, category: &str) -> bool {
@@ -7737,6 +7783,7 @@ pub mod test_support {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -7846,6 +7893,7 @@ pub mod test_support {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -12240,6 +12288,89 @@ mod tests {
                 "{at_ms} for {wanted_ms}"
             );
         }
+    }
+
+    /// `Meatbag_Consume_Intro` of build 25810808. Retail: the call of a vampire cuts the attack
+    /// of the meatbag, its next action came 0.01 to 0.23 s later in 33 of 35 calls, and the call
+    /// starts the move once.
+    #[test]
+    fn a_called_mob_breaks_off_its_attack_and_goes_on_in_the_next_step() {
+        use nw_ai::value::{CompareOp, Condition, Param};
+        const STEP_MS: u64 = 33;
+        const NOT_CALLED: Value = Value::Int(0);
+        let mut data = test_ai_data();
+        let [intro, sequence, communicator] = [
+            "Meatbag_Consume_Intro",
+            "AI_Upyr_Meatbag_ConsumeSequence",
+            COMMUNICATOR_FACT,
+        ]
+        .map(|name| name_in(&mut data, name));
+        data.keys.push(communicator);
+        let key = data.key(COMMUNICATOR_FACT).expect("the fact");
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        let mut cage = data.cage_actions[0].clone();
+        cage.action = intro;
+        cage.fragment = intro;
+        cage.activation = Some(CageCondition::Fact(Condition {
+            left: Param {
+                key: Some(key),
+                value: Some(NOT_CALLED),
+            },
+            op: CompareOp::NotEqual,
+            right: Param::literal(NOT_CALLED),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        }));
+        cage.own_move = true;
+        cage.gives_way = true;
+        cage.effects = vec![EffectActivity {
+            condition: CageCondition::True,
+            on_enter: vec![(sequence, true)],
+            on_exit: Vec::new(),
+        }];
+        data.cage_actions.push(cage);
+        let grid = data.archetypes[0].grid.expect("a grid") as usize;
+        data.grids[grid].actions.push((intro, index));
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let called = HeldEffects {
+            effects: vec![CALLED_EFFECT.to_owned()],
+            ..HeldEffects::default()
+        };
+        let seen = [Seen {
+            entity: PLAYER,
+            position: east(1.0),
+            facing: None,
+        }];
+        let around = |now_ms, held| Surroundings {
+            now_ms,
+            seen: &seen,
+            ground: &ground,
+            health_share: 1.0,
+            entity: 1,
+            mobs: &[],
+            held,
+            paths: None,
+        };
+        let shown = |mind: &TreeMind| mind.shown().map(|shown| shown.action);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let (mut at, mut now_ms) = (START, 0);
+        while !mind.attacking() {
+            mind.step(&ai, &mut at, &around(now_ms, None));
+            assert_ne!(shown(&mind), Some(index), "nobody called it");
+            now_ms += STEP_MS;
+            assert!(now_ms < 5_000, "it attacks");
+        }
+        mind.step(&ai, &mut at, &around(now_ms, Some(&called)));
+        assert_eq!(shown(&mind), Some(index), "in the step of the call");
+        assert!(!mind.attacking(), "its attack is cut");
+        assert_eq!(mind.take_status_changes(), [(sequence, true)]);
+        for _ in 0..20 {
+            now_ms += STEP_MS;
+            mind.step(&ai, &mut at, &around(now_ms, Some(&called)));
+            assert_ne!(shown(&mind), Some(index), "once, and the tree goes on");
+        }
+        assert!(mind.take_status_changes().is_empty());
     }
 
     /// One retail guard sequence: the attacker's weapon, its blocked hits (seconds after the
