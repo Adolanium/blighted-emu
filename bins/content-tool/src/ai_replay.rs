@@ -142,8 +142,8 @@ impl World for ReplayWorld {
         })
     }
 
-    fn has_status_effect(&self, _effect: &str) -> bool {
-        false
+    fn status_effect_stacks(&self, _effect: &str) -> u32 {
+        0
     }
 
     fn has_status_category(&self, _category: &str) -> bool {

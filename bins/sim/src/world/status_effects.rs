@@ -1488,8 +1488,9 @@ impl StatusEffects {
             max_health_mod: self.sum_of(rules, |rule| rule.max_health_mod),
             ..HeldEffects::default()
         };
-        for rule in self.rules(rules) {
-            held.effects.push(rule.id.clone());
+        for (rule, stacks) in self.stacked_rules(rules) {
+            let ids = std::iter::repeat_n(rule.id.clone(), stacks.into());
+            held.effects.extend(ids);
             held.categories.extend(rule.categories.iter().cloned());
         }
         held

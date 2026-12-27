@@ -244,8 +244,8 @@ pub trait World {
     fn now_ms(&self) -> u64;
     /// An engine blackboard key ([`crate::keys`]).
     fn engine_value(&self, key: EngineKey) -> Option<Value>;
-    /// Whether a status effect with this id is active on the mob.
-    fn has_status_effect(&self, effect: &str) -> bool;
+    /// The stacks of the status effect with this id on the mob; 0 when it has none.
+    fn status_effect_stacks(&self, effect: &str) -> u32;
     /// Whether a status effect of this category is active on the mob.
     fn has_status_category(&self, category: &str) -> bool;
     /// A position the trees name.
@@ -984,10 +984,11 @@ impl<W: World> Blackboard for Board<'_, W> {
         let from_world = match self.rt.source(key) {
             KeySource::Tree => None,
             KeySource::Engine(engine) => self.world.engine_value(engine),
-            KeySource::StatusEffect => Some(Value::Bool(
+            // a count: the trees ask for 2, 8 or 14 of them, and for `true`, which any count is
+            KeySource::StatusEffect => Some(Value::Int(i64::from(
                 self.world
-                    .has_status_effect(self.after(STATUS_EFFECT_PREFIX, key)),
-            )),
+                    .status_effect_stacks(self.after(STATUS_EFFECT_PREFIX, key)),
+            ))),
             KeySource::StatusCategory => Some(Value::Bool(
                 self.world
                     .has_status_category(self.after(STATUS_CATEGORY_PREFIX, key)),
@@ -2919,8 +2920,8 @@ mod tests {
                 .map(|(_, value)| *value)
         }
 
-        fn has_status_effect(&self, effect: &str) -> bool {
-            self.effects.iter().any(|known| known == effect)
+        fn status_effect_stacks(&self, effect: &str) -> u32 {
+            u32::from(self.effects.iter().any(|known| known == effect))
         }
 
         fn has_status_category(&self, _category: &str) -> bool {
@@ -4598,8 +4599,8 @@ mod scale_tests {
             })
         }
 
-        fn has_status_effect(&self, _effect: &str) -> bool {
-            false
+        fn status_effect_stacks(&self, _effect: &str) -> u32 {
+            0
         }
 
         fn has_status_category(&self, _category: &str) -> bool {

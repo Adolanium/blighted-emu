@@ -1903,7 +1903,7 @@ pub struct NearMob {
 /// instance's mutation), as its tree and its body read them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeldEffects {
-    /// The effect ids.
+    /// The effect ids, one for each stack.
     pub effects: Vec<String>,
     /// Their `EffectCategories` (lower case).
     pub categories: Vec<String>,
@@ -1925,9 +1925,16 @@ pub struct HeldEffects {
 impl HeldEffects {
     /// Whether `effect` is among them.
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.effects
-            .iter()
-            .any(|held| held.eq_ignore_ascii_case(effect))
+        self.stacks(effect) > 0
+    }
+
+    /// The stacks of the held effect `effect`.
+    pub fn stacks(&self, effect: &str) -> u32 {
+        let held = self.effects.iter();
+        let count = held
+            .filter(|held| held.eq_ignore_ascii_case(effect))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
     }
 
     /// The multiple of a mob's move speeds: one plus the held `MoveSpeedMod`s, at least 0
@@ -7342,12 +7349,12 @@ impl World for View<'_> {
         })
     }
 
-    fn has_status_effect(&self, effect: &str) -> bool {
-        self.state
-            .statuses
-            .iter()
-            .any(|status| self.ai.name(*status) == effect)
-            || self.held.is_some_and(|held| held.has_effect(effect))
+    fn status_effect_stacks(&self, effect: &str) -> u32 {
+        let own = self.state.statuses.iter();
+        let own = own.filter(|status| self.ai.name(**status) == effect);
+        let held = self.held.map_or(0, |held| held.stacks(effect));
+        // what the tree put on itself is in both
+        u32::try_from(own.count()).map_or(held, |own| own.max(held))
     }
 
     fn has_status_category(&self, category: &str) -> bool {
@@ -11796,9 +11803,9 @@ mod tests {
         };
         {
             let mut view = mind.state.view(&ai, START, 0, false);
-            assert!(!view.has_status_effect(STUN));
+            assert_eq!(view.status_effect_stacks(STUN), 0);
             view.held = Some(&held);
-            assert!(view.has_status_effect(STUN));
+            assert_eq!(view.status_effect_stacks(STUN), 1);
             assert!(view.has_status_category("Stun"));
         }
         let mut thought = Thought::default();
