@@ -1044,49 +1044,7 @@ pub struct PassiveAbility {
 impl PassiveAbility {
     /// The ability of `row`; `None` for a row that does nothing the engine runs.
     pub fn of_row(row: &AbilityData) -> Option<Self> {
-        let of_mob = |event: Option<bool>| event.filter(|_| runs_on_mob_events(&row.ability_id));
-        let named: Vec<Trigger> = [
-            (row.on_hit, Trigger::Hit),
-            (row.on_crit, Trigger::Crit),
-            (row.on_kill, Trigger::Kill),
-            (row.on_hit_taken, Trigger::HitTaken),
-            (row.on_blocked_hit, Trigger::BlockedHit),
-            (row.on_blocked_hit_taken, Trigger::BlockedHitTaken),
-            (row.on_block_break, Trigger::BlockBreak),
-            (row.on_target_block_break, Trigger::TargetBlockBreak),
-            (row.on_head_shot, Trigger::HeadShot),
-            (row.on_hit_behind, Trigger::HitBehind),
-            (
-                row.on_hit_taken_while_invulnerable,
-                Trigger::HitTakenWhileInvulnerable,
-            ),
-            (row.on_crit_taken, Trigger::CritTaken),
-            (row.on_used_consumable, Trigger::UsedConsumable),
-            (row.on_weapon_swap, Trigger::WeaponSwap),
-            (row.on_status_effect_applied, Trigger::StatusEffectApplied),
-            (row.on_healed, Trigger::Healed),
-            (row.on_executed, Trigger::Executed),
-            (row.on_contributed_kill, Trigger::ContributedKill),
-            (row.on_gathering_complete, Trigger::GatheringComplete),
-            (row.on_in_action_long_enough, Trigger::PlayedLongEnough),
-            (row.on_self_damage, Trigger::SelfDamage),
-            (row.on_fatal_damage_taken, Trigger::FatalDamageTaken),
-            (row.on_proj_passed_through, Trigger::ProjectilePassed),
-            (row.on_dismount, Trigger::Dismount),
-            (row.on_leg_shot, Trigger::LegShot),
-            (
-                row.on_target_status_effect_removed,
-                Trigger::TargetEffectRemoved,
-            ),
-            (of_mob(row.on_target_set), Trigger::TargetSet),
-            (of_mob(row.on_has_died), Trigger::HasDied),
-            (of_mob(row.on_death), Trigger::Death),
-        ]
-        .into_iter()
-        .filter(|(set, _)| *set == Some(true))
-        .map(|(_, trigger)| trigger)
-        .chain(perform_trigger(row.ability_trigger.as_deref()))
-        .collect();
+        let named = named_triggers(row);
         // The effects a side takes for longer or shorter ask no event (`OnStatusEffectApplied`
         // is the taking itself).
         let takes_time = nonzero(row.status_effect_duration_reduction).is_some();
@@ -2116,6 +2074,62 @@ fn target_duration_match(row: &AbilityData) -> Option<EffectMatch> {
 type Filled = (&'static str, fn(&AbilityData) -> bool);
 
 /// The columns of `row` among `columns` that it fills.
+/// The events that `row` names and the engine runs.
+fn named_triggers(row: &AbilityData) -> Vec<Trigger> {
+    let of_mob = |event: Option<bool>| event.filter(|_| runs_on_mob_events(&row.ability_id));
+    [
+        (row.on_hit, Trigger::Hit),
+        (row.on_crit, Trigger::Crit),
+        (row.on_kill, Trigger::Kill),
+        (row.on_hit_taken, Trigger::HitTaken),
+        (row.on_blocked_hit, Trigger::BlockedHit),
+        (row.on_blocked_hit_taken, Trigger::BlockedHitTaken),
+        (row.on_block_break, Trigger::BlockBreak),
+        (row.on_target_block_break, Trigger::TargetBlockBreak),
+        (row.on_head_shot, Trigger::HeadShot),
+        (row.on_hit_behind, Trigger::HitBehind),
+        (
+            row.on_hit_taken_while_invulnerable,
+            Trigger::HitTakenWhileInvulnerable,
+        ),
+        (row.on_crit_taken, Trigger::CritTaken),
+        (row.on_used_consumable, Trigger::UsedConsumable),
+        (row.on_weapon_swap, Trigger::WeaponSwap),
+        (row.on_status_effect_applied, Trigger::StatusEffectApplied),
+        (row.on_healed, Trigger::Healed),
+        (row.on_executed, Trigger::Executed),
+        (row.on_contributed_kill, Trigger::ContributedKill),
+        (row.on_gathering_complete, Trigger::GatheringComplete),
+        (row.on_in_action_long_enough, Trigger::PlayedLongEnough),
+        (row.on_self_damage, Trigger::SelfDamage),
+        (row.on_fatal_damage_taken, Trigger::FatalDamageTaken),
+        (row.on_proj_passed_through, Trigger::ProjectilePassed),
+        (row.on_dismount, Trigger::Dismount),
+        (row.on_leg_shot, Trigger::LegShot),
+        (
+            row.on_target_status_effect_removed,
+            Trigger::TargetEffectRemoved,
+        ),
+        (of_mob(row.on_target_set), Trigger::TargetSet),
+        (of_mob(row.on_has_died), Trigger::HasDied),
+        (of_mob(row.on_death), Trigger::Death),
+    ]
+    .into_iter()
+    .filter(|(set, _)| *set == Some(true))
+    .map(|(_, trigger)| trigger)
+    .chain(perform_trigger(row.ability_trigger.as_deref()))
+    .collect()
+}
+
+/// Whether `row` waits for an event, one the engine runs or not.
+pub(crate) fn names_an_event(row: &AbilityData) -> bool {
+    !named_triggers(row).is_empty()
+        || !unread(row, UNREAD_EVENTS).is_empty()
+        || [&row.ability_trigger, &row.after_action, &row.after_sequence]
+            .into_iter()
+            .any(text)
+}
+
 fn unread(row: &AbilityData, columns: &[Filled]) -> Vec<&'static str> {
     columns
         .iter()

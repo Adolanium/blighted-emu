@@ -504,6 +504,9 @@ pub(super) struct AbilityRun {
     /// The free uses taken of each ability's cooldown since it last counted from 0
     /// (`NumFreeCooldownsPerUse`), by the CRC-32 of its lowercase id.
     free_uses_taken: BTreeMap<u32, u32>,
+    /// The shares its passives add to one ability's cooldown each, by the CRC-32 of its
+    /// lowercase id.
+    cooldown_cuts: Vec<(u32, f64)>,
     /// The move markers of the running fragments after the newest record.
     markers: MoveMarkers,
     /// What the world must do, until the next tick takes it ([`AbilityRun::take_events`]).
@@ -552,6 +555,11 @@ impl AbilityRun {
             .sum();
         // A share of a few tenths.
         (1.0 + share).max(0.0) as f32
+    }
+
+    /// Sets the shares of one ability's cooldown each, for the cooldowns that start from here.
+    pub(super) fn set_cooldown_cuts(&mut self, cuts: Vec<(u32, f64)>) {
+        self.cooldown_cuts = cuts;
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -658,7 +666,13 @@ impl AbilityRun {
             let Some(seconds) = tables.cooldowns_s.get(&ability) else {
                 return;
             };
-            let share = (1.0 + record.stats.cooldown).max(0.0);
+            let own: f64 = self
+                .cooldown_cuts
+                .iter()
+                .filter(|(of, _)| *of == ability)
+                .map(|(_, share)| share)
+                .sum();
+            let share = (1.0 + record.stats.cooldown + own).max(0.0);
             // A cooldown of some seconds.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let time_ms = (f64::from(*seconds) * f64::from(MS_PER_S) * share).round() as u64;

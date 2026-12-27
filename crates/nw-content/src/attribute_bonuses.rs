@@ -19,6 +19,8 @@ use std::collections::HashMap;
 
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_NAMES;
+use crate::generated::AbilityData;
+use crate::passive_abilities::names_an_event;
 
 /// Separates the abilities of an `EquipAbilities` cell.
 const ABILITY_SEPARATOR: char = ',';
@@ -30,7 +32,8 @@ pub struct AbilityStats {
     pub max_mana: f64,
     /// `ManaRate`.
     pub mana_rate: f64,
-    /// `CooldownTimer` (below 0: shorter cooldowns).
+    /// `CooldownTimer` of every cooldown (below 0: shorter cooldowns); a row with a
+    /// `CooldownID` is in [`AttributeBonuses::cooldown_cuts_of`] instead.
     pub cooldown: f64,
 }
 
@@ -53,22 +56,48 @@ impl AbilityStats {
     }
 }
 
-/// The share that a held ability's `CooldownTimer` adds to every cooldown it starts: none for a
-/// row with `CDRImmediatelyOptions`, whose timer cuts running cooldowns once at its event
-/// ([`crate::passive_abilities`]). Build 25810808: 131 rows with a timer have the option (the
-/// flail's `Upgrade_Flail_Slam_Upgrade1`, `AbilitySpecific` for its Slam on a hit;
-/// `Foc_Bonus_350_1`, `All` when a heart rune is used); `Foc_Bonus_25_1` (-0.03) has none.
-/// Ours added the 131 to every cooldown: the server's flail and life staff cooldowns ended
-/// before the client's, and the client played no animation for a press the server took
-/// (live 2026-11-14). None either for a row `of_consumables` (`OnUsedConsumable`): the client
-/// leaves it out of an ability's whole time (`FUN_1467f4b70`). Build 25810808: 7 rows, the potion
-/// perks of the earrings. Ours added them to every weapon cooldown, and the client's icon shows no
-/// number for more than its whole time (`GlobalPerk_Artifact_Set1_Earring1_2`: 0.25 more).
-fn lasting_cooldown(timer: Option<f64>, immediately: Option<&str>, of_consumables: bool) -> f64 {
-    if of_consumables || immediately.is_some_and(|options| !options.trim().is_empty()) {
+/// The share that a held ability's `CooldownTimer` adds to the cooldowns it starts: none for a
+/// row with `CDRImmediatelyOptions` and an event, whose timer cuts running cooldowns once at it
+/// ([`crate::passive_abilities`]). A row with the option and no event stands while held: the gear
+/// perk `Global_Common_CDR` among them (**Observed**: the client's `FUN_1467f4b70` adds up every
+/// held row but the consumable ones; live 2026-12-27, three such perks at gear score 725 made the
+/// client's Shockwave 17.8 s where ours sent 19.4 s). Build 25810808: the flail's
+/// `Upgrade_Flail_Slam_Upgrade1` cuts its Slam on a hit; `Foc_Bonus_350_1` cuts all when a
+/// heart rune is used. Ours once added those event rows to every cooldown: the server's flail
+/// and life staff cooldowns ended before the client's, and the client played no animation for a
+/// press the server took (live 2026-11-14). None either for a row `of_consumables`
+/// (`OnUsedConsumable`): the client leaves it out of an ability's whole time. Build 25810808:
+/// 7 rows, the potion perks of the earrings. Ours added them to every weapon cooldown, and the
+/// client's icon shows no number for more than its whole time
+/// (`GlobalPerk_Artifact_Set1_Earring1_2`: 0.25 more).
+fn lasting_cooldown(row: &AbilityData) -> f64 {
+    let once = row
+        .cdr_immediately_options
+        .as_deref()
+        .is_some_and(|options| !options.trim().is_empty())
+        && names_an_event(row);
+    if once || row.on_used_consumable.unwrap_or_default() {
         return 0.0;
     }
-    timer.unwrap_or_default()
+    row.cooldown_timer.unwrap_or_default()
+}
+
+/// The `CooldownID` of `row`: the one ability its cooldown share is for.
+fn cooldown_of(row: &AbilityData) -> Option<&str> {
+    row.cooldown_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// How many held copies of the ability of `row` count (`IsStackableAbility`, `IsStackableMax`).
+fn copies_of(row: &AbilityData) -> usize {
+    if row.is_stackable_ability != Some(true) {
+        return 1;
+    }
+    row.is_stackable_max
+        .and_then(|max| usize::try_from(max).ok())
+        .unwrap_or(usize::MAX)
 }
 
 /// The threshold abilities of every attribute and their stats.
@@ -86,6 +115,12 @@ pub struct AttributeBonuses {
     /// 2 and `Upgrade_Musket_Shooters_ShootMore` 2 (`Ability_Musket_ShootersStance`),
     /// `Upgrade_Musket_DoubleTrap` 1 (`Ability_Musket_Traps`); no other row.
     free_cooldowns: HashMap<String, (String, u32)>,
+    /// The `CooldownTimer` of the rows that name a `CooldownID`, with it, by lowercase
+    /// `AbilityID`.
+    cooldown_cuts: HashMap<String, (String, f64)>,
+    /// How many held copies of an ability with stats count, by lowercase `AbilityID`; an ability
+    /// without an entry counts every copy.
+    copies: HashMap<String, usize>,
 }
 
 impl AttributeBonuses {
@@ -116,11 +151,7 @@ impl AttributeBonuses {
                     AbilityStats {
                         max_mana: row.max_mana.unwrap_or_default(),
                         mana_rate: row.mana_rate.unwrap_or_default(),
-                        cooldown: lasting_cooldown(
-                            row.cooldown_timer,
-                            row.cdr_immediately_options.as_deref(),
-                            row.on_used_consumable.unwrap_or_default(),
-                        ),
+                        cooldown: cooldown_of(row).map_or_else(|| lasting_cooldown(row), |_| 0.0),
                     },
                 )
             })
@@ -143,9 +174,70 @@ impl AttributeBonuses {
                 (count > 0 && !cooldown.is_empty())
                     .then(|| (row.ability_id.clone(), (cooldown.to_owned(), count)))
             });
+        let rows = || tables.ability_data.iter().flat_map(|table| &table.rows);
+        let cooldown_cuts = rows().filter_map(|row| {
+            let share = lasting_cooldown(row);
+            let id = cooldown_of(row).filter(|_| share != 0.0)?;
+            Some((row.ability_id.clone(), (id.to_owned(), share)))
+        });
+        let copies = rows().map(|row| (row.ability_id.clone(), copies_of(row)));
         Self::build(thresholds, stats)
             .with_equip_effects(equip_effects)
             .with_free_cooldowns(free_cooldowns)
+            .with_cooldown_cuts(cooldown_cuts)
+            .with_copies(copies)
+    }
+
+    /// These bonuses with the cooldown shares `cuts` (ability id, its `CooldownID` and share).
+    #[must_use]
+    pub fn with_cooldown_cuts(
+        mut self,
+        cuts: impl IntoIterator<Item = (String, (String, f64))>,
+    ) -> Self {
+        self.cooldown_cuts = cuts
+            .into_iter()
+            .map(|(ability, cut)| (ability.to_lowercase(), cut))
+            .collect();
+        self
+    }
+
+    /// These bonuses with the counted copies `copies` (ability id, count).
+    #[must_use]
+    pub fn with_copies(mut self, copies: impl IntoIterator<Item = (String, usize)>) -> Self {
+        self.copies = copies
+            .into_iter()
+            .map(|(ability, count)| (ability.to_lowercase(), count))
+            .collect();
+        self
+    }
+
+    /// Those of `abilities` (any case, each with its potency) that count, in lowercase: no more
+    /// copies of one than its row allows.
+    fn counted<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> impl Iterator<Item = (String, f64)> {
+        let mut held: HashMap<String, usize> = HashMap::new();
+        abilities
+            .into_iter()
+            .map(|(ability, potency)| (ability.to_lowercase(), potency))
+            .filter(move |(ability, _)| {
+                let count = held.entry(ability.clone()).or_default();
+                *count += 1;
+                self.copies.get(ability).is_none_or(|most| *count <= *most)
+            })
+    }
+
+    /// Each cooldown id that one of `abilities` (any case, with its potency) cuts, with the
+    /// share.
+    pub fn cooldown_cuts_of<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> impl Iterator<Item = (&str, f64)> {
+        self.counted(abilities).filter_map(|(ability, potency)| {
+            let (id, share) = self.cooldown_cuts.get(&ability)?;
+            Some((id.as_str(), share * potency))
+        })
     }
 
     /// These bonuses with the free cooldowns `free` (ability id, its `CooldownID` and
@@ -218,6 +310,8 @@ impl AttributeBonuses {
                 .collect(),
             equip_effects: HashMap::new(),
             free_cooldowns: HashMap::new(),
+            cooldown_cuts: HashMap::new(),
+            copies: HashMap::new(),
         }
     }
 
@@ -247,11 +341,8 @@ impl AttributeBonuses {
         &self,
         abilities: impl IntoIterator<Item = (&'a str, f64)>,
     ) -> AbilityStats {
-        abilities
-            .into_iter()
-            .filter_map(|(ability, potency)| {
-                Some(self.stats.get(&ability.to_lowercase())?.times(potency))
-            })
+        self.counted(abilities)
+            .filter_map(|(ability, potency)| Some(self.stats.get(&ability)?.times(potency)))
             .fold(AbilityStats::default(), AbilityStats::plus)
     }
 }
@@ -290,6 +381,32 @@ mod tests {
                 ),
             ],
         )
+    }
+
+    #[test]
+    fn a_cooldown_share_counts_no_more_copies_than_its_row_allows() {
+        const PERK: &str = "Global_Common_CDR";
+        const SCOPED: &str = "Perk_Of_One_Ability";
+        const MOST: usize = 3;
+        const SHARE: f64 = -0.02;
+        let bonuses = AttributeBonuses::build(
+            [],
+            [(
+                PERK.to_owned(),
+                AbilityStats {
+                    cooldown: SHARE,
+                    ..AbilityStats::default()
+                },
+            )],
+        )
+        .with_cooldown_cuts([(SCOPED.to_owned(), ("Ability_One".to_owned(), SHARE))])
+        .with_copies([(PERK.to_owned(), MOST), (SCOPED.to_owned(), 1)]);
+        let held = bonuses.stats_of([(PERK, PLAIN); MOST + 1]);
+        assert!((held.cooldown - SHARE * MOST as f64).abs() < 1e-9);
+        let cuts: Vec<_> = bonuses
+            .cooldown_cuts_of([(SCOPED, 1.5), (SCOPED, 1.5)])
+            .collect();
+        assert_eq!(cuts, [("Ability_One", SHARE * 1.5)]);
     }
 
     /// Build 25810808: Shooter's Stance gives 2 free cooldowns and Shoot More 2 more; Double
@@ -370,7 +487,20 @@ mod tests {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let bonuses = AttributeBonuses::from_tables(&bundle.tables);
         assert!((bonuses.stats_of([("Foc_Bonus_25_1", PLAIN)]).cooldown + 0.03).abs() < 1e-9);
+        // three of the gear perk count, a fourth does not
+        let worn = [("Global_Common_CDR", PLAIN); 4];
+        assert!((bonuses.stats_of(worn).cooldown + 0.06).abs() < 1e-9);
+        let stands = bonuses.stats_of([("Global_Shield_Kite", PLAIN)]);
+        assert!((stands.cooldown + 0.01).abs() < 1e-9);
+        let one_ability: Vec<_> = bonuses
+            .cooldown_cuts_of([("GlobalPerk_Ability_IceGauntlet_DeadlyFrost", PLAIN)])
+            .collect();
+        assert_eq!(one_ability.len(), 1);
+        assert!((one_ability[0].1 + 0.03).abs() < 1e-9);
         for event_cut in [
+            "Global_Weapon_CDRBasic",
+            "Blunderbuss_FuturePlanning",
+            "CDROnDodgePerk1",
             "Foc_Bonus_350_1",
             "Ability_Perk_Earring_PotionCDR",
             "GlobalPerk_Artifact_Set1_Earring1_2",
