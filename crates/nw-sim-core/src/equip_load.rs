@@ -15,7 +15,7 @@ use nw_messages::paperdoll::slot::{
 const PERCENT: f32 = 100.0;
 
 /// The paperdoll slots whose items count toward the equip load: the armor and the off hand (a
-/// shield; Inferred, no capture shows its weight counted or not). The main-hand weapons do not
+/// shield only with a weapon that takes one: `FUN_146957d50`). The main-hand weapons do not
 /// count (live 2026-11-17: the Musketeer kit's light armor weighs 100.6 and its rapier and musket
 /// 95, the Ranger kit's medium armor 178.4 and its spear and bow 120; both clients dodged as
 /// their armor, light and medium, and with the weapons the server played the medium and heavy
@@ -55,7 +55,7 @@ pub enum EquipLoad {
     Normal,
     /// From the slow ratio: the heavy quick step.
     Slow,
-    /// From the overburdened ratio: no sprint, no dodge.
+    /// Over the overburdened ratio: no sprint, no dodge.
     Overburdened,
 }
 
@@ -87,11 +87,11 @@ impl EquipLoadLimits {
         }
     }
 
-    /// The category of an equip load of `load` (a load on a ratio is in the higher category:
-    /// Inferred, the client's comparison is not decoded).
+    /// The category of an equip load of `load` (`FUN_1467f7da0`: a load on a ratio is in the higher
+    /// category, but only one over the last ratio is overburdened).
     pub fn category(&self, load: f32) -> EquipLoad {
         let from = |percent: f32| self.base_max * percent / PERCENT;
-        if load >= from(self.overburdened_percent) {
+        if load > from(self.overburdened_percent) {
             EquipLoad::Overburdened
         } else if load >= from(self.slow_percent) {
             EquipLoad::Slow
@@ -105,6 +105,8 @@ impl EquipLoadLimits {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::equip_load::EquipLoadDamage;
+
     use super::*;
 
     #[test]
@@ -136,7 +138,8 @@ mod tests {
         assert_eq!(PLAYER.category(229.0), EquipLoad::Normal);
         assert_eq!(PLAYER.category(230.0), EquipLoad::Slow);
         assert_eq!(PLAYER.category(499.0), EquipLoad::Slow);
-        assert_eq!(PLAYER.category(500.0), EquipLoad::Overburdened);
+        assert_eq!(PLAYER.category(500.0), EquipLoad::Slow);
+        assert_eq!(PLAYER.category(501.0), EquipLoad::Overburdened);
     }
 
     #[test]
@@ -149,6 +152,33 @@ mod tests {
         const MEDIUM_SET: f32 = 26.76 + 62.44 + 26.76 + 35.68 + 26.76;
         assert_eq!(PLAYER.category(LIGHT_SET), EquipLoad::Fast);
         assert_eq!(PLAYER.category(MEDIUM_SET), EquipLoad::Normal);
+    }
+
+    /// Live 2026-12-26, medium armor with a longsword and a kite shield: 10 of 10 dodges of the
+    /// client were the normal one, the server's slow (records 7565 to 59499).
+    #[test]
+    fn medium_armor_with_a_kite_shield_is_normal() {
+        const WORN: [(&str, f64); 6] = [
+            ("head", 26.758),
+            ("chest", 62.436),
+            ("hands", 26.758),
+            ("legs", 35.678),
+            ("feet", 26.758),
+            ("shield", 54.45),
+        ];
+        let loads = EquipLoads::new(
+            WORN.map(|(item, weight)| (item, Some(weight), None)),
+            [],
+            Some(EquipLoadRatios {
+                base_max: 500.0,
+                normal_percent: 26.0,
+                slow_percent: 46.0,
+                overburdened_percent: 100.0,
+                damage_mods: EquipLoadDamage::default(),
+            }),
+        );
+        let category = category_of(&loads, WORN.map(|(item, _)| (item, &[][..])));
+        assert_eq!(category, Some(EquipLoad::Normal));
     }
 
     #[test]

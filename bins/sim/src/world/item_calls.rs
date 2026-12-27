@@ -743,7 +743,7 @@ impl SimWorld {
         let mut query = self.world.query::<(&mut Player, &mut Vitals)>();
         for (mut player, mut vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
-            for effect in player.item_effects.due(now_ms, vitals.health.is_dead()) {
+            for effect in player.item_effects.due(now_ms, vitals.is_dead()) {
                 let scale = player
                     .status_effects
                     .potency_scale(rules, &effect.status_id);

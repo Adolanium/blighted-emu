@@ -53,13 +53,11 @@ use nw_messages::{
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
     LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError,
     OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OwnMigration, OwnTurn, PlayerExtras, PlayerIdentity,
-    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
-    SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg, TeleportStep,
-    TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
+    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags, ServerMessage,
+    ShownItem, TUTORIAL_LEVEL, TeleportStep, TimeSynchMsg, VitalsData, WorldPosition, facet_entity,
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, TriggerAddress};
-use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::slayer_script::facets::stick_strafes;
 use nw_sim_core::{
     CellBounds, Dice, Footing, Ground, GroundCheck, Health, Interest, LevelGround, MobState,
@@ -73,6 +71,7 @@ use uuid::Uuid;
 mod abilities;
 mod ability_instances;
 mod accuracy;
+mod action_list;
 mod admin;
 mod afflictions;
 mod afk;
@@ -164,6 +163,7 @@ mod mob_copies;
 mod mob_effects;
 mod mob_reaction;
 mod mob_shot;
+mod mob_targets;
 mod mob_timeline;
 mod mob_trail;
 mod mount;
@@ -1040,6 +1040,76 @@ impl Player {
         self.action_shields.and(cutscene)
     }
 
+    /// What its next own state carries at `now_ms`, once: its state clock `clock`, and its
+    /// changes since the last one. A state that spawns or moves it is not `plain`: the changes
+    /// that such a state cannot carry wait.
+    fn take_own_tick(
+        &mut self,
+        clock: OwnClock,
+        plain: bool,
+        input_throttled: bool,
+        grit_breaks: u8,
+        now_ms: u64,
+    ) -> OwnTick {
+        let slayer = self.slayer.take_due();
+        if slayer.state.is_some() || slayer.slots.is_some() {
+            tracing::debug!(
+                player = self.number,
+                state = ?slayer.state,
+                time = ?slayer.time,
+                slots = ?slayer.slots,
+                "own slayer state"
+            );
+        }
+        let throttle_bits = self.throttle.data_bits(plain, input_throttled, now_ms);
+        let on_floor = self.stands_on_floor();
+        // The own client's teleport number goes with its own teleport states.
+        let extras = if plain {
+            let now = PlayerExtras {
+                teleport_id: None,
+                ..self.extras(grit_breaks, self.slayer.stance_accuracy())
+            };
+            let (had, sent) = self.own_extras.send(now);
+            self.own_extras = had;
+            sent
+        } else {
+            PlayerExtras::NONE
+        };
+        let tick = OwnTick {
+            clock,
+            with_position: self.refused_since_ms.is_none() || self.push.is_some(),
+            data_bits: self.own_floor.data_bits(plain, throttle_bits, on_floor),
+            slayer,
+            // Retail sent `rotation` and `lookDir` in most own states; the lock holds only while
+            // the client has a current look (lock-on note, section 15.2).
+            turn: self.turn_change(now_ms),
+            // Retail's server moves carry no slot 1: a change waits for a plain state.
+            footing: if plain {
+                self.footing.change_since(self.footing_sent)
+            } else {
+                (None, None)
+            },
+            extras,
+        };
+        self.turn_sent(tick.turn);
+        tick
+    }
+
+    /// Whether its client sent a record that no own state answered yet, and a plain own state may
+    /// answer it before the next tick: its client is in the world, and no card or server move is
+    /// due.
+    fn answers_before_tick(&self, spawned: bool, lead: u16) -> bool {
+        let answered = self.state_number.map(|state| state.number);
+        spawned
+            && self.own_card_sent
+            && self.left_ms.is_none()
+            && !self.moved
+            && self.teleport_step.is_none()
+            && self
+                .input_counter
+                .is_some_and(|counter| answered != Some(own_state_counter(lead, counter)))
+    }
+
     fn extras(&self, grit_breaks: u8, stance_accuracy: f32) -> PlayerExtras {
         replica::player_extras(
             teleport_and_migration_id(self.teleports, self.migrations),
@@ -1227,6 +1297,8 @@ struct Player {
     /// When its client left (server ms): its body stays [`LINGER_MS`] for the others, flagged
     /// as not connected.
     left_ms: Option<u64>,
+    /// The mobs that its client knows as targeting it.
+    targeted_by: mob_targets::TargetedBy,
     /// The public parts of its own states, which the other players near it get
     /// ([`PublicStates`]): taken from each own bundle.
     public_states: PublicStates,
@@ -1376,6 +1448,8 @@ struct Player {
     passives: passives::PassiveReady,
     /// Since when it plays the fragments its passive abilities wait for.
     plays: passives::PlayWindows,
+    /// Its abilities under way, for its client.
+    action_list: action_list::ActionList,
     /// The spread shots its script fired and its client asked for ([`attack::SpreadShots`]).
     spread: attack::SpreadShots,
     /// What its abilities that stand by themselves give it ([`standing`]).
@@ -1979,6 +2053,8 @@ struct Arrival {
     list_versions: ListVersions,
     /// The sequence of the next fishing step its client expects (0 for a join).
     fishing_sequence: u16,
+    /// The mobs that its client knows as targeting it (none for a join).
+    targeted_by: mob_targets::TargetedBy,
     /// Whether its account has the game master rank.
     game_master: bool,
     /// Whether a game master turned its god mode on (only a handoff carries it).
@@ -2329,6 +2405,7 @@ impl SimWorld {
             attribute_version: 0,
             list_versions: ListVersions::default(),
             fishing_sequence: 0,
+            targeted_by: mob_targets::TargetedBy::default(),
             game_master: admit.game_master,
             god_mode: false,
             account_in_probation: admit.account_in_probation,
@@ -2501,6 +2578,7 @@ impl SimWorld {
             attribute_version: offer.attribute_version,
             list_versions: offer.list_versions,
             fishing_sequence: offer.fishing_sequence,
+            targeted_by: mob_targets::TargetedBy::of(&offer.targeted_by),
             game_master: offer.game_master,
             god_mode: offer.god_mode,
             account_in_probation: offer.account_in_probation,
@@ -3441,13 +3519,23 @@ impl SimWorld {
         let mob_seconds = mobs_started.elapsed().as_secs_f64();
         let gameplay_started = Instant::now();
         let mut groups = PartClock::new();
-        let places: Vec<(u64, Position)> =
-            self.mob_states().map(|(mob, at, _)| (mob, at)).collect();
+        let places: Vec<mob_trail::MobPlace> = self
+            .mob_states()
+            .map(|(mob, at, state)| mob_trail::MobPlace {
+                mob,
+                at,
+                yaw: self.mobs.facing(mob),
+                sent_ms: self.mob_timelines.newest_state_ms(mob),
+                fighting: self.mobs.fighting(mob).unwrap_or(false),
+                alive: state.health > 0,
+            })
+            .collect();
         self.mob_trails.record(now_ms, places.into_iter());
         groups.play(PlayGroup::Trails);
         let mut player_attacks = self.player_swings_due(now_ms);
         groups.play(PlayGroup::Swings);
         self.tick_tutorials(now_ms);
+        self.tick_mob_targets();
         self.tick_territories(now_ms);
         self.tick_quests(now_ms);
         self.detect_quest_objects(now_ms);
@@ -3546,19 +3634,25 @@ impl SimWorld {
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
         let own = query
             .iter(&self.world)
-            .filter(|(_, _, vitals)| !vitals.health.is_dead() || vitals.downed())
+            .filter(|(_, _, vitals)| !vitals.is_dead())
             .map(|(player, body, _)| Seen {
                 entity: player.number,
                 position: body.motion.position(),
+                facing: player.body_facing(),
             });
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
         let next_door = ghosts
             .filter(|ghost| {
-                ghost.mob.is_none() && ghost.player.as_ref().is_none_or(|player| player.health > 0)
+                ghost.mob.is_none()
+                    && ghost
+                        .player
+                        .as_ref()
+                        .is_none_or(|player| player.health > 0 || player.downed)
             })
             .map(|ghost| Seen {
                 entity: ghost.entity,
                 position: ghost.position,
+                facing: ghost.player.as_ref().and_then(|player| player.facing),
             });
         own.chain(next_door).collect()
     }
@@ -4626,14 +4720,18 @@ impl SimWorld {
                         player.extra_members.push(tracked);
                     }
                     Order::Targeted { mob, tutorial_ai } => {
-                        let messages = targeted(number, mob, tutorial_ai);
+                        let mut messages = Vec::from_iter(player.targeted_by.pick(number, mob));
+                        messages.extend(tutorial_pick(number, mob, tutorial_ai));
                         send_now(&mut self.combat_messages, &player.connection, &messages);
                     }
                     Order::BossPhase { mob, phase } => {
                         self.boss_phases.insert(mob, phase);
                     }
                     Order::Died { mob, collision } => {
-                        let messages = died(number, mob, collision);
+                        let mut messages = Vec::from_iter(player.targeted_by.unpick(number, mob));
+                        messages.push(ServerMessage::DisableCollision(DisableCollisionMsg {
+                            header: nw_messages::FacetHeader::of(collision, mob),
+                        }));
                         send_now(&mut self.combat_messages, &player.connection, &messages);
                     }
                     Order::LockAchievement(id) => {
@@ -5776,10 +5874,11 @@ impl SimWorld {
         if let Some(cells) = &self.cells {
             let radius = self.settings.interest_radius_m;
             let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-            // A dead player is no ghost: the mobs of other sims forget it too.
+            // A dead player is no ghost: the mobs of other sims forget it too. They keep a downed
+            // one as a target, as the mobs here do.
             for (player, body, vitals) in query
                 .iter(&self.world)
-                .filter(|(_, _, vitals)| !vitals.health.is_dead())
+                .filter(|(_, _, vitals)| !vitals.is_dead())
             {
                 let position = body.motion.position();
                 let near = cells.sims_near(position, radius);
@@ -6189,6 +6288,7 @@ impl SimWorld {
                     prone_sent: false,
                     stealthed: false,
                     left_ms: None,
+                    targeted_by: arrival.targeted_by,
                     public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
                         tracing::warn!(%error, "first public states do not read");
                         PublicStates::default()
@@ -6322,6 +6422,7 @@ impl SimWorld {
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
                     plays: passives::PlayWindows::default(),
+                    action_list: action_list::ActionList::default(),
                     spread: attack::SpreadShots::default(),
                     standing: standing::StandingState::default(),
                     combo: abilities::ComboPoints::default(),
@@ -6482,17 +6583,13 @@ pub(crate) fn send_now(
     }
 }
 
-/// The messages when mob `mob` picks player `number` as its target (2415); a sailor's tutorial
-/// AI also saw the player (955; live-tutorial note, section 7).
-fn targeted(number: u64, mob: u64, tutorial_ai: bool) -> Vec<ServerMessage> {
+/// What goes with a pick of player `number` by the tutorial mob `mob`: the homing override clears
+/// (1790), and a sailor's tutorial AI saw the player (955; live-tutorial note, section 7).
+fn tutorial_pick(number: u64, mob: u64, tutorial_ai: bool) -> Vec<ServerMessage> {
     use nw_messages::facet::component;
-    let mut messages = vec![
-        ServerMessage::SelectedAsTarget(SelectedAsTargetMsg(TargetMsg {
-            header: nw_messages::FacetHeader::of(component::AI_TARGETABLE, number),
-            creature: facet_entity(mob),
-        })),
-        ServerMessage::HomingOverride(nw_messages::HomingOverrideMsg::clear(number)),
-    ];
+    let mut messages = vec![ServerMessage::HomingOverride(
+        nw_messages::HomingOverrideMsg::clear(number),
+    )];
     if tutorial_ai {
         messages.push(ServerMessage::PlayerSeenByAi(PlayerSeenByAiMsg {
             header: nw_messages::FacetHeader::of_child(
@@ -6503,21 +6600,6 @@ fn targeted(number: u64, mob: u64, tutorial_ai: bool) -> Vec<ServerMessage> {
         }));
     }
     messages
-}
-
-/// The messages when mob `mob`, whose `CharacterComponent` is `collision`, dies near player
-/// `number`: it drops the player as its target (3916) and stops colliding (1793).
-fn died(number: u64, mob: u64, collision: u64) -> [ServerMessage; 2] {
-    use nw_messages::facet::component;
-    [
-        ServerMessage::UnselectedAsTarget(UnselectedAsTargetMsg(TargetMsg {
-            header: nw_messages::FacetHeader::of(component::AI_TARGETABLE, number),
-            creature: facet_entity(mob),
-        })),
-        ServerMessage::DisableCollision(DisableCollisionMsg {
-            header: nw_messages::FacetHeader::of(collision, mob),
-        }),
-    ]
 }
 
 /// The display name string id of the ruin chest (the retail answer).
@@ -7041,6 +7123,7 @@ impl Neighbourhood<'_> {
                 // whole with the first card, then after a change.
                 let player_level = self.progression.level_of(player.experience);
                 let mapped = player.masteries.take_abilities(self.progression, first);
+                let counted = player.plays.with_hit_change(mapped, first);
                 let point_members = [
                     player
                         .attributes
@@ -7050,8 +7133,8 @@ impl Neighbourhood<'_> {
                             state: MemberState::Attributes(state),
                         }),
                     player
-                        .plays
-                        .with_hit_change(mapped, first)
+                        .action_list
+                        .with_change(counted, first)
                         .map(|state| BundleMember {
                             component: ABILITY_COMPONENT,
                             state: MemberState::Abilities(state),
@@ -7318,52 +7401,13 @@ impl Neighbourhood<'_> {
                 // (`scripts/patch-client.py`, own-movement correction): every correction pulled the
                 // client and moved the camera the estimate follows (run 21).
                 let plain_tick = !own_card.carded() && teleport.is_none();
-                let slayer = player.slayer.take_due();
-                if slayer.state.is_some() || slayer.slots.is_some() {
-                    tracing::debug!(
-                        player = player.number,
-                        state = ?slayer.state,
-                        time = ?slayer.time,
-                        slots = ?slayer.slots,
-                        "own slayer state"
-                    );
-                }
-                let throttle_bits =
-                    player
-                        .throttle
-                        .data_bits(plain_tick, self.input_throttled, self.now_ms);
-                let on_floor = player.stands_on_floor();
-                // The own client's teleport number goes with its own teleport states.
-                let extras = if plain_tick {
-                    let now = PlayerExtras {
-                        teleport_id: None,
-                        ..player.extras(vitals.grit.breaks(), player.slayer.stance_accuracy())
-                    };
-                    let (had, sent) = player.own_extras.send(now);
-                    player.own_extras = had;
-                    sent
-                } else {
-                    PlayerExtras::NONE
-                };
-                let tick = OwnTick {
+                let tick = player.take_own_tick(
                     clock,
-                    with_position: player.refused_since_ms.is_none() || player.push.is_some(),
-                    data_bits: player
-                        .own_floor
-                        .data_bits(plain_tick, throttle_bits, on_floor),
-                    slayer,
-                    // Retail sent `rotation` and `lookDir` in most own states; the lock holds
-                    // only while the client has a current look (lock-on note, section 15.2).
-                    turn: player.turn_change(self.now_ms),
-                    // Retail's server moves carry no slot 1: a change waits for a plain state.
-                    footing: if plain_tick {
-                        player.footing.change_since(player.footing_sent)
-                    } else {
-                        (None, None)
-                    },
-                    extras,
-                };
-                player.turn_sent(tick.turn);
+                    plain_tick,
+                    self.input_throttled,
+                    vitals.grit.breaks(),
+                    self.now_ms,
+                );
                 let plain_step = own_card == OwnCard::Without && teleport.is_none();
                 if let Some(mut group) = own_group(
                     own,
@@ -7464,6 +7508,9 @@ impl Neighbourhood<'_> {
                             put_member(&mut group.members, member);
                         }
                     }
+                    // The client applies the members one by one in this order (`FUN_141718de0`): the
+                    // state (16) brings the clock on which the icons count the cooldowns (45) down.
+                    group.members.sort_by_key(|member| member.component);
                     for member in &group.members {
                         if let Err(error) = player.public_states.note(member, first) {
                             tracing::warn!(
@@ -7873,6 +7920,7 @@ fn handoff_offer(
         attribute_version: player.attributes.version(),
         list_versions: player.list_versions(),
         fishing_sequence: player.fishing.next_sequence(),
+        targeted_by: player.targeted_by.carried(),
         game_master: player.game_master,
         god_mode,
         account_in_probation: player.account_in_probation,
@@ -8301,6 +8349,7 @@ pub(crate) mod tests {
     }
 
     /// The content whose starter kit gives a player its sword, and the backstory of the kit.
+    #[cfg(feature = "infra")]
     pub(crate) fn content_with_a_sword() -> (Arc<PlayerContent>, &'static str) {
         let content = PlayerContent {
             kits: gear::tests::kits(),
@@ -8615,18 +8664,24 @@ pub(crate) mod tests {
         Some(bundle_in(&message.envelopes[0]))
     }
 
-    /// The member states of the own group of the bundle of `who` in `outgoing`; none without a
-    /// bundle.
-    pub(super) fn own_member_states(
-        outgoing: &[Outgoing],
-        who: &ConnectionRef,
-    ) -> Vec<MemberState> {
+    /// The members of the own group of the bundle of `who` in `outgoing`; none without a bundle.
+    pub(super) fn own_members(outgoing: &[Outgoing], who: &ConnectionRef) -> Vec<BundleMember> {
         bundle_of(outgoing, who)
             .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
             .unwrap_or_default()
             .into_iter()
             .filter(SlotUpdate::is_local_player)
             .flat_map(|update| update.members)
+            .collect()
+    }
+
+    /// The states of [`own_members`].
+    pub(super) fn own_member_states(
+        outgoing: &[Outgoing],
+        who: &ConnectionRef,
+    ) -> Vec<MemberState> {
+        own_members(outgoing, who)
+            .into_iter()
             .map(|member| member.state)
             .collect()
     }
@@ -13445,19 +13500,18 @@ pub(crate) mod tests {
     /// again 16 ms later whether or not its player sent new input (2026-11-18 timing study,
     /// 2026-12-07 capture read). Ours made a new state at the half tick when new input came, and
     /// sent nothing for a player without new input. The player's own state goes again too, the
-    /// same bytes (10 retail ledgers, fix plan 2026-12-10 step 1).
+    /// same bytes (10 retail ledgers, fix plan 2026-12-10 step 1), but a record that came since
+    /// the tick is answered at once ([`remote_now`]).
     #[test]
-    fn the_half_tick_sends_the_ticks_player_state_again_and_makes_no_new_one() {
+    fn the_half_tick_answers_new_input_and_copies_the_ticks_state_for_the_others() {
         const COUNTER: u16 = 40;
         const HALF_TICK_MS: u64 = 16;
+        /// The tick of the own card: a client gets no answer before it.
+        const CARD_MS: u64 = NOW + OWN_CARD_DELAY_MS;
         let mut world = two_players();
-        let first = tick(&mut world, NOW + 33);
-        input_between_ticks(&mut world, COUNTER, NOW + 40);
-        let half = world.states_now(NOW + 49).expect("states");
+        tick(&mut world, CARD_MS);
+        let first = tick(&mut world, CARD_MS + 33);
         let [_, low] = own_state_counter(TEST_OWN_STATE_LEAD, COUNTER).to_be_bytes();
-        let before_input = remote_ids(&world, &half, &connection(2));
-        assert_eq!(before_input.len(), 1, "the copy of the tick's state");
-        assert_ne!(before_input, vec![low], "no new state at the half tick");
         let own_alc = |states: Vec<MemberState>| -> Vec<Vec<(usize, Vec<u8>)>> {
             states
                 .iter()
@@ -13467,24 +13521,40 @@ pub(crate) mod tests {
         };
         let tick_own = own_alc(states_of(&world, &first.messages, &connection(1), 1));
         assert_eq!(tick_own.len(), 1, "one own state at the tick");
+        let half = world.states_now(CARD_MS + 49).expect("states");
         assert_eq!(
             own_alc(states_of(&world, &half, &connection(1), 1)),
             tick_own,
-            "the own state of the tick again, the same children and bytes"
+            "without new input the own state of the tick again, the same children and bytes"
         );
-        let next = tick(&mut world, NOW + 66);
-        let own: Vec<u8> = alc_children(&states_of(&world, &next.messages, &connection(1), 1))
-            .into_iter()
-            .filter(|(child, _)| *child == 0)
-            .map(|(_, bytes)| bytes[0])
-            .collect();
-        assert_eq!(own, vec![low], "the own state's number");
+        let own_ids = |world: &SimWorld, sent: &[Outgoing]| -> Vec<u8> {
+            alc_children(&states_of(world, sent, &connection(1), 1))
+                .into_iter()
+                .filter(|(child, _)| *child == 0)
+                .map(|(_, bytes)| bytes[0])
+                .collect()
+        };
+        tick(&mut world, CARD_MS + 66);
+        input_between_ticks(&mut world, COUNTER, CARD_MS + 73);
+        let half = world.states_now(CARD_MS + 82).expect("states");
+        assert_eq!(own_ids(&world, &half), vec![low], "the answer");
+        let before_input = remote_ids(&world, &half, &connection(2));
+        assert_eq!(before_input.len(), 1, "the copy of the tick's state");
+        assert_ne!(before_input, vec![low], "no new state for the others");
+        let next = tick(&mut world, CARD_MS + 99);
+        assert_eq!(
+            own_ids(&world, &next.messages),
+            vec![low],
+            "the own state's number"
+        );
         assert_eq!(
             remote_ids(&world, &next.messages, &connection(2)),
             vec![low],
             "the tick makes the new state"
         );
-        let copy = world.states_now(NOW + 66 + HALF_TICK_MS).expect("states");
+        let copy = world
+            .states_now(CARD_MS + 99 + HALF_TICK_MS)
+            .expect("states");
         assert_eq!(
             remote_ids(&world, &copy, &connection(2)),
             vec![low],
@@ -13492,11 +13562,46 @@ pub(crate) mod tests {
         );
         assert!(
             world
-                .states_now(NOW + 66 + HALF_TICK_MS + 1)
+                .states_now(CARD_MS + 99 + HALF_TICK_MS + 1)
                 .expect("states")
                 .is_empty(),
             "one copy a tick"
         );
+    }
+
+    /// A client that sends many records gets one own state on each beat, for its newest record.
+    #[test]
+    fn many_records_get_one_own_state_a_beat() {
+        const HALF_TICK_MS: u64 = 16;
+        const RECORDS_A_BEAT: u16 = 4;
+        const CARD_MS: u64 = NOW + OWN_CARD_DELAY_MS;
+        let mut world = two_players();
+        tick(&mut world, CARD_MS);
+        let mut counter = 40;
+        for number in 1..=3 {
+            let tick_ms = CARD_MS + number * crate::config::TICK_MS;
+            for (beat_ms, is_half) in [(tick_ms, false), (tick_ms + HALF_TICK_MS, true)] {
+                for _ in 0..RECORDS_A_BEAT {
+                    counter += 1;
+                    input_between_ticks(&mut world, counter, beat_ms - 1);
+                }
+                let sent = if is_half {
+                    world.states_now(beat_ms).expect("states")
+                } else {
+                    tick(&mut world, beat_ms).messages
+                };
+                let own = states_of(&world, &sent, &connection(1), 1);
+                let states = own
+                    .iter()
+                    .filter(|state| matches!(state, MemberState::Alc(_)))
+                    .count();
+                assert_eq!(states, 1, "half {is_half}");
+                let [_, low] = own_state_counter(TEST_OWN_STATE_LEAD, counter).to_be_bytes();
+                let children = alc_children(&own);
+                let (_, id) = children.iter().find(|(child, _)| *child == 0).expect("id");
+                assert_eq!(id[0], low, "the newest record");
+            }
+        }
     }
 
     /// Each state number carries the place of its own record to the players who see it, with
@@ -17698,6 +17803,7 @@ pub(crate) mod tests {
                 category_id: 2,
                 level: 3,
                 asset: None,
+                target: None,
             }),
             player: None,
         };
@@ -18397,6 +18503,167 @@ pub(crate) mod tests {
                     "{case}, want {at_m} m"
                 );
             }
+        }
+    }
+
+    /// Client trace of 2026-12-26, records 14596 to 14629: a player touched a goat of scale 1.3
+    /// 1.45 m from its place, where its ball ends; the server let it to 1.06 m and pulled it.
+    #[test]
+    fn a_player_running_at_a_goat_stops_at_its_ball() {
+        /// The goat's ball (`slices/characters/goat.dynamicslice`).
+        const AHEAD_MM: i32 = 150;
+        const UP_MM: i32 = 500;
+        const RADIUS_MM: u32 = 650;
+        const STOP_SLACK_M: f32 = 0.05;
+        let goat = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        // the goat faces the player or looks away
+        for (facing, at_m) in [(1, 0.8), (-1, 0.5)] {
+            let mut world = world_for_a_run(0.0);
+            let mob = crate::mobs::mob_entity(0);
+            let yaw = world.mobs.facing(mob).expect("a tree");
+            let [right, forward] = crate::mobs::to_world(-yaw, [1.0, 0.0]);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let ahead = [right, forward].map(|part| (part * AHEAD_MM as f32).round() as i32);
+            let ball = nw_content::creature_animations::Repulsor {
+                middle_mm: [ahead[0] * facing, ahead[1] * facing, UP_MM],
+                radius_mm: RADIUS_MM,
+            };
+            world
+                .mobs
+                .set_bodies(Arc::new(crate::mobs::MobBodies::default().with_repulsors(
+                    crate::mobs::ByLook::new([], [(goat, [ball][..].into())]),
+                )));
+            let scale = world.mobs.model_scale(mob);
+            // a hit on the goat still lands on the capsule it had
+            let struck_m = world.mobs.capsule(mob).radius_m;
+            assert_eq!(struck_m, crate::mobs::DEFAULT_MOB_CAPSULE.radius_m * scale);
+            let want_m = at_m * scale + nw_sim_core::character::PLAYER_RADIUS_M;
+            let (closest, _) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
+            assert!(
+                (closest - want_m).abs() < STOP_SLACK_M,
+                "facing {facing}: closest {closest} m, want {want_m} m"
+            );
+        }
+    }
+
+    #[test]
+    fn a_solid_that_turns_ends_the_looks_of_the_mobs_over_their_ways() {
+        use nw_world::collision::{
+            Body, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, SliceState, Stands,
+            StatedBody,
+        };
+        const GATE: u64 = 0x17;
+        let gate = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [1.0; 3],
+            }],
+            bodies: vec![Body {
+                geometry: 0,
+                place: IDENTITY_AFFINE,
+            }],
+            stated: vec![StatedBody {
+                body: BodySource::Level(0),
+                stands: Stands {
+                    entity: GATE,
+                    state: SliceState::Healthy,
+                },
+            }],
+            ..LevelCollision::default()
+        });
+        let mut world = world_for_a_run(0.0);
+        world.set_entity_states(Arc::clone(gate.entity_states()), None);
+        let mob = crate::mobs::mob_entity(0);
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let tree = world.mobs.tree_mut(mob).expect("a tree");
+        tree.walk_a_looked_leg(at);
+        let looked = |world: &SimWorld| world.mobs.tree(mob).expect("a tree").has_look_over_leg();
+        world.set_entity_state(GATE, SliceState::Healthy, NOW);
+        assert!(looked(&world), "no solid turned");
+        world.set_entity_state(GATE, SliceState::Depleted, NOW);
+        assert!(!looked(&world), "the gate turned");
+    }
+
+    #[test]
+    fn a_swing_lands_on_a_hit_volume_beyond_the_capsule() {
+        use nw_content::creature_animations::{HitVolume, Repulsor};
+        use nw_content::player_attacks::ShapeKind;
+        use nw_formats::rigid::Rigid;
+
+        /// The cow's front ball and its head (`cow.dynamicslice`).
+        const BALL: Repulsor = Repulsor {
+            middle_mm: [0, 1_000, 750],
+            radius_mm: 750,
+        };
+        const HEAD_MM: [[i32; 3]; 2] = [[0, 918, 1_460], [0, 1_518, 1_460]];
+        const HEAD_UP_M: f32 = 1.46;
+        const HEAD_RADIUS_MM: u32 = 250;
+        const SWING_RADIUS_M: f32 = 0.3;
+        /// The head ends 1.768 m ahead.
+        const REACHED_M: f32 = 2.0;
+        const MISSED_M: f32 = 2.2;
+        const CAPSULE_AHEAD_M: f32 = 0.5;
+        let cow = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        let head = HitVolume {
+            name: "Head".to_owned(),
+            from_mm: HEAD_MM[0],
+            to_mm: HEAD_MM[1],
+            radius_mm: HEAD_RADIUS_MM,
+            headshot: true,
+            legshot: false,
+        };
+        let volumes = || crate::mobs::ByLook::new([], [(cow, [head.clone()][..].into())]);
+        let bodies = crate::mobs::MobBodies::default().with_hit_volumes(volumes());
+        let with_balls = crate::mobs::MobBodies::default()
+            .with_hit_volumes(volumes())
+            .with_repulsors(crate::mobs::ByLook::new([], [(cow, [BALL][..].into())]));
+        let mut world = world_for_a_run(0.0);
+        let mob = crate::mobs::mob_entity(0);
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let yaw = world.mobs.facing(mob).expect("a tree");
+        // a ball of a swing `ahead_m` before the cow at the height of its head
+        let swing = |ahead_m: f32| {
+            let middle = crate::mobs::body_centre(at, yaw, [0.0, ahead_m]);
+            let pose = Rigid::translation([middle.x, middle.y, at.z + HEAD_UP_M]);
+            hit_shape::SweptShape {
+                shape: ShapeKind::Sphere {
+                    radius_m: SWING_RADIUS_M,
+                },
+                from: pose,
+                to: pose,
+            }
+        };
+        let capsule = world.mobs.capsule(mob);
+        assert!(!swing(REACHED_M).touches(at, capsule), "past the capsule");
+        // a capsule beside the root moves no hit volume
+        let ahead = crate::mobs::MobBodies::new(
+            [],
+            [(
+                cow,
+                crate::mobs::MobBody {
+                    offset_m: [0.0, CAPSULE_AHEAD_M],
+                    ..crate::mobs::DEFAULT_MOB_BODY
+                },
+            )],
+        )
+        .with_hit_volumes(volumes())
+        .with_repulsors(crate::mobs::ByLook::new([], [(cow, [BALL][..].into())]));
+        let no_volumes = crate::mobs::MobBodies::default();
+        for (bodies, lands) in [
+            (no_volumes, [false; 2]),
+            (bodies, [true, false]),
+            (with_balls, [true, false]),
+            (ahead, [true, false]),
+        ] {
+            world.mobs.set_bodies(Arc::new(bodies));
+            let centre = world.mobs.body_centre(mob, at);
+            assert_eq!(
+                [REACHED_M, MISSED_M].map(|ahead_m| world.swing_meets_volume(
+                    mob,
+                    centre,
+                    &swing(ahead_m)
+                )),
+                lands
+            );
         }
     }
 

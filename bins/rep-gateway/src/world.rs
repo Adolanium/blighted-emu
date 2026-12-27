@@ -25,7 +25,7 @@ use nw_bus::{
 };
 use nw_common::time::unix_ms;
 use nw_login::queue::EntryRecord;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 use crate::events::{Delivery, EventReceiver, EventSender, event_queue};
@@ -39,7 +39,8 @@ pub const INPUT_QUEUE: usize = 256;
 pub const METRIC_EVENTS_DROPPED: &str = "rep_gateway_world_events_dropped_total";
 /// Tries of one resume: the first and one more after a request without an answer.
 const RESUME_ATTEMPTS: usize = 2;
-/// Time between two input batches to one sim (the gateway loop tick).
+/// Least time between two rounds of input batches (the gateway loop tick). An input that comes
+/// after a quiet time does not wait for it.
 pub const INPUT_FLUSH: Duration = Duration::from_millis(10);
 /// Bundles that may wait for one worker; other events always wait.
 pub const EVENT_QUEUE: usize = 4096;
@@ -168,6 +169,13 @@ fn requeue(pending: &mut PendingInputs, sim: BusId, unsent: Vec<SimInput>) {
     *waiting = waiting.saturating_add(bytes);
 }
 
+/// Waits for the next round of input batches: for the next input, and at most [`INPUT_FLUSH`] for
+/// the inputs that the publishing queue did not take.
+async fn next_round(arrived: &Notify) {
+    // The end of the wait is a round too.
+    let _ = tokio::time::timeout(INPUT_FLUSH, arrived.notified()).await;
+}
+
 /// The world over NATS.
 #[derive(Debug, Clone)]
 pub struct BusWorld {
@@ -175,6 +183,8 @@ pub struct BusWorld {
     settings: Arc<WorldLinkSettings>,
     inputs: Publisher<InputBatch>,
     pending: Arc<Mutex<PendingInputs>>,
+    /// An input came since the last round of batches.
+    arrived: Arc<Notify>,
     routes: Arc<Mutex<Routes>>,
     /// Permits of the resumes in flight.
     resumes: Arc<Semaphore>,
@@ -209,6 +219,7 @@ impl BusWorld {
         let world = Self {
             inputs: Publisher::start(bus.clone(), INPUT_QUEUE),
             pending: Arc::default(),
+            arrived: Arc::default(),
             routes: Arc::default(),
             resumes: Arc::new(Semaphore::new(settings.max_resumes_in_flight)),
             bus: bus.clone(),
@@ -275,16 +286,19 @@ impl BusWorld {
         }
     }
 
-    /// Sends the waiting inputs every [`INPUT_FLUSH`]. Ends when every worker is gone.
+    /// Sends the waiting inputs in rounds ([`next_round`]). Ends when every worker is gone.
     async fn flush_inputs(self) {
-        let mut timer = tokio::time::interval(INPUT_FLUSH);
         loop {
-            timer.tick().await;
+            next_round(&self.arrived).await;
             if self.events.iter().all(EventSender::is_closed) {
                 return;
             }
             let waiting = std::mem::take(&mut *self.pending());
+            if waiting.is_empty() {
+                continue;
+            }
             self.send_inputs(waiting);
+            tokio::time::sleep(INPUT_FLUSH).await;
         }
     }
 
@@ -321,8 +335,9 @@ impl BusWorld {
                 None
             }
         };
-        if let Some((sim, waiting)) = full {
-            self.send_inputs(BTreeMap::from([(sim, waiting)]));
+        match full {
+            Some((sim, waiting)) => self.send_inputs(BTreeMap::from([(sim, waiting)])),
+            None => self.arrived.notify_one(),
         }
     }
 
@@ -834,6 +849,17 @@ pub(crate) mod tests {
             *bytes,
             inputs.iter().map(SimInput::size_bytes).sum::<usize>()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_starts_with_an_input_or_after_the_flush_time() {
+        let arrived = Notify::new();
+        let start = tokio::time::Instant::now();
+        arrived.notify_one();
+        next_round(&arrived).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "an input does not wait");
+        next_round(&arrived).await;
+        assert_eq!(start.elapsed(), INPUT_FLUSH, "unsent inputs go again");
     }
 }
 

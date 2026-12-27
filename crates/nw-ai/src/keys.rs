@@ -165,10 +165,10 @@ pub enum KeySource {
     Tree,
     /// An engine key.
     Engine(EngineKey),
-    /// `SE_<id>`: true while a status effect with this id (the name id of the rest) is active.
-    StatusEffect(u32),
+    /// `SE_<id>`: true while a status effect with this id is active.
+    StatusEffect,
     /// `SECat_<category>`: true while a status effect of this category is active.
-    StatusCategory(u32),
+    StatusCategory,
 }
 
 #[cfg(test)]

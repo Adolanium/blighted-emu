@@ -36,7 +36,7 @@ use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
-use nw_content::creature_animations::HitVolume;
+use nw_content::creature_animations::{HitVolume, Repulsor};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
@@ -108,6 +108,21 @@ const FIRST_MOB_OFFSET: u64 = 1;
 /// floors a step that checks its walk lines costs far more; live hunt 2026-10-31: about 1,000
 /// awake mobs ran on one thread at 512, with a mob tick of 33 to 100 ms).
 pub const MIN_MOBS_PER_THREAD: usize = 128;
+
+/// The parts that the steps of `minds` minds are cut into on `threads` threads: a part for each
+/// of the `fighting` minds that step now ([`TreeMind::fights_now`]), for the idle threads to
+/// share. The first look at the way to a target checks up to 13 floor lines of up to 90 m. Play
+/// of 2026-12-26: one shot hurt 34 mobs, and their looks, 1 to 8 ms each, ran on one thread in a
+/// tick of 90 ms.
+fn think_parts(minds: usize, fighting: usize, threads: usize) -> usize {
+    if threads <= 1 {
+        return 1;
+    }
+    threads
+        .min(minds / MIN_MOBS_PER_THREAD)
+        .max(fighting)
+        .max(1)
+}
 
 /// How long the grid of the awake mobs for the group aggro serves before it is made again (our
 /// engineering limit), and how far a mob may have moved since (a run of 7 m/s for a second,
@@ -459,10 +474,42 @@ pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
 /// for the big ones.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
-    by_asset: FxHashMap<[u8; ASSET_ID_LEN], MobBody>,
-    by_vitals: FxHashMap<u32, MobBody>,
-    volumes_by_asset: FxHashMap<[u8; ASSET_ID_LEN], Arc<[HitVolume]>>,
-    volumes_by_vitals: FxHashMap<u32, Arc<[HitVolume]>>,
+    bodies: ByLook<MobBody>,
+    volumes: ByLook<Arc<[HitVolume]>>,
+    repulsors: ByLook<Arc<[Repulsor]>>,
+}
+
+/// What a mob has by the slice asset it shows, else by its vitals id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ByLook<T> {
+    by_asset: FxHashMap<[u8; ASSET_ID_LEN], T>,
+    by_vitals: FxHashMap<u32, T>,
+}
+
+impl<T> Default for ByLook<T> {
+    fn default() -> Self {
+        Self::new([], [])
+    }
+}
+
+impl<T> ByLook<T> {
+    /// Those of the creatures `by_asset` and of the vitals ids `by_vitals`.
+    pub fn new(
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], T)>,
+        by_vitals: impl IntoIterator<Item = (u32, T)>,
+    ) -> Self {
+        Self {
+            by_asset: by_asset.into_iter().collect(),
+            by_vitals: by_vitals.into_iter().collect(),
+        }
+    }
+
+    /// That of a mob of vitals id `vitals_id` that shows slice asset `asset`.
+    fn get(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&T> {
+        asset
+            .and_then(|asset| self.by_asset.get(&asset))
+            .or_else(|| self.by_vitals.get(&vitals_id?))
+    }
 }
 
 impl MobBodies {
@@ -472,25 +519,23 @@ impl MobBodies {
         by_vitals: impl IntoIterator<Item = (u32, MobBody)>,
     ) -> Self {
         Self {
-            by_asset: by_asset.into_iter().collect(),
-            by_vitals: by_vitals.into_iter().collect(),
+            bodies: ByLook::new(by_asset, by_vitals),
             ..Self::default()
         }
     }
 
-    /// These bodies with the hit volumes of the creatures `by_asset` and of the vitals ids
-    /// `by_vitals` ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
+    /// These bodies with the hit volumes `volumes`
+    /// ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
     #[must_use]
-    pub fn with_hit_volumes(
-        self,
-        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], Arc<[HitVolume]>)>,
-        by_vitals: impl IntoIterator<Item = (u32, Arc<[HitVolume]>)>,
-    ) -> Self {
-        Self {
-            volumes_by_asset: by_asset.into_iter().collect(),
-            volumes_by_vitals: by_vitals.into_iter().collect(),
-            ..self
-        }
+    pub fn with_hit_volumes(self, volumes: ByLook<Arc<[HitVolume]>>) -> Self {
+        Self { volumes, ..self }
+    }
+
+    /// These bodies with the balls `repulsors` that push a player off
+    /// ([`nw_content::creature_animations::CreatureRow::repulsors`]).
+    #[must_use]
+    pub fn with_repulsors(self, repulsors: ByLook<Arc<[Repulsor]>>) -> Self {
+        Self { repulsors, ..self }
     }
 
     /// The hit volumes of a mob of vitals id `vitals_id` that shows slice asset `asset`, in the
@@ -500,20 +545,34 @@ impl MobBodies {
         vitals_id: Option<u32>,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> &[HitVolume] {
-        asset
-            .and_then(|asset| self.volumes_by_asset.get(&asset))
-            .or_else(|| self.volumes_by_vitals.get(&vitals_id?))
+        self.volumes
+            .get(vitals_id, asset)
             .map_or(&[], |volumes| volumes)
     }
 
     /// The body of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
     /// creature's, else [`DEFAULT_MOB_CAPSULE`]'s radius at its place.
     fn body(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> MobBody {
-        asset
-            .and_then(|asset| self.by_asset.get(&asset))
-            .or_else(|| self.by_vitals.get(&vitals_id?))
+        self.bodies
+            .get(vitals_id, asset)
             .copied()
             .unwrap_or(DEFAULT_MOB_BODY)
+    }
+
+    /// The balls that push a player off a mob of vitals id `vitals_id` that shows slice asset
+    /// `asset`, and whether its capsule stops a player too: a creature with balls and no capsule
+    /// of its own has the balls only (a goat).
+    fn repulsors(
+        &self,
+        vitals_id: Option<u32>,
+        asset: Option<[u8; ASSET_ID_LEN]>,
+    ) -> (&[Repulsor], bool) {
+        let balls = self
+            .repulsors
+            .get(vitals_id, asset)
+            .map_or(&[][..], |balls| balls);
+        let with_capsule = balls.is_empty() || self.bodies.get(vitals_id, asset).is_some();
+        (balls, with_capsule)
     }
 }
 
@@ -1119,7 +1178,7 @@ struct Step {
 /// A mob that a tree spawned.
 #[derive(Debug, Clone, PartialEq)]
 struct Summoned {
-    /// The mob whose tree it was.
+    /// The mob whose tree spawned it.
     owner: u64,
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
@@ -1133,13 +1192,15 @@ struct Summoned {
 /// What every mind reads in a tick.
 struct TickView<'a> {
     ai: &'a MobAi,
-    players: &'a SpatialGrid<u64>,
+    players: &'a PlayerGrid,
     personal: &'a FxHashMap<u32, Personal>,
     ground: &'a (dyn Ground + Sync),
     wake_m: f32,
     now_ms: u64,
     /// The living mobs that are awake.
     near: &'a [NearMob],
+    /// How many of the mobs it called still live, by mob.
+    minions: &'a FxHashMap<u64, u32>,
     /// The status effects on the mobs.
     held: &'a FxHashMap<u64, HeldEffects>,
     /// The stealthed players.
@@ -1156,6 +1217,18 @@ fn health_share(mob: &Mob) -> f32 {
     share
 }
 
+/// The players of a tick by place: entity number and facing.
+type PlayerGrid = SpatialGrid<(u64, Option<f32>)>;
+
+/// The player of an entry of a [`PlayerGrid`].
+fn seen_of(((entity, facing), position): ((u64, Option<f32>), Position)) -> Seen {
+    Seen {
+        entity,
+        position,
+        facing,
+    }
+}
+
 impl TickView<'_> {
     /// The players mob `index` at `at` may take as targets: those within the wake radius; a
     /// personal mob's owner only, once it is not held.
@@ -1164,8 +1237,8 @@ impl TickView<'_> {
         self.players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= self.wake_m)
-            .filter(|(entity, _)| personal.is_none_or(|mob| !mob.held && mob.owner == *entity))
-            .map(|(entity, position)| Seen { entity, position })
+            .map(seen_of)
+            .filter(|seen| personal.is_none_or(|mob| !mob.held && mob.owner == seen.entity))
             .collect()
     }
 
@@ -1222,6 +1295,7 @@ impl TickView<'_> {
                 .filter(|player| self.stealthed.contains(player))
                 .collect(),
         );
+        mind.count_minions(self.minions.get(&mob_entity(index)).copied().unwrap_or(0));
         let mut thought = mind.step(self.ai, &mut mob.position, &around);
         step.sleeps &= mind.target().is_none();
         if thought.healed {
@@ -1418,7 +1492,7 @@ impl Mobs {
     }
 
     /// Gives each tree mob the answers of its way searches off the tick.
-    fn take_path_answers(&mut self) {
+    fn take_path_answers(&mut self, ground: &dyn Ground) {
         let Some(paths) = &self.paths else {
             return;
         };
@@ -1429,7 +1503,7 @@ impl Mobs {
                 continue;
             };
             if let Mind::Tree(mind) = &mut mob.mind {
-                mind.path_answered(&self.ai, answer);
+                mind.path_answered(&self.ai, ground, answer);
                 given += 1;
             }
         }
@@ -1944,7 +2018,7 @@ impl Mobs {
         let action = self.ai.cage_action(shown.action)?;
         let action_name = self.ai.name(action.action);
         let fragment = mind
-            .changed_fragment()
+            .engine_fragment()
             .or_else(|| {
                 mind.waypoint_task()
                     .filter(|_| WAYPOINT_TASK_ACTIONS.contains(&action_name))
@@ -2068,16 +2142,68 @@ impl Mobs {
     /// [`Self::body_centre`] of mob `entity` at `place` facing `yaw` (`None`: Unknown, its
     /// place).
     pub fn centre_facing(&self, entity: u64, place: Position, yaw: Option<f32>) -> Position {
-        let Some(yaw) = yaw else {
-            return place;
-        };
+        yaw.map_or(place, |yaw| {
+            body_centre(place, yaw, self.centre_offset_m(entity))
+        })
+    }
+
+    /// The place of mob `entity`, its creature's root, whose body has its middle at `centre`: the
+    /// inverse of [`Self::body_centre`].
+    pub fn root_of_centre(&self, entity: u64, centre: Position) -> Position {
+        self.facing(entity).map_or(centre, |yaw| {
+            body_centre(
+                centre,
+                yaw,
+                self.centre_offset_m(entity).map(|metres| -metres),
+            )
+        })
+    }
+
+    /// How far (right, forward) the middle of the body of mob `entity` is from its place, at its
+    /// model's scale.
+    fn centre_offset_m(&self, entity: u64) -> [f32; 2] {
         let scale = self.model_scale(entity);
-        let offset_m = self
-            .bodies
+        self.bodies
             .body(self.vitals_of(entity), self.asset(entity))
             .offset_m
-            .map(|metres| metres * scale);
-        body_centre(place, yaw, offset_m)
+            .map(|metres| metres * scale)
+    }
+
+    /// The bodies of mob `entity` at `place` facing `yaw` that a player meets: its capsule and the
+    /// balls that push a player off ([`MobBodies::repulsors`]). A ball is as wide at each of its
+    /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob
+    /// of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
+    pub fn bodies_facing(
+        &self,
+        entity: u64,
+        place: Position,
+        yaw: Option<f32>,
+    ) -> impl Iterator<Item = CharacterBody> + '_ {
+        let (balls, with_capsule) = self
+            .bodies
+            .repulsors(self.vitals_of(entity), self.asset(entity));
+        let capsule = with_capsule.then(|| {
+            self.capsule_facing(entity, yaw)
+                .body_at(self.centre_facing(entity, place, yaw))
+        });
+        let scale = if balls.is_empty() {
+            PLAIN_SCALE
+        } else {
+            self.model_scale(entity)
+        };
+        capsule.into_iter().chain(balls.iter().map(move |ball| {
+            let [right, forward, up] = ball.middle_m(scale);
+            let radius_m = ball.radius_m(scale);
+            let middle = yaw.map_or(place, |yaw| body_centre(place, yaw, [right, forward]));
+            CharacterBody {
+                x: middle.x,
+                y: middle.y,
+                feet_m: place.z + up - radius_m,
+                radius_m,
+                height_m: 2.0 * radius_m,
+                half_line_m: UPRIGHT,
+            }
+        }))
     }
 
     /// How the swing of mob `entity` reaches, when its pace says.
@@ -2253,6 +2379,17 @@ impl Mobs {
         self.live.get(&spawn_index(entity)?)?.target()
     }
 
+    /// The living awake mobs that have a target, with it.
+    pub fn targets(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.awake.iter().filter_map(|index| {
+            let mob = self
+                .live
+                .get(index)
+                .filter(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())?;
+            Some((mob_entity(*index), mob.target()?))
+        })
+    }
+
     /// The health of mob `entity`, when it lives here.
     pub fn health(&self, entity: u64) -> Option<u32> {
         self.live
@@ -2361,6 +2498,21 @@ impl Mobs {
         for index in gone {
             self.unsummon(index);
         }
+    }
+
+    /// How many of the mobs that each tree spawned still live, by summoner.
+    fn living_minions(&self) -> FxHashMap<u64, u32> {
+        let mut minions = FxHashMap::default();
+        for (index, summoned) in &self.summoned {
+            if self
+                .live
+                .get(index)
+                .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+            {
+                *minions.entry(summoned.owner).or_insert(0) += 1;
+            }
+        }
+        minions
     }
 
     /// Removes summoned mob `index` for good.
@@ -2532,7 +2684,7 @@ impl Mobs {
             return Vec::new();
         };
         for player in players {
-            player_grid.insert(player.entity, player.position);
+            player_grid.insert((player.entity, player.facing), player.position);
         }
         let mut clock = PartClock::new();
         self.respawn_due(players, &player_grid, now_ms);
@@ -2541,9 +2693,10 @@ impl Mobs {
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
         clock.mob(MobPart::Wake);
-        self.take_path_answers();
+        self.take_path_answers(ground);
         clock.mob(MobPart::Answers);
         let near = self.near_mobs();
+        let minions = self.living_minions();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
@@ -2593,13 +2746,18 @@ impl Mobs {
                 wake_m,
                 now_ms,
                 near: &near,
+                minions: &minions,
                 held: &self.held,
                 stealthed: &self.stealthed,
                 paths: self.paths.as_ref(),
             };
-            let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
+            let fighting = trees
+                .iter()
+                .filter(|(_, mob)| mob.tree().is_some_and(|mind| mind.fights_now(now_ms)))
+                .count();
+            let parts = think_parts(trees.len(), fighting, threads);
             clock.mob(MobPart::Select);
-            crate::tick_pool::map_parts(&mut trees, threads, JoinSite::Think, |part| {
+            crate::tick_pool::map_parts(&mut trees, parts, JoinSite::Think, |part| {
                 part.iter_mut()
                     .map(|(index, mob)| view.think(*index, mob))
                     .collect::<Vec<Step>>()
@@ -2710,6 +2868,16 @@ impl Mobs {
             .extend(found.into_iter().map(|trigger| (target, trigger)));
     }
 
+    /// A solid of the level turned (a gate, a wall, a door): each mob looks at the whole leg of its
+    /// way again.
+    pub fn look_at_ways_again(&mut self) {
+        for mind in self.live.minds_mut() {
+            if let Mind::Tree(mind) = mind {
+                mind.look_at_way_again();
+            }
+        }
+    }
+
     /// steps `mind`, the mind of the walking thing `number` at `at` that is no mob of this list: it
     /// goes its way over `ground` and sees the players of `seen`
     pub fn step_apart(
@@ -2803,7 +2971,7 @@ impl Mobs {
     /// `players` (`player_grid` holds them by place), but no held one ([`Mobs::hold_gm`]); on a
     /// sim whose world mobs do not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs
     /// only. Looks one time in each [`RESPAWN_LOOK_MS`].
-    fn respawn_due(&mut self, players: &[Seen], player_grid: &SpatialGrid<u64>, now_ms: u64) {
+    fn respawn_due(&mut self, players: &[Seen], player_grid: &PlayerGrid, now_ms: u64) {
         let look = Some(now_ms / RESPAWN_LOOK_MS);
         if std::mem::replace(&mut self.respawn_look, look) == look {
             return;
@@ -3093,7 +3261,7 @@ impl Mobs {
     fn chase(
         &mut self,
         index: u32,
-        players: &SpatialGrid<u64>,
+        players: &PlayerGrid,
         wake_m: f32,
         now_ms: u64,
         ground: &dyn Ground,
@@ -3112,8 +3280,8 @@ impl Mobs {
         let seen: Vec<Seen> = players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= wake_m)
-            .filter(|(entity, _)| !personal.held && personal.owner == *entity)
-            .map(|(entity, position)| Seen { entity, position })
+            .map(seen_of)
+            .filter(|seen| !personal.held && personal.owner == seen.entity)
             .collect();
         let Mind::Chase(brain) = &mut mob.mind else {
             return None;
@@ -3421,15 +3589,16 @@ impl Mobs {
                     category_id: spawn.category_id,
                     level: spawn.level,
                     asset: self.asset(mob_entity(*index)),
+                    target: mob.target(),
                 },
             ))
         })
     }
 
-    /// The living mobs of [`Self::awake_states`] near `at`, by entity number with their place,
-    /// in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
+    /// The mobs of [`Self::awake_states`] near `at`, by entity number with their place and whether
+    /// they live, in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
     /// It reads the place grid, not every awake mob.
-    pub fn living_awake_near(&mut self, at: Position) -> Vec<(u64, Position)> {
+    pub fn awake_near(&mut self, at: Position) -> Vec<(u64, Position, bool)> {
         let awake = &self.awake;
         let mut near: Vec<u32> = self
             .live
@@ -3442,7 +3611,7 @@ impl Mobs {
             .filter_map(|index| {
                 let mob = self.live.get(&index).filter(|mob| !mob.buried)?;
                 self.spawn_of(index)?;
-                (mob.health.current() > 0).then_some((mob_entity(index), mob.position))
+                Some((mob_entity(index), mob.position, mob.health.current() > 0))
             })
             .collect()
     }
@@ -3582,6 +3751,8 @@ mod tests {
     pub(super) const HEIGHT: f32 = 37.5;
     pub(super) const PLAYER: u64 = 3;
     pub(super) const TICK_MS: u64 = 33;
+    /// The most a mob waits after a cooldown: it plans once a second.
+    const NEXT_PLAN_MS: u64 = 1_000 + 2 * TICK_MS;
     const FAR_M: f32 = 5000.0;
     const MS_PER_S: f32 = 1000.0;
     pub(super) const SPAWN_X: f32 = 100.0;
@@ -3619,6 +3790,7 @@ mod tests {
                 y: ROW_Y,
                 z: HEIGHT,
             },
+            facing: None,
         }
     }
 
@@ -3877,10 +4049,11 @@ mod tests {
         );
         assert!(*first_ms >= ms(TEST_HIT_S) && *first_ms <= ms(TEST_HIT_S) + TICK_MS);
         let gap = strikes[1].0 - first_ms;
-        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S);
+        // the tree hears the end of its strike a tick later, and its cooldown starts then
+        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S) + TICK_MS;
         assert!(
-            gap >= expected && gap <= expected + 2 * TICK_MS,
-            "its attack, then its cooldown: {gap} ms"
+            gap >= expected && gap <= expected + NEXT_PLAN_MS,
+            "its attack, its cooldown, then its next plan: {gap} ms"
         );
         assert_eq!(
             mobs.state(mob_entity(0)),
@@ -4005,30 +4178,24 @@ mod tests {
         assert_eq!(at(&mobs, 0).z, HEIGHT);
     }
 
-    /// The living awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
+    /// The awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
     /// [`Mobs::awake_states`] (the search before the place grid).
-    fn living_awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position)> {
+    fn awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position, bool)> {
         mobs.awake_states()
-            .filter(|(_, place, state)| {
-                state.health > 0 && place.horizontal_distance(at) <= NEAR_REACH_M
-            })
-            .map(|(mob, place, _)| (mob, place))
+            .filter(|(_, place, _)| place.horizontal_distance(at) <= NEAR_REACH_M)
+            .map(|(mob, place, state)| (mob, place, state.health > 0))
             .collect()
     }
 
     /// Asserts that the place grid finds what the full scan finds near each of `points`.
     fn assert_grid_finds_what_a_scan_finds(mobs: &mut Mobs, points: &[Position], step: &str) {
         for &at in points {
-            let by_grid: Vec<(u64, Position)> = mobs
-                .living_awake_near(at)
+            let by_grid: Vec<(u64, Position, bool)> = mobs
+                .awake_near(at)
                 .into_iter()
-                .filter(|(_, place)| place.horizontal_distance(at) <= NEAR_REACH_M)
+                .filter(|(_, place, _)| place.horizontal_distance(at) <= NEAR_REACH_M)
                 .collect();
-            assert_eq!(
-                by_grid,
-                living_awake_within_by_scan(mobs, at),
-                "{step} at {at:?}"
-            );
+            assert_eq!(by_grid, awake_within_by_scan(mobs, at), "{step} at {at:?}");
         }
     }
 
@@ -4064,7 +4231,7 @@ mod tests {
         assert!(
             points
                 .iter()
-                .any(|at| !living_awake_within_by_scan(&mobs, *at).is_empty()),
+                .any(|at| !awake_within_by_scan(&mobs, *at).is_empty()),
             "the points meet mobs"
         );
         assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "awake");
@@ -4160,10 +4327,16 @@ mod tests {
             );
             assert!(mobs.awake.contains(&index));
         }
+        assert_eq!(mobs.living_minions().get(&mob_entity(0)), Some(&ADDS));
         let add = adds[0];
         let mob = mobs.get_mut(add).expect("add");
         mob.health.take(mob.health.max());
         mobs.died(add, 1);
+        assert_eq!(
+            mobs.living_minions().get(&mob_entity(0)),
+            Some(&(ADDS - 1)),
+            "a dead one does not count"
+        );
         let nobody = SpatialGrid::new(comeback::NEAR_M).expect("grid");
         mobs.respawn_due(&[], &nobody, u64::MAX);
         assert!(
@@ -4421,6 +4594,51 @@ mod tests {
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
     }
 
+    /// The beach officer picked a place in a rock on its walk home and took no player again (sim
+    /// test with the walk map on, 2026-11-24): with the home itself in a rock and no free place
+    /// near it, a mob past its leash still goes to the rock, ends its reset and takes a player.
+    #[test]
+    fn a_mob_whose_home_is_in_a_rock_comes_back_to_it_and_takes_a_player_again() {
+        const ROCK_M: f32 = 3.0;
+        const BESIDE_M: f32 = 1.0;
+        const HOME_MS: u64 = 30_000;
+        const AGGRO_MS: u64 = 5_000;
+        /// Flat ground with a rock around `middle`; no walk map.
+        struct Rock {
+            middle: Position,
+        }
+        impl Ground for Rock {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(HEIGHT)
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                feet.horizontal_distance(self.middle) < ROCK_M
+            }
+        }
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let home = at(&mobs, 0);
+        let rock = Rock { middle: home };
+        mobs.get_mut(entity).expect("mob").position.x += TEST_LEASH_M + 5.0;
+        let far = player_at(SPAWN_X + 2.0 * TEST_LEASH_M);
+        for now in (0..HOME_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[far], now, &rock, 1);
+        }
+        let back = at(&mobs, 0);
+        assert!(
+            back.horizontal_distance(home) < ROCK_M + BESIDE_M,
+            "beside the rock: {back:?}"
+        );
+        assert_eq!(mobs.state(entity), Some(MobState::Idle));
+        let near = player_at(back.x + BESIDE_M);
+        for now in (HOME_MS..HOME_MS + AGGRO_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[near], now, &rock, 1);
+        }
+        assert_eq!(mobs.target(entity), Some(PLAYER));
+    }
+
     #[test]
     fn a_tree_mob_without_a_target_stands_at_its_spawn() {
         let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
@@ -4498,6 +4716,52 @@ mod tests {
         let one = positions(1);
         assert!(one.1 > 0, "the mobs near the player fought");
         assert_eq!(positions(THREADS), one);
+    }
+
+    #[test]
+    fn each_mob_that_fights_is_work_for_another_thread() {
+        const THREADS: usize = 8;
+        const HURT: usize = 34;
+        assert_eq!(think_parts(60, HURT, THREADS), HURT);
+        assert_eq!(think_parts(60, 0, THREADS), 1, "quiet mobs");
+        assert_eq!(think_parts(60, HURT, 1), 1, "one thread");
+        assert_eq!(think_parts(4 * MIN_MOBS_PER_THREAD, 1, THREADS), 4);
+    }
+
+    #[test]
+    fn mobs_hurt_by_one_shot_act_the_same_on_threads() {
+        const MOBS: u32 = 34;
+        const SPACING_M: f32 = 2.0;
+        let spawns: Vec<VitalsSpawn> = (0..MOBS)
+            .map(|index| spawn_at(SPAWN_X + index as f32 * SPACING_M, TEST_MOB, TEST_LEVEL))
+            .collect();
+        let player = player_at(SPAWN_X + 30.0);
+        let after = |threads: usize| {
+            let mut mobs = mobs(spawns.clone());
+            mobs.set_cells(every);
+            mobs.tick(&[player], 0, &Flat, threads);
+            for index in 0..MOBS {
+                assert!(mobs.hurt(mob_entity(index), PLAYER, player.position, 1, 0));
+            }
+            let mut hits = 0;
+            for now in (TICK_MS..2_000).step_by(TICK_MS as usize) {
+                hits += mobs.tick(&[player], now, &Flat, threads).len();
+            }
+            let minds: Vec<(Option<u64>, u32, u32)> = (0..MOBS)
+                .map(|index| {
+                    let at = at(&mobs, index);
+                    (
+                        mobs.target(mob_entity(index)),
+                        at.x.to_bits(),
+                        at.y.to_bits(),
+                    )
+                })
+                .collect();
+            (minds, hits)
+        };
+        let one = after(1);
+        assert!(one.0.iter().all(|(target, ..)| *target == Some(PLAYER)));
+        assert_eq!(after(8), one);
     }
 
     #[test]
@@ -4803,6 +5067,7 @@ mod tests {
                 y: SPAWN_PLACE.y + north * distance_m,
                 ..SPAWN_PLACE
             },
+            facing: None,
         }
     }
 
@@ -4980,7 +5245,7 @@ mod tests {
         let gap = first[1] - first[0];
         // the tree hears the end of its strike a tick later
         let expected = ms(TEST_ATTACK_S) + TICK_MS + INTERVAL_MS;
-        assert!(gap >= expected && gap <= expected + 2 * TICK_MS, "{gap}");
+        assert!(gap >= expected && gap <= expected + NEXT_PLAN_MS, "{gap}");
         // Its leash: past 20 m it resets.
         let entity = mob_entity(0);
         mobs.get_mut(entity).expect("mob").position.x += LEASH_M + 1.0;
@@ -6384,6 +6649,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 4.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut strikes: Vec<(u64, MobAttackIntent)> = Vec::new();
         let mut fragments = [Vec::new(), Vec::new()];
@@ -6499,6 +6765,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut rows: Vec<String> = Vec::new();
         let mut fragments = Vec::new();
@@ -6564,6 +6831,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + FAR_M,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -6649,6 +6917,7 @@ mod retail_tests {
                 y: spawn.position[1],
                 z: spawn.position[2],
             },
+            facing: None,
         };
         let [east_m, north_m, up_m] = NEAR_OFFSET_M;
         let near = Seen {
@@ -6787,6 +7056,7 @@ mod retail_tests {
                 y: spawn.position[1],
                 z: spawn.position[2],
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7066,6 +7336,7 @@ mod retail_tests {
                     Seen {
                         entity: PLAYER + u64::from(boar),
                         position,
+                        facing: None,
                     }
                 })
                 .collect();
@@ -7185,6 +7456,8 @@ mod retail_tests {
             "{middle:?}"
         );
         assert_eq!(middle, body_centre(place, yaw, [0.0, AHEAD_M * scale]));
+        let root = mobs.root_of_centre(mob, middle);
+        assert!(root.horizontal_distance(place) < 1e-4, "{root:?}");
     }
 
     #[test]
@@ -7238,6 +7511,7 @@ mod retail_tests {
                 .map(|(boar, &position)| Seen {
                     entity: PLAYER + u64::from(boar),
                     position,
+                    facing: None,
                 })
                 .collect();
             struck += mobs
@@ -7280,6 +7554,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         // His damage table's rows of the great axe attacks and of the anchor slam
         // (`javelindata_damagetable_damned_firstmate`).
@@ -7327,6 +7602,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7389,6 +7665,7 @@ mod retail_tests {
                     y: centre.y + CIRCLE_M * angle.cos(),
                     ..centre
                 },
+                facing: None,
             };
             let close = fragments
                 .last()
@@ -7524,6 +7801,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let moves = fragment_moves(&mut mobs, mob_entity(0), (player, &Flat), FIGHT_MS, DODGE);
         assert!(!moves.is_empty(), "he dodges back");
@@ -7557,6 +7835,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let moves = fragment_moves(&mut mobs, mob_entity(0), (player, &Flat), FIGHT_MS, DASH);
         assert!(!moves.is_empty(), "it dashes back");
@@ -7604,6 +7883,7 @@ mod retail_tests {
                     y,
                     z: ground.height_at(x, y).unwrap_or(place[2]),
                 },
+                facing: None,
             };
             mobs.tick(&[player], now, &ground, 1);
             let Some((shown, action, fragment)) = mobs.shown(mob_entity(0)) else {
@@ -7683,6 +7963,7 @@ mod retail_tests {
                 y: JAVELINEER_SPAWN[1],
                 z: JAVELINEER_SPAWN[2],
             },
+            facing: None,
         };
         let dashes = fragment_moves(
             &mut mobs,
@@ -7726,6 +8007,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 z: HEIGHT,
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7774,6 +8056,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 z: HEIGHT,
             },
+            facing: None,
         };
         let mut farthest: f32 = 0.0;
         let mut nearest: f32 = 0.0;
@@ -7835,6 +8118,7 @@ mod retail_tests {
                     y: super::tests::ROW_Y + 2.0,
                     z: HEIGHT,
                 },
+                facing: None,
             };
             let seen: &[Seen] = if now < RUN_UNTIL_MS { &[player] } else { &[] };
             mobs.tick(seen, now, &Flat, 1);
@@ -7980,6 +8264,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(JANSZOON_SPAWN[2]),
             },
+            facing: None,
         }
     }
 
@@ -8190,6 +8475,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(home.z),
                     },
+                    facing: None,
                 };
                 mobs.tick(&[player], now, &ground, 1);
                 played(&mobs, mob_entity(0), &mut trace.0, &mut trace.1);
@@ -8213,6 +8499,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(out.z),
                     },
+                    facing: None,
                 }
             };
             for later in (now..now + AFTER_MS).step_by(TICK_MS as usize) {
@@ -8336,6 +8623,7 @@ mod retail_tests {
                 x: STOOD.x + 1.0,
                 ..STOOD
             },
+            facing: None,
         };
         let watcher = Seen {
             entity: WATCHER,
@@ -8343,6 +8631,7 @@ mod retail_tests {
                 x: STOOD.x + WATCHER_M,
                 ..STOOD
             },
+            facing: None,
         };
         let mut resets = 0;
         let mut was_returning = false;
@@ -8490,6 +8779,7 @@ mod retail_tests {
                                 y: home.y,
                                 z: ground.height_at(x, home.y).unwrap_or(home.z),
                             },
+                            facing: None,
                         }
                     })
                     .collect()
@@ -8557,6 +8847,7 @@ mod retail_tests {
                     y: home.y,
                     z: ground.height_at(x, home.y).unwrap_or(home.z),
                 },
+                facing: None,
             }
         };
         mobs.provoke(mob, PLAYER, 0);
@@ -8662,6 +8953,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(home.z),
                     },
+                    facing: None,
                 };
                 mobs.provoke(mob_entity(0), PLAYER, 0);
                 let mut trace = (None, Vec::new());
@@ -8710,6 +9002,7 @@ mod retail_tests {
                     y,
                     z: ground.height_at(x, y).unwrap_or(home.z),
                 },
+                facing: None,
             };
             mobs.provoke(mob_entity(0), PLAYER, 0);
             let mut trace = (None, Vec::new());
@@ -8762,6 +9055,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(home.z),
             },
+            facing: None,
         };
         mobs.provoke(mob_entity(0), PLAYER, 0);
         let mut trace = (None, Vec::new());
@@ -8793,6 +9087,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(here.z),
             },
+            facing: None,
         }
     }
 
@@ -9021,6 +9316,7 @@ mod retail_tests {
                         y,
                         z: HEIGHT,
                     },
+                    facing: None,
                 }
             })
             .collect();
@@ -9112,6 +9408,7 @@ mod retail_tests {
                     y: position[1],
                     z: position[2],
                 },
+                facing: None,
             };
             let mut visited = vec![false; points.len()];
             for now in (0..WALK_MS).step_by(TICK_MS as usize) {
@@ -9218,6 +9515,7 @@ mod retail_tests {
             let player = Seen {
                 entity: PLAYER,
                 position: Position { x, y, z },
+                facing: None,
             };
             let mut mobs = retail_mobs(Vec::new(), &[(JAVELINEER_ID, asset(JAVELINEER))]);
             let entity = mobs
@@ -9419,7 +9717,7 @@ mod retail_tests {
                         y: at.y + (point.y - at.y) * share,
                         z: at.z,
                     };
-                    match crate::mob_ai::floor_move(walked, at, step, None) {
+                    match crate::mob_ai::floor_move(walked, at, step, None, None) {
                         Some((stepped, _)) => at = stepped,
                         None => break 'way,
                     }
@@ -9493,7 +9791,7 @@ mod retail_tests {
     /// every point instead of 184).
     ///
     /// A point counts as reached at the point or where the mob goes for it: the place of the map
-    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
+    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::stand_near`]).
     /// Observed 2026-12-07: with the kinds' wider bodies ([`nw_content::measured::MOB_BODY_RADII`]), a ghost's point
     /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
@@ -9595,7 +9893,7 @@ mod retail_tests {
                         y: point[1],
                         z: point[2],
                     };
-                    [point, crate::mob_ai::on_map_near(&sized, point)]
+                    [point, crate::mob_ai::stand_near(&sized, point)]
                 })
                 .collect();
                 entities.push((index, entity, points));
@@ -9606,6 +9904,7 @@ mod retail_tests {
                         y: spawn.position[1],
                         z: spawn.position[2],
                     },
+                    facing: None,
                 });
             }
             let mut visited: Vec<Vec<bool>> = entities
@@ -9820,6 +10119,7 @@ mod retail_tests {
                 y: watcher_y,
                 z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
             },
+            facing: None,
         };
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
@@ -9918,6 +10218,7 @@ mod retail_tests {
                 y: watcher_y,
                 z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
             },
+            facing: None,
         };
         let mut off_since = None;
         let mut moved: f32 = 0.0;
@@ -10013,6 +10314,7 @@ mod retail_tests {
                     y: watcher_y,
                     z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
                 },
+                facing: None,
             };
             // Each stand: its place, its first tick and its last.
             let mut stands: Vec<(Position, u64, u64)> = Vec::new();

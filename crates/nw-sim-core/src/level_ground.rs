@@ -28,7 +28,7 @@ use nw_world::water::WaterMap;
 
 use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
 use crate::movement::{
-    CapsuleContact, FLOOR_RAY_ABOVE_M, FLOOR_RAY_M, FloorPlane, Ground, Position,
+    CapsuleContact, ContactSolid, FLOOR_RAY_ABOVE_M, FLOOR_RAY_M, FloorPlane, Ground, Position,
 };
 
 /// How far a rest may lie over the feet that already rest there, m: the rounding of a rest
@@ -226,10 +226,7 @@ impl<T: Ground> Ground for LevelGround<T> {
                 [feet.x, feet.y, top_m],
                 [feet.x, feet.y, top_m - FLOOR_RAY_M],
             )
-            .map(|hit| FloorPlane {
-                height_m: hit.point[2],
-                normal: hit.normal,
-            });
+            .map(FloorPlane::of);
         let terrain = self
             .terrain
             .plane_under(feet)
@@ -306,8 +303,35 @@ impl<T: Ground> Ground for LevelGround<T> {
             reach_m,
             contacts,
         );
+        let own = contacts.len();
         self.terrain
             .capsule_contacts(line, radius_m, reach_m, contacts);
+        for solid in contacts[own..]
+            .iter_mut()
+            .filter_map(|contact| contact.solid.as_mut())
+        {
+            solid.grounds_under += 1;
+        }
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        if let Some(grounds_under) = solid.grounds_under.checked_sub(1) {
+            let solid = ContactSolid {
+                grounds_under,
+                ..solid
+            };
+            return self.terrain.solid_top(solid, over, behind, depth_m);
+        }
+        let [over, behind] = [over, behind].map(|at| [at.x, at.y, at.z]);
+        self.collision
+            .body_top(solid.body, over, behind, depth_m)
+            .map(FloorPlane::of)
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {
@@ -440,6 +464,47 @@ mod tests {
             ..LevelCollision::default()
         });
         LevelGround::new(FlatGround(TERRAIN_Z), Arc::new(collision))
+    }
+
+    /// A solid object over the level: a contact with the level's step names the step, not the
+    /// object's body of the same number.
+    #[test]
+    fn a_contact_with_the_ground_under_names_its_own_solid() {
+        use crate::character::PLAYER_RADIUS_M;
+        const STEP_M: f32 = 0.3;
+        const OBJECT_M: f32 = 0.2;
+        const OVER_M: f32 = 0.4;
+        const REACH_M: f32 = 0.05;
+        const EDGE_X: f32 = -5.0;
+        let level = step_on_terrain(STEP_M);
+        let object = step_on_terrain(OBJECT_M);
+        let ground = LevelGround::new(level, Arc::clone(&object.collision));
+        let place = |x: f32, over_m: f32| Position {
+            x,
+            y: 0.0,
+            z: TERRAIN_Z + over_m,
+        };
+        let beside = EDGE_X - PLAYER_RADIUS_M;
+        let mut contacts = Vec::new();
+        ground.capsule_contacts(
+            [place(beside, 0.1), place(beside, 1.0)],
+            PLAYER_RADIUS_M,
+            REACH_M,
+            &mut contacts,
+        );
+        let tops: std::collections::HashMap<u8, f32> = contacts
+            .iter()
+            .filter_map(|contact| {
+                let solid = contact.solid.expect("a level's solid");
+                let (over, behind) = (place(beside, OVER_M), place(EDGE_X + 0.1, OVER_M));
+                let top = ground.solid_top(solid, over, behind, OVER_M)?;
+                Some((solid.grounds_under, top.height_m - TERRAIN_Z))
+            })
+            .collect();
+        assert_eq!(tops.len(), 2, "{contacts:?}");
+        for (grounds_under, top_m) in [(0, OBJECT_M), (1, STEP_M)] {
+            assert!((tops[&grounds_under] - top_m).abs() < TOLERANCE, "{tops:?}");
+        }
     }
 
     /// The round bottom 0.2 m off the step's west edge rests on the edge when the step is

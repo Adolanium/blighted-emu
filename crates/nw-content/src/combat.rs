@@ -1190,7 +1190,8 @@ fn creature_hit_stun(ai_cell: Option<i64>, base_cell: Option<i64>) -> u32 {
 /// above turn level 0 into level 1 with a stun of 20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerLevelShift {
-    /// `LevelDisparity`: the attacker's level minus the target's.
+    /// `LevelDisparity`: the attacker's level minus the target's
+    /// ([`crate::progression::Progression::level_gap`]).
     pub disparity: i64,
     /// `RequiredPowerLevel`.
     pub required: u32,
@@ -2224,27 +2225,16 @@ impl CombatData {
         })
     }
 
-    /// How a hit of `row` shakes a target `disparity` levels below its attacker
-    /// ([`PowerLevelShift`]): the shifted level and stun of the row of that disparity (the
-    /// table's last row past its end, Inferred) when it shifts the row's level, else the row's.
-    pub fn incoming_hit(&self, row: &AttackRow, disparity: i64) -> IncomingHit {
-        let own = IncomingHit {
-            power_level: row.power_level,
-            hit_stun: row.hit_stun,
-        };
-        let Some(high) = self
-            .power_level_shifts
+    /// what the level gap `gap` ([`crate::progression::Progression::level_gap`]) makes of a hit
+    /// of `power_level` ([`PowerLevelShift`]); `None` when it leaves the hit as it is. a gap past
+    /// the table's last row takes that row (Observed, client `FUN_14443c720`)
+    pub fn incoming_hit(&self, power_level: u32, gap: Option<i64>) -> Option<IncomingHit> {
+        let shifts = &self.power_level_shifts;
+        let gap = gap?.min(shifts.iter().map(|shift| shift.disparity).max()?);
+        shifts
             .iter()
-            .map(|shift| shift.disparity)
-            .max()
-        else {
-            return own;
-        };
-        let disparity = disparity.min(high);
-        self.power_level_shifts
-            .iter()
-            .find(|shift| shift.disparity == disparity && shift.required == row.power_level)
-            .map_or(own, |shift| IncomingHit {
+            .find(|shift| shift.disparity == gap && shift.required == power_level)
+            .map(|shift| IncomingHit {
                 power_level: shift.adjusted,
                 hit_stun: shift.adjusted_hit_stun,
             })
@@ -2728,35 +2718,20 @@ mod tests {
         // `LevelDisparityData` (build 25810808): 10 to 20 levels above, level 0 becomes 1; the
         // test table holds the row of 10.
         let data = data();
-        let row = |power_level, hit_stun| AttackRow {
-            power_level,
-            hit_stun,
-            ..source().attacks[0].clone()
-        };
-        let shifted = IncomingHit {
+        let shifted = Some(IncomingHit {
             power_level: 1,
             hit_stun: 20,
-        };
-        assert_eq!(data.incoming_hit(&row(0, 10), 10), shifted);
-        assert_eq!(
-            data.incoming_hit(&row(0, 10), 25),
-            shifted,
-            "past the last row"
-        );
-        let own = IncomingHit {
-            power_level: 0,
-            hit_stun: 10,
-        };
-        assert_eq!(data.incoming_hit(&row(0, 10), 9), own, "no row of 9");
-        assert_eq!(data.incoming_hit(&row(0, 10), -30), own);
-        assert_eq!(
-            data.incoming_hit(&row(2, 18), 10),
-            IncomingHit {
-                power_level: 2,
-                hit_stun: 18,
-            },
-            "the row shifts level 0 only"
-        );
+        });
+        for (power_level, gap, expected, why) in [
+            (0, Some(10), shifted, "ten above"),
+            (0, Some(25), shifted, "past the last row"),
+            (0, Some(9), None, "no row of 9"),
+            (0, Some(-30), None, "far below"),
+            (0, None, None, "a player without a row"),
+            (2, Some(10), None, "the row shifts level 0 only"),
+        ] {
+            assert_eq!(data.incoming_hit(power_level, gap), expected, "{why}");
+        }
     }
 
     /// Build 25810808 player table: `2H_Spear_PrimaryAttack_End` has `HitStun_AI` 20 and

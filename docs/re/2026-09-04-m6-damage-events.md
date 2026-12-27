@@ -47,6 +47,8 @@ Total 1,203 bodies. The fixed head is 50 bytes, the prefix is 1 byte, and the it
 
 **Inferred.** The first float is the hit amount. The second float is a scale that stays 1 against a training dummy and drops below 1 in a real fight. The tag byte is a small kind code, not an entity id. This pass does not name the kind.
 
+**Later finding.** The fields are named now (`crates/nw-messages/src/combat.rs`, `crates/nw-messages/src/facet.rs`). The head is a facet header: a component and the entity it belongs to. That is why no head word matched a replication key. The tag byte is the damage type, the `IntID` of its `DamageTypeData` row. The first float is the amount. The second float is the share of the raw damage that the armor let through. The 2 raw bytes are flags, for example `0x0008` killed, `0x0020` can crit, `0x0040` crit, `0x0080` resisted, `0x0100` head shot.
+
 **Observed.** The same 60-byte layout was applied to every type 2071 body in the 695 ledgers, not only the three fight sessions. 100,831 bodies have length 60 and a prefix count below 8.
 
 **Observed.** Each 4-byte word at offsets 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, and 44 was read big-endian and little-endian. The `u16` at offset 48 and the tag byte at offset 51 were read as well. Each value was compared with crc32 of these id sets: ability `id` (702), ability `weaponTag` (32), creature `id` (8,673), creature `VitalsID` (8,673), creature `VitalsCategories` (14,111), item `id` (37,559), status-effect `id` (4,521). Both the raw spelling and the lower-case spelling are in each set.
@@ -97,7 +99,7 @@ Round 2 task 1, the head integers of types 2071, 3601, 4299, and 1938.
 
 **Observed.** The 16 bytes at offset 16 of type 2071 equal a type 10 `GdeRef` from the same ledger on 10,628 of 101,317 bodies (10.5%). They equal the first 16 bytes of an `AssetId` on 0 bodies. Type 1791 occurs 0 times, so there is no remove-id comparison.
 
-**Inferred.** None of these head words is the replication key, and none is cleanly the type 164 id. The target and the attacker are not recovered by equality with those two id spaces.
+**Inferred.** None of these head words is the replication key, and none is cleanly the type 164 id. The target and the attacker are not recovered by equality with those two id spaces. See the later finding in section 1.
 
 ## Round 3 files
 

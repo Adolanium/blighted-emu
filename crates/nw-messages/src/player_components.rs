@@ -325,7 +325,7 @@ const REWARD_TRACK_TYPE_INDEX: u64 = 4913;
 /// Type index of `MB::ItemSkinningComponentReplicatedState` (component 35).
 const ITEM_SKINNING_TYPE_INDEX: u64 = 3765;
 /// Type index of `MB::ReactionTrackingReplicatedState` (component 31).
-const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
+pub const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
 /// The own player component of the reaction tracking state (Observed: own only).
 const REACTION_TRACKING_COMPONENT: u64 = 31;
 /// Its children, and the ones a hit sets: all but child 1, `damagingGDEID` (Observed: the hit
@@ -1149,8 +1149,7 @@ impl HealthChange {
     pub fn vitals(&self) -> VitalsState {
         let vitals = match self.life {
             Some(life) => VitalsState::player_life(self.health, life),
-            None if self.first_damage => VitalsState::creature_first_damage(self.health),
-            None => VitalsState::creature_health(self.health),
+            None => VitalsState::player_health(self.health, self.first_damage),
         };
         match self.max {
             Some(max) => vitals.with_health_max(max),
@@ -1356,7 +1355,9 @@ pub struct HitReactionState {
     pub stun_to_breakout: f32,
     /// `reactionFlags`: how the hit was met.
     pub flags: u8,
-    /// `attackerLevel`.
+    /// `attackerLevel`: 0, except for a hit that the level gap changed. The client gives a hit
+    /// with a level here the power level and stun of the gap's row, whatever that row says
+    /// (Observed, client `FUN_146891750` and `FUN_14683ebe0`; retail: 0 in 16,762 of 16,762).
     pub attacker_level: u8,
 }
 
@@ -1664,8 +1665,8 @@ fn has_own_reader(class: u64) -> bool {
 
 /// Puts `member` into the own group `members`: in place of the member of its component (an
 /// empty state of the card), else before the last member (the position, which ends an own
-/// group, as [`change_members`] go). A second game mode participant state of the tick merges
-/// into the first
+/// group until it is sent, as [`change_members`] go). A second game mode participant state of
+/// the tick merges into the first
 /// ([`crate::game_mode_participant::GameModeParticipantState::merge`]): a bundle holds one member per
 /// component, and the client must get what both set (live 2026-11-23 03:52:08Z: an Outpost
 /// Rush invite in the tick of its pop took the pop's match id away, and no player could accept).
@@ -2315,6 +2316,26 @@ mod tests {
         let mut writer = Writer::new();
         state.write(&mut writer).expect("write");
         assert_eq!(writer.finish(), RETAIL_BODY);
+    }
+
+    // the max of a player at death's door goes without a life block: the dead block of a creature
+    // at 0 health showed it dead and alive again (retail sends no block there, `NH-MSQ-5.1`)
+    #[test]
+    fn a_new_max_at_no_health_carries_no_life_block() {
+        const MAX: u32 = 15_550;
+        let change = HealthChange {
+            health: 0,
+            first_damage: false,
+            life: None,
+            max: Some(MAX),
+            incapacitated: None,
+        };
+        let sent = change.vitals().slot_0.expect("the public slot");
+        assert_eq!(sent.vitals_data, None);
+        assert_eq!(sent.health_change_flags, None);
+        assert_eq!(sent.health_max, Some(MAX as f32));
+        let creature = VitalsState::creature_health(0).slot_0.expect("slot");
+        assert!(creature.vitals_data.is_some(), "a creature");
     }
 
     #[test]

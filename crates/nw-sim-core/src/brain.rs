@@ -98,6 +98,8 @@ pub struct Seen {
     pub entity: u64,
     /// Where it is.
     pub position: Position,
+    /// Where its body faces (yaw, radians), when known.
+    pub facing: Option<f32>,
 }
 
 /// What the caller does after a step.
@@ -433,7 +435,11 @@ mod tests {
     }
 
     fn seen(entity: u64, position: Position) -> Seen {
-        Seen { entity, position }
+        Seen {
+            entity,
+            position,
+            facing: None,
+        }
     }
 
     /// A mob and where it stands.

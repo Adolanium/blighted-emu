@@ -149,7 +149,6 @@ The cursor starts at bit 9. A clear mask bit consumes 0 bytes. The prefix bits b
 - `docs/re/2026-09-04-bootstrap-message-bodies.md`
 - `docs/re/2026-09-02-carrier-captures.md`
 - `<re-scratch>/scratch-replication/binary.md`
-- `<re-scratch>/scratch-replication/movement.md`
 - `<re-scratch>/scratch-post-reg/q1_parse.py`
 - Decompile files under `<re-scratch>/scratch-replication/out2`, `out5`, and `out-widths`
 - `NewWorld.exe` at `<game-dir>/Bin64/NewWorld.exe`

@@ -475,13 +475,18 @@ const DARKNESS_EVENT_PREFIX: &str = "enc_darkness_";
 /// The difficulty of a darkness event (Observed: both Myrkgard portals stood with the core
 /// `darkness_core_major_portal_dt6`, `Playthrough_Part_18` near 9767, 9614 and 9869, 9416).
 const DARKNESS_EVENT_DIFFICULTY: u32 = 6;
+/// The spawn group of Overseer Zane's fight (lower case), the one world event group with this name
+/// ending: its spawner spawns `enc_worldevent_overseerzane` (Observed: retail shows Zane at
+/// 8608.92, 5314.84).
+const OVERSEER_ZANE_GROUP: &str = "enc_worldevent_overseerzane_base_";
 /// The file names of the open world's spawn group slices start with one of these (lower case).
-const SPAWN_GROUP_PREFIXES: [&str; 5] = [
+const SPAWN_GROUP_PREFIXES: [&str; 6] = [
     "worldevent_",
     "dynamicevent_spawngroup_",
     "worldboss_",
     BREACH_GROUP_PREFIX,
     DARKNESS_EVENT_PREFIX,
+    OVERSEER_ZANE_GROUP,
 ];
 
 /// The wanted script path that capital slice name `slice_name` places, if any. A story
@@ -534,11 +539,11 @@ pub(crate) fn file_name(path: &str) -> &str {
 /// The file names of the open world's named world event spawn groups start and end so (lower
 /// case): `Enc_WorldEvent_LakesideFarm_LostAttack_SpawnGroup`, the Preiddeu Farms defence event
 /// "Sneed's Revenge" (Observed, build 25810808: of the open world's capitals, eight kinds start
-/// with `Enc_WorldEvent_`, and this is the one spawn group among them). Without it the event never
-/// ran, and its spawn group's encounter spawns stood as plain mobs: Farmer Sneed came back at his
-/// spawn 62 s after each kill (game VM 2026-11-29 21:42:20 and 21:43:22), where no retail capture
-/// shows a mob at that spawn. Its capital names it without the slices folder, where the slice
-/// is (`slices/worldevents/monarchsbluffs/lakesidefarm/`).
+/// with `Enc_WorldEvent_`; this and [`OVERSEER_ZANE_GROUP`] are the spawn groups among them).
+/// Without it the event never ran, and its spawn group's encounter spawns stood as plain mobs:
+/// Farmer Sneed came back at his spawn 62 s after each kill (game VM 2026-11-29 21:42:20 and
+/// 21:43:22), where no retail capture shows a mob at that spawn. Its capital names it without the
+/// slices folder, where the slice is (`slices/worldevents/monarchsbluffs/lakesidefarm/`).
 const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
 const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
 
@@ -558,9 +563,7 @@ pub(crate) fn is_spawn_group(path: &str) -> bool {
     let file = file_name(path);
     let named_event = file.starts_with(NAMED_EVENT_GROUP_PREFIX)
         && file.ends_with(NAMED_EVENT_GROUP_SUFFIX)
-        && path
-            .strip_prefix(SLICES_DIR)
-            .is_some_and(|rest| rest.starts_with(PATH_SEPARATOR));
+        && is_in_slices(path);
     let without_folder = WAITING_EVENT_FOLDERS
         .iter()
         .any(|folder| path.starts_with(folder));
@@ -578,6 +581,28 @@ const ARENA_PREFIX: &str = "enc_arena_";
 /// Whether the slice at `path` is a key arena.
 fn is_arena(path: &str) -> bool {
     file_name(path).starts_with(ARENA_PREFIX)
+}
+
+/// The file name starts of the open world encounters that a capital places by themselves, with no
+/// spawn group round them, and that retail runs. Observed for the fungi round a lost memory: the
+/// world file places one at (2471.29, 4581.92), and 5 of 1,476 retail recordings hold its six
+/// fungi there, each within 0.05 m of its spawn location in the slice.
+const LONE_ENCOUNTER_PREFIXES: [&str; 1] = ["enc_worldevent_sporepuff"];
+
+/// Whether `path` is in the slices folder. A capital may name a slice without that folder, where no
+/// file is.
+fn is_in_slices(path: &str) -> bool {
+    path.strip_prefix(SLICES_DIR)
+        .is_some_and(|rest| rest.starts_with(PATH_SEPARATOR))
+}
+
+/// Whether the slice at `path` is an encounter that a capital places by itself.
+fn is_lone_encounter(path: &str) -> bool {
+    let file = file_name(path);
+    is_in_slices(path)
+        && LONE_ENCOUNTER_PREFIXES
+            .iter()
+            .any(|prefix| file.starts_with(prefix))
 }
 
 /// The pak path of a game mode's `SlicePath` (`Dungeon/LevelScripts/AmrineDungeon`).
@@ -659,8 +684,8 @@ pub(crate) fn script_capitals(
     Ok(found)
 }
 
-/// An open world encounter slice that no spawn group, alias asset or capital of the client data
-/// places, at the place of its retail root.
+/// An open world encounter slice that no spawn group and no capital places by itself, at the place
+/// of its retail root.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RetailPlacement {
     /// The name the encounter takes (its slice's root entity).
@@ -675,10 +700,9 @@ struct RetailPlacement {
 
 /// The retail-placed encounters (Observed): the stronghold siren's root group came at 4558.190 s
 /// of `Playthrough_Part_18` with a dynamic `GdeRef` at x 11490.633, y 2738.5813 and the raw height
-/// 4606 (47.594 m), with no rotation (yaw 0). No dynamic slice spawner names the slice by its path
-/// or its GUID `501044708f825265...`, no alias asset lists it and no capital of any level names it
-/// (door study 2026-11-12, every pak of build 25810808); the server places it from data the
-/// client does not have.
+/// 4606 (47.594 m), with no rotation (yaw 0). A capital places a siren spawner at that very place;
+/// it spawns `enc_worldevent_siege_siren_container`, and that spawns this encounter. The spawner's
+/// file name starts with `rw_worldevent_`, which is no spawn group ([`is_spawn_group`]).
 const RETAIL_PLACED_ENCOUNTERS: [RetailPlacement; 1] = [RetailPlacement {
     name: "Enc_WorldEvent_Stronghold_Siren",
     slice: "slices/worldevents/elite_stronghold_siege/siren/enc_worldevent_stronghold_siren.dynamicslice",
@@ -731,6 +755,30 @@ fn lone_encounter(
         (&entity, slice, script, placed),
         points,
     )
+}
+
+/// The encounter that `capital` places by itself; `None` when its slice is not in the paks or holds
+/// no encounter manager.
+fn capital_encounter(
+    source: &mut impl SliceSource,
+    capital: &ScriptCapital,
+    mobs: MobSources<'_>,
+    points: &[EncounterPoint],
+    report: &mut DungeonScriptsReport,
+) -> Result<Option<Encounter>, DungeonScriptsBuildError> {
+    let Some(script) = read_script(source, &capital.script, &mut report.missing_slices)? else {
+        return Ok(None);
+    };
+    let Some((root, _)) = script.manager() else {
+        return Ok(None);
+    };
+    let spawned = (
+        root.name.as_str(),
+        capital.script.as_str(),
+        &*script,
+        capital.place,
+    );
+    lone_encounter(source, spawned, mobs, points, report).map(Some)
 }
 
 /// The key arena of `capital`; `None` when its slice is not in the paks or holds no whole arena.
@@ -1213,6 +1261,13 @@ pub fn build_dungeon_scripts(
     for capital in script_capitals(index, OPEN_WORLD_LEVEL, is_arena)? {
         if let Some(arena) = arena_encounter(&mut slices, &capital, mobs, &points, &mut report)? {
             open_world.encounters.push(arena);
+        }
+    }
+    for capital in script_capitals(index, OPEN_WORLD_LEVEL, is_lone_encounter)? {
+        if let Some(encounter) =
+            capital_encounter(&mut slices, &capital, mobs, &points, &mut report)?
+        {
+            open_world.encounters.push(encounter);
         }
     }
     fill_grouped_encounters(&mut open_world.encounters, levels, &mut report);
@@ -5059,6 +5114,49 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_encounter_stands_at_its_capital() {
+        assert_eq!(
+            placed_script(
+                "WorldEvents/Dunwood/MemoryFragments/Enc_WorldEvent_Sporepuff",
+                is_lone_encounter
+            )
+            .as_deref(),
+            Some(
+                "slices/worldevents/dunwood/memoryfragments/enc_worldevent_sporepuff.dynamicslice"
+            ),
+            "its capital names it without the slices folder"
+        );
+        assert!(!is_lone_encounter(ENCOUNTER) && !is_lone_encounter(CHEST));
+        let capital = |script: &str| ScriptCapital {
+            script: script.to_owned(),
+            guid: String::new(),
+            asset: String::new(),
+            place: Transform::placed(PLACE, [0.0, 0.0, 0.0, 1.0], UNIT_SCALE),
+        };
+        let mut source = level();
+        let levels = HashMap::from([(VITALS.to_lowercase(), LEVEL)]);
+        let mobs = MobSources {
+            levels: &levels,
+            families: &HashMap::new(),
+            creatures: &CreatureRows::new(),
+            variants: &NO_VARIANTS,
+            categories: &CATEGORIES,
+        };
+        let mut report = DungeonScriptsReport::default();
+        let mut placed = |script: &str| {
+            capital_encounter(&mut source, &capital(script), mobs, &[], &mut report).expect("build")
+        };
+        let encounter = placed(ENCOUNTER).expect("encounter");
+        assert_eq!(encounter.slice, ENCOUNTER);
+        assert_eq!(encounter.arena, None);
+        for (cell, capital) in encounter.position.iter().zip(PLACE) {
+            assert!((cell - capital).abs() < 1e-3, "{:?}", encounter.position);
+        }
+        assert!(placed("slices/worldevents/none.dynamicslice").is_none());
+        assert!(placed(CHEST).is_none(), "a slice with no encounter manager");
+    }
+
+    #[test]
     fn a_game_mode_slice_path_is_a_pak_path() {
         assert_eq!(
             script_slice_path("Dungeon/LevelScripts/AmrineDungeon"),
@@ -5438,6 +5536,15 @@ mod tests {
                 "slices/worldevents/monarchsbluffs/lakesidefarm/enc_worldevent_lakesidefarm_lostattack_spawngroup.dynamicslice"
             ),
             "a named world event's spawn group, in the slices folder"
+        );
+        assert_eq!(
+            placed_script(
+                r"CoatGen\\7b53567b\Enc_WorldEvent_OverseerZane_Base_1152654015.dynamicslice",
+                is_spawn_group
+            )
+            .as_deref(),
+            Some("coatgen/7b53567b/enc_worldevent_overseerzane_base_1152654015.dynamicslice"),
+            "the group of a story boss"
         );
         assert!(
             !is_spawn_group("coatgen/1/enc_worldevent_sporepuff.dynamicslice"),

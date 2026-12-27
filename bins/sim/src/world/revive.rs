@@ -269,6 +269,7 @@ mod tests {
     const DOOR_MS: u64 = 120_000;
     const DELAY_MS: u64 = 1_000;
     const NOW: u64 = 10_000;
+    const TICK_MS: usize = 50;
 
     fn door_world() -> SimWorld {
         let mut world = world();
@@ -380,6 +381,106 @@ mod tests {
         let revived = vitals_of(&mut world, DEAD);
         assert!(!revived.downed());
         assert_eq!(revived.health.current(), REVIVED_HEALTH);
+    }
+
+    /// The own vitals the client of `DEAD` gets from `from_ms` to `to_ms`.
+    fn own_vitals(world: &mut SimWorld, from_ms: u64, to_ms: u64) -> Vec<nw_messages::VitalsSlot0> {
+        (from_ms..to_ms)
+            .step_by(TICK_MS)
+            .flat_map(|now_ms| {
+                let outgoing = crate::world::tests::tick(world, now_ms);
+                crate::world::tests::own_members(&outgoing.messages, &connection(DEAD))
+            })
+            .filter_map(|member| match member.state {
+                nw_messages::MemberState::Vitals(vitals) => vitals.slot_0,
+                _ => None,
+            })
+            .collect()
+    }
+
+    // a live run: the max fell from 16,794 to 15,550 at death's door, the client got a dead block
+    // there and came back at 15,550
+    #[test]
+    fn the_max_health_of_the_abilities_stays_through_the_door_a_revive_and_a_death() {
+        use crate::combat::test_support::{test_data_of, test_source};
+        const PASSIVE: &str = "Passive_Test_MaxHealth";
+        const SHARE: f64 = 0.08;
+        const BASE_HEALTH: u32 = 15_550;
+        const FULL_HEALTH: u32 = 16_794;
+        /// Many passes of the standing abilities.
+        const WAIT_MS: u64 = 1_000;
+        const RESPAWN_MS: u64 = 60_000;
+        let downed_world = || {
+            let mut world = world();
+            let mut source = test_source();
+            for (_, health) in &mut source.player_health {
+                *health = BASE_HEALTH;
+            }
+            world.combat.data = std::sync::Arc::new(test_data_of(source));
+            let rows: [nw_content::generated::AbilityData; 1] = [serde_json::from_value(
+                serde_json::json!({ "ability_id": PASSIVE, "max_health": SHARE }),
+            )
+            .expect("row")];
+            let content = std::sync::Arc::make_mut(&mut world.content);
+            content.deaths_door =
+                nw_content::deaths_door::DeathsDoorRules::new((DOOR_MS, DELAY_MS), &[], Some(10));
+            content.attribute_bonuses = nw_content::attribute_bonuses::AttributeBonuses::build(
+                [(0, 0, PASSIVE.to_owned())],
+                [],
+            );
+            content.passive_abilities =
+                nw_content::passive_abilities::PassiveAbilities::build(&rows, []);
+            join(&mut world, REVIVER, 0.0);
+            join(&mut world, DEAD, 2.0);
+            let hit_ms = NOW + 2 * WAIT_MS;
+            own_vitals(&mut world, NOW, hit_ms);
+            assert_eq!(vitals_of(&mut world, DEAD).health.max(), FULL_HEALTH);
+            world.apply_hit(DEAD, REVIVER, LETHAL, 0, hit_ms);
+            assert!(vitals_of(&mut world, DEAD).downed());
+            (world, hit_ms)
+        };
+        let same_max = |world: &mut SimWorld, sent: &[nw_messages::VitalsSlot0], when: &str| {
+            assert_eq!(
+                vitals_of(world, DEAD).health.max(),
+                FULL_HEALTH,
+                "{when}: not {BASE_HEALTH}"
+            );
+            assert!(sent.iter().all(|slot| slot.health_max.is_none()), "{when}");
+        };
+        let lives = |sent: &[nw_messages::VitalsSlot0]| -> Vec<bool> {
+            sent.iter()
+                .filter_map(|slot| Some(slot.vitals_data?.is_dead()))
+                .collect()
+        };
+
+        let (mut world, hit_ms) = downed_world();
+        let revive_ms = hit_ms + WAIT_MS;
+        let sent = own_vitals(&mut world, hit_ms, revive_ms);
+        same_max(&mut world, &sent, "at the door");
+        assert_eq!(lives(&sent), [false], "the door's block, no dead one");
+        let reviver = world.player_by_number(REVIVER).expect("reviver");
+        assert_eq!(world.revive(reviver, &revive_of(DEAD)), Ok(DEAD));
+        let sent = own_vitals(&mut world, revive_ms, revive_ms + WAIT_MS);
+        same_max(&mut world, &sent, "revived");
+        assert_eq!(lives(&sent), [false], "alive");
+
+        let (mut world, hit_ms) = downed_world();
+        let dead_ms = hit_ms + WAIT_MS + DELAY_MS;
+        own_vitals(&mut world, hit_ms, dead_ms);
+        world.apply_hit(DEAD, REVIVER, 1, 0, dead_ms);
+        let sent = own_vitals(&mut world, dead_ms, dead_ms + WAIT_MS);
+        same_max(&mut world, &sent, "dead");
+        assert_eq!(lives(&sent), [true], "the dead block");
+        let respawn_ms = dead_ms + RESPAWN_MS;
+        assert!(
+            world
+                .request_respawn(&connection(DEAD), None, respawn_ms)
+                .is_ok()
+        );
+        assert_eq!(health(&mut world, DEAD), FULL_HEALTH);
+        let sent = own_vitals(&mut world, respawn_ms, respawn_ms + WAIT_MS);
+        same_max(&mut world, &sent, "back in life");
+        assert_eq!(health(&mut world, DEAD), FULL_HEALTH);
     }
 
     /// The interact states (`Enabled`) the client of `who` got of player `number` at `now_ms`.

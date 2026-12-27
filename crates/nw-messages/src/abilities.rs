@@ -13,8 +13,9 @@
 //!
 //! Children 1 and 2 are parallel lists: the hits counted for an ability (`u8`) and its id
 //! (`u32`), which `FUN_14683a660` copies into the client's own hit counts. Children 3 and 4 are
-//! such lists too, of a count (`u8`) and an ability id (`u32`). Retail sends each whole (1,223
-//! ledgers, ability-use-wire note).
+//! such lists too, of the abilities under way: a count (`u8`) and an ability id (`u32`). Retail
+//! sends a list that changed whole: the counts alone when no id changed (21,492 of 22,068 changes
+//! in retail ledgers), else the two of a pair (all 167,531).
 
 use crate::facet::FacetHeader;
 use crate::list_delta::{ReplicatedList, full_child, write_child};
@@ -122,6 +123,28 @@ impl PersistentAbilities {
     }
 }
 
+/// The versions a pair of children goes with: a list of counts and the list of their ability ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairVersions {
+    /// That of the counts.
+    pub counts: u64,
+    /// That of the ids; `None` when they do not go.
+    pub ids: Option<u64>,
+}
+
+impl PairVersions {
+    fn children(
+        self,
+        pairs: &[(u32, u8)],
+    ) -> (Option<ReplicatedList<u8>>, Option<ReplicatedList<u32>>) {
+        (
+            full_child(self.counts, pairs, |(_, count)| *count),
+            self.ids
+                .and_then(|version| full_child(version, pairs, |(ability, _)| *ability)),
+        )
+    }
+}
+
 /// The ability state; a child that is `None` is not sent, and a state without children sends no
 /// slot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -134,17 +157,29 @@ pub struct AbilityState {
     pub hit_abilities: Option<ReplicatedList<u32>>,
     /// Child 3: the count of each ability of [`Self::action_abilities`].
     pub action_counts: Option<ReplicatedList<u8>>,
-    /// Child 4: the abilities of the player's actions.
+    /// Child 4: the abilities under way.
     pub action_abilities: Option<ReplicatedList<u32>>,
 }
 
 impl AbilityState {
-    /// The whole hit counts `hits` (ability id, count) at `version`.
+    /// The whole hit counts `hits` (ability id, count) at `versions`.
     #[must_use]
-    pub fn with_hits(self, version: u64, hits: &[(u32, u8)]) -> Self {
+    pub fn with_hits(self, versions: PairVersions, hits: &[(u32, u8)]) -> Self {
+        let (hit_counts, hit_abilities) = versions.children(hits);
         Self {
-            hit_counts: full_child(version, hits, |(_, count)| *count),
-            hit_abilities: full_child(version, hits, |(ability, _)| *ability),
+            hit_counts,
+            hit_abilities,
+            ..self
+        }
+    }
+
+    /// The whole list of the abilities under way `actions` (ability id, count) at `versions`.
+    #[must_use]
+    pub fn with_actions(self, versions: PairVersions, actions: &[(u32, u8)]) -> Self {
+        let (action_counts, action_abilities) = versions.children(actions);
+        Self {
+            action_counts,
+            action_abilities,
             ..self
         }
     }
@@ -366,7 +401,13 @@ mod tests {
             .expect("a version");
         assert_eq!(
             state,
-            AbilityState::default().with_hits(version, &[(ABILITY, 1)])
+            AbilityState::default().with_hits(
+                PairVersions {
+                    counts: version,
+                    ids: Some(version)
+                },
+                &[(ABILITY, 1)]
+            )
         );
         let mut writer = Writer::new();
         state.write(&mut writer).expect("write");

@@ -9,7 +9,8 @@
 //!
 //! A convex shape and a closed mesh (each edge of its triangles shared by exactly two of them,
 //! once each way) are solid: [`CollisionIndex::contains`] holds the points inside them. An open
-//! mesh (a deck slab of one face) is only its surface.
+//! mesh (a deck slab of one face) is only its surface. A closed mesh that the assets hold inside
+//! out is turned as the index takes it ([`face_shells_outward`]).
 //!
 //! A body that stands in one state of its level entity only ([`crate::collision::StatedBody`])
 //! is in the index all the time; every query leaves it out while the entity is in the other
@@ -244,6 +245,16 @@ pub struct RayHit {
     pub entity: Option<u64>,
 }
 
+/// The solid of the level that a contact is with, so that a question can go to that solid alone
+/// ([`CollisionIndex::body_top`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContactSolid {
+    /// How many grounds under the one asked it stands: 0 for that ground's own solid.
+    pub grounds_under: u8,
+    /// Its place among the bodies of its ground's index.
+    pub body: u32,
+}
+
 /// A solid near a capsule ([`CollisionIndex::capsule_contacts`]): the nearest point of one of
 /// its faces to the capsule's middle line.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -260,9 +271,16 @@ pub struct CapsuleContact {
     /// shape's is [`Self::normal`]): a face that faces up at least the steepest walkable slope
     /// is a floor, not a side.
     pub face: Vec3,
-    /// Whether the solid is a character's body (a player's or a mob's) rather than the
-    /// level's; the level's contacts are not.
-    pub of_character: bool,
+    /// The level's solid; `None` for a character's body (a player's or a mob's).
+    pub solid: Option<ContactSolid>,
+}
+
+impl CapsuleContact {
+    /// Whether the solid is a character's body rather than the level's.
+    #[must_use]
+    pub const fn of_character(&self) -> bool {
+        self.solid.is_none()
+    }
 }
 
 /// What a line meets in one shape: the parameter and the outward normal in the shape's space.
@@ -790,7 +808,12 @@ impl CollisionIndex {
     /// out of range or whose place cannot be inverted is left out.
     /// A body that stands in one state of its entity only ([`LevelCollision::stated`]) stands
     /// while the entity is in that state ([`Self::entity_states`]).
-    pub fn new(collision: LevelCollision) -> Self {
+    pub fn new(mut collision: LevelCollision) -> Self {
+        let closed = collision
+            .geometries
+            .iter_mut()
+            .map(face_shells_outward)
+            .collect();
         let local_bounds: Vec<Bounds> = collision.geometries.iter().map(geometry_bounds).collect();
         let states = EntityStates::of(&collision, &local_bounds);
         let entities: Vec<Option<u64>> = (0u32..)
@@ -816,7 +839,7 @@ impl CollisionIndex {
             local_bounds,
             trees: geometries.iter().map(mesh_tree).collect(),
             faces: geometries.iter().map(flat_faces).collect(),
-            closed: geometries.iter().map(is_closed_mesh).collect(),
+            closed,
             geometries,
         };
         Self::over(
@@ -1465,7 +1488,7 @@ impl CollisionIndex {
         let one_cell = first_column == last_column && first_row == last_row;
         for row in first_row..=last_row {
             for column in first_column..=last_column {
-                for (_, placed) in
+                for (body, placed) in
                     self.standing_in(column, row, area, |bounds| bounds.meets(&around))
                 {
                     if !one_cell {
@@ -1475,18 +1498,18 @@ impl CollisionIndex {
                             continue;
                         }
                     }
-                    self.body_contacts(placed, [from, to], radius, &around, contacts);
+                    self.body_contacts((body, placed), [from, to], radius, &around, contacts);
                 }
             }
         }
         contacts.retain(|contact| contact.gap_m <= reach);
     }
 
-    /// The contacts of [`Self::capsule_contacts`] with the solid of `placed`, whose faces are
-    /// looked for in the box `around`.
+    /// The contacts of [`Self::capsule_contacts`] with the solid of `placed`, the body `body`,
+    /// whose faces are looked for in the box `around`.
     fn body_contacts(
         &self,
-        placed: &PlacedBody,
+        (body, placed): (u32, &PlacedBody),
         line: [Vec3; 2],
         radius: f32,
         around: &Bounds,
@@ -1499,7 +1522,7 @@ impl CollisionIndex {
         };
         let faces = |points: &[Vec3], triangle: [u32; 3]| {
             let corners = triangle.map(|corner| transform_point(place, points[corner as usize]));
-            triangle_contact(corners, line, radius)
+            triangle_contact(corners, line, radius, body)
         };
         match geometry {
             Geometry::Mesh { points, triangles } => {
@@ -1523,6 +1546,7 @@ impl CollisionIndex {
                     own * place_scale(place),
                     line,
                     radius,
+                    body,
                 ));
             }
             Geometry::Capsule {
@@ -1531,7 +1555,13 @@ impl CollisionIndex {
                 radius: own,
             } => {
                 let ends = [transform_point(place, *from), transform_point(place, *to)];
-                contacts.extend(round_contact(ends, own * place_scale(place), line, radius));
+                contacts.extend(round_contact(
+                    ends,
+                    own * place_scale(place),
+                    line,
+                    radius,
+                    body,
+                ));
             }
             Geometry::Box { .. } | Geometry::Cylinder { .. } | Geometry::Convex { .. } => {
                 let Some(Some((points, triangles))) = self.shapes.faces.get(index) else {
@@ -1544,6 +1574,37 @@ impl CollisionIndex {
                 );
             }
         }
+    }
+
+    /// The top of the body `body` alone ([`ContactSolid::body`]) under `behind`, at most `depth`
+    /// under it: `None` where the body has none there, or stands itself on the line from `over` to
+    /// `behind`. No other body counts.
+    pub fn body_top(&self, body: u32, over: Vec3, behind: Vec3, depth: f32) -> Option<RayHit> {
+        let placed = self.standing(body)?;
+        let under = sub(behind, [0.0, 0.0, depth]);
+        if self.body_hit(placed, over, behind, Faces::Both).is_some() {
+            return None;
+        }
+        self.body_hit(placed, behind, under, Faces::Entering)
+    }
+
+    /// The first surface of `faces` of the body `placed` on the line from `from` to `to`.
+    fn body_hit(&self, placed: &PlacedBody, from: Vec3, to: Vec3, faces: Faces) -> Option<RayHit> {
+        let line = sub(to, from);
+        let line_m = length(line);
+        if line_m <= f32::EPSILON {
+            return None;
+        }
+        let unit = scale(line, line_m.recip());
+        self.hits_in_body(placed, from, unit, line_m, faces, None)
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(t, normal)| RayHit {
+                point: add(from, scale(unit, t)),
+                normal,
+                share: t / line_m,
+                entity: placed.entity,
+            })
     }
 
     /// The first surface of `faces` on the line from `from` to `to`.
@@ -1921,13 +1982,15 @@ fn place_scale(place: &Affine) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// The contact of a round solid (the points within `own` of the segment `ends`) with the
-/// capsule of radius `radius` around `line`; `None` where the two middle lines meet.
+/// The contact of the round solid of the body `body` (the points within `own` of the segment
+/// `ends`) with the capsule of radius `radius` around `line`; `None` where the two middle lines
+/// meet.
 fn round_contact(
     ends: [Vec3; 2],
     own: f32,
     line: [Vec3; 2],
     radius: f32,
+    body: u32,
 ) -> Option<CapsuleContact> {
     let (on_line, on_solid) = segments_nearest(line, ends);
     let apart = sub(on_line, on_solid);
@@ -1941,15 +2004,23 @@ fn round_contact(
         normal,
         gap_m: distance - own - radius,
         face: normal,
-        of_character: false,
+        solid: Some(ContactSolid {
+            grounds_under: 0,
+            body,
+        }),
     })
 }
 
-/// The contact of the triangle `corners` (world, outward by its winding) with the capsule of
-/// radius `radius` around `line`; `None` for a triangle with no area. Where the middle line
-/// passes through the triangle, the push is the face's normal toward the side that holds more
-/// of the line.
-fn triangle_contact(corners: [Vec3; 3], line: [Vec3; 2], radius: f32) -> Option<CapsuleContact> {
+/// The contact of the triangle `corners` (world, outward by its winding) of the body `body` with
+/// the capsule of radius `radius` around `line`; `None` for a triangle with no area. Where the
+/// middle line passes through the triangle, the push is the face's normal toward the side that
+/// holds more of the line.
+fn triangle_contact(
+    corners: [Vec3; 3],
+    line: [Vec3; 2],
+    radius: f32,
+    body: u32,
+) -> Option<CapsuleContact> {
     let plane = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
     let area = length(plane);
     if area <= f32::EPSILON {
@@ -1981,7 +2052,10 @@ fn triangle_contact(corners: [Vec3; 3], line: [Vec3; 2], radius: f32) -> Option<
         normal,
         gap_m: distance - radius,
         face,
-        of_character: false,
+        solid: Some(ContactSolid {
+            grounds_under: 0,
+            body,
+        }),
     })
 }
 
@@ -2529,16 +2603,101 @@ fn shape_contains(geometry: &Geometry, local: Vec3) -> bool {
     }
 }
 
-/// Whether `geometry` is a closed mesh: with its corners welded by place, each edge of its
-/// triangles is used by exactly two of them, once in each direction. Triangles with two equal
-/// corners are left out.
-fn is_closed_mesh(geometry: &Geometry) -> bool {
+/// Turns the shells of a closed mesh that face in, and gives whether `geometry` is closed.
+///
+/// Retail players and mobs stand on the tops of such rocks. The client meets a triangle from
+/// both sides, so it never needed them right. A shell all inside another one is the wall of a
+/// hollow and keeps facing in. A shell that faces out stays, also one inside another: the houses
+/// are full of beams in walls.
+fn face_shells_outward(geometry: &mut Geometry) -> bool {
     let Geometry::Mesh { points, triangles } = geometry else {
         return false;
     };
-    if triangles.is_empty() {
+    let Some(corner_of) = closed_mesh_corners(points, triangles) else {
         return false;
+    };
+    for triangle in inside_out(points, triangles, &shells_of(&corner_of, triangles)) {
+        triangles[triangle].swap(1, 2);
     }
+    true
+}
+
+/// The triangles of the `shells` that face in and are not the wall of a hollow.
+fn inside_out(points: &[Vec3], triangles: &[[u16; 3]], shells: &[Vec<usize>]) -> Vec<usize> {
+    let in_another = |own: usize, shell: &[usize]| {
+        shells
+            .iter()
+            .enumerate()
+            .any(|(other, around)| other != own && lies_inside(points, triangles, shell, around))
+    };
+    shells
+        .iter()
+        .enumerate()
+        .filter(|&(own, shell)| faces_in(points, triangles, shell) && !in_another(own, shell))
+        .flat_map(|(_, shell)| shell.iter().copied())
+        .collect()
+}
+
+/// The triangles of each shell of a mesh: those that hang together by their welded corners.
+fn shells_of(corner_of: &[u32], triangles: &[[u16; 3]]) -> Vec<Vec<usize>> {
+    fn root(joined: &mut [usize], mut corner: usize) -> usize {
+        while joined[corner] != corner {
+            joined[corner] = joined[joined[corner]];
+            corner = joined[corner];
+        }
+        corner
+    }
+    let welded = |corner: u16| corner_of[usize::from(corner)] as usize;
+    let mut joined: Vec<usize> = (0..corner_of.len()).collect();
+    for &[a, b, c] in triangles {
+        for other in [b, c] {
+            let from = root(&mut joined, welded(other));
+            joined[from] = root(&mut joined, welded(a));
+        }
+    }
+    let mut shells: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, triangle) in triangles.iter().enumerate() {
+        let shell = root(&mut joined, welded(triangle[0]));
+        shells.entry(shell).or_default().push(index);
+    }
+    shells.into_values().collect()
+}
+
+/// Whether the signed volume of the closed `shell` is negative.
+fn faces_in(points: &[Vec3], triangles: &[[u16; 3]], shell: &[usize]) -> bool {
+    let origin = points[usize::from(triangles[shell[0]][0])];
+    let volume: f64 = shell
+        .iter()
+        .map(|&triangle| {
+            let [a, b, c] =
+                triangles[triangle].map(|corner| sub(points[usize::from(corner)], origin));
+            f64::from(dot(a, cross(b, c)))
+        })
+        .sum();
+    volume < 0.0
+}
+
+/// Whether every corner of `shell` is inside the closed shell `around`.
+fn lies_inside(points: &[Vec3], triangles: &[[u16; 3]], shell: &[usize], around: &[usize]) -> bool {
+    let corners_of =
+        |triangle: usize| triangles[triangle].map(|corner| points[usize::from(corner)]);
+    shell
+        .iter()
+        .flat_map(|&triangle| corners_of(triangle))
+        .all(|corner| {
+            let crossings = around
+                .iter()
+                .filter_map(|&face| triangle_hit(corners_of(face), corner, PARITY_DIRECTION))
+                .filter(|hit| hit.t > 0.0)
+                .count();
+            crossings % 2 == 1
+        })
+}
+
+/// The welded number of each point of a closed mesh; `None` for an open one. A mesh is closed
+/// when, with its corners welded by place, each edge of its triangles is used by exactly two of
+/// them, once in each direction. Triangles with two equal corners are left out.
+fn closed_mesh_corners(points: &[Vec3], triangles: &[[u16; 3]]) -> Option<Vec<u32>> {
     let mut welded: HashMap<[u32; AXES], u32> = HashMap::new();
     let corner_of: Vec<u32> = points
         .iter()
@@ -2553,7 +2712,7 @@ fn is_closed_mesh(geometry: &Geometry) -> bool {
         let [Some(a), Some(b), Some(c)] =
             triangle.map(|corner| corner_of.get(corner as usize).copied())
         else {
-            return false;
+            return None;
         };
         let corners = [a, b, c];
         if corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2] {
@@ -2566,10 +2725,11 @@ fn is_closed_mesh(geometry: &Geometry) -> bool {
             edge.1 += if a < b { 1 } else { -1 };
         }
     }
-    !edges.is_empty()
+    let closed = !edges.is_empty()
         && edges
             .values()
-            .all(|&(faces, balance)| faces == 2 && balance == 0)
+            .all(|&(faces, balance)| faces == 2 && balance == 0);
+    closed.then_some(corner_of)
 }
 
 /// The level designers' navigation marks of a level ([`NavMark`]): where a mob has no floor.
@@ -3281,6 +3441,125 @@ mod tests {
         );
     }
 
+    /// Which way the faces of a test cube point.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Facing {
+        Out,
+        In,
+    }
+
+    /// One mesh of cubes, each by its half side, its middle and its facing.
+    fn cubes(parts: &[(f32, Vec3, Facing)]) -> Geometry {
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        for &(half, middle, facing) in parts {
+            let first = small_index(points.len());
+            let (corners, faces) = box_triangles([half; AXES]);
+            points.extend(corners.into_iter().map(|corner| add(corner, middle)));
+            triangles.extend(faces.into_iter().map(|[a, b, c]| {
+                let face = if facing == Facing::Out {
+                    [a, b, c]
+                } else {
+                    [a, c, b]
+                };
+                face.map(|corner| u16::try_from(first + corner).expect("a corner"))
+            }));
+        }
+        Geometry::Mesh { points, triangles }
+    }
+
+    fn placed_once(geometry: Geometry, place: Affine) -> CollisionIndex {
+        index(vec![geometry], vec![Body { geometry: 0, place }])
+    }
+
+    fn assert_floor(index: &CollisionIndex, feet: Vec3, expected: f32) {
+        let floor = index.floor_at(feet[0], feet[1], feet[2]);
+        assert!(
+            floor.is_some_and(|floor| (floor - expected).abs() < TOLERANCE),
+            "{floor:?} at {feet:?}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn a_cube_turned_inward_is_the_right_cube() {
+        const OUTSIDE: Vec3 = [-5.0, 0.1, 0.2];
+        const OVER: Vec3 = [0.1, 0.2, 2.5];
+        const MIDDLE: Vec3 = [0.1, 0.1, 0.2];
+        let cube = |facing| placed_once(cubes(&[(1.0, [0.0; AXES], facing)]), IDENTITY_AFFINE);
+        let (right, turned) = (cube(Facing::Out), cube(Facing::In));
+        assert_eq!(turned.shapes.geometries, right.shapes.geometries);
+        assert_floor(&turned, [0.2, 0.1, 1.0], 1.0);
+        let wall = turned.entering_hit(OUTSIDE, MIDDLE).expect("a wall");
+        assert!((wall.point[0] + 1.0).abs() < TOLERANCE, "{wall:?}");
+        assert!((wall.normal[0] + 1.0).abs() < TOLERANCE, "{wall:?}");
+        let plane = turned.entering_hit(OVER, MIDDLE).expect("a plane");
+        assert!((plane.point[UP] - 1.0).abs() < TOLERANCE, "{plane:?}");
+        assert!((plane.normal[UP] - 1.0).abs() < TOLERANCE, "{plane:?}");
+    }
+
+    #[test]
+    fn only_the_inward_cube_of_a_mesh_turns() {
+        const LEFT: Vec3 = [-5.0, 0.0, 0.0];
+        const RIGHT: Vec3 = [5.0, 0.0, 0.0];
+        let pair = |second| cubes(&[(1.0, LEFT, Facing::Out), (1.0, RIGHT, second)]);
+        let mixed = placed_once(pair(Facing::In), IDENTITY_AFFINE);
+        assert_eq!(mixed.shapes.geometries, [pair(Facing::Out)]);
+        assert_floor(&mixed, [-5.1, 0.2, 1.0], 1.0);
+        assert_floor(&mixed, [5.1, 0.2, 1.0], 1.0);
+    }
+
+    #[test]
+    fn a_hollow_in_a_cube_keeps_its_own_floor() {
+        const IN_HOLLOW: Vec3 = [0.1, 0.2, -2.0];
+        const IN_WALL: Vec3 = [3.0, 0.2, 0.1];
+        let hollow = cubes(&[
+            (4.0, [0.0; AXES], Facing::Out),
+            (2.0, [0.0; AXES], Facing::In),
+        ]);
+        let index = placed_once(hollow.clone(), IDENTITY_AFFINE);
+        assert_eq!(index.shapes.geometries, [hollow]);
+        assert_floor(&index, IN_HOLLOW, -2.0);
+        assert_floor(&index, [0.1, 0.2, 4.0], 4.0);
+        assert!(index.contains(IN_WALL));
+        assert!(!index.contains([0.1, 0.2, 0.0]));
+    }
+
+    #[test]
+    fn a_solid_inside_a_solid_keeps_facing_out() {
+        let beam_in_wall = cubes(&[
+            (4.0, [0.0; AXES], Facing::Out),
+            (2.0, [0.0; AXES], Facing::Out),
+        ]);
+        let index = placed_once(beam_in_wall.clone(), IDENTITY_AFFINE);
+        assert_eq!(index.shapes.geometries, [beam_in_wall]);
+    }
+
+    #[test]
+    fn an_open_mesh_keeps_its_faces() {
+        let Geometry::Mesh { points, triangles } = deck() else {
+            panic!("a mesh");
+        };
+        let upside_down = Geometry::Mesh {
+            points,
+            triangles: triangles.into_iter().map(|[a, b, c]| [a, c, b]).collect(),
+        };
+        let index = placed_once(upside_down.clone(), IDENTITY_AFFINE);
+        assert_eq!(index.shapes.geometries, [upside_down]);
+    }
+
+    #[test]
+    fn a_turned_cube_faces_out_on_a_mirrored_body_too() {
+        let mut mirrored = moved(20.0, 0.0, 0.0);
+        mirrored[0][0] = -1.0;
+        let index = placed_once(cubes(&[(1.0, [0.0; AXES], Facing::In)]), mirrored);
+        assert_floor(&index, [20.2, 0.1, 1.0], 1.0);
+        let wall = index
+            .entering_hit([10.0, 0.1, 0.2], [20.0, 0.1, 0.2])
+            .expect("a wall");
+        assert!((wall.point[0] - 19.0).abs() < TOLERANCE, "{wall:?}");
+        assert!((wall.normal[0] + 1.0).abs() < TOLERANCE, "{wall:?}");
+    }
+
     #[test]
     fn the_floor_is_the_top_of_the_deck_not_its_underside() {
         let index = index(
@@ -3630,6 +3909,70 @@ mod tests {
             index.raycast([10.0, 0.0, 1.0], [20.0, 0.0, 1.0]).is_some(),
             "the way out is a surface either side"
         );
+    }
+
+    /// A thin rail before a floor of another body: each answers for itself, and a wall that stands
+    /// on the line has no top.
+    #[test]
+    fn a_ray_at_one_solid_meets_no_other() {
+        const RAIL_TOP_M: f32 = 0.3;
+        const FLOOR_TOP_M: f32 = 0.2;
+        const OVER_M: f32 = 0.4;
+        const RADIUS_M: f32 = 0.4;
+        const REACH_M: f32 = 0.05;
+        const RAIL: u32 = 0;
+        const FLOOR: u32 = 1;
+        const WALL: u32 = 2;
+        let slab = |half_x: f32, half_z: f32| Geometry::Box {
+            half_extents: [half_x, 5.0, half_z],
+        };
+        let at = |geometry: u32, x: f32, z: f32| Body {
+            geometry,
+            place: moved(x, 0.0, z),
+        };
+        let index = index(
+            vec![
+                slab(0.02, RAIL_TOP_M / 2.0),
+                slab(1.0, FLOOR_TOP_M / 2.0),
+                slab(0.02, 1.0),
+            ],
+            vec![
+                at(RAIL, 1.0, RAIL_TOP_M / 2.0),
+                at(FLOOR, 2.02, FLOOR_TOP_M / 2.0),
+                at(WALL, -1.0, 1.0),
+            ],
+        );
+        let (over, behind) = ([0.6, 0.0, OVER_M], [1.08, 0.0, OVER_M]);
+        assert_eq!(index.body_top(RAIL, over, behind, OVER_M), None);
+        let top = index
+            .body_top(FLOOR, over, behind, OVER_M)
+            .expect("the floor's top");
+        assert!((top.point[2] - FLOOR_TOP_M).abs() < TOLERANCE, "{top:?}");
+        let on_rail = index
+            .body_top(RAIL, over, [1.0, 0.0, OVER_M], OVER_M)
+            .expect("the rail's top");
+        assert!((on_rail.point[2] - RAIL_TOP_M).abs() < TOLERANCE);
+        assert_eq!(
+            index.body_top(WALL, [-0.6, 0.0, OVER_M], [-1.0, 0.0, OVER_M], OVER_M),
+            None,
+            "it stands on the line itself"
+        );
+
+        let mut contacts = Vec::new();
+        index.capsule_contacts(
+            [[0.6, 0.0, RADIUS_M], [0.6, 0.0, 1.4]],
+            RADIUS_M,
+            REACH_M,
+            &mut contacts,
+        );
+        assert!(!contacts.is_empty());
+        for contact in contacts {
+            let rail = ContactSolid {
+                grounds_under: 0,
+                body: RAIL,
+            };
+            assert_eq!(contact.solid, Some(rail), "{contact:?}");
+        }
     }
 
     #[test]

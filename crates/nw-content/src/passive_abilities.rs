@@ -357,6 +357,15 @@ impl Compare {
             Self::Greater => value > limit,
         }
     }
+
+    /// Whether neither `count` nor any count over it compares to `limit` so.
+    fn is_past(self, count: u8, limit: u8) -> bool {
+        match self {
+            Self::Less => count >= limit,
+            Self::LessOrEqual | Self::Equal => count > limit,
+            Self::NotEqual | Self::GreaterOrEqual | Self::Greater => false,
+        }
+    }
 }
 
 /// The side of an event a condition or an effect is about.
@@ -987,6 +996,9 @@ pub struct PassiveAbility {
     pub effects: Vec<Effect>,
     /// The time between two firings (`ActivationCooldown`).
     pub cooldown_ms: u64,
+    /// `Duration`: for a row of an `AfterSequence`, how long after the start of that play it can
+    /// fire.
+    pub duration_ms: u64,
     /// Its holder has it with its weapon in the hand and no point spent (`UnlockDefault` and
     /// `EquipWhenUnsheathed`: the daggers' `Core_Dagger_Combo`).
     pub held_by_default: bool,
@@ -1009,8 +1021,8 @@ pub struct PassiveAbility {
     pub equip_effects: Vec<String>,
     /// The holder's own spell areas its effect holds in, for a row whose text says so.
     pub ground: Option<Ground>,
-    /// The sequences whose start ends its count ([`PassiveAbility::ends_count`]).
-    count_ends: CountEnds,
+    /// Its hit count stays with its weapon out of the hand (`IsGlobalAbility`).
+    pub global: bool,
     /// The condition columns its row fills that the engine does not check.
     pub unread_conditions: Vec<&'static str>,
     /// The effect columns its row fills that the engine does not carry out.
@@ -1103,6 +1115,7 @@ impl PassiveAbility {
             triggers,
             effects,
             cooldown_ms: seconds_cell_ms(row.activation_cooldown),
+            duration_ms: seconds_cell_ms(row.duration),
             held_by_default: row.unlock_default == Some(true)
                 && row.equip_when_unsheathed == Some(true),
             stack_max: if stackable {
@@ -1123,7 +1136,7 @@ impl PassiveAbility {
                 .map(|_| list_of(row.on_equip_status_effect.as_deref()))
                 .unwrap_or_default(),
             ground: Ground::of(&row.ability_id),
-            count_ends: CountEnds::of(row),
+            global: row.is_global_ability == Some(true),
             unread_conditions: unread(row, UNREAD_CONDITIONS),
             unread_effects: unread(row, UNREAD_EFFECTS),
         })
@@ -1209,18 +1222,45 @@ impl PassiveAbility {
             })
     }
 
-    /// Whether the start of a play of the fragment `fragment` (CRC-32 of the lowercase name)
-    /// ends the count of its hits. Observed (`FUN_1467a6c50`): one of `InSequence` does, and one
-    /// that is not of `AfterSequence`. Inferred: any does for a row that tracks the hits of an
-    /// attack and names no sequence (`Ability_Spear_CDROnLight`: "max 1 reduction per attack"),
-    /// but not for one whose count only the script reads, which ends it itself.
-    pub fn ends_count(&self, fragment: u32) -> bool {
-        match &self.count_ends {
-            CountEnds::At(fragments) => fragments.contains(&fragment),
-            CountEnds::OtherThan(fragments) => !fragments.contains(&fragment),
-            CountEnds::Any => !self.effects.is_empty(),
-            CountEnds::Never => false,
-        }
+    /// Whether the start of the holder's next play ends the count of its hits: for a row with a
+    /// timed `InSequence`. Observed (264 retail recordings):
+    /// `Ability_Spear_Cyclone_BonusStaminaOnMultiHit` in 185 of 185,
+    /// `Upgrade_WarHammer_PathOfDestiny_CDRPerHit` in 149 of 150.
+    pub fn count_ends_with_play(&self) -> bool {
+        self.counted_hits.is_some()
+            && self
+                .conditions
+                .iter()
+                .any(|condition| matches!(condition, Condition::PlaysFor { ms, .. } if *ms > 0))
+    }
+
+    /// Whether an attack of the holder with the damage row `row` (CRC-32 of its lowercase id) ends
+    /// the count of its hits as it starts, hit or miss: for a row that asks for a number of
+    /// tracked hits, an attack it does not name, or a new play of one it names when the count
+    /// `earlier` of the plays before takes no more hits. Observed (264 retail recordings, the only
+    /// proof): 73 of 79 attacks of another row that hit nothing ended the count, and 6 of 40 for
+    /// the rows that ask for no number. A new play of a named row ended the count in 15 of 15 that
+    /// had reached the number, and in 1 of 33 below it.
+    pub fn count_ends_with_attack(&self, row: u32, earlier: Option<u8>) -> bool {
+        let Some(HitRule::Tracked(compare, most)) = self.hit_rule() else {
+            return false;
+        };
+        let full = earlier.is_some_and(|hits| compare.is_past(hits.saturating_add(1), most));
+        self.conditions.iter().any(|condition| {
+            matches!(condition, Condition::DamageRows(rows) if full || !rows.contains(&row))
+        })
+    }
+
+    /// Whether its hit count stays while the weapon in the hand has the stance tags `drawn` (none
+    /// for a sheathed one). Observed (264 retail recordings, the only proof): a put-away ended the
+    /// count of a row with a `WeaponTag` in 368 of 399, of one without in 7 of 318, and never that
+    /// of `Rapier_Slash_Mod2`, the one row with `IsGlobalAbility` that counts.
+    pub fn keeps_count_with(&self, drawn: &[String]) -> bool {
+        self.global
+            || self.conditions.iter().all(|condition| match condition {
+                Condition::WeaponTag(tag) => drawn.iter().any(|own| own.eq_ignore_ascii_case(tag)),
+                _ => true,
+            })
     }
 
     /// The conditions that a hit must meet to count for it: all but those on the count and on
@@ -1334,35 +1374,6 @@ impl CrowdVolume {
                 effects: list_of(row.status_effects.as_deref()),
             },
         ))
-    }
-}
-
-/// The plays whose start ends the count of a row's hits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CountEnds {
-    /// One of these.
-    At(Vec<u32>),
-    /// Any but these.
-    OtherThan(Vec<u32>),
-    /// Any.
-    Any,
-    /// None.
-    Never,
-}
-
-impl CountEnds {
-    fn of(row: &AbilityData) -> Self {
-        let within = crcs_of(row.in_sequence.as_deref());
-        let after = crcs_of(row.after_sequence.as_deref());
-        if !within.is_empty() && nonzero(row.in_sequence_time).is_some() {
-            Self::At(within)
-        } else if !after.is_empty() {
-            Self::OtherThan(after)
-        } else if row.track_hit_count == Some(true) {
-            Self::Any
-        } else {
-            Self::Never
-        }
     }
 }
 
@@ -2155,14 +2166,27 @@ impl HitTraits {
     }
 }
 
+/// What the rows say of one `AbilityID`. A hit asks for all of this for each ability that a
+/// player holds: with the ids themselves, a player of 252 abilities paid 0.75 ms for a hit.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct NumberedId {
+    /// The index of its ability; `None` for an id that rows only require.
+    ability: Option<usize>,
+    /// The numbers of the ids its ability requires ([`PassiveAbility::requires`]).
+    requires: Vec<usize>,
+    /// The numbers of its helper abilities ([`PassiveAbility::helps`]).
+    helpers: Vec<usize>,
+}
+
 /// Every passive ability that combat events fire, and the traits of every damage row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PassiveAbilities {
     abilities: Vec<PassiveAbility>,
-    /// The abilities of each lowercase `AbilityID`, by index.
-    by_id: HashMap<String, usize>,
-    /// The helper abilities of each lowercase `AbilityID`, by index.
-    helpers: HashMap<String, Vec<usize>>,
+    /// The number of each `AbilityID` that a row has or requires, as the rows write it and in
+    /// lowercase: its place in the order of the lowercase ids.
+    numbers: HashMap<String, usize>,
+    /// The abilities of each number.
+    numbered: Vec<NumberedId>,
     /// The traits of each damage row.
     hits: HashMap<RowKey, HitTraits>,
     /// The crowd volumes of each lowercase `AbilityID`.
@@ -2220,20 +2244,35 @@ impl PassiveAbilities {
         rows: impl IntoIterator<Item = &'a AbilityData>,
         hits: impl IntoIterator<Item = (&'a str, &'a str, HitTraits)>,
     ) -> Self {
-        let mut abilities = Vec::new();
-        let mut by_id = HashMap::new();
-        let mut helpers: HashMap<String, Vec<usize>> = HashMap::new();
-        for ability in rows.into_iter().filter_map(PassiveAbility::of_row) {
-            by_id
-                .entry(ability.id.to_lowercase())
-                .or_insert(abilities.len());
-            if let Some(helped) = &ability.helps {
-                helpers
-                    .entry(helped.to_lowercase())
-                    .or_default()
-                    .push(abilities.len());
+        let abilities: Vec<PassiveAbility> = rows
+            .into_iter()
+            .filter_map(PassiveAbility::of_row)
+            .collect();
+        let ids: BTreeSet<&String> = abilities
+            .iter()
+            .flat_map(|ability| ability.requires.iter().chain([&ability.id]))
+            .collect();
+        let lowercase: BTreeSet<String> = ids.iter().map(|id| id.to_lowercase()).collect();
+        let mut numbered = vec![NumberedId::default(); lowercase.len()];
+        let mut numbers: HashMap<String, usize> = lowercase
+            .into_iter()
+            .enumerate()
+            .map(|(number, id)| (id, number))
+            .collect();
+        for id in ids {
+            let number = numbers[&id.to_lowercase()];
+            numbers.insert(id.clone(), number);
+        }
+        for (index, ability) in abilities.iter().enumerate() {
+            let number = numbers[&ability.id];
+            // The first row of an id counts.
+            if numbered[number].ability.is_none() {
+                numbered[number].ability = Some(index);
+                numbered[number].requires = ability.requires.iter().map(|id| numbers[id]).collect();
             }
-            abilities.push(ability);
+            if let Some(helped) = &ability.helps {
+                numbered[numbers[helped]].helpers.push(number);
+            }
         }
         let hits = hits
             .into_iter()
@@ -2241,8 +2280,8 @@ impl PassiveAbilities {
             .collect();
         Self {
             abilities,
-            by_id,
-            helpers,
+            numbers,
+            numbered,
             hits,
             crowds: HashMap::new(),
         }
@@ -2261,9 +2300,35 @@ impl PassiveAbilities {
 
     /// The ability of id `id` (case does not matter).
     pub fn get(&self, id: &str) -> Option<&PassiveAbility> {
-        self.by_id
-            .get(&id.to_lowercase())
-            .and_then(|index| self.abilities.get(*index))
+        self.numbered_ability(self.number(id)?)
+    }
+
+    /// The number of `AbilityID` `id` (case does not matter): its place in the order of the
+    /// lowercase ids. `None` for an id that no row has or requires.
+    pub fn number(&self, id: &str) -> Option<usize> {
+        self.numbers
+            .get(id)
+            .or_else(|| self.numbers.get(&id.to_lowercase()))
+            .copied()
+    }
+
+    /// The ability of number `number` ([`Self::number`]).
+    pub fn numbered_ability(&self, number: usize) -> Option<&PassiveAbility> {
+        self.abilities.get(self.numbered.get(number)?.ability?)
+    }
+
+    /// The numbers of the abilities that ability `number` requires.
+    pub fn required_numbers(&self, number: usize) -> &[usize] {
+        self.numbered
+            .get(number)
+            .map_or(&[], |id| id.requires.as_slice())
+    }
+
+    /// The numbers of the helper abilities of ability `number`.
+    pub fn helper_numbers(&self, number: usize) -> &[usize] {
+        self.numbered
+            .get(number)
+            .map_or(&[], |id| id.helpers.as_slice())
     }
 
     /// The abilities a holder has with no point spent ([`PassiveAbility::held_by_default`]).
@@ -2275,11 +2340,10 @@ impl PassiveAbilities {
 
     /// The helper abilities of ability `id` (case does not matter).
     pub fn helpers_of(&self, id: &str) -> impl Iterator<Item = &PassiveAbility> {
-        self.helpers
-            .get(&id.to_lowercase())
+        self.number(id)
             .into_iter()
-            .flatten()
-            .filter_map(|index| self.abilities.get(*index))
+            .flat_map(|number| self.helper_numbers(number))
+            .filter_map(|number| self.numbered_ability(*number))
     }
 
     /// The script conditions that the abilities `held` (ids) and their helpers name.
@@ -2317,6 +2381,34 @@ mod tests {
     }
 
     #[test]
+    fn an_id_has_its_number_in_every_spelling_in_the_order_of_the_lowercase_ids() {
+        let of = |id: &str, required: Option<&str>, share: f64| {
+            row(serde_json::json!({
+                "ability_id": id, "on_hit": true, "base_damage": share,
+                "required_equipped_ability_id": required,
+            }))
+        };
+        let rows = [
+            of("b_helper", Some("C_Helped"), 0.1),
+            of("a_first", None, 0.2),
+            of("A_FIRST", None, 0.3),
+            of("d_helper", Some("c_helped"), 0.4),
+        ];
+        let book = PassiveAbilities::build(&rows, []);
+        let numbers = ["A_first", "B_HELPER", "c_helped", "D_helper"].map(|id| book.number(id));
+        assert_eq!(numbers, [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(book.number("no_row"), None);
+        assert_eq!(
+            book.get("A_FIRST"),
+            PassiveAbility::of_row(&rows[1]).as_ref(),
+            "the first row of an id"
+        );
+        assert_eq!(book.numbered_ability(2), None, "an id that rows only name");
+        assert_eq!(book.helper_numbers(2), [1, 3]);
+        assert_eq!(book.required_numbers(1), [2]);
+    }
+
+    #[test]
     fn a_row_without_a_combat_trigger_is_no_passive() {
         assert_eq!(
             PassiveAbility::of_row(&row(serde_json::json!({
@@ -2325,6 +2417,101 @@ mod tests {
             }))),
             None
         );
+    }
+
+    /// Rows of build 25810808: the start of the next play ends the count of a row with a timed
+    /// `InSequence` only.
+    #[test]
+    fn the_next_play_ends_the_count_of_a_row_in_a_play() {
+        const SLASH: &str = "Ability_Rapier_Slash";
+        const PATH: &str = "Ability_WarHammer_PathOfDestiny";
+        let tracks = |fields: serde_json::Value| {
+            let mut cells = serde_json::json!({
+                "ability_id": "Counts",
+                "on_hit": true,
+                "track_hit_count": true,
+                "base_damage": 0.1
+            });
+            let columns = cells.as_object_mut().expect("columns");
+            columns.extend(fields.as_object().expect("fields").clone());
+            PassiveAbility::of_row(&row(cells)).expect("a passive")
+        };
+        for (fields, ends) in [
+            (serde_json::json!({"after_sequence": SLASH}), false),
+            (
+                serde_json::json!({"in_sequence": PATH, "in_sequence_time": 0.1}),
+                true,
+            ),
+            (serde_json::json!({}), false),
+        ] {
+            assert_eq!(
+                tracks(fields.clone()).count_ends_with_play(),
+                ends,
+                "{fields}"
+            );
+        }
+    }
+
+    /// Rows of build 25810808: an attack with another damage row ends the count of
+    /// `Passive_WarHammer_CrowdCrusher_HPOnCCHit`, which asks for a number, and leaves that of
+    /// `GlobalPerk_Ability_Hatchet_RagingTorrent`. A new play of its own attack ends the first one
+    /// from 3 hits on, and that of `Rapier_Slash_Mod2` from 1. Its weapon out of the hand ends the
+    /// first one, and not that of a row with no weapon or of `Rapier_Slash_Mod2`.
+    #[test]
+    fn another_attack_and_a_put_away_end_counts() {
+        const SHOCKWAVE: &str = "Warhammer_Damage_Shockwave";
+        const TORRENT: &str = "Hatchet_Damage_RapidStrikes";
+        const SLASH: &str = "1H_Rapier_Slash";
+        const LIGHT: &str = "Warhammer_Light1";
+        const MOST: u8 = 5;
+        let hammer = ["Warhammer".to_owned()];
+        for (cells, own, full_at, by_put_away) in [
+            (
+                serde_json::json!({"weapon_tag": "Warhammer", "damage_table_row": SHOCKWAVE,
+                    "number_of_tracked_hits": 3,
+                    "number_of_hits_comparison_type": "LessThanOrEqual"}),
+                SHOCKWAVE,
+                Some(3),
+                true,
+            ),
+            (
+                serde_json::json!({"damage_table_row": TORRENT}),
+                TORRENT,
+                None,
+                false,
+            ),
+            (
+                serde_json::json!({"weapon_tag": "Rapier", "damage_table_row": SLASH,
+                    "number_of_tracked_hits": 1, "is_global_ability": true,
+                    "number_of_hits_comparison_type": "Equal"}),
+                SLASH,
+                Some(1),
+                false,
+            ),
+        ] {
+            let mut fields = serde_json::json!({
+                "ability_id": "Counts",
+                "on_hit": true,
+                "track_hit_count": true,
+                "base_damage": 0.1
+            });
+            let columns = fields.as_object_mut().expect("columns");
+            columns.extend(cells.as_object().expect("cells").clone());
+            let ability = PassiveAbility::of_row(&row(fields)).expect("a passive");
+            let ends =
+                |attack, earlier| ability.count_ends_with_attack(lowercase_crc32(attack), earlier);
+            assert_eq!(
+                (ends(own, None), ends(LIGHT, None)),
+                (false, full_at.is_some()),
+                "{own}"
+            );
+            for hits in 1..=MOST {
+                let full = full_at.is_some_and(|full_at| hits >= full_at);
+                assert_eq!(ends(own, Some(hits)), full, "{own}: {hits} hits");
+            }
+            assert_eq!(!ability.keeps_count_with(&[]), by_put_away, "{own}");
+            assert!(own != SHOCKWAVE || ability.keeps_count_with(&hammer));
+        }
     }
 
     /// Rows of build 25810808 (`javelindata_ability_ai`): the six of the elite buffs run on their
@@ -2980,10 +3167,12 @@ mod tests {
             "ability_id": "Global_Common_CDRonDodge",
             "after_action": "Dodge",
             "after_sequence": "Dodge_Roll,Dodge_Roll_Fast,Dodge_Roll_Slow",
+            "duration": 2.0,
             "stamina": 5
         })))
         .expect("passive");
         assert_eq!(dodges.triggers, [Trigger::AfterSequence]);
+        assert_eq!(dodges.duration_ms, 2_000);
         assert_eq!(
             dodges.conditions,
             [Condition::PlayEnded(

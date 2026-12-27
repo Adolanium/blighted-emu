@@ -49,9 +49,8 @@ use nw_content::passive_abilities::{
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::AbilityState;
 use nw_messages::items::FIRST_VERSION;
-use nw_messages::{AdjustFxScriptsMsg, ServerMessage};
+use nw_messages::{AbilityState, AdjustFxScriptsMsg, PairVersions, ServerMessage};
 use nw_sim_core::{EquipLoad, Position, mob_hit};
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY, held_abilities};
@@ -198,6 +197,8 @@ struct HitCount {
     succeeded: bool,
     /// The target of the newest of them.
     target: u64,
+    /// The body started another play after the newest of them.
+    earlier: bool,
 }
 
 /// Since when a player plays a fragment of each `InSequence` list
@@ -211,22 +212,47 @@ pub(super) struct PlayWindows {
     open: HashMap<Vec<u32>, Option<u64>>,
     /// The hits counted, by lowercase ability id.
     counts: BTreeMap<String, HitCount>,
-    /// The counts the last start of a play ended. The script tells of the start before it tells
-    /// that the play before it is done, which the rows of [`Trigger::AfterSequence`] wait for.
-    ended: BTreeMap<String, HitCount>,
-    /// The counts its client has (ability, hits), and the version of that list.
-    sent: (Vec<(u32, u8)>, u64),
+    /// The counts its client has.
+    sent: SentPairs,
+}
+
+/// A list of abilities (id) with a count of each, as the player's client has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SentPairs {
+    pub(super) pairs: Vec<(u32, u8)>,
+    /// The versions of the counts and of the ids.
+    versions: [u64; 2],
+}
+
+impl SentPairs {
+    /// The versions to send `now` with, `None` when the client has it. The client has nothing
+    /// before its `first` card.
+    pub(super) fn change(&mut self, now: &[(u32, u8)], first: bool) -> Option<PairVersions> {
+        if first {
+            self.pairs.clear();
+        }
+        if self.pairs == now {
+            return None;
+        }
+        let next = |version: &mut u64| {
+            *version = (*version + 1).max(FIRST_VERSION);
+            *version
+        };
+        let ids = |pairs: &[(u32, u8)]| pairs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let [counts_version, ids_version] = &mut self.versions;
+        let versions = PairVersions {
+            counts: next(counts_version),
+            ids: (ids(&self.pairs) != ids(now)).then(|| next(ids_version)),
+        };
+        self.pairs = now.to_vec();
+        Some(versions)
+    }
 }
 
 impl PlayWindows {
-    /// The player starts or leaves the fragment `fragment` at `now_ms`, and its layers play
-    /// `playing` then, for the lists of `book`.
-    pub(super) fn changed(
-        &mut self,
-        book: &PassiveAbilities,
-        (fragment, playing): (u32, &[u32]),
-        now_ms: u64,
-    ) {
+    /// The player's layers play the fragments `playing` from `now_ms` on, for the lists of
+    /// `book`.
+    pub(super) fn play(&mut self, book: &PassiveAbilities, playing: &[u32], now_ms: u64) {
         let plays = |list: &[u32]| list.iter().any(|fragment| playing.contains(fragment));
         self.open.retain(|list, _| plays(list));
         for list in book.play_conditions().filter(|list| plays(list)) {
@@ -234,22 +260,37 @@ impl PlayWindows {
                 self.open.insert(list.to_vec(), Some(now_ms));
             }
         }
-        if !playing.contains(&fragment) {
-            return;
-        }
-        let (kept, ended) = std::mem::take(&mut self.counts)
-            .into_iter()
-            .partition(|(id, _)| {
-                book.get(id)
-                    .is_some_and(|ability| !ability.ends_count(fragment))
-            });
-        self.counts = kept;
-        self.ended = ended;
     }
 
-    /// The rows that waited for the end of a play ran.
-    fn play_over(&mut self) {
-        self.ended.clear();
+    /// The body of the holder of the abilities `held` starts a play, which ends counts.
+    pub(super) fn play_starts(&mut self, held: &[&PassiveAbility]) {
+        self.keep_counts(held, |ability| !ability.count_ends_with_play());
+        for count in self.counts.values_mut() {
+            count.earlier = true;
+        }
+    }
+
+    /// The player holds the abilities `held`: no other has a count. Observed (`FUN_146867360`,
+    /// `FUN_14690c180`): an ability that goes, as with a weapon swap, loses its count.
+    pub(super) fn holds(&mut self, held: &[&PassiveAbility]) {
+        self.keep_counts(held, |_| true);
+    }
+
+    /// An attack with the damage row `row` (CRC-32 of its lowercase id) starts.
+    pub(super) fn attack_starts(&mut self, book: &PassiveAbilities, row: u32) {
+        self.counts.retain(|id, count| {
+            let earlier = count.earlier.then_some(count.hits);
+            book.get(id)
+                .is_none_or(|ability| !ability.count_ends_with_attack(row, earlier))
+        });
+    }
+
+    /// Keeps the counts of those of `held` that `keeps` picks.
+    fn keep_counts(&mut self, held: &[&PassiveAbility], keeps: impl Fn(&PassiveAbility) -> bool) {
+        self.counts.retain(|id, _| {
+            held.iter()
+                .any(|ability| ability.id.eq_ignore_ascii_case(id) && keeps(ability))
+        });
     }
 
     /// `state` with the hit counts when they changed since the client got them, or all of them
@@ -259,22 +300,15 @@ impl PlayWindows {
         state: Option<AbilityState>,
         first: bool,
     ) -> Option<AbilityState> {
-        let (sent, version) = &mut self.sent;
-        if first {
-            sent.clear();
-        }
         let now: Vec<(u32, u8)> = self
             .counts
             .iter()
             .map(|(id, count)| (lowercase_crc32(id), count.hits))
             .collect();
-        if *sent == now {
+        let Some(versions) = self.sent.change(&now, first) else {
             return state;
-        }
-        *version = (*version + 1).max(FIRST_VERSION);
-        let state = state.unwrap_or_default().with_hits(*version, &now);
-        *sent = now;
-        Some(state)
+        };
+        Some(state.unwrap_or_default().with_hits(versions, &now))
     }
 
     /// The hits counted for each ability, by the CRC-32 of its lowercase id: the script reads
@@ -291,16 +325,10 @@ impl PlayWindows {
         self.counts.retain(|id, _| lowercase_crc32(id) != ability);
     }
 
-    /// The hits counted for `ability` so far, for one that waits for the end of a play those of
-    /// that play.
+    /// The hits counted for `ability` so far.
     fn hits(&self, ability: &PassiveAbility) -> u8 {
-        let id = ability.id.to_lowercase();
-        let of_ended = ability
-            .fired_by(Trigger::AfterSequence)
-            .then(|| self.ended.get(&id))
-            .flatten();
-        of_ended
-            .or_else(|| self.counts.get(&id))
+        self.counts
+            .get(&ability.id.to_lowercase())
             .map_or(0, |count| count.hits)
     }
 
@@ -325,6 +353,7 @@ impl PlayWindows {
                 .min(ability.counted_hits.unwrap_or(u8::MAX)),
             succeeded: false,
             target,
+            earlier: false,
         }
     }
 
@@ -371,7 +400,7 @@ impl PassiveReady {
         self.in_fight
     }
 
-    fn ready(&self, id: &str, now_ms: u64) -> bool {
+    pub(super) fn ready(&self, id: &str, now_ms: u64) -> bool {
         self.ready_ms
             .get(&id.to_lowercase())
             .is_none_or(|ready| *ready <= now_ms)
@@ -562,28 +591,34 @@ impl HitMods {
     }
 }
 
-/// The abilities a side holds, with their copies.
+/// The abilities a side holds, with their copies, by their numbers in the book
+/// ([`PassiveAbilities::number`]).
 struct HeldAbilities {
-    /// The lowercase ids it holds itself.
-    own: HashSet<String>,
-    /// The potency of each copy of each, the helper abilities too, by lowercase id.
-    copies: BTreeMap<String, Vec<f64>>,
+    /// Those it holds itself, in order.
+    own: Vec<usize>,
+    /// The potency of each copy of each, the helper abilities too, in the order of the numbers.
+    copies: Vec<(usize, f64)>,
 }
 
 impl HeldAbilities {
     /// Those of `held` (a copy per entry) by `book`.
     fn of(book: &PassiveAbilities, held: &[HeldAbility<'_>]) -> Self {
-        let mut copies: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        for (id, potency) in held {
-            copies.entry(id.to_lowercase()).or_default().push(*potency);
-        }
-        let own: HashSet<String> = copies.keys().cloned().collect();
+        let mut copies: Vec<(usize, f64)> = held
+            .iter()
+            .filter_map(|(id, potency)| Some((book.number(id)?, *potency)))
+            .collect();
+        let mut own: Vec<usize> = copies.iter().map(|(number, _)| *number).collect();
+        own.sort_unstable();
+        own.dedup();
         // A helper ability comes with the ability it helps.
-        for helper in own.iter().flat_map(|id| book.helpers_of(id)) {
-            copies
-                .entry(helper.id.to_lowercase())
-                .or_insert_with(|| vec![PLAIN_ABILITY]);
-        }
+        let helpers: BTreeSet<usize> = own
+            .iter()
+            .flat_map(|number| book.helper_numbers(*number))
+            .filter(|helper| own.binary_search(helper).is_err())
+            .copied()
+            .collect();
+        copies.extend(helpers.into_iter().map(|helper| (helper, PLAIN_ABILITY)));
+        copies.sort_by_key(|(number, _)| *number);
         Self { own, copies }
     }
 
@@ -594,15 +629,17 @@ impl HeldAbilities {
         book: &'a PassiveAbilities,
     ) -> impl Iterator<Item = (&'a PassiveAbility, f64)> {
         self.copies
-            .iter()
-            .filter_map(|(id, copies)| Some((book.get(id)?, copies)))
-            .filter(|(ability, _)| {
-                ability
-                    .requires
+            .chunk_by(|(number, _), (next, _)| number == next)
+            .filter(|copies| {
+                book.required_numbers(copies[0].0)
                     .iter()
-                    .all(|required| self.own.contains(&required.to_lowercase()))
+                    .all(|required| self.own.binary_search(required).is_ok())
             })
-            .map(|(ability, copies)| (ability, ability.potency(copies)))
+            .filter_map(|copies| {
+                let potencies: Vec<f64> = copies.iter().map(|(_, potency)| *potency).collect();
+                let ability = book.numbered_ability(copies[0].0)?;
+                Some((ability, ability.potency(&potencies)))
+            })
     }
 }
 
@@ -655,6 +692,33 @@ fn standing<'a>(
         &HeldAbilities::of(book, held),
         |ability| ability.standing || ability.effects.iter().any(Effect::lasts),
         |ability, condition| ability.lasts_by(condition, toward),
+    )
+}
+
+/// As [`fired`], for the abilities of an `AfterSequence` whose other conditions hold.
+pub(super) fn after_play<'a>(
+    book: &'a PassiveAbilities,
+    held: &[HeldAbility<'_>],
+    ready: &PassiveReady,
+    event: &PassiveEvent<'_>,
+    (rules, effects): (
+        &StatusEffectRules,
+        (Option<&StatusEffects>, Option<&StatusEffects>),
+    ),
+    now_ms: u64,
+) -> Vec<Fired<'a>> {
+    let judge = Judge {
+        book,
+        event,
+        rules,
+        effects,
+        now_ms,
+    };
+    judge.picked(
+        ready,
+        &HeldAbilities::of(book, held),
+        |ability| ability.fired_by(Trigger::AfterSequence),
+        |_, condition| !matches!(condition, Condition::PlayEnded(_)),
     )
 }
 
@@ -742,8 +806,10 @@ impl<'a> Judge<'a, '_> {
     }
 
     /// The hit counts of the holder of `held` after the event, which fired `fired`. Observed
-    /// (`FUN_1468a32f0`, `FUN_1467a0c40`): a hit that meets not every condition of its row ends
-    /// the count of a row that asks for successes or for hits in a row.
+    /// (`FUN_1467a2a80`, `FUN_1467a6760`): a hit that meets not every condition of its row ends
+    /// its count, for a row that tracks hits only with `OnHit` (`FUN_1468804a0`). Retail kept the
+    /// count of `GlobalPerk_Ability_Hatchet_RagingTorrent` through 7 attacks that hit nothing, and
+    /// none through an attack that hit.
     fn counted(&self, held: &HeldAbilities, fired: &[Fired<'_>]) -> BTreeMap<String, HitCount> {
         let Some(plays) = self.event.plays else {
             return BTreeMap::new();
@@ -761,7 +827,9 @@ impl<'a> Judge<'a, '_> {
                         succeeded,
                         ..plays.next_hit(ability, self.target())
                     })
-                } else if matches!(ability.hit_rule(), Some(HitRule::Tracked(..)) | None) {
+                } else if matches!(ability.hit_rule(), Some(HitRule::Tracked(..)) | None)
+                    && (ability.standing || !ability.fired_by(Trigger::Hit))
+                {
                     kept
                 } else {
                     None
@@ -1338,6 +1406,37 @@ impl SimWorld {
             .collect()
     }
 
+    /// Ends the hit counts of player `entity` for the abilities it does not hold with the weapon
+    /// drawn at `now_ms`.
+    pub(super) fn end_lost_counts(&mut self, entity: Entity, now_ms: u64) {
+        let Some(player) = self
+            .world
+            .get::<Player>(entity)
+            .filter(|player| !player.plays.counts.is_empty())
+        else {
+            return;
+        };
+        let drawn = player.gear.as_ref().and_then(Gear::drawn).is_some();
+        let content = Arc::clone(&self.content);
+        let book = &content.passive_abilities;
+        let Some(facts) = self.player_facts(entity, &content, now_ms) else {
+            return;
+        };
+        let weapon_tags = if drawn {
+            facts.arms.weapon_tags.as_slice()
+        } else {
+            &[]
+        };
+        let held: Vec<&PassiveAbility> = HeldAbilities::of(book, &facts.abilities)
+            .usable(book)
+            .map(|(ability, _)| ability)
+            .filter(|ability| ability.keeps_count_with(weapon_tags))
+            .collect();
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.plays.holds(&held);
+        }
+    }
+
     /// Counts a landed hit of `event` for the abilities of player `entity`, which fired `fired`.
     fn count_hit(
         &mut self,
@@ -1440,8 +1539,9 @@ impl SimWorld {
 
     /// Carries out `effect`, a [`Effect::Cleanse`] or a [`Effect::EffectTime`] of an ability of
     /// `giver`, on the effects of `on` (a mob of this sim or a player) at `now_ms`. The damage that
-    /// the effects a cleanse burns up had left lands at once.
-    fn change_effects(&mut self, (giver, on): (u64, u64), effect: &Effect, now_ms: u64) {
+    /// the effects a cleanse burns up had left lands at once. Gives back how many effects a
+    /// cleanse took from.
+    fn change_effects(&mut self, (giver, on): (u64, u64), effect: &Effect, now_ms: u64) -> usize {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
@@ -1456,6 +1556,7 @@ impl SimWorld {
                     let source = owned.then_some(giver);
                     effects.change_time(rules, (matched, source), *share, server_ms);
                 }
+                0
             }
             Effect::Cleanse {
                 matched,
@@ -1473,18 +1574,20 @@ impl SimWorld {
                     None => self.mobs.get(on).map(|mob| mob.health.max()),
                 };
                 let Some(max_health) = max_health else {
-                    return;
+                    return 0;
                 };
-                let left = self.other_effects_mut(on).map_or_else(Vec::new, |effects| {
-                    effects.cleanse(
-                        rules,
-                        (matched, giver),
-                        (*count, *stacks),
-                        (server_ms, f64::from(max_health)),
-                    )
-                });
+                let (taken_from, left) =
+                    self.other_effects_mut(on)
+                        .map_or_else(Default::default, |effects| {
+                            effects.cleanse(
+                                rules,
+                                (matched, giver),
+                                (*count, *stacks),
+                                (server_ms, f64::from(max_health)),
+                            )
+                        });
                 let Some(burst) = burst else {
-                    return;
+                    return taken_from;
                 };
                 for tick in left {
                     let tick = VitalsTick {
@@ -1497,8 +1600,9 @@ impl SimWorld {
                         None => self.mob_vitals_tick(on, tick, now_ms),
                     }
                 }
+                taken_from
             }
-            _ => {}
+            _ => 0,
         }
     }
 
@@ -1627,6 +1731,7 @@ impl SimWorld {
             let ability = fired.ability;
             let copies_f = fired.share();
             let potency = fired.potency;
+            let mut taken_off = 0;
             let hit_amount = match &ability.applied_hit {
                 AppliedHit::Row(row) => self.row_hit(entity, row),
                 AppliedHit::Hit => None,
@@ -1700,7 +1805,8 @@ impl SimWorld {
                     Effect::RemoveOwn(ids) => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                             for id in ids {
-                                player.status_effects.remove(lowercase_crc32(id));
+                                let removed = player.status_effects.remove(lowercase_crc32(id));
+                                taken_off += u32::from(removed);
                             }
                         }
                     }
@@ -1763,7 +1869,11 @@ impl SimWorld {
                             Side::Holder => number,
                             Side::Other => mob,
                         };
-                        self.change_effects((number, on), effect, now_ms);
+                        let taken = self.change_effects((number, on), effect, now_ms);
+                        if *side == Side::Holder {
+                            // A few dozen effects.
+                            taken_off += taken as u32;
+                        }
                     }
                     Effect::ReadyCooldowns(scope) => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -1846,6 +1956,7 @@ impl SimWorld {
             let ran = ability.effects.iter().any(|effect| runs(&effect));
             if let Some(mut player) = self.world.get_mut::<Player>(entity).filter(|_| ran) {
                 player.passives.fired(ability, now_ms);
+                player.action_list.fired(ability, taken_off);
                 if triggers.contains(&Trigger::PlayedLongEnough) {
                     player.plays.spend(ability);
                 }
@@ -2215,7 +2326,9 @@ impl SimWorld {
     /// 202 ms (30), `VoidGauntlet_VoidBlade_Fortify` 220 ms, `Blunderbuss_ClawShot_Mod1`
     /// 443 ms; the `AfterPerform` effect `Status_Perk_Musket_Traps_Haste` later, a median
     /// 1,367 ms (153 times, p10 783, p90 1,517 ms). Inferred: `AfterPerform` is the end of the
-    /// ability's action ([`super::abilities::AbilityEvent::Ended`]).
+    /// ability's action ([`super::abilities::AbilityEvent::Ended`]). The hits counted for the
+    /// ability itself go with it (`FUN_1467e6fd0`): retail ended those of
+    /// `Ability_Sword_WhirlingBlade` in 183 of 183.
     pub(super) fn performed_passives(
         &mut self,
         entity: Entity,
@@ -2227,6 +2340,11 @@ impl SimWorld {
             ..EventCause::default()
         };
         self.run_own_passives(entity, (trigger, cause), now_ms);
+        if trigger == Trigger::AfterPerformed
+            && let Some(mut player) = self.world.get_mut::<Player>(entity)
+        {
+            player.plays.forget_hits(ability);
+        }
     }
 
     /// The play of fragment `fragment` (CRC-32 of the lowercase name) by player `entity` ended at
@@ -2237,9 +2355,6 @@ impl SimWorld {
             ..EventCause::default()
         };
         self.run_own_passives(entity, (Trigger::AfterSequence, cause), now_ms);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.plays.play_over();
-        }
     }
 
     /// The heal of `healed` points that player `healer` gave player `target` at `now_ms` fires
@@ -2760,6 +2875,49 @@ pub(super) mod tests {
         .collect()
     }
 
+    #[test]
+    fn a_side_holds_its_abilities_with_their_helpers_in_the_order_of_their_ids() {
+        const HALF_POTENCY: f64 = 0.5;
+        let of = |id: &str, required: &str, helped: &str| -> AbilityData {
+            serde_json::from_value(serde_json::json!({
+                "ability_id": id, "on_hit": true, "base_damage": 0.1,
+                "is_stackable_ability": true, "is_stackable_max": 3,
+                "required_ability_id": required, "required_equipped_ability_id": helped,
+            }))
+            .expect("row")
+        };
+        let book = PassiveAbilities::build(
+            &[
+                of("Z_Own", "", ""),
+                of("M_Helper", "", "z_own"),
+                of("A_Needs", "Point_No_Row", ""),
+            ],
+            [],
+        );
+        let usable = |held: &[HeldAbility<'_>]| -> Vec<(String, f64)> {
+            HeldAbilities::of(&book, held)
+                .usable(&book)
+                .map(|(ability, potency)| (ability.id.clone(), potency))
+                .collect()
+        };
+        let named = |id: &str, potency: f64| (id.to_owned(), potency);
+        let own = [("Z_OWN", PLAIN_ABILITY), ("z_own", HALF_POTENCY)];
+        assert_eq!(
+            usable(&own),
+            [
+                named("M_Helper", PLAIN_ABILITY),
+                named("Z_Own", PLAIN_ABILITY + HALF_POTENCY)
+            ]
+        );
+        let needs = ("A_Needs", PLAIN_ABILITY);
+        assert_eq!(usable(&[needs]), [], "without what it requires");
+        assert_eq!(
+            usable(&[needs, ("point_no_row", PLAIN_ABILITY)]),
+            [named("A_Needs", PLAIN_ABILITY)]
+        );
+        assert_eq!(usable(&[("m_helper", PLAIN_ABILITY)]), [], "a helper alone");
+    }
+
     /// Build 25810808 `Ability_Spear_BonusHvyDmgConsec`: "Deal 10% increased base damage on
     /// consecutive heavy attacks against a single target. (Max 3 stacks.)" The first success is
     /// the second hit (`FUN_1468a32f0`), and another target starts again.
@@ -2807,30 +2965,127 @@ pub(super) mod tests {
         }
     }
 
-    /// The client's list of the counts: whole at a change, and none for the same counts.
+    /// `Passive_WarHammer_CrowdCrusher_HPOnCCHit` (build 25810808): each hit of its ability counts,
+    /// the start of another play leaves the count, and a hit of another attack ends it. Retail kept
+    /// it through 144 starts of the body. Without `OnHit` the other hit leaves it too.
+    #[test]
+    fn a_hit_of_another_attack_ends_a_tracked_count() {
+        const ON_ABILITY: &str = "Passive_WarHammer_CrowdCrusher_HPOnCCHit";
+        const SHOCKWAVE: &str = "Warhammer_Damage_Shockwave";
+        const LIGHT: &str = "Warhammer_Light1";
+        let rules = StatusEffectRules::default();
+        for (on_hit, after_other) in [(true, 0), (false, 2)] {
+            let book = PassiveAbilities::build(
+                &[row(serde_json::json!({
+                    "ability_id": ON_ABILITY,
+                    "damage_table_row": SHOCKWAVE,
+                    "dmg_pct_to_health": 0.35,
+                    "is_active_ability": !on_hit,
+                    "number_of_hits_comparison_type": "LessThanOrEqual",
+                    "number_of_tracked_hits": 3,
+                    "on_hit": on_hit,
+                    "track_hit_count": true
+                }))],
+                [],
+            );
+            let ability = book.get(ON_ABILITY).expect("the row");
+            let held = HeldAbilities::of(&book, &[(ON_ABILITY, PLAIN_ABILITY)]);
+            let mut plays = PlayWindows::default();
+            let mut after = |row: &str| {
+                let mut event = event(&[Trigger::Hit], 1.0);
+                event.row = Some(RowKey::of("WarHammer", row));
+                event.plays = Some(&plays);
+                let judge = Judge {
+                    book: &book,
+                    event: &event,
+                    rules: &rules,
+                    effects: (None, None),
+                    now_ms: NOW,
+                };
+                let counts = judge.counted(&held, &[]);
+                plays.counts = counts;
+                plays.play_starts(&[ability]);
+                plays.hits(ability)
+            };
+            assert_eq!(
+                [SHOCKWAVE, SHOCKWAVE, LIGHT].map(&mut after),
+                [1, 2, after_other]
+            );
+        }
+    }
+
+    /// `Rapier_Slash_Mod2` (build 25810808) counts for its next slash from 1 again, hit or miss,
+    /// and a second hit of one slash counts on.
+    #[test]
+    fn a_new_play_of_its_attack_starts_a_full_count_again() {
+        const SLASH_COUNT: &str = "Rapier_Slash_Mod2";
+        const SLASH: &str = "1H_Rapier_Slash";
+        const TARGET: u64 = 2;
+        let book = PassiveAbilities::build(
+            &[row(serde_json::json!({
+                "ability_id": SLASH_COUNT,
+                "base_damage": 0.1,
+                "damage_table_row": SLASH,
+                "number_of_hits_comparison_type": "Equal",
+                "number_of_tracked_hits": 1,
+                "on_hit": true,
+                "track_hit_count": true
+            }))],
+            [],
+        );
+        let ability = book.get(SLASH_COUNT).expect("the row");
+        let mut plays = PlayWindows::default();
+        let mut attack = |new_play: bool, hits: bool| {
+            if new_play {
+                plays.play_starts(&[ability]);
+            }
+            plays.attack_starts(&book, lowercase_crc32(SLASH));
+            if hits {
+                let count = plays.next_hit(ability, TARGET);
+                plays.counts.insert(SLASH_COUNT.to_lowercase(), count);
+            }
+            plays.hits(ability)
+        };
+        assert_eq!(attack(true, true), 1);
+        assert_eq!(attack(false, true), 2);
+        assert_eq!(attack(true, true), 1);
+        assert_eq!(attack(true, false), 0);
+    }
+
+    /// The client's list of the counts: whole at a change, without the ids when only a count
+    /// changed, and none for the same counts.
     #[test]
     fn a_changed_hit_count_goes_to_the_client_once() {
         const COUNTED: &str = "passive_hatchet_berserk_3lightstoheavydmg";
         let mut plays = PlayWindows::default();
         assert_eq!(plays.with_hit_change(None, true), None);
-        plays.counts.insert(
-            COUNTED.to_owned(),
-            HitCount {
-                hits: 1,
+        let ability = lowercase_crc32(COUNTED);
+        let sent = |counts, ids, hits: &[(u32, u8)]| {
+            Some(AbilityState::default().with_hits(PairVersions { counts, ids }, hits))
+        };
+        let hit = |plays: &mut PlayWindows, hits| {
+            let count = HitCount {
+                hits,
                 succeeded: false,
                 target: 2,
-            },
-        );
-        let hits = [(lowercase_crc32(COUNTED), 1)];
+                earlier: false,
+            };
+            plays.counts.insert(COUNTED.to_owned(), count);
+            plays.with_hit_change(None, false)
+        };
         assert_eq!(
-            plays.with_hit_change(None, false),
-            Some(AbilityState::default().with_hits(FIRST_VERSION, &hits))
+            hit(&mut plays, 1),
+            sent(FIRST_VERSION, Some(FIRST_VERSION), &[(ability, 1)])
         );
         assert_eq!(plays.with_hit_change(None, false), None);
-        plays.forget_hits(hits[0].0);
+        assert_eq!(
+            hit(&mut plays, 2),
+            sent(FIRST_VERSION + 1, None, &[(ability, 2)])
+        );
+        plays.forget_hits(ability);
         assert_eq!(
             plays.with_hit_change(None, false),
-            Some(AbilityState::default().with_hits(FIRST_VERSION + 1, &[]))
+            sent(FIRST_VERSION + 2, Some(FIRST_VERSION + 1), &[])
         );
     }
 

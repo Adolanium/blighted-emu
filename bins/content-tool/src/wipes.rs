@@ -12,12 +12,12 @@ use std::collections::{HashMap, HashSet};
 use nw_ai::AiData;
 use nw_ai::data::{Archetype, CageAction, OutOfReach, ProcWindow};
 use nw_ai::keys::EngineKey;
-use nw_ai::node::{NodeId, NodeKind};
+use nw_ai::node::NodeKind;
 use nw_ai::value::{Blackboard, CompareOp, KeyId, NameId};
 use nw_content::combat::{CombatSource, mob_row_ids};
 use nw_content::player_abilities::{PlayerAbilities, PulseTargets, PulseVolume, SpellRow};
 
-use crate::ai_data::task_of;
+use crate::ai_data::{task_of, tree_nodes};
 use crate::player_attacks::{CAST_CLIP, SPELL_NAME};
 use crate::stand_in_trees::{PARAM_DAMAGE_ROW, WINDOW_DAMAGE, WINDOW_RANGED};
 
@@ -128,17 +128,18 @@ impl Wipes {
         let (Some(root), Some(clock)) = (root, clock) else {
             return OutOfReach::NoWipe;
         };
-        let late: HashSet<NodeId> = nodes_under(data, root)
+        let under = |root: NodeId| tree_nodes(&data.nodes, &data.child_ids, root);
+        let late: Vec<&NodeKind> = under(root)
             .into_iter()
-            .filter(|gate| waits_for(data, creature, *gate, clock))
-            .flat_map(|gate| nodes_under(data, gate))
+            .filter(|gate| waits_for(gate, creature, clock))
+            .filter_map(NodeKind::child)
+            .flat_map(under)
             .collect();
-        let kinds: Vec<&NodeKind> = late.iter().map(|id| &data.node(*id).kind).collect();
-        let wipes = kinds
+        let wipes = late
             .iter()
             .filter_map(|kind| task_of(kind, creature))
             .any(|task| self.task(data, creature, task));
-        let walks_home = kinds.iter().any(|kind| {
+        let walks_home = late.iter().any(|kind| {
             matches!(kind, NodeKind::StatusEffect { effect, .. }
                 if HOME_EFFECTS.contains(&data.name(*effect)))
         });
@@ -150,22 +151,10 @@ impl Wipes {
     }
 }
 
-/// `root` and every node below it
-fn nodes_under(data: &AiData, root: NodeId) -> HashSet<NodeId> {
-    let (mut open, mut seen) = (vec![root], HashSet::new());
-    while let Some(id) = open.pop() {
-        if seen.insert(id) {
-            open.extend(data.children(id));
-            open.extend(data.node(id).kind.child());
-        }
-    }
-    seen
-}
-
 /// whether `gate` lets its child start only when the time `clock` is over a limit, and no other
 /// condition of it is closed for good by the slice of `creature`
-fn waits_for(data: &AiData, creature: &Archetype, gate: NodeId, clock: KeyId) -> bool {
-    let NodeKind::BlackboardCondition { gates, .. } = &data.node(gate).kind else {
+fn waits_for(gate: &NodeKind, creature: &Archetype, clock: KeyId) -> bool {
+    let NodeKind::BlackboardCondition { gates, .. } = gate else {
         return false;
     };
     let conditions = &gates.entry.conditions;
@@ -385,9 +374,11 @@ mod built_table_tests {
                 let path = data.name(tree.path);
                 let is_built = !of_the_game.contains(path);
                 built += usize::from(is_built);
-                let nodes = tree.root.map(|root| nodes_under(&data, root));
-                for id in nodes.into_iter().flatten() {
-                    if let Some(task) = task_of(&data.node(id).kind, creature)
+                let nodes = tree
+                    .root
+                    .map(|root| tree_nodes(&data.nodes, &data.child_ids, root));
+                for kind in nodes.into_iter().flatten() {
+                    if let Some(task) = task_of(kind, creature)
                         && wipes.task(&data, creature, task)
                     {
                         found.insert((is_built, data.name(task), path));

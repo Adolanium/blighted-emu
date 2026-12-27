@@ -152,6 +152,9 @@ const BODY_MOVED_VELOCITY: i64 = 0x5d0;
 ///   `FUN_142a29f70` sets it; its readers the script runs (the ALC's local velocity
 ///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
 pub(super) const BODY_VELOCITY: i64 = 0x500;
+/// - the fall velocity, m/s: the integrate `FUN_142a29f70` adds gravity to it, the script's stop
+///   (`FUN_142a24260`) clears it.
+pub(super) const BODY_FALL_VELOCITY: i64 = 0x4b0;
 
 /// Where the script instance holds its script data, the `PlayerState` (main table
 /// `0x148059ac0`, whose name getter gives that name): the instance's init `FUN_146089100` stores
@@ -1534,6 +1537,8 @@ pub struct PlayerBody {
     pub on_character: bool,
     /// The velocity, m/s.
     pub velocity: [f32; 3],
+    /// How fast gravity pulls it down, m/s.
+    pub fall_mps: f32,
     /// The velocity the last step moved the body by, along the ground, m/s.
     pub output_velocity: [f32; 3],
     /// How far the body went in the last step, over its time, m/s.
@@ -2001,6 +2006,7 @@ pub fn set_body(
     )?;
     for (field, [x, y, z]) in [
         (BODY_VELOCITY, body.velocity),
+        (BODY_FALL_VELOCITY, [0.0, 0.0, -body.fall_mps]),
         (BODY_OUTPUT_VELOCITY, body.output_velocity),
         (BODY_MOVED_VELOCITY, body.moved_velocity),
     ] {
@@ -2776,6 +2782,7 @@ pub(super) mod local_data_tests {
         ground_normal: [0.0, 0.6, 0.8],
         on_character: false,
         velocity: [1.5, -2.0, 0.0],
+        fall_mps: 5.25,
         output_velocity: [1.25, -1.75, 0.5],
         moved_velocity: [1.0, -1.5, 0.25],
         water_height_m: Some(83.5),
@@ -3216,16 +3223,20 @@ pub(super) mod local_data_tests {
 
     /// The script's stop (ctx `0x928`, `FUN_144836ff0`, `FUN_142a24260`), with which a gather, a
     /// cannon and a drawn weapon start, stops the body in that record. The client trace of a play
-    /// has it at once from a run (records 478, 8085 and 12180).
+    /// has it at once from a run (records 478, 8085 and 12180), and a fall starts again from rest
+    /// (a bow shot in the air, client trace: 5.227 m/s in record 60064, 0.327 m/s in 60065).
     #[test]
     fn the_script_s_stop_stops_the_body_at_once() {
         const STOP: i64 = 0x928;
-        assert_ne!(step_after(|_, _| ()).own_mps, [0.0; 3], "it brakes");
+        let goes_on = step_after(|_, _| ());
+        assert_ne!(goes_on.own_mps, [0.0; 3], "it brakes");
+        assert_eq!(goes_on.fall_mps, BODY.fall_mps);
         let stopped = step_after(|machine, objects| {
             ctx_slot(machine, objects, STOP, &[]);
         });
         assert_eq!(stopped.own_mps, [0.0; 3]);
         assert_eq!(stopped.step.move_m, [0.0; 2]);
+        assert_eq!(stopped.fall_mps, 0.0);
     }
 
     /// A kept velocity takes the place of the body's own one (`FUN_14484d4c0`): a horse that

@@ -18,8 +18,8 @@
 //! client sends: a client time would let a client make its own budget.
 
 use nw_world::WorldFile;
-pub use nw_world::collision_index::CapsuleContact;
-use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
+pub use nw_world::collision_index::{CapsuleContact, ContactSolid};
+use nw_world::collision_index::{MAX_WALKABLE_SLOPE_DEG, RayHit};
 pub use nw_world::position::Position;
 use thiserror::Error;
 
@@ -53,6 +53,16 @@ pub struct FloorPlane {
     pub height_m: f32,
     /// its unit normal
     pub normal: [f32; 3],
+}
+
+impl FloorPlane {
+    /// the plane of the surface at `hit`
+    pub(crate) const fn of(hit: RayHit) -> Self {
+        Self {
+            height_m: hit.point[2],
+            normal: hit.normal,
+        }
+    }
 }
 
 /// Ground height of a level.
@@ -140,6 +150,20 @@ pub trait Ground {
         _reach_m: f32,
         _contacts: &mut Vec<CapsuleContact>,
     ) {
+    }
+
+    /// The top of `_solid` alone (a contact's of [`Self::capsule_contacts`]) under `_behind`, at
+    /// most `_depth_m` under it; `None` where that solid stands itself on the line from `_over` to
+    /// `_behind` ([`nw_world::collision_index::CollisionIndex::body_top`]). None where the
+    /// implementation knows only the terrain.
+    fn solid_top(
+        &self,
+        _solid: ContactSolid,
+        _over: Position,
+        _behind: Position,
+        _depth_m: f32,
+    ) -> Option<FloorPlane> {
+        None
     }
 
     /// How much of the ground at (`_x`, `_y`) is road, 0 to 1: the share of the road cells of the
@@ -245,6 +269,16 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        (**self).solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         (**self).road_share(x, y)
     }
@@ -324,6 +358,16 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
         contacts: &mut Vec<CapsuleContact>,
     ) {
         (**self).capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        (**self).solid_top(solid, over, behind, depth_m)
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {

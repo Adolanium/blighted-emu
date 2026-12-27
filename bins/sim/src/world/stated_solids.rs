@@ -375,12 +375,13 @@ impl SimWorld {
     }
 
     /// Solids in `area` turned at `now_ms`: the mobs' walk map judges the area again
-    /// ([`Ground::solids_changed`]), and each player whose body the change leaves inside a solid
-    /// goes out of it ([`Self::free_player`]).
+    /// ([`Ground::solids_changed`]), each mob looks at its way again, and each player whose body the
+    /// change leaves inside a solid goes out of it ([`Self::free_player`]).
     fn solids_turned(&mut self, area: Bounds, now_ms: u64) {
         let (min, max) = (area.min(), area.max());
         self.mob_ground
             .solids_changed([min[0], min[1]], [max[0], max[1]]);
+        self.mobs.look_at_ways_again();
         let inside: Vec<Entity> = self
             .world
             .query::<(Entity, &Body, &Player)>()

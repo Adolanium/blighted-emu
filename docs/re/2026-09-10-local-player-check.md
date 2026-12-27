@@ -232,7 +232,7 @@ Sources: `local-data/nwdb.info` (start quests, FTUE items), level paks, current 
 
 Still missing for a playable spawn, once `InGame` holds:
 
-- A start position that matches the FTUE / first-light beach, not only a finite sim cell.
+- A start position that matches the beach of the tutorial, not only a finite sim cell.
 - Gear and FTUE items on the player (nwdb start-quest item lists). The 56 empty
   component bodies carry no paperdoll, inventory, or vitals snapshot.
 - A real mob prefab GUID from `assetcatalog.catalog`. Mob cards now use a unique
@@ -246,6 +246,37 @@ position ([own player position](2026-09-10-own-player-position.md), `AlcState::s
 spawn card sends the archetype kit in the paperdoll
 ([starter gear](2026-09-10-starter-gear.md)).
 
+## 9. World entry facts
+
+These facts come from the live world entry note of 2026-09-08, which is in the git history. The rest
+of that note was a diary of faults that are fixed.
+
+**Observed (client code, build 25810808).** In the state machine `FUN_14644b330`, `WaitingForPlayerSpawn`
+becomes `InGame` only when three things hold: the map is loaded (`FUN_145a934f0`, actor game `+0x252`),
+the `PlayerRegistry` exists (`FUN_141026220`), and its virtual `+0x30` returns an entity.
+
+**Observed (client code).** Only `FUN_146449f90` (`LoadContextAndLevel`) issues `map %s` and sets
+`+0x252`. Its one caller is `FUN_14643fa70`, the handler of incoming replication. So the client loads
+the level at the first state bundle (type 8) whose client context is the expected one, after 1628 and
+1635. The two messages alone do not load it.
+
+**Observed (client code).** The client context of a bundle is header byte 3. The header reader
+`FUN_146b08e40` writes it to bundle `+0x30`. It must be the `clientCtx` of 1635. A 1635 with the master
+flag 0 is dropped.
+
+**Observed (live).** A member body that is shorter or longer than the client's reader expects moves
+the read place of the next member. The client then logs `TypeRegistry: Invalid index requested in
+GetTypeIdForIndex` and drops the whole bundle.
+
+**Observed (captures).** The group integer of a bundle is the entity slot (`interestId`). The first
+integer of a member is its component index: spawn card 0, own player's ALC state 16. The own player is
+in slot 1: 430 of 465 spawn cards with the player prefab in 80 sessions, and every bundle of the one
+session that was walked whole. The index block of the header lists the stopped slots. The player
+prefab is `slices/player.dynamicslice`.
+
+**Observed (captures, one session).** After each 1635, a reliable bundle of about 38 KB comes on
+channel 1, then reliable bundles of about 8.5 KB.
+
 ## Files read
 
 - `local-data/handoff-world-entry-complete.md` (not kept)
@@ -253,7 +284,6 @@ spawn card sends the archetype kit in the paperdoll
 - `local-data/handoff-local-player-check-re.md` (not kept)
 - `docs/re/2026-09-10-local-player-merge-crash.md`
 - `docs/re/2026-09-10-player-component-slots.md`
-- `docs/re/2026-09-08-world-entry-live.md`
 - `docs/re/2026-09-04-bootstrap-message-bodies.md`
 - `local-data/packet-catalog/packets/3935.json`
 - `crates/nw-messages/src/{self_ident.rs,player_components.rs,gde.rs,vitals.rs}`

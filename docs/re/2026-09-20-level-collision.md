@@ -74,6 +74,11 @@ base `Static`; `Empty` is "Filter to use when disabling collision"). A body bloc
 when the categories of its filter (with its bases) meet the categories the player collides with.
 A pair test in both directions would make `Structure` (empty collides-with list) solid for no
 one, yet the player stands on the `Structure` deck. (Observed)
+The client makes a filter of each category's name too (`FUN_140ce31f0`) and finds it by name
+(`FUN_140c98530`). 332 placed bodies have the category `Terrain` as their filter: floors (pavilion
+bases, wall platforms, rock slabs). They hold the player and the mobs: where such a top lay more
+than 1 m over the floor of our file, retail players stood on the top at 120 places on 19 bodies
+and on our floor at none (2026-12-26). (Observed)
 
 The player (`slices/player.dynamicslice`): capsule shape component with filter `Player`,
 `m_radius` 0.41, `m_maxSlope` 70; character controller `m_enableStepUp` true,
@@ -113,6 +118,11 @@ Names of kinds 1, 2, 5 and 7 from the engine primitives (`primitive_cube.rnr`: b
 `primitive_sphere.rnr`); kind 3 and 11 from the loader's strings ("RnR ConvexHullShape copy!",
 "Compound Shape children"). Every margin in the build is 0. Triangle winding: counter-clockwise
 seen from outside (the galleon deck's top faces up, its underside down).
+
+**Later finding.** Some closed meshes are inside out, 651 of the open world. The client's ray test
+(`FUN_141419480`) meets a triangle from both sides, so it does not matter there. Retail players and
+mobs stand on the tops of these rocks. `CollisionIndex::new` turns each such shell outward as it
+takes the file; the files keep the asset's order. Open meshes stay as they are.
 
 Reader: `crates/nw-formats/src/rnr.rs`; its local-data test is in `crates/nw-oodle`.
 

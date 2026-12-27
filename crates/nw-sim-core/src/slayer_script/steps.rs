@@ -226,13 +226,15 @@ const INSTANCE_ASKS: i64 = 0x470;
 const QUESTION_NAME: i64 = 0x10;
 /// Whether the attack of the player waits (`FUN_144610540`, answered by `FUN_14214cbe0`, which
 /// names its abilities): the state and the sequence asked for, none for the ones that run, then
-/// whether the body slows with its layer (`FUN_142a242b0`) and whether the attack waits for the
+/// whether the body slows with its layer and whether the script keeps the last hit (both
+/// `FUN_142a242b0`: bits 0 and 1 of the body's `+0x612`), and whether the attack waits for the
 /// camera.
 const WAITS_QUESTION: u32 = 0x336f_b11c;
 const WAITS_OBJECT: i64 = 0x20;
 const WAITS_STATE: i64 = 0x28;
 const WAITS_SEQUENCE: i64 = 0x2c;
 const SLOWS_ANSWER: i64 = 0x30;
+const KEEPS_HIT_ANSWER: i64 = 0x31;
 const WAITS_ANSWER: i64 = 0x34;
 const NONE_ASKED: u32 = u32::MAX;
 /// The sequence time while the camera turns the player (`FUN_141ff9e60`: the markers `0x21` and
@@ -282,16 +284,8 @@ const IMMUNE_TEXT: i64 = 0x48;
 /// `Homing`.
 const HOMING_LOCKS_PLACE: i64 = 0x91;
 const HOMING_EXPONENTIAL: i64 = 0x92;
-const HOMING_FALLS_BACK: i64 = 0x93;
-const HOMING_REPEATS_INPUT: i64 = 0x94;
 const HOMING_TURN_RATE: i64 = 0x98;
 const HOMING_RADIUS: i64 = 0x9c;
-const HOMING_MAX_ANGLE: i64 = 0xa0;
-const HOMING_HEIGHT: i64 = 0xa4;
-const HOMING_RADIUS_WEIGHT: i64 = 0xa8;
-const HOMING_ANGLE_WEIGHT: i64 = 0xac;
-const HOMING_HEIGHT_WEIGHT: i64 = 0xb0;
-const HOMING_CONE_WIDTH: i64 = 0xb4;
 const HOMING_MOVES: i64 = 0xb8;
 const HOMING_DISTANCE: i64 = 0xbc;
 const HOMING_DURATION: i64 = 0xc0;
@@ -299,13 +293,6 @@ const HOMING_VELOCITY: i64 = 0xc4;
 const HOMING_MOST_DISTANCE: i64 = 0xc8;
 const HOMING_TURNS_ON: i64 = 0xcc;
 const HOMING_MOVES_ON: i64 = 0xcd;
-const HOMING_UPWARDS: i64 = 0xce;
-const HOMING_AI_RADIUS: i64 = 0xcf;
-const HOMING_CAMERA_LOCK: i64 = 0xd0;
-const HOMING_ARC: i64 = 0xd1;
-const HOMING_SWITCHES: i64 = 0xd2;
-const HOMING_ARC_AHEAD: i64 = 0xd4;
-const HOMING_ARC_RAISE: i64 = 0xd8;
 
 /// `SpawnSlice`; its last field is its run state: the condition held.
 const SLICE_PATH: i64 = 0x68;
@@ -412,33 +399,18 @@ pub struct RangedStep {
     pub aim_joint: u32,
 }
 
-/// A `Homing` step's fields: the turn and move to the best target.
+/// The fields of a `Homing` step that move the body: the turn and move to the target the client
+/// sent. Those that pick the target are the client's alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomingStep {
     /// `m_lockInitialTargetPos`.
     pub locks_place: bool,
     /// `m_useExponential`.
     pub exponential: bool,
-    /// `m_fallbackToInputDir`.
-    pub falls_back_to_input: bool,
-    /// `m_repeatInitialInput`.
-    pub repeats_input: bool,
     /// `m_turnRate`.
     pub turn_rate: f32,
     /// `m_radius`, metres.
     pub radius_m: f32,
-    /// `m_maxAngle`, degrees.
-    pub max_angle_deg: f32,
-    /// `m_height`, metres.
-    pub height_m: f32,
-    /// `m_radiusWeight`.
-    pub radius_weight: f32,
-    /// `m_angleWeight`.
-    pub angle_weight: f32,
-    /// `m_heightWeight`.
-    pub height_weight: f32,
-    /// `m_minConeWidth`, metres.
-    pub cone_width_m: f32,
     /// `m_moveToTarget`.
     pub moves: bool,
     /// `m_moveToDistance`, metres.
@@ -453,20 +425,6 @@ pub struct HomingStep {
     pub turns_on: bool,
     /// `m_allowMovementAfterReachingTargetPos`.
     pub moves_on: bool,
-    /// `m_allowUpwardsMovement`.
-    pub upwards: bool,
-    /// `m_useRadiusforAITarget`.
-    pub ai_radius: bool,
-    /// `m_cameraTargetLock`.
-    pub camera_lock: bool,
-    /// `m_useArc`.
-    pub arc: bool,
-    /// `m_allowTargetSwitching`.
-    pub switches_target: bool,
-    /// `m_arcLookAhead`.
-    pub arc_ahead: f32,
-    /// `m_arcTargetAdjustZ`, metres.
-    pub arc_raise_m: f32,
 }
 
 /// What a step asks of the server.
@@ -593,11 +551,6 @@ pub enum StepAction {
     /// From now on the body stops at what it meets at this angle or more, degrees, between its
     /// way and the outward side; or it slides again.
     HaltArc(Option<f32>),
-    /// The player starts or leaves the fragment of the name CRC: the seconds (`InSequenceTime`)
-    /// of each ability that names it in its `InSequence` start now while a layer plays it, and
-    /// stop when none does (`FUN_146935600`; `FUN_1467a25c0`: a character with a script has the
-    /// sequence columns, the others `InAction`).
-    ActionChanges(u32),
     /// The fragment of the name CRC goes on for the record: each ability that names it in its
     /// `InSequence` and whose seconds are over activates, once.
     ActionGoesOn(u32),
@@ -713,6 +666,14 @@ pub(super) fn body_slows(
     attack_waits(machine, instance, SLOWS_ANSWER)
 }
 
+/// Whether the script instance `instance` keeps the last hit: a stagger plays.
+pub(super) fn keeps_hit(
+    machine: &mut Machine<'_, PlayerHost>,
+    instance: Address,
+) -> Result<bool, MachineError> {
+    attack_waits(machine, instance, KEEPS_HIT_ANSWER)
+}
+
 /// The byte at `answer` of [`WAITS_QUESTION`] for the state and the sequence that run.
 fn attack_waits(
     machine: &mut Machine<'_, PlayerHost>,
@@ -729,6 +690,7 @@ fn attack_waits(
             (WAITS_STATE, DWORD, none),
             (WAITS_SEQUENCE, DWORD, none),
             (SLOWS_ANSWER, BYTE, Value::Bits(0)),
+            (KEEPS_HIT_ANSWER, BYTE, Value::Bits(0)),
             (WAITS_ANSWER, BYTE, Value::Bits(0)),
         ],
         (answer, BYTE),
@@ -1125,16 +1087,8 @@ impl StepRun<'_, '_> {
         Ok(HomingStep {
             locks_place: self.flag(HOMING_LOCKS_PLACE)?,
             exponential: self.flag(HOMING_EXPONENTIAL)?,
-            falls_back_to_input: self.flag(HOMING_FALLS_BACK)?,
-            repeats_input: self.flag(HOMING_REPEATS_INPUT)?,
             turn_rate: self.float(HOMING_TURN_RATE)?,
             radius_m: self.float(HOMING_RADIUS)?,
-            max_angle_deg: self.float(HOMING_MAX_ANGLE)?,
-            height_m: self.float(HOMING_HEIGHT)?,
-            radius_weight: self.float(HOMING_RADIUS_WEIGHT)?,
-            angle_weight: self.float(HOMING_ANGLE_WEIGHT)?,
-            height_weight: self.float(HOMING_HEIGHT_WEIGHT)?,
-            cone_width_m: self.float(HOMING_CONE_WIDTH)?,
             moves: self.flag(HOMING_MOVES)?,
             stop_distance_m: self.float(HOMING_DISTANCE)?,
             duration_s: self.float(HOMING_DURATION)?,
@@ -1142,13 +1096,6 @@ impl StepRun<'_, '_> {
             most_distance_m: self.float(HOMING_MOST_DISTANCE)?,
             turns_on: self.flag(HOMING_TURNS_ON)?,
             moves_on: self.flag(HOMING_MOVES_ON)?,
-            upwards: self.flag(HOMING_UPWARDS)?,
-            ai_radius: self.flag(HOMING_AI_RADIUS)?,
-            camera_lock: self.flag(HOMING_CAMERA_LOCK)?,
-            arc: self.flag(HOMING_ARC)?,
-            switches_target: self.flag(HOMING_SWITCHES)?,
-            arc_ahead: self.float(HOMING_ARC_AHEAD)?,
-            arc_raise_m: self.float(HOMING_ARC_RAISE)?,
         })
     }
 

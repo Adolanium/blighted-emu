@@ -734,16 +734,24 @@ impl SpellRow {
     /// Oblivion's `VoidGauntlet_NullChamber_DoT` and `_Empower`, the Slam upgrade's
     /// `Spell_Flail_Slam_AOE_DoT` and `_Support`, and Ice Shower's `IceMagic_Spell_Shower_Frostbite`
     /// and `_Quick` have no `Radius` and no `Duration` above 0, and only their parent's area
-    /// holds the targets they apply to.
+    /// holds the targets they apply to. One without a lasting of its own clears as this spell
+    /// does. Observed (retail, one recording, two walls): the haste of `_Quick`, whose row clears
+    /// nothing, went off as its holder left the wall, whose row clears on exit.
     pub fn inner_spells(&self) -> impl Iterator<Item = Self> + '_ {
         [&self.secondary, &self.tertiary]
             .into_iter()
             .flatten()
-            .map(|inner| Self {
-                shape: inner.shape.clone().or_else(|| self.shape.clone()),
-                radius_m: inner.radius_m.or(self.radius_m),
-                slice_lasting_ms: inner.lasting_ms().or_else(|| self.lasting_ms()),
-                ..(**inner).clone()
+            .map(|inner| {
+                let own_ms = inner.lasting_ms();
+                let as_parent = own_ms.is_none();
+                Self {
+                    shape: inner.shape.clone().or_else(|| self.shape.clone()),
+                    radius_m: inner.radius_m.or(self.radius_m),
+                    slice_lasting_ms: own_ms.or_else(|| self.lasting_ms()),
+                    clear_on_exit: inner.clear_on_exit || (as_parent && self.clear_on_exit),
+                    clear_on_end: inner.clear_on_end || (as_parent && self.clear_on_end),
+                    ..(**inner).clone()
+                }
             })
     }
 }
@@ -1140,6 +1148,30 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Ice Shower's rows (client data): the wall clears on exit and on end, its haste has no
+    /// lasting of its own and clears nothing. An inner spell with its own lasting keeps its row.
+    #[test]
+    fn an_inner_spell_without_a_lasting_clears_as_its_parent_does() {
+        let inner = |duration: i64| {
+            Box::new(spell_row(serde_json::json!({
+                "spell_id": "Inner",
+                "duration": duration,
+            })))
+        };
+        let wall = SpellRow {
+            clear_on_exit: true,
+            clear_on_end: true,
+            secondary: Some(inner(-1)),
+            tertiary: Some(inner(6_000)),
+            ..spell_row(serde_json::json!({ "spell_id": "Wall", "duration": -1 }))
+        };
+        let clears: Vec<(bool, bool)> = wall
+            .inner_spells()
+            .map(|spell| (spell.clear_on_exit, spell.clear_on_end))
+            .collect();
+        assert_eq!(clears, [(true, true), (false, false)]);
     }
 
     #[test]

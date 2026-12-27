@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::combat::DamageCategory;
-use nw_content::passive_abilities::{CrowdShape, CrowdVolume, Effect, EffectMatch, Ground, Side};
+use nw_content::passive_abilities::{
+    CrowdShape, CrowdVolume, Effect, EffectMatch, Ground, PassiveAbilities, PassiveAbility, Side,
+};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::character::yaw_axes;
 use nw_sim_core::{EquipLoad, Position};
@@ -90,6 +92,8 @@ struct Found {
     mana_shares: Vec<(Vec<u32>, f64)>,
     /// The share added to the heals of its consumables.
     consumable_heal: f64,
+    /// The abilities that add to its max health, by lowercase id.
+    healthy: Vec<String>,
 }
 
 /// A player of a pass.
@@ -115,6 +119,20 @@ fn want(wanted: &mut Wanted, taker: Entity, effect: Standing) {
     if effect.potency > kept.potency {
         *kept = effect;
     }
+}
+
+/// The crowd volumes of the abilities `held` by `book`, each with its lowercase ability id.
+fn crowd_volumes<'a>(
+    book: &'a PassiveAbilities,
+    held: &[&PassiveAbility],
+) -> Vec<(String, &'a CrowdVolume)> {
+    held.iter()
+        .flat_map(|ability| {
+            book.crowds(&ability.id)
+                .iter()
+                .map(|volume| (ability.id.to_lowercase(), volume))
+        })
+        .collect()
 }
 
 /// Whether volume `volume` is for a holder of equip load `load`.
@@ -145,7 +163,10 @@ fn within(shape: CrowdShape, (centre, yaw): (Position, f32), at: Position) -> bo
 }
 
 impl SimWorld {
-    /// Tests the standing abilities of every player when the pass is due at `now_ms`.
+    /// Tests the standing abilities of every player when the pass is due at `now_ms`. A player at
+    /// death's door counts as a living one; a dead one keeps what it had until it lives again.
+    /// Observed, 19 retail quest runs with 24 deaths: the effects of the abilities end neither at
+    /// the door nor at the death (but those with `RemoveOnDeath`), and no new max health goes out.
     pub(super) fn tick_standing(&mut self, now_ms: u64) {
         if now_ms < self.standing_ms.saturating_add(PASS_MS) {
             return;
@@ -155,7 +176,7 @@ impl SimWorld {
         let mut query = self.world.query::<(Entity, &Player, &Body, &Vitals)>();
         let mut holders: Vec<Holder> = query
             .iter(&self.world)
-            .filter(|(_, _, _, vitals)| !vitals.health.is_dead())
+            .filter(|(_, _, _, vitals)| !vitals.is_dead())
             .map(|(entity, player, body, _)| Holder {
                 entity,
                 number: player.number,
@@ -168,11 +189,28 @@ impl SimWorld {
         let mut wanted = Wanted::new();
         let mut found: HashMap<Entity, Found> = HashMap::new();
         for holder in holders {
-            let crowds = self.crowds_of(&content, holder, &mut wanted, now_ms);
+            let held = self.usable_abilities(&content, holder.entity, now_ms);
+            let volumes = crowd_volumes(&content.passive_abilities, &held);
+            let crowds = self.crowds_of(&volumes, holder, &mut wanted, now_ms);
             if let Some(mut player) = self.world.get_mut::<Player>(holder.entity) {
                 player.standing.crowds.clone_from(&crowds);
             }
+            for effect in held.iter().flat_map(|ability| &ability.equip_effects) {
+                let effect = Standing {
+                    crc: lowercase_crc32(effect),
+                    potency: PLAIN_POTENCY,
+                    source: holder.number,
+                };
+                want(&mut wanted, holder.entity, effect);
+            }
             let stands = self.stands_of(&content, holder, &mut wanted, now_ms);
+            if let Some(mut player) = self.world.get_mut::<Player>(holder.entity) {
+                let player = &mut *player;
+                player
+                    .action_list
+                    .holds(&held, &stands.healthy, &crowds, &player.passives, now_ms);
+            }
+            self.end_lost_counts(holder.entity, now_ms);
             found.insert(
                 holder.entity,
                 Found {
@@ -188,7 +226,9 @@ impl SimWorld {
         let mut query = self.world.query::<(Entity, &mut Player)>();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
-            let found = found.remove(&entity).unwrap_or_default();
+            let Some(found) = found.remove(&entity) else {
+                continue;
+            };
             let effects = wanted
                 .remove(&entity)
                 .map_or_else(Vec::new, |effects| effects.into_values().collect());
@@ -207,12 +247,11 @@ impl SimWorld {
     /// own effects go to `wanted`.
     fn crowds_of(
         &mut self,
-        content: &PlayerContent,
+        volumes: &[(String, &CrowdVolume)],
         holder: Holder,
         wanted: &mut Wanted,
         now_ms: u64,
     ) -> HashMap<String, u32> {
-        let volumes = self.crowd_volumes(content, holder.entity, now_ms);
         if volumes.is_empty() {
             return HashMap::new();
         }
@@ -226,7 +265,7 @@ impl SimWorld {
         let friends = self.friend_places(holder.entity);
         let mut crowds: HashMap<String, u32> = HashMap::new();
         for (ability, volume) in volumes {
-            let count = crowds.entry(ability).or_default();
+            let count = crowds.entry(ability.clone()).or_default();
             if !for_load(volume, holder.load) {
                 continue;
             }
@@ -269,39 +308,6 @@ impl SimWorld {
             }
         }
         crowds
-    }
-
-    /// The crowd volumes of the abilities of player `entity`, each with its lowercase ability id.
-    fn crowd_volumes<'a>(
-        &self,
-        content: &'a PlayerContent,
-        entity: Entity,
-        now_ms: u64,
-    ) -> Vec<(String, &'a CrowdVolume)> {
-        let book = &content.passive_abilities;
-        self.usable_abilities(content, entity, now_ms)
-            .into_iter()
-            .flat_map(|ability| {
-                book.crowds(&ability.id)
-                    .iter()
-                    .map(|volume| (ability.id.to_lowercase(), volume))
-            })
-            .collect()
-    }
-
-    /// The effects player `entity` has because it holds an ability of the weapon in its hand
-    /// ([`nw_content::passive_abilities::PassiveAbility::equip_effects`]).
-    fn equip_effects<'a>(
-        &self,
-        content: &'a PlayerContent,
-        entity: Entity,
-        now_ms: u64,
-    ) -> Vec<&'a str> {
-        self.usable_abilities(content, entity, now_ms)
-            .into_iter()
-            .flat_map(|ability| &ability.equip_effects)
-            .map(String::as_str)
-            .collect()
     }
 
     /// The centre and the radius of each open spell area of player `number` at `now_ms` whose
@@ -358,14 +364,6 @@ impl SimWorld {
         let server_ms = self.server_ms;
         let data = Arc::clone(&self.combat.data);
         let mut found = Found::default();
-        for effect in self.equip_effects(content, holder.entity, now_ms) {
-            let effect = Standing {
-                crc: lowercase_crc32(effect),
-                potency: PLAIN_POTENCY,
-                source: holder.number,
-            };
-            want(wanted, holder.entity, effect);
-        }
         let mut armor_share = 0.0;
         for fired in self.standing_on_player(content, (holder.entity, NO_OTHER), now_ms) {
             let ability = fired.ability;
@@ -389,6 +387,7 @@ impl SimWorld {
                                     );
                                 }
                                 player.passives.fired(ability, now_ms);
+                                player.action_list.fired(ability, 0);
                             }
                             continue;
                         }
@@ -453,7 +452,10 @@ impl SimWorld {
                     }
                     Effect::ArmorHealth(health) => armor_share += health * share,
                     Effect::BlocksRanged => found.state.blocks_ranged = true,
-                    Effect::MaxHealth(health) => found.state.max_health += health * share,
+                    Effect::MaxHealth(health) => {
+                        found.state.max_health += health * share;
+                        found.healthy.push(ability.id.to_lowercase());
+                    }
                     Effect::ConsumableHeal(heal) => found.consumable_heal += heal * share,
                     Effect::KnockbackTaken {
                         share: taken,

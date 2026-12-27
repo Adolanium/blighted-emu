@@ -100,7 +100,7 @@ r8 = [rax + child_offset + 8]
 
 **Inferred.** The queue is the client's own path for a reliable message that arrives before the context exists. The crash is in that later delivery. The queue does not create the bad `+0x10` value.
 
-**Observed.** Prior note `docs/re/2026-09-08-world-entry-live.md`: in `NH-MSQ-10.2-Quest`, each type `1635` is followed on channel 1 by the large reliable bundle. The current emulator sends the player bundle before `1635`, so the client queues it and applies it on the offline path (`GDE not present`).
+**Observed.** `2026-09-10-local-player-check.md`, section 9: in `NH-MSQ-10.2-Quest`, each type `1635` is followed on channel 1 by the large reliable bundle. The current emulator sends the player bundle before `1635`, so the client queues it and applies it on the offline path (`GDE not present`).
 
 **Inferred.** Apply-after-`1635` matches the capture order and can leave this offline handler. It does not change the ALC layout. If a generic state is already stored under the ALC key, the same merge still faults.
 
@@ -113,6 +113,9 @@ r8 = [rax + child_offset + 8]
 **Unknown.** Whether this run took the offline path because the GdeRef, the `ClientAddEntry` id, or the type `1628` id did not match. The log line that would show the branch was not recovered from the fault registers.
 
 ## 6. Minimal local-player group
+
+**Later finding.** This crash is fixed. The sim sends the full retail first body of the player's components now
+(`crates/nw-messages/src/player_components.rs`). The facts on the merge, the cache and the ALC constructor stand.
 
 **Inferred.** The crashing pair is a generic stored state plus an ALC incoming state under one cache key. The safe shape is:
 
@@ -133,7 +136,6 @@ r8 = [rax + child_offset + 8]
 - `local-data/handoff-merge-crash-re.md` (not kept)
 - `local-data/handoff-player-components-re.md` (reference index) (not kept)
 - `docs/re/2026-09-10-player-component-slots.md`
-- `docs/re/2026-09-08-world-entry-live.md`
 - `crates/nw-messages/src/player_components.rs` (index list only)
 - `~/steam-1063730.log` (fault registers and return addresses)
 - Ghidra project `<re-scratch>/ghidra-25810808`, program `/NewWorld.exe`, read-only

@@ -7,9 +7,8 @@
 //! `FUN_144160ad0`, the mantle `FUN_14415f540`.
 
 use crate::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M, WALL_HEIGHT_M};
-use crate::movement::{Ground, Position};
+use crate::movement::{FLOOR_RAY_ABOVE_M, Ground, Position};
 use nw_formats::mannequin_motion::Traversal;
-use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
 
 /// The radius of the spheres the detection casts, m (`m_sphereRadius` 0.14).
 const TRAVERSAL_SPHERE_RADIUS_M: f32 = 0.14;
@@ -76,25 +75,10 @@ const PLATFORM_HEIGHT_M: f32 = 0.35;
 /// How high over the step's top the standing space's casts start down, m: twice the buffer and
 /// the samples' radius (client `FUN_144168a60`).
 const PLATFORM_CAST_ABOVE_M: f32 = 2.0 * (TRAVERSAL_SPHERE_BUFFER_M + PLATFORM_RADIUS_M);
-/// The standing space's samples: shares of [`PLATFORM_RADIUS_M`] along the body's way and to its
-/// side from the middle (client `FUN_144168a60`: the middle, a whole and a half radius ahead, a
-/// radius to each side and the two forward diagonals; its constants 0.5 at `0x147efb368` and
-/// ±0.7071068 at `0x1483164d0` and `0x148316500`).
-const PLATFORM_SAMPLES: [[f32; 2]; 7] = [
-    [0.0, 0.0],
-    [1.0, 0.0],
-    [0.0, 1.0],
-    [0.0, -1.0],
-    [0.5, 0.0],
-    [
-        std::f32::consts::FRAC_1_SQRT_2,
-        std::f32::consts::FRAC_1_SQRT_2,
-    ],
-    [
-        std::f32::consts::FRAC_1_SQRT_2,
-        -std::f32::consts::FRAC_1_SQRT_2,
-    ],
-];
+/// The share of [`PLATFORM_RADIUS_M`] of the standing space's nearer sample ahead (`0x147efb368`).
+const PLATFORM_NEAR_SHARE: f32 = 0.5;
+/// The share of the two forward diagonals each way (`0x1483164d0`, `0x148316500`).
+const PLATFORM_DIAGONAL_SHARE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// The spacing of the samples along the way that look for a face and for the far side of a
 /// top, m. Inferred: an own choice, finer than the sphere's radius.
 const PROBE_STEP_M: f32 = 0.05;
@@ -508,7 +492,7 @@ impl Cast {
             ground.capsule_contacts([low, high], self.radius_m, length_m - gone_m, &mut contacts);
             let (free_m, nearest) = contacts
                 .iter()
-                .filter(|contact| !contact.of_character)
+                .filter(|contact| !contact.of_character())
                 .filter_map(|contact| {
                     if step == 0 && contact.gap_m < -CAST_SKIN_M {
                         return Some((0.0, contact));
@@ -617,31 +601,47 @@ impl Cast {
 }
 
 /// Whether the top at `top_m` past the edge `edge` holds a body that moves along `way` (its
-/// standing space, `m_stepUpCheckStandingSpace`, `FUN_144168a60`): at each of
-/// [`PLATFORM_SAMPLES`] around the middle [`PLATFORM_CENTER_M`] past the edge, the first floor
-/// down from [`PLATFORM_CAST_ABOVE_M`] over the top lies within [`PLATFORM_HEIGHT_M`] of the top.
+/// standing space, `m_stepUpCheckStandingSpace`, `FUN_144168a60`): around the middle
+/// [`PLATFORM_CENTER_M`] past the edge, the client's rays down from [`PLATFORM_CAST_ABOVE_M`] over
+/// the top meet a face within [`PLATFORM_HEIGHT_M`] of the top, however steep it is. Seven rays:
+/// the middle, a whole and a half radius ahead, a radius to each side and the two forward
+/// diagonals. The client makes only the straight sides a whole radius long; the others are as
+/// long as the way it is given.
 fn top_holds_body(
     ground: &(impl Ground + ?Sized),
     edge: Position,
     way: [f32; 2],
     top_m: f32,
 ) -> bool {
+    const DIAGONAL: f32 = PLATFORM_DIAGONAL_SHARE;
     let middle = along(edge, way, PLATFORM_CENTER_M);
-    let across_m = way[0].hypot(way[1]);
-    let side = [way[1] / across_m, -way[0] / across_m];
-    let search_feet_m = top_m + PLATFORM_CAST_ABOVE_M - FLOOR_SEARCH_ABOVE_M;
-    PLATFORM_SAMPLES.iter().all(|[along_share, across]| {
-        let x = middle.x + (way[0] * along_share + side[0] * across) * PLATFORM_RADIUS_M;
-        let y = middle.y + (way[1] * along_share + side[1] * across) * PLATFORM_RADIUS_M;
+    let side = [way[1], -way[0]];
+    let whole = way[0].hypot(way[1]).recip();
+    let samples = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [0.0, whole],
+        [0.0, -whole],
+        [PLATFORM_NEAR_SHARE, 0.0],
+        [DIAGONAL, DIAGONAL],
+        [DIAGONAL, -DIAGONAL],
+    ];
+    samples.iter().all(|[along_share, across]| {
+        let under = Position {
+            x: middle.x + (way[0] * along_share + side[0] * across) * PLATFORM_RADIUS_M,
+            y: middle.y + (way[1] * along_share + side[1] * across) * PLATFORM_RADIUS_M,
+            z: top_m + PLATFORM_CAST_ABOVE_M - FLOOR_RAY_ABOVE_M,
+        };
         ground
-            .floor_at(x, y, search_feet_m)
-            .is_some_and(|floor| (floor - top_m).abs() <= PLATFORM_HEIGHT_M)
+            .plane_under(under)
+            .is_some_and(|met| (met.height_m - top_m).abs() <= PLATFORM_HEIGHT_M)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::movement::FloorPlane;
     use crate::test_support::BlockAhead;
 
     const EAST: [f32; 2] = [1.0, 0.0];
@@ -784,6 +784,79 @@ mod tests {
             TraversalFacts::default(),
             "over the mantle's highest top"
         );
+    }
+
+    /// A ledge with a top [`Self::TOP_M`] high and level for [`Self::LEVEL_M`] to each side, then a
+    /// face too steep to stand on, `drop_m` under the top.
+    struct SteepSides {
+        drop_m: f32,
+    }
+
+    impl SteepSides {
+        const TOP_M: f32 = 1.5;
+        const LEVEL_M: f32 = 0.25;
+        const STEEP: [f32; 3] = [0.0, 0.94, 0.34];
+    }
+
+    impl Ground for SteepSides {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            let on_top = x >= BlockAhead::FACE_X && y.abs() <= Self::LEVEL_M;
+            Some(if on_top { Self::TOP_M } else { 0.0 })
+        }
+
+        fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+            let beside = feet.x >= BlockAhead::FACE_X && feet.y.abs() > Self::LEVEL_M;
+            Some(if beside {
+                FloorPlane {
+                    height_m: Self::TOP_M - self.drop_m,
+                    normal: Self::STEEP,
+                }
+            } else {
+                FloorPlane {
+                    height_m: self.height_at(feet.x, feet.y)?,
+                    normal: [0.0, 0.0, 1.0],
+                }
+            })
+        }
+    }
+
+    /// The client's trace of 2026-12-26: at record 49746 it mantled a rock with a steep face
+    /// 0.32 m under the top at one side, at 49753 it did not with one 1.05 m under it.
+    #[test]
+    fn a_steep_face_near_the_top_holds_a_body_as_a_floor_does() {
+        let edge = Position {
+            x: BlockAhead::FACE_X,
+            y: 0.0,
+            z: SteepSides::TOP_M,
+        };
+        let holds = |drop_m| top_holds_body(&SteepSides { drop_m }, edge, EAST, edge.z);
+        assert!(holds(0.32));
+        assert!(!holds(1.05));
+    }
+
+    /// The way against a leaning ledge is shorter than 1: the straight sides stay a radius off,
+    /// the diagonals come nearer both ways.
+    #[test]
+    fn the_diagonals_are_as_long_as_the_way() {
+        struct Hole {
+            at: [f32; 2],
+        }
+
+        impl Ground for Hole {
+            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                const HOLE_M: f32 = 0.02;
+                let in_it = (x - self.at[0]).hypot(y - self.at[1]) < HOLE_M;
+                Some(if in_it { -1.0 } else { 0.0 })
+            }
+        }
+
+        const LEAN: f32 = 0.5;
+        let holds = |at| top_holds_body(&Hole { at }, feet_at(0.0), [LEAN, 0.0], 0.0);
+        let middle_m = LEAN * PLATFORM_CENTER_M;
+        let diagonal_m = LEAN * PLATFORM_DIAGONAL_SHARE * PLATFORM_RADIUS_M;
+        assert!(!holds([middle_m, PLATFORM_RADIUS_M]));
+        assert!(!holds([middle_m + diagonal_m, diagonal_m]));
+        assert!(holds([middle_m + diagonal_m, diagonal_m / LEAN]));
     }
 
     #[test]

@@ -23,8 +23,10 @@
 //!   and with the first hit, to 92.1 %, in `12-9_demonstorm2` (1790516556.715 s); his card
 //!   showed phase 3 at his death (1796043272.301 s, 1790516579.728 s), no phase 2.
 //!
-//! **Phase keys.** Each entry counts in its key (`m_blackboardPhaseKey`: `Intro_Phase` or
-//! `Boss_Phase`); a key's value is how many phases of that key ended. Observed: the trial's
+//! **Phase keys.** Each entry counts in its key (`m_blackboardPhaseKey`: `Intro_Phase`,
+//! `Boss_Phase` or a key of the boss's own, `Stage2Transition_Phase` and `Stage3Transition_Phase`
+//! of `isabella_lair_phase2`, `Phase` of `werewolf_lord`); a key's value is how many phases of
+//! that key ended. Observed: the trial's
 //! `Phase1 - Fight to 90` waits for boss phase 1 and ended with `Lost_Monarch`'s first
 //! `Boss_Phase` phase (218.133 s), `Phase3 - Fight to 55` waits for 3 and ended with his third
 //! (266.732 s); Asena's `Phase 2b - Fight` waits for 3 and ended with her third (her phase 5,
@@ -35,7 +37,7 @@
 //! the stages of their encounter it names run, without the "Immune" display, and stand by while
 //! a phase of key [`INTRO_PHASE_KEY`] runs: no tree of ours plays their intro.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nw_ai::value::Value;
 use nw_formats::objectstream::lowercase_crc32;
@@ -48,7 +50,7 @@ use crate::mobs::Invulnerable;
 
 /// The phase key of a boss's intro phases (`m_blackboardPhaseKey`).
 const INTRO_PHASE_KEY: &str = "Intro_Phase";
-/// The phase keys a boss's tree reads.
+/// The phase keys a tree reads of a boss with no entry of the key, too: 0.
 const PHASE_KEYS: [&str; 2] = [INTRO_PHASE_KEY, BOSS_PHASE_KEY];
 /// A health share in percent.
 const PERCENT: f64 = 100.0;
@@ -131,6 +133,16 @@ fn ended_of_key(phases: &[BossPhaseConfig], phase: u32, key: &str) -> u32 {
     u32::try_from(ended).unwrap_or(u32::MAX)
 }
 
+/// The phase facts of a boss of entries `phases` in phase `phase`: how many phases of each key
+/// ended, for the keys of its entries and [`PHASE_KEYS`].
+fn phase_facts(phases: &[BossPhaseConfig], phase: u32) -> BTreeMap<&str, u32> {
+    PHASE_KEYS
+        .into_iter()
+        .chain(phases.iter().map(|entry| entry.key.as_str()))
+        .map(|key| (key, ended_of_key(phases, phase, key)))
+        .collect()
+}
+
 /// The intro rule of the boss of vitals row `vitals` (CRC-32 of the lowercase row), when it has
 /// one ([`INTRO_RULES`]).
 pub(super) fn intro_rule(vitals: u32) -> Option<&'static IntroRule> {
@@ -204,14 +216,14 @@ impl SimWorld {
         self.mobs.set_standing_by(standing_by);
     }
 
-    /// Sets the phase keys of boss `mob`'s tree ([`PHASE_KEYS`]) for phase `phase` of entries
+    /// Sets the phase keys of boss `mob`'s tree ([`phase_facts`]) for phase `phase` of entries
     /// `phases`, each when it changed: a changed fact runs the tree at once.
     fn set_phase_facts(&mut self, mob: u64, phases: &[BossPhaseConfig], phase: u32) {
-        for name in PHASE_KEYS {
+        for (name, ended) in phase_facts(phases, phase) {
             let Some(key) = self.mobs.ai().data().key(name) else {
                 continue;
             };
-            let value = Value::Int(i64::from(ended_of_key(phases, phase, name)));
+            let value = Value::Int(i64::from(ended));
             let Some(mind) = self.mobs.tree_mut(mob) else {
                 return;
             };
@@ -531,6 +543,36 @@ mod tests {
             "his last branch"
         );
         assert_eq!(ended_of_key(&phases, 2, INTRO_PHASE_KEY), 2);
+    }
+
+    /// A boss's own phase keys reach its tree: `isabella_lair_phase2` changes her stage at
+    /// `Stage2Transition_Phase` 1 (its phase data, a key her tree reads).
+    #[test]
+    fn a_boss_s_tree_takes_the_phase_keys_of_its_own() {
+        const STAGE_KEY: &str = "Stage2Transition_Phase";
+        const STAGE_WAVE: u32 = 2;
+        const FIGHT_TO_70: f32 = 70.0;
+        const FIGHT_TO_40: f32 = 40.0;
+        let phases = vec![
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(0)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(FIGHT_TO_70)),
+            entry(STAGE_KEY, BossPhaseEnd::WaveEnded(STAGE_WAVE)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(FIGHT_TO_40)),
+        ];
+        let facts = |phase| phase_facts(&phases, phase).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            facts(2),
+            [(BOSS_PHASE_KEY, 1), (INTRO_PHASE_KEY, 1), (STAGE_KEY, 0)]
+        );
+        assert_eq!(
+            facts(4),
+            [(BOSS_PHASE_KEY, 2), (INTRO_PHASE_KEY, 1), (STAGE_KEY, 1)]
+        );
+        assert_eq!(
+            phase_facts(&[], 0).into_iter().collect::<Vec<_>>(),
+            [(BOSS_PHASE_KEY, 0), (INTRO_PHASE_KEY, 0)],
+            "a boss with no phase data"
+        );
     }
 
     /// The Lost Legacy boss takes no hits in his phases 0 and 2, shown without "Immune", and

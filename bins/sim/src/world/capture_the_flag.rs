@@ -9,7 +9,8 @@
 //! `NW_CTF_002_Wide` matches), `CTF04` (`NW_CTF_003_Long` 1.591 to 770.235) and
 //! `CTF_QueueAndJoin_PickUpSpeedHealthAndFlagThenDied` (written `CTF_QJ` below, `NW_CTF_003_Long`
 //! 44.731 to 351.480). The client's game mode script `CaptureTheFlagData` (`FUN_146b45bd0` to
-//! `FUN_146b586c0`; findings in `local-data/notes/2026-11-12-big-systems-plan.md`).
+//! `FUN_146b586c0`; findings in `local-data/findings/2026-11-15-wars-and-game-modes.md`
+//! section 10).
 //!
 //! Observed:
 //!

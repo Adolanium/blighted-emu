@@ -32,14 +32,14 @@ use std::sync::Arc;
 
 use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
-    Completion, Creature, DamageTableRows, DelayedEvent, EntityTrigger, FacingLength, FacingMode,
-    FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig, OutOfReach, ProcWindow,
-    ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream,
-    SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EntityTrigger,
+    FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
+    OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
+    RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
-use nw_ai::node::{AssetRef as AiAssetRef, NodeId, NodeKind};
-use nw_ai::value::{NameId, Value};
+use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
+use nw_ai::value::{CompareOp, Condition as FactTest, KeyId, NameId, Param, Value};
 use nw_content::Tables;
 use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
@@ -53,8 +53,8 @@ use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
     Condition, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
     FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip,
-    StaminaActivities, StatusTest, TagActivity as NwTagActivity, TagChange, ValueCompare,
-    parse_tree, same_condition_name,
+    StaminaActivities, StateCase, StatusEffectChange, StatusTest, TagActivity as NwTagActivity,
+    TagChange, ValueCompare, parse_tree, same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
@@ -73,6 +73,7 @@ use crate::creature_animations::{
     ammo_item, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
+use crate::later_tree_changes::{LaterChangeError, make_later_changes};
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
 use crate::player_attacks::{
@@ -224,9 +225,31 @@ const MOTION_MULTIPLIER: &str = "MotionMultiplier";
 /// The facing activity (Observed in `baseai_turninplace.actionlist`).
 const FACING_ACTIVITY: &str = "SetDesiredFacingBlendParam";
 const FACING_MODE: &str = "FacingMode";
-/// The settings of an `IfDamagedByPowerLevel`.
-const COMPARISON_ATTRIBUTE: &str = "Comparison";
+/// The value of an `IfDamagedByPowerLevel`.
 const VALUE_ATTRIBUTE: &str = "Value";
+/// The activity that gives an action a reaction table, and its attributes.
+const REACTION_ACTIVITY: &str = "SetReactionFragment";
+const REACTION_TABLE_ATTRIBUTE: &str = "ReactionTablePath";
+const FULL_BODY_ATTRIBUTE: &str = "IsFullBody";
+/// The end of the path of the reaction tables with no reaction in them (Observed:
+/// `BaseAI/CAGE/EmptyReactionTableHarness.actionlist` and
+/// `BaseAI/CAGE/BaseAI_EmptyReactionTableHarness.actionlist`).
+const EMPTY_REACTION_TABLE: &str = "emptyreactiontableharness.actionlist";
+/// The words of a bool.
+const TRUE_TEXT: &str = "true";
+const FALSE_TEXT: &str = "false";
+/// Tests of a self-started action (their attributes are the client's own names).
+const HEALTH_TEST: &str = "IfHealthPercentage";
+const COMPARISON_ATTRIBUTE: &str = "Comparison";
+const PERCENTAGE_ATTRIBUTE: &str = "Percentage";
+const FACT_TEST: &str = "BlackboardCondition";
+const LEFT_OPERAND_ATTRIBUTE: &str = "LeftOperand";
+const OPERATOR_ATTRIBUTE: &str = "Operator";
+const RIGHT_OPERAND_ATTRIBUTE: &str = "RightOperand";
+/// What encloses the key's name in an operand (`%Phase2%false`: the key and its fall-back).
+const KEY_MARK: char = '%';
+/// Tests that the runtime answers by their element name: a living mob is not dead.
+const NAMED_TESTS: [&str; 2] = ["IfHasAttackTarget", "IfDead"];
 
 /// Animation files by extension.
 const CAF_EXTENSION: &str = ".caf";
@@ -294,6 +317,9 @@ pub enum AiDataError {
     /// A stand-in tree cannot be built.
     #[error(transparent)]
     StandIn(#[from] StandInError),
+    /// A later change of a tree does not fit.
+    #[error(transparent)]
+    LaterChange(#[from] LaterChangeError),
     /// The collision filter file is not in the paks, or cannot be read.
     #[error("{COLLISION_FILTERS_ENTRY}: {0}")]
     CollisionFilters(String),
@@ -738,6 +764,10 @@ struct ListAction {
     fragment: String,
     tasks: Vec<String>,
     completion: Option<(f32, Vec<(String, f32)>)>,
+    /// What its `SetReactionFragment` does with the body.
+    body: BodyUse,
+    /// Its `ModifyStatusEffects` activities: the branch condition and the `<Default>` change.
+    effects: Vec<(Condition, StatusEffectChange)>,
     /// Its `SetMannequinTag` activities (read by `nw_formats::mannequin`, which knows `Unset`:
     /// the mob lists write it, never `Clear`).
     tags: Vec<NwTagActivity>,
@@ -750,6 +780,35 @@ struct ListAction {
     stamina: StaminaActivities,
     /// Its `ChangeActionFragment` cases (read by `nw_formats::mannequin`).
     fragment_cases: Vec<NwFragmentCase>,
+}
+
+/// What the `SetReactionFragment` of an action does with the body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BodyUse {
+    /// It has none.
+    #[default]
+    Free,
+    /// It plays the reaction to a hit, or keeps a part of the body.
+    Reacts,
+    /// It keeps the whole body with an empty reaction table ([`CageAction::own_move`]).
+    Whole,
+}
+
+impl BodyUse {
+    /// The use the `<Default>` of a `SetReactionFragment` says.
+    fn of(default: &XmlNode) -> Self {
+        let whole = default
+            .attribute(FULL_BODY_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_TEXT));
+        let empty = default
+            .attribute(REACTION_TABLE_ATTRIBUTE)
+            .is_some_and(|path| path.to_lowercase().ends_with(EMPTY_REACTION_TABLE));
+        if whole && empty {
+            Self::Whole
+        } else {
+            Self::Reacts
+        }
+    }
 }
 
 fn parse_number(text: Option<&str>) -> Option<f32> {
@@ -838,6 +897,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
         let mut completion = None;
         let mut motion_multiplier = None;
         let mut facing = None;
+        let mut body = BodyUse::Free;
         for activities in action
             .children
             .iter()
@@ -866,6 +926,8 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
                     facing = default
                         .and_then(|node| node.attribute(FACING_MODE))
                         .and_then(FacingMode::of);
+                } else if activity.name == REACTION_ACTIVITY {
+                    body = default.map_or(BodyUse::Reacts, BodyUse::of);
                 }
             }
         }
@@ -874,6 +936,8 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
             fragment: fragment.to_owned(),
             tasks,
             completion,
+            body,
+            effects: Vec::new(),
             tags: Vec::new(),
             triggers: Vec::new(),
             motion_multiplier,
@@ -894,6 +958,16 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
             action.deactivation.clone_from(&list_action.deactivation);
             action.blocks.clone_from(&list_action.block_activities);
             action.stamina.clone_from(&list_action.stamina);
+            action.effects = list_action
+                .state_activities
+                .iter()
+                .filter_map(|activity| match &activity.default {
+                    Some(StateCase::StatusEffects(change)) => {
+                        Some((activity.condition.clone(), change.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
             action
                 .fragment_cases
                 .clone_from(&list_action.fragment_cases);
@@ -921,7 +995,7 @@ fn tag_activity(decoder: &mut TreeDecoder, activity: &NwTagActivity) -> TagActiv
         cases: cases
             .map(|(condition, case)| {
                 let case = TagCase {
-                    tag: decoder.intern(&case.tag),
+                    tag: decoder.tag(&case.tag),
                     on_enter: tag_effect(case.on_enter),
                     on_exit: tag_effect(case.on_exit),
                     // A delay of a few seconds.
@@ -934,20 +1008,160 @@ fn tag_activity(decoder: &mut TreeDecoder, activity: &NwTagActivity) -> TagActiv
 }
 
 /// How long before its fragment's end an action with the deactivation `condition` ends by
-/// itself, seconds: the `ExitOffsetSeconds` of the `IfFragmentDone` that is enough to end it.
-fn end_offset_s(condition: &Condition) -> Option<f32> {
+/// itself, seconds: the `ExitOffsetSeconds` of the `IfFragmentDone` that is enough to end it,
+/// of the action's own fragment (`own`: also by this name).
+fn end_offset_s(condition: &Condition, own: Option<&str>) -> Option<f32> {
     match condition {
         Condition::FragmentDone {
-            fragment: None,
+            fragment,
             exit_offset_ms,
-        } => Some(*exit_offset_ms as f32 / MS_PER_SECOND),
+        } if fragment.as_deref().is_none_or(|name| Some(name) == own) => {
+            Some(*exit_offset_ms as f32 / MS_PER_SECOND)
+        }
         Condition::All(parts) => match parts.as_slice() {
-            [part] => end_offset_s(part),
+            [part] => end_offset_s(part, own),
             _ => None,
         },
-        Condition::Any(parts) => parts.iter().filter_map(end_offset_s).reduce(f32::max),
+        Condition::Any(parts) => parts
+            .iter()
+            .filter_map(|part| end_offset_s(part, own))
+            .reduce(f32::max),
         _ => None,
     }
+}
+
+/// Whether the runtime answers every test of `condition`, the activation of a move that does
+/// not play yet. One it does not know would read as not holding, and behind a `<Not>` it would
+/// start the move at once: the tests of a hit (`IfDamaged`, `IfDeathsDoor`, `IfStaminaValue`,
+/// `IfActionStatus`), whose reactions the sim starts, and the stacks of a status effect.
+fn answers(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) | Condition::Any(parts) => parts.iter().all(answers),
+        Condition::Not(part) => answers(part),
+        Condition::True | Condition::Tag(_) | Condition::Marker(_) => true,
+        // The move's own fragment does not play before it starts, whatever its time.
+        Condition::FragmentPlaying { fragment, time } => fragment.is_none() || time.is_none(),
+        Condition::StatusEffect(test) => plain_effect(test).is_some(),
+        Condition::Other(test) => reads_mob(test) || NAMED_TESTS.contains(&test.name.as_str()),
+        _ => false,
+    }
+}
+
+/// Whether `test` reads the mob's health or its blackboard.
+fn reads_mob(test: &EngineTest) -> bool {
+    [HEALTH_TEST, FACT_TEST].contains(&test.name.as_str())
+}
+
+/// Whether a part of `condition` reads the mob's health or its blackboard.
+fn has_mob_test(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) | Condition::Any(parts) => parts.iter().any(has_mob_test),
+        Condition::Not(part) => has_mob_test(part),
+        Condition::Other(test) => reads_mob(test),
+        _ => false,
+    }
+}
+
+/// The effect a test asks for alone, with no category, stack, owner or prediction setting.
+fn plain_effect(test: &StatusTest) -> Option<&str> {
+    match test {
+        StatusTest {
+            effect: Some(effect),
+            category: None,
+            stack: None,
+            owned_only: false,
+            predicted: false,
+        } => Some(effect),
+        _ => None,
+    }
+}
+
+/// Whether `action` is a move of the mob's own ([`CageAction::own_move`]): it keeps the whole
+/// body, no task starts it, the runtime answers its tests, and it ends with its fragment.
+fn is_own_move(action: &ListAction) -> bool {
+    action.body == BodyUse::Whole
+        && action.tasks.is_empty()
+        && testing(action.activation.as_ref()).is_some_and(answers)
+        && action
+            .deactivation
+            .as_ref()
+            .and_then(|condition| end_offset_s(condition, Some(&action.fragment)))
+            .is_some()
+}
+
+/// The status effect activity `change` in the branch `condition`, with its names interned.
+fn effect_activity(
+    decoder: &mut TreeDecoder,
+    condition: &Condition,
+    change: &StatusEffectChange,
+) -> EffectActivity {
+    let mut changes = |off: &[String], on: &[String]| {
+        let off = off.iter().map(|effect| (effect, false));
+        let on = on.iter().map(|effect| (effect, true));
+        off.chain(on)
+            .map(|(effect, on)| (decoder.intern(effect), on))
+            .collect()
+    };
+    let on_enter = changes(&change.remove_on_enter, &change.apply_on_enter);
+    let on_exit = changes(&change.remove_on_exit, &change.apply_on_exit);
+    EffectActivity {
+        condition: cage_condition(decoder, condition),
+        on_enter,
+        on_exit,
+    }
+}
+
+/// The test `<IfHealthPercentage>` or `<BlackboardCondition>` as the runtime reads it; `None`
+/// for another test and for one without its number, key or operator.
+fn mob_test(decoder: &mut TreeDecoder, test: &EngineTest) -> Option<CageCondition> {
+    match test.name.as_str() {
+        HEALTH_TEST => Some(CageCondition::HealthShare {
+            compare: ValueCompare::of(test.attribute(COMPARISON_ATTRIBUTE)),
+            share: parse_number(test.attribute(PERCENTAGE_ATTRIBUTE))?,
+        }),
+        FACT_TEST => Some(CageCondition::Fact(FactTest {
+            left: operand(decoder, test.attribute(LEFT_OPERAND_ATTRIBUTE)?),
+            op: CompareOp::named(test.attribute(OPERATOR_ATTRIBUTE)?)?,
+            right: operand(decoder, test.attribute(RIGHT_OPERAND_ATTRIBUTE)?),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        })),
+        _ => None,
+    }
+}
+
+/// The operand `text`: a key between two [`KEY_MARK`]s with its fall-back after it
+/// (`%Health_Percent%100`), or a literal.
+fn operand(decoder: &mut TreeDecoder, text: &str) -> Param {
+    match text
+        .strip_prefix(KEY_MARK)
+        .and_then(|rest| rest.split_once(KEY_MARK))
+    {
+        Some((key, fall_back)) => Param {
+            key: Some(decoder.key(key)),
+            value: literal(decoder, fall_back),
+        },
+        None => Param {
+            key: None,
+            value: literal(decoder, text),
+        },
+    }
+}
+
+/// The value `text` writes: a bool, a number or a text; `None` when it is empty.
+fn literal(decoder: &mut TreeDecoder, text: &str) -> Option<Value> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bool_value = [(TRUE_TEXT, true), (FALSE_TEXT, false)]
+        .into_iter()
+        .find(|(name, _)| text.eq_ignore_ascii_case(name))
+        .map(|(_, value)| Value::Bool(value));
+    bool_value
+        .or_else(|| text.parse().ok().map(Value::Int))
+        .or_else(|| text.parse().ok().map(Value::Float))
+        .or_else(|| Some(Value::Text(decoder.intern(text))))
 }
 
 /// The action lists of a grid, in file order: the pak path of each and the alias of each of
@@ -1525,16 +1739,11 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         ),
         Condition::Not(part) => CageCondition::Not(Box::new(cage_condition(decoder, part))),
         Condition::True => CageCondition::True,
-        Condition::Tag(tag) => CageCondition::Tag(decoder.intern(tag)),
+        Condition::Tag(tag) => CageCondition::Tag(decoder.tag(tag)),
         Condition::Marker(marker) => CageCondition::Marker(decoder.intern(marker)),
-        // A named effect with no category, stack, owner or prediction setting.
-        Condition::StatusEffect(StatusTest {
-            effect: Some(effect),
-            category: None,
-            stack: None,
-            owned_only: false,
-            predicted: false,
-        }) => CageCondition::StatusEffect(decoder.intern(effect)),
+        Condition::StatusEffect(test) if let Some(effect) = plain_effect(test) => {
+            CageCondition::StatusEffect(decoder.intern(effect))
+        }
         Condition::FragmentPlaying {
             fragment: Some(fragment),
             time: None,
@@ -1549,9 +1758,11 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         Condition::Other(test) if let Some((compare, level)) = damaged_power(test) => {
             CageCondition::DamagedByPower { compare, level }
         }
-        // A mob's tree reads tags, markers, named status effects, named playing fragments with no
-        // time, its stun and the power level of its hit only: every other test stays a test by its
-        // element name, as before the parser knew them.
+        Condition::Other(test) if reads_mob(test) => mob_test(decoder, test)
+            .unwrap_or_else(|| CageCondition::Other(decoder.intern(&test.name))),
+        // A mob reads tags, markers, named status effects, named playing fragments with no time,
+        // its stun, the power level of its hit, its health and its blackboard: every other test
+        // stays a test by its element name.
         other => CageCondition::Other(decoder.intern(other.test_element().unwrap_or_default())),
     }
 }
@@ -1565,29 +1776,49 @@ pub(crate) fn task_of(kind: &NodeKind, arch: &Archetype) -> Option<NameId> {
     }
 }
 
-/// The tasks a tree can request, by name ([`task_of`]).
-fn tree_tasks(
-    data_nodes: &[nw_ai::node::Node],
+/// The nodes under `root`, itself included, each once.
+pub(crate) fn tree_nodes<'a>(
+    nodes: &'a [Node],
     child_ids: &[NodeId],
     root: NodeId,
-    arch: &Archetype,
-) -> BTreeSet<NameId> {
-    let mut tasks = BTreeSet::new();
+) -> Vec<&'a NodeKind> {
+    let mut found = Vec::new();
     let mut stack = vec![root];
     let mut seen = HashSet::new();
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
-        let kind = &data_nodes[id as usize].kind;
-        tasks.extend(task_of(kind, arch));
+        let kind = &nodes[id as usize].kind;
+        found.push(kind);
         stack.extend(kind.child());
         if let Some(children) = kind.children() {
             let first = children.first as usize;
             stack.extend_from_slice(&child_ids[first..first + children.count as usize]);
         }
     }
-    tasks
+    found
+}
+
+/// The tasks a tree can request, by name ([`task_of`]).
+fn tree_tasks(kinds: &[&NodeKind], arch: &Archetype) -> BTreeSet<NameId> {
+    kinds
+        .iter()
+        .filter_map(|kind| task_of(kind, arch))
+        .collect()
+}
+
+/// The facts that the conditions of a tree with `AutoPlan` read.
+fn plan_facts(kinds: &[&NodeKind]) -> BTreeSet<KeyId> {
+    kinds
+        .iter()
+        .filter_map(|kind| kind.gates())
+        .flat_map(|gates| [&gates.entry, &gates.continuation, &gates.interrupt])
+        .flat_map(|group| &group.conditions)
+        .filter(|condition| condition.auto_plan)
+        .flat_map(|condition| [condition.left.key, condition.right.key])
+        .flatten()
+        .collect()
 }
 
 /// The pak path of the datasheet of a slice's `m_damageTable` (Observed: the slice names
@@ -1704,8 +1935,9 @@ pub fn build_ai_data(
     let mut decoder = TreeDecoder::default();
     let weapons = item_weapons(content);
     {
-        let entries =
+        let mut entries =
             server_pak_entries(server_pak, &KrakenDecompressor).map_err(AiDataError::from)?;
+        make_later_changes(&mut entries).map_err(AiDataError::from)?;
         decode_entries(&mut decoder, &entries).map_err(AiDataError::from)?;
         for (path, root) in stand_in_trees(&entries).map_err(AiDataError::from)? {
             decoder
@@ -2023,10 +2255,7 @@ pub fn build_ai_data(
                 .map(|sheet| decoder.intern(&sheet.unique_id)),
             weapon_item: slice.weapon.as_ref().map(|item| decoder.intern(item)),
             ammo_item: slice.ammo.as_ref().map(|item| decoder.intern(item)),
-            default_tags: row_tags
-                .into_iter()
-                .map(|tag| decoder.intern(tag))
-                .collect(),
+            default_tags: row_tags.into_iter().map(|tag| decoder.tag(tag)).collect(),
             nw_tags: slice
                 .nw_tags
                 .iter()
@@ -2120,14 +2349,19 @@ pub fn build_ai_data(
                     .insert(trees.names[archetype.slice as usize].clone());
             }
         }
-        let root = archetype
-            .trees
-            .iter()
-            .find_map(|reference| reference.tree)
-            .and_then(|tree| trees.trees[tree as usize].root);
-        if let Some(root) = root {
+        let roots = archetype.trees.iter().filter_map(|reference| {
+            let tree = reference.tree?;
+            trees.trees[tree as usize].root
+        });
+        for root in roots {
+            let kinds = tree_nodes(&trees.nodes, &trees.child_ids, root);
+            for key in plan_facts(&kinds) {
+                if !archetype.auto_evaluate.contains(&key) {
+                    archetype.auto_evaluate.push(key);
+                }
+            }
             let grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
-            for task in tree_tasks(&trees.nodes, &trees.child_ids, root, archetype) {
+            for task in tree_tasks(&kinds, archetype) {
                 if grid.and_then(|grid| grid.action(task)).is_none() {
                     report
                         .missing_tasks
@@ -2694,7 +2928,16 @@ impl<'a> CageBuilder<'a> {
             };
             let list = decoder.intern(&list_path);
             for action in actions {
+                let named = grid_list.plays(&action.name);
                 let cage = self.action(decoder, list, action, conditions, animations);
+                // A grid's list holds the moves of other creatures too. Observed (retail,
+                // 109,668 plays of mobs): each play is of an action that the mob's own grid
+                // names; no knight of `Evil_Knights_Combat.actionlist` but the flamekeeper, whose
+                // grid alone names it, plays `Flamekeeper_Phase_2_Transition` at two thirds of
+                // its health.
+                if cage.own_move && !named {
+                    continue;
+                }
                 let name = cage.action;
                 let key = serde_json::to_vec(&cage).unwrap_or_default();
                 let index = match self.index.get(&key) {
@@ -2711,7 +2954,7 @@ impl<'a> CageBuilder<'a> {
                     .iter()
                     .map(|task| decoder.intern(task))
                     .collect();
-                found.push((grid_list.names(&action.name), name, action_tasks, index));
+                found.push((named, name, action_tasks, index));
             }
         }
         let mut tasks: BTreeMap<NameId, u32> = BTreeMap::new();
@@ -2771,6 +3014,7 @@ impl<'a> CageBuilder<'a> {
                 variants: self.variants(decoder, &case.fragment, animations, moves),
             })
             .collect();
+        let own_move = is_own_move(action);
         CageAction {
             list,
             action: decoder.intern(&action.name),
@@ -2794,13 +3038,26 @@ impl<'a> CageBuilder<'a> {
             variants,
             weapon_variants,
             // The engine starts an action without a task by its condition; a task action's
-            // condition names its task.
+            // condition names its task. One that uses the body and is no move of its own does
+            // not start by the mob's health or blackboard: it would never end.
             activation: testing(action.activation.as_ref())
                 .filter(|_| action.tasks.is_empty())
+                .filter(|condition| {
+                    own_move || action.body == BodyUse::Free || !has_mob_test(condition)
+                })
                 .map(|condition| cage_condition(decoder, condition)),
             deactivation: testing(action.deactivation.as_ref())
                 .map(|condition| cage_condition(decoder, condition)),
-            end_offset_s: action.deactivation.as_ref().and_then(end_offset_s),
+            end_offset_s: action.deactivation.as_ref().and_then(|condition| {
+                let own = own_move.then_some(action.fragment.as_str());
+                end_offset_s(condition, own)
+            }),
+            own_move,
+            effects: action
+                .effects
+                .iter()
+                .map(|(condition, change)| effect_activity(decoder, condition, change))
+                .collect(),
             blocks: action
                 .blocks
                 .iter()
@@ -2917,7 +3174,7 @@ fn entries<'a>(
 ) -> impl Iterator<Item = (&'a str, &'a Fragment)> {
     adb.into_iter()
         .flat_map(|(path, clips)| clips.fragments.iter().map(move |entry| (path, entry)))
-        .filter(move |(_, entry)| entry.name == fragment)
+        .filter(move |(_, entry)| entry.is_named(fragment))
 }
 
 /// The entry `entry` of `length` with its procedural clips `windows`.
@@ -2928,7 +3185,7 @@ fn variant(
     windows: Vec<ProcWindow>,
     root_motion: Option<AttackMotion>,
 ) -> FragmentVariant {
-    let mut names = |tags: &[String]| tags.iter().map(|tag| decoder.intern(tag)).collect();
+    let mut names = |tags: &[String]| tags.iter().map(|tag| decoder.tag(tag)).collect();
     FragmentVariant {
         tags: names(&entry.tags),
         frag_tags: names(&entry.frag_tags),
@@ -3313,11 +3570,176 @@ pub(crate) mod tests {
                 plays_fragment: &|fragment| playing && fragment == stagger,
                 holds_test: &|_| false,
                 hit: nw_ai::data::HitFacts::default(),
+                health_share: None,
+                holds_fact: &|_| false,
                 hit_angle_deg: None,
             })
         };
         assert!(mob(true), "the playing stagger stops the grit");
         assert!(!mob(false));
+    }
+
+    /// The own moves of a list: retail `damned_reaction.actionlist` and
+    /// `lost_palatineguard_archer_combat.actionlist` (build 25810808), trimmed, a move that reads
+    /// the stacks of an effect (`twin_jesters_combat.actionlist`), and a hit's reaction.
+    #[test]
+    fn a_whole_body_move_that_starts_by_the_mobs_health_is_its_own_move() {
+        const TABLE: &str =
+            "SharedAssets/Characters/BaseAI/CAGE/BaseAI_EmptyReactionTableHarness.actionlist";
+        let action = |name: &str, tests: &str, done: &str| {
+            format!(
+                r#"<Action Name="{name}" FragmentName="{name}_F">
+  <ActivationCondition><And>{tests}</And></ActivationCondition>
+  <DeactivationCondition><Or><IfFragmentDone {done}/></Or></DeactivationCondition>
+  <Activities><SetReactionFragment><Default ReactionTablePath="{TABLE}" IsFullBody="true"/></SetReactionFragment>
+   <ModifyStatusEffects><Default><EffectsToApplyOnEnter><EffectId EffectId="Absorb"/></EffectsToApplyOnEnter><EffectsToRemoveOnExit><EffectId EffectId="Absorb"/></EffectsToRemoveOnExit></Default></ModifyStatusEffects></Activities>
+ </Action>"#
+            )
+        };
+        let host = r#"UseHostActionFragment="true" ExitOffsetSeconds="0.5""#;
+        let text = format!(
+            "<ActionList><Actions>{}{}{}{}</Actions></ActionList>",
+            action(
+                "Empower",
+                r#"<IfHealthPercentage Comparison="LessThanOrEqual" Percentage="0.66"/><Not><IfDead ServerOnly="true"/></Not><IfHasAttackTarget/>"#,
+                host
+            ),
+            action(
+                "Kneel",
+                r#"<Not><BlackboardCondition LeftOperand="%Phase2%" Operator="GreaterThanOrEqual" RightOperand="true"/></Not><BlackboardCondition LeftOperand="%Health_Percent%100" Operator="LessThanOrEqual" RightOperand="90.0"/>"#,
+                r#"UseHostActionFragment="false" FragmentName="Kneel_F" ExitOffsetSeconds="0.2""#
+            ),
+            action(
+                "Out_Of_Bounds",
+                r#"<Not><IfHasStatusEffect StatusEffect="Hall_Check" Comparison="GreaterThanOrEqual" StackSize="1"/></Not>"#,
+                host
+            ),
+            action("Hit", r#"<Not><IfDamaged/></Not>"#, host),
+        );
+        let parsed = list_actions(&text).expect("list");
+        let mut decoder = TreeDecoder::default();
+        let own: Vec<bool> = parsed.actions.iter().map(is_own_move).collect();
+        assert_eq!(own, [true, true, false, false]);
+        let absorb = decoder.intern("Absorb");
+        let [(condition, change)] = &parsed.actions[0].effects[..] else {
+            panic!("one activity: {:?}", parsed.actions[0].effects);
+        };
+        assert_eq!(
+            effect_activity(&mut decoder, condition, change),
+            EffectActivity {
+                condition: CageCondition::True,
+                on_enter: vec![(absorb, true)],
+                on_exit: vec![(absorb, false)],
+            }
+        );
+        let kneel = &parsed.actions[1];
+        let ends = kneel.deactivation.as_ref().expect("an end");
+        assert_eq!(end_offset_s(ends, Some("Kneel_F")), Some(0.2));
+        assert_eq!(end_offset_s(ends, None), None, "another action's fragment");
+        let activation = cage_condition(
+            &mut decoder,
+            kneel.activation.as_ref().expect("an activation"),
+        );
+        let (phase, health) = (decoder.key("Phase2"), decoder.key("Health_Percent"));
+        let CageCondition::All(groups) = activation else {
+            panic!("a group: {activation:?}");
+        };
+        let [CageCondition::All(parts)] = &groups[..] else {
+            panic!("two tests: {groups:?}");
+        };
+        let fact = |left: Param, op, right| {
+            CageCondition::Fact(FactTest {
+                left,
+                op,
+                right: Param::literal(right),
+                auto_plan: false,
+                allow_dynamic_scaling: false,
+            })
+        };
+        assert_eq!(
+            parts[..],
+            [
+                CageCondition::Not(Box::new(CageCondition::All(vec![fact(
+                    Param::of_key(phase),
+                    CompareOp::GreaterThanOrEqual,
+                    Value::Bool(true)
+                )]))),
+                fact(
+                    Param {
+                        key: Some(health),
+                        value: Some(Value::Int(100)),
+                    },
+                    CompareOp::LessThanOrEqual,
+                    Value::Float(90.0)
+                ),
+            ]
+        );
+    }
+
+    /// A change of the fact of a condition with `AutoPlan` starts a new plan, of another does not.
+    #[test]
+    fn only_a_condition_with_auto_plan_names_facts_that_start_a_plan() {
+        use nw_ai::node::Gates;
+        use nw_ai::value::ConditionGroup;
+        let mut build = nw_ai::build::Build::default();
+        let idle = build.idle("Idle");
+        let far = build.gate("Target_Dist", CompareOp::GreaterThan, 1.0, idle);
+        let caged = build.condition("SE_Cage", CompareOp::Equal, 0.0);
+        let cage = caged.left.key.expect("a fact");
+        let root = build.node(NodeKind::BlackboardCondition {
+            child: Some(far),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![FactTest {
+                        auto_plan: true,
+                        ..caged
+                    }],
+                },
+                ..Gates::default()
+            }),
+        });
+        let data = build.finish(root);
+        let kinds = tree_nodes(&data.nodes, &data.child_ids, root);
+        assert_eq!(plan_facts(&kinds), BTreeSet::from([cage]));
+        assert_eq!(tree_tasks(&kinds, &data.archetypes[0]).len(), 1);
+    }
+
+    /// A cut of `evil_knights_longsword.grid` and `evil_knights_combat.actionlist` (build
+    /// 25810808): the grid does not name the flamekeeper's move. It writes the other in another
+    /// case, as `cryptkeeper.grid` does.
+    #[test]
+    fn a_grid_takes_only_the_own_moves_that_it_names() {
+        const GRID: &str = r#"<Grid><ActionLists><ActionList Path="Knights.actionlist"><AliasMap><Action ActionName="empower" Alias="Reaction"/></AliasMap></ActionList></ActionLists></Grid>"#;
+        let action = |name: &str| {
+            format!(
+                r#"<Action Name="{name}" FragmentName="{name}">
+  <ActivationCondition><IfHealthPercentage Comparison="LessThanOrEqual" Percentage="0.66"/></ActivationCondition>
+  <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.2"/></DeactivationCondition>
+  <Activities><SetReactionFragment><Default ReactionTablePath="CAGE/EmptyReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment></Activities>
+ </Action>"#
+            )
+        };
+        let text = format!(
+            "<ActionList><Actions>{}{}</Actions></ActionList>",
+            action("Flamekeeper_Phase_2_Transition"),
+            action("Empower")
+        );
+        let lists = HashMap::from([(
+            "knights.actionlist".to_owned(),
+            list_actions(&text).expect("list"),
+        )]);
+        let (known, roots) = (lengths(&[]), root_clips());
+        let mut builder = CageBuilder::new(&lists, &known, &roots);
+        let mut decoder = TreeDecoder::default();
+        let grid_lists = CageGrid::lists(GRID).expect("grid");
+        let index = builder.grid(&mut decoder, &grid_lists, Animations::default());
+        let names: Vec<&str> = index
+            .actions
+            .iter()
+            .map(|(name, _)| decoder.name(*name))
+            .collect();
+        assert_eq!(names, ["Empower"]);
     }
 
     #[test]
@@ -3360,6 +3782,8 @@ pub(crate) mod tests {
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
                 hit: nw_ai::data::HitFacts::default(),
+                health_share: None,
+                holds_fact: &|_| false,
                 hit_angle_deg: Some(angle),
             })
         };

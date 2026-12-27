@@ -77,7 +77,7 @@ other slots (amulet 5, quick slots 14 to 17) are the hidden items (retail: the p
 **Our choice:** a handoff carries the items (`HandoffOffer.items`), so the open world keeps the
 tutorial's gear. There is no item store yet: a new login starts from the kit again.
 **Later finding.** The world database saves a character's items now (`character_item`); only a
-tutorial join starts from the kit (`2026-09-18-admin-studio-s5.md`).
+tutorial join starts from the kit.
 
 ## 4. Fights and moves
 
@@ -172,7 +172,8 @@ with its time in every state, child 35 with the alert and 0 at the next fragment
 
 **Later finding.** `crates/nw-messages/src/alc.rs` names child 42: the high byte of the client's
 state flag word (`+0x450`), whose low byte is `dataBits` (child 41). The meaning of each bit of
-`0x33` is still **Unknown**.
+`0x33` is the state of a mob from its alert to its reset, `0x13` before and after. When bit 5 goes on,
+the client cuts the draw delay of that mob, `FUN_144873bf0` and `FUN_144872440` (corrected 2026-12-26).
 
 ## 7. Sailor damage, pace and block
 

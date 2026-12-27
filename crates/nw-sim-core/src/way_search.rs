@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
 
-use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
+use crate::character::STEP_UP_M;
 use crate::movement::{Ground, Position};
 use crate::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
 
@@ -50,10 +50,12 @@ pub const ON_FLOOR_M: f32 = 0.5;
 /// mob between two of its places was 0.58 m over the beach captures; ours climbed 1.36 m in
 /// 0.21 m onto a solid, live 2026-10-29 18:29:39.797, mob ground height note).
 const MAX_STEP_RISE_M: f32 = 0.6;
-/// The earth this far over the feet is what [`Ground::floor_at`] takes for the floor.
-const EARTH_ON_BODY_M: std::ops::RangeInclusive<f32> = MAX_STEP_RISE_M..=FLOOR_SEARCH_ABOVE_M;
 /// How uneven the floor past an edge may be, m (our engineering limit).
 const EDGE_TOP_M: f32 = 0.05;
+/// A slope limit from here on (degrees) is no limit: it is a wall or an overhang. Four sirens have
+/// 110 and a flower that hangs from the ceiling 180, whose tangents are below 0 and at 0: with
+/// those the sirens took no step on flat floor, and retail's walk.
+const UPRIGHT_DEG: f32 = 90.0;
 /// A way serves a goal this near the goal it was searched for, m (our engineering limit: about a
 /// navigation config's pick around its target).
 pub const PATH_GOAL_SLACK_M: f32 = 3.0;
@@ -72,7 +74,7 @@ pub fn height_after_move(ground: &dyn Ground, to: Position) -> f32 {
 
 /// Where a mob stands after a move that ended at `on_floor`, the end of a [`floor_line`]: on the
 /// floor there ([`height_after_move`]), unless that floor is more than [`MAX_STEP_RISE_M`] over
-/// the line's own end. The floor search reaches [`nw_world::collision_index::FLOOR_SEARCH_ABOVE_M`]
+/// the line's own end. The floor search reaches [`FLOOR_SEARCH_ABOVE_M`]
 /// over the feet, and the line and this second look ask with heights a few millimetres apart: at
 /// that limit the second look found the top of a rock that the line did not, and the mob stood on
 /// it with no check of the rise (sim test with the walk map on, 2026-11-24: the beach officer
@@ -102,7 +104,8 @@ fn height_over(floor: Option<f32>, z: f32) -> f32 {
 /// the body stands as [`height_after_move`] puts it (on the floor near its height; where the
 /// level has no height or its ground lies far below, it keeps its height), and the rise between
 /// two steps must stay within
-/// `max_slope_deg` (the slice's `m_maxSlope`; no limit without one) and below
+/// `max_slope_deg` (the slice's `m_maxSlope`; no limit without one or from [`UPRIGHT_DEG`] on) and
+/// below
 /// [`MAX_STEP_RISE_M`], no wall may stand at knee height between two steps, and no step may go
 /// from a place where a mob may stand to one where it may not ([`Ground::no_stand`]: a solid, a
 /// navigation mark, deep water; a mob already in such a place walks out; the walk map is asked
@@ -165,7 +168,9 @@ impl LineStart {
             reason = "a line of tens of metres"
         )]
         let steps = (length / FLOOR_STEP_M).ceil().max(1.0) as u32;
-        let max_rise = max_slope_deg.map(|slope| slope.to_radians().tan());
+        let max_rise = max_slope_deg
+            .filter(|slope| *slope < UPRIGHT_DEG)
+            .map(|slope| slope.to_radians().tan());
         // The last place of the line where a mob may stand, and the open place beyond the ring
         // of the walk map that the line is in ([`ring_end`]).
         let mut open_at = last;
@@ -180,29 +185,21 @@ impl LineStart {
             // The walk map's cells are half a step wide: the map is asked at the middle of a step
             // too, so that no line goes over a closed cell unseen (a way search's line went over
             // the closed edge of a ledge that the steps of a tick could not cross).
-            let middle = (last.horizontal_distance(stand) > RING_STEP_M).then(|| {
-                let (x, y) = ((last.x + x) * HALF, (last.y + y) * HALF);
-                Position {
-                    x,
-                    y,
-                    z: height_over(ground.floor_at(x, y, last.z), last.z),
-                }
-            });
-            // a body that walks out of deep water is in it at the middle too. asked for the map only,
-            // the middle was open and the line failed: an alligator in 1.51 m of water stood there
-            // for good (live 2026-12-26 05:48 to 05:50, at (7042.57, 8220.23))
-            let middle_closed = middle.is_some_and(|middle| {
-                if !free && in_deep_water(ground, last) {
-                    ground.no_stand(middle)
-                } else {
-                    ground.closed_by_walk_map(middle)
-                }
-            });
-            for (place, closed) in middle
-                .map(|middle| (middle, middle_closed))
-                .into_iter()
-                .chain([(stand, ground.no_stand(stand))])
-            {
+            // A middle that the level itself closes does not open the line: a mob that stood in
+            // a rock or in deep water failed each step longer than a cell, for its next place
+            // was closed too (play of 2026-12-26: a mob in a rock, 64 failed moves).
+            let middle = (last.horizontal_distance(stand) > RING_STEP_M)
+                .then(|| {
+                    let (x, y) = ((last.x + x) * HALF, (last.y + y) * HALF);
+                    let middle = Position {
+                        x,
+                        y,
+                        z: height_over(step_floor(ground, last, [x, y]), last.z),
+                    };
+                    (middle, ground.closed_by_walk_map(middle))
+                })
+                .filter(|(middle, closed)| free || *closed || !ground.no_stand(*middle));
+            for (place, closed) in middle.into_iter().chain([(stand, ground.no_stand(stand))]) {
                 if closed {
                     if free {
                         beyond_ring = Some(ring_end(ground, open_at, place, max_rise)?);
@@ -254,32 +251,6 @@ fn ring_end(
         .filter(|open| !ground.no_stand(*open) && (open.z - open_at.z).abs() <= level_m)
 }
 
-/// Whether the water at `feet` is deeper than a body wades.
-fn in_deep_water(ground: &dyn Ground, feet: Position) -> bool {
-    ground
-        .water_surface(feet.x, feet.y, f32::NEG_INFINITY)
-        .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
-}
-
-/// Whether the earth cuts through a body at `feet`, as at the walls of a cave.
-fn earth_on_body(ground: &dyn Ground, feet: Position) -> bool {
-    ground
-        .height_at(feet.x, feet.y)
-        .is_some_and(|earth| EARTH_ON_BODY_M.contains(&(earth - feet.z)))
-}
-
-/// The floor for a step at height `z`: [`Ground::floor_at`], but under earth that is too high to
-/// step on the floor of the cave. Live 2026-12-26 06:23:03: 17 mobs of a cave at (12950, 6761)
-/// walked to its wall, took the earth 1.1 m over their feet for the floor and stood there for
-/// good.
-fn step_floor(ground: &dyn Ground, x: f32, y: f32, z: f32) -> Option<f32> {
-    let floor = ground.floor_at(x, y, z)?;
-    if earth_on_body(ground, Position { x, y, z }) && ground.height_at(x, y) == Some(floor) {
-        return ground.floor_at(x, y, z + MAX_STEP_RISE_M - FLOOR_SEARCH_ABOVE_M);
-    }
-    Some(floor)
-}
-
 /// Whether the step from `last` to `stand` is steeper than `max_rise` (rise over run). A step of
 /// one tick is a few centimetres, so it counts over the length of a search's step: a search goes
 /// over an edge of 0.76 m, and the mob that walked its way stood at the edge and started its run
@@ -295,11 +266,11 @@ fn too_steep(ground: &dyn Ground, last: Position, stand: Position, max_rise: f32
         return true;
     }
     let scale = FLOOR_STEP_M / run;
-    let (x, y) = (
+    let past = [
         last.x + (stand.x - last.x) * scale,
         last.y + (stand.y - last.y) * scale,
-    );
-    let whole = height_over(step_floor(ground, x, y, last.z), last.z) - last.z;
+    ];
+    let whole = height_over(step_floor(ground, last, past), last.z) - last.z;
     // past the edge the floor has to be as high or as low as the step itself
     let goes_on = if rise > 0.0 {
         whole + EDGE_TOP_M >= rise && whole <= MAX_STEP_RISE_M
@@ -320,10 +291,10 @@ fn floor_step(
     max_rise: Option<f32>,
 ) -> Option<Position> {
     let on_floor = || {
-        step_floor(ground, last.x, last.y, last.z)
+        step_floor(ground, last, [last.x, last.y])
             .is_some_and(|floor| (last.z - floor).abs() <= ON_FLOOR_M)
     };
-    let below = step_floor(ground, x, y, last.z);
+    let below = step_floor(ground, last, [x, y]);
     if below.is_some_and(|floor| last.z - floor > MAX_STEP_DOWN_M) && on_floor() {
         return None;
     }
@@ -335,16 +306,37 @@ fn floor_step(
     if z - last.z > MAX_STEP_RISE_M {
         return None;
     }
-    if earth_on_body(ground, stand) && !earth_on_body(ground, last) {
-        return None;
-    }
-    // A wall at knee height stops the line, as it stops a pushed body (mob ground height
-    // note: 13 of 14,548 live mob moves went into a solid, one 4 times next to a crate).
+    (!walled(ground, last, stand)).then_some(stand)
+}
+
+/// Whether a wall stands at knee height between the feet places `from` and `to`. It stops a mob's
+/// line, as it stops a pushed body (mob ground height note: 13 of 14,548 live mob moves went into
+/// a solid, one 4 times next to a crate).
+pub fn walled(ground: &dyn Ground, from: Position, to: Position) -> bool {
     let knee = |at: Position| Position {
         z: at.z + STEP_UP_M,
         ..at
     };
-    (!ground.blocked(knee(last), knee(stand))).then_some(stand)
+    let (from, to) = (knee(from), knee(to));
+    // A body inside a closed solid meets that solid's faces from behind on its way out: only a
+    // face it enters from outside is a wall for it.
+    ground.blocked(from, to) && !(ground.inside_solid(from) && ground.wall(from, to).is_none())
+}
+
+/// The floor at the ground point `(x, y)` for a step of a body at `last`: the highest that the
+/// floor search finds. A body that stands under a roof lower than the search's reach takes the
+/// floor under that roof. Play of 2026-12-26: four mobs stood under rock edges 1.06 to 1.17 m
+/// over their feet, and each step out from there counted as a climb onto the rock.
+fn step_floor(ground: &dyn Ground, last: Position, [x, y]: [f32; 2]) -> Option<f32> {
+    let is_roof = |floor: f32| floor - last.z > MAX_STEP_RISE_M;
+    let highest = ground.floor_at(x, y, last.z)?;
+    if !is_roof(highest) || !ground.floor_at(last.x, last.y, last.z).is_some_and(is_roof) {
+        return Some(highest);
+    }
+    ground
+        .floor_at(x, y, last.z + MAX_STEP_RISE_M - FLOOR_SEARCH_ABOVE_M)
+        .filter(|under| last.z - under <= MAX_STEP_DOWN_M)
+        .or(Some(highest))
 }
 
 /// The side of a search cell, m (Inferred: a mob's body is about 1 m wide, the default capsule's
@@ -424,6 +416,8 @@ const NEIGHBOURS: [(i32, i32); 8] = [
 pub struct PathPlan {
     /// The goal it was searched for.
     pub goal: Position,
+    /// The place it was searched from.
+    pub from: Position,
     /// Its places after the start, the last at the goal (or nearest to it).
     pub points: Vec<Position>,
     /// The next place to walk to.
@@ -439,6 +433,26 @@ pub struct PathPlan {
     /// It was found on the walk map of the plain body ([`MOB_BODY`]), as the mob's own wider
     /// body found no whole way ([`find_path`]): the mob walks it on that map.
     pub narrow: bool,
+    /// The look over the leg that the mob walks ([`Self::keep_look`]).
+    pub leg_look: Option<LegLook>,
+}
+
+/// A part of a way: from the place before the next one to the next one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leg {
+    /// Its start and its end.
+    pub ends: [Position; 2],
+    /// Whether a [`floor_line`] over the whole of it was free; `None` before the first look.
+    pub free: Option<bool>,
+}
+
+/// What a mob found on the leg that it walks, for its next steps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegLook {
+    /// Whether the leg was free ([`Leg::free`]).
+    pub free: bool,
+    /// Where the mob stood after its last step.
+    pub stood: Position,
 }
 
 impl PathPlan {
@@ -451,12 +465,14 @@ impl PathPlan {
         let from_goal_m = from.horizontal_distance(goal);
         Self {
             goal,
+            from,
             points: Vec::new(),
             next: 0,
             complete: false,
             held_by_radius: from_goal_m + from_goal_m > MOB_SEARCH.radius_m,
             off_map: false,
             narrow: false,
+            leg_look: None,
         }
     }
 
@@ -465,9 +481,50 @@ impl PathPlan {
         self.points.get(self.next).copied()
     }
 
+    /// The leg that the mob at `at` walks; `None` once the way is walked. It holds the last look
+    /// over it, unless something else moved the mob since (a push, a pull, a teleport).
+    pub fn leg(&self, at: Position) -> Option<Leg> {
+        let stays = |look: &LegLook| {
+            Position {
+                z: at.z,
+                ..look.stood
+            } == at
+        };
+        Some(Leg {
+            ends: self.leg_ends()?,
+            free: self.leg_look.filter(stays).map(|look| look.free),
+        })
+    }
+
+    /// Keeps the look over `leg` for the next step of the mob that stands at `stood` now, when it
+    /// is still on that leg: a look over a leg of 15 m costs 0.09 ms.
+    pub fn keep_look(&mut self, leg: Leg, stood: Position) {
+        self.leg_look = leg
+            .free
+            .filter(|_| self.leg_ends() == Some(leg.ends))
+            .map(|free| LegLook { free, stood });
+    }
+
+    /// The start and the end of the leg to the next place.
+    fn leg_ends(&self) -> Option<[Position; 2]> {
+        let start = self
+            .next
+            .checked_sub(1)
+            .and_then(|before| self.points.get(before))
+            .copied()
+            .unwrap_or(self.from);
+        self.next_point().map(|point| [start, point])
+    }
+
     /// The next place is reached.
     pub const fn advance(&mut self) {
         self.next += 1;
+        self.look_again();
+    }
+
+    /// The next step looks at the whole leg again: a solid of the level turned.
+    pub const fn look_again(&mut self) {
+        self.leg_look = None;
     }
 
     /// The way is walked.
@@ -863,12 +920,14 @@ fn plan(
     }
     PathPlan {
         goal,
+        from: nodes[0].at,
         points,
         next: 0,
         complete,
         held_by_radius: false,
         off_map: false,
         narrow: false,
+        leg_look: None,
     }
 }
 
@@ -885,8 +944,9 @@ pub const METRIC_PATH_SEARCHES: &str = "sim_path_searches_total";
 /// Metric: the time the way searches off the tick took, in microseconds.
 pub const METRIC_PATH_SEARCH_MICROS: &str = "sim_path_search_microseconds_total";
 const RESULT_LABEL: &str = "result";
-/// The search found a whole way; a part of a way or none; its ask was too old to search.
+/// The search found a whole way; a part of a way; none; its ask was too old to search.
 const RESULT_FOUND: &str = "found";
+const RESULT_PART: &str = "part";
 const RESULT_NONE: &str = "none";
 const RESULT_STALE: &str = "stale";
 
@@ -929,6 +989,7 @@ pub struct PathAnswer {
 #[derive(Debug, Default)]
 struct PathCounts {
     found: AtomicU64,
+    part: AtomicU64,
     none: AtomicU64,
     stale: AtomicU64,
     micros: AtomicU64,
@@ -938,6 +999,7 @@ impl PathCounts {
     fn publish(&self) {
         for (result, count) in [
             (RESULT_FOUND, &self.found),
+            (RESULT_PART, &self.part),
             (RESULT_NONE, &self.none),
             (RESULT_STALE, &self.stale),
         ] {
@@ -1090,16 +1152,35 @@ fn search_jobs(
             job.off_map,
             options,
         );
-        let result = if end == SearchEnd::Whole {
-            &counts.found
-        } else {
-            &counts.none
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let (result, count) = match &plan {
+            Some(plan) if plan.complete => (RESULT_FOUND, &counts.found),
+            Some(_) => (RESULT_PART, &counts.part),
+            None => (RESULT_NONE, &counts.none),
         };
-        result.fetch_add(1, atomic::Ordering::Relaxed);
-        counts.micros.fetch_add(
-            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            atomic::Ordering::Relaxed,
-        );
+        count.fetch_add(1, atomic::Ordering::Relaxed);
+        counts.micros.fetch_add(micros, atomic::Ordering::Relaxed);
+        if result != RESULT_FOUND {
+            // Why it found no whole way, for the log of a play.
+            let closed = |at: Position| {
+                (
+                    ground.no_stand_sized(at, job.radius_m),
+                    ground.closed_by_walk_map_sized(at, job.radius_m),
+                )
+            };
+            tracing::debug!(
+                mob = job.mob,
+                result,
+                micros,
+                from = ?job.from,
+                to = ?job.to,
+                off_map = job.off_map,
+                from_closed_and_by_map = ?closed(job.from),
+                to_closed_and_by_map = ?closed(job.to),
+                to_floor = ground.floor_at(job.to.x, job.to.y, job.to.z),
+                "way search found no whole way"
+            );
+        }
         let answer = PathAnswer {
             mob: job.mob,
             id: job.id,
@@ -1120,6 +1201,15 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Position {
         Position { x, y, z: GROUND_Z }
+    }
+
+    /// The slope limits of the slices: most mobs 70, the sirens 110, a flower on the ceiling 180.
+    #[test]
+    fn a_slope_limit_past_upright_is_no_limit() {
+        for slope in [70.0, 110.0, 180.0] {
+            let end = floor_line(&Walls(Vec::new()), at(0.0, 0.0), at(5.0, 0.0), Some(slope));
+            assert_eq!(end, Some(at(5.0, 0.0)), "{slope}");
+        }
     }
 
     /// Flat ground with walls: a mob may not stand inside any of `walls` (x and y ranges).
@@ -1154,6 +1244,146 @@ mod tests {
             "two layers share"
         );
         assert_eq!(pool_threads(64, 9), 1, "a layer always has one");
+    }
+
+    /// Flat ground with a round pond of deep water around the origin, which the level closes.
+    struct Pond;
+
+    impl Pond {
+        const RADIUS_M: f32 = 3.0;
+    }
+
+    impl Ground for Pond {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            feet.horizontal_distance(at(0.0, 0.0)) < Self::RADIUS_M
+        }
+    }
+
+    /// Play of 2026-12-26: a mob in water 1.51 m deep, or in a rock, failed each move.
+    #[test]
+    fn a_mob_in_a_place_that_the_level_closes_walks_out_and_not_in_again() {
+        let out = floor_line(&Pond, at(0.0, 0.0), at(5.0, 0.0), None);
+        assert_eq!(out, Some(at(5.0, 0.0)));
+        let way = find_path(
+            &Pond,
+            at(0.0, 0.0),
+            at(10.0, 4.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way out");
+        assert!(way.complete, "{way:?}");
+        assert_eq!(floor_line(&Pond, at(5.0, 0.0), at(0.0, 0.0), None), None);
+        assert_eq!(
+            floor_line(&Pond, at(-2.0, 0.0), at(-8.0, 0.0), None),
+            Some(at(-8.0, 0.0))
+        );
+    }
+
+    /// Flat ground with a closed rock from x 0 to [`Rock::EAST_M`], and a thin wall at
+    /// [`Rock::WALL_M`]; its faces are walls from both sides.
+    struct Rock;
+
+    impl Rock {
+        const EAST_M: f32 = 2.2;
+        const WALL_M: f32 = -4.2;
+
+        fn meets(from: Position, to: Position, face: f32) -> bool {
+            (from.x < face) != (to.x < face)
+        }
+    }
+
+    impl Ground for Rock {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn blocked(&self, from: Position, to: Position) -> bool {
+            [0.0, Self::EAST_M, Self::WALL_M]
+                .iter()
+                .any(|face| Self::meets(from, to, *face))
+        }
+
+        fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+            let west = if to.x > from.x { -1.0 } else { 1.0 };
+            let enters = |face: f32| Self::meets(from, to, face) && !self.inside_solid(from);
+            [0.0, Self::EAST_M, Self::WALL_M]
+                .iter()
+                .any(|face| enters(*face))
+                .then_some([west, 0.0])
+        }
+
+        fn inside_solid(&self, at: Position) -> bool {
+            (0.0..Self::EAST_M).contains(&at.x)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.inside_solid(feet)
+        }
+    }
+
+    #[test]
+    fn a_mob_inside_a_rock_walks_out_through_its_face_and_through_no_other_wall() {
+        assert_eq!(
+            floor_line(&Rock, at(1.0, 0.0), at(5.0, 0.0), None),
+            Some(at(5.0, 0.0))
+        );
+        assert_eq!(floor_line(&Rock, at(5.0, 0.0), at(1.0, 0.0), None), None);
+        assert_eq!(
+            floor_line(&Rock, at(1.0, 0.0), at(-3.0, 0.0), None),
+            Some(at(-3.0, 0.0))
+        );
+        assert_eq!(
+            floor_line(&Rock, at(1.0, 0.0), at(-6.0, 0.0), None),
+            None,
+            "the thin wall"
+        );
+    }
+
+    /// Flat ground with a rock plate over it from x 0 to [`Overhang::EAST_M`], too low for a body.
+    struct Overhang;
+
+    impl Overhang {
+        const EAST_M: f32 = 3.0;
+        const OVER_M: f32 = 1.1;
+    }
+
+    impl Ground for Overhang {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+            let plate = GROUND_Z + Self::OVER_M;
+            let under_plate =
+                (0.0..=Self::EAST_M).contains(&x) && plate <= z + FLOOR_SEARCH_ABOVE_M;
+            Some(if under_plate { plate } else { GROUND_Z })
+        }
+    }
+
+    /// Play of 2026-12-26: 559 failed moves of one mob under the edge of a rock.
+    #[test]
+    fn a_mob_under_a_low_overhang_walks_out_on_the_floor_under_it() {
+        assert_eq!(
+            floor_line(&Overhang, at(1.0, 0.0), at(6.0, 0.0), None),
+            Some(at(6.0, 0.0))
+        );
+        assert_eq!(
+            floor_line(&Overhang, at(6.0, 0.0), at(1.0, 0.0), None),
+            None,
+            "and not in under it"
+        );
+        let on_top = Position {
+            z: GROUND_Z + Overhang::OVER_M,
+            ..at(1.0, 0.0)
+        };
+        let along = floor_line(&Overhang, on_top, at(2.5, 0.0), None).expect("the plate");
+        assert!((along.z - on_top.z).abs() < 1e-4, "on the plate: {along:?}");
     }
 
     /// Ground that goes up by `per_m` for each metre east, from an edge of `edge_m` at x 0 on.
@@ -1199,35 +1429,6 @@ mod tests {
         assert_eq!(goes(0.0, -CLIFF_PER_M, 1.0), [false; 2], "down a cliff");
     }
 
-    /// A flat floor with a pond from x 0 to the east.
-    struct Pond;
-
-    impl Pond {
-        /// The water over the alligator of the night run, m.
-        const DEPTH_M: f32 = 1.51;
-    }
-
-    impl Ground for Pond {
-        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-            Some(GROUND_Z)
-        }
-
-        fn water_surface(&self, x: f32, _: f32, _: f32) -> Option<f32> {
-            (x >= 0.0).then_some(GROUND_Z + Self::DEPTH_M)
-        }
-
-        fn no_stand(&self, feet: Position) -> bool {
-            in_deep_water(self, feet)
-        }
-    }
-
-    #[test]
-    fn a_body_in_deep_water_walks_out_and_not_in() {
-        let (inside, outside) = (at(1.5, 0.0), at(-1.0, 0.0));
-        assert_eq!(floor_line(&Pond, inside, outside, None), Some(outside));
-        assert_eq!(floor_line(&Pond, outside, inside, None), None);
-    }
-
     /// A cave with a flat floor whose earth roof comes down to the east.
     struct Cave;
 
@@ -1259,6 +1460,31 @@ mod tests {
         assert_eq!(floor_line(&Cave, middle, wall, None), None);
         assert_eq!(floor_line(&Cave, wall, middle, None), Some(middle));
         assert!(floor_line(&Cave, middle, at(1.6, 0.0), None).is_some());
+    }
+
+    #[test]
+    fn a_look_over_a_leg_dies_with_the_leg_and_with_a_push() {
+        let way = PathPlan {
+            points: vec![at(3.0, 0.0), at(3.0, 3.0)],
+            complete: true,
+            ..PathPlan::standing(at(0.0, 0.0), at(3.0, 3.0))
+        };
+        for free in [true, false] {
+            let mut walked = way.clone();
+            let stood = at(1.0, 0.0);
+            let mut leg = walked.leg(at(0.0, 0.0)).expect("a leg");
+            assert_eq!(leg.free, None, "no look yet");
+            leg.free = Some(free);
+            walked.keep_look(leg, stood);
+            let kept = |way: &PathPlan, at| way.leg(at).expect("a leg").free;
+            assert_eq!(kept(&walked, stood), Some(free), "the next step");
+            assert_eq!(kept(&walked, at(1.0, 0.2)), None, "a push");
+            assert_eq!(kept(&way, stood), None, "a new way");
+            walked.advance();
+            assert_eq!(kept(&walked, stood), None, "the next leg");
+            walked.keep_look(leg, stood);
+            assert_eq!(kept(&walked, stood), None, "a look over the leg before");
+        }
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.

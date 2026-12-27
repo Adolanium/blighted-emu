@@ -15,8 +15,8 @@ established).
 - The game itself has no setting, environment variable or config file that changes the three
   Amazon addresses, sends them through a proxy, or adds a trusted certificate.
 - So no per-process route exists without a change in the game process. This note lists the
-  options. The choice is the user's. No system-wide change is chosen, and nothing for Windows
-  was built yet.
+  options. The choice is the user's. Section 2.1 says which
+  one was built.
 
 ## 1. Evidence
 

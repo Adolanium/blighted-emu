@@ -1153,7 +1153,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
                 delay_s: 3.5,
             },
         ],
-        solid_when_broken: false,
+        solid_when_broken: true,
         foe: ObjectFoe::Players,
     },
     DefendedKind {
@@ -1172,7 +1172,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
                 delay_s: 3.5,
             },
         ],
-        solid_when_broken: false,
+        solid_when_broken: true,
         foe: ObjectFoe::Players,
     },
     DefendedKind {

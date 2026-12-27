@@ -71,14 +71,14 @@ pub(crate) fn rides_over(
         top_of(ground, feet, contact)
             .filter(|top| (RIDE_OVER_M..=RIDE_TOP_M).contains(&(top - feet.z)))
     };
-    let Some(top) = ridden_top(contact).filter(|_| !contact.of_character) else {
+    let Some(top) = ridden_top(contact).filter(|_| !contact.of_character()) else {
         return false;
     };
     let reaches = contact.point[2] > feet.z + RIDE_OVER_M || contact.normal[2].abs() < UPRIGHT_UP;
     reaches
         || contacts.iter().any(|other| {
             other.gap_m <= -LEAST_DEPTH_M
-                && !other.of_character
+                && !other.of_character()
                 && ridden_top(other).is_some_and(|other| (other - top).abs() <= FACE_SIDE_M)
         })
 }
@@ -110,7 +110,7 @@ pub(crate) fn climbed_height(
     );
     let edges = contacts
         .iter()
-        .filter(|contact| !contact.of_character)
+        .filter(|contact| !contact.of_character())
         .filter(|contact| contact.gap_m <= -LEAST_DEPTH_M && contact.normal[2] < slope.cos())
         .filter_map(|contact| {
             let top = top_of(ground, feet, contact)?;

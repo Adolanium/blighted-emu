@@ -15,8 +15,18 @@ rejects the gateway certificate with
 embedded self-signed certificate and we do not have its private key.
 
 The config route to avoid this (select the no-cert TCP transport) does not work:
-the retail client reads no external `transport-type` override from any path
-(see [memory-hook / config-failure note](2026-09-06-memory-hook-fallback.md)).
+the retail client reads no external `transport-type` override from any path.
+
+**Observed (live, 2026-09-06).** `Game.log` said "Client config override file not found" for a loose
+`@assets@/ClientOverride.json` in the game's `assets` folder, for `-OverrideConfigPath` with a `Z:`
+path, and for the same argument with a `C:` path inside the Proton prefix.
+
+**Observed (client code, old build; new address in brackets).** The selector `FUN_146b6a270`
+(`FUN_146b6b8b0`) builds the UDP path with the embedded certificate, `FUN_146b34780`
+(`FUN_146b35dc0`), for `gridmate-udp` and `gridmate-udp-bsd`. For any other value it builds a plain
+TCP path with no certificate argument, `FUN_146b3de50` (`FUN_146b3f490`), which writes the carrier
+frames with `WSASend`. No recording of that path exists. **Unknown:** how it marks the end of a
+carrier body in the stream.
 
 So the chosen path is to stop the client verifying the server certificate.
 Then its normal `gridmate-udp` DTLS connection accepts the existing
@@ -57,7 +67,7 @@ replication path, which until now was only exercised by `nw-testclient`,
 not the real game).
 
 **Later finding.** This blocker is solved. The patched client enters the world
-(`2026-09-08-world-entry-live.md`).
+(`2026-09-10-local-player-check.md`, section 9).
 
 ## The patch
 

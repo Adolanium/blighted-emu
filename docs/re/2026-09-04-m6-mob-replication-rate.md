@@ -45,6 +45,8 @@ Three first-seen distances were above 2,000 m and are not in the highest bin abo
 
 ## What still stops the walk
 
+**Later finding.** The classes of this section are read now: `docs/re/2026-09-06-m6-component-tables.md`, `crates/nw-messages/src/components.rs` and `crates/nw-messages/src/social/group_data.rs`.
+
 **Observed.** After type 10, type 11, type 13, and a slot-0 type 15 body, the walk stops on the next class. The most common stops in the four sessions:
 
 | Type | Class | Stops |

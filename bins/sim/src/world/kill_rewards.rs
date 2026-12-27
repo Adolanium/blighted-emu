@@ -496,15 +496,11 @@ impl SimWorld {
             return;
         };
         let player = &mut *player;
-        let player_level = content.progression.shown_level_of(player.experience);
+        let gap = content.progression.level_gap(player.experience, mob_level);
         let raw = content
             .kill_experience
             .of(mob_level)
-            .and_then(|base| {
-                content
-                    .kill_rewards
-                    .raw_experience(vitals, base, mob_level, player_level)
-            })
+            .and_then(|base| content.kill_rewards.raw_experience(vitals, base, gap))
             .map(|raw| credit.raw_experience(raw));
         if let Some(raw) = raw
             && !tutorial_mob
@@ -837,7 +833,7 @@ mod tests {
         );
         let mut content = content();
         content.progression = Progression::build(
-            (0..=10).map(|level| (level, level * LEVEL_STEP)),
+            (0..=11).map(|level| (level, level * LEVEL_STEP)),
             [(0, 10), (1, 50), (2, 70)],
             [(SWORD_MASTERY, 3), (STAFF_MASTERY, 3), ("12", 3)],
         );
@@ -1192,6 +1188,64 @@ mod tests {
         assert_eq!(credits.take(MOB, MAX_HEALTH, 1), Vec::<u64>::new());
         credits.take(MOB, MAX_HEALTH, CREDIT_TIME_LIMIT_MS + 1);
         assert!(credits.hits.is_empty(), "every stale hit goes");
+    }
+
+    /// retail `Playthrough_Part_09`: ten kills far below at level 69 gave the cut, and those after
+    /// level 70 the whole
+    #[test]
+    fn a_far_lower_mob_gives_a_level_70_player_the_whole() {
+        const LAST_LEVEL: i64 = 69;
+        const LEVEL_STEP: u32 = 100;
+        /// retail `LevelDisparityData`: 20 levels below cut kill experience by 80 %
+        const GAPS: [(i64, f64); 1] = [(-20, -0.8)];
+        let mut content = content();
+        content.progression = Progression::build(
+            (0..=LAST_LEVEL).map(|level| (level, level * i64::from(LEVEL_STEP))),
+            [(0, 10), (1, 50), (2, 70)],
+            [(SWORD_MASTERY, 3), (STAFF_MASTERY, 3)],
+        );
+        content.kill_rewards = KillRewards::build(
+            [MobRow {
+                vitals_id: LEGION,
+                creature_type: Some("Solo"),
+                no_exp_no_coin: None,
+                kill_event_override: None,
+            }],
+            [],
+            [("Solo", SOLO)],
+            GAPS,
+            [(SWORD, SWORD_MASTERY), (STAFF, STAFF_MASTERY)],
+            [(1, LEVEL_ONE)],
+            [],
+        );
+        let content = Arc::new(content);
+        for (level, held, other) in [(55, 2, 1), (69, 2, 1), (70, 10, 2)] {
+            let mut world = world_with_spawns(vec![VitalsSpawn {
+                vitals_id: lowercase_crc32(LEGION),
+                level: 1,
+                position: [0.0, 10.0, 50.0],
+                ..VitalsSpawn::default()
+            }]);
+            world.content = Arc::clone(&content);
+            world
+                .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+                .expect("admit");
+            let entity = world.player_by_number(PLAYER).expect("player");
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.gear = Some(gear_with_staff());
+                player.experience = (level - 1) * LEVEL_STEP;
+            }
+            world.reward_kill(mob_entity(0), PLAYER);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let mut gained = [SWORD_MASTERY, STAFF_MASTERY].map(|id| {
+                player
+                    .masteries
+                    .experience(content.progression.mastery(id).expect("mastery"))
+            });
+            gained.sort_unstable();
+            assert_eq!(gained, [other, held], "level {level}");
+        }
     }
 
     #[test]

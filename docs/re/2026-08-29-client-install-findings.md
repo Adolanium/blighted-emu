@@ -18,9 +18,9 @@ Method: read-only inspection of the user's own install. No files were changed. N
 | Datasheets | 2,250 files, 220 table types, 285,031 rows. Column kinds: 1 = string, 2 = number, 3 = boolean (values `1`/`0`/`TRUE`/`FALSE` only). | Header and value scan |
 | `typeindex.json` | In the install root. JSON keys `generationTime` (`2025-10-22T03:13:16Z`) and `typeIndex`: an array of 7,052 unique 32-hex-digit type UUIDs. Entry 0 is the all-zero UUID. | File content |
 
-## Inferred (not verified)
+## Inferred, then proven
 
-- `typeindex.json` is the ordered `type_idx` → AZ type UUID table that the network message envelope uses (research file 02, section 2.3: `type_idx` is assigned at startup; index 0 = inline UUID). Verification: RE task 4 (master spec 11.3).
+- `typeindex.json` is the ordered `type_idx` → AZ type UUID table that the network message envelope uses (research file 02, section 2.3: `type_idx` is assigned at startup; index 0 = inline UUID). **Later finding.** Proven: both the message reader and the writer use it (`2026-08-29-client-protocol-login-gridmate.md`).
 
 ## Unknown
 

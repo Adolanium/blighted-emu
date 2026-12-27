@@ -167,4 +167,3 @@ The 550 other named stops are the 9-byte child 267, the flag byte 122, base data
 - `<re-scratch>/scratch-m6/round5/scan_fit3451.py`, log `scan-fit3451.log`
 - `<re-scratch>/scratch-m6/round5/M6Round5.java`, `M6Round5b.java`, `M6Round5c.java`, `M6Round5d.java`, `M6Round5e.java`, `M6Round5f.java`
 - `docs/re/2026-09-04-m6-mob-replication-rate.md`
-- `docs/re/2026-09-04-admin-capture-viewer.md`

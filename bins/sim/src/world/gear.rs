@@ -20,6 +20,7 @@ use nw_messages::{
     EquippedItem, GearItem, Hands, ItemLook, LoadedAmmo, NS_PER_MS, PlayerGear, STARTER_BAG_SLOTS,
     is_mount_attachment_slot, is_visible_slot,
 };
+use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use uuid::Uuid;
 
 mod charms;
@@ -682,13 +683,17 @@ impl Gear {
             .map(|(_, stack)| stack.item_id.as_str())
     }
 
-    /// The item ids and the perks of the items worn in the paperdoll slots `slots`.
-    pub(super) fn worn_in<'a>(
-        &'a self,
-        slots: &'a [u32],
-    ) -> impl Iterator<Item = (&'a str, &'a [String])> {
+    /// The item ids and the perks of the worn items that count toward the equip load
+    /// ([`EQUIP_LOAD_SLOTS`]): a shield only while a main-hand option holds a weapon that draws one
+    /// (`FUN_146840e40`).
+    pub(super) fn equip_load_items(&self) -> impl Iterator<Item = (&str, &[String])> {
+        let takes_shield = self.main_hand().any(|(_, stack)| stack.draws_shield);
         self.worn_stacks()
-            .filter(move |(slot_id, _)| slots.contains(slot_id))
+            .filter(move |(slot_id, _)| {
+                let off_hand =
+                    matches!(*slot_id, slot::OFF_HAND_OPTION_1 | slot::OFF_HAND_OPTION_3);
+                EQUIP_LOAD_SLOTS.contains(slot_id) && (takes_shield || !off_hand)
+            })
             .map(|(_, stack)| (stack.item_id.as_str(), stack.perks.as_slice()))
     }
 
@@ -2094,6 +2099,8 @@ pub(crate) mod tests {
             Some(slot::OFF_HAND_OPTION_1),
             "with the sword"
         );
+        let shield_weighs = |gear: &Gear| gear.equip_load_items().any(|(item, _)| item == SHIELD);
+        assert!(shield_weighs(&gear));
         assert!(gear.draw(1, ATTACH_MS, 0));
         gear.tick_hands(2 * ATTACH_MS, 0);
         assert_eq!(
@@ -2101,6 +2108,10 @@ pub(crate) mod tests {
             None,
             "the staff leaves it on the back"
         );
+        assert!(shield_weighs(&gear), "the sheathed sword still takes it");
+        gear.unequip(slot::MAIN_HAND_OPTION_1, u32::MAX)
+            .expect("off");
+        assert!(!shield_weighs(&gear), "no weapon takes it");
     }
 
     #[test]

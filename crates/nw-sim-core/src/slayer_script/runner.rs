@@ -23,7 +23,7 @@ use super::animations::clip_step;
 use super::buses::PlayerBuses;
 use super::components::{
     ComponentTables, GatheringWork, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace,
-    set_cooldowns, set_gathering, set_hit, set_state, set_tables,
+    counts_hits, forget_hits, set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
 use super::facets;
 use super::layers::{Layer, layers, running_speed, update};
@@ -35,7 +35,7 @@ use super::player::{
     set_body, set_body_slows, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
-use super::steps::{StepEvent, body_slows, take_steps};
+use super::steps::{StepEvent, body_slows, keeps_hit, take_steps};
 use super::template::{build_template, make_sequence_times};
 use super::value::Address;
 use crate::character::CapsuleShape;
@@ -216,6 +216,9 @@ impl PlayerRunner {
         set_body_slows(machine, objects, slows)?;
         facets::place_climb(machine, objects)?;
         update(machine, objects.instance, frame_s)?;
+        if counts_hits(machine, &objects.components)? && !keeps_hit(machine, objects.instance)? {
+            forget_hits(&mut machine.host, &objects.components)?;
+        }
         let body_s = if slows {
             frame_s * running_speed(machine, objects.instance)?
         } else {
@@ -316,7 +319,6 @@ mod local_data_tests {
         ComponentTables, Gauge, PlayerVitals, PredictedEffect, StatMultipliers,
     };
     use super::super::hands::local_data_tests::has;
-    use super::super::homing::LONGEST_RADIUS_M;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
     use super::super::motion::BodyStep;
@@ -350,7 +352,7 @@ mod local_data_tests {
 
     /// The body of a player over flat ground at height 0 after `step`, as the server moves it:
     /// the clip's root with its own lift, the keys, and gravity off the floor.
-    fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
+    fn moved(body: &PlayerBody, step: &RunnerStep) -> PlayerBody {
         let RunnerStep {
             motion,
             body_s: frame_s,
@@ -361,6 +363,7 @@ mod local_data_tests {
             rotation,
             step: along,
             own_mps,
+            fall_mps,
         } = motion.body_step(step.clip_step, frame_s);
         let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
             fall_mps + along.gravity * FALL_GRAVITY_MPS2 * frame_s
@@ -373,7 +376,7 @@ mod local_data_tests {
             along.move_m[1] / frame_s,
             (height - body.place[2]) / frame_s,
         ];
-        let body = PlayerBody {
+        PlayerBody {
             place: [
                 body.place[0] + along.move_m[0],
                 body.place[1] + along.move_m[1],
@@ -382,13 +385,13 @@ mod local_data_tests {
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, height == 0.0),
             ground_distance_m: height,
             velocity: own_mps,
+            fall_mps,
             output_velocity: [went[0], went[1], 0.0],
             moved_velocity: went,
             yaw: along.yaw,
             rotation: Some(rotation),
             ..*body
-        };
-        (body, fall_mps)
+        }
     }
 
     /// What one record left: the script's step, and the body after the server moved it.
@@ -403,8 +406,8 @@ mod local_data_tests {
         gear: PlayerGear,
         abilities: AbilitiesOfPlayer,
         state: PlayerState,
-        /// The hit it takes and the record it takes it in.
-        hit: Option<(u16, PlayerHit)>,
+        /// The hits it takes, each with the record it takes it in.
+        hits: Vec<(u16, PlayerHit)>,
         /// What the client's own code starts on the base layer, and before which record.
         start: Option<(u16, Start)>,
         /// Its records say that it holds a jump pad's effect.
@@ -428,6 +431,8 @@ mod local_data_tests {
         fishing: Vec<(u16, FishingState, PlayerGear)>,
         /// The round trip of its network.
         round_trip: Duration,
+        /// How long each record is, seconds.
+        frame_s: f32,
         /// The record before which it changes the sim.
         next_sim_at: Option<u16>,
     }
@@ -506,7 +511,7 @@ mod local_data_tests {
                     mana: FULL,
                     ..PlayerState::default()
                 },
-                hit: None,
+                hits: Vec::new(),
                 start: None,
                 gathering: None,
                 interacts: None,
@@ -518,6 +523,7 @@ mod local_data_tests {
                 spell_says: None,
                 fishing: Vec::new(),
                 round_trip: Duration::ZERO,
+                frame_s: FRAME_S,
                 next_sim_at: None,
             }
         }
@@ -548,7 +554,6 @@ mod local_data_tests {
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, true),
             ..BODY
         };
-        let mut fall_mps = 0.0;
         let mut before = ClientControls::new(InputDevice::Keys);
         let mut asks_for_ray = false;
         let holds = scene.holds.iter().cloned();
@@ -569,8 +574,14 @@ mod local_data_tests {
                     });
                 }
                 let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
-                let mut record =
-                    InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &before);
+                let mut record = InputRecord::frame(
+                    counter,
+                    scene.frame_s,
+                    [0.0; 2],
+                    camera,
+                    &controls,
+                    &before,
+                );
                 if let Some(kind) = scene.interacts {
                     let request = InteractionRequest {
                         target: [GATHERED; RAW_ID_LEN],
@@ -623,9 +634,9 @@ mod local_data_tests {
                     },
                     status_effects: effects.at(counter),
                     hit: scene
-                        .hit
-                        .as_ref()
-                        .filter(|(from, _)| counter >= *from)
+                        .hits
+                        .iter()
+                        .find(|(record, _)| *record == counter)
                         .map(|(_, hit)| hit),
                     builder: nw_messages::BUILDER_IDLE,
                     round_trip: scene.round_trip,
@@ -644,9 +655,9 @@ mod local_data_tests {
                         .map_err(|error| format!("record {counter} (next sim): {error}"))?;
                 }
                 let step = runner
-                    .step(&record, FRAME_S, facts)
+                    .step(&record, scene.frame_s, facts)
                     .map_err(|error| format!("record {counter} ({held:?}): {error}"))?;
-                (body, fall_mps) = moved(&body, fall_mps, &step);
+                body = moved(&body, &step);
                 gear.active = step.hands.active;
                 gear.sheathed = step.hands.sheathed;
                 if let Some(rules) = scene.effects {
@@ -730,6 +741,64 @@ mod local_data_tests {
             assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
             assert_eq!(body.sequence, Some(IDLE), "record {number}");
         }
+    }
+
+    /// The records from the start of a flinch (state 31 of layer 3) to its end, by the two started
+    /// counters the server sends, as retail's: 16 records of `r_R0_F` in 7,558 of its 7,895 runs. The
+    /// 198 runs of 11 records come from clients with records of 50 ms. The next hit starts it anew. A
+    /// hit with no reaction (flag 8) picks no clip and ends in the next record: 226 retail runs of
+    /// 228 with no clip and a known hit have that flag, and no run of 16 to 19 records has it.
+    #[test]
+    fn a_flinch_ends_in_the_record_of_retail() {
+        const FLINCH_LAYER: usize = 3;
+        const FLINCH: u32 = 31;
+        const HIT_IN: u16 = 5;
+        const NEXT_HIT_IN: u16 = 13;
+        const RECORDS: u16 = 40;
+        const SLOW_FRAME_S: f32 = 0.05;
+        let hit = |angle_deg: f32| PlayerHit {
+            angle_deg,
+            way: [0.0, 1.0, 0.0],
+            ..PlayerHit::default()
+        };
+        // each start of a flinch: its sequence and its records to the next start or the end
+        let flinches = |frame_s: f32, hits: Vec<(u16, PlayerHit)>| {
+            let scene = Scene {
+                hits,
+                frame_s,
+                ..Scene::default()
+            };
+            let records = play_scene(template(), &scene, &[(RECORDS, &[])]).unwrap();
+            let mut layers: Vec<_> = records
+                .iter()
+                .map(|record| record.step.layers[FLINCH_LAYER])
+                .collect();
+            layers.dedup_by_key(|layer| (layer.state, layer.started));
+            layers
+                .windows(2)
+                .filter(|pair| pair[0].state == Some(FLINCH))
+                .map(|pair| (pair[0].sequence, pair[1].started - pair[0].started))
+                .collect::<Vec<_>>()
+        };
+        for (angle_deg, sequence) in [(0.0, 3316), (180.0, 1563), (90.0, 1552), (-90.0, 3412)] {
+            for (frame_s, records) in [(FRAME_S, 16), (SLOW_FRAME_S, 11)] {
+                assert_eq!(
+                    flinches(frame_s, vec![(HIT_IN, hit(angle_deg))]),
+                    [(Some(sequence), records)],
+                    "{angle_deg} degrees, records of {frame_s} s"
+                );
+            }
+        }
+        let twice = vec![(HIT_IN, hit(0.0)), (NEXT_HIT_IN, hit(180.0))];
+        assert_eq!(
+            flinches(FRAME_S, twice),
+            [(Some(3316), NEXT_HIT_IN - HIT_IN), (Some(1563), 16)]
+        );
+        let no_reaction = PlayerHit {
+            no_reaction: true,
+            ..hit(0.0)
+        };
+        assert_eq!(flinches(FRAME_S, vec![(HIT_IN, no_reaction)]), [(None, 1)]);
     }
 
     /// Live 2026-12-23 22:10:26: a rider changed the sim, its runner started anew there, and the
@@ -2149,16 +2218,6 @@ mod local_data_tests {
                             })
                             .contains(&lowercase_crc32(&node.id));
                             reaches |= records.iter().any(|record| reaches_the_world(&record.step));
-                            let homings = asked(&records, |action| match action {
-                                StepAction::Homing(step) => Some(step.radius_m),
-                                _ => None,
-                            });
-                            if let Some(radius_m) = homings
-                                .into_iter()
-                                .find(|radius| *radius > LONGEST_RADIUS_M)
-                            {
-                                wrong.push(format!("{} homes over {radius_m} m", node.id));
-                            }
                             played.push(base(&records));
                         }
                     }

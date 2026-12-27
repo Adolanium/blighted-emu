@@ -2,8 +2,9 @@
 //! The input messages of the players: a batch holds one input of each of its players, and their
 //! scripts and bodies run on the tick threads side by side. What the players share is read before
 //! they run and written after, one player after the other in the order of the batch, so a batch
-//! does what its inputs do one by one. A homing reads where a foe stands: of two players of a
-//! batch that may home to each other, the later one takes a later turn ([`SimWorld::turns`]).
+//! does what its inputs do one by one. A hit, a push or a block of a player changes what its foe
+//! reads: of two foes of a batch near each other, the later one takes a later turn
+//! ([`SimWorld::turns`]).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,21 +16,21 @@ use nw_content::combat::CombatData;
 use nw_messages::InputRecord;
 use nw_messages::client_input::{ClientInputMsg, InteractionRequest};
 use nw_sim_core::among::AmongCharacters;
+use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_sim_core::movement::{Ground, Position};
-use nw_sim_core::slayer_script::homing::Target;
 use nw_sim_core::{CharacterBody, GroundCheck, LevelGround};
 use nw_world::collision_index::CollisionIndex;
 
-use super::attack::{FoePlace, Vitals};
+use super::attack::Vitals;
 use super::gear::{Gear, HandMove};
 use super::hit_reaction::ReactionCount;
 use super::script_events::ScriptBatch;
 use super::script_step::{self, BodyRun, RecordFacts, WorldFacts};
 use super::{
-    Body, EQUIP_LOAD_SLOTS, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S,
-    MoveError, OWN_STATE_LEAD_RETAIL, Placement, Player, SimWorld, WorldSettings, anti_cheat,
-    attack, facing, input_clock_after, may_hold_camera, opens_before_its_records,
-    own_state_counter, passives, server_time_of, stick_strafes,
+    Body, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S, MoveError,
+    OWN_STATE_LEAD_RETAIL, Placement, Player, SimWorld, WorldSettings, anti_cheat, attack, facing,
+    input_clock_after, may_hold_camera, opens_before_its_records, own_state_counter, passives,
+    server_time_of, stick_strafes,
 };
 use crate::camera::{RecordView, RightClick, record_views};
 use crate::player_content::PlayerContent;
@@ -41,10 +42,12 @@ use crate::tick_pool::map_parts;
 /// takes the next, and the batch still ends in a part of a tick.
 const INPUTS_PER_THREAD: usize = 2;
 const ONE_THREAD: usize = 1;
-/// The most that two players come nearer to each other in one input of each, m (our choice with
-/// room to spare: the loop runs at most two records of an input at once, 0.1 s, and the fastest
-/// homing goes 30 m/s).
-pub(super) const TWO_INPUTS_M: f32 = 8.0;
+/// How near two foes are that may meet in one input of each, m (our choice with room to spare: the
+/// longest reach of a homing is 20 m, the fastest goes 30 m/s, and the loop runs at most two
+/// records of an input at once, 0.1 s).
+pub(super) const FOES_MEET_M: f32 = 28.0;
+/// How near the side of a mob's body is to the player for the debug line of its place, m.
+const LOGGED_BODY_GAP_M: f32 = 1.0;
 
 /// The result of a move and the place checked.
 type Moved = (Result<GroundCheck, MoveError>, Position);
@@ -70,8 +73,6 @@ struct BeforeMove<'a> {
     server_at: Position,
     /// The bodies that stop it.
     characters: Vec<CharacterBody>,
-    /// The bodies a homing goes to.
-    targets: Vec<Target>,
     around: WorldFacts,
     vitals: Vitals,
     encumbered: bool,
@@ -138,9 +139,8 @@ impl SimWorld {
     }
 
     /// The turns of the inputs of `connections`, each a batch that may run side by side: the
-    /// places of its inputs in `connections`. An input takes the first turn with no player that it
-    /// may home to or that may home to it, so all does what the inputs do one by one in the order
-    /// of the turns.
+    /// places of its inputs in `connections`. An input takes the first turn with no foe that it may
+    /// meet ([`FOES_MEET_M`]), so all does what the inputs do one by one in the order of the turns.
     pub(super) fn turns(&self, connections: &[&ConnectionRef]) -> Vec<Vec<usize>> {
         let entities: Vec<Option<Entity>> = connections
             .iter()
@@ -152,7 +152,7 @@ impl SimWorld {
                 turn.iter().any(|other| {
                     entity
                         .zip(entities[*other])
-                        .is_some_and(|(entity, other)| self.may_home(entity, other))
+                        .is_some_and(|(entity, other)| self.may_meet(entity, other))
                 })
             };
             match turns.iter_mut().find(|turn| !waits(turn)) {
@@ -163,21 +163,12 @@ impl SimWorld {
         turns
     }
 
-    /// Whether one of the players `first` and `second` may home to the other in its next input.
-    fn may_home(&self, first: Entity, second: Entity) -> bool {
-        let of = |entity: Entity| {
-            let at = self.world.get::<Body>(entity)?.motion.position();
-            Some((self.world.get::<Player>(entity)?, at))
-        };
-        let Some(((one, one_at), (other, other_at))) = of(first).zip(of(second)) else {
-            return false;
-        };
-        let near = one
-            .script
-            .may_home_to(one_at, other.number, other_at, TWO_INPUTS_M)
-            || other
-                .script
-                .may_home_to(other_at, one.number, one_at, TWO_INPUTS_M);
+    /// Whether the players `first` and `second` are foes that may meet in their next inputs.
+    fn may_meet(&self, first: Entity, second: Entity) -> bool {
+        let at = |entity: Entity| Some(self.world.get::<Body>(entity)?.motion.position());
+        let near = at(first)
+            .zip(at(second))
+            .is_some_and(|(first, second)| first.horizontal_distance(second) <= FOES_MEET_M);
         near && (self.pvp_foes(first, second) || self.pvp_foes(second, first))
     }
 
@@ -355,12 +346,11 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<Option<Moved>> {
         let bodies_started = Instant::now();
-        let foes = self.foe_candidates();
         let before: Vec<BeforeMove> = moves
             .iter()
             .enumerate()
             .filter_map(|(turn, (connection, records))| {
-                self.before_move(turn, connection, records, &foes)
+                self.before_move(turn, connection, records, now_ms)
             })
             .collect();
         input_part(InputPart::Bodies, bodies_started);
@@ -373,32 +363,50 @@ impl SimWorld {
         moved
     }
 
-    /// Reads what the move of the player of `connection` by `records` needs of the world, with the
-    /// other players at `foes`. `None` for no such player.
+    /// Reads what the move of the player of `connection` by `records` needs of the world. `None`
+    /// for no such player.
     fn before_move<'a>(
         &mut self,
         turn: usize,
         connection: &ConnectionRef,
         records: &'a [InputRecord],
-        foes: &[FoePlace],
+        now_ms: u64,
     ) -> Option<BeforeMove<'a>> {
         let entity = *self.by_connection.get(connection)?;
         let server_at = self.world.get::<Body>(entity)?.motion.position();
-        let mobs: Vec<Target> = self.character_bodies_near(server_at);
-        let characters = mobs
-            .iter()
-            .filter(|(mob, _)| !self.passes_bodies(*mob))
-            .map(|(_, body)| *body)
-            .collect();
-        // The other players it fights stop no body, and a homing goes to them as to the mobs.
-        let targets = mobs
-            .into_iter()
-            .chain(
-                self.foes_among(entity, foes)
-                    .into_iter()
-                    .map(|(foe, at, body)| (foe, body.body_at(at))),
-            )
-            .collect();
+        let player = self.world.get::<Player>(entity)?;
+        let round_trip = player.script.round_trip.held();
+        // The other players it fights stop no body. In a sanctuary no mob does: the client skips
+        // each touch of a body whose `hasSanctuary` is set (Observed: `FUN_141682ec0`, flag 2,
+        // which `FUN_14484ccd0` sets from the `FactionComponent`).
+        let characters = if player.pvp_wait.in_sanctuary() {
+            Vec::new()
+        } else {
+            self.character_bodies_near(server_at, now_ms, round_trip)
+        };
+        // A pull beside a mob is read against these bodies (live 2026-12-26: the newest place of a
+        // mob in the log was up to 1.5 s old).
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let close: Vec<&CharacterBody> = characters
+                .iter()
+                .filter(|body| {
+                    (body.x - server_at.x).hypot(body.y - server_at.y) - body.radius_m
+                        < LOGGED_BODY_GAP_M
+                })
+                .collect();
+            if !close.is_empty() {
+                tracing::debug!(
+                    connection = connection.connection,
+                    counter = records.first().map(|record| record.u16_after_mask),
+                    ?round_trip,
+                    ?close,
+                    "mob bodies as the client shows them"
+                );
+            }
+        }
+        for record in records {
+            self.note_attack_target(entity, record);
+        }
         Some(BeforeMove {
             turn,
             entity,
@@ -406,13 +414,83 @@ impl SimWorld {
             views: record_views(records),
             server_at,
             characters,
-            targets,
             around: self.script_world(entity)?,
             vitals: *self.world.get::<Vitals>(entity)?,
             encumbered: self.encumbered(entity),
             // The key whose input holds the block or aim pace ([`RightClick::of`]).
             right_click: RightClick::of(self.hand_stance(entity)),
         })
+    }
+
+    /// Notes where the place that the attack of the player `entity` goes to in `record` lies
+    /// ([`Self::nearest_body`]): one info line for each attack with a place on no body, the rest at
+    /// debug. The records of an attack name the place while its homing runs. It refuses nothing: the
+    /// place is an aim, and the server moves the body.
+    fn note_attack_target(&mut self, entity: Entity, record: &InputRecord) {
+        let target = record.homing_target().filter(|target| !target.along_keys);
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let told = player.script.off_body_told;
+        let Some(target) = target else {
+            if told {
+                player.script.off_body_told = false;
+            }
+            return;
+        };
+        if told && !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let at = Position {
+            x: target.at.x,
+            y: target.at.y,
+            z: target.at.z(),
+        };
+        let nearest = self.nearest_body(entity, at);
+        let counter = record.u16_after_mask;
+        if nearest.is_some_and(|(_, on_body)| on_body) {
+            tracing::debug!(?entity, counter, ?at, ?nearest, "attack target on a body");
+        } else if told {
+            tracing::debug!(
+                ?entity,
+                counter,
+                ?at,
+                ?nearest,
+                "attack target still on no body"
+            );
+        } else {
+            tracing::info!(?entity, counter, ?at, ?nearest, "attack target on no body");
+            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                player.script.off_body_told = true;
+            }
+        }
+    }
+
+    /// How far `at` is on the map from the middle of the nearest body but the one of the player
+    /// `own`, m, and whether it lies in that body: of a mob in its places of the last moments
+    /// ([`super::mob_trail::MobTrails::recent`]), since a client sees it late, or of a player.
+    fn nearest_body(&mut self, own: Entity, at: Position) -> Option<(f32, bool)> {
+        let mut nearest: Option<(f32, bool)> = None;
+        let mut meet = |middle_m: f32, radius_m: f32| {
+            if nearest.is_none_or(|(least_m, _)| middle_m < least_m) {
+                nearest = Some((middle_m, middle_m <= radius_m));
+            }
+        };
+        for (mob, place, _) in self.mobs.awake_near(at) {
+            let yaw = self.mobs.facing(mob);
+            let capsule = self.mobs.capsule_facing(mob, yaw);
+            for stood in self.mob_trails.recent(mob).chain([place]) {
+                let body = capsule.body_at(self.mobs.centre_facing(mob, stood, yaw));
+                meet(body.middle_distance_m(at.x, at.y), body.radius_m);
+            }
+        }
+        for other in self.by_connection.values().filter(|other| **other != own) {
+            if let Some(body) = self.world.get::<Body>(*other) {
+                let middle_m = body.motion.position().horizontal_distance(at);
+                meet(middle_m, PLAYER_RADIUS_M);
+            }
+        }
+        nearest
     }
 
     /// Runs the moves `before` on their players, on the tick threads side by side when there is
@@ -583,7 +661,7 @@ fn run_move(
     if let Some(load) = player
         .gear
         .as_ref()
-        .and_then(|gear| shared.content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)))
+        .and_then(|gear| shared.content.equip_load(gear.equip_load_items()))
     {
         player.tracked.set_equip_load(load);
     }
@@ -695,7 +773,7 @@ fn run_move(
                 world: &before.around,
                 sea_level_m: shared.settings.ocean_level_m,
             },
-            (input, &before.targets),
+            input,
         );
         batches.extend(batch);
         // The dodge's `ResetReactionCount`.
@@ -762,6 +840,7 @@ fn run_move(
         // its place: the record holds no place of the client's own body (its fields), so a
         // rubber band is read against the client trace's body at the same counter (live
         // 2026-12-12: three rollbacks whose size the log could not tell).
+        // The place an attack goes to shows where the client had its target.
         let body_velocity = player.tracked.velocity();
         tracing::debug!(
             player = player.number,
@@ -795,6 +874,7 @@ fn run_move(
             mask = record.mask,
             flags = record.bit_0,
             stick_bytes = ?record.slots.bytes,
+            homing = ?record.homing_target(),
             "input record"
         );
         // The server's place wins. A client whose own states are not numbered with its input
@@ -826,11 +906,14 @@ fn run_move(
 #[cfg(test)]
 mod tests {
     use nw_messages::alc::LookDir;
-    use nw_messages::{ClientControls, ClientKey, InputDevice};
-    use nw_sim_core::slayer_script::homing::LONGEST_RADIUS_M;
+    use nw_messages::{ClientControls, ClientKey, InputDevice, InputPosition};
 
-    use super::super::tests::{MANY, NOW, camera_record, connection, join, settings, world_of};
+    use super::super::tests::{
+        CELL_M, MANY, NOW, camera_record, connection, join, settings, table, test_spawn, tick,
+        world_of, world_with_spawns,
+    };
     use super::*;
+    use crate::trading_post::{Settlement, Settlements};
 
     const THREADS: usize = 4;
     const VIEW: LookDir = LookDir {
@@ -870,6 +953,31 @@ mod tests {
             records: vec![camera_record(counter, at, VIEW, [0.0; 2], &forward, &still)],
             ..ClientInputMsg::default()
         }
+    }
+
+    /// A mob stops the player's body in the open world and not in a sanctuary, as on the client.
+    #[test]
+    fn no_mob_stops_a_body_in_a_sanctuary() {
+        const MOB_X: f32 = CELL_M / 2.0;
+        const SETTLEMENT: u64 = 1;
+        let bodies = |settlements: Vec<Settlement>| {
+            let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
+            world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+            join(&mut world, 1, MOB_X + 2.0);
+            Arc::make_mut(&mut world.content).settlements = Settlements::of(settlements);
+            tick(&mut world, NOW);
+            world.tick_pvp_flags(NOW);
+            let input = input(&world, 1, 1);
+            let before = world.before_move(0, &connection(1), &input.records, NOW);
+            before.expect("the player").characters.len()
+        };
+        let town = Settlement {
+            id: SETTLEMENT,
+            x: MOB_X,
+            y: 0.0,
+        };
+        assert_eq!(bodies(Vec::new()), 1, "in the open world");
+        assert_eq!(bodies(vec![town]), 0, "in a sanctuary");
     }
 
     /// Each input of a batch gets its own answer, in the order of the batch: a frozen player, a
@@ -914,6 +1022,56 @@ mod tests {
         }
     }
 
+    /// The place an attack goes to is on the body of a player there, and on none beside it; the
+    /// own body does not count.
+    #[test]
+    fn an_attack_target_is_checked_against_the_other_bodies() {
+        const OTHER: u64 = 3;
+        const STEP_M: f32 = 0.1;
+        let mut world = crowd(4, THREADS);
+        let own = world.by_connection[&connection(1)];
+        let at = place(&world, OTHER);
+        let aside = |off_m: f32| Position {
+            y: at.y + off_m,
+            ..at
+        };
+        assert_eq!(world.nearest_body(own, at), Some((0.0, true)));
+        for (off_m, on_body) in [
+            (PLAYER_RADIUS_M - STEP_M, true),
+            (PLAYER_RADIUS_M + STEP_M, false),
+        ] {
+            let (middle_m, on) = world.nearest_body(own, aside(off_m)).expect("a body");
+            assert!((middle_m - off_m).abs() < 1e-3, "{middle_m}");
+            assert_eq!(on, on_body, "{off_m} m");
+        }
+        let own_at = place(&world, 1);
+        assert!(!world.nearest_body(own, own_at).expect("a body").1);
+    }
+
+    #[test]
+    fn an_attack_on_no_body_writes_one_info_line() {
+        const FOUND_BY_CLIENT: u8 = 2;
+        const NO_BODY: &str = "message=attack target on no body";
+        let mut world = crowd(2, THREADS);
+        let own = world.by_connection[&connection(1)];
+        let at = place(&world, 1);
+        let aimed = InputRecord {
+            row_4: Some(FOUND_BY_CLIENT),
+            row_5_position: InputPosition::from_metres(at.x, at.y + 5.0, at.z),
+            ..InputRecord::default()
+        };
+        let lines = Arc::new(crate::log_lines::Lines::default());
+        tracing::subscriber::with_default(Arc::clone(&lines), || {
+            for record in [&aimed, &aimed, &InputRecord::default(), &aimed] {
+                world.note_attack_target(own, record);
+            }
+        });
+        let taken = lines.taken();
+        let told = taken.iter().filter(|line| line.contains(NO_BODY)).count();
+        assert_eq!(told, 2, "one for each attack: {taken:?}");
+        assert_eq!(taken.len(), 3, "the other record at debug");
+    }
+
     /// A world with a player of each faction of `crowd` at its x, each with the PvP flag, and
     /// the turns of one input of each.
     fn turns_of(crowd: &[(u8, f32)]) -> Vec<Vec<usize>> {
@@ -930,23 +1088,30 @@ mod tests {
         world.turns(&connections.iter().collect::<Vec<_>>())
     }
 
-    /// The later of two foes that may home to each other waits for the other's input; a friend
-    /// and a foe out of reach do not.
+    /// The later of two foes that may meet waits for the other's input; a friend and a foe out of
+    /// reach do not.
     #[test]
-    fn foes_in_reach_of_a_homing_take_turns() {
+    fn foes_that_may_meet_take_turns() {
         const X: f32 = 10.0;
-        const REACH_M: f32 = LONGEST_RADIUS_M + TWO_INPUTS_M;
         const STEP_M: f32 = 0.5;
         let (one, other) = (1, 2);
         let foes = |apart_m: f32| turns_of(&[(one, X), (other, X + apart_m)]);
-        assert_eq!(foes(REACH_M - STEP_M), [vec![0], vec![1]], "just in reach");
-        assert_eq!(foes(REACH_M + STEP_M), [vec![0, 1]], "just out of reach");
+        assert_eq!(
+            foes(FOES_MEET_M - STEP_M),
+            [vec![0], vec![1]],
+            "just in reach"
+        );
+        assert_eq!(
+            foes(FOES_MEET_M + STEP_M),
+            [vec![0, 1]],
+            "just out of reach"
+        );
         assert_eq!(turns_of(&[(one, X), (one, X + STEP_M)]), [vec![0, 1]]);
         // A reaches B and B reaches C, but A does not reach C.
         let chain = [
             (one, X),
-            (other, X + REACH_M - STEP_M),
-            (one, X + 2.0 * (REACH_M - STEP_M)),
+            (other, X + FOES_MEET_M - STEP_M),
+            (one, X + 2.0 * (FOES_MEET_M - STEP_M)),
         ];
         assert_eq!(turns_of(&chain), [vec![0, 2], vec![1]]);
         // Two sides in one place need two turns, whatever their order.

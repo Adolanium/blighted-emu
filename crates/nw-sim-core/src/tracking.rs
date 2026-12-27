@@ -60,6 +60,16 @@ impl TrackedBody {
         self.character.set_halt_arc(degrees);
     }
 
+    /// How fast gravity pulls it down ([`Character::fall_mps`]).
+    pub const fn fall_mps(&self) -> f32 {
+        self.character.fall_mps()
+    }
+
+    /// Its script left it with a fall of `fall_mps` ([`Character::set_fall`]).
+    pub const fn set_fall(&mut self, fall_mps: f32) {
+        self.character.set_fall(fall_mps);
+    }
+
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.character.equip_load()

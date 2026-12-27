@@ -8,7 +8,7 @@
 use nw_sim_core::{Position, SpatialGrid};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::Mob;
+use super::{Mind, Mob};
 
 /// The width of a bucket of the place grid, in metres (our choice). [`LiveMobs::near`] gives
 /// every mob within this distance of a point.
@@ -87,6 +87,11 @@ impl LiveMobs {
             .inspect(move |(index, _)| {
                 touched.insert(**index);
             })
+    }
+
+    /// The mind of every live mob to change; its place stays, so none is marked for the grid.
+    pub(super) fn minds_mut(&mut self) -> impl Iterator<Item = &mut Mind> {
+        self.mobs.values_mut().map(|mob| &mut mob.mind)
     }
 
     /// Every live mob within [`NEAR_REACH_M`] of `at` on the map, and some farther ones, by

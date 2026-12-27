@@ -42,7 +42,7 @@ The action lists are in `SharedDataStrm-part7.pak`. Encumbrance limits are in `S
 
 **Observed.** Ghidra stores 3.25 at `0x14807ecc8` (`Nav_Walk`) and 5.5 at `0x14807ee28` (`Nav_Sprint`).
 
-**Unknown.** `m_EffectiveHeightAboveGround` and `m_stepUpMaxDetectionHeight` have offsets and no number in this pass.
+**Unknown.** `m_EffectiveHeightAboveGround` and `m_stepUpMaxDetectionHeight` have offsets and no number in this pass. **Later finding:** `m_stepUpMaxDetectionHeight` is 1.3 m (`slices/player.dynamicslice`).
 
 ## 2. Capture speeds
 

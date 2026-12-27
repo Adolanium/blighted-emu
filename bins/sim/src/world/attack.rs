@@ -24,6 +24,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::{BusId, ConnectionRef, Hit};
 use nw_common::logging::PLAY_TARGET;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::combat::{
@@ -55,8 +56,8 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SwingMoment, Wedge,
-    body_frame, nearest_volume, placed_volumes, swung, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, SwingMoment,
+    Wedge, body_frame, nearest_volume, placed_volumes, swung, turn, volumes_reach_m,
 };
 use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, Fired, HitAim, HitMods, fired, space_between};
@@ -206,9 +207,17 @@ pub(super) struct Vitals {
     pub(super) deaths_door_ms: Option<u64>,
     /// Its grit ([`super::hit_reaction::Grit`]).
     pub(super) grit: Grit,
-    /// Its reaction count: the `StunBreakoutIncrement` of the hits that shook it since its last
-    /// dodge ([`super::hit_reaction::ReactionCount`]).
+    /// Its hits in a row ([`super::hit_reaction::ReactionCount`]).
     pub(super) reaction_count: ReactionCount,
+}
+
+/// A player's life: at death's door it has no health but is not dead yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Life {
+    #[default]
+    Alive,
+    DeathsDoor,
+    Dead,
 }
 
 impl Vitals {
@@ -251,6 +260,22 @@ impl Vitals {
     /// It is down at death's door.
     pub(super) const fn downed(&self) -> bool {
         self.deaths_door_since_ms.is_some()
+    }
+
+    /// Its life now.
+    pub(super) const fn life(&self) -> Life {
+        if self.downed() {
+            Life::DeathsDoor
+        } else if self.health.is_dead() {
+            Life::Dead
+        } else {
+            Life::Alive
+        }
+    }
+
+    /// Dead, not only down at death's door.
+    pub(super) const fn is_dead(&self) -> bool {
+        matches!(self.life(), Life::Dead)
     }
 
     /// Its death's door ends in death at `now_ms`, after `door_ms` there.
@@ -601,11 +626,9 @@ pub(super) struct MobHitStyle {
     pub(super) blockable: bool,
     /// Its row's damage category: which armor takes it off.
     category: DamageCategory,
-    /// Its row's power level after the level disparity
-    /// ([`nw_content::combat::CombatData::incoming_hit`]): which hit reaction it starts
-    /// ([`super::hit_reaction`]).
+    /// Its row's power level: which hit reaction it starts ([`super::hit_reaction`]).
     power_level: u32,
-    /// Its row's `HitStun` after the level disparity, frames: how long its reaction stuns.
+    /// Its row's `HitStun`, frames: how long its reaction stuns.
     hit_stun: u32,
     /// The grit it takes from a player whose grit is on ([`AttackRow::stagger`]).
     stagger: f32,
@@ -986,9 +1009,6 @@ struct TargetView {
     owner: Option<BusId>,
 }
 
-/// A player that an attack may meet: its number and where it is.
-pub(super) type FoePlace = (Entity, u64, Position);
-
 impl SimWorld {
     /// The player of `attacker` attacks `target` with its weapon's attack `damage_id`.
     ///
@@ -1079,30 +1099,12 @@ impl SimWorld {
     /// The PvP foes of player `entity` ([`SimWorld::pvp_foes`]) that an attack can meet, alive or
     /// on death's door, by their numbers, with their bodies.
     pub(super) fn foe_places(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
-        let candidates = self.foe_candidates();
-        self.foes_among(entity, &candidates)
-    }
-
-    /// The players that an attack can meet, alive or on death's door.
-    pub(super) fn foe_candidates(&mut self) -> Vec<FoePlace> {
         let mut query = self.world.query::<(Entity, &Player, &Body, &Vitals)>();
         query
             .iter(&self.world)
-            .filter(|(_, _, _, vitals)| !vitals.health.is_dead() || vitals.downed())
-            .map(|(other, player, body, _)| (other, player.number, body.motion.position()))
-            .collect()
-    }
-
-    /// Those of `candidates` that are PvP foes of player `entity`, as [`Self::foe_places`].
-    pub(super) fn foes_among(
-        &self,
-        entity: Entity,
-        candidates: &[FoePlace],
-    ) -> Vec<(u64, Position, Capsule)> {
-        candidates
-            .iter()
-            .filter(|(other, _, _)| self.pvp_foes(entity, *other))
-            .map(|(_, number, at)| (*number, *at, PLAYER_CAPSULE))
+            .filter(|(_, _, _, vitals)| !vitals.is_dead())
+            .filter(|(other, _, _, _)| self.pvp_foes(entity, *other))
+            .map(|(_, player, body, _)| (player.number, body.motion.position(), PLAYER_CAPSULE))
             .collect()
     }
 
@@ -1191,7 +1193,7 @@ impl SimWorld {
         if self
             .world
             .get::<Vitals>(target_entity)
-            .is_none_or(|vitals| vitals.health.is_dead() && !vitals.downed())
+            .is_none_or(|vitals| vitals.is_dead())
         {
             return Err(AttackRefusal::TargetDead);
         }
@@ -2672,47 +2674,42 @@ impl SimWorld {
             .collect()
     }
 
-    /// The capsules of the living mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at`
-    /// on the ground plane, each around its body's middle ([`crate::mobs::Mobs::body_centre`]):
+    /// The bodies of the mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at` on the
+    /// ground plane, each around its middle ([`crate::mobs::Mobs::bodies_facing`]):
     /// the player's body does not walk, lunge or follow its camera through
     /// one ([`nw_sim_core::AmongCharacters`]). Observed: the client's capsule stops at a mob's
     /// (`AICharacterCollider_*` filters block the player's, `default.collisionfilters`), and in
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
     /// swings along the client's view swept the air behind the mob. Each body stands where the
-    /// player's client shows the mob ([`super::mob_trail::MobTrails::shown`]).
-    pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<(u64, CharacterBody)> {
+    /// client of the player, of round trip `round_trip`, shows the mob at `now_ms`
+    /// ([`super::mob_trail::MobTrails::shown`]); a mob in a clip without collision has none.
+    pub(super) fn character_bodies_near(
+        &mut self,
+        at: Position,
+        now_ms: u64,
+        round_trip: Duration,
+    ) -> Vec<CharacterBody> {
         // The mobs of [`Self::mob_states`] in its order: the ghosts, then the awake mobs near
         // `at` from the place grid (not every awake mob).
-        let mut living: Vec<(u64, Position)> = self
+        let mut near: Vec<(u64, Position, bool)> = self
             .ghost_mob_states()
-            .filter(|(_, _, state)| state.health > 0)
-            .map(|(mob, place, _)| (mob, place))
+            .map(|(mob, place, state)| (mob, place, state.health > 0))
             .collect();
-        living.extend(self.mobs.living_awake_near(at));
-        living
-            .into_iter()
-            .map(|(mob, place)| {
-                let shown = self.mob_trails.shown(mob);
-                (mob, shown.map_or(place, |(_, shown_at)| shown_at))
+        near.extend(self.mobs.awake_near(at));
+        near.into_iter()
+            .filter_map(|(mob, place, alive)| {
+                // A mob of this tick has no trail yet.
+                let (shown_ms, shown_at, yaw) = self
+                    .mob_trails
+                    .shown(mob, now_ms, round_trip)
+                    .or_else(|| alive.then(|| (now_ms, place, self.mobs.facing(mob))))?;
+                (shown_at.horizontal_distance(at) < CHARACTER_SEARCH_M
+                    && !self.mobs.passed_bodies(mob, shown_ms))
+                .then(|| self.mobs.bodies_facing(mob, shown_at, yaw))
             })
-            .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
-            .map(|(mob, place)| {
-                let body = self
-                    .mobs
-                    .capsule(mob)
-                    .body_at(self.mobs.body_centre(mob, place));
-                (mob, body)
-            })
+            .flatten()
             .collect()
-    }
-
-    /// whether mob `mob` goes through the players' bodies where their clients show it: a clip has its
-    /// collision off
-    pub(super) fn passes_bodies(&self, mob: u64) -> bool {
-        self.mob_trails
-            .shown(mob)
-            .is_some_and(|(shown_ms, _)| self.mobs.passed_bodies(mob, shown_ms))
     }
 
     /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
@@ -2763,16 +2760,47 @@ impl SimWorld {
         }
     }
 
-    /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
-    /// ([`nearest_volume`]); `None` for a mob without hit volumes.
+    /// The hit volume of mob `mob` with the middle of its body at `centre` that `gap` finds
+    /// nearest ([`nearest_volume`]); `None` for a mob without hit volumes.
     pub(super) fn met_volume(
         &self,
         mob: u64,
-        at: Position,
+        centre: Position,
         gap: impl Fn(&PlacedVolume) -> f32,
     ) -> Option<MetVolume> {
-        let (volumes, facing, scale) = self.mobs.hit_volumes(mob)?;
-        nearest_volume(&placed_volumes(volumes, at, facing, scale), gap)
+        nearest_volume(&self.volumes_at(mob, centre), gap)
+    }
+
+    /// The hit volumes of mob `mob` with the middle of its body at `centre`, in world space; none
+    /// for a mob without. They stand around the creature's root, not around its capsule: a
+    /// mammoth's capsule is 2.5 m before its root.
+    fn volumes_at(&self, mob: u64, centre: Position) -> Vec<PlacedVolume> {
+        let root = self.mobs.root_of_centre(mob, centre);
+        self.mobs
+            .hit_volumes(mob)
+            .map(|(volumes, facing, scale)| placed_volumes(volumes, root, facing, scale))
+            .unwrap_or_default()
+    }
+
+    /// whether the swing `shape` meets a hit volume of mob `mob` with the middle of its body at
+    /// `centre`. the client swings at the filter `PlayerMeleeAttackFilter` (`FUN_14482b130`, `FUN_144860cd0`): it meets hit
+    /// volumes and no character's capsule. the capsule still counts too: in 23,462 retail hits the
+    /// volumes alone miss 4.0 %, the capsule alone 2.5 %, either 1.5 %
+    pub(super) fn swing_meets_volume(
+        &self,
+        mob: u64,
+        centre: Position,
+        shape: &SweptShape,
+    ) -> bool {
+        let root = self.mobs.root_of_centre(mob, centre);
+        self.mobs
+            .hit_volumes(mob)
+            .filter(|(volumes, _, size)| !shape.is_beyond(root, volumes_reach_m(volumes, *size)))
+            .is_some_and(|(volumes, facing, size)| {
+                placed_volumes(volumes, root, facing, size)
+                    .iter()
+                    .any(|volume| shape.gap_to(volume) <= 0.0)
+            })
     }
 
     /// The hit volume of body `number` nearest the point `at`; `None` for a player and for a mob
@@ -2780,7 +2808,7 @@ impl SimWorld {
     pub(super) fn volume_at(&self, number: u64, at: Position) -> Option<MetVolume> {
         let (stands, _) = self.mobs.places(number)?;
         let point = [at.x, at.y, at.z];
-        self.met_volume(number, stands, |volume| {
+        self.met_volume(number, self.mobs.body_centre(number, stands), |volume| {
             volume.gap_to_segment([point, point])
         })
     }
@@ -3096,7 +3124,9 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.combat.hit_taken(now_ms);
             if downs {
-                player.status_effects.deaths_door(rules);
+                player
+                    .status_effects
+                    .set_life(rules, Life::DeathsDoor, self.server_ms);
             }
         }
         // A hit ends a summon and takes mount stamina; a death ends the ride ([`super::mount`]).
@@ -3141,18 +3171,14 @@ impl SimWorld {
     fn goes_down(&mut self, entity: Entity, attacker: u64) -> bool {
         let attacker_player = self.player_by_number(attacker);
         let progression = &self.content.progression;
-        let level_of_player = |entity: Entity| {
-            self.world
-                .get::<Player>(entity)
-                .map(|player| progression.level_of(player.experience))
-        };
-        let attacker_level = self
-            .mobs
-            .level(attacker)
-            .or_else(|| attacker_player.and_then(level_of_player));
-        let gap = attacker_level
-            .zip(level_of_player(entity))
-            .map(|(attacker, own)| i64::from(attacker) - i64::from(own));
+        let experience_of = |entity: Entity| Some(self.world.get::<Player>(entity)?.experience);
+        let attacker_level = self.mob_level(attacker).or_else(|| {
+            let experience = attacker_player.and_then(experience_of)?;
+            Some(progression.shown_level_of(experience))
+        });
+        let gap = experience_of(entity)
+            .zip(attacker_level)
+            .and_then(|(own, attacker)| progression.level_gap(own, attacker));
         let mode = self.instance_run.as_ref().map(|run| run.game_mode());
         // The loser of a duel goes down; it does not die (Observed: retail `duel_capture`).
         let duel = self
@@ -3212,6 +3238,7 @@ impl SimWorld {
         {
             gear.put_away(time_ns);
         }
+        self.end_lost_counts(entity, now_ms);
         if let Some(departure) = self.departure(entity) {
             self.deaths.push(departure);
         }
@@ -3735,7 +3762,6 @@ impl SimWorld {
                 .as_ref()
                 .and_then(|clip| clip.ammo.as_deref())
                 .map_or(PLAIN_DAMAGE_FACTOR, |ammo| data.ammo_damage(ammo));
-            let incoming = self.incoming_hit(intent.mob, defender, row);
             let block_stamina = match (strike.beam_block, weapon) {
                 // A few dozen stamina points.
                 (Some(price), _) => row.block_price(f64::from(price), stability) as f32,
@@ -3753,8 +3779,8 @@ impl SimWorld {
                 ranged: row.ranged,
                 blockable: row.blockable,
                 category: row.category,
-                power_level: incoming.power_level,
-                hit_stun: incoming.hit_stun,
+                power_level: row.power_level,
+                hit_stun: row.hit_stun,
                 // A stagger of a few hundred.
                 stagger: weapon.map_or(0.0, |weapon| row.stagger(weapon) as f32),
                 // A count of a few hits.
@@ -3781,7 +3807,6 @@ impl SimWorld {
             .mobs
             .phase_two(mob)
             .map_or(1.0, |phase| phase.damage_mult);
-        let incoming = self.incoming_hit(mob, defender, row);
         MobHitStyle {
             tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
             affixes: self.mob_affixes(intent.mob, row),
@@ -3794,8 +3819,8 @@ impl SimWorld {
             ranged: row.ranged,
             blockable: row.blockable,
             category: row.category,
-            power_level: incoming.power_level,
-            hit_stun: incoming.hit_stun,
+            power_level: row.power_level,
+            hit_stun: row.hit_stun,
             // A stagger of a few hundred.
             stagger: row.stagger(weapon) as f32,
             // A count of a few hits.
@@ -3884,18 +3909,29 @@ impl SimWorld {
         }
     }
 
-    /// How mob `mob`'s hit of `row` shakes player `defender` (`None`: a player ghost, whose
-    /// level this sim does not have: the row's own): the row's `PowerLevel` and `HitStun`,
-    /// shifted by the levels the mob stands above the player
-    /// ([`nw_content::combat::CombatData::incoming_hit`]).
-    fn incoming_hit(&self, mob: u64, defender: Option<Entity>, row: &AttackRow) -> IncomingHit {
-        let progression = &self.content.progression;
-        let disparity = defender
-            .and_then(|defender| self.world.get::<Player>(defender))
-            .map(|player| progression.level_of(player.experience))
-            .zip(self.mobs.level(mob))
-            .map_or(0, |(own, mob)| i64::from(mob) - i64::from(own));
-        self.combat.data.incoming_hit(row, disparity)
+    /// what the level gap makes of the hit `blow` of mob `mob` on player `defender`
+    /// ([`nw_content::combat::CombatData::incoming_hit`]), with the level of the mob; `None` when
+    /// it leaves the hit as it is. a hit with no damage row has no power level to change, and a
+    /// player's hit was never seen to change
+    pub(super) fn incoming_hit(
+        &self,
+        mob: u64,
+        defender: Entity,
+        blow: &Blow,
+    ) -> Option<(IncomingHit, u32)> {
+        blow.row?;
+        let level = self.mob_level(mob)?;
+        let experience = self.world.get::<Player>(defender)?.experience;
+        let gap = self.content.progression.level_gap(experience, level);
+        let hit = self.combat.data.incoming_hit(blow.power_level, gap)?;
+        Some((hit, level))
+    }
+
+    /// the level of mob `mob`, one of this sim or the ghost of another sim's
+    fn mob_level(&self, mob: u64) -> Option<u32> {
+        self.mobs
+            .level(mob)
+            .or_else(|| Some(self.ghost(mob)?.1.mob?.level))
     }
 
     /// How the player `entity` (number `target`) takes the hit of `amount` of `attacker` (a mob,
@@ -4108,12 +4144,8 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         let entity = self.player_by_number(target)?;
         // the mob's sim does not know the player's level, but this one has the mob's ghost
-        let mob_level = self
-            .ghost(attacker)
-            .and_then(|(_, ghost)| ghost.mob)
-            .map(|mob| mob.level);
         let blow = Blow {
-            stamina: blow.stamina * self.level_block_scale(mob_level, entity),
+            stamina: blow.stamina * self.level_block_scale(self.mob_level(attacker), entity),
             ..blow
         };
         let (amount, guard) =
@@ -4527,6 +4559,7 @@ pub(super) mod tests {
     use crate::world::duel::tests::{statuses, winner};
     use crate::world::game_mode_entity::PLAYING_STATUS;
     use crate::world::gear::{self, Gear, HandMove};
+    use crate::world::mob_trail::MobPlace;
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, camera_record, connection,
         hold_block, join, messages_to, settings, slot, standing, states_of, table, test_spawn,
@@ -6987,7 +7020,7 @@ pub(super) mod tests {
         };
         let held = struck(shaking(LEVEL, 18), Some(Guard::Held));
         assert!(held.blocked && !held.depleted_stamina && !held.forced);
-        assert_eq!((held.power_level, held.reactions), (2, 1));
+        assert_eq!(held.power_level, 2);
         let broken = struck(shaking(LEVEL, 18), Some(Guard::Broken));
         assert!(broken.blocked && broken.depleted_stamina);
         let breaking = Blow {
@@ -6997,8 +7030,8 @@ pub(super) mod tests {
         };
         let first = struck(breaking, None);
         assert!(!first.blocked && first.forced);
-        assert_eq!(first.reactions, 1);
-        assert_eq!(struck(breaking, None).reactions, 2, "the second in a row");
+        assert_eq!(first.breakout, 1.0);
+        assert_eq!(struck(breaking, None).breakout, 2.0, "the second in a row");
     }
 
     /// Player 1's input record `number` of a still client: the at-rest inputs of every retail
@@ -8497,6 +8530,155 @@ pub(super) mod tests {
         assert!((loss(PLAYER_LEVEL - 4) - PRICE * 0.8).abs() < 1e-3);
     }
 
+    /// the stun of each damage row of [`gap_fight`], frames
+    const OWN_STUN: u32 = 10;
+
+    /// gives `world` the level gap rows of build 25810808 (10 to 20 levels above: power level 0
+    /// becomes 1 with a stun of 20, and no death's door), and player 1 the shown level `level`
+    fn with_gap_rows(world: &mut SimWorld, level: u32) {
+        const GAPS: std::ops::RangeInclusive<i64> = 10..=20;
+        const DOOR_MS: (u64, u64) = (120_000, 1_000);
+        let mut source = crate::combat::test_support::test_source();
+        source.power_level_shifts = GAPS
+            .map(|disparity| nw_content::combat::PowerLevelShift {
+                disparity,
+                required: 0,
+                adjusted: 1,
+                adjusted_hit_stun: 20,
+            })
+            .collect();
+        for row in &mut source.attacks {
+            row.hit_stun = OWN_STUN;
+            row.impact.hit.stun = OWN_STUN;
+        }
+        world.combat.data = Arc::new(crate::world::hit_reaction::test_support::with_reactions(
+            test_data_of(source),
+        ));
+        at_level(world, 1, level);
+        Arc::make_mut(&mut world.content).deaths_door =
+            nw_content::deaths_door::DeathsDoorRules::new(DOOR_MS, &[], Some(*GAPS.start()));
+    }
+
+    /// player 1 of shown level `level` and a mob of level `mob_level` of another sim
+    fn gap_fight(level: u32, mob_level: u32) -> SimWorld {
+        let mut world = border();
+        with_gap_rows(&mut world, level);
+        let mut ghost = mob_ghost(BORDER_X + 1.0, MOB_HEALTH, false);
+        ghost.mob.as_mut().expect("a mob").level = mob_level;
+        world.set_ghosts(&sim_b(), vec![ghost], NOW);
+        world
+    }
+
+    /// what the script of player 1 takes of a hit of `attacker` with a damage row of
+    /// `power_level`: its power level, its stun, and the attacker's level that the client hears
+    fn shaken(world: &mut SimWorld, attacker: u64, power_level: u32) -> (i32, f32, u8) {
+        let row = crate::combat::test_support::test_source().attacks[0].clone();
+        let blow = Blow {
+            row: Some(RowKey::of(&row.table, &row.damage_id)),
+            ..shaking(power_level, OWN_STUN)
+        };
+        let entity = world.player_by_number(1).expect("player");
+        world.react_to_hit(entity, attacker, blow, None, NOW);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let hit = player.script.hit.take().expect("the hit");
+        let told = player
+            .extra_members
+            .iter()
+            .find_map(|member| match &member.state {
+                nw_messages::MemberState::Recorded { class, body }
+                    if *class == nw_messages::player_components::REACTION_TRACKING_TYPE_INDEX =>
+                {
+                    body.last().copied()
+                }
+                _ => None,
+            })
+            .expect("the client hears of it");
+        (hit.power_level, hit.stun_frames, told)
+    }
+
+    /// retail: 63 of 63 weak hits of level 80 mobs left level 70 players as they were, and 16,762
+    /// of 16,762 hits told level 0. below 70 the client's own rule (`FUN_14683ebe0`,
+    /// `FUN_146891750`) counts from the shown level
+    #[test]
+    fn a_weak_hit_of_a_far_higher_mob_shakes_a_player_below_level_70_only() {
+        const OWN: f32 = OWN_STUN as f32;
+        for (level, mob_level, power_level, taken) in [
+            (70, 80, 0, (0, OWN, 0)),
+            (70, 95, 0, (0, OWN, 0)),
+            (69, 79, 0, (1, 20.0, 79)),
+            (69, 78, 0, (0, OWN, 0)),
+            (69, 95, 0, (1, 20.0, 95)),
+            (55, 65, 0, (1, 20.0, 65)),
+            (55, 64, 0, (0, OWN, 0)),
+            (55, 65, 2, (2, OWN, 0)),
+        ] {
+            let mut world = gap_fight(level, mob_level);
+            assert_eq!(
+                shaken(&mut world, mob(), power_level),
+                taken,
+                "level {level}, mob {mob_level}, power {power_level}"
+            );
+        }
+    }
+
+    /// whether a deadly hit of `attacker` sends player 1 to death's door; else it dies at once
+    fn goes_to_the_door(world: &mut SimWorld, attacker: u64) -> bool {
+        match world.apply_hit(1, attacker, LETHAL, 0, NOW) {
+            Some(AttackOutcome::Hit { .. }) => true,
+            Some(AttackOutcome::Killed { .. }) => false,
+            other => panic!("no deadly hit: {other:?}"),
+        }
+    }
+
+    /// retail 1025 at 161.372 s: a level 80 mob sent a level 70 player to death's door, as in 21
+    /// of 21 such deaths
+    #[test]
+    fn a_far_higher_mob_kills_a_player_below_level_70_at_once() {
+        for (level, mob_level, door) in [
+            (70, 80, true),
+            (70, 95, true),
+            (69, 80, false),
+            (69, 79, false),
+            (69, 78, true),
+            (55, 65, false),
+            (55, 64, true),
+        ] {
+            let mut world = gap_fight(level, mob_level);
+            assert_eq!(
+                goes_to_the_door(&mut world, mob()),
+                door,
+                "level {level}, mob {mob_level}"
+            );
+        }
+    }
+
+    /// the same rule for a mob of this sim, and a player's hit as before: its door goes by the
+    /// gap of the two players, and its hit never changes
+    #[test]
+    fn the_level_gap_counts_for_a_mob_of_this_sim_and_for_a_player() {
+        const PLAYER_2: u64 = 2;
+        const GAP: u32 = 10;
+        let mob_level = fight().mobs.level(mob()).expect("level");
+        for (gap, door, power_level) in [(GAP, false, 1), (GAP - 1, true, 0)] {
+            let mut world = fight();
+            with_gap_rows(&mut world, mob_level - gap);
+            assert_eq!(shaken(&mut world, mob(), 0).0, power_level, "gap {gap}");
+            assert_eq!(goes_to_the_door(&mut world, mob()), door, "gap {gap}");
+        }
+        for (level, other, door) in [(55, 65, false), (55, 64, true), (70, 70, true)] {
+            let mut world = fight();
+            join(&mut world, PLAYER_2, MOB_X + 3.0);
+            with_gap_rows(&mut world, level);
+            at_level(&mut world, PLAYER_2, other);
+            assert_eq!(shaken(&mut world, PLAYER_2, 0), (0, OWN_STUN as f32, 0));
+            assert_eq!(
+                goes_to_the_door(&mut world, PLAYER_2),
+                door,
+                "level {level} against {other}"
+            );
+        }
+    }
+
     /// the level part was measured on mobs only: a player's hit costs the same at each level
     #[test]
     fn a_player_s_hit_costs_a_block_the_same_at_each_level() {
@@ -9298,13 +9480,20 @@ pub(super) mod tests {
         };
         let mut met = |trail: &[Position]| {
             world.mob_trails = Default::default();
-            for (at, tick) in trail.iter().zip(0..) {
-                world
-                    .mob_trails
-                    .record(NOW + tick * TICK_MS, std::iter::once((mob, *at)));
+            let mut now_ms = NOW;
+            for at in trail {
+                now_ms += TICK_MS;
+                let place = MobPlace {
+                    mob,
+                    at: *at,
+                    yaw: None,
+                    sent_ms: Some(now_ms),
+                    fighting: false,
+                    alive: true,
+                };
+                world.mob_trails.record(now_ms, std::iter::once(place));
             }
-            let (_, body) = world.character_bodies_near(now)[0];
-            body.x
+            world.character_bodies_near(now, now_ms, Duration::ZERO)[0].x
         };
         assert!((met(&[before, now]) - before.x).abs() < f32::EPSILON);
         assert!((met(&[now; 10]) - now.x).abs() < f32::EPSILON, "it came");
@@ -9948,6 +10137,7 @@ pub(super) mod tests {
                 category_id: 0,
                 level: 0,
                 asset: None,
+                target: None,
             }),
             player: None,
         }
