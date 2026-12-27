@@ -676,6 +676,19 @@ pub(super) struct MobHitStyle {
     forced: bool,
     /// A beam's hit: it names no place of its attacker ([`super::mob_beams`]).
     beam: bool,
+    /// the effect whose damage over time it is
+    effect: Option<TickEffect>,
+}
+
+/// the effect whose damage over time kills a player
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TickEffect {
+    /// the CRC-32 of its lowercase id, which the death recap names
+    pub(super) crc: u32,
+    /// it kills at once ([`StatusEffectRule::skips_deaths_door`])
+    ///
+    /// [`StatusEffectRule::skips_deaths_door`]: nw_content::status_effects::StatusEffectRule::skips_deaths_door
+    pub(super) skips_deaths_door: bool,
 }
 
 /// how damage over time of a mob lands on a player ([`SimWorld::tick_landing`])
@@ -743,7 +756,16 @@ impl MobHitStyle {
         breakout: 0.0,
         forced: false,
         beam: false,
+        effect: None,
     };
+
+    /// the last damage of `effect`, over time, that lands as `landing` says
+    pub(super) fn of_tick(landing: Option<TickLanding>, effect: TickEffect) -> Self {
+        Self {
+            effect: Some(effect),
+            ..landing.map_or(Self::PLAIN, |lands| lands.style)
+        }
+    }
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
     /// damage type, affix, category and coefficient (Observed: `invasion-71657c7d8159622a`
@@ -1381,6 +1403,7 @@ impl SimWorld {
             row: Some(row_key),
             ranged: false,
             beam: false,
+            effect: None,
             blockable: row.blockable,
             spares_downed: false,
             category: row.category,
@@ -3167,7 +3190,8 @@ impl SimWorld {
         let row = style.row;
         let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
-        let goes_down = self.goes_down(entity, attacker);
+        let skips_door = style.effect.is_some_and(|effect| effect.skips_deaths_door);
+        let goes_down = !skips_door && self.goes_down(entity, attacker);
         let killer = self.killer_of(target, attacker);
         let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         let max_health = amount_of(vitals.health.max());
@@ -3233,7 +3257,8 @@ impl SimWorld {
         if damage == Damage::Hurt || downs {
             return Some(AttackOutcome::Hit { target, amount });
         }
-        self.player_died((entity, target), killer, connection);
+        let effect = style.effect.map(|effect| effect.crc);
+        self.player_died((entity, target), (killer, effect), connection);
         Some(AttackOutcome::Killed { target })
     }
 
@@ -3286,13 +3311,14 @@ impl SimWorld {
         duel || self.content.deaths_door.takes(mode, gap)
     }
 
-    /// Player `target` (`entity`) died by `killer`: its mobs hear of it, its quests count the
+    /// Player `target` (`entity`) died by `killer`, of the damage of `effect` when it was one over
+    /// time (its CRC-32): its mobs hear of it, its quests count the
     /// death, its worn items wear, its weapon goes away, its departure is saved and its client
     /// gets its death recap.
     pub(super) fn player_died(
         &mut self,
         (entity, target): (Entity, u64),
-        killer: Option<Killer>,
+        (killer, effect): (Option<Killer>, Option<u32>),
         connection: ConnectionRef,
     ) {
         let attacker = killer.map_or(target, |killer| killer.number);
@@ -3341,6 +3367,7 @@ impl SimWorld {
         }
         let recap = DeathRecapMsg {
             killer_name: self.killer_name(killer),
+            tail: effect.unwrap_or_default(),
             ..DeathRecapMsg::of(target)
         };
         self.send_reliable(connection, &ServerMessage::DeathRecap(recap));
@@ -3985,6 +4012,7 @@ impl SimWorld {
             breakout: row.stun_breakout as f32,
             forced: row.forced,
             beam: false,
+            effect: None,
         }
     }
 
@@ -7468,6 +7496,7 @@ pub(super) mod tests {
     /// A tick of `health` on player 1 from the mob, of type [`FIRE`], that `armor` takes off.
     fn fire_tick(health: f64, armor: Option<DamageCategory>) -> VitalsTick {
         VitalsTick {
+            effect: 0,
             source: mob(),
             health: -health,
             stamina: 0.0,

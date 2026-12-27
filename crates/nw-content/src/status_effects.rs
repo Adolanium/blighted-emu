@@ -475,6 +475,9 @@ pub struct StatusEffectRule {
     pub control: Control,
     /// `RemoveOnDeathsDoor`: it ends when its holder goes to death's door.
     pub remove_on_deaths_door: bool,
+    /// `DamageSkipsDeathsDoor`: its damage kills a player at once, not to death's door first (the
+    /// kill pits' `Dungeon_FallToDeath`).
+    pub skips_deaths_door: bool,
     /// `RemoveOnDeathsDoorRevive`: it ends when its holder gets up from death's door.
     pub remove_on_deaths_door_revive: bool,
     /// `OnDeathStatusEffect`: added when its holder dies (CRC-32 of the lowercase ids).
@@ -780,6 +783,8 @@ pub struct EffectSourceRow {
     pub control: Control,
     /// `RemoveOnDeathsDoor` is set.
     pub remove_on_deaths_door: bool,
+    /// `DamageSkipsDeathsDoor` is set.
+    pub skips_deaths_door: bool,
     /// `RemoveOnDeathsDoorRevive` is set.
     pub remove_on_deaths_door_revive: bool,
     /// `OnDeathStatusEffect`.
@@ -977,6 +982,7 @@ impl EffectSourceRow {
                 no_run: set(row.no_run),
             },
             remove_on_deaths_door: set(row.remove_on_deaths_door),
+            skips_deaths_door: set(row.damage_skips_deaths_door),
             remove_on_deaths_door_revive: set(row.remove_on_deaths_door_revive),
             on_death: row.on_death_status_effect.clone(),
             initial_stacks: row.initial_stack_size,
@@ -1307,6 +1313,7 @@ fn rule(
         max_health_mod: row.max_health_mod.unwrap_or(0.0),
         control: row.control,
         remove_on_deaths_door: row.remove_on_deaths_door,
+        skips_deaths_door: row.skips_deaths_door,
         remove_on_deaths_door_revive: row.remove_on_deaths_door_revive,
         on_death: ids(row.on_death.as_deref()),
         initial_stacks: row
@@ -1584,6 +1591,7 @@ mod tests {
                 ..Control::default()
             },
             remove_on_deaths_door: true,
+            skips_deaths_door: true,
             remove_on_deaths_door_revive: true,
             on_death: Some("AI_Bleed_9".to_owned()),
             initial_stacks: Some(5),
@@ -1609,6 +1617,7 @@ mod tests {
         assert!(rule.scales_with_healer);
         assert!(!rule.control.may_dodge() && !rule.control.may_cast() && !rule.control.may_fight());
         assert!(rule.remove_on_deaths_door && rule.remove_on_deaths_door_revive);
+        assert!(rule.skips_deaths_door);
         assert_eq!(rule.on_death, vec![lowercase_crc32("ai_bleed_9")]);
         assert_eq!(rule.initial_stacks, Some(5));
         assert_eq!(

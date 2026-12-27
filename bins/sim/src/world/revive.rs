@@ -177,7 +177,7 @@ impl SimWorld {
         }
         for (player, killer, connection) in ended {
             tracing::debug!(player = player.1, "death's door ended");
-            self.player_died(player, killer, connection);
+            self.player_died(player, (killer, None), connection);
         }
     }
 
@@ -251,7 +251,7 @@ impl SimWorld {
         }
         let killer = vitals.close_deaths_door(door_ms, now_ms);
         tracing::debug!(player = number, door_ms, "died at death's door");
-        self.player_died((entity, number), killer, connection);
+        self.player_died((entity, number), (killer, None), connection);
         true
     }
 }

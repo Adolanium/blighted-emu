@@ -40,7 +40,7 @@ use nw_messages::{
 use nw_sim_core::EquipLoad;
 use nw_sim_core::slayer_script::components::StatMultipliers;
 
-use super::attack::{Life, Vitals};
+use super::attack::{Life, MobHitStyle, TickEffect, Vitals};
 use super::gear::{server_ms_of, unix_ns};
 use super::governance::claim_of;
 use super::mob_effects::Stepped;
@@ -278,6 +278,8 @@ type FollowUp = (u32, u64, Option<CastOf>);
 /// One vitals change of a holder's effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct VitalsTick {
+    /// the effect, by the CRC-32 of its lowercase id
+    pub(super) effect: u32,
     /// What applied the effect.
     pub(super) source: u64,
     /// The health it gives (below 0: it takes).
@@ -1071,6 +1073,7 @@ impl StatusEffects {
                 let ticks = 1 + (ends_ms - next_ms) / every_ms.max(1);
                 let share = f64::from(taken) / f64::from(held.stacks.max(1));
                 left.push(VitalsTick {
+                    effect: crc,
                     source: held.source,
                     // A few dozen ticks.
                     health: health * ticks as f64 * share,
@@ -1215,6 +1218,7 @@ impl StatusEffects {
             };
             let potency = self.potency(rules, held, rule);
             let ends_ms = held.ends_ms;
+            let effect = held.crc;
             let (source, origin, cast) = (held.source, held.origin, held.cast);
             let armor = held.armor_against(rule);
             let unpaid_ms = now_ms
@@ -1230,6 +1234,7 @@ impl StatusEffects {
                         (true, true) => regen_scale,
                     };
                     changes.push(VitalsTick {
+                        effect,
                         source,
                         health: health * scale,
                         stamina: rule.stamina * potency,
@@ -2455,8 +2460,16 @@ impl SimWorld {
             self.run_own_passives(entity, (Trigger::SelfDamage, EventCause::default()), now_ms);
         }
         let Some(max_health) = survived else {
-            let style = landing.map(|lands| lands.style);
-            self.apply_hit_with(number, tick.source, dealt, 0, now_ms, style.as_ref());
+            let effect = TickEffect {
+                crc: tick.effect,
+                skips_deaths_door: self
+                    .content
+                    .status_effects
+                    .get(tick.effect)
+                    .is_some_and(|rule| rule.skips_deaths_door),
+            };
+            let style = MobHitStyle::of_tick(landing, effect);
+            self.apply_hit_with(number, tick.source, dealt, 0, now_ms, Some(&style));
             return;
         };
         // Health of a few thousand: f32 holds it.
@@ -2832,6 +2845,7 @@ mod tests {
         let entity = world.player_by_number(PLAYER).expect("player");
         put_at_door(&mut world, PLAYER, (NOW, DELAY_MS));
         let burn = VitalsTick {
+            effect: 0,
             source: 7,
             health: -50.0,
             stamina: 0.0,
@@ -2867,6 +2881,7 @@ mod tests {
                 .current()
         };
         let burn = VitalsTick {
+            effect: 0,
             source: SOURCE,
             health: BURN,
             stamina: 0.0,
@@ -2968,6 +2983,7 @@ mod tests {
         let source_at = world.target_at(SOURCE).expect("source place");
         world.take_messages();
         let burn = VitalsTick {
+            effect: 0,
             source: SOURCE,
             health: BURN,
             stamina: 0.0,
@@ -3870,6 +3886,7 @@ mod tests {
         assert_eq!(
             first,
             vec![VitalsTick {
+                effect: crc(&rules, BLEED),
                 source: MOB,
                 health: expected,
                 stamina: 0.0,

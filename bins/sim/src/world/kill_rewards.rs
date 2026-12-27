@@ -1040,6 +1040,7 @@ mod tests {
                 End::Effect => {
                     // `TerminateAI`, which its own move `Despawn` gives it
                     let tick = VitalsTick {
+                        effect: 0,
                         health: -f64::from(world.mobs.health(mob).expect("health")),
                         source: mob,
                         stamina: 0.0,
