@@ -3151,9 +3151,10 @@ fn variation_tables(index: &PakIndex) -> Result<VariationTables, CollisionError>
 /// the `Depleted` mesh of `master_stones` has no rigid body.
 ///
 /// Observed (client, `FUN_1442d6ed0`, `Change Mesh`): an empty value sets a null mesh. The slices'
-/// own mesh loads by itself only with `Load Mesh On Activate`, which these entities have off
-/// (`FUN_140bb0160`). So the foot of `master_alchemy` (`BaseMesh`, column `DepletedMesh`) stands
-/// under a magic plant, not at a herb; retail players stand inside it there.
+/// own mesh loads by itself only with `Load Mesh On Activate` (`FUN_140bb0160`), off on all 23
+/// static meshes with a `Change Mesh` binding in the unpacked slices (2026-12-27). So the foot
+/// of `master_alchemy` (`BaseMesh`, column `DepletedMesh`) stands under a magic plant, not at a
+/// herb; retail players stand inside it there.
 fn varied(
     body: &SolidEntity,
     variation: &Variation,
