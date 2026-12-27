@@ -728,10 +728,18 @@ impl MobAi {
     /// mob with no ALC state, its place in its position state alone, so it neither moves nor
     /// plays an action (mob prefab table: none of the 287 standing prefabs has an ALC state;
     /// 4 ever sent a second place). Retail's hits by some of them (a hazard's, a cannon's) come
-    /// from their objects, not from a creature tree.
+    /// from their objects, not from a creature tree. What a shot leaves where it lands, as the eggs
+    /// of the broodmother, keeps its tree: that hatches it and ends it.
     #[must_use]
     pub fn with_standing(mut self, standing: impl IntoIterator<Item = [u8; ASSET_ID_LEN]>) -> Self {
-        self.standing = standing.into_iter().collect();
+        let shots = self.data().projectile_entities.iter();
+        let left: HashSet<_> = shots
+            .filter_map(|shot| Some(shot.lands.as_ref()?.asset))
+            .collect();
+        self.standing = standing
+            .into_iter()
+            .filter(|asset| !left.contains(asset))
+            .collect();
         self
     }
 
@@ -8665,7 +8673,7 @@ mod tests {
 
     use super::test_support::{
         TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in, test_ai,
-        test_ai_data, test_launcher,
+        test_ai_data, test_ai_with, test_launcher,
     };
     use super::*;
     use crate::mobs::MobBody;
@@ -8964,6 +8972,31 @@ mod tests {
             }
             .is_valid()
         );
+    }
+
+    /// the eggs of the broodmother have no ALC state, and a tree that hatches them
+    #[test]
+    fn what_a_shot_leaves_keeps_its_tree_though_it_stands() {
+        let vitals = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        for (lands, archetype) in [(false, None), (true, Some(0))] {
+            let mut data = test_ai_data();
+            let slice = data.intern("slices/egg_shot.dynamicslice");
+            data.projectile_entities
+                .push(nw_ai::data::ProjectileEntity {
+                    slice,
+                    asset: [7; 16],
+                    projectile_component: 1,
+                    stuck_lifetime_s: 0.0,
+                    ownership_component: None,
+                    impact: None,
+                    lands: lands.then_some(nw_ai::data::Landing {
+                        asset: TEST_ASSET,
+                        goes_with_shot: false,
+                    }),
+                });
+            let ai = test_ai_with(data, &[TEST_MOB]).with_standing([TEST_ASSET]);
+            assert_eq!(ai.archetype_for(vitals, None), archetype);
+        }
     }
 
     #[test]

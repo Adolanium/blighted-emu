@@ -112,6 +112,8 @@ struct OneMob {
     shown: ShownBeams,
     /// what the clients of a thing of a spell got
     told: ShownBeams,
+    /// how many places the list of a thing has
+    places: usize,
 }
 
 /// The line of a beam on the ground.
@@ -376,10 +378,8 @@ impl SimWorld {
         all.retain(|mob, one| {
             let health = self.mobs.health(*mob);
             let is_thing = health.is_none();
-            if is_thing && !self.mobs.thinks(*mob) {
-                return false;
-            }
-            if health == Some(0) || self.beam_is_lost(*mob) {
+            let broke = is_thing && !self.mobs.thinks(*mob);
+            if broke || health == Some(0) || self.beam_is_lost(*mob) {
                 one.end_all(self.beam_clock_ns(now_ms));
             }
             for live in &mut one.live {
@@ -392,29 +392,29 @@ impl SimWorld {
             if is_thing {
                 self.tell_thing_beams(*mob, one);
             }
-            true
+            !broke
         });
         self.mob_beams.0 = all;
         hits
     }
 
     /// A stun takes the attack of `mob` and a leash reset ends its fight: its tree may never
-    /// come to the node that switches the beam off.
+    /// come to the node that switches the beam off. A thing loses its beams as its mob goes home or
+    /// is gone.
     fn beam_is_lost(&self, mob: u64) -> bool {
         let stunned = self
             .mob_effects
             .get(&mob)
             .is_some_and(|effects| !effects.control(&self.content.status_effects).may_fight());
-        stunned
-            || self
-                .mobs
-                .get(mob)
-                .is_some_and(|found| found.returning(self.mobs.ai()))
+        let master = self.mobs.get(self.mobs.master_of(mob));
+        stunned || master.is_none_or(|found| found.returning(self.mobs.ai()))
     }
 
     /// The clients of the thing `thing` of a spell get its beams `one` when they changed. Observed:
     /// retail sends all of its list, off or on
     fn tell_thing_beams(&mut self, thing: u64, one: &mut OneMob) {
+        // a broken one has no tree any more, but its clients still have its list
+        one.places = one.places.max(self.mobs.beams(thing).len());
         if one.shown == one.told {
             return;
         }
@@ -422,7 +422,7 @@ impl SimWorld {
         let Some(component) = beam_component(self.members_of_thing(thing)) else {
             return;
         };
-        match one.shown.whole(component, self.mobs.beams(thing).len()) {
+        match one.shown.whole(component, one.places) {
             Ok(whole) => self.show_states(thing, vec![whole]),
             Err(error) => {
                 tracing::warn!(thing, %error, "the beams of a thing cannot be written");
@@ -897,6 +897,26 @@ mod tests {
         world.forget_gone_objects();
         assert!(world.tick_mob_beams(end_ms).is_empty());
         assert!(!world.mob_beams.0.contains_key(&sun));
+    }
+
+    #[test]
+    fn the_clients_of_a_broken_sun_hear_that_its_beam_is_off() {
+        let mut world = sun_world(AFTER_TARGET);
+        go_on(&mut world, FIRST_TICKS);
+        let sun = sun_of(&world);
+        assert!(world.beams_of(sun).any_on());
+        world.mobs.stop_object(sun);
+        world.tick_mob_beams(world.last_now_ms);
+        assert!(!world.mob_beams.0.contains_key(&sun));
+        let card = world.stations.members(sun).expect("its card");
+        let list = card
+            .iter()
+            .find(|own| own.state.type_index() == BEAM_ATTACK_TYPE_INDEX);
+        let off = ShownBeams::default().whole(9, 1).expect("a state");
+        let (list, off) = (list.expect("its beams"), off);
+        assert_eq!(list.component, off.component);
+        // the place, the mode and the clock of the end stay in the list
+        assert_ne!(list, &off);
     }
 
     /// Retail (962 and 967): the place of the scarab, the start of its beam and where the end of the
