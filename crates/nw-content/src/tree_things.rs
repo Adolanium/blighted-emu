@@ -114,7 +114,9 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 ///   those of the catacombs.
 /// - the restless priest (893, 943 and 950): his mines come out 60 to 68 ms after their spawner and
 ///   outlive it.
-pub const BROUGHT_THINGS: [&str; 17] = [
+/// - the fire champion: 1,223 pictures of his fireball where it hit, each 2.0 s.
+/// - Isabella: 868 mounds where her shattering ball landed, each 1.5 s.
+pub const BROUGHT_THINGS: [&str; 20] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -132,6 +134,9 @@ pub const BROUGHT_THINGS: [&str; 17] = [
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_3.dynamicslice",
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_4.dynamicslice",
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_5.dynamicslice",
+    "slices/characters/bt/test_corruption_mound.dynamicslice",
+    "slices/characters/spellslices/evilknight_firechampion/evil_knight_fire_champion_fireball_impact.dynamicslice",
+    "slices/characters/worldboss/firechampion/evil_knight_fire_champion_worldboss_fireball_impact.dynamicslice",
 ];
 
 /// whether `path` is one of [`BROUGHT_THINGS`]

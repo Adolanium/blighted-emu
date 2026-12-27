@@ -88,7 +88,7 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
-use self::brought::{brought_things, landing_thing};
+use self::brought::{brought_things, hit_thing, landing_thing};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
     LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
@@ -2836,6 +2836,9 @@ fn ranged_shots(
     let mut entities = Vec::new();
     for (path, asset, component, ownership_component, impact, lands) in projectiles {
         let (projectile_component, stuck_lifetime_s) = component;
+        let on_hit = impact
+            .as_ref()
+            .and_then(|hit| hit_thing(&hit.path, hit.guid));
         let impact = impact.and_then(|impact| {
             let root = impact_bytes
                 .get(&impact.path)
@@ -2855,8 +2858,9 @@ fn ranged_shots(
             projectile_component,
             stuck_lifetime_s,
             ownership_component,
+            // a hit that hurts nobody shows its thing
+            lands: lands.or(on_hit.filter(|_| impact.is_none())),
             impact,
-            lands,
         });
     }
     report.ranged_attacks = attacks.len();
