@@ -30,6 +30,12 @@
 //! (an alias picks one by weight), whose mobs come in the group's area a moment later, each at
 //! the level of its own vitals row.
 //!
+//! The ground of a group is lava (`DamageArea`: `Env_Lava_DoT`) from when it comes until its
+//! slice's event turns it off after 5 s. **Observed** (retail, two invasions): a player at the
+//! place of an `invasion_ai_elitewave_raider_sniper` held the effect from 0.04 to 5.07 s after that
+//! slice came; another one from 0.17 s on; one who stood 5.7 m from the middle of another from
+//! 8.9 s on held nothing.
+//!
 //! **Objectives** ([`assign_goals`]): each siege slice says what it is to the mobs and how many
 //! may attack and guard it (`InvasionObjectiveComponent`), each spawner says the lanes it is in,
 //! and each mob slice lists the kinds it goes for (`Objective_priorities`). Inferred from these
@@ -689,6 +695,8 @@ pub(crate) struct InvasionRun {
     next_spawn: usize,
     /// The groups of the running wave whose mobs are still to come.
     coming: Vec<ComingGroup>,
+    /// The handles of the areas of the groups that came ([`SimWorld::open_slice_areas`]).
+    grounds: Vec<u64>,
     mobs: Vec<WaveMob>,
     eggs: Vec<LaidEgg>,
     /// The contribution points of each character.
@@ -714,6 +722,7 @@ impl InvasionRun {
             wave: None,
             next_spawn: 0,
             coming: Vec::new(),
+            grounds: Vec::new(),
             mobs: Vec::new(),
             eggs: Vec::new(),
             points: HashMap::new(),
@@ -1075,6 +1084,8 @@ impl SimWorld {
                     reason = "a delay of some seconds"
                 )]
                 let delay_ms = Duration::from_secs_f32(group.delay_s.max(0.0)).as_millis() as u64;
+                run.grounds
+                    .extend(self.open_slice_areas(&group.slice, spawn.place, 0.0));
                 run.coming.push(ComingGroup {
                     at_ms: at_ms.saturating_add(delay_ms),
                     group: choice.group,
@@ -1334,6 +1345,9 @@ impl SimWorld {
 
     fn remove_invasion_mobs(&mut self, run: &mut InvasionRun) {
         run.eggs.clear();
+        for ground in run.grounds.drain(..) {
+            self.close_slice_areas(ground);
+        }
         let entities: Vec<u64> = run.mobs.drain(..).map(|mob| mob.entity).collect();
         self.remove_gm(&entities);
     }
@@ -1763,6 +1777,65 @@ mod tests {
         assert_eq!(run.wave, Some((1, next_wave_ms)));
         world.remove_invasion_mobs(&mut run);
         assert_eq!(world.mobs.health(mob), None, "the cleanup takes the body");
+    }
+
+    /// the ground stands where the group comes, before its mobs, and goes with the invasion
+    #[test]
+    fn a_wave_group_brings_the_areas_of_its_slice() {
+        use nw_content::invasion_forts::{GroupChoice, WaveSpawn};
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
+        const RAIDERS: &str = "slices/spawners/invasion_ai_elitewave_raider.dynamicslice";
+        const PLACE: [f32; 3] = [20.0, 30.0, 50.0];
+        const AFTER_S: u32 = 20;
+        let comes_ms = STARTS_MS + u64::from(AFTER_S) * 1000;
+        let mut fort = fort();
+        fort.waves[0].spawns = vec![WaveSpawn {
+            after_s: AFTER_S,
+            choices: vec![GroupChoice {
+                group: 0,
+                percent: 100,
+            }],
+            place: PLACE,
+            lanes: LANE_A,
+        }];
+        let table = TableFile {
+            groups: vec![WaveGroup {
+                slice: RAIDERS.to_owned(),
+                delay_s: 1.0,
+                radius_m: 8.0,
+                ..WaveGroup::default()
+            }],
+            ..TableFile::default()
+        };
+        let table = serde_json::to_string(&table).expect("json");
+        let mut world = invasion_world();
+        let content = Arc::make_mut(&mut world.content);
+        content.invasion_forts = InvasionForts::parse(&table).expect("table");
+        let lava = EffectArea {
+            effects: vec!["Env_Lava_DoT".to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius: 8.0 },
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
+        };
+        let slices = &mut content.effect_areas.slices;
+        slices.insert(RAIDERS.to_owned(), vec![lava]);
+        let mut run = InvasionRun::new(Uuid::nil(), fort);
+        run.wave = Some((0, STARTS_MS));
+        world.spawn_due(&mut run, comes_ms - 1);
+        assert_eq!(world.open_slice_centres(), Vec::<[f32; 3]>::new());
+        world.spawn_due(&mut run, comes_ms);
+        assert_eq!(world.open_slice_centres(), [PLACE]);
+        assert_eq!(run.coming.len(), 1, "its mobs are still to come");
+        world.remove_invasion_mobs(&mut run);
+        assert_eq!(world.open_slice_centres(), Vec::<[f32; 3]>::new());
     }
 
     /// Retail: a cow's egg hatches 4 s after the cow landed, for the wave of its launcher.

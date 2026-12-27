@@ -36,7 +36,8 @@
 //! The encounter slices of the dungeon scripts file ([`nw_world::dungeon_scripts`], built
 //! before this one) and of the catacomb tiles file ([`nw_world::catacomb_tiles`]), the slices of
 //! their targets, the gameplay tiles and the gates of the dungeon gates file
-//! ([`nw_content::dungeon_gates`]) are read too: their areas are kept in the slice's own
+//! ([`nw_content::dungeon_gates`]) and the slices that bring the mobs of an invasion's waves
+//! ([`InvasionForts::spawner_slices`]) are read too: their areas are kept in the slice's own
 //! space ([`nw_world::effect_areas::EffectAreas::slices`]: the darkness hazards a breach's setup
 //! stage spawns, the Myrkgard portal's own hazard, the pits of the catacomb tiles, the ice vents of
 //! the Great Cleave).
@@ -50,6 +51,7 @@ use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::dungeon_gates::{DungeonGates, DungeonGatesError};
+use nw_content::invasion_forts::{InvasionForts, InvasionFortsError};
 use nw_content::layout::{ContentLayout, EFFECT_AREAS};
 use nw_content::mob_prefabs::{MobPrefabs, MobPrefabsError};
 use nw_content::status_effects::StatusEffectRules;
@@ -130,6 +132,9 @@ pub enum EffectAreasBuildError {
     /// the dungeon gates file does not read
     #[error(transparent)]
     Gates(#[from] DungeonGatesError),
+    /// the invasion forts file does not read
+    #[error(transparent)]
+    Invasions(#[from] InvasionFortsError),
     /// the mob prefab table does not read
     #[error(transparent)]
     Prefabs(#[from] MobPrefabsError),
@@ -593,8 +598,13 @@ fn timelines_of(
     Ok(assets)
 }
 
-/// The pak paths of the slices that encounters and the catacomb tiles spawn.
-fn spawned_slices<'a>(scripts: &'a DungeonScripts, tiles: &'a CatacombTiles) -> BTreeSet<&'a str> {
+/// The pak paths of the slices that encounters, the catacomb tiles and the waves of the invasions
+/// spawn.
+fn spawned_slices<'a>(
+    scripts: &'a DungeonScripts,
+    tiles: &'a CatacombTiles,
+    invasions: &'a InvasionForts,
+) -> BTreeSet<&'a str> {
     let tiles = || tiles.by_variation.values();
     let encounters = scripts
         .game_modes
@@ -608,6 +618,7 @@ fn spawned_slices<'a>(scripts: &'a DungeonScripts, tiles: &'a CatacombTiles) -> 
                 .chain(targets.map(|slice| slice.path.as_str()))
         })
         .chain(tiles().map(|tile| tile.gameplay.slice.as_str()))
+        .chain(invasions.spawner_slices())
         .collect()
 }
 
@@ -766,7 +777,8 @@ pub fn build_effect_areas(
         .collect();
     let scripts = DungeonScripts::load(layout)?;
     let tiles = CatacombTiles::load(layout)?;
-    let brought = spawned_slices(&scripts, &tiles);
+    let invasions = InvasionForts::load(layout)?;
+    let brought = spawned_slices(&scripts, &tiles, &invasions);
     for level in levels {
         let places = level_slice_places(index, level)?;
         let wanted: HashSet<AssetKey> = places.iter().map(|(slice, _)| *slice).collect();
