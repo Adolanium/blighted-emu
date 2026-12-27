@@ -4253,6 +4253,10 @@
             {
               "check": "Deep water stops only the kinds of mobs that cannot swim, by the navigation abilities of the game's own mob data: 1,082 of 1,103 mob kinds swim, and 21 (such as rabbits and turkeys) do not (2026-12-26, tests). Before, deep water stopped every mob.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob runs straight at the player and stops with its nose at the player, by a setting of the game's own mob data (2026-12-27, tested against a retail boar fight, not played). Before, it could stop beside the player and had to turn again.",
+              "proof": "tests"
             }
           ]
         },
@@ -8240,6 +8244,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-26",
+  "updated": "2026-12-27",
   "lastCommit": "d9991600"
 }
