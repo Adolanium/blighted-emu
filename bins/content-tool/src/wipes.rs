@@ -15,7 +15,7 @@ use nw_ai::keys::EngineKey;
 use nw_ai::node::NodeKind;
 use nw_ai::value::{Blackboard, CompareOp, KeyId, NameId};
 use nw_content::combat::{CombatSource, mob_row_ids};
-use nw_content::player_abilities::{PlayerAbilities, PulseTargets, PulseVolume, SpellRow};
+use nw_content::player_abilities::{PlayerAbilities, PulseTargets, SpellRow};
 
 use crate::ai_data::{task_of, tree_nodes};
 use crate::player_attacks::{CAST_CLIP, SPELL_NAME};
@@ -42,6 +42,8 @@ pub struct Wipes {
     rows: HashSet<(String, String)>,
     /// the hits of each spell by its lowercase id
     spells: HashMap<String, Vec<SpellHit>>,
+    /// the spells that each thrown spell splits into, by lowercase ids
+    splits: HashMap<String, Vec<String>>,
 }
 
 impl Wipes {
@@ -64,11 +66,22 @@ impl Wipes {
                 hits.push((spell.table.clone(), row.clone()));
             }
         }
+        let mut splits: HashMap<String, Vec<String>> = HashMap::new();
         for spell in &abilities.spells {
-            let hits = spells.entry(spell.id.to_lowercase()).or_default();
-            volume_hits(spell, hits);
+            let id = spell.id.to_lowercase();
+            for part in parts_of(spell) {
+                let hits = spells.entry(id.clone()).or_default();
+                hits.extend(volume_hits(part));
+                let split = part.thrown.as_ref().and_then(|throw| throw.split.as_ref());
+                let pieces = split.map(|split| split.spell.to_lowercase());
+                splits.entry(id.clone()).or_default().extend(pieces);
+            }
         }
-        Self { rows, spells }
+        Self {
+            rows,
+            spells,
+            splits,
+        }
     }
 
     /// whether the row `row` of `table` ends a fight
@@ -79,12 +92,20 @@ impl Wipes {
         })
     }
 
-    /// whether the spell `id` of a creature with the damage table `table` ends a fight
+    /// whether the spell `id` of a creature with the damage table `table` ends a fight, itself or by a
+    /// spell that it splits into
     fn spell(&self, table: Option<&str>, id: &str) -> bool {
-        self.spells.get(&id.to_lowercase()).is_some_and(|hits| {
-            hits.iter()
-                .any(|(own, row)| self.row(own.as_deref().or(table), row))
-        })
+        let (mut open, mut seen) = (vec![id.to_lowercase()], HashSet::new());
+        while let Some(id) = open.pop() {
+            let mut hits = self.spells.get(&id).into_iter().flatten();
+            if hits.any(|(own, row)| self.row(own.as_deref().or(table), row)) {
+                return true;
+            }
+            let pieces = self.splits.get(&id).into_iter().flatten();
+            open.extend(pieces.filter(|piece| !seen.contains(*piece)).cloned());
+            seen.insert(id);
+        }
+        false
     }
 
     /// whether a clip of `windows` ends a fight for a creature with the damage table `table`; `name`
@@ -186,28 +207,28 @@ pub fn windows_of<'a>(
     )
 }
 
-/// the hits of the volumes of `spell` and of all that it sets off, those on mobs and things left out
-fn volume_hits(spell: &SpellRow, hits: &mut Vec<SpellHit>) {
-    let mut add = |volumes: &[PulseVolume]| {
-        hits.extend(
-            volumes
-                .iter()
-                .filter(|volume| matches!(volume.hits, PulseTargets::Players | PulseTargets::Foes))
-                .map(|volume| (volume.damage_table.clone(), volume.damage_row.clone())),
-        );
-    };
-    add(&spell.pulses);
-    if let Some(touch) = &spell.touch {
-        add(&touch.pulses);
+/// `spell` and all that it sets off itself: its rain and the second spell of its throw, with theirs
+fn parts_of(spell: &SpellRow) -> Vec<&SpellRow> {
+    let mut parts = vec![spell];
+    let mut next = 0;
+    while let Some(part) = parts.get(next).copied() {
+        parts.extend(part.rain.as_ref().map(|rain| &*rain.shot));
+        let throw = part.thrown.as_ref();
+        parts.extend(throw.and_then(|throw| throw.second.as_ref()));
+        next += 1;
     }
-    let shot = spell.rain.as_ref().map(|rain| &*rain.shot);
-    let second = spell
-        .thrown
-        .as_ref()
-        .and_then(|throw| throw.second.as_ref());
-    for part in shot.into_iter().chain(second) {
-        volume_hits(part, hits);
-    }
+    parts
+}
+
+/// the hits of the volumes of `spell`, those on mobs and things left out
+fn volume_hits(spell: &SpellRow) -> impl Iterator<Item = SpellHit> {
+    let of_touch = spell.touch.iter().flat_map(|touch| &touch.pulses);
+    spell
+        .pulses
+        .iter()
+        .chain(of_touch)
+        .filter(|volume| matches!(volume.hits, PulseTargets::Players | PulseTargets::Foes))
+        .map(|volume| (volume.damage_table.clone(), volume.damage_row.clone()))
 }
 
 #[cfg(test)]
@@ -217,9 +238,12 @@ mod tests {
     use nw_ai::build::Build;
     use nw_ai::data::FragmentLength;
     use nw_ai::value::Value;
+    use nw_content::player_abilities::PulseVolume;
+    use nw_content::player_attacks::Flight;
+    use nw_content::spell_throws::{SpellSplit, SpellThrow, ThrowStart};
 
     const BOSS_TABLE: &str = "LostThorpeDamageTable";
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 11] = [
         WINDOW_DAMAGE,
         CAST_CLIP,
         PARAM_DAMAGE_ROW,
@@ -229,7 +253,48 @@ mod tests {
         "Attack_RelicChannel_03",
         "Attack_SwipeR_01",
         "AI_LostThorpe_RelicChannel_03",
+        ORB,
+        SAFE_ORB,
     ];
+    /// splits into the spell with the wipe
+    const ORB: &str = "An_Orb";
+    /// splits into itself and hits nobody
+    const SAFE_ORB: &str = "A_Safe_Orb";
+
+    /// the spell `id`, whose second spell splits into `piece`
+    fn orb(id: &str, piece: &str) -> SpellRow {
+        let throw = |split: Option<SpellSplit>, second: Option<SpellRow>| SpellThrow {
+            attack: 1,
+            flight: Flight {
+                base_speed_mps: 10.0,
+                extra_speed_mps: 0.0,
+                time_for_max_speed_s: 0.0,
+                gravity_mps2: 0.0,
+                lifetime_s: 1.0,
+                launch: None,
+            },
+            range_m: 10.0,
+            radius_m: 0.1,
+            passes_bodies: true,
+            start: ThrowStart::Character([0.0; 3]),
+            turn_rad: 0.0,
+            unaimed_pitch_rad: None,
+            half_box_m: [1.0; 3],
+            names_spell: true,
+            second,
+            split,
+        };
+        let thrown = |throw: SpellThrow| SpellRow {
+            thrown: Some(Box::new(throw)),
+            ..SpellRow::of_shot(id.to_owned(), None, Vec::new())
+        };
+        let split = SpellSplit {
+            after_ms: 100,
+            turns_rad: vec![0.0],
+            spell: piece.to_owned(),
+        };
+        thrown(throw(None, Some(thrown(throw(Some(split), None)))))
+    }
 
     fn id(name: &str) -> NameId {
         let index = NAMES.iter().position(|known| *known == name);
@@ -257,10 +322,15 @@ mod tests {
         }))
         .expect("a volume");
         let abilities = PlayerAbilities {
-            spells: vec![SpellRow {
-                pulses: vec![volume],
-                ..SpellRow::of_shot("AI_LostThorpe_RelicChannel_03".to_owned(), None, Vec::new())
-            }],
+            spells: vec![
+                SpellRow::of_shot(
+                    "AI_LostThorpe_RelicChannel_03".to_owned(),
+                    None,
+                    vec![volume],
+                ),
+                orb(ORB, "AI_LostThorpe_RelicChannel_03"),
+                orb(SAFE_ORB, SAFE_ORB),
+            ],
             ..PlayerAbilities::default()
         };
         Wipes {
@@ -294,6 +364,17 @@ mod tests {
     fn a_spell_with_a_wipe_in_a_volume_of_its_slice_is_one() {
         let cast = clip(CAST_CLIP, &[(SPELL_NAME, "AI_LostThorpe_RelicChannel_03")]);
         assert!(wipes().any_in(|id| NAMES[id as usize], &[&cast], None));
+    }
+
+    #[test]
+    fn a_wipe_in_a_spell_that_a_thrown_one_splits_into_is_found() {
+        let wipes = wipes();
+        let casts = |spell: &str| {
+            let cast = clip(CAST_CLIP, &[(SPELL_NAME, spell)]);
+            wipes.any_in(|id| NAMES[id as usize], &[&cast], None)
+        };
+        assert!(casts(ORB));
+        assert!(!casts(SAFE_ORB), "it splits into itself without end");
     }
 
     /// what a tree does that waits for a target out of reach: it casts `spell`, and walks home
