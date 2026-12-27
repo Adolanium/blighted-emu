@@ -240,6 +240,7 @@ mod tests {
                     scale: PLAIN_SCALE,
                     difficulty_tier: None,
                     taken_by_type: Vec::new(),
+                    door_ms: 0,
                 },
             )],
             levels: vec![(

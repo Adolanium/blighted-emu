@@ -343,6 +343,11 @@ const FLEE_AHEAD_M: f32 = DETOUR_LEG_M;
 const HELD_TARGET_SCORE: f32 = 1.0;
 /// The status effects of a leash reset (Observed: `ResetToHome` and `DistanceLeash` apply
 /// `ResetAI` or `ResetAINoHeal` while the mob walks home).
+/// the blackboard key that trees read their own vitals state by
+const VITALS_STATE_KEY: &str = "Vitals_State";
+/// Observed (game data): `Target_Vitals_State` is 4 alive, 1 at death's door, 3 dead.
+const VITALS_AT_DOOR: i64 = 1;
+const VITALS_ALIVE: i64 = 4;
 const RESET_EFFECT: &str = "ResetAI";
 const RESET_NO_HEAL_EFFECT: &str = "ResetAINoHeal";
 /// Slice config keys the design overrides set (Observed names in the slices and the trees).
@@ -740,6 +745,34 @@ impl MobAi {
             .binary_search_by(|creature| creature.asset.cmp(asset))
             .ok()?;
         Some(data.creatures[index].archetype)
+    }
+
+    /// Whether a tree of archetype `archetype` reads its vitals state: its data asks for death's
+    /// door.
+    pub fn asks_for_door(&self, archetype: u32) -> bool {
+        let data = self.data();
+        let (Some(key), Some(arch)) = (data.key(VITALS_STATE_KEY), self.arch(archetype)) else {
+            return false;
+        };
+        let roots = arch.trees.iter().filter_map(|tree| tree.tree);
+        let mut open: Vec<_> = roots
+            .filter_map(|tree| data.trees[tree as usize].root)
+            .collect();
+        while let Some(id) = open.pop() {
+            let kind = &data.node(id).kind;
+            let reads = kind.gates().is_some_and(|gates| {
+                [&gates.entry, &gates.continuation, &gates.interrupt]
+                    .into_iter()
+                    .flat_map(|group| &group.conditions)
+                    .any(|condition| condition.left.key == Some(key))
+            });
+            if reads {
+                return true;
+            }
+            open.extend_from_slice(data.children(id));
+            open.extend(kind.child());
+        }
+        false
     }
 
     /// Whether archetype `archetype` has a tree Server.pak holds.
@@ -2090,6 +2123,8 @@ struct MindState {
     status_changes: Vec<(NameId, bool)>,
     /// The death that a move gave it since the last [`TreeMind::take_death`].
     death: Option<DeathActivity>,
+    /// The health share that a move revived it to since the last [`TreeMind::take_revive`].
+    revive: Option<f32>,
     /// The orders that its moves gave to those it called since the last
     /// [`TreeMind::take_orders`].
     orders: Vec<u32>,
@@ -4612,6 +4647,7 @@ impl TreeMind {
                 aim: None,
                 status_changes: Vec::new(),
                 death: None,
+                revive: None,
                 orders: Vec::new(),
                 engine_runs: Vec::new(),
                 reaction_action: None,
@@ -5324,6 +5360,15 @@ impl TreeMind {
         if let Some(death) = self.state.effect_runs.iter().find_map(due) {
             self.state.death = Some(death);
         }
+        let revived = |run: &EffectRun| {
+            let revive = ai.cage_action(run.action)?.revive?;
+            let after = Duration::try_from_secs_f32(revive.after_s?).ok()?;
+            (Duration::from_millis(now_ms.saturating_sub(run.started_ms)) >= after)
+                .then_some(revive.health_share)
+        };
+        if let Some(share) = self.state.effect_runs.iter().find_map(revived) {
+            self.state.revive = Some(share);
+        }
         let on: Vec<Vec<bool>> = self.with_cage(ai, now_ms, held, |mob| {
             self.state
                 .effect_runs
@@ -5367,6 +5412,10 @@ impl TreeMind {
             let death = ai.cage_action(run.action).and_then(|cage| cage.death);
             if let Some(death) = death.filter(|death| death.after_s.is_none()) {
                 self.state.death = Some(death);
+            }
+            let revive = ai.cage_action(run.action).and_then(|cage| cage.revive);
+            if let Some(revive) = revive.filter(|revive| revive.after_s.is_none()) {
+                self.state.revive = Some(revive.health_share);
             }
             self.change_effects(ai, run.action, &run.on, &vec![false; run.on.len()]);
         }
@@ -5671,6 +5720,36 @@ impl TreeMind {
     /// damage and show to the clients.
     pub fn take_status_changes(&mut self) -> Vec<(NameId, bool)> {
         std::mem::take(&mut self.state.status_changes)
+    }
+
+    /// The health share that a move revived it to since the last call.
+    pub fn take_revive(&mut self) -> Option<f32> {
+        self.state.revive.take()
+    }
+
+    /// The mob at `at` is at death's door: its plan ends, and its tree reads the door from now.
+    pub fn enter_door(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
+        self.set_vitals_state(ai, VITALS_AT_DOOR);
+        self.state.stop_moving();
+        self.state.engine_move = None;
+        self.state.end_attack(now_ms);
+        self.state.own_move = None;
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        let view = self.state.view(ai, at, now_ms, passive);
+        self.brain.interrupt(&ai.runtime, &view, &mut out);
+        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+    }
+
+    /// It stands up from death's door.
+    pub fn leave_door(&mut self, ai: &MobAi) {
+        self.set_vitals_state(ai, VITALS_ALIVE);
+    }
+
+    fn set_vitals_state(&mut self, ai: &MobAi, state: i64) {
+        if let Some(key) = ai.data().key(VITALS_STATE_KEY) {
+            self.brain.set_fact(key, Value::Int(state));
+        }
     }
 
     /// The death that a move gave it since the last call.
@@ -7853,6 +7932,7 @@ pub mod test_support {
             own_move: false,
             gives_way: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
@@ -7965,6 +8045,7 @@ pub mod test_support {
             own_move: false,
             gives_way: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),

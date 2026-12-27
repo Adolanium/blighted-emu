@@ -153,6 +153,7 @@ impl Build {
             own_move: false,
             gives_way: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),

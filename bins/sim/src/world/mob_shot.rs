@@ -785,6 +785,9 @@ impl SimWorld {
         let left = state.health.current();
         tracing::debug!(mob = target, attacker = mob, amount, left, "mob hurt");
         match damage {
+            Damage::Killed if self.mobs.knock_down(target, now_ms) => {
+                Some(AttackOutcome::Hit { target, amount })
+            }
             Damage::Killed => Some(self.mob_ended_by_mob(target, now_ms)),
             Damage::AlreadyDead => None,
             Damage::Hurt => Some(AttackOutcome::Hit { target, amount }),
@@ -819,7 +822,9 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         let state = self.mobs.get_mut(mob)?;
-        if state.health.take(state.health.current()) != Damage::Killed {
+        let damage = state.health.take(state.health.current());
+        // one at death's door has no health left to take
+        if damage != Damage::Killed && !self.mobs.at_door(mob) {
             return None;
         }
         tracing::debug!(

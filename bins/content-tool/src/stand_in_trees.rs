@@ -2061,6 +2061,7 @@ mod unit_tests {
             own_move: false,
             gives_way: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             regen_off: None,

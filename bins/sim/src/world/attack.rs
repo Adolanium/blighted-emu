@@ -3104,6 +3104,9 @@ impl SimWorld {
                 "mob hurt"
             );
             let outcome = match damage {
+                Damage::Killed if self.mobs.knock_down(target, now_ms) => {
+                    AttackOutcome::Hit { target, amount }
+                }
                 Damage::Killed => {
                     self.mobs.died(target, now_ms);
                     AttackOutcome::Killed { target }

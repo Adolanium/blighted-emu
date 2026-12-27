@@ -111,6 +111,12 @@ const ASSIGN_ORDER_ELEMENT: &str = "AIAssignOrder";
 const ORDER_ATTRIBUTE: &str = "Order";
 const DEATH_DELAY_ATTRIBUTE: &str = "DelayTime";
 const CLEAR_CONTRIBUTORS_ATTRIBUTE: &str = "ClearContributors";
+/// The activity that stands its character up from death's door (`ReviveFromDeathsDoor`, read by
+/// `FUN_142b69c60`).
+const REVIVE_ELEMENT: &str = "ReviveFromDeathsDoor";
+/// The one delay the client reads: the `DelayTime` that 2 lists write is no field of it.
+const REVIVE_DELAY_ATTRIBUTE: &str = "DelayTimeSeconds";
+const REVIVE_HEALTH_ATTRIBUTE: &str = "HealthPercent";
 /// The trigger name of its `<Default>`.
 const TRIGGER_NAME_ATTRIBUTE: &str = "TriggerName";
 const CAST_RAYCAST_ELEMENT: &str = "CastSpellRaycast";
@@ -2845,6 +2851,8 @@ pub struct Action {
     pub triggers: Vec<EntityTrigger>,
     /// Its `Death` activity, when one is among its activities (no mob list has one under a branch).
     pub death: Option<DeathActivity>,
+    /// Its `ReviveFromDeathsDoor` activity, when one is directly among its activities.
+    pub revive: Option<ReviveActivity>,
     /// The orders of its `AIAssignOrder` activities to those that its character called, each with
     /// the conditions of the branches it is in; `True` for an unconditional one.
     pub orders: Vec<(Condition, String)>,
@@ -3397,6 +3405,16 @@ pub struct EntityTrigger {
     pub name: String,
 }
 
+/// A `ReviveFromDeathsDoor` activity: the action stands its character up.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReviveActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end.
+    pub after_s: Option<f32>,
+    /// `HealthPercent`: the share of its max health it has then.
+    pub health_share: f32,
+}
+
 /// A `Death` activity: the action kills its character.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DeathActivity {
@@ -3806,17 +3824,34 @@ fn named_in_branches(action: &Node, element: &str, attribute: &str) -> Vec<(Cond
     found
 }
 
-/// The `Death` activity directly among the activities of `action`.
-fn death_activity(action: &Node) -> Option<DeathActivity> {
-    let default = action
+/// The `Default` of the activity `element` directly among the activities of `action`.
+fn activity_default<'a>(action: &'a Node, element: &str) -> Option<&'a Node> {
+    action
         .children
         .iter()
         .filter(|child| child.name == ACTIVITIES_ELEMENT)
         .flat_map(|activities| &activities.children)
-        .find(|activity| activity.name == DEATH_ELEMENT)?
+        .find(|activity| activity.name == element)?
         .children
         .iter()
-        .find(|child| child.name == DEFAULT_ELEMENT)?;
+        .find(|child| child.name == DEFAULT_ELEMENT)
+}
+
+/// The `ReviveFromDeathsDoor` activity of `action`; `None` also for one without a health share,
+/// whose share the client's default gives.
+fn revive_activity(action: &Node) -> Option<ReviveActivity> {
+    let default = activity_default(action, REVIVE_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let number = |name| default.attribute(name)?.trim().parse::<f32>().ok();
+    Some(ReviveActivity {
+        after_s: (!at_end).then_some(number(REVIVE_DELAY_ATTRIBUTE).unwrap_or_default()),
+        health_share: number(REVIVE_HEALTH_ATTRIBUTE)?,
+    })
+}
+
+/// The `Death` activity directly among the activities of `action`.
+fn death_activity(action: &Node) -> Option<DeathActivity> {
+    let default = activity_default(action, DEATH_ELEMENT)?;
     let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
     let delay_s = default
         .attribute(DEATH_DELAY_ATTRIBUTE)
@@ -4509,6 +4544,7 @@ impl ActionList {
                         })
                         .collect(),
                         death: death_activity(action),
+                        revive: revive_activity(action),
                         orders: named_in_branches(action, ASSIGN_ORDER_ELEMENT, ORDER_ATTRIBUTE)
                             .into_iter()
                             .map(|(condition, order)| (condition.resolved(&conditions, 0), order))
@@ -6740,6 +6776,33 @@ mod tests {
                     name: "EnableNameplate".to_owned(),
                 },
             ]
+        );
+    }
+
+    /// `Revive` of `broken_reaction.actionlist` and `HeavyRevive` of
+    /// `ancientguardian_heavyboss_combat.actionlist` (build 25810808), cut to their revives. The
+    /// retail skeletons stand up 0.03 to 0.1 s after their fall, not after the 6 s of `DelayTime`.
+    #[test]
+    fn a_revive_activity_reads_the_delay_the_client_reads() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Revive" FragmentName="Revive"><Activities><ReviveFromDeathsDoor><Default TriggerOption="OnUpdate" DelayTime="6.0" HealthPercent="0.45"/></ReviveFromDeathsDoor></Activities></Action>
+ <Action Name="HeavyRevive" FragmentName="HeavyRevive"><Activities><ReviveFromDeathsDoor><Default TriggerOption="OnExit" DelayTimeSeconds="0.0" HealthPercent="1.00"/></ReviveFromDeathsDoor></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("a list");
+        let revive = |name| list.action(name).expect("the action").revive;
+        assert_eq!(
+            revive("Revive"),
+            Some(ReviveActivity {
+                after_s: Some(0.0),
+                health_share: 0.45,
+            })
+        );
+        assert_eq!(
+            revive("HeavyRevive"),
+            Some(ReviveActivity {
+                after_s: None,
+                health_share: 1.0,
+            })
         );
     }
 

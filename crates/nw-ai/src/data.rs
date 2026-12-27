@@ -13,7 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
-use nw_formats::mannequin::{DeathActivity, ValueCompare};
+use nw_formats::mannequin::{DeathActivity, ReviveActivity, ValueCompare};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 25;
+const SCHEMA_VERSION: u32 = 26;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,6 +1042,8 @@ pub struct CageAction {
     /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
     /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
     pub death: Option<DeathActivity>,
+    /// Its `ReviveFromDeathsDoor` activity: it stands the mob up from death's door.
+    pub revive: Option<ReviveActivity>,
     /// The orders of its `AIAssignOrder` activities to those the mob called, as CRC32, each while
     /// its branch holds. Observed: `Despawn` as a caller resets, leashes or dies; its called mobs
     /// then play `Minion_Despawn`.
@@ -1134,7 +1136,10 @@ impl CageAction {
     /// Whether it acts on the mob itself or on those it called while it plays: its status effects,
     /// its death or its orders.
     pub fn acts_on_own(&self) -> bool {
-        !self.effects.is_empty() || self.death.is_some() || !self.orders.is_empty()
+        !self.effects.is_empty()
+            || self.death.is_some()
+            || self.revive.is_some()
+            || !self.orders.is_empty()
     }
 
     /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
@@ -1812,6 +1817,7 @@ mod tests {
             own_move: false,
             gives_way: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
