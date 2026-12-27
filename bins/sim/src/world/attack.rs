@@ -211,6 +211,15 @@ pub(super) struct Vitals {
     pub(super) reaction_count: ReactionCount,
 }
 
+/// A player's life: at death's door it has no health but is not dead yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Life {
+    #[default]
+    Alive,
+    DeathsDoor,
+    Dead,
+}
+
 impl Vitals {
     /// Whether the player's block is up: its script guards it and its guard did not break since
     /// the block went up.
@@ -251,6 +260,22 @@ impl Vitals {
     /// It is down at death's door.
     pub(super) const fn downed(&self) -> bool {
         self.deaths_door_since_ms.is_some()
+    }
+
+    /// Its life now.
+    pub(super) const fn life(&self) -> Life {
+        if self.downed() {
+            Life::DeathsDoor
+        } else if self.health.is_dead() {
+            Life::Dead
+        } else {
+            Life::Alive
+        }
+    }
+
+    /// Dead, not only down at death's door.
+    pub(super) const fn is_dead(&self) -> bool {
+        matches!(self.life(), Life::Dead)
     }
 
     /// Its death's door ends in death at `now_ms`, after `door_ms` there.
@@ -1052,7 +1077,7 @@ impl SimWorld {
         let mut query = self.world.query::<(Entity, &Player, &Body, &Vitals)>();
         query
             .iter(&self.world)
-            .filter(|(_, _, _, vitals)| !vitals.health.is_dead() || vitals.downed())
+            .filter(|(_, _, _, vitals)| !vitals.is_dead())
             .filter(|(other, _, _, _)| self.pvp_foes(entity, *other))
             .map(|(_, player, body, _)| (player.number, body.motion.position(), PLAYER_CAPSULE))
             .collect()
@@ -1140,7 +1165,7 @@ impl SimWorld {
         if self
             .world
             .get::<Vitals>(target_entity)
-            .is_none_or(|vitals| vitals.health.is_dead() && !vitals.downed())
+            .is_none_or(|vitals| vitals.is_dead())
         {
             return Err(AttackRefusal::TargetDead);
         }
@@ -3018,7 +3043,9 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.combat.hit_taken(now_ms);
             if downs {
-                player.status_effects.deaths_door(rules);
+                player
+                    .status_effects
+                    .set_life(rules, Life::DeathsDoor, self.server_ms);
             }
         }
         // A hit ends a summon and takes mount stamina; a death ends the ride ([`super::mount`]).

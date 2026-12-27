@@ -38,7 +38,7 @@ use nw_messages::{
 use nw_sim_core::EquipLoad;
 use nw_sim_core::slayer_script::components::StatMultipliers;
 
-use super::attack::Vitals;
+use super::attack::{Life, Vitals};
 use super::gear::{server_ms_of, unix_ns};
 use super::governance::claim_of;
 use super::mob_effects::Stepped;
@@ -358,8 +358,8 @@ pub(super) struct StatusEffects {
     held: Vec<Held>,
     /// The effects changed since the last state.
     changed: bool,
-    /// The holder was dead at the last tick.
-    dead: bool,
+    /// The holder's life at the last tick.
+    life: Life,
     /// The equip load whose effects it holds.
     equip_load: Option<EquipLoad>,
     /// The effects its worn perks hold, by effect.
@@ -535,7 +535,7 @@ impl StatusEffects {
         let Some(rule) = rules.get(crc) else {
             return false;
         };
-        if self.dead && !rule.allow_add_if_dead {
+        if self.life == Life::Dead && !rule.allow_add_if_dead {
             return false;
         }
         let blocked = self.rules(rules).any(|held| {
@@ -1129,14 +1129,19 @@ impl StatusEffects {
         self.changed |= self.held.len() != before;
     }
 
-    /// The holder is `dead` now, at server time `now_ms`: a death ends the effects with
-    /// `RemoveOnDeath` and adds the `OnDeathStatusEffect`s of the held ones, a new life ends
-    /// those with `RemoveOnRespawn`.
-    pub(super) fn set_dead(&mut self, rules: &StatusEffectRules, dead: bool, now_ms: u64) {
-        if dead == self.dead {
+    /// The holder's life is `life` now, at server time `now_ms`. Death's door ends the effects
+    /// with `RemoveOnDeathsDoor`, getting up from it those with `RemoveOnDeathsDoorRevive`. A
+    /// death ends those with `RemoveOnDeath` and adds the `OnDeathStatusEffect`s of the held
+    /// ones, a respawn ends those with `RemoveOnRespawn`. Observed, 19 retail quest runs: an
+    /// effect with `RemoveOnDeath` alone stays at death's door and ends with the dead head.
+    pub(super) fn set_life(&mut self, rules: &StatusEffectRules, life: Life, now_ms: u64) {
+        let before = self.life;
+        if life == before {
             return;
         }
-        if dead {
+        if life == Life::DeathsDoor {
+            self.remove_where(rules, |rule| rule.remove_on_deaths_door);
+        } else if life == Life::Dead {
             // The effects a death adds (`OnDeathStatusEffect`) come from the effects held at it,
             // and go on while the holder still counts as alive.
             let added: Vec<(u32, u64)> = self
@@ -1149,10 +1154,12 @@ impl StatusEffects {
             for (crc, source) in added {
                 self.add(rules, crc, Application::plain(source), now_ms);
             }
+        } else if before == Life::DeathsDoor {
+            self.remove_where(rules, |rule| rule.remove_on_deaths_door_revive);
         } else {
             self.remove_where(rules, |rule| rule.remove_on_respawn);
         }
-        self.dead = dead;
+        self.life = life;
     }
 
     /// When [`Self::tick`] has something to do next (server ms): a change over time or an end of a
@@ -1490,11 +1497,6 @@ impl StatusEffects {
         self.rules(rules).fold(Control::default(), |control, rule| {
             control.with(rule.control)
         })
-    }
-
-    /// The holder went to death's door: the effects with `RemoveOnDeathsDoor` end.
-    pub(super) fn deaths_door(&mut self, rules: &StatusEffectRules) {
-        self.remove_where(rules, |rule| rule.remove_on_deaths_door);
     }
 
     /// The multiple the held effects give the holder's hits of damage type `tag` (`Dmg*`).
@@ -2320,8 +2322,9 @@ impl SimWorld {
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
         for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
-            let dead = vitals.health.is_dead();
-            player.status_effects.set_dead(rules, dead, server_ms);
+            player
+                .status_effects
+                .set_life(rules, vitals.life(), server_ms);
             let load = player
                 .gear
                 .as_ref()
@@ -3485,7 +3488,7 @@ mod tests {
         assert!(close(effects.health_regen_scale(&rules), 0.5));
         let control = effects.control(&rules);
         assert!(!control.may_dodge() && !control.may_cast() && !control.may_fight());
-        effects.deaths_door(&rules);
+        effects.set_life(&rules, Life::DeathsDoor, START_MS);
         assert!(
             !effects.holds(crc(&rules, "AI_Stun_2sec")),
             "RemoveOnDeathsDoor"
@@ -3497,7 +3500,7 @@ mod tests {
             "NoHealthRegen"
         );
         add(&mut effects, "Status_SeasonalServer_DeathTracker");
-        effects.set_dead(&rules, true, START_MS);
+        effects.set_life(&rules, Life::Dead, START_MS);
         assert!(!effects.holds(crc(&rules, "Status_SeasonalServer_DeathTracker")));
         assert!(
             effects.holds(crc(&rules, "Status_SeasonalServer_DeathCount")),
@@ -3775,8 +3778,8 @@ mod tests {
         effects.set_perk_effects(&rules, wanted.clone(), PLAYER, START_MS);
         let gathers = |effects: &StatusEffects| effects.gather_efficiency(&rules, "Mining");
         assert!((gathers(&effects) - EFFICIENCY * potency).abs() < 1e-9);
-        effects.set_dead(&rules, true, START_MS);
-        effects.set_dead(&rules, false, START_MS);
+        effects.set_life(&rules, Life::Dead, START_MS);
+        effects.set_life(&rules, Life::Alive, START_MS);
         effects.set_perk_effects(&rules, wanted, PLAYER, START_MS);
         assert!(
             (gathers(&effects) - EFFICIENCY * potency).abs() < 1e-9,
@@ -3949,13 +3952,79 @@ mod tests {
             Application::plain(PLAYER),
             START_MS,
         );
-        effects.set_dead(&rules, true, START_MS);
+        effects.set_life(&rules, Life::Dead, START_MS);
         assert!(!effects.holds(crc(&rules, BLEED)));
         assert!(effects.holds(crc(&rules, FOOD)), "no RemoveOnDeath");
         assert!(
             !effects.add(&rules, crc(&rules, BLEED), hit_by(MOB), START_MS),
             "dead"
         );
+    }
+
+    #[test]
+    fn death_s_door_ends_its_own_effects_and_a_death_the_others() {
+        const DOOR: &str = "Hatchet_Berserk";
+        const REVIVE: &str = "AI_SirenQueen_Asleep";
+        const RESPAWN: &str = "Catacombs_Erosion_OnHitTaken";
+        const DEATH: &str = "AI_Rend";
+        const STAYS: &str = "ATB_Con_Bonus_50_2_Effect";
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    remove_on_deaths_door: true,
+                    remove_on_death: true,
+                    ..row(DOOR)
+                },
+                EffectSourceRow {
+                    remove_on_deaths_door_revive: true,
+                    ..row(REVIVE)
+                },
+                EffectSourceRow {
+                    remove_on_respawn: true,
+                    ..row(RESPAWN)
+                },
+                EffectSourceRow {
+                    remove_on_death: true,
+                    ..row(DEATH)
+                },
+                row(STAYS),
+            ],
+            ..StatusEffectSource::default()
+        });
+        let ids = [DOOR, REVIVE, RESPAWN, DEATH, STAYS];
+        let add = |effects: &mut StatusEffects, id| {
+            effects.add_by_id(&rules, id, PLAIN_POTENCY, PLAYER, START_MS)
+        };
+        let after = |lives: &[Life]| {
+            let mut effects = StatusEffects::default();
+            for id in ids {
+                assert!(add(&mut effects, id));
+            }
+            for life in lives {
+                effects.set_life(&rules, *life, START_MS);
+            }
+            ids.map(|id| effects.holds(crc(&rules, id)))
+        };
+        assert_eq!(after(&[Life::DeathsDoor]), [false, true, true, true, true]);
+        assert_eq!(
+            after(&[Life::DeathsDoor, Life::Alive]),
+            [false, false, true, true, true],
+            "a revive is no respawn"
+        );
+        assert_eq!(
+            after(&[Life::DeathsDoor, Life::Dead]),
+            [false, true, true, false, true]
+        );
+        assert_eq!(
+            after(&[Life::DeathsDoor, Life::Dead, Life::Alive]),
+            [false, true, false, false, true]
+        );
+        // retail: the chest perk's effect comes back at the door, 54 ms after it ended
+        let mut downed = StatusEffects::default();
+        downed.set_life(&rules, Life::DeathsDoor, START_MS);
+        assert!(add(&mut downed, DOOR));
+        downed.set_life(&rules, Life::Dead, START_MS);
+        assert!(!add(&mut downed, DOOR), "dead");
     }
 
     #[test]

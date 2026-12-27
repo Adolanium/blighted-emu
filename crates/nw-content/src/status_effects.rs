@@ -467,6 +467,8 @@ pub struct StatusEffectRule {
     pub control: Control,
     /// `RemoveOnDeathsDoor`: it ends when its holder goes to death's door.
     pub remove_on_deaths_door: bool,
+    /// `RemoveOnDeathsDoorRevive`: it ends when its holder gets up from death's door.
+    pub remove_on_deaths_door_revive: bool,
     /// `OnDeathStatusEffect`: added when its holder dies (CRC-32 of the lowercase ids).
     pub on_death: Vec<u32>,
     /// `InitialStackSize`: the stacks of its first application, when more than one.
@@ -766,6 +768,8 @@ pub struct EffectSourceRow {
     pub control: Control,
     /// `RemoveOnDeathsDoor` is set.
     pub remove_on_deaths_door: bool,
+    /// `RemoveOnDeathsDoorRevive` is set.
+    pub remove_on_deaths_door_revive: bool,
     /// `OnDeathStatusEffect`.
     pub on_death: Option<String>,
     /// `InitialStackSize`.
@@ -959,6 +963,7 @@ impl EffectSourceRow {
                 no_run: set(row.no_run),
             },
             remove_on_deaths_door: set(row.remove_on_deaths_door),
+            remove_on_deaths_door_revive: set(row.remove_on_deaths_door_revive),
             on_death: row.on_death_status_effect.clone(),
             initial_stacks: row.initial_stack_size,
             game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
@@ -1280,6 +1285,7 @@ fn rule(
         health_rate: row.health_rate.unwrap_or(0.0),
         control: row.control,
         remove_on_deaths_door: row.remove_on_deaths_door,
+        remove_on_deaths_door_revive: row.remove_on_deaths_door_revive,
         on_death: ids(row.on_death.as_deref()),
         initial_stacks: row
             .initial_stacks
@@ -1556,6 +1562,7 @@ mod tests {
                 ..Control::default()
             },
             remove_on_deaths_door: true,
+            remove_on_deaths_door_revive: true,
             on_death: Some("AI_Bleed_9".to_owned()),
             initial_stacks: Some(5),
             game_event: Some("Mount_GrantRidingXP_Small".to_owned()),
@@ -1579,7 +1586,7 @@ mod tests {
         );
         assert!(rule.scales_with_healer);
         assert!(!rule.control.may_dodge() && !rule.control.may_cast() && !rule.control.may_fight());
-        assert!(rule.remove_on_deaths_door);
+        assert!(rule.remove_on_deaths_door && rule.remove_on_deaths_door_revive);
         assert_eq!(rule.on_death, vec![lowercase_crc32("ai_bleed_9")]);
         assert_eq!(rule.initial_stacks, Some(5));
         assert_eq!(

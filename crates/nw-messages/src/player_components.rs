@@ -1149,8 +1149,7 @@ impl HealthChange {
     pub fn vitals(&self) -> VitalsState {
         let vitals = match self.life {
             Some(life) => VitalsState::player_life(self.health, life),
-            None if self.first_damage => VitalsState::creature_first_damage(self.health),
-            None => VitalsState::creature_health(self.health),
+            None => VitalsState::player_health(self.health, self.first_damage),
         };
         match self.max {
             Some(max) => vitals.with_health_max(max),
@@ -2317,6 +2316,26 @@ mod tests {
         let mut writer = Writer::new();
         state.write(&mut writer).expect("write");
         assert_eq!(writer.finish(), RETAIL_BODY);
+    }
+
+    // the max of a player at death's door goes without a life block: the dead block of a creature
+    // at 0 health showed it dead and alive again (retail sends no block there, `NH-MSQ-5.1`)
+    #[test]
+    fn a_new_max_at_no_health_carries_no_life_block() {
+        const MAX: u32 = 15_550;
+        let change = HealthChange {
+            health: 0,
+            first_damage: false,
+            life: None,
+            max: Some(MAX),
+            incapacitated: None,
+        };
+        let sent = change.vitals().slot_0.expect("the public slot");
+        assert_eq!(sent.vitals_data, None);
+        assert_eq!(sent.health_change_flags, None);
+        assert_eq!(sent.health_max, Some(MAX as f32));
+        let creature = VitalsState::creature_health(0).slot_0.expect("slot");
+        assert!(creature.vitals_data.is_some(), "a creature");
     }
 
     #[test]

@@ -616,9 +616,10 @@ impl SimWorld {
         self.watch_afflictions(entity);
     }
 
-    /// One affliction tick of every player: a death ends its meters; the watched effects that
-    /// another part of the server applied start; the held effects' ticks fall due; the meters
-    /// move on; a full meter whose effect ended goes.
+    /// One affliction tick of every player: a death ends its meters, death's door does not
+    /// (Observed: `NH-MSQ-9`, `MSQ18`, `MSQ20`: the list empties with the dead head); the watched
+    /// effects that another part of the server applied start; the held effects' ticks fall due;
+    /// the meters move on; a full meter whose effect ended goes.
     pub(super) fn tick_afflictions(&mut self) {
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.afflictions;
@@ -630,7 +631,7 @@ impl SimWorld {
             .world
             .query::<(Entity, &Player, &Vitals)>()
             .iter(&self.world)
-            .map(|(entity, _, vitals)| (entity, vitals.health.is_dead()))
+            .map(|(entity, _, vitals)| (entity, vitals.is_dead()))
             .collect();
         for (entity, dead) in players {
             if dead {

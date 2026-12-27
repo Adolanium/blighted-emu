@@ -3623,7 +3623,7 @@ impl SimWorld {
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
         let own = query
             .iter(&self.world)
-            .filter(|(_, _, vitals)| !vitals.health.is_dead() || vitals.downed())
+            .filter(|(_, _, vitals)| !vitals.is_dead())
             .map(|(player, body, _)| Seen {
                 entity: player.number,
                 position: body.motion.position(),
@@ -3631,7 +3631,11 @@ impl SimWorld {
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
         let next_door = ghosts
             .filter(|ghost| {
-                ghost.mob.is_none() && ghost.player.as_ref().is_none_or(|player| player.health > 0)
+                ghost.mob.is_none()
+                    && ghost
+                        .player
+                        .as_ref()
+                        .is_none_or(|player| player.health > 0 || player.downed)
             })
             .map(|ghost| Seen {
                 entity: ghost.entity,
@@ -5857,10 +5861,11 @@ impl SimWorld {
         if let Some(cells) = &self.cells {
             let radius = self.settings.interest_radius_m;
             let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-            // A dead player is no ghost: the mobs of other sims forget it too.
+            // A dead player is no ghost: the mobs of other sims forget it too. They keep a downed
+            // one as a target, as the mobs here do.
             for (player, body, vitals) in query
                 .iter(&self.world)
-                .filter(|(_, _, vitals)| !vitals.health.is_dead())
+                .filter(|(_, _, vitals)| !vitals.is_dead())
             {
                 let position = body.motion.position();
                 let near = cells.sims_near(position, radius);
