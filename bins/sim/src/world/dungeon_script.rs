@@ -2042,7 +2042,8 @@ fn tick_encounter(
     note_deaths(run, host, now_ms);
     nested_due(run, host);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
-    timed_due(run, host, now_ms);
+    let waits = run.status == EncounterStatus::Running && !run.open_world && all_dead(view);
+    timed_due(run, host, now_ms, waits);
     hazard_areas_due(run, host, now_ms);
     gather_clocks_due(encounter, run, host, now_ms);
     deactivators_due(encounter, run, host, now_ms);
@@ -2095,7 +2096,42 @@ fn tick_encounter(
         run.wiped_since_ms = wiped_since_ms;
         return;
     }
+    if waits {
+        stand_beside_the_dead(encounter, run, host, now_ms);
+        return;
+    }
     run_tops(encounter, run, host, now_ms);
+}
+
+/// Whether every player there is dead. One at death's door is not.
+fn all_dead(view: &ScriptView) -> bool {
+    view.present && view.living.is_empty() && !view.downed
+}
+
+/// What `encounter` of an instance does while every player is dead: no stage ends, by a win or by
+/// its time, and no wave comes. Only one that a reset event reset at the death puts its first
+/// stage up again ([`wipe_resets`]).
+///
+/// This is our choice: no recording has all players dead past the time of such a stage (the
+/// longest one, recording 1022: 24 s dead in a trial, where the boss and its adds went on and no
+/// stage ended). Without it `EncounterDock1` of `DungeonEbonscale00` (three waves of 55 s, a
+/// success at the time limit) would be won by the dead.
+fn stand_beside_the_dead(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    host: &mut impl ScriptHost,
+    now_ms: u64,
+) {
+    if encounter.reset_event.is_empty() {
+        return;
+    }
+    let Some(&first) = encounter.top_stages.first().filter(|_| run.top == 0) else {
+        return;
+    };
+    if run.stages[first].status == StageStatus::Pending {
+        start_stage(encounter, run, host, first, now_ms);
+    }
+    spawn_due(encounter, run, host, first, now_ms);
 }
 
 /// Whether a wipe resets `encounter` at `now_ms`. A player at death's door is not dead: no wipe.
@@ -2115,7 +2151,7 @@ fn wipe_resets(
     view: &ScriptView,
     now_ms: u64,
 ) -> bool {
-    let wiped = view.present && view.living.is_empty() && !view.downed;
+    let wiped = all_dead(view);
     let was_wiped = run.wiped_since_ms.is_some();
     run.wiped_since_ms = wiped.then(|| run.wiped_since_ms.unwrap_or(now_ms));
     if run.open_world {
@@ -2133,11 +2169,12 @@ fn wipe_resets(
 
 /// Spawns the mobs of the slice spawns' delayed events that are due ([`TimedDue`]), and removes
 /// every mob whose slice spawn ended ([`EncounterMob::ends_ms`]): it goes without a death of
-/// its own and counts as destroyed.
-fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
+/// its own and counts as destroyed. No mob comes while the encounter `waits`
+/// ([`stand_beside_the_dead`]).
+fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64, waits: bool) {
     let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut run.timed)
         .into_iter()
-        .partition(|timed| timed.due_ms <= now_ms);
+        .partition(|timed| timed.due_ms <= now_ms && !waits);
     run.timed = later;
     for timed in due {
         if timed.ends_ms.is_some_and(|ends| ends <= now_ms) {
@@ -6715,6 +6752,52 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4 + long);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 5 + long);
         assert_eq!(host.spawned.len(), 2, "it starts again");
+        assert_eq!(host.removed, [1], "one time");
+    }
+
+    /// The three waves of `EncounterDock1` of `DungeonEbonscale00`: 55 s each, a success at the
+    /// time limit.
+    #[test]
+    fn the_dead_win_no_timed_stage() {
+        const WAVE_S: u32 = 55;
+        let wave = |name: &str| Stage {
+            name: name.to_owned(),
+            spawns: vec![Spawn {
+                target: BOSS,
+                count: 1,
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, WAVE_S, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            stages: ["Wave_1", "Wave_2", "Wave_3"].map(wave).to_vec(),
+            top_stages: vec![0, 1, 2],
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(host.spawned.len(), 1, "the first wave");
+        let all_waves_ms = 4 * u64::from(WAVE_S) * MS_PER_S;
+        let mut at = T0 + 2;
+        while at < T0 + all_waves_ms {
+            assert!(
+                run.tick(&mut host, &view(&[]), &[], at).is_empty(),
+                "no win"
+            );
+            at += MS_PER_S;
+        }
+        assert_eq!(host.spawned.len(), 1, "no wave comes");
+        assert!(host.removed.is_empty(), "the wave stands by the dead");
+        run.tick(&mut host, &view(&[PLACE]), &[], at);
+        assert_eq!(host.removed, [1], "one reset");
+        assert_eq!(run.encounters[0].status, EncounterStatus::Idle);
+        run.tick(&mut host, &view(&[PLACE]), &[], at + 1);
+        run.tick(&mut host, &view(&[PLACE]), &[], at + 2);
+        assert_eq!(host.spawned.len(), 2, "the first wave again");
+        assert_eq!(run.encounters[0].top, 0);
         assert_eq!(host.removed, [1], "one time");
     }
 
