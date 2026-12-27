@@ -846,8 +846,8 @@ impl SimWorld {
 
     /// whether `number` is here, and lives when it is a mob
     pub(super) fn stands(&self, number: u64) -> bool {
-        let mob = self.mobs.get(number);
-        mob.is_none_or(|mob| !mob.health.is_dead()) && self.signal_place(number).is_some()
+        let gone = self.mobs.get(number).is_some() && !self.mobs.lives(number);
+        !gone && self.signal_place(number).is_some()
     }
 
     /// `number` goes, as its slice ends itself; a root stays with its encounter
@@ -2336,5 +2336,83 @@ mod tests {
         ]);
         let stands = |slice| world.encounter_objects.stands_as_object(slice);
         assert_eq!([STAGE, SHIELD, TRAP].map(stands), [true, true, false]);
+    }
+
+    /// retail (957, 964, 857): the first tiger lies until the other falls, then both end
+    #[test]
+    fn each_tiger_at_the_door_gets_a_stack_of_each_volume() {
+        use nw_content::status_effects::{
+            EffectSourceRow, StatusEffectRules, StatusEffectSource,
+        };
+
+        use super::super::tests::{MANY, MAX_PLAYERS, settings, table, world_with_combat};
+        use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        const EFFECT: &str = "AI_Joven_Oro_Death";
+        const VOLUME: u64 = 0x14e7;
+        const RADIUS_M: f32 = 80.0;
+        let signals = serde_json::json!({
+            "named": [named("TriggerDeath", 4, &serde_json::json!({
+                "turns": [{ "entity": VOLUME, "on": true }],
+            }))],
+            "areas": [{
+                "entity": VOLUME,
+                "effects": [EFFECT],
+                "remove_on_exit": true,
+                "hits": PulseTargets::Mobs("AI".to_owned()),
+                "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: RADIUS_M }),
+            }],
+        });
+        // as `world_of`, with a combat whose tree reads its vitals state
+        let mut world = world_with_combat(
+            settings(MANY, MAX_PLAYERS),
+            door_combat(reads_its_vitals_state),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        // the asset of the look of the test mob carries `signals` as a creature
+        // (`TownPropsFile::creatures`, as `signals_in` reads it)
+        let asset = world.mobs.asset(mob_entity(0)).expect("an asset");
+        let props = serde_json::json!({
+            "props": [],
+            "creatures": [{ "asset": hex::encode(asset), "slice": "tiger", "signals": signals }],
+        });
+        let props = TownProps::parse(&props.to_string()).expect("table");
+        world.encounter_objects = EncounterObjects::build(&props);
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: EFFECT.to_owned(),
+                    base_duration_s: Some(-1.0),
+                    stack_max: Some(2),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let first = mob_entity(0);
+        let second = world
+            .mobs
+            .spawn_gm(test_spawn(MOB_AT.x + 1.0), None, Some(asset))
+            .expect("the second");
+        let stacks = |world: &SimWorld, mob: u64| {
+            let rules = &world.content.status_effects;
+            let held = world.mob_effects.get(&mob);
+            held.map_or(0, |held| held.held_view(rules).effect_stacks(EFFECT))
+        };
+        let fall = |world: &mut SimWorld, mob: u64, now_ms: u64| {
+            let most = world.mobs.get(mob).expect("mob").health.max();
+            world.mob_takes_from_mob(mob, mob, most, now_ms);
+            // the tree's `r_deathsdoor`
+            world.mobs.send_signal(RemoteSignal {
+                sender: mob,
+                target: mob,
+                name: "TriggerDeath".to_owned(),
+                told: false,
+                dying: false,
+            });
+            world.run_slice_signals(now_ms);
+        };
+        fall(&mut world, first, NOW);
+        assert_eq!((stacks(&world, first), stacks(&world, second)), (1, 1));
+        fall(&mut world, second, NOW + TICK_MS);
+        assert_eq!((stacks(&world, first), stacks(&world, second)), (2, 2));
     }
 }

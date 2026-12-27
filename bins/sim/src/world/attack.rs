@@ -3254,6 +3254,9 @@ impl SimWorld {
                 "mob hurt"
             );
             let outcome = match damage {
+                Damage::Killed if self.goes_to_door(target, now_ms) => {
+                    AttackOutcome::Hit { target, amount }
+                }
                 Damage::Killed => {
                     self.mobs.died(target, now_ms);
                     AttackOutcome::Killed { target }
@@ -3672,9 +3675,7 @@ impl SimWorld {
             .into_iter()
             // A mob that died or reeled from a player's hit before its swing landed does not hit.
             .filter(|pending| {
-                self.mobs
-                    .health(pending.swing.mob)
-                    .is_some_and(|health| health > 0)
+                self.mobs.lives(pending.swing.mob)
                     && !self
                         .mob_timelines
                         .reeled_since(pending.swing.mob, pending.started_ms)
@@ -4545,15 +4546,12 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
         let mobs = &self.mobs;
-        self.swing_hits
-            .retain(|mob, _| mobs.health(*mob).is_some_and(|health| health > 0));
+        self.swing_hits.retain(|mob, _| mobs.lives(*mob));
         // A mob that died or reeled since its first look does not hit any more.
         let waiting: Vec<_> = std::mem::take(&mut self.open_swings)
             .into_iter()
             .filter(|open| {
-                self.mobs
-                    .health(open.swing.mob)
-                    .is_some_and(|health| health > 0)
+                self.mobs.lives(open.swing.mob)
                     && !self
                         .mob_timelines
                         .reeled_since(open.swing.mob, open.since_ms)
@@ -9307,6 +9305,92 @@ pub(super) mod tests {
                 "level {level}, mob {mob_level}, power {power_level}"
             );
         }
+    }
+
+    /// retail (964): `Corrupted_Tiger_Named_DG_Ebonscale` lies at death's door until both tigers
+    /// hold two `AI_Joven_Oro_Death`, so its effects stay and new ones come. its swing still lands
+    #[test]
+    fn a_mob_at_the_door_acts_on_and_holds_its_effects() {
+        use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        use crate::world::status_effects::VitalsTick;
+        use crate::world::tests::world_with_combat;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const ENDS: &str = "AI_Stun_2sec";
+        const STAYS: &str = "AI_Joven_Oro_Death";
+        const HEAL: f64 = 10.0;
+        let combat = door_combat(reads_its_vitals_state);
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let effect = |id: &str, remove_on_deaths_door| EffectSourceRow {
+            status_id: id.to_owned(),
+            base_duration_s: Some(-1.0),
+            stack_max: Some(2),
+            remove_on_deaths_door,
+            ..EffectSourceRow::default()
+        };
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![effect(ENDS, true), effect(STAYS, false)],
+                ..StatusEffectSource::default()
+            });
+        world.server_ms = SERVER_TIME;
+        let give = |world: &mut SimWorld, id: &str| {
+            let rules = &world.content.status_effects;
+            let effects = world.mob_effects.entry(mob()).or_default();
+            effects.add_by_id(rules, id, 1.0, mob(), SERVER_TIME)
+        };
+        assert!(give(&mut world, ENDS) && give(&mut world, STAYS));
+        let most = mob_health(&mut world).max();
+        let fell = world.mob_takes_from_mob(mob(), mob(), most, NOW);
+        assert_eq!(
+            fell,
+            Some(AttackOutcome::Hit {
+                target: mob(),
+                amount: most
+            })
+        );
+        assert!(world.mobs.at_door(mob()) && world.mobs.lives(mob()));
+        assert!(give(&mut world, STAYS), "a new one comes");
+        world.tick_status_effects(NOW);
+        let holds = |world: &SimWorld, id: &str| {
+            let rule = world.content.status_effects.by_id(id).expect("rule");
+            world
+                .mob_effects
+                .get(&mob())
+                .is_some_and(|effects| effects.holds(rule.crc))
+        };
+        assert!(!holds(&world, ENDS));
+        assert!(holds(&world, STAYS));
+        let heal = VitalsTick {
+            health: HEAL,
+            source: mob(),
+            stamina: 0.0,
+            damage_type: None,
+            cast: None,
+        };
+        world.mob_vitals_tick(mob(), heal, NOW);
+        assert!(mob_health(&mut world).is_dead(), "a heal is no revive");
+        assert_eq!(world.mob_takes_from_mob(mob(), mob(), most, NOW), None);
+        let swing = MobAttackIntent {
+            mob: mob(),
+            target: 1,
+            target_at: Position {
+                x: MOB_X + 2.0,
+                y: 10.0,
+                z: 50.0,
+            },
+            mob_move: None,
+            strike: Some(test_strike()),
+        };
+        let lands = |world: &mut SimWorld| {
+            world
+                .swings_landing(vec![swing.clone()], NOW, SERVER_TIME)
+                .len()
+        };
+        assert_eq!(lands(&mut world), 1);
+        world.mobs.died(mob(), NOW);
+        assert!(!world.mobs.lives(mob()));
+        assert_eq!(lands(&mut world), 0);
     }
 
     /// whether a deadly hit of `attacker` sends player 1 to death's door; else it dies at once

@@ -267,6 +267,10 @@ const DEATH_ALIAS: &str = "Death";
 const HAS_ATTACK_TARGET_TEST: &str = "IfHasAttackTarget";
 /// The test that starts a fall.
 const DEAD_TEST: &str = "IfDead";
+/// the test of a move that a mob at death's door makes (`Revive` of `broken_reaction.actionlist`)
+const DEATHS_DOOR_TEST: &str = "IfDeathsDoor";
+/// the grid action a mob plays as it spawns
+const SPAWN_ACTION: &str = "Spawn";
 /// The blackboard key of the ring of a mob's place around its target, and the value a mob of
 /// this server holds: a place in the ring next to its target.
 ///
@@ -377,6 +381,11 @@ const HELD_TARGET_SCORE: f32 = 1.0;
 /// `ResetAI` or `ResetAINoHeal` while the mob walks home).
 const RESET_EFFECT: &str = "ResetAI";
 const RESET_NO_HEAL_EFFECT: &str = "ResetAINoHeal";
+/// the blackboard key that trees read their own vitals state by
+const VITALS_STATE_KEY: &str = "Vitals_State";
+/// Observed (game data): `Target_Vitals_State` is 4 alive, 1 at death's door, 3 dead.
+const VITALS_AT_DOOR: i64 = 1;
+const VITALS_ALIVE: i64 = 4;
 /// Slice config keys the design overrides set (Observed names in the slices and the trees).
 const IS_PASSIVE_KEY: &str = "Is_Passive";
 const ENABLE_WANDER_KEY: &str = "Enable_Wander";
@@ -472,6 +481,8 @@ struct Names {
     has_attack_target: Option<NameId>,
     /// [`DEAD_TEST`].
     dead_test: Option<NameId>,
+    deaths_door: Option<NameId>,
+    spawn: Option<NameId>,
     broken_guard: Option<NameId>,
     stagger: Option<NameId>,
     enable_stagger: Option<NameId>,
@@ -620,6 +631,8 @@ impl MobAi {
             named_clip: name(NAMED_CLIP),
             named_clip_name: name(NAMED_CLIP_NAME),
             has_attack_target: name(HAS_ATTACK_TARGET_TEST),
+            deaths_door: name(DEATHS_DOOR_TEST),
+            spawn: name(SPAWN_ACTION),
             broken_guard: name(BROKEN_GUARD_ACTION),
             stagger: name(STAGGER_ACTION),
             enable_stagger: name(ENABLE_STAGGER_EFFECT),
@@ -812,6 +825,34 @@ impl MobAi {
             .binary_search_by(|creature| creature.asset.cmp(asset))
             .ok()?;
         Some(data.creatures[index].archetype)
+    }
+
+    /// Whether a tree of archetype `archetype` reads its vitals state: its data asks for death's
+    /// door.
+    pub fn asks_for_door(&self, archetype: u32) -> bool {
+        let data = self.data();
+        let (Some(key), Some(arch)) = (data.key(VITALS_STATE_KEY), self.arch(archetype)) else {
+            return false;
+        };
+        let roots = arch.trees.iter().filter_map(|tree| tree.tree);
+        let mut open: Vec<_> = roots
+            .filter_map(|tree| data.trees[tree as usize].root)
+            .collect();
+        while let Some(id) = open.pop() {
+            let kind = &data.node(id).kind;
+            let reads = kind.gates().is_some_and(|gates| {
+                [&gates.entry, &gates.continuation, &gates.interrupt]
+                    .into_iter()
+                    .flat_map(|group| &group.conditions)
+                    .any(|condition| condition.left.key == Some(key))
+            });
+            if reads {
+                return true;
+            }
+            open.extend_from_slice(data.children(id));
+            open.extend(kind.child());
+        }
+        false
     }
 
     /// Whether archetype `archetype` has a tree Server.pak holds.
@@ -2295,6 +2336,8 @@ struct MindState {
     status_changes: Vec<(NameId, EffectChange)>,
     /// The death that a move gave it since the last [`TreeMind::take_death`].
     death: Option<DeathActivity>,
+    /// The health share that a move revived it to since the last [`TreeMind::take_revive`].
+    revive: Option<f32>,
     /// The orders that its moves gave to those it called since the last
     /// [`TreeMind::take_orders`].
     orders: Vec<u32>,
@@ -5132,6 +5175,7 @@ impl TreeMind {
                 aim: None,
                 status_changes,
                 death: None,
+                revive: None,
                 orders: Vec::new(),
                 engine_runs: Vec::new(),
                 reaction_action: None,
@@ -5578,7 +5622,14 @@ impl TreeMind {
                 .any(|cage| cage.fragment == fragment)
         };
         let has_target = self.state.target.is_some();
-        let holds_test = |test: NameId| has_target && Some(test) == ai.names.has_attack_target;
+        let at_door = ai
+            .data()
+            .key(VITALS_STATE_KEY)
+            .is_some_and(|key| self.brain.fact(key) == Some(Value::Int(VITALS_AT_DOOR)));
+        let holds_test = |test: NameId| {
+            has_target && Some(test) == ai.names.has_attack_target
+                || at_door && Some(test) == ai.names.deaths_door
+        };
         let hit = HitFacts {
             stunned: held.is_some_and(|held| held.control.stunned),
             power_level: None,
@@ -6032,6 +6083,15 @@ impl TreeMind {
         if let Some(death) = self.state.effect_runs.iter().find_map(due) {
             self.state.death = Some(death);
         }
+        let revived = |run: &EffectRun| {
+            let revive = ai.cage_action(run.action)?.revive?;
+            let after = Duration::try_from_secs_f32(revive.after_s?).ok()?;
+            (Duration::from_millis(now_ms.saturating_sub(run.started_ms)) >= after)
+                .then_some(revive.health_share)
+        };
+        if let Some(share) = self.state.effect_runs.iter().find_map(revived) {
+            self.state.revive = Some(share);
+        }
         let on: Vec<Vec<bool>> = self.with_cage(ai, now_ms, held, |mob| {
             self.state
                 .effect_runs
@@ -6078,6 +6138,10 @@ impl TreeMind {
             let death = ai.cage_action(run.action).and_then(|cage| cage.death);
             if let Some(death) = death.filter(|death| death.after_s.is_none()) {
                 self.state.death = Some(death);
+            }
+            let revive = ai.cage_action(run.action).and_then(|cage| cage.revive);
+            if let Some(revive) = revive.filter(|revive| revive.after_s.is_none()) {
+                self.state.revive = Some(revive.health_share);
             }
             self.change_effects(ai, run.action, &run.on, &vec![false; run.on.len()]);
         }
@@ -6429,6 +6493,88 @@ impl TreeMind {
     /// the clients.
     pub fn take_status_changes(&mut self) -> Vec<(NameId, EffectChange)> {
         std::mem::take(&mut self.state.status_changes)
+    }
+
+    /// The tags that the `Spawn` action of its grid sets as it spawns. The action plays one of
+    /// the entries that fit the mob, picked by `draw` (0 to 1), and that entry's markers hold:
+    /// a skeleton gets `CanRevive` with the entry that sets `EnableRevive`
+    /// (`skeleton_spawn.actionlist`).
+    pub fn spawn(&mut self, ai: &MobAi, draw: f32) {
+        let Some(action) = ai.named(self.state.archetype, ai.names.spawn) else {
+            return;
+        };
+        let Some(cage) = ai.cage_action(action) else {
+            return;
+        };
+        let tags = self.brain.tags().to_vec();
+        let options = cage.options(&|tag| tags.contains(&tag));
+        // A draw below 1 of a handful of entries.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss,
+            reason = "a draw below 1 of a handful of entries"
+        )]
+        let Some(entry) = options.get((draw * options.len() as f32) as usize) else {
+            return;
+        };
+        let named = ai.names.named_clip.zip(ai.names.named_clip_name);
+        let marked = |marker: NameId| {
+            named.is_some_and(|named| {
+                entry.markers(named).any(|window| {
+                    window.start_s <= 0.0 && ai.data().same_text(window.marker, marker)
+                })
+            })
+        };
+        let on: Vec<usize> = self.with_cage(ai, 0, None, |mob| {
+            let spawning = MobCage {
+                has_marker: &marked,
+                ..*mob
+            };
+            let holds = |index: &usize| cage.tags[*index].condition.holds_with(&spawning);
+            (0..cage.tags.len()).filter(holds).collect()
+        });
+        let at = self.state.spawn;
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        {
+            let view = self.state.view(ai, at, 0, passive);
+            for index in on {
+                self.brain
+                    .engine_activity(&ai.runtime, &view, (action, index), true, &mut out);
+            }
+        }
+        self.apply(ai, at, 0, out, &mut Thought::default(), Others::NONE);
+    }
+
+    /// The health share that a move revived it to since the last call.
+    pub fn take_revive(&mut self) -> Option<f32> {
+        self.state.revive.take()
+    }
+
+    /// The mob at `at` is at death's door: its plan ends, and its tree reads the door from now.
+    pub fn enter_door(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
+        self.set_vitals_state(ai, VITALS_AT_DOOR);
+        self.state.stop_moving();
+        self.state.engine_move = None;
+        self.state.end_attack(now_ms);
+        self.state.own_move = None;
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        let view = self.state.view(ai, at, now_ms, passive);
+        self.brain.interrupt(&ai.runtime, &view, &mut out);
+        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+    }
+
+    /// It stands up from death's door.
+    pub fn leave_door(&mut self, ai: &MobAi) {
+        self.set_vitals_state(ai, VITALS_ALIVE);
+    }
+
+    fn set_vitals_state(&mut self, ai: &MobAi, state: i64) {
+        if let Some(key) = ai.data().key(VITALS_STATE_KEY) {
+            self.brain.set_fact(key, Value::Int(state));
+        }
     }
 
     /// The death that a move gave it since the last call.
@@ -8866,6 +9012,7 @@ pub mod test_support {
             gives_way: false,
             hit_move: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
@@ -8982,6 +9129,7 @@ pub mod test_support {
             gives_way: false,
             hit_move: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
@@ -9229,6 +9377,7 @@ mod tests {
     use crate::mobs::MobBody;
 
     const TAKEN_OFF: EffectChange = EffectChange::Off(EffectRemoval::WHOLE);
+    const PLAYER: u64 = 7;
     const GROUND_Z: f32 = 10.0;
     const START: Position = Position {
         x: 100.0,

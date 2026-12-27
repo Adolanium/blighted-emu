@@ -224,6 +224,14 @@ impl CardVitals {
     }
 }
 
+/// ms in a second of a `DeathsDoorTime`.
+const DOOR_MS_PER_S: f64 = 1_000.0;
+/// the longest death's door that a mob goes to, s. the longest that ends by its time is 30
+const LONGEST_DOOR_S: f64 = 60.0;
+/// the rows with a door of hours whose end comes: a player pulls the azoth out of Isabella as she
+/// lies there, and her last move kills her 18.25 s after its start (`Death_Interact_End`)
+const ENDED_DOORS: [&str; 1] = ["Isabella_DG_ShatterMtn_Phase2_00"];
+
 /// A mob type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MobType {
@@ -255,6 +263,20 @@ pub struct MobType {
     /// retail: a thrust hit on a row with `WKNThrust` 0.2 has 1.2 times the scale of a slash hit
     /// of the same weapon on the same mob (own captures of 2026-09-18 and 2026-11-30).
     pub taken_by_type: Vec<(u8, f64)>,
+    /// Its `DeathsDoorTime`: the longest it stays at death's door; 0 without one.
+    pub door_ms: u64,
+}
+
+/// a `DeathsDoorTime` of `seconds` of the row `vitals_id` in ms.
+///
+/// only a signal of the fight ends a door of hours (9,999 and 99,999 s), and the sim does not send
+/// those of the two tigers of Ebonscale, the arms of a leviathan and Yonas. these die at health 0, or
+/// nobody could end the fight
+fn door_ms_of(vitals_id: &str, seconds: Option<f64>) -> u64 {
+    let ends = ENDED_DOORS.contains(&vitals_id);
+    let seconds = seconds.filter(|seconds| ends || *seconds <= LONGEST_DOOR_S);
+    // whole seconds or parts of one: a u64 holds it
+    seconds.map_or(0, |seconds| (seconds * DOOR_MS_PER_S) as u64)
 }
 
 impl MobType {
@@ -273,6 +295,7 @@ impl MobType {
         scale: PLAIN_SCALE,
         difficulty_tier: None,
         taken_by_type: Vec::new(),
+        door_ms: 0,
     };
 
     /// The share of a hit of damage type `tag` (`DamageTypeData` `IntID`) the type takes: one
@@ -1547,6 +1570,7 @@ impl CombatSource {
                                 .difficulty_tier_override
                                 .and_then(|tier| u32::try_from(tier).ok()),
                             taken_by_type: taken_by_type(row, &damage_types),
+                            door_ms: door_ms_of(&row.vitals_id, row.deaths_door_time),
                         },
                     )
                 })
@@ -2976,7 +3000,19 @@ mod tests {
             scale: PLAIN_SCALE,
             difficulty_tier: None,
             taken_by_type: Vec::new(),
+            door_ms: 0,
         }
+    }
+
+    /// game data: 6 s of a skeleton, 9.2 s of Imhotep, 9,999 s of a tiger of Ebonscale and Isabella
+    #[test]
+    fn a_door_of_hours_is_none_but_that_of_isabella() {
+        const TIGER: &str = "Corrupted_Tiger_Named_DG_Ebonscale_00_01";
+        const ISABELLA: &str = "Isabella_DG_ShatterMtn_Phase2_00";
+        let doors = [None, Some(6.0), Some(9.2), Some(9_999.0)];
+        let of = |row: &str| doors.map(|seconds| door_ms_of(row, seconds));
+        assert_eq!(of(TIGER), [0, 6_000, 9_200, 0]);
+        assert_eq!(of(ISABELLA), [0, 6_000, 9_200, 9_999_000]);
     }
 
     #[test]

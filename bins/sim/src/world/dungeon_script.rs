@@ -4325,7 +4325,9 @@ impl ScriptHost for SimHost<'_> {
                 .stands(entity)
                 .then_some(OBJECT_HEALTH);
         }
-        self.world.mobs.health(entity)
+        // one at death's door is not dead yet
+        let least = u32::from(self.world.mobs.at_door(entity));
+        Some(self.world.mobs.health(entity)?.max(least))
     }
 
     fn brought_creatures(&self) -> Vec<BroughtCreature> {

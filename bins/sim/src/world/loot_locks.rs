@@ -441,10 +441,9 @@ impl SimWorld {
         let (due, called) = called.into_iter().partition(|(at_ms, ..)| *at_ms <= now_ms);
         self.loot_locks.called = called;
         for (_, lock, guard) in due {
-            let lives = standing.iter().any(|other| {
-                let health = self.mobs.health(other.entity);
-                other.lock == lock && health.is_some_and(|health| health > 0)
-            });
+            let lives = standing
+                .iter()
+                .any(|other| other.lock == lock && self.mobs.lives(other.entity));
             if !lives {
                 standing.extend(self.lock_guard_comes(lock, &guard, now_ms));
             }

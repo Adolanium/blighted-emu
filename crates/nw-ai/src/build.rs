@@ -154,6 +154,7 @@ impl Build {
             gives_way: false,
             hit_move: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),

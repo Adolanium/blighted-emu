@@ -784,7 +784,8 @@ impl SimWorld {
             own.find(|other| assets.contains(&other.asset))
                 .map(|other| other.entity)
         };
-        let lives = self.mobs.get(thorpe).filter(|mob| !mob.health.is_dead());
+        let thorpe_mob = self.mobs.get(thorpe);
+        let lives = thorpe_mob.filter(|_| self.mobs.lives(thorpe));
         let sight = Sight {
             now_ms,
             heroes: &heroes,

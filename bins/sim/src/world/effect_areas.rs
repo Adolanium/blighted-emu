@@ -528,7 +528,7 @@ impl SimWorld {
         let carriers: Vec<(u64, Position, [u8; UUID_SIZE])> = self
             .mobs
             .awake_states()
-            .filter(|(_, _, state)| state.health > 0)
+            .filter(|(mob, _, _)| self.mobs.lives(*mob))
             .filter_map(shown)
             .filter(|(_, _, slice)| !areas.of_creature(*slice).is_empty())
             .collect();
@@ -804,7 +804,9 @@ impl SimWorld {
             let hit_amount = hit.unwrap_or_default();
             self.spell_effects_on_mob(*mob, &held, (giver.source, hit_amount), false);
         }
-        for (mob, _) in mobs.lost.iter().filter(|(_, given)| *given > 0) {
+        let lost = mobs.lost.iter().filter(|(_, given)| *given > 0);
+        // at death's door it keeps them: the volume of the other tiger closes as that one dies
+        for (mob, _) in lost.filter(|(mob, _)| !self.mobs.at_door(*mob)) {
             self.clear_spell_effects_on_mob(*mob, effects);
         }
         let players = done.of_those(|who| self.player_by_number(who));

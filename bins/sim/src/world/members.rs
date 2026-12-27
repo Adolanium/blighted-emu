@@ -69,6 +69,17 @@ pub(super) const PLAYER_ALC_COMPONENT: u64 = 16;
 /// (4 and 5 both occur; which mob prefab uses which is Unknown).
 pub(super) const MOB_ALC_COMPONENT: u64 = 5;
 
+/// what happened to a mob at death's door
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DoorStep {
+    /// it fell there
+    Reached,
+    /// it stood up again
+    StoodUp,
+    /// it died after this many ms there
+    Died(u64),
+}
+
 /// What a client needs to show one mob: its entity number, where it is and its vitals.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MobCard {
@@ -84,6 +95,10 @@ pub(super) struct MobCard {
     pub(super) alc: Option<MobFrame>,
     /// Its health changed since the last bundle step (or it is new).
     pub(super) health_changed: bool,
+    /// it lies at death's door: no health, but not dead
+    pub(super) at_door: bool,
+    /// what of the door changed since the last bundle step
+    pub(super) door_step: Option<DoorStep>,
     /// Its max health with effects, in ten-thousandths of the plain one, and the version of the
     /// map that holds it, once it was not the plain one.
     pub(super) health_multiplier: Option<(u64, u32)>,
@@ -180,6 +195,8 @@ pub(super) const fn card_of(
         owner,
         alc: None,
         health_changed: true,
+        at_door: false,
+        door_step: None,
         health_multiplier: None,
         health_multiplier_changed: false,
         first_damage: false,
@@ -547,7 +564,7 @@ pub(super) fn mob_group(
         }
     };
     let mob = card.state;
-    let dead = mob.health == 0;
+    let dead = mob.health == 0 && !card.at_door;
     let vitals = if carded {
         group.members.extend(look.first.iter().cloned());
         if let Some(affiliations) = &card.affiliations {
@@ -565,17 +582,37 @@ pub(super) fn mob_group(
                 &mob,
                 look,
             ),
-            VitalsData::creature_first(mob.health, card.server_ms),
+            if card.at_door {
+                VitalsData::CREATURE_AT_DOOR
+            } else {
+                VitalsData::creature_first(mob.health, card.server_ms)
+            },
             card.row,
         ))
     } else {
         // Retail sends the health once after each change (a vitals delta after each hit), with
         // its change flags at the first damage.
-        (card.health_changed || card.health_multiplier_changed).then(|| {
-            let change = if card.first_damage {
-                VitalsState::creature_first_damage(mob.health)
-            } else {
-                VitalsState::creature_health(mob.health)
+        let told =
+            card.health_changed || card.health_multiplier_changed || card.door_step.is_some();
+        told.then(|| {
+            let health = card.health_changed.then_some(mob.health);
+            let change = match card.door_step {
+                Some(DoorStep::Reached) => {
+                    VitalsState::creature_life(health, VitalsData::CREATURE_AT_DOOR)
+                }
+                Some(DoorStep::StoodUp) => {
+                    VitalsState::creature_life(health, VitalsData::alive_since(card.server_ms))
+                }
+                Some(DoorStep::Died(door_ms)) => {
+                    let dead = VitalsData::creature_dead_after_door(door_ms);
+                    VitalsState::creature_life(health, dead)
+                }
+                // its new most health alone: it lies there still
+                None if card.at_door => {
+                    VitalsState::creature_life(Some(mob.health), VitalsData::CREATURE_AT_DOOR)
+                }
+                None if card.first_damage => VitalsState::creature_first_damage(mob.health),
+                None => VitalsState::creature_health(mob.health),
             };
             if card.health_multiplier_changed {
                 with_most_health(change, &mob, look)
@@ -702,7 +739,8 @@ pub(super) fn mob_group(
             }),
         });
     }
-    if dead && (carded || card.health_changed) {
+    let died = card.health_changed || matches!(card.door_step, Some(DoorStep::Died(_)));
+    if dead && (carded || died) {
         group.members.extend(look.death.iter().cloned());
     }
     // A fresh spawn draws its weapon with its first states (retail sailor 1: its paperdoll
@@ -2194,6 +2232,71 @@ mod tests {
             "independent halves"
         );
         assert_eq!(card.entity_number(), Some(MOB));
+    }
+
+    /// Retail (440, Yonas): health 0 with head 2 as it falls, then head 1 alone with the time at the
+    /// door as it dies, and only then the states of its death.
+    #[test]
+    fn a_mob_at_the_door_is_not_dead_until_its_door_ends() {
+        const DOOR_MS: u64 = 27_836;
+        let death = nw_messages::interact_member(false);
+        let look = MobLook {
+            asset: AssetId {
+                id: [0x3c; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
+            vitals_component: 9,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: Vec::new(),
+            death: vec![death.clone()],
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let state = MobGhost {
+            health: 0,
+            max_health: 353,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
+            returning: false,
+            vitals_id: 1,
+            category_id: 2,
+            level: 1,
+            asset: None,
+            target: None,
+        };
+        let told = |card: &MobCard, carded: bool| {
+            let group = mob_group(FIRST_REMOTE_INTEREST, card, Some(&look), carded)
+                .expect("encode")
+                .expect("group");
+            let vitals = group.members.iter().find_map(|member| match &member.state {
+                MemberState::Vitals(vitals) => vitals.slot_0.as_ref(),
+                _ => None,
+            });
+            let slot = vitals.expect("vitals");
+            let shows_death = group.members.contains(&death);
+            (slot.health_amount, slot.vitals_data, shows_death)
+        };
+        let fell = MobCard {
+            at_door: true,
+            door_step: Some(DoorStep::Reached),
+            ..card_of(ENTITY, at(), state, None)
+        };
+        let at_door = Some(VitalsData::CREATURE_AT_DOOR);
+        assert_eq!(told(&fell, false), (Some(0.0), at_door, false));
+        assert_eq!(told(&fell, true), (Some(0.0), at_door, false));
+        let died = MobCard {
+            health_changed: false,
+            door_step: Some(DoorStep::Died(DOOR_MS)),
+            ..card_of(ENTITY, at(), state, None)
+        };
+        let dead = Some(VitalsData::creature_dead_after_door(DOOR_MS));
+        assert_eq!(told(&died, false), (None, dead, true));
     }
 
     #[test]

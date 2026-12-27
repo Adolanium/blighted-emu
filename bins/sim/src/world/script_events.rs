@@ -676,6 +676,11 @@ fn known_joint_m(damage: &DamageStep) -> Option<f32> {
 mod tests {
     use super::*;
 
+    const ORIGIN: Position = Position {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
     const MARK: u32 = 4;
     const KEY: u32 = 9;
     const TARGET: u64 = 77;

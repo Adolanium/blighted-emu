@@ -1835,7 +1835,7 @@ impl SimWorld {
             .map(|person| person.at)
             .collect();
         let mobs = &self.mobs;
-        let fell = |mob: u64| mobs.get(mob).is_none_or(|mob| mob.health.is_dead());
+        let fell = |mob: u64| !mobs.lives(mob);
         let (mut changes, mut events) = gates.happened(&standing, &participant, &fell, now_ms);
         let first_states = gates.first_states();
         let strikes = std::mem::take(&mut gates.strikes);

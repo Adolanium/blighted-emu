@@ -75,7 +75,7 @@ use nw_sim_core::{Damage, Position};
 use super::Body;
 use super::Player;
 use super::SimWorld;
-use super::attack::MobHitStyle;
+use super::attack::{Life, MobHitStyle};
 use super::crafting::unowned;
 use super::hit_shape::{PLAYER_CAPSULE, SweptShape, turn};
 use super::mob_timeline::yaw_toward;
@@ -827,10 +827,24 @@ impl SimWorld {
         let left = state.health.current();
         tracing::debug!(mob = target, attacker = mob, amount, left, "mob hurt");
         match damage {
+            Damage::Killed if self.goes_to_door(target, now_ms) => {
+                Some(AttackOutcome::Hit { target, amount })
+            }
             Damage::Killed => Some(self.mob_ended_by_mob(target, now_ms)),
             Damage::AlreadyDead => None,
             Damage::Hurt => Some(AttackOutcome::Hit { target, amount }),
         }
+    }
+
+    /// Mob `mob` has no health left: whether it goes to death's door ([`crate::mobs::Mobs::knock_down`]),
+    /// which ends its effects with `RemoveOnDeathsDoor`.
+    pub(super) fn goes_to_door(&mut self, mob: u64, now_ms: u64) -> bool {
+        let down = self.mobs.knock_down(mob, now_ms);
+        if down {
+            self.kill_credits.fall(mob, self.last_now_ms);
+            self.set_mob_life(mob, Life::DeathsDoor);
+        }
+        down
     }
 
     /// mob `target` has no health left and no player took the last of it: the kill is the player's
@@ -840,6 +854,8 @@ impl SimWorld {
         if let Some(killer) = self.last_credited(target) {
             self.mob_killed(target, killer, now_ms);
         }
+        // the next mob of its spawn has no fall
+        self.kill_credits.leave_door(target);
         AttackOutcome::Killed { target }
     }
 
@@ -861,7 +877,9 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         let state = self.mobs.get_mut(mob)?;
-        if state.health.take(state.health.current()) != Damage::Killed {
+        let damage = state.health.take(state.health.current());
+        // one at death's door has no health left to take
+        if damage != Damage::Killed && !self.mobs.at_door(mob) {
             return None;
         }
         tracing::debug!(

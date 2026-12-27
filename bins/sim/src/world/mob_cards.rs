@@ -16,7 +16,7 @@ use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
 use nw_messages::{FRAG_TAGS_LEN, MobStep, RemoteEffect};
 use nw_sim_core::Position;
 
-use super::members::{self, MobCard, card_of};
+use super::members::{self, DoorStep, MobCard, card_of};
 use super::mob_beams::ToldBeams;
 use super::mob_copies::MobCopies;
 use super::mob_links::ToldLinks;
@@ -77,8 +77,32 @@ struct KeptView {
     guard_segments: Option<u8>,
     /// The bundles sent the skinned state of its corpse.
     skinned: bool,
+    /// when it fell to death's door (server ms), while it lies there
+    door_since_ms: Option<u64>,
     /// Its CAGE actions already logged as having no client number ([`tree_pose`]).
     unnumbered_actions: HashSet<u32>,
+}
+
+impl KeptView {
+    /// what of death's door changed for a mob with health `health`, which lies there now
+    /// (`at_door`) or not
+    fn door_step(&mut self, at_door: bool, health: u32, server_ms: u64) -> Option<DoorStep> {
+        match (self.door_since_ms, at_door) {
+            (None, true) => {
+                self.door_since_ms = Some(server_ms);
+                Some(DoorStep::Reached)
+            }
+            (Some(since_ms), false) => {
+                self.door_since_ms = None;
+                Some(if health == 0 {
+                    DoorStep::Died(server_ms.saturating_sub(since_ms))
+                } else {
+                    DoorStep::StoodUp
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One mob as the clients have it.
@@ -288,6 +312,8 @@ impl SimWorld {
         card.first_damage = card.health_changed
             && previous == Some(state.most_health())
             && state.health < state.most_health();
+        card.at_door = self.mobs.at_door(entity);
+        card.door_step = kept.door_step(card.at_door, state.health, facts.server_time);
         if view.tell_health_multiplier(state.health_multiplier) {
             card.health_multiplier_changed = true;
         }
@@ -349,7 +375,9 @@ impl SimWorld {
             let pose = MobPose {
                 position,
                 fighting: last_move || self.mobs.fighting(entity).unwrap_or(false),
-                dead: (state.health == 0 || self.mobs.died_ms(entity).is_some()) && !last_move,
+                dead: (state.health == 0 && !card.at_door
+                    || self.mobs.died_ms(entity).is_some())
+                    && !last_move,
                 target,
                 phase_two: self.mobs.phase_two(entity).is_some(),
                 tree: tree_pose(
@@ -508,6 +536,23 @@ mod tests {
         assert_eq!(view.health_multiplier, Some((2, QUARTER_MORE)));
         assert!(view.tell_health_multiplier(PLAIN_STAT_MULTIPLIER));
         assert_eq!(view.health_multiplier, Some((3, PLAIN_STAT_MULTIPLIER)));
+    }
+
+    /// Retail (440, Yonas): it falls, and 27,836 ms later it is dead. A skeleton stands up.
+    #[test]
+    fn a_door_is_told_as_it_opens_and_as_it_ends() {
+        const FELL_MS: u64 = 1_000;
+        const DOOR_MS: u64 = 27_836;
+        let mut kept = KeptView::default();
+        assert_eq!(kept.door_step(false, VIEW_HEALTH, 0), None);
+        assert_eq!(kept.door_step(true, 0, FELL_MS), Some(DoorStep::Reached));
+        assert_eq!(kept.door_step(true, 0, FELL_MS + 1), None);
+        let ends = kept.door_step(false, 0, FELL_MS + DOOR_MS);
+        assert_eq!(ends, Some(DoorStep::Died(DOOR_MS)));
+        assert_eq!(kept.door_step(false, 0, FELL_MS + DOOR_MS + 1), None);
+        assert_eq!(kept.door_step(true, 0, FELL_MS), Some(DoorStep::Reached));
+        let stands = kept.door_step(false, VIEW_HEALTH, FELL_MS + 1);
+        assert_eq!(stands, Some(DoorStep::StoodUp));
     }
 
     #[test]

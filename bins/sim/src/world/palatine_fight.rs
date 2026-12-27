@@ -646,8 +646,7 @@ impl SimWorld {
     pub(super) fn living_of_row(&self, mobs: &[u64], row: &str) -> Option<u64> {
         let row = lowercase_crc32(row);
         mobs.iter().copied().find(|mob| {
-            self.mobs.vitals_of(*mob) == Some(row)
-                && self.mobs.health(*mob).is_some_and(|health| health > 0)
+            self.mobs.vitals_of(*mob) == Some(row) && self.mobs.lives(*mob)
         })
     }
 
@@ -688,10 +687,7 @@ impl SimWorld {
             living: &living,
             all_dead: mark.is_none_or(|at| self.all_dead_around(at)),
             fell: &fell,
-            heiress_dead: self
-                .mobs
-                .health(fight.cast.heiress)
-                .is_none_or(|health| health == 0),
+            heiress_dead: !self.mobs.lives(fight.cast.heiress),
             heiress_waits: self.mobs.call_waits(fight.cast.heiress),
         };
         let before = (fight.stage, fight.lost_ms);

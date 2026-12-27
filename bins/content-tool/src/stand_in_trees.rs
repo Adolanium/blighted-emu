@@ -2855,6 +2855,7 @@ pub(crate) mod unit_tests {
             gives_way: false,
             hit_move: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             regen_off: None,

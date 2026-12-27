@@ -24,7 +24,11 @@ impl Mobs {
                     return None;
                 }
                 let asset = self.rolled_looks.get(index).copied();
-                let dead = mob.dead_since_ms.map(|since| DeadMob {
+                // one at death's door goes as dead: the other sim has no door for it
+                let since = mob
+                    .dead_since_ms
+                    .or_else(|| self.doors.contains_key(index).then_some(now_ms));
+                let dead = since.map(|since| DeadMob {
                     for_ms: now_ms.saturating_sub(since),
                     buried: mob.buried,
                     skinned_for_ms: None,

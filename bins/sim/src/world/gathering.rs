@@ -4190,61 +4190,71 @@ pub(crate) mod tests {
         (world, crate::mobs::mob_entity(0))
     }
 
-    /// `isabella_lair_phase2`: her trigger opens her interact, a player pulls the azoth out of her
-    /// while she stands, and the mark that her tree waits for comes with the end. retail (5 of 5
-    /// fights): 1 interactor from the start, both states 5.10 s later, the mark 0 to 20 ms after
-    /// that. her row is a loot container's and only on quest, and nobody has the quest
-    #[test]
-    fn a_creature_that_opens_is_gathered_while_it_stands() {
+    /// the other player at Isabella
+    const OTHER: u64 = NUMBER + 1;
+
+    /// a request of a player to pull the azoth out of `mob`
+    fn azoth_pull(mob: u64) -> InteractionRequest {
+        InteractionRequest {
+            target: nw_messages::raw_id_of_entity(mob),
+            ..request(1, 0, ISABELLAS_ORB)
+        }
+    }
+
+    /// player `number` starts to pull the azoth out of `mob`
+    fn starts_to_pull(world: &mut SimWorld, number: u64, mob: u64, now_ms: u64) {
+        let player = world.player_by_number(number).expect("the player");
+        world.gather_open_world(player, number, azoth_pull(mob), &[], now_ms);
+    }
+
+    const ISABELLAS_ORB: &str = "0303_StatueAzothOrbA";
+    const ISABELLA_OPENS: &str = "ActivateInteract";
+    const ISABELLAS_MARK: &str = "slices/mark.dynamicslice";
+    const ISABELLAS_INTERACT: u64 = 29;
+
+    /// mob `mob` is `isabella_lair_phase2`: her trigger opens her interact, and its end brings the
+    /// mark that her tree waits for. her row is a loot container's and only on quest, and nobody has
+    /// the quest. [`OTHER`] stands beside her
+    fn makes_isabella(world: &mut SimWorld, mob: u64) {
         use nw_content::interact_tags::{InteractTags, VariantTag};
         use nw_content::town_props::TownProps;
 
         use super::super::encounter_roots::EncounterObjects;
-        use super::super::slice_signals::Pull;
-        use crate::mobs::RemoteSignal;
-        const ORB: &str = "0303_StatueAzothOrbA";
-        const OPENS: &str = "ActivateInteract";
-        const MARK: &str = "slices/mark.dynamicslice";
         const MARK_ASSET: &str = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
         const INTERACT: u64 = 6;
-        const COMPONENT: u64 = 29;
-        const OTHER: u64 = NUMBER + 1;
-        const TICK_MS: u64 = 33;
-        const STOPPED_MS: u64 = 1_000;
 
-        let (mut world, mob) = world_with_a_body();
         let (at, _) = world.mobs.places(mob).expect("her place");
-        crate::world::tests::join(&mut world, OTHER, at.x);
+        crate::world::tests::join(world, OTHER, at.x);
         let vitals_id = world.mobs.vitals_of(mob).expect("her row");
         let mut content = (*world.content).clone();
         content.gatherables = Gatherables::build([Gatherable {
             loot_container: true,
-            ..gatherable(ORB, true)
+            ..gatherable(ISABELLAS_ORB, true)
         }]);
         let on_quest = VariantTag {
             tag: "IO_0303_StatueAzothOrbA".to_owned(),
             only_on_quest: true,
         };
         let tags = InteractTags::default();
-        content.interact_tags = tags.with_gatherables([(lowercase_crc32(ORB), on_quest)]);
+        content.interact_tags = tags.with_gatherables([(lowercase_crc32(ISABELLAS_ORB), on_quest)]);
         let look = content.mob_looks.look(vitals_id, None).expect("her look");
         let her_asset = hex::encode(look.asset.id);
         world.content = Arc::new(content);
         let turn = |on: bool| serde_json::json!([{ "entity": INTERACT, "on": on }]);
         let table = serde_json::json!({
-            "props": [{ "asset": MARK_ASSET, "slice": MARK, "members": [] }],
+            "props": [{ "asset": MARK_ASSET, "slice": ISABELLAS_MARK, "members": [] }],
             "creatures": [{
                 "asset": her_asset,
                 "slice": "slices/isabella.dynamicslice",
                 "signals": {
                     "named": [{
-                        "name": OPENS, "child": 1, "component": 2, "deeds": { "turns": turn(true) },
+                        "name": ISABELLA_OPENS, "child": 1, "component": 2, "deeds": { "turns": turn(true) },
                     }],
-                    "opens": { "entity": INTERACT, "component": COMPONENT },
+                    "opens": { "entity": INTERACT, "component": ISABELLAS_INTERACT },
                     "gathered": {
                         "turns": turn(false),
                         "spawns": [{
-                            "slice": MARK, "asset": MARK_ASSET, "count": 1,
+                            "slice": ISABELLAS_MARK, "asset": MARK_ASSET, "count": 1,
                             "places": [{ "at": [0.0, 0.0, 0.0], "yaw_rad": 0.0 }],
                         }],
                     },
@@ -4253,45 +4263,96 @@ pub(crate) mod tests {
         });
         let table = TownProps::parse(&table.to_string()).expect("table");
         world.encounter_objects = EncounterObjects::build(&table);
+    }
 
-        let pull = InteractionRequest {
-            target: nw_messages::raw_id_of_entity(mob),
-            ..request(1, 0, ORB)
-        };
-        let starts = |world: &mut SimWorld, number: u64, now_ms: u64| {
-            let player = world.player_by_number(number).expect("the player");
-            world.gather_open_world(player, number, pull, &[], now_ms);
-        };
-        starts(&mut world, NUMBER, NOW);
+    /// the trigger of Isabella `mob` opens her, [`OTHER`] pulls the azoth out of her, and her mark
+    /// comes; when the pull ended. retail (5 of 5 fights): 1 interactor from the start, both states
+    /// 5.10 s later, the mark 0 to 20 ms after that
+    fn azoth_is_pulled(world: &mut SimWorld, mob: u64) -> u64 {
+        use super::super::slice_signals::Pull;
+        use crate::mobs::RemoteSignal;
+        const STOPPED_MS: u64 = 1_000;
+
+        let (at, _) = world.mobs.places(mob).expect("her place");
+        starts_to_pull(world, NUMBER, mob, NOW);
         assert!(world.open_gathers.is_empty(), "she is not open yet");
 
         world.mobs.send_signal(RemoteSignal {
             sender: mob,
             target: mob,
-            name: OPENS.to_owned(),
+            name: ISABELLA_OPENS.to_owned(),
             told: true,
             dying: false,
         });
         world.run_slice_signals(NOW);
         assert!(world.pulls().is_empty());
-        starts(&mut world, NUMBER, NOW);
-        assert_eq!(world.pulls()[&mob], (COMPONENT, Pull::Runs));
-        starts(&mut world, OTHER, NOW);
+        starts_to_pull(world, NUMBER, mob, NOW);
+        assert_eq!(world.pulls()[&mob], (ISABELLAS_INTERACT, Pull::Runs));
+        starts_to_pull(world, OTHER, mob, NOW);
         assert_eq!(world.open_gathers.len(), 1, "one player at a time");
 
         let player = world.player_by_number(NUMBER).expect("the player");
         world.stop_gather(player, NUMBER, 1, NOW + STOPPED_MS);
-        assert_eq!(world.pulls()[&mob], (COMPONENT, Pull::Stopped));
+        assert_eq!(world.pulls()[&mob], (ISABELLAS_INTERACT, Pull::Stopped));
 
-        starts(&mut world, OTHER, NOW + STOPPED_MS);
+        starts_to_pull(world, OTHER, mob, NOW + STOPPED_MS);
         let end_ms = world.open_gathers.first().expect("it runs").end_ms;
         world.gathers_due(end_ms);
-        assert_eq!(world.pulls()[&mob], (COMPONENT, Pull::Done));
+        assert_eq!(world.pulls()[&mob], (ISABELLAS_INTERACT, Pull::Done));
         assert!(world.skinned.is_empty(), "she is no corpse");
         world.run_slice_signals(end_ms);
-        assert!(world.encounter_objects.stands_at(MARK, at));
-        starts(&mut world, NUMBER, end_ms + TICK_MS);
+        assert!(world.encounter_objects.stands_at(ISABELLAS_MARK, at));
+        end_ms
+    }
+
+    #[test]
+    fn a_creature_that_opens_is_gathered_while_it_stands() {
+        const TICK_MS: u64 = 33;
+        let (mut world, mob) = world_with_a_body();
+        makes_isabella(&mut world, mob);
+        let end_ms = azoth_is_pulled(&mut world, mob);
+        starts_to_pull(&mut world, NUMBER, mob, end_ms + TICK_MS);
         assert!(world.open_gathers.is_empty(), "she is emptied");
+    }
+
+    /// `isabella_lair_phase2` opens at death's door only (`DeathsDoorTime` 9999): the pull, then
+    /// her `Death_Interact_End` (`Death`, `DelayTime` 18.25) ends her fight
+    #[test]
+    fn isabella_falls_is_pulled_and_her_fight_ends() {
+        use nw_formats::mannequin::DeathActivity;
+
+        use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        use crate::world::tests::{
+            MANY, MAX_PLAYERS, join, looks_with_body, settings, table, world_with_combat,
+        };
+        const LAST_MOVE_MS: u64 = 18_250;
+
+        let combat = door_combat(reads_its_vitals_state);
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let mob = crate::mobs::mob_entity(0);
+        let vitals_id = world.mobs.vitals_of(mob).expect("her row");
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(vitals_id, BODY_S, SKINNED_BODY_S);
+        world.content = Arc::new(content);
+        let (at, _) = world.mobs.places(mob).expect("her place");
+        join(&mut world, NUMBER, at.x);
+        makes_isabella(&mut world, mob);
+
+        let most = world.mobs.get(mob).expect("her").health.max();
+        world.note_mob_damage(mob, NUMBER, most);
+        world.mobs.get_mut(mob).expect("her").health.take(most);
+        assert!(world.goes_to_door(mob, NOW));
+        assert!(world.mobs.lives(mob), "the fight goes on");
+        let end_ms = azoth_is_pulled(&mut world, mob);
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        assert_eq!(world.last_credited(mob), Some(NUMBER));
+        let ended = world.mob_own_death(mob, death, end_ms + LAST_MOVE_MS);
+        assert!(ended.is_some());
+        assert!(!world.mobs.at_door(mob) && !world.mobs.lives(mob));
     }
 
     fn kill(world: &mut SimWorld, mob: u64, at_ms: u64) {

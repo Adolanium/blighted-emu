@@ -119,12 +119,16 @@ impl CreditHits {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct KillCredits {
     hits: HashMap<u64, Vec<CreditHits>>,
+    /// when each mob at death's door fell (sim ms): its hits credit as they did then
+    fell: HashMap<u64, u64>,
 }
 
 impl KillCredits {
     /// Player `player` hit mob `mob` for `amount` at `now_ms`; a player whose last hit is older
     /// than the credit time starts over (Inferred).
     fn note(&mut self, mob: u64, player: u64, amount: u32, now_ms: u64) {
+        // a hit lands on no mob at the door, so it stands again
+        self.fell.remove(&mob);
         let hits = self.hits.entry(mob).or_default();
         match hits.iter_mut().find(|hits| hits.player == player) {
             Some(hits) => {
@@ -142,15 +146,26 @@ impl KillCredits {
         }
     }
 
-    /// The players whose hits on mob `mob` of `max_health` credit them at `now_ms`, in the
-    /// order they first hit; the hits stay.
+    /// mob `mob` fell to death's door at `now_ms`. a long door must not cost the credit
+    pub(super) fn fall(&mut self, mob: u64, now_ms: u64) {
+        self.fell.insert(mob, now_ms);
+    }
+
+    /// mob `mob` left death's door
+    pub(super) fn leave_door(&mut self, mob: u64) {
+        self.fell.remove(&mob);
+    }
+
+    /// The players whose hits on mob `mob` of `max_health` credit them at `now_ms`, or at its
+    /// fall while it lies at death's door, in the order they first hit; the hits stay.
     fn credited(&self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
         let needed = f64::from(max_health) * f64::from(CREDIT_HEALTH_SHARE);
+        let at_ms = self.fell.get(&mob).copied().unwrap_or(now_ms);
         self.hits
             .get(&mob)
             .into_iter()
             .flatten()
-            .filter(|hits| hits.fresh(now_ms) && damage_amount(hits.damage) >= needed)
+            .filter(|hits| hits.fresh(at_ms) && damage_amount(hits.damage) >= needed)
             .map(|hits| hits.player)
             .collect()
     }
@@ -158,6 +173,7 @@ impl KillCredits {
     /// nobody gets credit for the hits on mob `mob` so far
     pub(super) fn forget(&mut self, mob: u64) {
         self.hits.remove(&mob);
+        self.fell.remove(&mob);
     }
 
     /// the player of `players` that hit mob `mob` last
@@ -174,9 +190,11 @@ impl KillCredits {
     /// the credit time.
     fn take(&mut self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
         let credited = self.credited(mob, max_health, now_ms);
-        self.hits.remove(&mob);
-        self.hits.retain(|_, hits| {
-            hits.retain(|hits| hits.fresh(now_ms));
+        self.forget(mob);
+        let fell = &self.fell;
+        self.hits.retain(|mob, hits| {
+            let at_ms = fell.get(mob).copied().unwrap_or(now_ms);
+            hits.retain(|hits| hits.fresh(at_ms));
             !hits.is_empty()
         });
         credited
@@ -254,7 +272,7 @@ impl SimWorld {
             Some(InstanceKind::Catacombs | InstanceKind::Expedition)
         );
         let credited = if instance {
-            self.kill_credits.hits.remove(&mob);
+            self.kill_credits.forget(mob);
             self.player_by_number(killer)
                 .map(|entity| Credited::Here(entity, killer))
                 .into_iter()
@@ -661,7 +679,7 @@ mod tests {
     use crate::world::gear::tests::{STAFF, SWORD, gear_with_staff};
     use crate::world::status_effects::VitalsTick;
     use crate::world::tests::{
-        MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, settings, table, world_with_combat,
+        MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, join, settings, table, world_with_combat,
         world_with_spawns,
     };
 
@@ -1000,6 +1018,31 @@ mod tests {
         world.reward_kill(mob, PLAYER);
         assert_eq!(state(&mut world, PLAYER).0, SHARED + 2 * ALONE);
         assert_eq!(state(&mut world, HELPER).0, SHARED);
+    }
+
+    /// isabella lies until a player pulls: the hits that felled her must still credit when she ends
+    #[test]
+    fn a_long_door_keeps_the_credit_of_the_fall() {
+        use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        let combat = door_combat(reads_its_vitals_state);
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let mob = mob_entity(0);
+        let beside = world.mobs.get(mob).expect("mob").position.x + 1.0;
+        join(&mut world, PLAYER, beside);
+        world.last_now_ms = NOW;
+        let most = world.mobs.get(mob).expect("mob").health.max();
+        world.note_mob_damage(mob, PLAYER, most);
+        world.mobs.get_mut(mob).expect("mob").health.take(most);
+        assert!(world.goes_to_door(mob, NOW));
+        world.last_now_ms = NOW + CREDIT_TIME_LIMIT_MS + 1;
+        assert_eq!(world.last_credited(mob), Some(PLAYER));
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        assert!(world.mob_own_death(mob, death, world.last_now_ms).is_some());
+        assert_eq!(world.kill_credits, KillCredits::default());
     }
 
     #[test]

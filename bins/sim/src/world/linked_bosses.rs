@@ -276,7 +276,7 @@ impl SimWorld {
         let bosses: Vec<(u64, bool)> = run
             .mobs()
             .filter_map(|mob| Some((mob, run.boss_intro_over(mob)?)))
-            .filter(|(mob, _)| self.mobs.health(*mob).is_some_and(|health| health > 0))
+            .filter(|(mob, _)| self.mobs.lives(*mob))
             .collect();
         let intro_events: Vec<(u64, String)> = bosses
             .iter()

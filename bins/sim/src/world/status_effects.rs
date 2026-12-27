@@ -2609,11 +2609,15 @@ impl SimWorld {
         for mob in self.mobs.take_ended() {
             self.mob_effects.touch(mob);
         }
+        for mob in self.mobs.take_risen() {
+            self.kill_credits.leave_door(mob);
+            self.set_mob_life(mob, Life::Alive);
+        }
         let mobs = &self.mobs;
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
         let mut came: Vec<(u64, Vec<u32>)> = Vec::new();
         self.mob_effects.step_due(rules, server_ms, |mob, effects| {
-            let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
+            let Some(alive) = mobs.get(mob).filter(|_| mobs.lives(mob)) else {
                 return Stepped::Gone;
             };
             let (ticks, applied, stepped) =
@@ -2680,7 +2684,8 @@ impl SimWorld {
             return None;
         }
         if health > 0.0 {
-            if let Some(mob) = self.mobs.get_mut(mob) {
+            // no heal stands a mob up from death's door
+            if let Some(mob) = self.mobs.get_mut(mob).filter(|mob| !mob.health.is_dead()) {
                 mob.health.heal(amount);
             }
             return None;
@@ -2711,6 +2716,15 @@ impl SimWorld {
             crc,
             skips_deaths_door: rule.is_some_and(|rule| rule.skips_deaths_door),
             ignores_shields: rule.is_some_and(|rule| rule.ignores_shields),
+        }
+    }
+
+    /// the life of mob `mob` is `life` now, for its effects ([`StatusEffects::set_life`])
+    pub(super) fn set_mob_life(&mut self, mob: u64, life: Life) {
+        let server_ms = self.server_ms;
+        let rules = &self.content.status_effects;
+        if let Some(effects) = self.mob_effects.get_mut(&mob) {
+            effects.set_life(rules, life, server_ms);
         }
     }
 

@@ -144,7 +144,7 @@ impl SimWorld {
     pub(super) fn alive(&self, entities: &[u64]) -> usize {
         entities
             .iter()
-            .filter(|entity| self.mobs.health(**entity).is_some_and(|health| health > 0))
+            .filter(|entity| self.mobs.lives(**entity))
             .count()
     }
 

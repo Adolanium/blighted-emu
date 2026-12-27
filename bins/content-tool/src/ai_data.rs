@@ -58,9 +58,9 @@ use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
     Condition, DeathActivity, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
-    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip, StackTest,
-    StaminaActivities, StateCase, StatusEffectChange, StatusTest, TagActivity as NwTagActivity,
-    TagChange, ValueCompare, parse_tree, same_condition_name,
+    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip,
+    ReviveActivity, StackTest, StaminaActivities, StateCase, StatusEffectChange, StatusTest,
+    TagActivity as NwTagActivity, TagChange, ValueCompare, parse_tree, same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
@@ -284,8 +284,9 @@ const UNGIVEN_EFFECTS: [&str; 3] = [
     "AI_Jester_Church_Check",
     "AI_Jester_Tree_Check",
 ];
-/// Tests that the runtime answers by their element name: a living mob is not dead.
-const NAMED_TESTS: [&str; 2] = ["IfHasAttackTarget", "IfDead"];
+/// Tests that the runtime answers by their element name: a living mob is not dead, and one at
+/// death's door knows it.
+const NAMED_TESTS: [&str; 3] = ["IfHasAttackTarget", "IfDead", "IfDeathsDoor"];
 
 /// Animation files by extension.
 const CAF_EXTENSION: &str = ".caf";
@@ -827,6 +828,7 @@ struct ListAction {
     tags: Vec<NwTagActivity>,
     triggers: Vec<NwEntityTrigger>,
     death: Option<DeathActivity>,
+    revive: Option<ReviveActivity>,
     orders: Vec<(Condition, String)>,
     motion_multiplier: Option<f32>,
     facing: Option<FacingMode>,
@@ -997,6 +999,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
             tags: Vec::new(),
             triggers: Vec::new(),
             death: None,
+            revive: None,
             orders: Vec::new(),
             motion_multiplier,
             facing,
@@ -1012,6 +1015,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
         if let Some(list_action) = parsed.action(&action.name) {
             action.triggers.clone_from(&list_action.triggers);
             action.death = list_action.death;
+            action.revive = list_action.revive;
             action.orders.clone_from(&list_action.orders);
             action.tags.clone_from(&list_action.tag_activities);
             action.activation.clone_from(&list_action.activation);
@@ -1092,7 +1096,7 @@ fn end_offset_s(condition: &Condition, own: Option<&str>) -> Option<f32> {
 
 /// Whether the runtime answers every test of `condition`, the activation of a move that does
 /// not play yet. One it does not know would read as not holding, and behind a `<Not>` it would
-/// start the move at once: the tests of a hit (`IfDamaged`, `IfDeathsDoor`, `IfStaminaValue`,
+/// start the move at once: the tests of a hit (`IfDamaged`, `IfStaminaValue`,
 /// `IfActionStatus`), whose reactions the sim starts, and an effect that nothing here gives
 /// ([`UNGIVEN_EFFECTS`]).
 fn answers(condition: &Condition) -> bool {
@@ -3455,6 +3459,7 @@ impl<'a> CageBuilder<'a> {
             gives_way: own_move && action.body == BodyUse::Free,
             hit_move,
             death: action.death,
+            revive: action.revive,
             // a branch with a test that the runtime does not know gives no order
             orders: action
                 .orders

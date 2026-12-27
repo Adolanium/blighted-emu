@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nw_ai::data::{Beam, Launcher, SliceTriggerRef};
+use nw_ai::rng::Rng48;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
@@ -1000,6 +1001,8 @@ pub struct Mobs {
     spawn_buckets: Arc<SpawnBuckets>,
     /// Mobs made since the last [`Mobs::take_made`].
     made: Vec<u64>,
+    /// picks the entry of each new mob's spawn move ([`TreeMind::spawn`])
+    spawn_draws: Rng48,
     /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
     spawn_looks: Arc<SpawnLooks>,
     /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
@@ -1100,6 +1103,10 @@ pub struct Mobs {
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
     invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The mobs at death's door, by spawn index, with when the door's time is over.
+    doors: FxHashMap<u32, u64>,
+    /// the mobs that stood up from the door since the last [`Mobs::take_risen`]
+    risen: Vec<u64>,
     /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
     standing_by: BTreeSet<u64>,
     /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
@@ -1292,6 +1299,8 @@ struct Step {
     self_hits: Vec<(String, String)>,
     /// The death that its move gave it.
     death: Option<DeathActivity>,
+    /// It stood up from death's door: by a revive or a reset.
+    stood_up: bool,
     acquired: Option<u64>,
     sleeps: bool,
     /// Its tree ran.
@@ -1412,6 +1421,7 @@ impl TickView<'_> {
             casts: Vec::new(),
             self_hits: Vec::new(),
             death: None,
+            stood_up: false,
             reset: false,
         };
         if let Mind::Tree(mind) = &mob.mind
@@ -1480,6 +1490,21 @@ impl TickView<'_> {
             );
         }
         step.reset = thought.healed;
+        let revive = mind.take_revive().filter(|_| mob.health.is_dead());
+        if let Some(share) = revive {
+            // A share of a health of millions at most.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a share of the max health"
+            )]
+            let health = (f64::from(mob.health.max()) * f64::from(share)).round() as u32;
+            mob.health.heal(health);
+        }
+        step.stood_up = thought.healed || revive.is_some();
+        if step.stood_up {
+            mind.leave_door(self.ai);
+        }
         step.sent = Sent::of(&mut thought);
         step.acquired = thought.acquired;
         step.ticked = thought.ticked;
@@ -1516,6 +1541,7 @@ impl Mobs {
             gm_held: BTreeSet::new(),
             spawn_buckets: Arc::default(),
             made: Vec::new(),
+            spawn_draws: Rng48::new(u64::from(combat.mob_id_block)),
             spawn_looks: Arc::default(),
             rolled_looks: FxHashMap::default(),
             area_groups: Vec::new(),
@@ -1562,6 +1588,8 @@ impl Mobs {
             self_hits: Vec::new(),
             own_deaths: Vec::new(),
             dying: Vec::new(),
+            doors: FxHashMap::default(),
+            risen: Vec::new(),
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
             thing_orders: Vec::new(),
@@ -1729,7 +1757,12 @@ impl Mobs {
     }
 
     /// Lets the new mob `mob` of index `index` live.
-    fn enter(&mut self, index: u32, mob: Mob) {
+    fn enter(&mut self, index: u32, mut mob: Mob) {
+        if let Mind::Tree(mind) = &mut mob.mind {
+            mind.spawn(&self.ai, self.spawn_draws.unit());
+        }
+        // a new mob has no door of the one before it
+        self.doors.remove(&index);
         self.live.insert(index, mob);
         self.made.push(mob_entity(index));
     }
@@ -2106,6 +2139,7 @@ impl Mobs {
         self.gm_buckets.remove(&index);
         self.gm_held.remove(&index);
         self.invulnerable.remove(&index);
+        self.doors.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
         self.dismiss_called(entity);
@@ -2877,11 +2911,18 @@ impl Mobs {
         }
     }
 
-    /// whether mob `index` lives
+    /// whether mob `index` lives, at death's door too
     fn is_alive(&self, index: u32) -> bool {
-        self.live
-            .get(&index)
-            .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+        self.live.get(&index).is_some_and(|mob| {
+            mob.dead_since_ms.is_none()
+                && (!mob.health.is_dead() || self.doors.contains_key(&index))
+        })
+    }
+
+    /// Whether mob `entity` is here and lives. One at death's door does: it acts, holds its
+    /// effects and can stand up again.
+    pub fn lives(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.is_alive(index))
     }
 
     /// summoned mob `entity` died as the kill of a player, not by an order or a move of its own
@@ -2931,6 +2972,7 @@ impl Mobs {
             self.live.remove(&index);
             self.awake.remove(&index);
             self.invulnerable.remove(&index);
+            self.doors.remove(&index);
             self.leaves(mob_entity(index));
         }
     }
@@ -3115,7 +3157,8 @@ impl Mobs {
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
             for (index, mob) in self.live.awake_mut() {
-                if !mob.awake || mob.dead_since_ms.is_some() || mob.health.is_dead() {
+                let gone = mob.health.is_dead() && !self.doors.contains_key(index);
+                if !mob.awake || mob.dead_since_ms.is_some() || gone {
                     continue;
                 }
                 if self
@@ -3196,6 +3239,9 @@ impl Mobs {
             if step.reset {
                 self.end_reset(mob);
             }
+            if step.stood_up && self.doors.remove(&step.index).is_some() {
+                self.risen.push(mob);
+            }
             self.reach_others(mob, step.sent, ground, now_ms);
             for (effect, change) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
@@ -3223,6 +3269,7 @@ impl Mobs {
         }
         self.step_objects(&player_grid, &near, ground, (wake_m, now_ms));
         self.step_dying(ground, now_ms);
+        self.end_doors(now_ms);
         clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
         clock.mob(MobPart::Aggro);
@@ -3281,13 +3328,10 @@ impl Mobs {
             .collect()
     }
 
-    /// The tree of living mob `entity`.
+    /// The tree of living mob `entity`, at death's door too.
     pub fn tree_mut(&mut self, entity: u64) -> Option<&mut TreeMind> {
-        let mob = self.live.get_mut(&spawn_index(entity)?)?;
-        if mob.dead_since_ms.is_some() || mob.health.is_dead() {
-            return None;
-        }
-        match &mut mob.mind {
+        let index = spawn_index(entity).filter(|index| self.is_alive(*index))?;
+        match &mut self.live.get_mut(&index)?.mind {
             Mind::Tree(mind) => Some(mind),
             Mind::Chase(_) | Mind::Still => None,
         }
@@ -3555,6 +3599,60 @@ impl Mobs {
         self.beams(entity).iter().find(|beam| beam.name == name)
     }
 
+    /// Mob `entity` has no health left at `now_ms`: whether it goes to death's door and does not
+    /// die yet. Only one does whose tree reads its vitals state and whose vitals row gives the
+    /// door a time.
+    pub fn knock_down(&mut self, entity: u64, now_ms: u64) -> bool {
+        let Some(index) = spawn_index(entity) else {
+            return false;
+        };
+        if self.doors.contains_key(&index) {
+            return false;
+        }
+        let door_ms = self
+            .vitals_of(entity)
+            .and_then(|vitals| self.data.mob_type(vitals))
+            .map_or(0, |kind| kind.door_ms);
+        let ai = Arc::clone(&self.ai);
+        let Some(mob) = self.live.get_mut(&index) else {
+            return false;
+        };
+        let at = mob.position;
+        let Mind::Tree(mind) = &mut mob.mind else {
+            return false;
+        };
+        if door_ms == 0 || !ai.asks_for_door(mind.archetype()) {
+            return false;
+        }
+        self.doors.insert(index, now_ms.saturating_add(door_ms));
+        mind.enter_door(&ai, at, now_ms);
+        true
+    }
+
+    /// Whether mob `entity` is at death's door.
+    pub fn at_door(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.doors.contains_key(&index))
+    }
+
+    /// The doors whose time is over end in the death of their mob, asleep or not.
+    fn end_doors(&mut self, now_ms: u64) {
+        // a mob that left takes its door with it
+        let live = &self.live;
+        self.doors.retain(|index, _| live.get(index).is_some());
+        let over = self.doors.iter().filter(|(_, until)| now_ms >= **until);
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        self.own_deaths
+            .extend(over.map(|(index, _)| (mob_entity(*index), death)));
+    }
+
+    /// the mobs that stood up from death's door since the last call
+    pub fn take_risen(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.risen)
+    }
+
     /// The mobs that a move of theirs killed since the last call, but no held one that found no way
     /// home.
     pub fn take_own_deaths(&mut self) -> Vec<(u64, DeathActivity)> {
@@ -3749,7 +3847,13 @@ impl Mobs {
         if now_ms.saturating_sub(mob.near_ms) < self.sleep_after_ms {
             return;
         }
-        if mob.returning(&self.ai) {
+        // our choice, what retail does is Unknown: a mob left at a long door stands new, as one
+        // that walks home. nothing else ends a door of hours when the players are gone
+        let long_door = self
+            .doors
+            .get(&index)
+            .is_some_and(|until| until.saturating_sub(now_ms) > STRANDED_MS);
+        if long_door || mob.returning(&self.ai) {
             self.make_anew_at_home(index);
             return;
         }
@@ -4100,6 +4204,7 @@ impl Mobs {
         };
         let ai = Arc::clone(&self.ai);
         let mut orders = Vec::new();
+        self.doors.remove(&index);
         if let Some(mob) = self.live.get_mut(&index) {
             self.ended.push(entity);
             self.deaths.push((entity, now_ms));
@@ -4496,7 +4601,7 @@ fn state_index(state: MobState) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
@@ -5996,6 +6101,236 @@ mod tests {
         mobs
     }
 
+    /// `DeathsDoorTime` of the retail skeletons, and the health share of their `Revive`.
+    const SKELETON_DOOR_MS: u64 = 6_000;
+    const REVIVE_SHARE: f32 = 0.45;
+
+    /// The combat rows and the spawn of the test mob with a door time, with `change` made to its AI
+    /// data.
+    pub(crate) fn door_combat(
+        change: impl FnOnce(&mut nw_ai::data::AiData),
+    ) -> crate::combat::CombatSettings {
+        door_combat_of(SKELETON_DOOR_MS, change)
+    }
+
+    /// [`door_combat`] with a door of `door_ms`
+    fn door_combat_of(
+        door_ms: u64,
+        change: impl FnOnce(&mut nw_ai::data::AiData),
+    ) -> crate::combat::CombatSettings {
+        use crate::combat::test_support::test_source;
+        use crate::mob_ai::MobAi;
+        use nw_content::combat::{CombatData, CombatRows, MobType};
+        let mut data = crate::mob_ai::test_support::test_ai_data();
+        change(&mut data);
+        let mut source = test_source();
+        source.base_types.retain(|(id, _)| id != TEST_MOB);
+        let kind = MobType {
+            door_ms,
+            ..MobType::PLAIN
+        };
+        source.base_types.push((TEST_MOB.to_owned(), kind));
+        let mut combat = test_combat();
+        combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
+        let looks = [(
+            lowercase_crc32(TEST_MOB),
+            crate::mob_ai::test_support::TEST_ASSET,
+        )];
+        combat.ai = Arc::new(MobAi::new(
+            data,
+            crate::mob_ai::AiRates::default(),
+            looks.into_iter().collect(),
+        ));
+        combat.spawns = vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)].into();
+        combat
+    }
+
+    /// The mob of [`door_combat`].
+    fn door_mobs(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Mobs {
+        let combat = door_combat(change);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+        mobs.set_cells(every);
+        mobs
+    }
+
+    /// A node over the root of the test tree that reads `Vitals_State`, in a test that never holds.
+    pub(crate) fn reads_its_vitals_state(data: &mut nw_ai::data::AiData) {
+        use nw_ai::node::{Gates, Node, NodeKind};
+        use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
+        const DEAD: i64 = 3;
+        let name = u32::try_from(data.names.len()).expect("few names");
+        data.names.push("Vitals_State".to_owned());
+        let key = data.keys.len().try_into().expect("few keys");
+        data.keys.push(name);
+        let empty = ConditionGroup {
+            any: false,
+            conditions: Vec::new(),
+        };
+        let gates = Gates {
+            entry: empty.clone(),
+            continuation: empty,
+            interrupt: ConditionGroup {
+                any: false,
+                conditions: vec![Condition {
+                    left: Param::of_key(key),
+                    op: CompareOp::Equal,
+                    right: Param::literal(Value::Int(DEAD)),
+                    auto_plan: false,
+                    allow_dynamic_scaling: false,
+                }],
+            },
+        };
+        let root = data.trees[0].root;
+        data.nodes.push(Node {
+            name,
+            utility: f32::EPSILON,
+            interruptable: true,
+            kind: NodeKind::BlackboardCondition {
+                child: root,
+                gates: Box::new(gates),
+            },
+        });
+        data.trees[0].root = Some(u32::try_from(data.nodes.len() - 1).expect("few nodes"));
+    }
+
+    /// The action of the attack of the test tree.
+    fn attack_action(data: &nw_ai::data::AiData) -> usize {
+        let task = data
+            .name_id(crate::mob_ai::test_support::TEST_ATTACK_TASK)
+            .expect("the attack");
+        data.grids[0].action(task).expect("its action") as usize
+    }
+
+    /// The first mob with no health left.
+    fn fell(mobs: &mut Mobs) -> u64 {
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        entity
+    }
+
+    #[test]
+    fn a_mob_whose_tree_does_not_read_its_vitals_state_has_no_door() {
+        let mut mobs = door_mobs(|_| {});
+        let entity = fell(&mut mobs);
+        assert!(!mobs.knock_down(entity, 0));
+        assert!(!mobs.at_door(entity));
+    }
+
+    #[test]
+    fn a_mob_at_the_door_takes_no_hit_and_dies_when_its_door_time_is_over() {
+        let mut mobs = door_mobs(reads_its_vitals_state);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        assert!(mobs.at_door(entity));
+        assert!(!mobs.knock_down(entity, 0), "it is there once");
+        assert!(!mobs.hurt(entity, PLAYER, SPAWN_PLACE, 1, 0), "refused");
+        tick(&mut mobs, &[], TICK_MS);
+        assert!(mobs.near_mobs().is_empty(), "the others do not see it");
+        // nobody is near: it sleeps through its door
+        run(&mut mobs, &[], 2 * TICK_MS, SKELETON_DOOR_MS - TICK_MS);
+        assert!(mobs.take_own_deaths().is_empty());
+        tick(&mut mobs, &[], SKELETON_DOOR_MS);
+        let dying = mobs.take_own_deaths();
+        assert_eq!(dying.first().map(|(mob, _)| *mob), Some(entity));
+        mobs.died(entity, SKELETON_DOOR_MS);
+        assert!(!mobs.at_door(entity));
+    }
+
+    /// its door is not the door of the mob made in its place
+    #[test]
+    fn a_mob_made_anew_has_no_door_of_the_one_before() {
+        let mut mobs = door_mobs(reads_its_vitals_state);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        mobs.make_anew_at_home(0);
+        assert!(!mobs.at_door(entity));
+        tick(&mut mobs, &[], SKELETON_DOOR_MS);
+        assert!(mobs.take_own_deaths().is_empty());
+    }
+
+    #[test]
+    fn a_mob_left_at_a_long_door_stands_new() {
+        /// the door of Isabella
+        const LONG_DOOR_MS: u64 = 9_999_000;
+        let combat = door_combat_of(LONG_DOOR_MS, reads_its_vitals_state);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+        mobs.set_cells(every);
+        tick(&mut mobs, &[player_at(SPAWN_X + 1.0)], 0);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        // the players are gone
+        run(
+            &mut mobs,
+            &[],
+            TICK_MS,
+            combat.sleep_after_ms + NEXT_PLAN_MS,
+        );
+        assert!(!mobs.at_door(entity));
+        let health = &mobs.get(entity).expect("mob").health;
+        assert_eq!(health.current(), health.max());
+    }
+
+    /// Retail (8 of 8 skeletons): the revive of its move stands the mob up with 45 % of its
+    /// health, and it fights on.
+    #[test]
+    fn a_revive_stands_a_mob_up_from_the_door() {
+        let mut mobs = door_mobs(|data| {
+            reads_its_vitals_state(data);
+            let action = attack_action(data);
+            data.cage_actions[action].revive = Some(nw_formats::mannequin::ReviveActivity {
+                after_s: Some(0.0),
+                health_share: REVIVE_SHARE,
+            });
+        });
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        let player = player_at(SPAWN_X + 1.0);
+        run(&mut mobs, &[player], TICK_MS, SKELETON_DOOR_MS - TICK_MS);
+        let mob = mobs.get(entity).expect("mob");
+        assert!(!mobs.at_door(entity));
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share of the max health"
+        )]
+        let wanted = (f64::from(mob.health.max()) * f64::from(REVIVE_SHARE)).round() as u32;
+        assert_eq!(mob.health.current(), wanted);
+        // it dies later as any mob: the door again, then one death at its end
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, SKELETON_DOOR_MS));
+    }
+
+    /// The bloated corpses and the sprouts blow up at their door: the death of their move ends
+    /// it, before the door time.
+    #[test]
+    fn a_death_move_ends_the_door_one_time() {
+        let mut mobs = door_mobs(|data| {
+            reads_its_vitals_state(data);
+            let action = attack_action(data);
+            data.cage_actions[action].death = Some(DeathActivity {
+                after_s: Some(0.0),
+                clears_credit: false,
+            });
+        });
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        let player = player_at(SPAWN_X + 1.0);
+        let mut dying = Vec::new();
+        for now in (TICK_MS..SKELETON_DOOR_MS).step_by(TICK_MS as usize) {
+            tick(&mut mobs, &[player], now);
+            dying = mobs.take_own_deaths();
+            if !dying.is_empty() {
+                mobs.died(entity, now);
+                break;
+            }
+        }
+        assert_eq!(dying.first().map(|(mob, _)| *mob), Some(entity));
+        assert!(!mobs.at_door(entity));
+        run(&mut mobs, &[player], SKELETON_DOOR_MS, 2 * SKELETON_DOOR_MS);
+        assert!(mobs.take_own_deaths().is_empty(), "one death");
+    }
+
     /// The player `distance_m` from the spawn at `bearing_deg` from the spawn's facing (+y),
     /// to the east.
     fn player_seen_at(bearing_deg: f32, distance_m: f32) -> Seen {
@@ -7148,6 +7483,7 @@ mod tests {
 mod retail_tests {
     mod called_beetle;
     mod comeback_replay;
+    mod deaths_door;
     mod mage_panthers;
 
     use std::time::{Duration, Instant};
@@ -7313,16 +7649,24 @@ mod retail_tests {
         kinds: &[(&str, [u8; ASSET_ID_LEN])],
         design_ai: Arc<[Option<SpawnAi>]>,
     ) -> Mobs {
+        typed_retail_mobs(spawns, kinds, design_ai, &MobType::PLAIN)
+    }
+
+    /// [`designed_retail_mobs`] whose vitals ids all have the rows `kind`
+    fn typed_retail_mobs(
+        spawns: Vec<VitalsSpawn>,
+        kinds: &[(&str, [u8; ASSET_ID_LEN])],
+        design_ai: Arc<[Option<SpawnAi>]>,
+        kind: &MobType,
+    ) -> Mobs {
         let looks: LookAssets = kinds
             .iter()
             .map(|(id, asset)| (lowercase_crc32(id), *asset))
             .collect();
         let mut source = test_source();
-        source.base_types.extend(
-            kinds
-                .iter()
-                .map(|(id, _)| ((*id).to_owned(), MobType::PLAIN)),
-        );
+        source
+            .base_types
+            .extend(kinds.iter().map(|(id, _)| ((*id).to_owned(), kind.clone())));
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
         let slice_vitals = SliceVitals::of(

@@ -13,7 +13,9 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
-use nw_formats::mannequin::{DeathActivity, StackTest, ValueCompare, holds_stacks};
+use nw_formats::mannequin::{
+    DeathActivity, ReviveActivity, StackTest, ValueCompare, holds_stacks,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -506,19 +508,27 @@ pub fn markers_of(
     action
         .variant(has_tag)
         .into_iter()
-        .flat_map(|variant| &variant.windows)
-        .filter(move |window| window.kind == named.0)
-        .flat_map(move |window| {
-            window
-                .params
-                .iter()
-                .filter(move |(param, _)| *param == named.1)
-                .map(|(_, marker)| MarkerWindow {
-                    marker: *marker,
-                    start_s: window.start_s,
-                    end_s: window.end_s,
-                })
-        })
+        .flat_map(move |variant| variant.markers(named))
+}
+
+impl FragmentVariant {
+    /// The markers that this entry sets ([`markers_of`]).
+    pub fn markers(&self, named: (NameId, NameId)) -> impl Iterator<Item = MarkerWindow> {
+        self.windows
+            .iter()
+            .filter(move |window| window.kind == named.0)
+            .flat_map(move |window| {
+                window
+                    .params
+                    .iter()
+                    .filter(move |(param, _)| *param == named.1)
+                    .map(|(_, marker)| MarkerWindow {
+                        marker: *marker,
+                        start_s: window.start_s,
+                        end_s: window.end_s,
+                    })
+            })
+    }
 }
 
 /// What a mob's CAGE conditions read: its Mannequin tags, the markers its playing fragment sets
@@ -1101,6 +1111,8 @@ pub struct CageAction {
     /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
     /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
     pub death: Option<DeathActivity>,
+    /// Its `ReviveFromDeathsDoor` activity: it stands the mob up from death's door.
+    pub revive: Option<ReviveActivity>,
     /// The orders of its `AIAssignOrder` activities to those the mob called, as CRC32, each while
     /// its branch holds. Observed: `Despawn` as a caller resets, leashes or dies; its called mobs
     /// then play `Minion_Despawn`.
@@ -1201,6 +1213,17 @@ impl CageAction {
         best_variant(&self.variants, has_tag)
     }
 
+    /// The options of that entry: the entries with its tags. Mannequin plays one of them.
+    pub fn options(&self, has_tag: &impl Fn(NameId) -> bool) -> Vec<&FragmentVariant> {
+        let Some(best) = self.variant(has_tag) else {
+            return Vec::new();
+        };
+        self.variants
+            .iter()
+            .filter(|variant| variant.frag_tags.is_empty() && variant.tags == best.tags)
+            .collect()
+    }
+
     /// Whether it raises a block for the mob `mob` tells of while it plays: an `ActivateBlock`
     /// that raises on its start and whose branch holds.
     pub fn raises_block(&self, mob: &MobCage<'_>) -> bool {
@@ -1212,7 +1235,10 @@ impl CageAction {
     /// Whether it acts on the mob itself or on those it called while it plays: its status effects,
     /// its death or its orders.
     pub fn acts_on_own(&self) -> bool {
-        !self.effects.is_empty() || self.death.is_some() || !self.orders.is_empty()
+        !self.effects.is_empty()
+            || self.death.is_some()
+            || self.revive.is_some()
+            || !self.orders.is_empty()
     }
 
     /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
@@ -1987,6 +2013,7 @@ mod tests {
             gives_way: false,
             hit_move: false,
             death: None,
+            revive: None,
             orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
