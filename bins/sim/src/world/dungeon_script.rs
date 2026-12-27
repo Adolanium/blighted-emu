@@ -114,6 +114,7 @@ use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::mob_ai::{ObjectivePlace, script_mob_ai};
+use crate::mobs::BroughtCreature;
 use crate::objectives::Event;
 use crate::random_encounters::throw_succeeds;
 
@@ -234,6 +235,10 @@ pub(super) trait ScriptHost {
     /// The health of mob `entity` (a standing start object has [`OBJECT_HEALTH`]); `None` when
     /// it is gone.
     fn health(&self, entity: u64) -> Option<u32>;
+    /// The living creatures that the trees of mobs brought out; a host without trees has none.
+    fn brought_creatures(&self) -> Vec<BroughtCreature> {
+        Vec::new()
+    }
     /// The boss phase of mob `entity` that a `BossPhase` objective waits for: how many of its
     /// `Boss_Phase` phases ended ([`super::boss_phases`]), else its card's phase, else its tree's
     /// `Boss_Phase` fact.
@@ -561,6 +566,9 @@ struct EncounterRun {
     top: usize,
     stages: Vec<StageRun>,
     mobs: Vec<EncounterMob>,
+    /// The creatures that the trees of its mobs brought out, each with when it died. An objective
+    /// that waits for their slice or vitals row counts them; no stage owns them.
+    brought: Vec<(BroughtCreature, Option<u64>)>,
     /// The standing cards of its mob slices that run an encounter of their own.
     nested: Vec<NestedEncounter>,
     /// The comebacks of its area spawners' dead mobs not made yet.
@@ -2366,6 +2374,7 @@ fn aim_at_defended(run: &mut EncounterRun, host: &mut impl ScriptHost) -> bool {
 /// world buries a body by its creature's own time ([`SimWorld::bury_corpses`]), and one without
 /// a time stays until its stage's `KillSpawns` or the encounter's reset takes it.
 fn note_deaths(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
+    note_brought(run, host, now_ms);
     for mob in run.mobs.iter_mut().filter(|mob| !mob.gone) {
         let health = host.health(mob.entity);
         if health.is_some_and(|health| health > 0) {
@@ -2385,6 +2394,52 @@ fn note_deaths(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
             mob.died_ms = Some(now_ms);
         }
     }
+}
+
+/// Notes the deaths of the creatures that the mobs of `run` brought out, and takes in the new
+/// ones.
+fn note_brought(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
+    for (creature, died_ms) in &mut run.brought {
+        if died_ms.is_none()
+            && host
+                .health(creature.entity)
+                .is_none_or(|health| health == 0)
+        {
+            *died_ms = Some(now_ms);
+        }
+    }
+    for creature in host.brought_creatures() {
+        let ours = run.mobs.iter().any(|mob| mob.entity == creature.owner);
+        let known = run
+            .brought
+            .iter()
+            .any(|(known, died_ms)| known.entity == creature.entity && died_ms.is_none());
+        if ours && !known {
+            run.brought.push((creature, None));
+        }
+    }
+}
+
+/// Whether the brought creature `creature` is one of target `target`: its creature slice is one of
+/// the target's. Its vitals row counts when no target of the encounter names its slice.
+fn is_brought_of(encounter: &Encounter, creature: &BroughtCreature, target: usize) -> bool {
+    let named = encounter
+        .targets
+        .iter()
+        .flat_map(|target| &target.slices)
+        .any(|slice| slice.guid == creature.asset);
+    encounter.targets.get(target).is_some_and(|wanted| {
+        wanted.slices.iter().any(|slice| {
+            if named {
+                slice.guid == creature.asset
+            } else {
+                slice
+                    .mob
+                    .as_ref()
+                    .is_some_and(|mob| lowercase_crc32(&mob.vitals_id) == creature.vitals_id)
+            }
+        })
+    })
 }
 
 /// Takes away the nested encounter cards of `run` with no living mob left.
@@ -3698,11 +3753,20 @@ fn objective_count(
                         && trigger.fired_ms.is_some_and(|fired| fired >= started_ms)
                 })
                 .count();
+            let brought = run
+                .brought
+                .iter()
+                .filter(|(creature, died_ms)| {
+                    died_ms.is_some_and(|died| died >= started_ms)
+                        && target.is_some_and(|target| is_brought_of(encounter, creature, target))
+                })
+                .count();
             tracked(encounter, run, stage, *target)
                 .into_iter()
                 .filter(|mob| mob.died_ms.is_some_and(|died| died >= started_ms))
                 .count()
                 + triggers
+                + brought
         }
         ObjectiveSpec::SliceSpawned { target, .. } => run
             .mobs
@@ -4094,6 +4158,10 @@ impl ScriptHost for SimHost<'_> {
                 .then_some(OBJECT_HEALTH);
         }
         self.world.mobs.health(entity)
+    }
+
+    fn brought_creatures(&self) -> Vec<BroughtCreature> {
+        self.world.mobs.brought_creatures()
     }
 
     fn boss_phase(&self, entity: u64) -> Option<u32> {
@@ -4644,6 +4712,8 @@ mod tests {
         open_areas: Vec<(u64, String)>,
         /// Each mob `engage` gave a target, with that player.
         engaged: Vec<(u64, u64)>,
+        /// The creatures the trees of the mobs brought out.
+        brought: Vec<BroughtCreature>,
     }
 
     impl ScriptHost for Host {
@@ -4657,6 +4727,10 @@ mod tests {
             self.health.insert(self.next, 100);
             self.spawned.push((mob.vitals_id.clone(), at));
             Some(self.next)
+        }
+        fn brought_creatures(&self) -> Vec<BroughtCreature> {
+            let lives = |creature: &&BroughtCreature| self.health[&creature.entity] > 0;
+            self.brought.iter().filter(lives).copied().collect()
         }
         fn spawn_object(
             &mut self,
@@ -4863,6 +4937,78 @@ mod tests {
             targets: vec![target(BOSS_VITALS), target(ADD_VITALS)],
             ..Encounter::default()
         }
+    }
+
+    /// `Enc_Quest_Empress_Zhou`: the empress brings 2 pedestals of each of two slices with one
+    /// vitals row, and its stage `Phase_2` waits for 2 destroyed of each slice.
+    #[test]
+    fn destroyed_creatures_that_a_boss_brought_end_the_stage_that_waits_for_them() {
+        const PEDESTAL_VITALS: &str = "Dynasty_Empress_Solo_Pedestal";
+        const GUIDS: [u8; 2] = [0x57, 0xfd];
+        const PHASE_2: usize = 1;
+        const REQUIRED: u32 = 2;
+        const BOSS_ENTITY: u64 = 90;
+        const STARTED_MS: u64 = T0;
+
+        let mut encounter = boss_encounter();
+        for (number, guid) in GUIDS.into_iter().enumerate() {
+            let mut pedestals = target(PEDESTAL_VITALS);
+            pedestals.slices[0].path = format!("slices/pedestal_{number}.dynamicslice");
+            pedestals.slices[0].guid = [guid; GUID_LEN];
+            encounter.targets.push(pedestals);
+        }
+        let objectives = [2, 3].map(|target| ObjectiveSpec::SliceDestroyed {
+            target: Some(target),
+            required: REQUIRED,
+        });
+        let mut run = EncounterRun::default();
+        run.mobs.push(EncounterMob {
+            entity: BOSS_ENTITY,
+            target: BOSS,
+            slice: 0,
+            stage: 0,
+            died_ms: None,
+            gone: false,
+            refill_at: None,
+            ends_ms: None,
+            of_object: false,
+            member: None,
+        });
+        let mut host = Host::default();
+        for (entity, guid) in (1_u64..).zip([GUIDS[0], GUIDS[0], GUIDS[1], GUIDS[1]]) {
+            host.health.insert(entity, 100);
+            host.brought.push(BroughtCreature {
+                owner: BOSS_ENTITY,
+                entity,
+                asset: [guid; GUID_LEN],
+                vitals_id: lowercase_crc32(PEDESTAL_VITALS),
+            });
+        }
+        host.health.insert(BOSS_ENTITY, 100);
+        note_deaths(&mut run, &host, STARTED_MS);
+        let counts = |run: &EncounterRun| {
+            objectives
+                .each_ref()
+                .map(|kind| objective_count(&encounter, run, PHASE_2, kind, STARTED_MS))
+        };
+        assert_eq!(counts(&run), [Some(0); 2]);
+
+        for entity in [1, 2] {
+            host.health.insert(entity, 0);
+        }
+        note_deaths(&mut run, &host, STARTED_MS);
+        note_deaths(&mut run, &host, STARTED_MS);
+        assert_eq!(
+            counts(&run),
+            [Some(REQUIRED), Some(0)],
+            "one slice's pedestals are not the other's"
+        );
+
+        for entity in [3, 4] {
+            host.health.insert(entity, 0);
+        }
+        note_deaths(&mut run, &host, STARTED_MS);
+        assert_eq!(counts(&run), [Some(REQUIRED); 2]);
     }
 
     /// The level script of the encounter hears its wave and its mob once, and a start over once.
