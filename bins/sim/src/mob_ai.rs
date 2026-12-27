@@ -271,10 +271,6 @@ const ENABLE_STAGGER_EFFECT: &str = "AI_Enable_Stagger";
 /// during specific fragments"; `DisableStaggerReaction`: grit stays on, the stagger waits for
 /// the next hit after the marker).
 const DISABLE_STAGGER_MARKERS: [&str; 2] = ["DisableStagger", "DisableStaggerReaction"];
-/// The effect the stagger holds while it plays (`ModifyStatusEffects` of `Reaction_Staggered`:
-/// applied on enter, removed on exit; `StaminaRate` -100 holds the regen, and its
-/// `OnEndStatusEffect` `AI_Staggered_StaggerDamageResist` follows).
-const STAGGER_TRACKER_EFFECT: &str = "AI_Staggered_Tracker";
 /// the fact that starts `Meatbag_Consume_Intro` when it is not 0. no node of a tree and no action
 /// sets it (`baseai_reset_communication` clears it), so the engine does: here while the mob holds
 /// [`CALLED_EFFECT`]. Observed (retail, 37 calls): the move starts in the frame of the call
@@ -442,7 +438,6 @@ struct Names {
     stagger: Option<NameId>,
     enable_stagger: Option<NameId>,
     disable_stagger: [Option<NameId>; 2],
-    stagger_tracker: Option<NameId>,
     /// The fact that a mob answers the call of another ([`COMMUNICATOR_FACT`]).
     communicator: Option<KeyId>,
     damage_clip: Option<NameId>,
@@ -575,7 +570,6 @@ impl MobAi {
             stagger: name(STAGGER_ACTION),
             enable_stagger: name(ENABLE_STAGGER_EFFECT),
             disable_stagger: DISABLE_STAGGER_MARKERS.map(name),
-            stagger_tracker: name(STAGGER_TRACKER_EFFECT),
             communicator: key(COMMUNICATOR_FACT),
             damage_clip: name(DAMAGE_CLIP),
             beam_bone_clip: name(BEAM_BONE_CLIP),
@@ -2186,13 +2180,17 @@ enum TargetReason {
 struct EngineRun {
     action: u32,
     tags_on: Vec<bool>,
+    /// When its fragment ends it ([`CageAction::end_offset_s`]).
+    ends_ms: Option<u64>,
 }
 
 /// Whose move gives the mob status effects ([`CageAction::effects`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MoveOf {
-    /// The move of its own that plays ([`CageAction::own_move`]).
-    Mob,
+    /// The move of its own ([`CageAction::own_move`]) or the reaction that plays.
+    Body,
+    /// This action, which the engine runs beside the others.
+    Engine(u32),
     /// The task of a node of its tree; `waited`: the tree waits for its end.
     Tree { slot: Slot, waited: bool },
 }
@@ -4864,7 +4862,7 @@ impl TreeMind {
     /// not stunned and no stagger plays. The fragment its `ChangeActionFragment` picks by the
     /// side plays (`r_Stagger_F` from ahead, `r_Stagger_B` from behind, else `r_Stagger`) and
     /// shows (Observed: retail Blind Seraph cards played `r_Stagger_F`), with its `Stunned`
-    /// tag; the tree's plan stops, it holds `AI_Staggered_Tracker`, and its end
+    /// tag; the tree's plan stops, and its end
     /// ([`STAGGER_EXIT_OFFSET_MS`] before the fragment's) fills the stamina. Whether it started.
     fn stagger(
         &mut self,
@@ -5024,8 +5022,9 @@ impl TreeMind {
 
     /// Runs the actions the engine starts by their condition, for the mob at `at` at `now_ms`
     /// with the effects `held`: an action starts while its activation holds and ends when its
-    /// deactivation holds (or, without one, when its activation stops holding); each of its tag
-    /// activities is on while its branch holds. Then its regen runs unless a running action
+    /// deactivation holds (or, without one, when its activation stops holding) or its fragment is
+    /// done; each of its tag activities is on while its branch holds. The status effects, the
+    /// orders and the deaths of all moves that play follow. Then its regen runs unless a running action
     /// holds it, and its block state follows ([`Self::blocking`]).
     fn run_engine_actions(
         &mut self,
@@ -5060,10 +5059,11 @@ impl TreeMind {
                     None if active => steps.push(EngineStep::Start(*action, on)),
                     None => {}
                     Some(run) => {
-                        let stop = cage
-                            .deactivation
-                            .as_ref()
-                            .map_or(!active, |condition| condition.holds_with(mob));
+                        let stop = run.ends_ms.is_some_and(|ends_ms| now_ms >= ends_ms)
+                            || cage
+                                .deactivation
+                                .as_ref()
+                                .map_or(!active, |condition| condition.holds_with(mob));
                         if stop {
                             let reset = cage
                                 .stamina_reset
@@ -5114,11 +5114,19 @@ impl TreeMind {
             for step in steps {
                 match step {
                     EngineStep::Start(action, tags_on) => {
-                        self.give_orders(ai, action, now_ms, held);
-                        self.state.engine_runs.push(EngineRun { action, tags_on });
+                        let ends_ms = ai
+                            .cage_action(action)
+                            .and_then(|cage| self.fragment_ends_ms(cage, now_ms));
+                        self.state.engine_runs.push(EngineRun {
+                            action,
+                            tags_on,
+                            ends_ms,
+                        });
+                        self.start_effects(ai, (MoveOf::Engine(action), action), now_ms);
                     }
                     EngineStep::Stop(action, _, reset) => {
                         self.state.engine_runs.retain(|run| run.action != action);
+                        self.end_effects(ai, |of| of == MoveOf::Engine(action));
                         if let Some(guard) = self.state.guard.as_mut().filter(|_| reset) {
                             guard.stamina = guard.rules.stamina_max;
                         }
@@ -5138,11 +5146,26 @@ impl TreeMind {
             }
             self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
         }
+        self.follow_effects(ai, now_ms, held);
         self.guard_step(ai, now_ms, held);
     }
 
+    /// When the fragment of `cage`, started at `now_ms`, ends the action by itself; `None`: it
+    /// does not, or its length is Unknown.
+    fn fragment_ends_ms(&self, cage: &CageAction, now_ms: u64) -> Option<u64> {
+        let length_ms = self.entry_length_ms(&cage.variants)?;
+        // An offset of a few seconds.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "an offset of a few seconds"
+        )]
+        let offset_ms = (cage.end_offset_s? * MS_PER_SECOND_F32).round() as u64;
+        Some(now_ms + length_ms.saturating_sub(offset_ms))
+    }
+
     /// The moves of its own ([`CageAction::own_move`]) of the mob at `at` at `now_ms`, with the
-    /// effects `held`: while one plays, its status effect branches follow its markers; else the
+    /// effects `held`: while none plays, the
     /// first of its grid whose tests hold starts. A move starts once for each time its tests come
     /// to hold (Observed: retail mobs played each at most once in a fight for each share it names;
     /// ours: `Kneeling_Start` of the Palatine guards also waits for a `Phase2` that the encounter
@@ -5155,7 +5178,6 @@ impl TreeMind {
         held: Option<&HeldEffects>,
         thought: &mut Thought,
     ) {
-        self.follow_effects(ai, now_ms, held);
         if self.state.own_move.is_some() {
             return;
         }
@@ -5192,14 +5214,13 @@ impl TreeMind {
             self.state.own_moves_done.push(action);
             if ai.cage_action(action).is_some_and(|cage| cage.gives_way) {
                 self.pass_own_move(ai, at, now_ms, action);
-                self.start_effects(ai, (MoveOf::Mob, action), now_ms, held);
-                self.end_effects(ai, |of| of == MoveOf::Mob);
+                self.start_effects(ai, (MoveOf::Engine(action), action), now_ms);
+                self.follow_effects(ai, now_ms, held);
+                self.end_effects(ai, |of| of == MoveOf::Engine(action));
                 return;
             }
             self.start_own_move(ai, at, now_ms, action, thought);
-            if self.state.own_move.is_some() {
-                self.start_effects(ai, (MoveOf::Mob, action), now_ms, held);
-            }
+            self.follow_effects(ai, now_ms, held);
         }
     }
 
@@ -5245,22 +5266,12 @@ impl TreeMind {
         let Some(cage) = ai.cage_action(action) else {
             return;
         };
-        let (Some(length_ms), Some(offset_s)) =
-            (self.entry_length_ms(&cage.variants), cage.end_offset_s)
-        else {
+        let Some(ends_ms) = self.fragment_ends_ms(cage, now_ms) else {
             return;
         };
         if let Some(reaction) = self.state.reaction_action {
             self.reaction(ai, at, now_ms, reaction, None);
         }
-        // An offset of a few seconds.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "an offset of a few seconds"
-        )]
-        let offset_ms = (offset_s * MS_PER_SECOND_F32).round() as u64;
-        let ends_ms = now_ms + length_ms.saturating_sub(offset_ms);
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.start_triggers(ai, cage, thought);
         self.state.reaction_until_ms = Some(ends_ms);
@@ -5287,15 +5298,11 @@ impl TreeMind {
         );
     }
 
-    /// The move `action` of `of` starts: its status effect branches that hold apply their changes
-    /// on enter, and its death comes when it is due.
-    fn start_effects(
-        &mut self,
-        ai: &MobAi,
-        (of, action): (MoveOf, u32),
-        now_ms: u64,
-        held: Option<&HeldEffects>,
-    ) {
+    /// The move `action` of `of` starts: [`Self::follow_effects`] gives its status effects, its
+    /// orders and its death. Observed (retail): the effects of a move that the engine starts come
+    /// on too (`AG_Heavy_Revive_State`, which only such a move gives, on 285 mobs of 117
+    /// recordings).
+    fn start_effects(&mut self, ai: &MobAi, (of, action): (MoveOf, u32), now_ms: u64) {
         let Some(cage) = ai.cage_action(action).filter(|cage| cage.acts_on_own()) else {
             return;
         };
@@ -5305,7 +5312,6 @@ impl TreeMind {
             started_ms: now_ms,
             on: vec![false; cage.effects.len() + cage.orders.len()],
         });
-        self.follow_effects(ai, now_ms, held);
     }
 
     /// The deaths of the moves that play come when they are due, and their status effect branches
@@ -5356,7 +5362,10 @@ impl TreeMind {
     }
 
     /// The moves that `ends` names are over: their status effect branches that are on go off, and
-    /// a death that waits for the end comes.
+    /// a death that waits for the end comes, also when something cut the move. Observed (client):
+    /// an action has one exit (`FUN_142a60900`), which does not tell its activities why. Observed
+    /// (retail): of 22 plague rats whose `Attack_PlagueBurst` a stagger or another move cut while
+    /// they had health, 20 died in the same or the next step and 2 within 0.12 s.
     fn end_effects(&mut self, ai: &MobAi, ends: impl Fn(MoveOf) -> bool) {
         let ended: Vec<EffectRun> = self
             .state
@@ -5410,7 +5419,7 @@ impl TreeMind {
         held: Option<&HeldEffects>,
     ) {
         self.end_effects(ai, |of| match of {
-            MoveOf::Mob => false,
+            MoveOf::Body | MoveOf::Engine(_) => false,
             MoveOf::Tree {
                 slot: before,
                 waited,
@@ -5420,7 +5429,8 @@ impl TreeMind {
             NodeKind::Cage(cage) => cage.wait_for_completion,
             _ => true,
         };
-        self.start_effects(ai, (MoveOf::Tree { slot, waited }, action), now_ms, held);
+        self.start_effects(ai, (MoveOf::Tree { slot, waited }, action), now_ms);
+        self.follow_effects(ai, now_ms, held);
     }
 
     /// The `TriggerEntity` activities of `cage` run as it starts, each when the conditions of its
@@ -5683,7 +5693,7 @@ impl TreeMind {
         std::mem::take(&mut self.state.orders)
     }
 
-    /// The orders of action `action`, which the engine starts by itself, go out.
+    /// The orders of the death action `action` go out.
     fn give_orders(&mut self, ai: &MobAi, action: u32, now_ms: u64, held: Option<&HeldEffects>) {
         let Some(cage) = ai
             .cage_action(action)
@@ -5919,18 +5929,16 @@ impl TreeMind {
         }
         self.state.next_tick_ms = 0;
         self.state.reaction_action = playing.then_some(action);
-        if !playing {
+        self.end_effects(ai, |of| of == MoveOf::Body);
+        if playing {
+            self.start_effects(ai, (MoveOf::Body, action), now_ms);
+        } else {
             self.state.engine_move = None;
-            if self.state.own_move.take().is_some() {
-                self.end_effects(ai, |of| of == MoveOf::Mob);
-            }
-        }
-        if Some(action) == ai.named(self.state.archetype, ai.names.stagger) {
-            // `ModifyStatusEffects`: the tracker on enter, off on exit; `ResetStamina` on exit.
-            if let Some(tracker) = ai.names.stagger_tracker {
-                self.state.status_changes.push((tracker, playing));
-            }
-            if let Some(guard) = self.state.guard.as_mut().filter(|_| !playing) {
+            self.state.own_move = None;
+            // `ResetStamina` of the stagger.
+            if Some(action) == ai.named(self.state.archetype, ai.names.stagger)
+                && let Some(guard) = &mut self.state.guard
+            {
                 guard.stamina = guard.rules.stamina_max;
             }
         }
@@ -6324,6 +6332,7 @@ impl TreeMind {
                         // The stun takes the body from the reaction.
                         self.state.reaction_until_ms = None;
                         self.state.reaction_action = None;
+                        self.end_effects(ai, |of| of == MoveOf::Body);
                     }
                     self.start_task_effects(ai, (slot, node), action, now_ms, others.held);
                     let turn = || self.state.picks.unit();
@@ -7499,9 +7508,9 @@ fn pick_range(params: &SelectPositionParams, board: &dyn Blackboard) -> (f64, f6
 pub mod test_support {
     use nw_ai::build::{Build, run_config};
     use nw_ai::data::{
-        AiData, BlockActivity, BlockEffect, CageAction, CageCondition, Creature, FragmentLength,
-        FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity, TagCase,
-        TagEffect, Vision,
+        AiData, BlockActivity, BlockEffect, CageAction, CageCondition, Creature, EffectActivity,
+        FragmentLength, FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity,
+        TagCase, TagEffect, Vision,
     };
     use nw_ai::node::PositionType;
     use nw_ai::targeting::{
@@ -7921,6 +7930,9 @@ pub mod test_support {
 
     /// How long the test `r_Stagger` plays.
     pub const TEST_STAGGER_S: f32 = 6.0;
+    /// The effect that most `Reaction_Staggered` hold while they play: its `StaminaRate` -100
+    /// holds the regen, and `AI_Staggered_StaggerDamageResist` follows it.
+    pub const TEST_STAGGER_TRACKER: &str = "AI_Staggered_Tracker";
 
     /// The test AI data whose slice has the stagger of the retail `baseai_stagger.actionlist`,
     /// trimmed: its grit is its stamina and it spawns with `AI_Enable_Stagger`; the engine runs
@@ -7939,7 +7951,7 @@ pub mod test_support {
             name(super::ENABLE_STAGGER_EFFECT),
             name("Stunned"),
         );
-        name(super::STAGGER_TRACKER_EFFECT);
+        let tracker = name(TEST_STAGGER_TRACKER);
         let list = name("baseai_stagger.actionlist");
         let playing = CageCondition::FragmentPlaying(fragment);
         let plain = |name: u32, fragment: u32, length: FragmentLength| CageAction {
@@ -8001,6 +8013,11 @@ pub mod test_support {
                                 delay_s: 0.0,
                             },
                         )],
+                    }],
+                    effects: vec![EffectActivity {
+                        condition: CageCondition::True,
+                        on_enter: vec![(tracker, true)],
+                        on_exit: vec![(tracker, false)],
                     }],
                     ..plain(stagger, fragment, FragmentLength::Seconds(TEST_STAGGER_S))
                 },
@@ -8104,7 +8121,7 @@ pub mod test_support {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_ai::data::{FragmentLength, ProcWindow};
+    use nw_ai::data::{CageCondition, FragmentLength};
     use nw_ai::node::{ActionTarget, AssetRef, Gates, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
@@ -8116,7 +8133,7 @@ mod tests {
 
     use super::test_support::{
         TEST_ASSET, TEST_ATTACK_S, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in,
-        test_ai, test_ai_data, test_launcher,
+        test_ai, test_ai_data, test_ai_with, test_launcher, test_stagger_ai_data,
     };
     use super::*;
     use crate::mobs::MobBody;
@@ -11757,7 +11774,7 @@ mod tests {
     /// turns the grit on again. A mob without the stagger loses none.
     #[test]
     fn a_heavy_mobs_grit_takes_unblocked_hits_from_its_stamina_and_staggers_it_at_none() {
-        use super::test_support::{TEST_STAGGER_S, test_ai_with, test_stagger_ai_data};
+        use super::test_support::{TEST_STAGGER_S, TEST_STAGGER_TRACKER};
         /// `Bear_Grizzly_Named_00`: 1,000 stamina, `BlockDamageMitigation` 0, a `Beast`.
         const BEAR: MobGuard = MobGuard {
             stamina_max: 1_000.0,
@@ -11772,7 +11789,7 @@ mod tests {
         const RESIST: f32 = 0.5;
         const MOST_HITS: u64 = 20;
         let ai = test_ai_with(test_stagger_ai_data(), &[]);
-        let tracker = ai.data().name_id(super::STAGGER_TRACKER_EFFECT);
+        let tracker = ai.data().name_id(TEST_STAGGER_TRACKER);
         let ground = FlatGround(GROUND_Z);
         let around = |now_ms| Surroundings {
             now_ms,
@@ -11823,8 +11840,8 @@ mod tests {
             })
             .expect("the hits stagger it");
         assert_eq!(mind.guard_stamina(), Some(0.0));
-        assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         mind.step(&ai, &mut at, &around(staggered_ms + 1));
+        assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         assert!(
             mind.holds_stagger(&ai, staggered_ms + 1, None),
             "no hit reels it"
@@ -11866,7 +11883,6 @@ mod tests {
     /// stag), and all of it from the others (a dynasty heavy, a Seraph boss).
     #[test]
     fn a_large_bodys_grit_takes_three_quarters_of_the_share_from_a_hit() {
-        use super::test_support::{test_ai_with, test_stagger_ai_data};
         /// A great sword heavy: 60 x 1.85.
         const HEAVY_STAGGER: f32 = 111.0;
         /// `Dynasty_Heavy`: 500 stamina, its block stops all.
@@ -11925,7 +11941,6 @@ mod tests {
     /// a mammoth lies behind its place from 1.5 s to 5.1 s of its stagger
     #[test]
     fn a_stagger_changes_the_body_by_its_clips() {
-        use super::test_support::{test_ai_with, test_stagger_ai_data};
         const DOWN_S: f32 = 1.5;
         const UP_S: f32 = 5.1;
         const LATER_MS: u64 = 20_000;
@@ -12013,9 +12028,9 @@ mod tests {
     /// picked fragment's length ends it; a hit from an Unknown side plays its own `r_Stagger`.
     #[test]
     fn a_staggered_mob_plays_the_front_or_back_stagger_of_the_side_it_was_hit_from() {
-        use nw_ai::data::{CageCondition, FragmentCase};
+        use nw_ai::data::FragmentCase;
 
-        use super::test_support::{TEST_STAGGER_S, test_ai_with, test_stagger_ai_data};
+        use super::test_support::TEST_STAGGER_S;
         const FRONT_S: f32 = 5.0;
         const BACK_S: f32 = 4.0;
         /// A great sword heavy: 60 x 1.85.
@@ -12125,12 +12140,9 @@ mod tests {
     /// retail fights, once in each).
     #[test]
     fn a_mob_plays_its_own_move_once_as_its_health_comes_down_to_the_share_it_names() {
-        use nw_ai::data::{
-            CageCondition, EffectActivity, ProcWindow, TagActivity, TagCase, TagEffect,
-        };
+        use nw_ai::data::{TagActivity, TagCase, TagEffect};
         use nw_formats::mannequin::ValueCompare;
 
-        use super::test_support::{test_ai_with, test_stagger_ai_data};
         const MARKER_S: (f32, f32) = (0.5, 0.8);
         const SHARE: f32 = 0.66;
         const HEALED: f32 = 1.0;
@@ -12424,6 +12436,100 @@ mod tests {
             );
             assert!(mind.take_death().is_none());
         }
+    }
+
+    /// A move that dies at its end (`Attack_PlagueBurst`) kills its mob too when a stagger cuts it.
+    #[test]
+    fn a_cut_move_that_dies_at_its_end_kills_its_mob() {
+        const HIT_MS: u64 = 100;
+        const REACTION: (u64, u32) = (500, 1);
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        let mut data = test_ai_data();
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action");
+        data.cage_actions[action as usize].death = Some(death);
+        let ai = test_ai_with(data, &[]);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let of = MoveOf::Tree {
+            slot: Slot::default(),
+            waited: false,
+        };
+        mind.start_effects(&ai, (of, action), 0);
+        mind.follow_effects(&ai, HIT_MS, None);
+        assert_eq!(mind.take_death(), None, "it plays");
+        mind.react(&ai, START, HIT_MS, REACTION);
+        assert_eq!(mind.take_death(), Some(death));
+    }
+
+    /// An action that the engine starts by a status effect: `Catacombs_Despawn` kills its mob as
+    /// it starts and never ends; `Weakpoint_Reaction` changes effects and ends with its fragment.
+    #[test]
+    fn a_move_that_the_engine_starts_gives_its_death_and_its_effects() {
+        const WIPE: &str = "AI_Catacombs_Soulharvester_AddsWipe";
+        const LENGTH_S: f32 = 1.0;
+        const OFFSET_S: f32 = 0.1;
+        const STARTS_MS: u64 = 33;
+        const ENDS_MS: u64 = STARTS_MS + 900;
+        let despawn = DeathActivity {
+            after_s: Some(0.0),
+            clears_credit: true,
+        };
+        let mut data = test_ai_data();
+        let [wipe, enters, leaves, name] =
+            [WIPE, "Enters", "Leaves", "Engine_Move"].map(|name| data.intern(name));
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let index = data.grids[0].action(task).expect("its action") as usize;
+        let mut cage = data.cage_actions[index].clone();
+        cage.action = name;
+        cage.completion = None;
+        cage.variants[0].length = FragmentLength::Seconds(LENGTH_S);
+        cage.end_offset_s = Some(OFFSET_S);
+        cage.activation = Some(CageCondition::StatusEffect(wipe));
+        cage.deactivation = Some(CageCondition::Not(Box::new(CageCondition::True)));
+        cage.death = Some(despawn);
+        cage.effects = vec![EffectActivity {
+            condition: CageCondition::True,
+            on_enter: vec![(enters, true)],
+            on_exit: vec![(leaves, true)],
+        }];
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.cage_actions.push(cage);
+        data.grids[0].actions.push((name, index));
+        let ai = test_ai_with(data, &[]);
+        let wiped = HeldEffects {
+            effects: vec![WIPE.to_owned()],
+            ..HeldEffects::default()
+        };
+        let ground = FlatGround(GROUND_Z);
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut step = |now_ms, held| {
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms,
+                    seen: &[],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held,
+                    paths: None,
+                },
+            );
+            (mind.take_death(), mind.take_status_changes())
+        };
+        assert_eq!(step(0, None), (None, Vec::new()));
+        assert_eq!(
+            step(STARTS_MS, Some(&wiped)),
+            (Some(despawn), vec![(enters, true)])
+        );
+        assert!(step(ENDS_MS - 1, None).1.is_empty(), "it plays");
+        assert_eq!(step(ENDS_MS, None).1, [(leaves, true)]);
     }
 
     /// The orders of a move go out once as it starts, but not those of a branch that does not hold
