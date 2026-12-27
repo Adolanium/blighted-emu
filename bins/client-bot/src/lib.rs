@@ -48,6 +48,7 @@ pub mod gunner;
 pub mod hang;
 pub mod holdings;
 pub mod instance_chests;
+pub mod last_lines;
 pub mod leave_vote;
 pub mod loot;
 pub mod matches;

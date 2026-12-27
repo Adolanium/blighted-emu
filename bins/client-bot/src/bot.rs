@@ -836,7 +836,10 @@ impl FleetBot for LightBot {
                 .unwrap_or_default(),
             verdicts: self.judge.lines(),
             sight: self.sight.lines(),
-            areas: [self.areas.lines(), self.territories.lines()].concat(),
+            areas: {
+                let lines = self.areas.lines().chain(self.territories.lines());
+                lines.map(str::to_owned).collect()
+            },
             ways: self.brain.way_leads(),
             growth: {
                 let masteries: Vec<&str> = self

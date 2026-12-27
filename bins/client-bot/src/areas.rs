@@ -18,6 +18,7 @@ use nw_formats::quest_guide::{GuideArea, GuideStep, QuestGuide};
 use nw_messages::entity_ids::{RAW_ID_LEN, as_level_gde_id, facet_of_raw_id, phased_gde_ref};
 use nw_messages::objectives::TaskWireState;
 
+use crate::last_lines::LastLines;
 use crate::pick::requirement_met;
 use crate::quest::{LevelGuides, record_of};
 use crate::rng::Rng;
@@ -86,7 +87,7 @@ pub struct Areas {
     asleep: BTreeSet<u64>,
     /// The facet targets of the areas of spawned slices at the last look.
     spawned: BTreeSet<u64>,
-    lines: Vec<String>,
+    lines: LastLines,
 }
 
 impl Areas {
@@ -197,9 +198,9 @@ impl Areas {
         self.loaded = None;
     }
 
-    /// Each report so far, one line each.
-    pub fn lines(&self) -> &[String] {
-        &self.lines
+    /// The last reports, one line each, for the report of the bot.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter()
     }
 }
 
@@ -340,7 +341,7 @@ mod tests {
         assert_eq!(areas.look(&at(711.0, true), 3), []);
         assert_eq!(areas.look(&at(720.0, true), 4), []);
         assert_eq!(areas.look(&at(712.0, true), 5), [], "it works once");
-        assert_eq!(areas.lines().len(), 2);
+        assert_eq!(areas.lines().count(), 2);
     }
 
     #[test]
@@ -364,7 +365,7 @@ mod tests {
         });
         assert_eq!(areas.look(&at(712.0, true), 0), []);
         assert_eq!(areas.look(&at(711.0, true), 1), []);
-        assert_eq!(areas.lines().len(), 1);
+        assert_eq!(areas.lines().count(), 1);
     }
 
     /// As at the entrance of a solo trial, which closes when the trial is done.

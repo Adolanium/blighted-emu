@@ -1,13 +1,11 @@
 //! What a bot decided and when: one line for each change of its step, in the clock of the server
 //! logs, so that a run is checked against them.
 
-use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::brain::distance;
+use crate::last_lines::LastLines;
 
-/// The lines a diary keeps; the oldest go first.
-const DIARY_LINES: usize = 1_000;
 /// A walk whose goal moved less than this is still the same walk, m (the goal of a walk out of an
 /// area moves with the bot: one line for each step of the bot, live 2026-12-25 18:34:50 UTC).
 const SAME_WALK_M: f32 = 10.0;
@@ -20,7 +18,7 @@ const MS_PER_S: u64 = 1_000;
 /// The decisions of one bot, in order.
 #[derive(Debug, Clone, Default)]
 pub struct Diary {
-    lines: VecDeque<String>,
+    lines: LastLines,
     /// The last decision, without its time and place.
     last: String,
     /// The walk of the last decision: whose it is, and where it goes, east and north, m.
@@ -34,15 +32,12 @@ impl Diary {
         if what == self.last {
             return;
         }
-        if self.lines.len() == DIARY_LINES {
-            self.lines.pop_front();
-        }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| {
                 since.as_secs() * MS_PER_S + u64::from(since.subsec_millis())
             });
-        self.lines.push_back(format!(
+        self.lines.push(format!(
             "{} ({:.1}, {:.1}) {what}",
             time_of_day(now_ms),
             here[0],
@@ -64,9 +59,9 @@ impl Diary {
         }
     }
 
-    /// The lines, oldest first.
+    /// The last lines, oldest first.
     pub fn lines(&self) -> impl Iterator<Item = &str> {
-        self.lines.iter().map(String::as_str)
+        self.lines.iter()
     }
 }
 
@@ -85,6 +80,7 @@ fn time_of_day(unix_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_lines::MOST_LINES;
 
     #[test]
     fn a_time_reads_as_in_the_server_log() {
@@ -115,10 +111,10 @@ mod tests {
         diary.note([1.0, 2.0], "a".to_owned());
         diary.note([3.0, 2.0], "a".to_owned());
         assert_eq!(diary.lines().count(), 1);
-        for step in 0..DIARY_LINES {
+        for step in 0..MOST_LINES {
             diary.note([1.0, 2.0], step.to_string());
         }
-        assert_eq!(diary.lines().count(), DIARY_LINES);
+        assert_eq!(diary.lines().count(), MOST_LINES);
         assert!(
             diary
                 .lines()

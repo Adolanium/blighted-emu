@@ -81,6 +81,7 @@ use crate::brain::distance;
 use crate::claims::Claims;
 use crate::growth::Growth;
 use crate::holdings::Holdings;
+use crate::last_lines::LastLines;
 use crate::leave_vote::VoteNews;
 use crate::matches::{MatchKind, MatchView};
 use crate::quest::flat;
@@ -511,8 +512,8 @@ pub struct World {
     own_tasks: Vec<TaskEntry>,
     /// The own `lastTeamIndex`.
     own_team: Option<u8>,
-    /// The bodies of the system chat lines (lines with no sender) not taken yet.
-    system_lines: Vec<String>,
+    /// The bodies of the last system chat lines (lines with no sender) not taken yet.
+    system_lines: LastLines,
     /// The own bag, by bag slot.
     bag: Vec<ItemRecord>,
     /// The bags of the own loot tracker: the loot of the own kills.
@@ -2679,9 +2680,9 @@ impl World {
         self.own_entity
     }
 
-    /// The system chat lines that came since the last take, oldest first.
+    /// The last system chat lines that came since the last take, oldest first.
     pub fn take_system_lines(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.system_lines)
+        self.system_lines.take()
     }
 
     /// Whether the player is in a match or a war with a score board.

@@ -23,6 +23,7 @@ use nw_messages::objectives::OBJECTIVES_TARGET;
 use nw_messages::{ClientFacetMsg, FacetHeader};
 
 use crate::brain::distance;
+use crate::last_lines::LastLines;
 use crate::world::World;
 
 /// The phase in the id of a plot that has none, or whose phase the client does not know.
@@ -109,7 +110,7 @@ pub struct Territories {
     table: Arc<TerritoryPlots>,
     /// Each edge the bot is inside of, by plot.
     inside: BTreeMap<(u64, Edge), Entry>,
-    lines: Vec<String>,
+    lines: LastLines,
 }
 
 impl Territories {
@@ -168,9 +169,9 @@ impl Territories {
         self.inside.clear();
     }
 
-    /// Each call so far, one line each.
-    pub fn lines(&self) -> &[String] {
-        &self.lines
+    /// The last calls, one line each, for the report of the bot.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter()
     }
 }
 
