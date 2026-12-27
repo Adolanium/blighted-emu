@@ -9544,7 +9544,6 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(PREY_M),
-            facing: None,
         }];
         for swims in [true, false] {
             let mut data = test_support::test_ai_data();
