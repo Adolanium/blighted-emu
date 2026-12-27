@@ -323,17 +323,9 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     datatable_overrides::apply(&mut bundle.tables, &gameplay.datatable_overrides)?;
     log_gameplay(&gameplay);
     log_memory("content bundle");
-    let player_attacks = match PlayerAttacks::load(&layout) {
-        Ok(table) => {
-            tracing::info!(stances = table.len(), "player attack table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no player attack table: players cannot attack");
-            PlayerAttacks::default()
-        }
-    };
     let runner_table = |error: &dyn std::error::Error| RunError::RunnerTable(error.to_string());
+    let player_attacks = PlayerAttacks::load(&layout).map_err(|error| runner_table(&error))?;
+    tracing::info!(stances = player_attacks.len(), "player attack table");
     let player_abilities = PlayerAbilities::load(&layout).map_err(|error| runner_table(&error))?;
     tracing::info!(
         inputs = player_abilities.inputs.len(),

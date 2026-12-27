@@ -20,7 +20,7 @@ use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, MeleeShape, ShapeKind};
 use nw_content::player_slayer::PlayerSlayer;
-use nw_content::script_hits::PlayedSequence;
+use nw_content::script_hits::{PlayedSequence, ScriptShot};
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
@@ -593,7 +593,7 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let entity = batch.entity;
-        let Some(attack) = batch.layers.iter().find_map(|layer| {
+        let Some(ScriptShot { attack, guessed }) = batch.layers.iter().find_map(|layer| {
             let played = played(slayer, layer)?;
             data.script_hits().shot(played, shot.name, shot.row)
         }) else {
@@ -606,6 +606,14 @@ impl SimWorld {
             );
             return Vec::new();
         };
+        if guessed {
+            tracing::warn!(
+                name = shot.name,
+                action = attack.action,
+                damage_row = attack.damage_row,
+                "script shot of a name the table does not have: the first of its row"
+            );
+        }
         let damage_row = attack.damage_row.as_str();
         self.action_attack_starts(entity, (damage_row, batch.playing.as_slice()), now_ms);
         let spread = self

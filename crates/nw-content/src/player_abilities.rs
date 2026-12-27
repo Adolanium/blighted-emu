@@ -49,14 +49,15 @@ pub enum PlayerAbilitiesError {
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
-/// ([`SpellRow::pulses`]).
-const TABLE_VERSION: u32 = 6;
+/// ([`SpellRow::pulses`]). Form 9 holds the name of each shot
+/// ([`crate::player_attacks::HitCase::shot_name`]).
+const TABLE_VERSION: u32 = 9;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
-struct FormNumber {
+pub(crate) struct FormNumber {
     #[serde(default)]
-    version: u32,
+    pub(crate) version: u32,
 }
 
 /// A `SpellData` row, as far as the server reads it.

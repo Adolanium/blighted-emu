@@ -27,6 +27,7 @@ nw-reflect.workspace = true
 nw-sim-core.workspace = true
 nw-world.workspace = true
 png.workspace = true
+postcard.workspace = true
 prettyplease.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true

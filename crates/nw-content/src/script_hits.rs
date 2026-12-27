@@ -42,6 +42,15 @@ impl TaggedAttack {
     }
 }
 
+/// The shot of a script's step ([`ScriptHits::shot`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptShot {
+    /// the attack as this shot
+    pub attack: BasicAttack,
+    /// its row has two or more shots and none has the step's name: the first one
+    pub guessed: bool,
+}
+
 /// The hits, shots and spells a player's script names.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptHits {
@@ -153,10 +162,11 @@ impl ScriptHits {
     }
 
     /// The shot of `played` with the name `name` (CRC-32 of the lower-case id) and damage row
-    /// `row` ([`WEAPON_ROW`]: its weapon's own); `None` when no table has the row.
+    /// `row` ([`WEAPON_ROW`]: its weapon's own); `None` when no table has the row. A name that is
+    /// not there gives the first shot of the row.
     // an upgrade's shot has the row of the plain one, only the names differ: the Shrapnel Blast
     #[must_use]
-    pub fn shot(&self, played: PlayedSequence<'_>, name: u32, row: u32) -> Option<BasicAttack> {
+    pub fn shot(&self, played: PlayedSequence<'_>, name: u32, row: u32) -> Option<ScriptShot> {
         let of_row = |id: &str| row == WEAPON_ROW || lowercase_crc32(id) == row;
         self.fitting(played, |attack| {
             if matches!(attack.hit, AttackHit::Melee { .. }) {
@@ -171,11 +181,16 @@ impl ScriptHits {
             if case.is_none() && !of_row(&attack.damage_row) {
                 return None;
             }
+            let first = case.map(|case| &case.shot_name);
+            let many = cases().any(|case| Some(&case.shot_name) != first);
             let mut shot = attack.clone();
             if let Some(case) = case {
                 shot.take_case(case.clone());
             }
-            Some(shot)
+            Some(ScriptShot {
+                attack: shot,
+                guessed: many && named.is_none(),
+            })
         })
     }
 
@@ -270,8 +285,12 @@ mod tests {
             fragment: FRAGMENT,
             tags: &[],
         };
-        assert_eq!(hits.shot(played, 0, WEAPON_ROW), Some(shot.clone()));
-        assert_eq!(hits.shot(played, 0, lowercase_crc32(ROW)), Some(shot));
+        let only = Some(ScriptShot {
+            attack: shot,
+            guessed: false,
+        });
+        assert_eq!(hits.shot(played, 0, WEAPON_ROW), only);
+        assert_eq!(hits.shot(played, 0, lowercase_crc32(ROW)), only);
         assert_eq!(hits.shot(played, 0, lowercase_crc32("other")), None);
     }
 
@@ -305,14 +324,14 @@ mod tests {
         };
         let fired = |name| {
             hits.shot(played, name, lowercase_crc32(ROW))
-                .map(|shot| shot.hit)
+                .map(|shot| (shot.attack.hit, shot.guessed))
         };
-        assert_eq!(fired(PLAIN.0), Some(hit(PLAIN.2)));
-        assert_eq!(fired(UPGRADED.0), Some(hit(UPGRADED.2)));
+        assert_eq!(fired(PLAIN.0), Some((hit(PLAIN.2), false)));
+        assert_eq!(fired(UPGRADED.0), Some((hit(UPGRADED.2), false)));
         assert_eq!(
             fired(0),
-            Some(hit(PLAIN.2)),
-            "no name: the first of the row"
+            Some((hit(PLAIN.2), true)),
+            "no such name: the first of the row, and it says so"
         );
     }
 }

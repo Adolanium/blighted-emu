@@ -10,6 +10,8 @@
 //! - the links of [`check_references`] name rows or level folders that exist;
 //! - each `position` or `place` of three numbers (and the `x`/`y` of an object without `w`) lies
 //!   in the open world map, with the exceptions in [`check_positions`] and [`LOCAL_OFFSET_TABLES`];
+//! - each of the shots that a fragment has for one damage row is named by the player's script (a
+//!   warning: the sim would fire the row's first shot for it);
 //! - the file still has the size the manifest recorded (a warning: changed since).
 //!
 //! Observed (our folder 25810808, 2026-12-10): no list of [`UNIQUE_IDS`] has a missing or
@@ -22,7 +24,9 @@ use nw_content::creature_animations::CreatureAnimations;
 use nw_content::dungeon_entrances::DungeonEntrances;
 use nw_content::dungeon_gates::DungeonGates;
 use nw_content::invasion_forts::InvasionForts;
-use nw_content::layout::{BuildFile, ContentFile, ContentLayout, FILES, FileRef, LevelFile, Scope};
+use nw_content::layout::{
+    BuildFile, ContentFile, ContentLayout, FILES, FileRef, LevelFile, PLAYER_SCRIPT, Scope,
+};
 use nw_content::level_doors::LevelDoors;
 use nw_content::manifest::FileStamp;
 use nw_content::mob_prefabs::MobPrefabs;
@@ -33,6 +37,7 @@ use nw_content::spell_slices::SpellSlices;
 use nw_content::town_props::TownProps;
 use nw_content::town_stations::TownStations;
 use nw_content::war_forts::WarForts;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::territory_areas::LevelTerritoryAreas;
 use nw_world::tutorial_level::TutorialLevel;
@@ -60,7 +65,7 @@ pub const UNIQUE_IDS: &[(&str, Option<&str>, &str)] = &[
     ("leaderboards", Some("boards"), "board_id"),
     ("store", Some("mounts"), "entitlement"),
     ("store", Some("tokens"), "entitlement"),
-    ("player-attacks", None, "tags"),
+    ("player-attacks", Some("stances"), "tags"),
     ("creature-animations", None, "asset"),
     ("level-doors", Some("doors"), "capital"),
 ];
@@ -93,7 +98,7 @@ pub struct Finding {
     /// The table's path in the build folder (`wars/war-forts.json`).
     pub file: String,
     /// The kind of check (`json`, `load`, `unique`, `reference`, `position`, `manifest`,
-    /// `missing`).
+    /// `missing`, `shot`).
     pub kind: &'static str,
     /// What is wrong.
     pub text: String,
@@ -250,7 +255,69 @@ pub fn check_tables(layout: &ContentLayout) -> TableReport {
         }
     }
     check_references(&loaded, &level_folders(layout), &mut report);
+    if let Ok(script) = std::fs::read(layout.file(PLAYER_SCRIPT)) {
+        for table in &loaded {
+            check_shot_names(&table.file, &table.value, &script, &mut report);
+        }
+    }
     report
+}
+
+/// The shots in `value` that share fragment and damage row and whose name the bytes of the
+/// player's `script` do not hold.
+fn check_shot_names(file: &str, value: &Value, script: &[u8], report: &mut TableReport) {
+    let mut names = BTreeSet::new();
+    shots_of_one_row(value, &mut names);
+    for (fragment, row, name) in names {
+        // the script file writes a number as postcard does
+        let crc = postcard::to_allocvec(&lowercase_crc32(&name)).expect("a number");
+        if !script.windows(crc.len()).any(|bytes| bytes == crc) {
+            report.add(
+                Severity::Warning,
+                file,
+                "shot",
+                format!("{fragment}: the script does not name `{name}` of row {row}"),
+            );
+        }
+    }
+}
+
+/// Adds the fragment, the damage row and the name of each shot in `value` whose row has two or
+/// more shot names in its fragment.
+fn shots_of_one_row(value: &Value, out: &mut BTreeSet<(String, String, String)>) {
+    let text = |of: &Value, key: &str| {
+        of.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if let Some(cases) = value.get("hit_cases").and_then(Value::as_array) {
+        let mut by_row: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for case in cases {
+            let name = text(case, "shot_name");
+            if !name.is_empty() {
+                by_row
+                    .entry(text(case, "damage_row"))
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        for (row, names) in by_row.into_iter().filter(|(_, names)| names.len() > 1) {
+            let fragment = text(value, "fragment");
+            out.extend(
+                names
+                    .into_iter()
+                    .map(|name| (fragment.clone(), row.clone(), name)),
+            );
+        }
+    }
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| shots_of_one_row(item, out)),
+        Value::Object(fields) => fields
+            .values()
+            .for_each(|field| shots_of_one_row(field, out)),
+        _ => {}
+    }
 }
 
 /// The files of `file` in `layout`: one for the build, or one for each level folder that has it.
@@ -521,6 +588,27 @@ mod tests {
             .iter()
             .filter(|finding| finding.kind == kind && finding.severity == Severity::Error)
             .count()
+    }
+
+    #[test]
+    fn a_shot_of_a_shared_row_that_the_script_does_not_name_is_a_warning() {
+        let case = |row: &str, name: &str| json!({ "damage_row": row, "shot_name": name });
+        let table = json!({ "stances": [
+            { "fragment": "Blast", "hit_cases": [case("Row", "Plain"), case("Row", "Upgraded")] },
+            { "fragment": "Alone", "hit_cases": [case("RowA", "A"), case("RowB", "B")] },
+        ] });
+        let script = postcard::to_allocvec(&lowercase_crc32("Plain")).expect("a number");
+        let mut report = TableReport::default();
+        check_shot_names("player-attacks.json", &table, &script, &mut report);
+        let [finding] = report.findings.as_slice() else {
+            panic!("{:?}", report.findings);
+        };
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(
+            finding.text.contains("`Upgraded` of row Row"),
+            "{}",
+            finding.text
+        );
     }
 
     #[test]
