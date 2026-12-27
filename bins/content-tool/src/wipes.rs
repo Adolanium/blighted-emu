@@ -128,7 +128,7 @@ impl Wipes {
         let (Some(root), Some(clock)) = (root, clock) else {
             return OutOfReach::NoWipe;
         };
-        let under = |root: NodeId| tree_nodes(&data.nodes, &data.child_ids, root);
+        let under = |root| tree_nodes(&data.nodes, &data.child_ids, root);
         let late: Vec<&NodeKind> = under(root)
             .into_iter()
             .filter(|gate| waits_for(gate, creature, clock))
