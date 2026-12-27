@@ -11,16 +11,12 @@ use nw_content::spell_slices::{SliceMark, SpellSlice};
 use nw_content::tree_things::tree_thing;
 
 use super::SpellArea;
-use crate::mobs::{PlacedObject, SpawnMark, ThingOrder, turned_off};
+use crate::mobs::{Mobs, PlacedObject, SpawnMark, ThingOrder, turned_off};
 use crate::world::SimWorld;
 
 impl SimWorld {
-    /// what the trees made this tick stands from `now_ms`, and the things of the mobs whose reset
-    /// ended go
+    /// what the trees made this tick stands from `now_ms`
     pub(in crate::world) fn make_tree_things(&mut self, now_ms: u64) {
-        for mob in self.mobs.take_reset() {
-            self.end_tree_things(|area| area.source == mob, now_ms);
-        }
         for order in self.mobs.take_thing_orders() {
             self.make_tree_thing(&order, now_ms);
         }
@@ -41,9 +37,10 @@ impl SimWorld {
         };
         let stays = spell.row.lasting_ms().is_none();
         if stays {
-            let old =
-                |area: &SpellArea| area.made_by == Some(order.by) && area.spell.id == spell.row.id;
-            self.end_tree_things(old, now_ms);
+            let old = |_: &Mobs, area: &SpellArea| {
+                area.made_by == Some(order.by) && area.spell.id == spell.row.id
+            };
+            self.end_mob_areas(old, now_ms);
         }
         self.open_spell_area(SpellArea {
             yaw: order.yaw_rad,
@@ -51,17 +48,6 @@ impl SimWorld {
             made_by: Some(order.by),
             ..area
         });
-    }
-
-    /// the things of trees that `ends` picks go
-    fn end_tree_things(&mut self, ends: impl Fn(&SpellArea) -> bool, now_ms: u64) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_areas)
-            .into_iter()
-            .partition(|area| area.made_by.is_some() && ends(area));
-        self.spell_areas = kept;
-        for area in &gone {
-            self.end_mob_area(area, now_ms);
-        }
     }
 
     /// the trees take in the thing `number` of `area`, that the tree of `by` made: it thinks when
@@ -205,7 +191,8 @@ mod tests {
         let second = made(&mut world, MANAGER, naga, NOW + 1);
         run(&mut world, NOW + 2);
         assert_eq!(world.mobs.objects_of(naga), [second], "one at a time");
-        world.end_tree_things(|area| area.source == naga, NOW + 3);
+        world.mobs.end_reset(naga);
+        world.cast_mob_spells(NOW + 3);
         run(&mut world, NOW + 3);
         assert!(world.mobs.objects_of(naga).is_empty(), "her reset ended");
 

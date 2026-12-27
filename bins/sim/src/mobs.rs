@@ -87,6 +87,9 @@ const AWAY_FROM_HOME_M: f32 = 10.0;
 /// player online; live 2026-11-27: a mob in `ResetToHome` for 5 hours). What retail does with a
 /// mob that cannot walk home is Unknown; no player is near to see it.
 const STRANDED_MS: u64 = 120_000;
+/// how far back [`Mobs::comes_from`] follows who made whom: a bound, should the owners of reused
+/// indexes form a ring
+const MAKERS_MOST: usize = 8;
 /// A player scans for mobs to wake again after moving this far (about 2 s of running); far less
 /// than the wake radius, so a mob wakes before the player can reach it.
 pub const WAKE_RESCAN_M: f32 = 10.0;
@@ -2889,7 +2892,7 @@ impl Mobs {
             }
             let mob = mob_entity(step.index);
             if step.reset {
-                self.reset.push(mob);
+                self.end_reset(mob);
             }
             self.reach_others(mob, step.sent, ground, now_ms);
             for (effect, on) in step.status_changes {
@@ -3055,6 +3058,24 @@ impl Mobs {
     /// the things that the trees made since the last call
     pub fn take_thing_orders(&mut self) -> Vec<ThingOrder> {
         std::mem::take(&mut self.thing_orders)
+    }
+
+    /// the fight of mob `entity` is over without its death
+    pub fn end_reset(&mut self, entity: u64) {
+        self.reset.push(entity);
+    }
+
+    /// whether `entity` is `mob`, or a tree of `mob` made it, also through the ones it made
+    pub fn comes_from(&self, entity: u64, mob: u64) -> bool {
+        let maker = |&made: &u64| {
+            let summoned = spawn_index(made).and_then(|index| self.summoned.get(&index));
+            summoned
+                .map(|summoned| summoned.owner)
+                .or_else(|| self.objects.get(&made)?.owner)
+        };
+        std::iter::successors(Some(entity), maker)
+            .take(MAKERS_MOST)
+            .any(|one| one == mob)
     }
 
     /// the mobs whose reset ended since the last call
@@ -3294,6 +3315,7 @@ impl Mobs {
             self.enter(index, mob);
             self.awake.remove(&index);
             self.respawned.push(mob_entity(index));
+            self.end_reset(mob_entity(index));
             self.unsummon(index);
         }
     }
@@ -4662,6 +4684,27 @@ mod tests {
         );
         assert_eq!(mobs.take_reset(), [entity], "once");
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
+    }
+
+    #[test]
+    fn what_the_tree_of_a_mob_made_comes_from_it() {
+        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let mut mobs = mobs(vec![spawn.clone()]);
+        let [boss, helper, helpers_helper, other] = [0, 1, 2, 3].map(mob_entity);
+        for (index, owner) in [(1, boss), (2, helper)] {
+            let summoned = Summoned {
+                owner,
+                spawn: spawn.clone(),
+                asset: [0; ASSET_ID_LEN],
+                stands_up_until_ms: None,
+                stood_up: false,
+            };
+            mobs.summoned.insert(index, summoned);
+        }
+        assert!(mobs.comes_from(boss, boss));
+        assert!(mobs.comes_from(helpers_helper, boss));
+        assert!(!mobs.comes_from(boss, helper));
+        assert!(!mobs.comes_from(other, boss));
     }
 
     #[test]

@@ -531,6 +531,7 @@ mod tests {
     use nw_content::status_effects::EffectSourceRow;
 
     use super::super::mob_buff_areas::tests::{kill, mob, mob_at, off, spell, stand};
+    use super::super::tests::tree_cast;
     use super::*;
     use crate::config::TICK_MS;
     use crate::mob_ai::test_support::TEST_MOB_ROW;
@@ -698,10 +699,15 @@ mod tests {
         }
     }
 
+    /// A mob that fights and has the spell `spell`.
+    fn boss_with(spell: SpellRow) -> SimWorld {
+        let ability = row(serde_json::json!({ "ability_id": LIFE_STEAL, "on_hit": true }));
+        fighting_mob(ability, vec![spell], Vec::new())
+    }
+
     /// A mob whose spell `spell` stands at the mob from [`NOW`].
     fn boss(spell: SpellRow) -> SimWorld {
-        let ability = row(serde_json::json!({ "ability_id": LIFE_STEAL, "on_hit": true }));
-        let mut world = fighting_mob(ability, vec![spell], Vec::new());
+        let mut world = boss_with(spell);
         let data = std::sync::Arc::clone(&world.combat.data);
         let spell = data.spell_by_id(BOSS_SPELL).expect("spell");
         let at = mob_at(&world);
@@ -752,6 +758,19 @@ mod tests {
         };
         assert_eq!(hits(OTHER_ROW), of(1));
         assert_eq!(hits(TEST_MOB_ROW), of(2));
+    }
+
+    #[test]
+    fn endless_beats_of_a_fight_end_with_the_reset_of_its_mob() {
+        let mut world = boss_with(boss_spell(-1, vec![round(4.0)]));
+        tree_cast(&mut world, BOSS_SPELL);
+        let near = off(mob_at(&world), [0.0, 2.0, 0.0]);
+        stand(&mut world, near);
+        assert_eq!(hit_ticks(&mut world, 0..1), [0]);
+        world.mobs.end_reset(mob());
+        world.cast_mob_spells(NOW + TICK_MS);
+        assert!(world.spell_areas.is_empty());
+        assert_eq!(hit_ticks(&mut world, 1..90), [0_u64; 0]);
     }
 
     /// Retail: `Dungeon_CutlassKeys00_TornadoTrap` hit for its own 6,000 times its row's 0.2, not

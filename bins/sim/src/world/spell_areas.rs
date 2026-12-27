@@ -61,6 +61,7 @@ use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
+use crate::mobs::Mobs;
 use mob_buff_areas::BuffArea;
 use pulses::Inside;
 use rain::Rain;
@@ -296,6 +297,9 @@ pub(super) struct SpellArea {
     pulsed: Option<(u64, Rigid)>,
     /// It goes as its mob dies ([`nw_content::combat::SpellPlace::ends_with_caster`]).
     ends_with_caster: bool,
+    /// it goes as the reset of its mob ends: an endless one that a clip of its tree cast, and the
+    /// shots of such a rain. One of a buff or a mutation stays
+    ends_with_reset: bool,
     /// the mob or object whose tree made it ([`tree_things`])
     made_by: Option<u64>,
 }
@@ -412,6 +416,7 @@ impl SpellArea {
             inside: Vec::new(),
             pulsed: None,
             ends_with_caster: false,
+            ends_with_reset: false,
             made_by: None,
         }
     }
@@ -428,6 +433,17 @@ impl SpellArea {
             },
             ..self
         }
+    }
+
+    /// whether its volumes with a beat stand for as long as its caster lives
+    fn beats_without_end(&self) -> bool {
+        !self.spell.pulses.is_empty() && self.pulses_end_ms().is_none()
+    }
+
+    /// whether it is a rain or an area with a beat that has no end of its own
+    fn is_endless(&self) -> bool {
+        let rains_on = self.rain.is_some() && self.ends_ms == u64::MAX;
+        self.buff.is_none() && (rains_on || self.beats_without_end())
     }
 
     /// The area opened by a shot that stuck to `holder`.
@@ -687,8 +703,22 @@ impl SimWorld {
     /// out (Observed: 21 of the 765 names of the creature clips have none). A spell that opens on
     /// the mob opens once, however many targets the cast has.
     pub(super) fn cast_mob_spells(&mut self, now_ms: u64) {
+        // before the casts: the next fight's stay
+        self.end_reset_fights(now_ms);
         let casts = self.mobs.take_casts();
         self.open_mob_casts(casts, now_ms);
+    }
+
+    /// what the fights of the mobs whose reset ended left goes: the things of their trees and
+    /// their endless areas, those of the mobs and things they made too
+    fn end_reset_fights(&mut self, now_ms: u64) {
+        for mob in self.mobs.take_reset() {
+            let of_fight = |mobs: &Mobs, area: &SpellArea| {
+                (area.made_by.is_some() || area.ends_with_reset)
+                    && mobs.comes_from(area.source, mob)
+            };
+            self.end_mob_areas(of_fight, now_ms);
+        }
     }
 
     /// Opens the areas of `casts` (mob, cast) of one tick.
@@ -720,6 +750,10 @@ impl SimWorld {
                 continue;
             };
             let target = cast.target.filter(|_| spell.place.on_target);
+            let area = SpellArea {
+                ends_with_reset: area.is_endless(),
+                ..area
+            };
             self.open_spell_area(match target {
                 Some((target, _)) => area.held_by(AreaHolder::Target(target)),
                 None => area,
@@ -862,8 +896,7 @@ impl SimWorld {
             }
             let mob_gone =
                 matches!(area.caster, AreaCaster::Mob { .. }) && !self.mob_lives(area.source);
-            let goes_on = area.pulses_end_ms().is_none() && !area.spell.pulses.is_empty();
-            if mob_gone && (area.ends_with_caster || goes_on) {
+            if mob_gone && (area.ends_with_caster || area.beats_without_end()) {
                 self.end_mob_area(&area, now_ms);
                 continue;
             }
@@ -930,7 +963,18 @@ impl SimWorld {
         results
     }
 
-    /// The mob of `area` is dead: the area and its effects go.
+    /// the areas of mobs that `ends` picks go
+    fn end_mob_areas(&mut self, ends: impl Fn(&Mobs, &SpellArea) -> bool, now_ms: u64) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_areas)
+            .into_iter()
+            .partition(|area| ends(&self.mobs, area));
+        self.spell_areas = kept;
+        for area in &gone {
+            self.end_mob_area(area, now_ms);
+        }
+    }
+
+    /// The mob of `area` is dead or its fight is over: the area and its effects go.
     fn end_mob_area(&mut self, area: &SpellArea, now_ms: u64) {
         self.clear_area(area, &area.mobs_in, &area.players_in);
         if let Some(number) = area.entity {
@@ -1795,6 +1839,20 @@ pub(super) mod tests {
     const REACH_M: f32 = 12.0;
     const NOW: u64 = 5_000;
     const TARGET: u64 = 7;
+
+    /// a clip of the tree of the test mob casts `spell` at [`NOW`](crate::world::tests::NOW)
+    pub(super) fn tree_cast(world: &mut SimWorld, spell: &str) {
+        let cast = SpellCast {
+            spell: spell.to_owned(),
+            target: None,
+            aim: false,
+            throw: ThrowAim::default(),
+            weapon: None,
+            table: None,
+        };
+        let mob = mob_buff_areas::tests::mob();
+        world.open_mob_casts(vec![(mob, cast)], crate::world::tests::NOW);
+    }
 
     fn cast(aim: bool) -> SpellCast {
         SpellCast {
