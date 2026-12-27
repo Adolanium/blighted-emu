@@ -23,6 +23,7 @@ pub mod collision;
 pub mod combat;
 pub mod content;
 pub mod creature_animations;
+mod creature_poses;
 mod creature_reactions;
 pub mod distribution;
 pub mod dungeon_entrances;

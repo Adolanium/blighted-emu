@@ -10,11 +10,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nw_formats::mannequin::{ReactionRow, TAG_STATE_LEN, TagBits, TagDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{CREATURE_ANIMATIONS, ContentLayout, write_atomic};
+use crate::creature_poses::{CreaturePose, CreaturePosesError, PoseTable};
+use crate::layout::{CREATURE_ANIMATIONS, CREATURE_POSES, ContentLayout, write_atomic};
 use crate::mob_prefabs::ASSET_ID_LEN;
 
 /// Millimetres per metre.
@@ -37,6 +39,9 @@ pub enum CreatureAnimationsError {
     /// An asset is not 16 bytes of hex.
     #[error("creature animation table: bad asset hex {0}")]
     Asset(String),
+    /// The pose table of its hit volumes does not load.
+    #[error(transparent)]
+    Poses(#[from] CreaturePosesError),
 }
 
 /// One tag's bits: byte, shift, value.
@@ -368,6 +373,7 @@ pub struct CreatureAnimation {
     named_bodies: Vec<NamedBody>,
     repulsors: Vec<Repulsor>,
     hit_volumes: Vec<HitVolume>,
+    pose: Option<Arc<CreaturePose>>,
     skin_gatherable: Option<String>,
 }
 
@@ -414,6 +420,12 @@ impl CreatureAnimation {
     /// Its hit volumes ([`CreatureRow::hit_volumes`]).
     pub fn hit_volumes(&self) -> &[HitVolume] {
         &self.hit_volumes
+    }
+
+    /// Where its hit volumes go in its clips ([`crate::creature_poses`]); `None` for a creature
+    /// without hit volumes or one whose table was not read from a file.
+    pub fn pose(&self) -> Option<&Arc<CreaturePose>> {
+        self.pose.as_ref()
     }
 
     /// The number of fragment `name` (its index + 1 in the controller definitions).
@@ -514,12 +526,52 @@ impl CreatureAnimations {
     ///
     /// # Errors
     ///
-    /// Returns [`CreatureAnimationsError`] when the file is missing or bad.
+    /// Returns [`CreatureAnimationsError`] when the file or the pose table of its hit volumes
+    /// is missing or bad.
     pub fn load(layout: &ContentLayout) -> Result<Self, CreatureAnimationsError> {
         let path = layout.file(CREATURE_ANIMATIONS);
         let text = std::fs::read_to_string(&path)
             .map_err(|source| CreatureAnimationsError::Io { path, source })?;
-        Self::parse(&text)
+        let mut table = Self::parse(&text)?;
+        if table
+            .by_asset
+            .values()
+            .any(|creature| !creature.hit_volumes.is_empty())
+        {
+            table.pose(PoseTable::load(&layout.file(CREATURE_POSES))?)?;
+        }
+        Ok(table)
+    }
+
+    /// Gives each creature its poses of `poses`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CreaturePosesError::Format`] when `poses` is of another run of the tool: it
+    /// lacks a creature with hit volumes or has another count of them.
+    fn pose(&mut self, poses: PoseTable) -> Result<(), CreaturePosesError> {
+        let volumes_of: HashMap<String, usize> = poses
+            .index
+            .creatures
+            .iter()
+            .map(|creature| (creature.asset.clone(), creature.joints.len()))
+            .collect();
+        for (asset, pose) in CreaturePose::of_table(poses) {
+            let creature = hex::decode(&asset)
+                .ok()
+                .and_then(|bytes| <[u8; ASSET_ID_LEN]>::try_from(bytes).ok())
+                .and_then(|asset| self.by_asset.get_mut(&asset));
+            if let Some(creature) = creature
+                && volumes_of.get(&asset) == Some(&creature.hit_volumes.len())
+            {
+                creature.pose = Some(Arc::new(pose));
+            }
+        }
+        let all_posed = self
+            .by_asset
+            .values()
+            .all(|creature| creature.hit_volumes.is_empty() || creature.pose.is_some());
+        all_posed.then_some(()).ok_or(CreaturePosesError::Format)
     }
 
     /// The table in `text`.
@@ -575,6 +627,7 @@ impl CreatureAnimations {
                         named_bodies: row.named_bodies,
                         repulsors: row.repulsors,
                         hit_volumes: row.hit_volumes,
+                        pose: None,
                         skin_gatherable: row.skin_gatherable,
                     },
                 ))

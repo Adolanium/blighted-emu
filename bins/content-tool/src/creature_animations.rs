@@ -17,6 +17,7 @@ use nw_content::Tables;
 use nw_content::creature_animations::{
     CreatureRow, HitVolume, NamedBody, ReactionPace, Repulsor, VolumeForm, tag_row,
 };
+use nw_content::creature_poses::PoseTable;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
 use nw_content::player_attacks;
 use nw_content::spell_slices::SpellSlices;
@@ -29,11 +30,12 @@ use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::rigid::{Rigid, Vec3, add, rotate, scale, sub};
 use nw_formats::skeleton::Skeleton;
 
-use crate::ai_data::{ClipLengths, base_clip_names, fragment_length};
+use crate::ai_data::{ClipLengths, base_clip_names, fragment_length, read_clip_files};
 use crate::collision::types::{
     QUERY_SHAPE_BOX, QUERY_SHAPE_CAPSULE, QUERY_SHAPE_CYLINDER, QUERY_SHAPE_SPHERE,
 };
 use crate::collision::unit_axis;
+use crate::creature_poses::{PosedSlice, pose_table};
 use crate::creature_reactions::ReactionTables;
 use crate::error::ToolError;
 use crate::source::GameSource;
@@ -1360,7 +1362,7 @@ impl CreatureFiles {
 }
 
 /// Builds the rows of the creatures of `prefabs` and of the things of `spells` that walk as they do
-/// from `source`, with the weapon tags of `tables`.
+/// from `source`, with the weapon tags of `tables`, and the pose table of those with hit volumes.
 ///
 /// # Errors
 ///
@@ -1370,7 +1372,7 @@ pub fn build_rows(
     game_dir: &Path,
     (prefabs, spells): (&MobPrefabs, &SpellSlices),
     tables: &Tables,
-) -> Result<(Vec<CreatureRow>, CreatureAnimationsReport), ToolError> {
+) -> Result<(Vec<CreatureRow>, PoseTable, CreatureAnimationsReport), ToolError> {
     let assets: HashSet<AssetId> = prefabs
         .iter()
         .map(|((_, asset), _)| asset)
@@ -1388,11 +1390,13 @@ pub fn build_rows(
         .collect();
     let tag_bytes = read_entries(source, &tag_files)?;
     let clip_names = base_clip_names(files.databases.values());
-    let lengths = ClipLengths::read(source, game_dir, &clip_names)?;
+    let clips = read_clip_files(source, game_dir, &clip_names)?;
+    let lengths = ClipLengths::resolved(&clips);
     let skeletons = character_skeletons(source, files.mannequins.values())?;
     let reaction_tables = ReactionTables::read(source, &files.action_lists)?;
     let spawned = SpawnerSlices::read(source)?.by_vitals();
     let mut rows = Vec::new();
+    let mut posed = Vec::new();
     for asset in &assets {
         let name = hex::encode(asset);
         let mut skip = |why: &str| report.skipped.push((name.clone(), why.to_owned()));
@@ -1448,6 +1452,27 @@ pub fn build_rows(
             &default_tags,
             mannequin.exit_reaction_delay_ms,
         );
+        let character = mannequin
+            .character
+            .as_ref()
+            .and_then(|path| Some((path.as_str(), skeletons.get(path)?)));
+        if let Some(character) = character
+            && !mannequin.hit_volumes.is_empty()
+        {
+            let path = mannequin.animation_database.as_deref();
+            posed.push(PosedSlice {
+                asset: name.clone(),
+                character,
+                database: path.zip(database),
+                tags: default_tags.clone(),
+                fragments: &controller.fragments,
+                bones: mannequin
+                    .hit_volumes
+                    .iter()
+                    .map(|volume| volume.bone.as_str())
+                    .collect(),
+            });
+        }
         rows.push(CreatureRow {
             asset: name,
             slice: slice.clone(),
@@ -1469,11 +1494,8 @@ pub fn build_rows(
             collider_line_mm: mannequin.collider_line_mm,
             named_bodies: mannequin.named_bodies.clone(),
             repulsors: mannequin.repulsors.clone(),
-            hit_volumes: mannequin
-                .character
-                .as_ref()
-                .and_then(|character| skeletons.get(character))
-                .map(|skeleton| {
+            hit_volumes: character
+                .map(|(_, skeleton)| {
                     mannequin
                         .hit_volumes
                         .iter()
@@ -1497,7 +1519,9 @@ pub fn build_rows(
     rows.sort_by(|left, right| left.asset.cmp(&right.asset));
     report.creatures = rows.len();
     report.skipped.sort();
-    Ok((rows, report))
+    posed.sort_by(|left, right| left.asset.cmp(&right.asset));
+    let poses = pose_table(&posed, &clips, &lengths);
+    Ok((rows, poses, report))
 }
 
 #[cfg(test)]
