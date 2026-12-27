@@ -521,7 +521,10 @@ pub(crate) fn shown_character(all: &[&Element]) -> Option<String> {
         .find(|hint| hint.ends_with(CHARACTER_DEFINITION_SUFFIX))
 }
 
-/// The shape of a hit volume component's query shape element; `None` for another kind.
+/// The shape of a hit volume component's query shape element; `None` for another kind. The client
+/// makes a box of half sizes `m_box` with its middle at the part's place (`FUN_14169e770`,
+/// `FUN_14109da60`) and a cylinder from that place up its own z by `m_height` (`FUN_14169ea40`,
+/// `FUN_1410a1bf0`), as [`crate::collision`] reads both.
 fn slice_shape(shape: &Element) -> Option<SliceShape> {
     let field = |name: &str| {
         let crc = lowercase_crc32(name);
