@@ -391,8 +391,9 @@ pub const BROUGHT_THINGS: [&str; 140] = [
 /// - 4 pedestals came with the start of the empress's second phase and one more with each pearl that
 ///   landed, 18 in 6 throws.
 /// - 163 missiles stood 8.7 s, 84 eggs 12.8 to 14.6 s, 38 barrels 5.2 s, 7 void balls, 8 bones and 25
-///   avalanchers.
-pub const LANDING_CREATURES: [&str; 19] = [
+///   avalanchers. the one of the shivers comes with the death of a dryad (725), not with a shot, and
+///   has the tree of the others.
+pub const LANDING_CREATURES: [&str; 20] = [
     "slices/characters/dynasty_empress_solo_pearl_pedestal.dynamicslice",
     "slices/characters/trialboss/avarice/unstable_swamp_fiend_avarice.dynamicslice",
     "slices/characters/dynasty_empress_pearl_pedestal.dynamicslice",
@@ -405,6 +406,7 @@ pub const LANDING_CREATURES: [&str; 19] = [
     "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_destructable.dynamicslice",
     "slices/characters/avalancher_yeti.dynamicslice",
     "slices/characters/avalancher_frostgrip.dynamicslice",
+    "slices/characters/avalancher_shivers.dynamicslice",
     "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_hercyne_egg.dynamicslice",
     "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_hercyne_egg_02.dynamicslice",
     "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_hercyne_egg_03.dynamicslice",
