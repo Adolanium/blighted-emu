@@ -21,6 +21,7 @@ use nw_world::effect_areas::slice_areas;
 use nw_world::level_script::{SliceScript, SpawnerKind};
 use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER};
 use nw_world::slice_components::{SlicePart, replicated_components};
+use nw_world::slice_data::GUID_LEN;
 use nw_world::slice_triggers::{TriggeredEntity, slice_triggers};
 
 use super::{
@@ -127,6 +128,7 @@ fn signals_of(
                 script: &slice.script,
                 assets: &assets,
                 spawners: spawns.of(&slice.path),
+                slice_assets: spawns.assets(),
             };
             Ok((slice.path.clone(), reader.signals(&slice.root, whole)?))
         })
@@ -139,6 +141,7 @@ struct SignalReader<'a> {
     script: &'a SliceScript,
     assets: &'a TimelineAssets,
     spawners: &'a [SliceSpawner],
+    slice_assets: &'a HashMap<String, [u8; GUID_LEN]>,
 }
 
 /// a part that works while its entity and that of its volume are on
@@ -383,6 +386,9 @@ impl SignalReader<'_> {
                 .iter()
                 .filter(|spawner| spawner.entity == entity);
             for spawner in of_entity {
+                let Some(asset) = self.slice_assets.get(&spawner.slice) else {
+                    continue;
+                };
                 let places: Vec<SignalPlace> = spawner
                     .places
                     .iter()
@@ -395,6 +401,7 @@ impl SignalReader<'_> {
                 let spawn = SignalSpawn {
                     at_ms,
                     slice: spawner.slice.clone(),
+                    asset: *asset,
                     count: keeps.min(most),
                     places,
                     lap: laps.get(&(entity, at_ms)).copied(),
@@ -551,6 +558,7 @@ mod tests {
     const VOLUME: u64 = 5;
     const TRIGGER_ID: u64 = 0x0db2_7d1c_ed36_c354;
     const TRAP: &str = "slices/trap.dynamicslice";
+    const TRAP_ASSET: [u8; GUID_LEN] = [7; GUID_LEN];
     const RADIUS_M: f32 = 4.0;
 
     /// the named trigger `name` that sends `sends`: an entity and what happens to it
@@ -626,6 +634,7 @@ mod tests {
             script,
             assets,
             spawners,
+            slice_assets: &HashMap::from([(TRAP.to_owned(), TRAP_ASSET)]),
         };
         reader.signals(root, true).expect("signals")
     }

@@ -54,6 +54,8 @@ pub struct SliceSpawns {
     spawners: HashMap<String, Vec<SliceSpawner>>,
     /// The paths named but not in the paks.
     pub missing: BTreeSet<String>,
+    /// The asset of each slice of the catalog, by pak path.
+    assets: HashMap<String, [u8; GUID_LEN]>,
 }
 
 /// The pak path of each slice GUID, and which paths the catalog has.
@@ -93,14 +95,15 @@ impl SliceSpawns {
         starts: impl IntoIterator<Item = String>,
         rounds: usize,
     ) -> Result<Self, ToolError> {
-        let paths = SlicePaths {
-            by_guid: index
-                .slice_assets(ANY_FOLDER)?
-                .into_iter()
-                .map(|(path, (guid, _))| (guid, path))
-                .collect(),
+        let catalog = index.slice_assets(ANY_FOLDER)?.into_iter();
+        let mut spawns = Self {
+            assets: catalog.map(|(path, (guid, _))| (path, guid)).collect(),
+            ..Self::default()
         };
-        let mut spawns = Self::default();
+        let by_guid = spawns.assets.iter();
+        let paths = SlicePaths {
+            by_guid: by_guid.map(|(path, guid)| (*guid, path.clone())).collect(),
+        };
         let mut next: BTreeSet<String> = starts.into_iter().collect();
         for _ in 0..rounds {
             if next.is_empty() {
@@ -151,6 +154,11 @@ impl SliceSpawns {
     /// The pak path of every slice read.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.spawners.keys().map(String::as_str)
+    }
+
+    /// The asset of each slice of the catalog, by pak path.
+    pub const fn assets(&self) -> &HashMap<String, [u8; GUID_LEN]> {
+        &self.assets
     }
 
     /// The spawners of the slice at `path`.

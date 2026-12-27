@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dungeon_gates::StopPlace;
 use crate::player_abilities::{PulsePath, PulseShape, PulseTargets, PulseVolume};
+use crate::town_props::ASSET_ID_LEN;
 
 /// the signals of a slice, and what it does by itself
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,13 @@ impl SliceSignals {
         self.named
             .iter()
             .filter(move |signal| signal.name.eq_ignore_ascii_case(name))
+    }
+
+    /// whether one of its triggers makes something come out or a timeline play
+    pub fn makes_things(&self) -> bool {
+        self.named
+            .iter()
+            .any(|signal| !(signal.deeds.spawns.is_empty() && signal.deeds.timelines.is_empty()))
     }
 
     /// every list of deeds it has
@@ -152,6 +160,9 @@ pub struct SignalSpawn {
     pub at_ms: u64,
     /// the pak path
     pub slice: String,
+    /// its asset
+    #[serde(with = "hex::serde")]
+    pub asset: [u8; ASSET_ID_LEN],
     /// how many come out, each at a place of its own
     pub count: u32,
     /// where they can come out
