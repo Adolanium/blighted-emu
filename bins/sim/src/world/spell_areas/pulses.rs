@@ -18,8 +18,9 @@
 use nw_content::player_abilities::{PulseBase, PulseShape, PulseTargets, PulseVolume, SliceTouch};
 use nw_content::player_attacks::ShapeKind;
 use nw_content::status_effects::StatusEffectRule;
-use nw_formats::rigid::{Rigid, Vec3, lerp, scale, sub};
+use nw_formats::rigid::{Rigid, lerp, scale, sub};
 use nw_sim_core::character::PLAYER_RADIUS_M;
+use nw_world::collision_index::Bounds;
 use nw_world::territory_areas::polygon_holds;
 
 use super::super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame, half_sides};
@@ -101,25 +102,18 @@ fn in_prism((corners, height_m): (&[[f32; 2]], f32), frame: &Rigid, feet: Positi
     across.hypot(rise) <= PLAYER_RADIUS_M
 }
 
-/// half the sides of the box around `shape` at `pose` along the world's axes, and its middle;
-/// `None` for a shape that its spell gave none
-fn box_around(shape: &PulseShape, pose: &Rigid) -> Option<(Vec3, Vec3)> {
+/// the box around `shape` along its own axes; `None` for a shape that its spell gave none
+fn own_box(shape: &PulseShape) -> Option<Bounds> {
     match shape {
         PulseShape::OfItsSpell => None,
-        PulseShape::Boxed(shape) => box_around(shape, pose),
-        PulseShape::Solid(shape) => Some((half_sides(*shape, pose), pose.translation)),
+        PulseShape::Boxed(shape) => own_box(shape),
+        PulseShape::Solid(shape) => {
+            let half = half_sides(*shape);
+            Some(Bounds::around([scale(half, -1.0), half]))
+        }
         PulseShape::Prism { corners, height_m } => {
-            let ends = |[x, y]: &[f32; 2]| [0.0, *height_m].map(|z| pose.apply([*x, *y, z]));
-            let (low, high) = corners.iter().flat_map(ends).fold(
-                ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
-                |(low, high), point| {
-                    (
-                        std::array::from_fn(|axis| point[axis].min(low[axis])),
-                        std::array::from_fn(|axis| point[axis].max(high[axis])),
-                    )
-                },
-            );
-            Some((scale(sub(high, low), HALF), lerp(low, high, HALF)))
+            let ends = |[x, y]: &[f32; 2]| [0.0, *height_m].map(|z| [*x, *y, z]);
+            Some(Bounds::around(corners.iter().flat_map(ends)))
         }
     }
 }
@@ -148,12 +142,16 @@ impl<'a> Placed<'a> {
                 to,
             })),
             PulseShape::Boxed(shape) => {
-                let (_, before) = box_around(shape, &from)?;
-                let (half_extents_m, now) = box_around(shape, &to)?;
+                // the box around the turned own box, as `area_volume` of the content tool does it
+                let own = own_box(shape)?;
+                let [before, now] = [from, to].map(|pose| own.moved(|corner| pose.apply(corner)));
+                let middle = |sides: &Bounds| lerp(sides.min(), sides.max(), HALF);
                 Some(Self::Swept(SweptShape {
-                    shape: ShapeKind::Box { half_extents_m },
-                    from: Rigid::translation(before),
-                    to: Rigid::translation(now),
+                    shape: ShapeKind::Box {
+                        half_extents_m: scale(sub(now.max(), now.min()), HALF),
+                    },
+                    from: Rigid::translation(middle(&before)),
+                    to: Rigid::translation(middle(&now)),
                 }))
             }
         }
@@ -719,7 +717,7 @@ mod tests {
     }
 
     /// Retail: a player beside the siphon's wedge and in the box around it was hit in 20 of 26
-    /// samples. The box does not turn with the mob, it goes around the turned wedge.
+    /// samples. The box does not turn with the mob, it goes around the turned box of the wedge.
     #[test]
     fn a_boxed_volume_takes_who_is_in_the_box_around_it() {
         const HERE: Position = Position {
@@ -741,7 +739,11 @@ mod tests {
         // an eighth of a turn: the box is wider than the wedge is anywhere
         let aslant = std::f32::consts::FRAC_PI_4;
         assert!(meets(wedge(), aslant, [-0.1, 2.9, 0.0]));
-        assert!(!meets(wedge(), aslant, [0.8, 1.2, 0.0]));
+        assert!(
+            meets(wedge(), aslant, [0.7, 1.2, 0.0]),
+            "beside each corner"
+        );
+        assert!(!meets(wedge(), aslant, [1.0, 1.2, 0.0]));
 
         const RADIUS_M: f32 = 3.0;
         let pillar = || {
@@ -750,8 +752,11 @@ mod tests {
                 half_height_m: 1.0,
             })
         };
-        assert!(meets(pillar(), aslant, [2.9, 2.9, 0.0]), "its corner");
-        assert!(!meets(pillar(), aslant, [3.5, 0.0, 0.0]));
+        assert!(meets(pillar(), 0.0, [2.9, 2.9, 0.0]), "its corner");
+        assert!(!meets(pillar(), 0.0, [3.5, 0.0, 0.0]));
+        // retail: the core of the seraph's pyre, turned by 26 degrees, hit beside its circle
+        assert!(meets(pillar(), aslant, [4.1, 4.1, 0.0]));
+        assert!(!meets(pillar(), aslant, [4.7, 0.0, 0.0]));
     }
 
     const BOSS_SPELL: &str = "AI_Boss_Area";

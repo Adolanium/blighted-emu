@@ -271,12 +271,20 @@ const fn round_radius(shape: ShapeKind) -> f32 {
     }
 }
 
-/// half the sides of the box around `shape` at `pose` along the world's axes
-pub(super) fn half_sides(shape: ShapeKind, pose: &Rigid) -> Vec3 {
-    std::array::from_fn(|axis| {
-        let along = std::array::from_fn(|own| if own == axis { 1.0 } else { 0.0 });
-        core_support(shape, pose, along)[axis] - pose.translation[axis] + round_radius(shape)
-    })
+/// half the sides of the box around `shape` along its own axes
+pub(super) const fn half_sides(shape: ShapeKind) -> Vec3 {
+    match shape {
+        ShapeKind::Sphere { radius_m } => [radius_m; 3],
+        ShapeKind::Capsule {
+            radius_m,
+            half_height_m,
+        } => [radius_m, radius_m, half_height_m + radius_m],
+        ShapeKind::Cylinder {
+            radius_m,
+            half_height_m,
+        } => [radius_m, radius_m, half_height_m],
+        ShapeKind::Box { half_extents_m } => half_extents_m,
+    }
 }
 
 /// how far from its middle the core of `shape` reaches, m

@@ -726,7 +726,8 @@ const HERE: Affine = [
 /// Observed (client): a volume with a beat takes the targets that its detection volume tells it of
 /// (`FUN_1467e4c10` as one enters, `FUN_1467e76a0` as one leaves) and has no shape of its own.
 /// Observed (build 25810808): of 210 of them 1 has the exact flag and 5, all upright balls, ignore
-/// the height; each shape entity that one names is the entity itself
+/// the height; each shape entity that one names is the entity itself. Only the kinds of shape
+/// with a proof take the box around them ([`PulseShape::Boxed`])
 fn shape_of(script: &SliceScript, entity: &ScriptEntity) -> (PulseShape, Rigid) {
     let spells = (PulseShape::OfItsSpell, Rigid::IDENTITY);
     let Some((detector, boxed)) = shape_of_area(script, entity, |_| HERE) else {
@@ -748,7 +749,11 @@ fn shape_of(script: &SliceScript, entity: &ScriptEntity) -> (PulseShape, Rigid) 
     }) else {
         return spells;
     };
-    if boxed {
+    let boxes = matches!(
+        shape,
+        PulseShape::Prism { .. } | PulseShape::Solid(ShapeKind::Cylinder { .. })
+    );
+    if boxed && boxes {
         (PulseShape::Boxed(Box::new(shape)), place)
     } else {
         (shape, place)
@@ -1055,6 +1060,20 @@ mod tests {
         };
         let own = PulseShape::Solid(ShapeKind::Sphere { radius_m: RADIUS_M });
         assert_eq!(shape(ball), own, "a ball stays one");
+        let of = |shape: Geometry| ScriptEntity {
+            detects: true,
+            shape: Some(shape),
+            ..ScriptEntity::default()
+        };
+        let (from, to, radius) = ([0.0; 3], [0.0, 0.0, HEIGHT_M], RADIUS_M);
+        let pillar = shape(of(Geometry::Cylinder { from, to, radius }));
+        assert!(matches!(pillar, PulseShape::Boxed(_)));
+        // no recording shows the box around a beam
+        let beam = shape(of(Geometry::Capsule { from, to, radius }));
+        assert!(matches!(beam, PulseShape::Solid(ShapeKind::Capsule { .. })));
+        let half_extents = [HEIGHT_M, RADIUS_M, RADIUS_M];
+        let wall = shape(of(Geometry::Box { half_extents }));
+        assert!(matches!(wall, PulseShape::Solid(ShapeKind::Box { .. })));
         let PulseShape::Solid(ShapeKind::Cylinder {
             radius_m,
             half_height_m,

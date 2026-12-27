@@ -387,10 +387,18 @@ pub enum PulseShape {
     },
     /// a sphere, a capsule, a box or a cylinder
     Solid(ShapeKind),
-    /// the box around this shape along the world's axes.
+    /// the box along the world's axes around the turned own box of this shape: for a prism or a
+    /// cylinder that its slice does not mark as exact.
     ///
     /// Observed (retail, 46 siphons of the grave digger): a player outside the wedge and in the
-    /// box around it was hit in 20 of 26 samples, one outside both in 26 of 447
+    /// box around it was hit in 20 of 26 samples, one outside both in 26 of 447.
+    /// Observed (retail, the core of the seraph's extinguishing pyre, a cylinder of 2 m turned by
+    /// 26 degrees): 2 of its 5 hits took a player beside the circle, 0.66 m off it in one, and in
+    /// this box.
+    /// Unknown: a box or a capsule. No recording has a player in the box around a long one
+    /// (`AI_Mordred_Ritual`, `AI_Gorilla_Boss_FlamingRush_Spawn`) and beside it when it hits, and
+    /// nobody cast `AI_LostHeiress_WitheringWave` or `AI_Thorpe_MistShockwave_*` in one. They keep
+    /// their own shape
     Boxed(Box<PulseShape>),
 }
 
