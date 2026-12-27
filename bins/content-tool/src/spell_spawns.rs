@@ -107,6 +107,7 @@ mod tests {
             count: 1,
             places: Vec::new(),
             lap: None,
+            again_ms: None,
         };
         SliceSignals {
             loads: SignalDeeds {

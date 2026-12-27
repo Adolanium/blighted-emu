@@ -13,14 +13,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets, PulseVolume};
 use nw_content::slice_signals::{
     SignalArea, SignalChoice, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop,
-    SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
+    SignalTake, SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
+    StageEvent, StageSignals,
 };
 use nw_content::tree_things::SPAWNED_BY_CODE;
 use nw_formats::objectstream::Element;
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
 use nw_world::effect_areas::{SliceArea, slice_areas};
 use nw_world::level_script::{
-    AliasSlice, SPAWNER_SETTINGS_TYPE, ScriptEntity, SliceScript, SpawnerKind, Transform,
+    Action, AliasSlice, SPAWNER_SETTINGS_TYPE, ScriptEntity, SliceScript, SpawnerKind, Transform,
     alias_slices,
 };
 use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER, VITALS};
@@ -61,9 +62,16 @@ pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
 /// the slices of alias assets, by the pak path of the alias
 type Aliases = HashMap<String, Vec<SignalChoice>>;
 
+/// what the slices of encounters bring for their stages, by pak path
+pub(crate) type StagesBySlice = BTreeMap<String, StageSignals>;
+
 /// the slices that the signals `signals` bring out
 pub(crate) fn brought_out(signals: &SignalsBySlice) -> BTreeSet<String> {
-    let deeds = signals.values().flat_map(SliceSignals::all_deeds);
+    brought_by(signals.values().flat_map(SliceSignals::all_deeds))
+}
+
+/// the slices that `deeds` bring out
+pub(crate) fn brought_by<'a>(deeds: impl Iterator<Item = &'a SignalDeeds>) -> BTreeSet<String> {
     let spawns = deeds.flat_map(|deeds| &deeds.spawns);
     let choices = spawns.flat_map(SignalSpawn::choices);
     choices.map(|choice| choice.slice.clone()).collect()
@@ -157,6 +165,27 @@ pub(crate) fn whole_signals(
     Ok(all)
 }
 
+/// what the encounter slices `paths`, whose spawners `spawns` holds, bring for their stages: as each
+/// comes, with the events of the stages and in its volumes.
+///
+/// Observed (retail, 1,476 recordings): 57 kinds of such things have cards, as the console of
+/// Fulgoris (548), the orb of Yonas (440), the cannonballs of the siren (1026) and the wall of
+/// thorns of Typhon (954)
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when a slice or a timeline cannot be read.
+pub(crate) fn stage_signals(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    paths: &[String],
+) -> Result<StagesBySlice, ToolError> {
+    let stages = |reader: &SignalReader<'_>, _: &Slice| Ok(reader.stages());
+    let mut all = read_with(index, spawns, paths, |_| true, stages)?;
+    all.retain(|_, stages| !stages.is_empty());
+    Ok(all)
+}
+
 /// the signals of those of the slices `paths` that `wanted` picks; `whole`: with what each does by
 /// itself
 fn signals_of(
@@ -166,6 +195,19 @@ fn signals_of(
     wanted: impl Fn(&Slice) -> bool + Sync,
     whole: bool,
 ) -> Result<SignalsBySlice, ToolError> {
+    let signals =
+        |reader: &SignalReader<'_>, slice: &Slice| reader.signals(&slice.root, &slice.path, whole);
+    read_with(index, spawns, paths, wanted, signals)
+}
+
+/// what `read` finds in those of the slices `paths` that `wanted` picks
+fn read_with<T>(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    paths: &[String],
+    wanted: impl Fn(&Slice) -> bool + Sync,
+    read: impl Fn(&SignalReader<'_>, &Slice) -> Result<T, ToolError>,
+) -> Result<BTreeMap<String, T>, ToolError> {
     let mut slices = Vec::new();
     for (_, read) in index.read_each(paths, |path, bytes| {
         Slice::read(path, bytes).map(|slice| Some(slice).filter(&wanted))
@@ -194,8 +236,7 @@ fn signals_of(
                 slice_assets: spawns.assets(),
                 aliases: &aliases,
             };
-            let signals = reader.signals(&slice.root, &slice.path, whole)?;
-            Ok((slice.path.clone(), signals))
+            Ok((slice.path.clone(), read(&reader, slice)?))
         })
         .collect()
 }
@@ -302,16 +343,7 @@ impl SignalReader<'_> {
             }
         }
         let loads = self.slice.loads();
-        let at_start: BTreeSet<u64> = loads
-            .iter()
-            .filter_map(|(what, at_s)| match what {
-                Happening::Reached {
-                    entity,
-                    kind: ACTIVATE,
-                } if *at_s <= 0.0 => Some(*entity),
-                _ => None,
-            })
-            .collect();
+        let at_start = on_from_start(&loads);
         let after = |events: Vec<Event>| {
             let happens = events.into_iter().flat_map(|sent| self.slice.happens(sent));
             self.deeds(happens.collect(), &switched, &at_start)
@@ -353,6 +385,91 @@ impl SignalReader<'_> {
             .flat_map(|area| self.signal_areas(area))
             .collect();
         Ok(only_switched_on(signals))
+    }
+
+    /// what the encounter of the slice brings for its stages. what else the events do goes out as the
+    /// states of its root (`EncounterRoots::entity_event` of the sim)
+    fn stages(&self) -> StageSignals {
+        let watched = self.watched();
+        let switched: Vec<Switched> = watched.iter().map(|(own, _, _)| *own).collect();
+        let loads = self.slice.loads();
+        let at_start = on_from_start(&loads);
+        let brings = |happens: Vec<Timed>| {
+            let takes = self.takes(&happens);
+            let all = self.deeds(happens, &switched, &at_start);
+            SignalDeeds {
+                spawns: all.spawns,
+                turns: all.turns,
+                takes,
+                ..SignalDeeds::default()
+            }
+        };
+        let after = |events: Vec<Event>| {
+            let happens = events.into_iter().flat_map(|sent| self.slice.happens(sent));
+            brings(happens.collect())
+        };
+        let watches: Vec<SignalWatch> = watched
+            .into_iter()
+            .filter_map(|(own, on_exit, events)| self.watch(own, on_exit, after(events)))
+            .filter(|watch| !watch.deeds.spawns.is_empty())
+            .collect();
+        let own = SliceSignals {
+            loads: brings(loads),
+            watches,
+            ..SliceSignals::default()
+        };
+        let mut events: Vec<StageEvent> = Vec::new();
+        for sent in self.sent_by_stages() {
+            let (entity, event) = (sent.entity, sent.kind);
+            let mut known = events.iter();
+            if known.any(|own| (own.entity, own.event) == (entity, event)) {
+                continue;
+            }
+            events.push(StageEvent {
+                entity,
+                event,
+                deeds: after(vec![sent]),
+            });
+        }
+        only_that_brings(StageSignals { own, events })
+    }
+
+    /// the events that the stages of the encounter send, those that reach the children too first
+    fn sent_by_stages(&self) -> Vec<Event> {
+        let stages = self.script.entities.iter();
+        let stages = stages.filter_map(|entity| entity.stage.as_ref());
+        let actions = stages.flat_map(|stage| stage.start_actions.iter().chain(&stage.end_actions));
+        let mut sent: Vec<Event> = actions.filter_map(sent_by).collect();
+        sent.sort_by_key(|event| !event.recursive);
+        sent
+    }
+
+    /// the things that go in `happens`: their spawner goes off and takes them with it
+    /// (`m_destroySpawnsOnDeactivate`)
+    fn takes(&self, happens: &[Timed]) -> Vec<SignalTake> {
+        let mut takes = Vec::new();
+        for (what, at_s) in happens {
+            let Happening::Reached {
+                entity,
+                kind: DEACTIVATE,
+            } = *what
+            else {
+                continue;
+            };
+            let own = self.script.entity(entity).filter(|own| {
+                let rules = own.spawner.as_ref();
+                rules.is_some_and(|rules| rules.destroys_spawns_on_deactivate)
+            });
+            let brought = own.map_or_else(Vec::new, |own| self.brought_by(own));
+            for choice in brought.into_iter().flat_map(|(choices, _)| choices) {
+                let take = SignalTake {
+                    slice: choice.slice,
+                    at_ms: whole_ms(*at_s),
+                };
+                push_new(&mut takes, take);
+            }
+        }
+        takes
     }
 
     /// the effect volume `area`, once for each group of bodies that it takes; none for one without a
@@ -553,16 +670,7 @@ impl SignalReader<'_> {
             let Some(own) = self.script.entity(entity) else {
                 continue;
             };
-            let Some(rules) = own.spawner.as_ref() else {
-                continue;
-            };
-            let on_enable = own.rules.is_some_and(|rules| rules.spawn_on_enable);
-            let comes_out = match kind {
-                TRIGGER => rules.on_trigger,
-                ACTIVATE => rules.on_initialize || on_enable,
-                _ => false,
-            };
-            if !comes_out {
+            if !comes_out(own, kind) {
                 continue;
             }
             let at_ms = whole_ms(*at_s);
@@ -591,6 +699,7 @@ impl SignalReader<'_> {
                     count: keeps.min(most),
                     places,
                     lap: laps.get(&(entity, at_ms)).copied(),
+                    again_ms: comes_again_ms(own),
                 };
                 push_new(&mut spawns, spawn);
             }
@@ -675,6 +784,48 @@ impl SignalReader<'_> {
     }
 }
 
+/// whether the spawner of `own` spawns as an event of kind `kind` gets to it: one that waits for its
+/// trigger does with that, one that spawns by itself as its entity comes on
+pub(crate) fn comes_out(own: &ScriptEntity, kind: u32) -> bool {
+    let on_enable = own.rules.is_some_and(|rules| rules.spawn_on_enable);
+    own.spawner.as_ref().is_some_and(|rules| match kind {
+        TRIGGER => rules.on_trigger,
+        ACTIVATE => rules.on_initialize || on_enable,
+        _ => false,
+    })
+}
+
+/// the event that the action `action` of a stage sends
+pub(crate) fn sent_by(action: &Action) -> Option<Event> {
+    let Action::EntityEvent {
+        entity,
+        event,
+        recursive,
+        local_player_only,
+    } = action
+    else {
+        return None;
+    };
+    Some(Event {
+        entity: *entity,
+        kind: event_value(*event),
+        recursive: *recursive,
+        local_player_only: *local_player_only,
+    })
+}
+
+/// the entities that are on from the start in `loads`
+fn on_from_start(loads: &[Timed]) -> BTreeSet<u64> {
+    let on = loads.iter().filter_map(|(what, at_s)| match what {
+        Happening::Reached {
+            entity,
+            kind: ACTIVATE,
+        } if *at_s <= 0.0 => Some(*entity),
+        _ => None,
+    });
+    on.collect()
+}
+
 /// what the hit volume `part` sends as it hurts somebody, and its own entity; `None` for another
 /// component
 fn hurt(part: &SlicePart<'_>) -> Option<(u64, Vec<Event>)> {
@@ -743,16 +894,51 @@ fn turns(happens: &[Timed], switched: &[Switched], at_start: &BTreeSet<u64>) -> 
     turns
 }
 
+/// the shortest and longest time until the area spawner of `own` brings another for one that went;
+/// `None` for one that does not keep its number, or whose spawns go as it goes off, as for the mobs
+/// of an area spawner (`area_refill` of the dungeon scripts).
+///
+/// Observed (retail, 643): the ghost lights of Isabella's fight live 9.0 s, 410 went and others came
+/// for them, at most 17 stood
+fn comes_again_ms(own: &ScriptEntity) -> Option<[u64; 2]> {
+    let spawner = own.spawner.as_ref()?;
+    let rules = own.rules.filter(|rules| {
+        let keeps = rules.kind == SpawnerKind::Area && rules.maintain_population;
+        keeps && !spawner.destroys_spawns_on_deactivate
+    })?;
+    Some(rules.respawn_s.map(whole_ms))
+}
+
+/// the entities that one of `deeds` turns on
+fn turned_on<'a>(deeds: impl Iterator<Item = &'a SignalDeeds>) -> BTreeSet<u64> {
+    let turns = deeds.flat_map(|deeds| &deeds.turns);
+    turns
+        .filter(|turn| turn.on)
+        .map(|turn| turn.entity)
+        .collect()
+}
+
+/// `stages` without the watches that nothing turns on, the turns of what is no watch, and the events
+/// that do nothing
+fn only_that_brings(mut stages: StageSignals) -> StageSignals {
+    let turned_on = turned_on(stages.all_deeds());
+    let watches = &mut stages.own.watches;
+    watches.retain(|own| turned_on.contains(&own.entity));
+    let there: BTreeSet<u64> = watches.iter().map(|own| own.entity).collect();
+    let watched = watches.iter_mut().map(|own| &mut own.deeds);
+    let sent = stages.events.iter_mut().map(|sent| &mut sent.deeds);
+    for deeds in watched.chain(sent).chain([&mut stages.own.loads]) {
+        deeds.turns.retain(|turn| there.contains(&turn.entity));
+    }
+    stages.events.retain(|sent| !sent.deeds.is_empty());
+    stages
+}
+
 /// `signals` without the watches and areas that nothing of it turns on, and without the turns of
 /// what is not there. a damage volume opens by itself: only the turn that closes one that a signal
 /// leaves open stays
 fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
-    let turned_on: BTreeSet<u64> = signals
-        .all_deeds()
-        .flat_map(|deeds| &deeds.turns)
-        .filter(|turn| turn.on)
-        .map(|turn| turn.entity)
-        .collect();
+    let turned_on = turned_on(signals.all_deeds());
     signals
         .watches
         .retain(|own| turned_on.contains(&own.entity));
@@ -784,8 +970,8 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
 mod tests {
     use nw_content::dungeon_gates::StopPlace;
     use nw_world::level_script::{
-        AssetRef, DESTROY_GDE_TYPE, Geometry, PREFAB_SPAWNER_TYPE, Spawner, SpawnerRules,
-        slice_script,
+        AssetRef, DESTROY_GDE_TYPE, EncounterStage, Geometry, PREFAB_SPAWNER_TYPE, Spawner,
+        SpawnerRules, TriggerEvent, slice_script,
     };
     use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
 
@@ -898,6 +1084,78 @@ mod tests {
             aliases,
         };
         reader.signals(root, TRAP, true).expect("signals")
+    }
+
+    /// a spawner of an area waits for the trigger of a stage. as it goes off it takes what it brought,
+    /// or it keeps its number until then
+    #[test]
+    fn the_events_of_the_stages_bring_and_take_what_a_spawner_makes() {
+        const STAGE: u64 = 6;
+        const AGAIN_S: [f32; 2] = [2.0, 7.0];
+        let root = slice_of(vec![
+            (ROOT, true, vec![holds_nothing()]),
+            (STAGE, true, vec![holds_nothing()]),
+            (NOW, true, vec![holds_nothing()]),
+            (LATER, true, vec![holds_nothing()]),
+        ]);
+        let sends = |entity, event| Action::EntityEvent {
+            entity,
+            event,
+            recursive: false,
+            local_player_only: false,
+        };
+        let stages = |rules: SpawnerRules, destroys_spawns_on_deactivate: bool| {
+            let spawner = Spawner {
+                destroys_spawns_on_deactivate,
+                ..waits(NOW).1
+            };
+            let mut script = script_with(&root, vec![(NOW, spawner)]);
+            for own in &mut script.entities {
+                if own.id == NOW {
+                    own.rules = Some(rules);
+                }
+                if own.id == STAGE {
+                    own.stage = Some(EncounterStage {
+                        start_actions: vec![
+                            sends(NOW, TriggerEvent::Trigger),
+                            sends(LATER, TriggerEvent::Trigger),
+                        ],
+                        end_actions: vec![sends(NOW, TriggerEvent::Deactivate)],
+                        ..EncounterStage::default()
+                    });
+                }
+            }
+            let assets = TimelineAssets::default();
+            let reader = SignalReader {
+                slice: EventSlice::new(&root, &script, &assets.layers),
+                script: &script,
+                assets: &assets,
+                spawners: &[brings(NOW, &[0.0, 1.0, 2.0])],
+                slice_assets: &HashMap::from([(TRAP.to_owned(), TRAP_ASSET)]),
+                aliases: &Aliases::new(),
+            };
+            reader.stages()
+        };
+        let area = SpawnerRules {
+            kind: SpawnerKind::Area,
+            live_count: 2,
+            respawn_s: AGAIN_S,
+            spawn_on_enable: false,
+            respawn_after_death: false,
+            maintain_population: true,
+        };
+        let kept = stages(area, false);
+        assert_eq!(kept.events.len(), 1, "the other entity does nothing");
+        let brought = kept.event(NOW, TRIGGER).expect("its trigger");
+        assert_eq!((brought.spawns[0].at_ms, brought.spawns[0].count), (0, 2));
+        assert_eq!(brought.spawns[0].again_ms, Some([2_000, 7_000]));
+
+        let taken = stages(area, true);
+        let brought = taken.event(NOW, TRIGGER).expect("its trigger");
+        assert_eq!(brought.spawns[0].again_ms, None);
+        let takes = &taken.event(NOW, DEACTIVATE).expect("its end").takes;
+        assert_eq!(takes.len(), 1);
+        assert_eq!((takes[0].slice.as_str(), takes[0].at_ms), (TRAP, 0));
     }
 
     /// `admiralbrute_cannonstorm_wave`: a side takes its wave from an alias of four slices with 100

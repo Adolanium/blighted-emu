@@ -9,7 +9,7 @@
 //! - **Objects.** One row for each slice that a target, a tile slot, a seasonal group or a held
 //!   spawner ([`nw_world::random_encounters::HoldingObject`], with its loot container) names
 //!   or that stands with an encounter ([`nw_world::dungeon_scripts::StandingMark`]),
-//!   and for each slice that these spawn or that a signal of a tree brings out
+//!   and for each slice that these spawn or that a signal of a tree or an event of a stage brings out
 //!   ([`crate::spell_volumes::signals`]), and for the things of [`BROUGHT_THINGS`], when it has a
 //!   place component and no ALC (a slice with one is a mob, `mob-prefabs`). A target slice that
 //!   only spawns a mob is no object; one that runs an encounter of its own is (Observed:
@@ -33,6 +33,7 @@ use nw_content::combat::{CombatData, CombatRows};
 use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;
+use nw_content::slice_signals::StageSignals;
 use nw_content::town_props::{CreatureSignals, TownPropRow, TownPropsFile};
 use nw_content::tree_things::{BROUGHT_THINGS, is_brought_thing};
 use nw_content::variation_rows::VariationRows;
@@ -70,7 +71,8 @@ use crate::slice_states::{
 use crate::spell_slices::spawn_marks;
 use crate::spell_spawns::brought_by_spells;
 use crate::spell_volumes::signals::{
-    SignalsBySlice, brought_out, creature_signals, tagged_signals, whole_signals,
+    SignalsBySlice, StagesBySlice, brought_by, brought_out, creature_signals, stage_signals,
+    tagged_signals, whole_signals,
 };
 use crate::war_forts::Slice;
 
@@ -186,7 +188,7 @@ struct Rows {
     level_vitals: BTreeMap<String, RowVitals>,
     /// The encounters that run at a difficulty.
     graded: BTreeSet<String>,
-    /// The target slices that spawn a mob.
+    /// The target slices that spawn a mob, and that no stage brings as a thing.
     mobs: BTreeSet<String>,
 }
 
@@ -206,11 +208,14 @@ pub fn build_encounter_slices(
     let roots: Vec<String> = named.encounters.keys().cloned().collect();
     let of_roots = SliceSpawns::of_starts(index, roots.iter().cloned())?;
     let root_signals = tagged_signals(index, &of_roots, &roots)?;
+    let stages = stage_signals(index, &of_roots, &roots)?;
     let assets = index.slice_assets(SLICES_FOLDER)?;
     let creatures = creature_slices(layout, &assets)?;
     let of_creatures = SliceSpawns::of_starts(index, creatures.iter().cloned())?;
     let creature_signals = creature_signals(index, &of_creatures, &creatures)?;
     let mut brought = brought_out(&root_signals);
+    let by_stages = brought_by(stages.values().flat_map(StageSignals::all_deeds));
+    brought.extend(by_stages.iter().cloned());
     brought.extend(brought_out(&creature_signals));
     brought.extend(BROUGHT_THINGS.map(str::to_owned));
     brought.extend(brought_by_spells(index, tables)?);
@@ -234,11 +239,13 @@ pub fn build_encounter_slices(
             .filter(|(_, graded)| **graded)
             .map(|(path, _)| path.clone())
             .collect(),
-        mobs: named.mobs,
+        // the spawner of a cultist of Isabella is a pillar too
+        mobs: &named.mobs - &by_stages,
     };
     let table = |paths: Vec<String>,
                  of: SliceMembers,
-                 mut signals: SignalsBySlice|
+                 mut signals: SignalsBySlice,
+                 mut stages: StagesBySlice|
      -> Result<TownPropsFile, ToolError> {
         let mut file = TownPropsFile::default();
         for (path, slice) in index.read_each(&paths, Slice::read) {
@@ -249,6 +256,7 @@ pub fn build_encounter_slices(
             file.props.push(TownPropRow {
                 asset: hex::encode(asset),
                 signals: signals.remove(&path).unwrap_or_default(),
+                stages: stages.remove(&path).unwrap_or_default(),
                 marks: if is_brought_thing(&path) {
                     spawn_marks(&slice.root).map_err(|source| ToolError::SliceScript {
                         path: path.clone(),
@@ -300,12 +308,13 @@ pub fn build_encounter_slices(
         })
         .collect();
     report.creatures = creatures.len();
-    let files: [(_, _, SliceMembers, _, _); 2] = [
+    let files: [(_, _, SliceMembers, _, _, _); 2] = [
         (
             ENCOUNTER_ROOTS,
             roots,
             root_members,
             root_signals,
+            stages,
             Vec::new(),
         ),
         (
@@ -313,13 +322,14 @@ pub fn build_encounter_slices(
             objects,
             object_members,
             object_signals,
+            StagesBySlice::new(),
             creatures,
         ),
     ];
-    for (place, (file, paths, of, signals, creatures)) in files.into_iter().enumerate() {
+    for (place, (file, paths, of, signals, stages, creatures)) in files.into_iter().enumerate() {
         let table = TownPropsFile {
             creatures,
-            ..table(paths, of, signals)?
+            ..table(paths, of, signals, stages)?
         };
         report.paths[place] = layout.file(file);
         report.rows[place] = table.props.len();

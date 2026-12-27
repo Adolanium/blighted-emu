@@ -69,6 +69,48 @@ impl SliceSignals {
     }
 }
 
+/// what the slice of an encounter brings for its stages
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StageSignals {
+    /// what comes as the encounter comes, and as a body steps in one of its volumes
+    #[serde(default, skip_serializing_if = "SliceSignals::is_empty")]
+    pub own: SliceSignals,
+    /// what the events of its stages do
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<StageEvent>,
+}
+
+impl StageSignals {
+    /// whether it brings nothing
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// what the event of kind `event` does that a stage sends to `entity`
+    pub fn event(&self, entity: u64, event: u32) -> Option<&SignalDeeds> {
+        let mut events = self.events.iter();
+        let sent = events.find(|sent| (sent.entity, sent.event) == (entity, event))?;
+        Some(&sent.deeds)
+    }
+
+    /// every list of deeds it has
+    pub fn all_deeds(&self) -> impl Iterator<Item = &SignalDeeds> {
+        let events = self.events.iter().map(|sent| &sent.deeds);
+        self.own.all_deeds().chain(events)
+    }
+}
+
+/// an event that a stage sends to an entity of the slice (`EntityEventAction`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageEvent {
+    /// the entity
+    pub entity: u64,
+    /// its kind (`m_type`)
+    pub event: u32,
+    /// what it does
+    pub deeds: SignalDeeds,
+}
+
 /// a named trigger of a slice (`TriggerEntityComponent`)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SliceSignal {
@@ -104,6 +146,9 @@ pub struct SignalDeeds {
     /// the watches and areas that go on and off, and the damage volumes that go off
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<SignalTurn>,
+    /// the things that go, as their spawner goes off
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<SignalTake>,
     /// when the slice goes
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone_ms: Option<u64>,
@@ -162,6 +207,16 @@ pub struct SignalStop {
     pub place: StopPlace,
 }
 
+/// things that go
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalTake {
+    /// their slice
+    pub slice: String,
+    /// when
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
 /// slices that come out
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalSpawn {
@@ -184,6 +239,10 @@ pub struct SignalSpawn {
     /// the timeline that brings them again
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lap: Option<SignalLap>,
+    /// the shortest and longest time until another comes for one that went, for an area spawner that
+    /// keeps its number (`m_maintainPopulation`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_ms: Option<[u64; 2]>,
 }
 
 impl SignalSpawn {
@@ -313,6 +372,7 @@ mod tests {
             count: 1,
             places: Vec::new(),
             lap: None,
+            again_ms: None,
         };
         let walls = SignalDeeds {
             spawns: vec![spawn(50), spawn(400), spawn(200)],

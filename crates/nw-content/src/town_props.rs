@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{BuildFile, ContentLayout};
-use crate::slice_signals::SliceSignals;
+use crate::slice_signals::{SliceSignals, StageSignals};
 use crate::spell_slices::SliceMark;
 
 /// The bytes of an asset id.
@@ -109,6 +109,9 @@ pub struct TownPropRow {
     /// what the signals of the trees do in its slice
     #[serde(default, skip_serializing_if = "SliceSignals::is_empty")]
     pub signals: SliceSignals,
+    /// what the slice of an encounter brings for its stages
+    #[serde(default, skip_serializing_if = "StageSignals::is_empty")]
+    pub stages: StageSignals,
     /// the places where its tree spawns
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<SliceMark>,
@@ -147,6 +150,8 @@ pub struct TownProp {
     pub tag_off: Option<[f32; 3]>,
     /// what the signals of the trees do in its slice
     pub signals: SliceSignals,
+    /// what the slice of an encounter brings for its stages
+    pub stages: StageSignals,
     /// the places where its tree spawns
     pub marks: Vec<SliceMark>,
 }
@@ -209,6 +214,7 @@ impl TownProps {
                     nw_tags: row.nw_tags.clone(),
                     tag_off: row.tag_off,
                     signals: row.signals.clone(),
+                    stages: row.stages.clone(),
                     marks: row.marks.clone(),
                 })
             })
