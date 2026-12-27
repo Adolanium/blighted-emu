@@ -232,6 +232,7 @@ fn admit_players(
         [
             load.town[0] + (index % CROWD_ROW) as f32 * CROWD_SPACING_M,
             load.town[1] + (index / CROWD_ROW) as f32 * CROWD_SPACING_M,
+            FLOOR_SEARCH_M,
         ]
     });
     let first_camp = load.first_camp as usize;
@@ -239,11 +240,8 @@ fn admit_players(
     let places = crowd.chain(camps.into_iter().skip(first_camp));
     let gateway = offline_gateway()?;
     let mut clients = Vec::new();
-    for ([x, y], entity) in places.zip(OFFLINE_ENTITY..) {
-        let z = level
-            .ground
-            .floor_at(x, y, FLOOR_SEARCH_M)
-            .unwrap_or_default();
+    for ([x, y, over], entity) in places.zip(OFFLINE_ENTITY..) {
+        let z = level.ground.floor_at(x, y, over).unwrap_or_default();
         let at = Position { x, y, z };
         let connection = ConnectionRef {
             gateway: gateway.clone(),
@@ -264,19 +262,19 @@ fn admit_players(
 }
 
 /// The places of `count` mob camps: spawns of the level in its order, each at least
-/// [`CAMP_SPACING_M`] from the others.
-fn camps(level: &LoadedLevel, count: usize) -> Vec<[f32; 2]> {
-    let mut camps: Vec<[f32; 2]> = Vec::with_capacity(count);
+/// [`CAMP_SPACING_M`] from the others. the height too: a camp can be in a cave
+fn camps(level: &LoadedLevel, count: usize) -> Vec<[f32; 3]> {
+    let mut camps: Vec<[f32; 3]> = Vec::with_capacity(count);
     for spawn in &level.ground.terrain().vitals {
         if camps.len() == count {
             break;
         }
-        let [x, y, _] = spawn.position;
+        let [x, y, z] = spawn.position;
         if camps
             .iter()
             .all(|camp| (camp[0] - x).hypot(camp[1] - y) >= CAMP_SPACING_M)
         {
-            camps.push([x, y]);
+            camps.push([x, y, z]);
         }
     }
     camps
