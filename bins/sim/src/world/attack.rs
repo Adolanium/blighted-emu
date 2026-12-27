@@ -49,7 +49,7 @@ use nw_messages::{
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
-    mob_hit, player_hit, structure_armor_share, weapon_damage_scale,
+    mob_hit, mob_hit_armor_share, player_hit, weapon_damage_scale,
 };
 use uuid::Uuid;
 
@@ -3899,18 +3899,20 @@ impl SimWorld {
     }
 
     /// The share of a hit of `category` by `attacker` that the worn armor of player `number`
-    /// takes off ([`armor_share`] of [`SimWorld::player_armor`] against
-    /// [`SimWorld::attacker_gear_score`]).
+    /// takes off: of [`SimWorld::player_armor`], a mob's hit by [`mob_hit_armor_share`] against
+    /// its level's gear score, else (a player's) by [`armor_share`] against
+    /// [`SimWorld::attacker_gear_score`].
     pub(super) fn worn_armor_share(
         &mut self,
         number: u64,
         attacker: u64,
         category: DamageCategory,
     ) -> f64 {
-        armor_share(
-            self.player_armor(number, category),
-            self.attacker_gear_score(attacker),
-        )
+        let armor = self.player_armor(number, category);
+        match self.mob_gear_score(attacker) {
+            Some(gear_score) => mob_hit_armor_share(armor, gear_score),
+            None => armor_share(armor, self.attacker_gear_score(attacker)),
+        }
     }
 
     /// [`SimWorld::worn_armor_share`] of the hits of each category.
@@ -4056,17 +4058,22 @@ impl SimWorld {
         hit_affixes(row.affix.into_iter().chain(held))
     }
 
+    /// The `GearScore` of the level row (`VitalsLevelData`) of mob or defended object `attacker`;
+    /// `None` for any other attacker.
+    fn mob_gear_score(&mut self, attacker: u64) -> Option<u32> {
+        self.mobs
+            .level(attacker)
+            .or_else(|| self.encounter_objects.defended_level(attacker))
+            .and_then(|level| self.combat.data.level(level))
+            .map(|row| row.gear_score)
+    }
+
     /// The gear score of `attacker` that a defender's armor mitigates: a mob's level row's
     /// `GearScore` (`VitalsLevelData`), a player's weapon in the hand; else (a player of another
     /// sim, a player with no weapon) the weakest weapon gear score, `Min Possible Weapon Gear
     /// Score` (Inferred).
     pub(super) fn attacker_gear_score(&mut self, attacker: u64) -> u32 {
-        let mob = self
-            .mobs
-            .level(attacker)
-            .or_else(|| self.encounter_objects.defended_level(attacker))
-            .and_then(|level| self.combat.data.level(level))
-            .map(|row| row.gear_score);
+        let mob = self.mob_gear_score(attacker);
         let player = self.player_by_number(attacker).and_then(|entity| {
             let (_, gear_score) = self
                 .world
@@ -4083,9 +4090,8 @@ impl SimWorld {
     /// The armor rating of player `number` against a hit of `category`: over its worn armor
     /// items, each item's share of a set (`ArmorRatingScaleFactor`) times its set's physical or
     /// elemental scale factor times the rating of its gear score ([`armor_rating`];
-    /// `ArmorItemDefinitions`). Inferred: the pieces add. Retail check: the four starter pieces
-    /// of gear score 75 (the helmet comes later) against a level 1 sailor (gear score 50) keep
-    /// 0.6091 of a hit; retail kept 0.6006 (live capture 2026-09-12, 3601 scale), 1.4 % apart.
+    /// `ArmorItemDefinitions`). Inferred: the pieces add. Retail check:
+    /// `a_player_keeps_the_retail_share_of_a_mob_hit` of `nw-sim-core`.
     /// A player of another sim (a ghost) rates by the items that show on it, at their base gear
     /// score (Inferred: a ghost carries no gear score).
     pub(super) fn player_armor(&mut self, number: u64, category: DamageCategory) -> f64 {
@@ -4869,7 +4875,7 @@ impl SimWorld {
 
     /// The hit of `intent` on the fort structure `held` it targets (an invasion mob's objective,
     /// [`super::invasions`]): its row's hit after the structure's armor
-    /// ([`structure_armor_share`]). It lands as a hit on a defended object does
+    /// ([`mob_hit_armor_share`]). It lands as a hit on a defended object does
     /// ([`Self::mob_hit_on_object`]).
     pub(super) fn mob_hit_on_structure(
         &mut self,
@@ -4878,7 +4884,7 @@ impl SimWorld {
         held: HeldHit,
     ) {
         let style = self.mob_hit_style(intent, move_hit, None);
-        let share = structure_armor_share(STRUCTURE_ARMOR, self.attacker_gear_score(intent.mob));
+        let share = mob_hit_armor_share(STRUCTURE_ARMOR, self.attacker_gear_score(intent.mob));
         let armor = ArmorShares {
             physical: share,
             elemental: share,
@@ -7914,7 +7920,7 @@ pub(super) mod tests {
         let (mut world, entity) = armored_fight();
         let against = |scale: f64| {
             let armor = 0.35 * scale * armor_rating(KIT_GEAR_SCORE);
-            armor_share(armor, MOB_GEAR_SCORE)
+            mob_hit_armor_share(armor, MOB_GEAR_SCORE)
         };
         let physical = world.worn_armor_share(1, mob(), DamageCategory::Physical);
         assert!((physical - against(SET_SCALE)).abs() < 1e-9, "{physical}");
@@ -7980,7 +7986,7 @@ pub(super) mod tests {
         let share = world.worn_armor_share(1, mob(), DamageCategory::Physical);
         assert!(share > 0.0, "the shield rates");
         assert!(
-            (share - armor_share(armor, MOB_GEAR_SCORE)).abs() < 1e-9,
+            (share - mob_hit_armor_share(armor, MOB_GEAR_SCORE)).abs() < 1e-9,
             "{share}"
         );
     }

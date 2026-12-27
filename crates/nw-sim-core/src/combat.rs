@@ -328,8 +328,8 @@ pub const ARMOR_SET_RATING_EXPONENT: f64 = 1.2;
 /// `Armor Mitigation Exponent` of `playerbaseattributes.pbadb`: the attacker's gear score enters
 /// the mitigation at this power ([`armor_share`]).
 pub const ARMOR_MITIGATION_EXPONENT: f64 = 1.2;
-/// The scale of the attacker's gear score in the mitigation ([`armor_share`]). Observed: the
-/// retail tutorial hits of gear score 60 and 75 weapons on level 1 mobs (armor 109.3362) kept
+/// The scale of the attacker's gear score in the mitigation of a player's hit ([`armor_share`]).
+/// Observed: the retail tutorial hits of gear score 60 and 75 weapons on level 1 mobs (armor 109.3362) kept
 /// 0.70114803 and 0.7540894 of their damage (newchar-retail-2026-09-18, 2071 scale); both give
 /// this value to 8 digits with the exponent 1.2. How it comes from the file's `Physical Armor
 /// Scale Factor` 1850 is Unknown.
@@ -353,19 +353,21 @@ pub fn armor_rating(gear_score: u32) -> f64 {
     f64::from(gear_score).powf(ARMOR_SET_RATING_EXPONENT)
 }
 
-/// The share of a hit that `armor` (a rating) takes off an attacker of gear score `gear_score`:
-/// `armor / (armor + scale × gear score ^ 1.2)` ([`ARMOR_MITIGATION_SCALE`],
+/// The share of a player's hit that `armor` (a rating) takes off an attacker of gear score
+/// `gear_score`: `armor / (armor + scale × gear score ^ 1.2)` ([`ARMOR_MITIGATION_SCALE`],
 /// [`ARMOR_MITIGATION_EXPONENT`]). The form is Inferred from the two retail points it fits; the
 /// file's `Min Armor Mitigation` 0 and `Max Armor Mitigation` 2 are not applied (their use is
-/// Unknown; 2 is no share).
+/// Unknown; 2 is no share). A mob's hit takes [`mob_hit_armor_share`].
 pub fn armor_share(armor: f64, gear_score: u32) -> f64 {
     share_against(armor, ARMOR_MITIGATION_SCALE * rated(gear_score))
 }
 
-/// the share of a mob's hit that the armor of a fort structure takes off, for a mob of gear score
-/// `gear_score`: that of [`armor_share`] without its scale. Observed: the hits of six kinds of
-/// invasion mobs on siege weapons (`a_fort_structure_takes_the_retail_hits_of_the_invasion_mobs`)
-pub fn structure_armor_share(armor: f64, gear_score: u32) -> f64 {
+/// The share of a mob's hit that `armor` takes off, for a mob of gear score `gear_score`: that of
+/// [`armor_share`] without its scale. Observed: the retail 3601 item scale of mob hits on players
+/// (levels 1 to 64 fit to 3 places in hundreds of hits of 55 recordings,
+/// `a_player_keeps_the_retail_share_of_a_mob_hit`) and the hits of six kinds of invasion mobs on
+/// siege weapons (`a_fort_structure_takes_the_retail_hits_of_the_invasion_mobs`).
+pub fn mob_hit_armor_share(armor: f64, gear_score: u32) -> f64 {
     share_against(armor, rated(gear_score))
 }
 
@@ -566,6 +568,25 @@ mod tests {
         assert_eq!(armor_share(0.0, 60), 0.0, "no armor");
     }
 
+    /// retail: the share a player kept of mob hits (3601 item scale), by the armor rating of its
+    /// worn pieces and the mob's level gear score: four heavy starter pieces of gear score 75
+    /// against a level 1 mob (newchar-retail-2026-09-18), and two level 62 hits on tier 5 sets
+    #[test]
+    fn a_player_keeps_the_retail_share_of_a_mob_hit() {
+        const STARTER_ARMOR: f64 = 0.85 * 0.874_996_5;
+        const STARTER_GEAR_SCORE: u32 = 75;
+        const NEAR: f64 = 0.000_5;
+        let hits = [
+            (STARTER_ARMOR * armor_rating(STARTER_GEAR_SCORE), 50, 0.452_7),
+            (911.059_77, 620, 0.711_18),
+            (917.842_38, 620, 0.709_65),
+        ];
+        for (armor, gear_score, kept) in hits {
+            let ours = 1.0 - mob_hit_armor_share(armor, gear_score);
+            assert!((ours - kept).abs() < NEAR, "{armor}: {ours} for {kept}");
+        }
+    }
+
     /// retail: the health a siege weapon (armor 1162) lost to one hit in five recorded invasions;
     /// the base damage of the mob's level, its own and its rank's damage and its row are the
     /// game's data. The hit on the bomber's line is its blast, 1.8 to 2.1 s after the clip began
@@ -589,7 +610,7 @@ mod tests {
                 damage_mod,
                 factor,
             };
-            let hit = mob_hit(&attack, structure_armor_share(ARMOR, gear_score));
+            let hit = mob_hit(&attack, mob_hit_armor_share(ARMOR, gear_score));
             let off = f64::from(hit.amount) / retail - 1.0;
             assert!(off.abs() < NEAR, "{mob}: {} for {retail}", hit.amount);
         }
