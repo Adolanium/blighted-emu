@@ -1767,9 +1767,9 @@ pub(super) mod tests {
 
     /// A thrown spell as its row and its prefab have it: speed (m/s), fall (m/s²), the metres
     /// before the fall, the height it leaves over the feet and its launch pitch (degrees up).
-    type Throw = (&'static str, f32, f32, f32, f32, f32);
+    pub(in crate::world) type Throw = (&'static str, f32, f32, f32, f32, f32);
     /// The throws that reach a body 10 m away at a flat aim.
-    const THROWS: [Throw; 6] = [
+    pub(in crate::world) const THROWS: [Throw; 6] = [
         ("sticky bomb", 20.0, 18.0, 0.0, 1.75, 10.0),
         ("mortar charge", 30.0, 30.0, 5.0, 0.9, 0.0),
         ("fire grenade", 25.0, 13.0, 0.0, 0.9, 0.0),
@@ -1778,12 +1778,13 @@ pub(super) mod tests {
         ("thrown torch", 20.0, 5.0, 2.0, 1.6, 0.0),
     ];
 
-    /// Where `throw` ends on `ground` at a flat aim with a body 10 m north of the thrower.
-    fn thrown(ground: impl nw_sim_core::Ground + Send + Sync + 'static, throw: Throw) -> ShotEnd {
+    /// The shot of `throw`, and the line of a flat aim north of a thrower with its feet at
+    /// `feet`.
+    pub(in crate::world) fn lobbed(throw: Throw, feet: Position) -> (Shot, ShotLine) {
         let (_, base_speed_mps, gravity_mps2, drop_after_m, height_m, pitch_deg) = throw;
         let shot = Shot::projectile(
             50.0,
-            0.33,
+            THROW_RADIUS_M,
             Flight {
                 base_speed_mps,
                 extra_speed_mps: 0.0,
@@ -1794,42 +1795,68 @@ pub(super) mod tests {
             },
         )
         .with_drop_after(drop_after_m);
-        let feet = Position { z: 0.0, ..FROM };
         let from = Position {
-            z: height_m - PLAYER_CAPSULE.height_m * HALF,
+            z: feet.z + height_m - PLAYER_CAPSULE.height_m * HALF,
             ..feet
         };
         let aim = AimLine {
             yaw: 0.0,
             pitch: -pitch_deg.to_radians(),
         };
-        let body = [(
-            1,
-            Position {
-                y: FROM.y + 10.0,
-                ..feet
-            },
-            BODY,
-        )];
+        (shot, (from, aim))
+    }
+
+    /// The radius of each of [`THROWS`].
+    const THROW_RADIUS_M: f32 = 0.33;
+    /// How far north of its thrower the body of [`thrown`] stands.
+    const THROWN_AT_M: f32 = 10.0;
+
+    /// Where `throw` ends on `ground` with a body [`THROWN_AT_M`] ahead: with the body in line
+    /// given, and as a shot in the air takes its stop, with none.
+    fn thrown(
+        ground: impl nw_sim_core::Ground + Send + Sync + 'static,
+        throw: Throw,
+    ) -> [ShotEnd; 2] {
+        let feet = Position { z: 0.0, ..FROM };
+        let (shot, (from, aim)) = lobbed(throw, feet);
+        let ahead = Position {
+            y: feet.y + THROWN_AT_M,
+            ..feet
+        };
+        let body = [(1, ahead, BODY)];
         let met = first_on_line(&shot, from, aim, &body);
         assert!(met.is_some(), "{} passes over the body", throw.0);
-        world_on(ground).shot_stop(&shot, (from, aim), met, &body)
+        let world = world_on(ground);
+        [
+            world.shot_stop(&shot, (from, aim), met, &body),
+            world.shot_stop(&shot, (from, aim), None, &[]),
+        ]
     }
 
     #[test]
     fn a_throw_on_a_floor_of_the_level_reaches_the_body_in_line() {
+        let near_side_m = THROWN_AT_M - BODY.radius_m - THROW_RADIUS_M;
         for throw in THROWS {
-            let end = thrown(SolidFloor(0.0), throw);
-            assert!(matches!(end, ShotEnd::Body { .. }), "{}: {end:?}", throw.0);
+            let [aimed, alone] = thrown(SolidFloor(0.0), throw);
+            assert!(
+                matches!(aimed, ShotEnd::Body { .. }),
+                "{}: {aimed:?}",
+                throw.0
+            );
+            assert!(
+                matches!(alone, ShotEnd::Level { stop, .. } if stop.along_m >= near_side_m),
+                "{}: {alone:?}",
+                throw.0
+            );
         }
     }
 
     #[test]
     fn a_wall_stops_a_lob_only_when_the_arc_meets_it() {
         // The sticky bomb passes [`WALL_M`] / 2 about 2 m up, the straight line to its end 1.5 m.
-        let under = thrown(LowWall { top_m: 1.8 }, THROWS[0]);
+        let [under, _] = thrown(LowWall { top_m: 1.8 }, THROWS[0]);
         assert!(matches!(under, ShotEnd::Body { .. }), "{under:?}");
-        let in_it = thrown(LowWall { top_m: 2.5 }, THROWS[0]);
+        let [in_it, _] = thrown(LowWall { top_m: 2.5 }, THROWS[0]);
         assert!(
             matches!(in_it, ShotEnd::Level { stop, .. } if stop.entity == Some(PERIMETER)),
             "{in_it:?}"

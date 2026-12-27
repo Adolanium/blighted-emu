@@ -9127,6 +9127,39 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_throw_in_the_air_hurts_the_mob_on_a_floor_of_the_level() {
+        use crate::world::mob_timeline::yaw_toward;
+        use crate::world::projectile::tests::{SolidFloor, THROWS, lobbed};
+
+        /// The flight of the throw is under a second.
+        const TICKS: u64 = 40;
+        let mut world = fight_at(MOB_X + 10.0);
+        tick(&mut world, NOW);
+        let place = world.mobs.places(mob()).expect("a mob").0;
+        world.ground = Arc::new(SolidFloor(place.z));
+        let feet = Position {
+            x: place.x + 10.0,
+            ..place
+        };
+        let (shot, (from, mut aim)) = lobbed(THROWS[0], feet);
+        aim.yaw = yaw_toward(from, place);
+        world.send_in_air(
+            &connection(1),
+            (shot, ShotHit::plain(LIGHT)),
+            (from, aim),
+            None,
+            NOW,
+        );
+        let results: Vec<_> = (1..=TICKS)
+            .flat_map(|tick| world.projectile_flights_due(NOW + tick * crate::config::TICK_MS))
+            .collect();
+        assert!(
+            matches!(results[..], [Ok(AttackOutcome::Hit { .. })]),
+            "{results:?}"
+        );
+    }
+
     /// a test arrow
     fn arrow() -> Shot {
         Shot::projectile(
