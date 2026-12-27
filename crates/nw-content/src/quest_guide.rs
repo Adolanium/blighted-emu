@@ -16,7 +16,9 @@
 //!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and the
 //!   vitals spawns of the mobs that count as the `KillEnemyType` of a kill
 //!   ([`KillTypes::spawn_counts`], the sim's rule; with `EnforceLocationRequirement`, only the
-//!   spawns in the territories of its `POITag`). At most
+//!   spawns in the territories of its `POITag`). Where the level's spawns give a kill or an item's
+//!   enemy no place, the places are those of the dungeon scripts of the task's game mode (of each
+//!   mode of the level for a task without one). At most
 //!   [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
 //! - Each NPC that gives, takes or talks in an objective and has a place in the level: its
 //!   `NPCData.GenericName` and the place of its first NPC record (else of a capital whose variant
@@ -196,6 +198,8 @@ pub struct LevelRecords {
     pub charts: MusicCharts,
     /// The quick course paths, by lowercase course id.
     pub courses: HashMap<String, CoursePath>,
+    /// the mobs that the level's dungeon scripts spawn, each with its game mode's `GameModeID`
+    pub script_spawns: Vec<(String, LevelSpawn)>,
 }
 
 /// The path of a quick course.
@@ -293,6 +297,7 @@ struct LevelIndex<'a> {
     kill_types: KillTypes,
     course_rules: QuickCourseRules,
     courses: &'a HashMap<String, CoursePath>,
+    script_spawns: &'a [(String, LevelSpawn)],
 }
 
 impl<'a> LevelIndex<'a> {
@@ -367,7 +372,59 @@ impl<'a> LevelIndex<'a> {
             kill_types: KillTypes::from_tables(tables),
             course_rules: QuickCourseRules::from_tables(tables),
             courses: &level.courses,
+            script_spawns: &level.script_spawns,
         }
+    }
+
+    /// the level's spawns of the mobs that count as `enemy`
+    fn spawns_of<'i>(&'i self, enemy: &'i str) -> impl Iterator<Item = &'a LevelSpawn> + 'i {
+        self.spawns
+            .iter()
+            .filter(move |((vitals, category), _)| {
+                self.kill_types.spawn_counts(enemy, *vitals, *category)
+            })
+            .flat_map(|(_, spawns)| spawns.iter().copied())
+    }
+
+    /// where the level's dungeon scripts of game mode `mode` (of each mode without one) spawn a
+    /// mob that counts as `enemy` in the territories `wanted`, each place once, at most
+    /// [`MAX_TASK_PLACES`]
+    fn script_places(
+        &self,
+        enemy: &str,
+        mode: Option<&str>,
+        wanted: Option<&[u32]>,
+    ) -> Vec<[f32; 2]> {
+        let mut places: Vec<[f32; 2]> = Vec::new();
+        for (own, spawn) in self.script_spawns {
+            if places.len() == MAX_TASK_PLACES {
+                break;
+            }
+            let place = flat(spawn.place);
+            if mode.is_none_or(|mode| own.eq_ignore_ascii_case(mode))
+                && !places.contains(&place)
+                && self
+                    .kill_types
+                    .spawn_counts(enemy, spawn.vitals, spawn.category)
+                && in_territories(spawn, wanted)
+            {
+                places.push(place);
+            }
+        }
+        places
+    }
+
+    /// the kills of the enemies of the item of `row` that only the level's dungeon scripts bring
+    fn script_kills(&self, row: &ObjectiveTasks) -> Vec<GuideSource> {
+        let mode = filled(row.game_mode_id.as_ref());
+        categories_of(row.item_drop_vc.as_deref().unwrap_or_default())
+            .into_iter()
+            .filter(|enemy| self.spawns_of(enemy).next().is_none())
+            .filter_map(|enemy| {
+                let places = self.script_places(&enemy, mode, None);
+                (!places.is_empty()).then_some(GuideSource::Kill { enemy, places })
+            })
+            .collect()
     }
 
     fn npc(&self, npc: &str) -> Option<Place> {
@@ -1156,6 +1213,7 @@ fn guide_task(
         .unwrap_or_default()
         .then_some(tag_territories.as_slice())
         .filter(|territories| !territories.is_empty());
+    let mut scripted = Vec::new();
     let territories = tag_territories.iter().copied().chain(territory_of(row));
     found.extend(
         territories
@@ -1163,31 +1221,32 @@ fn guide_task(
     );
     match &kind {
         TaskKind::Talk { npc, .. } => found.extend(places.npc(npc).map(flat)),
-        TaskKind::Kill { enemy } => found.extend(
-            places
-                .spawns
-                .iter()
-                .filter(|((vitals, category), _)| {
-                    places.kill_types.spawn_counts(enemy, *vitals, *category)
-                })
-                .flat_map(|(_, spawns)| spawns.iter())
-                .filter(|spawn| {
-                    kill_territories.is_none_or(|wanted| {
-                        spawn
-                            .territories
-                            .iter()
-                            .any(|territory| wanted.contains(&u32::from(*territory)))
-                    })
-                })
-                .map(|spawn| flat(spawn.place)),
-        ),
+        TaskKind::Kill { enemy } => {
+            let mut spawned = places
+                .spawns_of(enemy)
+                .filter(|spawn| in_territories(spawn, kill_territories))
+                .map(|spawn| flat(spawn.place))
+                .peekable();
+            if spawned.peek().is_none() {
+                let mode = filled(row.game_mode_id.as_ref());
+                scripted = places.script_places(enemy, mode, kill_territories);
+            }
+            found.extend(spawned);
+        }
         _ => {}
     }
+    // a script's places keep the game mode sources of a task that has no other place
+    let unplaced = found.is_empty();
     let mut unique: Vec<[f32; 2]> = Vec::new();
-    for place in found {
+    for place in found.into_iter().chain(scripted) {
         if unique.len() < MAX_TASK_PLACES && !unique.contains(&place) {
             unique.push(place);
         }
+    }
+    let mut sources = task_sources(row, &kind, unplaced, joins);
+    // after the game mode sources, which a script's kill must not take away
+    if matches!(kind, TaskKind::Have { .. }) {
+        sources.extend(places.script_kills(row));
     }
     GuideTask {
         id: row.task_id.clone(),
@@ -1196,12 +1255,23 @@ fn guide_task(
             .and_then(|qty| u32::try_from(qty).ok())
             .filter(|qty| *qty > 0)
             .unwrap_or(DEFAULT_COUNT),
-        sources: task_sources(row, &kind, unique.is_empty(), joins),
+        sources,
         mode: filled(row.game_mode_id.as_ref()).map(str::to_owned),
         kind,
         places: unique,
         choices: Vec::new(),
     }
+}
+
+/// whether `spawn` stands in one of the territories `wanted`; each spawn does when none is
+/// wanted
+fn in_territories(spawn: &LevelSpawn, wanted: Option<&[u32]>) -> bool {
+    wanted.is_none_or(|wanted| {
+        spawn
+            .territories
+            .iter()
+            .any(|territory| wanted.contains(&u32::from(*territory)))
+    })
 }
 
 /// What the step `kind` of leaf task `row` can be done with; `unplaced`: the data gives the task
@@ -1777,6 +1847,67 @@ mod tests {
 
     fn guide() -> QuestGuide {
         from_tables(&tables(), &level())
+    }
+
+    /// `Torso_Boss` of the Reekwater dungeon stands in no level spawn, only in its script
+    #[test]
+    fn a_boss_that_only_a_script_brings_has_the_script_s_place_in_its_game_mode() {
+        const BOSS: &str = "Torso_Boss";
+        const MODE: &str = "DungeonReekwater00";
+        // the place of the `Boss_Encounter` stage's spawn
+        const STAGE_PLACE: Place = [923.501_5, 806.881_8, 175.201_64];
+        let script_spawn = |mode: &str, place: Place| {
+            let spawn = LevelSpawn {
+                vitals: lowercase_crc32(BOSS),
+                category: lowercase_crc32(BOSS),
+                place,
+                territories: Vec::new(),
+            };
+            (mode.to_owned(), spawn)
+        };
+        let mut tables = tables();
+        tables.vitals_base_data[0].rows.push(vitals(BOSS, BOSS));
+        for row in &mut tables.objective_tasks[0].rows {
+            if row.task_id == "01_Intro_Kill" {
+                row.kill_enemy_type = Some(BOSS.to_owned());
+                row.game_mode_id = Some(MODE.to_owned());
+                row.poi_tag = None;
+            }
+            if row.task_id == "01_Intro_Have" {
+                row.item_drop_vc = Some(BOSS.to_owned());
+                row.game_mode_id = Some(MODE.to_owned());
+            }
+        }
+        let mut level = level();
+        level.script_spawns = vec![
+            script_spawn("DungeonAmrine", TALKER_PLACE),
+            script_spawn(MODE, STAGE_PLACE),
+        ];
+        let at = [STAGE_PLACE[0], STAGE_PLACE[1]];
+        let guide = from_tables(&tables, &level);
+        let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
+        assert_eq!(tasks[0].places, [at]);
+        let kill = GuideSource::Kill {
+            enemy: BOSS.to_owned(),
+            places: vec![at],
+        };
+        let have = tasks
+            .iter()
+            .find(|task| task.id == "01_Intro_Have")
+            .expect("the item task");
+        assert!(have.sources.contains(&kill), "{:?}", have.sources);
+        level.spawns.push(LevelSpawn {
+            vitals: lowercase_crc32(BOSS),
+            place: GIVER_PLACE,
+            ..LevelSpawn::default()
+        });
+        let guide = from_tables(&tables, &level);
+        let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
+        assert_eq!(
+            tasks[0].places,
+            [[GIVER_PLACE[0], GIVER_PLACE[1]]],
+            "a spawn of the level stands for the script's"
+        );
     }
 
     #[test]
