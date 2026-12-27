@@ -1104,6 +1104,8 @@ pub struct ScriptEntity {
     pub detection_shape_entity: Option<u64>,
     /// that shape itself counts, not the box around it (`m_enableLyShapeDetection`)
     pub detects_exact_shape: bool,
+    /// it takes what stands over or under that shape too (`m_ignoreHeight`)
+    pub detects_any_height: bool,
     /// The shape of its engine shape component, centred on it ([`engine_shape`]).
     pub shape: Option<Geometry>,
     /// It holds a behaviour tree: it is a creature that acts.
@@ -1893,6 +1895,7 @@ struct Names {
     detection_offset: u32,
     shape_entity: u32,
     exact_shape: u32,
+    ignore_height: u32,
     radius: u32,
     loot_table: u32,
     live_count: u32,
@@ -2001,6 +2004,7 @@ impl Names {
             detection_offset: DETECTION_OFFSET_NAME,
             shape_entity: lowercase_crc32("m_shapeEntityID"),
             exact_shape: lowercase_crc32("m_enableLyShapeDetection"),
+            ignore_height: lowercase_crc32("m_ignoreHeight"),
             radius: lowercase_crc32("m_radius"),
             loot_table: lowercase_crc32("m_lootTableId"),
             live_count: lowercase_crc32("m_liveCount"),
@@ -3060,6 +3064,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     .transpose()?
                     .flatten();
                 read.detects_exact_shape = flag(component, names.exact_shape)?;
+                read.detects_any_height = flag(component, names.ignore_height)?;
             }
             PROJECTILE_COMPONENT_TYPE => {
                 read.collision = component
@@ -3387,12 +3392,13 @@ pub(crate) mod tests {
         let taken = detector(vec![
             id_holder("m_shapeEntityID", SHAPE),
             value("m_enableLyShapeDetection", &[1]),
+            value("m_ignoreHeight", &[1]),
         ]);
         assert_eq!(taken.detection_shape_entity, Some(SHAPE));
-        assert!(taken.detects_exact_shape);
+        assert!(taken.detects_exact_shape && taken.detects_any_height);
         let own = detector(vec![id_holder("m_shapeEntityID", NO_ENTITY)]);
         assert_eq!(own.detection_shape_entity, None);
-        assert!(!own.detects_exact_shape);
+        assert!(!own.detects_exact_shape && !own.detects_any_height);
     }
 
     /// An inactive spawner stays off unless an event of its slice activates it.

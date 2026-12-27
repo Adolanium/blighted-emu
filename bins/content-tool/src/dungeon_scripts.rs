@@ -1377,6 +1377,10 @@ pub(crate) fn area_volume(
 /// the server sends of the tutorial's volumes, 5 recordings): the arena's wall, 1 m thin and
 /// turned by 16 degrees, took the player 3.1 to 4.3 m before its middle, its box 3.8 m; the
 /// balls of 10 m took the player 9.3 to 10.4 m from theirs.
+///
+/// Observed (retail, the lightning field of the open world, whose volume has `m_ignoreHeight`): in
+/// 4 recordings the player got its effect 4.2 to 4.8 m under the foot of its prism, and held it
+/// under the foot in 60 of 106 samples; outside its polygon in 3 of 864.
 pub(crate) fn shape_of_area(
     script: &SliceScript,
     entity: &ScriptEntity,
@@ -1403,7 +1407,54 @@ pub(crate) fn shape_of_area(
     };
     let shape = named.or_else(own).or_else(|| engine_shape(entity))?;
     let ball = matches!(shape.shape, Geometry::Sphere { .. });
+    let shape = if entity.detects_any_height {
+        Detector {
+            shape: at_any_height(shape.shape),
+            ..shape
+        }
+    } else {
+        shape
+    };
     Some((shape, !entity.detects_exact_shape && !ball))
+}
+
+/// so far over and under its place an area that ignores the height reaches, metres: the half height
+/// of the boxes that the slices themselves give such prisms
+const ANY_HEIGHT_M: f32 = 500.0;
+
+/// `shape`, which stands upright, with no end over or under it
+fn at_any_height(shape: Geometry) -> Geometry {
+    let column = |[x, y, _]: [f32; 3], radius| Geometry::Cylinder {
+        from: [x, y, -ANY_HEIGHT_M],
+        to: [x, y, ANY_HEIGHT_M],
+        radius,
+    };
+    match shape {
+        Geometry::Sphere { radius } => column([0.0; 3], radius),
+        Geometry::Capsule { from, radius, .. } | Geometry::Cylinder { from, radius, .. } => {
+            column(from, radius)
+        }
+        Geometry::Box {
+            half_extents: [x, y, _],
+        } => Geometry::Box {
+            half_extents: [x, y, ANY_HEIGHT_M],
+        },
+        // a prism: its foot is at 0
+        Geometry::Mesh {
+            mut points,
+            triangles,
+        } => {
+            for [_, _, z] in &mut points {
+                *z = if *z > 0.0 {
+                    ANY_HEIGHT_M
+                } else {
+                    -ANY_HEIGHT_M
+                };
+            }
+            Geometry::Mesh { points, triangles }
+        }
+        other => other,
+    }
 }
 
 /// The box around `volume` along the axes of its space.
@@ -3398,6 +3449,55 @@ mod tests {
         assert!(holds(&boxed, half_box_m - 0.1) && !holds(&boxed, half_box_m + 0.1));
         let own = volume(&script(ball, None, true));
         assert!(own.contains([0.5, 0.0, 0.0]) && !holds(&own, 0.0));
+    }
+
+    /// the lightning field gives its effect to a player under the foot of its prism
+    #[test]
+    fn an_area_that_ignores_the_height_takes_what_is_over_and_under_it() {
+        const SIDE_M: f32 = 4.0;
+        const FAR_M: f32 = 100.0;
+        let prism = nw_world::effect_areas::prism_mesh(
+            &[[0.0, 0.0], [SIDE_M, 0.0], [SIDE_M, SIDE_M], [0.0, SIDE_M]],
+            1.0,
+        )
+        .expect("a prism");
+        let shapes = [
+            prism,
+            Geometry::Sphere { radius: SIDE_M },
+            Geometry::Capsule {
+                from: [0.0, 0.0, -1.0],
+                to: [0.0, 0.0, 1.0],
+                radius: SIDE_M,
+            },
+            Geometry::Box {
+                half_extents: [SIDE_M; 3],
+            },
+        ];
+        for shape in shapes {
+            let holds = |any_height: bool, point: [f32; 3]| {
+                let area = ScriptEntity {
+                    shape: Some(shape.clone()),
+                    detects_exact_shape: true,
+                    detects_any_height: any_height,
+                    ..ScriptEntity::default()
+                };
+                let script = SliceScript::default();
+                let (volume, _) =
+                    shape_of_area(&script, &area, |_| nw_world::collision::IDENTITY_AFFINE)
+                        .expect("a volume");
+                match &volume.shape {
+                    Geometry::Mesh { points, triangles } => {
+                        nw_world::effect_areas::mesh_contains(points, triangles, point)
+                    }
+                    _ => volume.contains(point),
+                }
+            };
+            for height in [-FAR_M, FAR_M] {
+                assert!(holds(true, [2.0, 1.0, height]), "{shape:?}");
+                assert!(!holds(true, [2.0, SIDE_M + 1.0, height]), "{shape:?}");
+                assert!(!holds(false, [2.0, 1.0, height]), "{shape:?}");
+            }
+        }
     }
 
     /// An area spawner that keeps its population refills at its location entities in its
