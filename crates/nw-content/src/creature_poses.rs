@@ -7,7 +7,8 @@
 //! as i16 LE. A sample of one joint is its move from the bind pose in the creature's root space:
 //! a quaternion and a translation ([`JOINT_VALUES`] values). Applied to a volume of the bind
 //! pose it gives the volume of the animated pose. A clip is sampled [`STEPS_PER_S`] times a
-//! second and shared by every creature of its skeleton.
+//! second and shared by every creature of its skeleton. A joint that stays still in a clip has
+//! one sample, and joints with equal samples share them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::layout::write_atomic;
 
 /// The first bytes of the file; the digits count its format.
-pub const MAGIC: &[u8; 8] = b"NWPOSE01";
+pub const MAGIC: &[u8; 8] = b"NWPOSE02";
 /// Samples of a clip per second.
 pub const STEPS_PER_S: f32 = 15.0;
 /// The values of one joint in one sample: rotation x, y, z, w and translation x, y, z.
@@ -59,15 +60,22 @@ pub enum CreaturePosesError {
     Json(#[from] serde_json::Error),
 }
 
-/// One sampled clip.
+/// The samples of one joint in one clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoseCurve(
+    /// Its first sample, counted in samples of [`JOINT_VALUES`] values.
+    pub u32,
+    /// The joint moves in the clip: a sample each step, else one for all.
+    pub bool,
+);
+
+/// One sampled clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoseTrack {
-    /// Where its samples start in the values.
-    pub at: u64,
     /// Its samples: one each step, and one at its end.
     pub steps: u32,
-    /// The joints of a sample.
-    pub joints: u16,
+    /// The samples of each joint.
+    pub joints: Vec<PoseCurve>,
     /// Its length.
     pub duration_ms: u32,
 }
@@ -116,8 +124,8 @@ pub struct PosedCreature {
     pub asset: String,
     /// Its set.
     pub set: u32,
-    /// The joint of each of its hit volumes, as a place in a sample; `None` for a volume on a
-    /// joint its skeleton does not have, which stays at the root.
+    /// The joint of each of its hit volumes, as a place in the joints of a track; `None` for a
+    /// volume on a joint its skeleton does not have, which stays at the root.
     pub joints: Vec<Option<u16>>,
 }
 
@@ -224,8 +232,11 @@ impl PoseTable {
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         let whole = index.tracks.iter().all(|track| {
-            let length = u64::from(track.steps) * u64::from(track.joints) * JOINT_VALUES as u64;
-            track.steps > 0 && track.at.saturating_add(length) <= values.len() as u64
+            track.steps > 0
+                && track.joints.iter().all(|&PoseCurve(at, moves)| {
+                    let samples = if moves { u64::from(track.steps) } else { 1 };
+                    (u64::from(at) + samples) * JOINT_VALUES as u64 <= values.len() as u64
+                })
         });
         let known = index
             .creatures
@@ -316,21 +327,28 @@ impl CreaturePose {
             .map(|joint| {
                 joint
                     .zip(sample.as_ref())
-                    .map_or(Rigid::IDENTITY, |(joint, (from, to, share))| {
-                        let at = usize::from(joint) * JOINT_VALUES;
-                        moved(&from[at..]).blend(&moved(&to[at..]), *share)
+                    .and_then(|(joint, &(track, step, next, share))| {
+                        let &PoseCurve(at, moves) = track.joints.get(usize::from(joint))?;
+                        let joint_at = |step: u32| {
+                            let step = if moves { step } else { 0 };
+                            let at = (at as usize + step as usize) * JOINT_VALUES;
+                            self.table.values.get(at..at + JOINT_VALUES).map(moved)
+                        };
+                        Some(joint_at(step)?.blend(&joint_at(next)?, share))
                     })
+                    .unwrap_or(Rigid::IDENTITY)
             })
             .collect()
     }
 
-    /// The two samples around the pose of `clips` at `time_s` and how far it is between them.
+    /// The track of the pose of `clips` at `time_s`, its two steps around that time and how far
+    /// it is between them.
     fn sample(
         &self,
         clips: &[PoseClip],
         time_s: f32,
         speed_mps: f32,
-    ) -> Option<(&[i16], &[i16], f32)> {
+    ) -> Option<(&PoseTrack, u32, u32, f32)> {
         let clip = clips
             .iter()
             .rev()
@@ -363,12 +381,7 @@ impl CreaturePose {
         } else {
             0.0
         };
-        let length = usize::from(track.joints) * JOINT_VALUES;
-        let values = |step: u32| {
-            let at = usize::try_from(track.at).ok()? + step as usize * length;
-            self.table.values.get(at..at + length)
-        };
-        Some((values(step)?, values(next)?, share))
+        Some((track, step, next, share))
     }
 }
 
@@ -399,15 +412,14 @@ mod tests {
                 })
             })
             .collect();
-        let turned = values.len() as u64;
+        let turned = steps;
         values.extend(sample_values(&Rigid {
             rotation: quat_about_z(std::f32::consts::FRAC_PI_2),
             translation: [0.0; 3],
         }));
-        let track = |at, steps, duration_ms| PoseTrack {
-            at,
+        let track = |curve, steps, duration_ms| PoseTrack {
             steps,
-            joints: 1,
+            joints: vec![curve],
             duration_ms,
         };
         let clip = |choices, looped| PoseClip {
@@ -420,7 +432,11 @@ mod tests {
         let choice = |track, pace_mm_s| PoseChoice { track, pace_mm_s };
         PoseTable {
             index: PoseIndex {
-                tracks: vec![track(0, steps, DURATION_MS), track(turned, 1, 0)],
+                tracks: vec![
+                    track(PoseCurve(0, true), steps, DURATION_MS),
+                    // still through its second: one sample
+                    track(PoseCurve(turned, false), steps, DURATION_MS),
+                ],
                 sets: vec![PoseSet {
                     fallbacks: vec![IDLE],
                     fragments: BTreeMap::from([

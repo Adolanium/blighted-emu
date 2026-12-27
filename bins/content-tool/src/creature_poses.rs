@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::creature_poses::{
-    PoseChoice, PoseClip, PoseOptions, PoseSet, PoseTable, PoseTrack, PosedCreature, sample_values,
-    step_count, step_time_s,
+    JOINT_VALUES, PoseChoice, PoseClip, PoseCurve, PoseOptions, PoseSet, PoseTable, PoseTrack,
+    PosedCreature, sample_values, step_count, step_time_s,
 };
 use nw_formats::caf::Caf;
 use nw_formats::mannequin::{AnimClip, AnimDatabase, Fragment};
@@ -62,6 +62,7 @@ pub(crate) fn pose_table(
         lengths,
         table: PoseTable::default(),
         tracks: HashMap::new(),
+        curves: HashMap::new(),
     };
     let mut sets = HashMap::new();
     for slice in slices {
@@ -103,6 +104,32 @@ struct Builder<'a> {
     lengths: &'a ClipLengths,
     table: PoseTable,
     tracks: Tracks<'a>,
+    curves: Curves,
+}
+
+/// The first sample of each run of samples in the table.
+type Curves = HashMap<Vec<i16>, u32>;
+
+/// Keeps the samples `column` of one joint in `values`: one sample of a joint that stays still,
+/// and equal runs once.
+fn keep_curve(
+    values: &mut Vec<i16>,
+    curves: &mut Curves,
+    mut column: Vec<i16>,
+) -> Option<PoseCurve> {
+    let moves = column
+        .chunks_exact(JOINT_VALUES)
+        .any(|sample| sample != &column[..JOINT_VALUES]);
+    if !moves {
+        column.truncate(JOINT_VALUES);
+    }
+    if let Some(&at) = curves.get(&column) {
+        return Some(PoseCurve(at, moves));
+    }
+    let at = u32::try_from(values.len() / JOINT_VALUES).ok()?;
+    values.extend_from_slice(&column);
+    curves.insert(column, at);
+    Some(PoseCurve(at, moves))
 }
 
 impl<'a> Builder<'a> {
@@ -232,15 +259,15 @@ impl<'a> Builder<'a> {
     fn sample(&mut self, skeleton: &Skeleton, joints: &[usize], caf: &Caf) -> Option<PoseChoice> {
         let duration_s = caf.duration_s().max(0.0);
         let steps = step_count(duration_s);
-        let at = self.table.values.len() as u64;
+        let mut columns = vec![Vec::new(); joints.len()];
         for step in 0..steps {
             let pose = skeleton.pose(caf, caf.frame_at(step_time_s(step, duration_s)));
             let from_root = pose.first()?.inverse();
-            for &joint in joints {
+            for (&joint, column) in joints.iter().zip(&mut columns) {
                 let delta = from_root
                     .then_local(&pose[joint])
                     .then_local(&skeleton.joints[joint].bind_model.inverse());
-                self.table.values.extend(sample_values(&delta));
+                column.extend(sample_values(&delta));
             }
         }
         let moving = skeleton.joints.iter().take(ROOT_JOINTS).position(|joint| {
@@ -257,11 +284,14 @@ impl<'a> Builder<'a> {
             let pace = (f64::from(pace) * MILLI).round() as u32;
             pace
         });
+        let curves = columns
+            .into_iter()
+            .map(|column| keep_curve(&mut self.table.values, &mut self.curves, column))
+            .collect::<Option<Vec<_>>>()?;
         let track = u32::try_from(self.table.index.tracks.len()).ok()?;
         self.table.index.tracks.push(PoseTrack {
-            at,
             steps,
-            joints: u16::try_from(joints.len()).ok()?,
+            joints: curves,
             duration_ms: {
                 // a clip is seconds long
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -300,6 +330,18 @@ mod tests {
             bind_model: place(up_m),
             bind_local: place(up_m),
         }
+    }
+
+    #[test]
+    fn a_still_joint_has_one_sample_and_equal_samples_are_kept_once() {
+        let (still, moving) = ([1_i16; JOINT_VALUES], [2_i16; JOINT_VALUES]);
+        let (mut values, mut curves) = (Vec::new(), Curves::new());
+        let mut keep = |column: Vec<i16>| keep_curve(&mut values, &mut curves, column);
+        assert_eq!(keep([still, still].concat()), Some(PoseCurve(0, false)));
+        assert_eq!(keep([still, moving].concat()), Some(PoseCurve(1, true)));
+        assert_eq!(keep([still, moving].concat()), Some(PoseCurve(1, true)));
+        assert_eq!(keep([still, still].concat()), Some(PoseCurve(0, false)));
+        assert_eq!(values, [still, still, moving].concat());
     }
 
     #[test]
