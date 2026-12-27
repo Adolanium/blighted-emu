@@ -16,8 +16,8 @@
 //!   its children; a child whose objectives all wait for the parent runs beside the others and
 //!   ends with the parent;
 //! - an objective's time limit ends it (`m_succeedOnTimeout`) or fails its stage; a failed
-//!   stage or a wipe (every player in the instance dead for the encounter's grace period)
-//!   resets the encounter: its mobs go and it starts again.
+//!   stage or a wipe (every player in the instance dead) resets the encounter: its mobs go and
+//!   it starts again ([`wipe_resets`]).
 //!
 //! The open world's encounters (its spawn groups: `WorldEvent_SpawnGroup_Single_Master` and
 //! the others of [`nw_world::dungeon_scripts::OPEN_WORLD_LEVEL`]) run by the same stages, with
@@ -283,6 +283,8 @@ pub(super) struct ScriptView {
     pub(super) numbered: Vec<(u64, Position)>,
     /// Some player is in the instance (living or dead).
     pub(super) present: bool,
+    /// Some player is at death's door: no place in `living`, but not dead.
+    pub(super) downed: bool,
     /// The encounter events the mobs' trees sent: (mob, event id).
     pub(super) events: Vec<(u64, String)>,
     /// The client cutscenes the players ended since the last tick (6705), by id: the CRC-32 of
@@ -594,7 +596,7 @@ struct EncounterRun {
     /// Its participants ([`DungeonRun::note_event_players`]): each player with when it was last
     /// in its volume.
     participants: std::collections::BTreeMap<u64, u64>,
-    /// Since when every player is dead.
+    /// Since when every player is dead ([`wipe_resets`]).
     wiped_since_ms: Option<u64>,
     /// Its end went out as an outcome.
     reported: bool,
@@ -2085,17 +2087,48 @@ fn tick_encounter(
     if run.status != EncounterStatus::Running {
         return;
     }
-    let wiped = view.present && view.living.is_empty();
-    run.wiped_since_ms = wiped.then(|| run.wiped_since_ms.unwrap_or(now_ms));
-    let grace_ms = u64::from(encounter.grace_period_s).saturating_mul(MS_PER_S);
-    let wipe_over = run
-        .wiped_since_ms
-        .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms);
+    let wipe_over = wipe_resets(encounter, run, view, now_ms);
     if wipe_over || reset_asked {
+        // one reset for one wipe: an instance's encounter may stand again before the respawn
+        let wiped_since_ms = run.wiped_since_ms.filter(|_| !run.open_world);
         reset(run, host);
+        run.wiped_since_ms = wiped_since_ms;
         return;
     }
     run_tops(encounter, run, host, now_ms);
+}
+
+/// Whether a wipe resets `encounter` at `now_ms`. A player at death's door is not dead: no wipe.
+///
+/// Observed (retail, 144 recordings with a player at death's door): the boss of a solo trial or a
+/// dungeon stands with its old health until the dead player lives again, and 0.1 s later a new one
+/// with full health does (38 deaths; one player was dead for 13.0 s, 16.4 s after the fall, with a
+/// grace period of 10 s, so that period does not count here). `upyr_morgaine`, whose encounter has
+/// a reset event, came new within 0.1 s of the death (6 of 6, 1.5 to 3.5 s after the fall).
+/// Inferred: the trees of such bosses send that event at the death of their target
+/// (`TargetDeath` of `medea_basebehavior`), so every encounter with one resets at the death.
+///
+/// The open world keeps the grace period, counted from the death.
+fn wipe_resets(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    view: &ScriptView,
+    now_ms: u64,
+) -> bool {
+    let wiped = view.present && view.living.is_empty() && !view.downed;
+    let was_wiped = run.wiped_since_ms.is_some();
+    run.wiped_since_ms = wiped.then(|| run.wiped_since_ms.unwrap_or(now_ms));
+    if run.open_world {
+        let grace_ms = u64::from(encounter.grace_period_s).saturating_mul(MS_PER_S);
+        return run
+            .wiped_since_ms
+            .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms);
+    }
+    if encounter.reset_event.is_empty() {
+        was_wiped && !wiped
+    } else {
+        wiped && !was_wiped
+    }
 }
 
 /// Spawns the mobs of the slice spawns' delayed events that are due ([`TimedDue`]), and removes
@@ -4323,6 +4356,7 @@ impl SimWorld {
             let at = body.motion.position();
             view.present = true;
             view.everyone.push(at);
+            view.downed |= vitals.downed();
             if !vitals.health.is_dead() {
                 view.living.push(at);
                 view.numbered.push((player.number, at));
@@ -4904,8 +4938,8 @@ mod tests {
             ..view(&[PLACE])
         };
         let mut later = Vec::new();
-        for second in 0..=u64::from(2 * GRACE_S) {
-            run.tick(&mut host, &nobody, &[], T0 + 10 + second * 1_000);
+        for (tick, seen) in [&nobody, &nobody, &near, &near].into_iter().enumerate() {
+            run.tick(&mut host, seen, &[], T0 + 10 + tick as u64);
             later.extend(watch.events(&run));
         }
         let over = |event: &&LevelEvent| **event == LevelEvent::Destroyed(name);
@@ -6665,20 +6699,66 @@ mod tests {
     }
 
     #[test]
-    fn a_wipe_past_the_grace_period_resets_the_encounter() {
+    fn a_wipe_resets_the_encounter_when_a_player_lives_again() {
         let mut run = DungeonRun::new(Uuid::nil(), script(vec![boss_encounter()]));
         let mut host = Host::default();
         run.tick(&mut host, &view(&[PLACE]), &[], T0);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
         assert_eq!(host.spawned.len(), 1);
         run.tick(&mut host, &view(&[]), &[], T0 + 2);
-        let grace = u64::from(GRACE_S) * MS_PER_S;
-        run.tick(&mut host, &view(&[]), &[], T0 + 2 + grace);
+        let long = 2 * u64::from(GRACE_S) * MS_PER_S;
+        run.tick(&mut host, &view(&[]), &[], T0 + 2 + long);
+        assert!(host.removed.is_empty(), "the boss stands by the dead");
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3 + long);
         assert_eq!(host.removed, [1], "the boss goes");
         assert_eq!(run.encounters[0].status, EncounterStatus::Idle);
-        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3 + grace);
-        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4 + grace);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4 + long);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 5 + long);
         assert_eq!(host.spawned.len(), 2, "it starts again");
+        assert_eq!(host.removed, [1], "one time");
+    }
+
+    #[test]
+    fn a_wipe_resets_an_encounter_with_a_reset_event_at_the_death() {
+        let encounter = Encounter {
+            reset_event: "Reset_Encounter".to_owned(),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        for (living, at) in [(&[PLACE][..], T0), (&[PLACE], T0 + 1), (&[], T0 + 2)] {
+            run.tick(&mut host, &view(living), &[], at);
+        }
+        assert_eq!(host.removed, [1], "at the death");
+        for (living, at) in [(&[][..], T0 + 3), (&[], T0 + 4), (&[PLACE], T0 + 5)] {
+            run.tick(&mut host, &view(living), &[], at);
+        }
+        assert_eq!(host.spawned.len(), 2, "it stands again beside the dead");
+        assert_eq!(host.removed, [1], "one time");
+    }
+
+    /// A lone player goes down, and a potion or a friend gets him up again: the fight goes on.
+    #[test]
+    fn a_downed_player_resets_no_encounter() {
+        for reset_event in ["", "Reset_Encounter"] {
+            let encounter = Encounter {
+                reset_event: reset_event.to_owned(),
+                ..boss_encounter()
+            };
+            let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+            let mut host = Host::default();
+            run.tick(&mut host, &view(&[PLACE]), &[], T0);
+            run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+            let down = ScriptView {
+                downed: true,
+                ..view(&[])
+            };
+            run.tick(&mut host, &down, &[], T0 + 2);
+            let long = 2 * u64::from(GRACE_S) * MS_PER_S;
+            run.tick(&mut host, &down, &[], T0 + 2 + long);
+            run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3 + long);
+            assert!(host.removed.is_empty(), "reset event {reset_event:?}");
+        }
     }
 
     #[test]
@@ -9414,15 +9494,14 @@ mod tests {
             living: Vec::new(),
             ..here.clone()
         };
-        let grace_ms = u64::from(GRACE_S) * MS_PER_S;
         run.tick(&mut host, &wiped, &[], T0 + 1);
-        run.tick(&mut host, &wiped, &[], T0 + 1 + grace_ms);
+        run.tick(&mut host, &here, &[], T0 + 2);
         assert_eq!(
             host.open_area_slices(),
             [PORTAL_SLICE],
             "the reset keeps the event's own"
         );
-        let start = T0 + 2 + grace_ms;
+        let start = T0 + 3;
         run.tick(&mut host, &here, &[], start);
         assert_eq!(host.open_area_slices(), [PORTAL_SLICE, HAZARD_SLICE]);
         host.kill(ADD_VITALS);
