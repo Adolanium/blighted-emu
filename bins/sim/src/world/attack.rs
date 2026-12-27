@@ -8862,7 +8862,11 @@ pub(super) mod tests {
         let swing = MobAttackIntent {
             mob: mob(),
             target: 1,
-            target_at: Position::default(),
+            target_at: Position {
+                x: MOB_X + 2.0,
+                y: 10.0,
+                z: 50.0,
+            },
             mob_move: None,
             strike: Some(test_strike()),
         };
