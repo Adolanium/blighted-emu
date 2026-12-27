@@ -11,9 +11,7 @@ use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::player_builds::{ArmorSlot, GearSlot, PlayerBuilds};
-use nw_formats::quest_guide::{
-    GuideLandmark, GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind,
-};
+use nw_formats::quest_guide::{GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind};
 use nw_messages::appearance::PURCHASE_APPEARANCE_CHANGE_TYPE_INDEX;
 use nw_messages::buildables::GuildCrest;
 use nw_messages::contracts::{
@@ -207,7 +205,7 @@ enum At {
     InHouse(Option<fn(u32) -> bool>),
     /// At this place, east and north, m.
     Place([f32; 2]),
-    /// At the nearest place of a fast travel, for recorded moves that need free ground round them.
+    /// On [`OPEN_GROUND`], and back there before each act, for recorded moves that run far.
     Open,
     /// At a refining station of this type, once a craft there gave its item and its points.
     Refinery(&'static str),
@@ -381,6 +379,11 @@ const ENTERED_PLACE: [f32; 2] = [7597.62, 3897.08];
 const MOST_WAY_M: f32 = 1_500.0;
 const NEAR_PLACE_M: f32 = 25.0;
 const ARRIVE_M: f32 = 1.5;
+/// Flat ground where the recorded moves run free, east and north, m: the way map has no wall, edge
+/// or water from it to 62 m north, 36 m west and 8 m east (live 2026-12-26 05:39:50 UTC: at the
+/// town's shrine a bot ran against a wall for 10 s, and the stop rule ended the session).
+const OPEN_GROUND: [f32; 2] = [7181.0, 3793.0];
+const OPEN_GROUND_NEAR_M: f32 = 3.0;
 /// How near the bot goes to the floor it stood on before it plays an act, m.
 const FLOOR_ARRIVE_M: f32 = 0.3;
 /// How far ahead its goal is on that walk, m: near enough for the bot to go there with no search.
@@ -3117,13 +3120,14 @@ impl At {
                 way => Err(format!("its place is {way:.0} m away")),
             },
             Self::Open => {
-                let away = |mark: &GuideLandmark| distance(scene.here, flat(mark.place));
-                let marks = errands.guide().landmarks.iter();
-                let nearest = marks.min_by(|a, b| away(a).total_cmp(&away(b)));
-                match nearest.map(|mark| flat(mark.place)) {
-                    Some(place) => Self::Place(place).way(errands, scene),
-                    None => Ok(None),
-                }
+                let way = Self::Place(OPEN_GROUND).way(errands, scene)?;
+                let left_m = distance(scene.here, OPEN_GROUND);
+                Ok(way.or_else(|| {
+                    (left_m > OPEN_GROUND_NEAR_M).then_some(QuestNext::Walk {
+                        to: OPEN_GROUND.into(),
+                        arrive_m: ARRIVE_M,
+                    })
+                }))
             }
             Self::Anywhere | Self::HouseOwner => Ok(None),
         }
@@ -3302,7 +3306,7 @@ impl Tour {
                     }
                     Ok(next)
                 }
-                Ok(None) if off.is_some() && matches!(stop.at, At::Anywhere | At::Open) => {
+                Ok(None) if off.is_some() && matches!(stop.at, At::Anywhere) => {
                     return off;
                 }
                 Ok(None) if scene.now_ms < self.notes.from_ms => Ok(QuestNext::Stand),
@@ -3352,7 +3356,7 @@ mod tests {
 
     use nw_formats::player_builds::GearItem;
     use nw_formats::quest_guide::{
-        GuideItem, GuideMission, GuideMode, GuideObjective, GuideService, GuideTool,
+        GuideItem, GuideLandmark, GuideMission, GuideMode, GuideObjective, GuideService, GuideTool,
     };
     use nw_messages::MemberState;
     use nw_messages::facet::CANCEL_INTERACTION_TYPE_INDEX;
@@ -4237,6 +4241,32 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_goes_back_to_the_open_ground_before_each_move() {
+        const FAR_M: f32 = 60.0;
+        let world = World::default();
+        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+        let mut tour = Tour::default();
+        let [east, north] = OPEN_GROUND;
+        for (now_ms, off_m) in [(0, 0.0), (1, FAR_M), (2, NEAR_PLACE_M - 1.0), (3, ARRIVE_M)] {
+            let scene = Scene {
+                world: &world,
+                here: [east, north + off_m],
+                now_ms: now_ms * ACT_PAUSE_MS,
+                near: &[],
+            };
+            let next = tour.step(&mut errands, &scene);
+            if off_m > OPEN_GROUND_NEAR_M {
+                let Some(QuestNext::Walk { to, .. }) = next else {
+                    panic!("no walk back from {off_m} m: {next:?}");
+                };
+                assert_eq!(to.place, OPEN_GROUND);
+            } else {
+                assert!(matches!(next, Some(QuestNext::Play { .. })), "{next:?}");
+            }
+        }
+    }
+
+    #[test]
     fn no_other_chore_comes_between_two_acts_of_a_stop() {
         let world = World::default();
         let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
@@ -4246,7 +4276,7 @@ mod tests {
         while acts.len() < 2 {
             let scene = Scene {
                 world: &world,
-                here: [0.0, 0.0],
+                here: OPEN_GROUND,
                 now_ms,
                 near: &[],
             };
