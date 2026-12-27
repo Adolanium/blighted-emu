@@ -1269,7 +1269,14 @@ pub(super) mod tests {
         ]
         .iter()
         .map(|id| effect_row(id, -1.0))
-        .chain(timed.iter().map(|(id, duration)| effect_row(id, *duration)))
+        .chain(
+            timed
+                .iter()
+                .map(|(id, duration)| nw_content::generated::StatusEffectData {
+                    refresh_duration: (*id == APPLY).then_some(false),
+                    ..effect_row(id, *duration)
+                }),
+        )
         .collect();
         content.status_effects = StatusEffectRules::from_tables(&nw_content::Tables {
             status_effect_data: vec![nw_content::table::Table {
@@ -1439,24 +1446,31 @@ pub(super) mod tests {
         assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
     }
 
+    /// game data: `RefreshDuration` of `Catacombs_ApplyErosion` is false, so a hit in its 0.75 s
+    /// moves nothing, and the first hit after it starts it anew
     #[test]
-    fn hits_without_a_break_gain_at_each_beat() {
+    fn hits_without_a_break_gain_once_in_each_run_of_the_effect() {
         const HIT_EVERY_MS: u64 = 500;
-        const BEATS: u8 = 4;
+        const STEP_MS: usize = 250;
+        const GAINS_MS: [u64; 3] = [750, 1_750, 2_750];
         let (mut world, entity) = world();
         world.erosion_joined(entity);
         let start = world.server_ms;
-        let end = start + u64::from(BEATS) * HIT_PERIOD_MS;
-        let mut now_ms = start;
-        while now_ms < end {
-            world.erosion_hit_taken(entity);
-            // the hits and the beats meet at these steps
-            for _ in 0..2 {
-                now_ms += HIT_EVERY_MS / 2;
-                at(&mut world, now_ms);
+        let mut before = 0.0;
+        let mut gains = Vec::new();
+        for since_ms in (0..=3_000).step_by(STEP_MS) {
+            at(&mut world, start + since_ms);
+            let now = value(&world, entity, EROSION);
+            if now > before {
+                assert_eq!(now - before, HIT_GAIN);
+                gains.push(since_ms);
+                before = now;
+            }
+            if since_ms % HIT_EVERY_MS == 0 {
+                world.erosion_hit_taken(entity);
             }
         }
-        assert_eq!(value(&world, entity, EROSION), f32::from(BEATS) * HIT_GAIN);
+        assert_eq!(gains, GAINS_MS);
     }
 
     #[test]

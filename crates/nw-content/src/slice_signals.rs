@@ -73,10 +73,10 @@ impl SliceSignals {
     }
 }
 
-/// an interact of a slice that is off until a trigger turns it on (`Interact`).
+/// an interact of a slice that is off until a named trigger turns it on (`Interact`).
 ///
-/// Observed: of 2,700 creature slices only `isabella_lair_phase2` has one, and it is for all players
-/// (`m_interactOnlyOnQuest` 0). retail (5 of 5 fights: 941, 975, 982, 995, 1029): a player pulls the
+/// Observed: that of `isabella_lair_phase2` is for all players (`m_interactOnlyOnQuest` 0). one that
+/// the death of its creature turns on (`abominable_liang_msq`) is a corpse for the gather code. retail (5 of 5 fights: 941, 975, 982, 995, 1029): a player pulls the
 /// azoth out of her 13.0 to 13.8 s after she falls, for 5.10 s
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalInteract {

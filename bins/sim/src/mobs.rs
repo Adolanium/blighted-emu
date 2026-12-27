@@ -2706,6 +2706,9 @@ impl Mobs {
             .and_then(|index| self.spawn_of(index))
             .map(|spawn| (spawn.vitals_id, spawn.level))
         else {
+            // the creatures of a stage come by the dungeon script, not by the signals of its root
+            let asset = hex::encode(asset);
+            tracing::warn!(owner, asset, "creature not brought: its bringer is no mob");
             return;
         };
         let raised = self.raised_level(summoner).unwrap_or_default();

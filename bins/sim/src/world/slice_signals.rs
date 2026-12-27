@@ -683,7 +683,7 @@ impl SimWorld {
     ) -> Option<u64> {
         let number = entity_of_raw_id(target)?;
         let mut things = self.signal_things.iter();
-        things.find(|thing| thing.is_thing(number) && thing.is_open())?;
+        things.find(|thing| thing.is_thing(number) && thing.is_open() && self.stands(number))?;
         let (at, _) = self.signal_place(number)?;
         (at.horizontal_distance(position) <= reach_m).then_some(number)
     }
@@ -767,6 +767,10 @@ impl SimWorld {
 
     /// mob `mob` died at `died_ms`: what the death event of its slice does starts on its body
     fn signal_mob_died(&mut self, mob: u64, died_ms: u64) {
+        // one that came from another sim as a corpse did it there
+        if self.mobs.died_ms(mob) != Some(died_ms) {
+            return;
+        }
         let signals = self.signals_in(mob);
         let Some(signals) = signals.filter(|signals| !signals.broken.is_empty()) else {
             return;
@@ -841,7 +845,7 @@ impl SimWorld {
     }
 
     /// whether `number` is here, and lives when it is a mob
-    fn stands(&self, number: u64) -> bool {
+    pub(super) fn stands(&self, number: u64) -> bool {
         let mob = self.mobs.get(number);
         mob.is_none_or(|mob| !mob.health.is_dead()) && self.signal_place(number).is_some()
     }
@@ -1184,7 +1188,8 @@ impl SimWorld {
         };
         let slice = slice.to_owned();
         let mob = self.mobs.master_of(bringer.sender);
-        if (bringer.alone || self.stands(mob))
+        // retail (887): an archer died 0.18 s after its shot left, and the pool came as that landed
+        if (bringer.alone || bringer.landed || self.stands(mob))
             && let Some(number) = self.thing_comes(&slice, place, bringer, now_ms)
         {
             self.raise_to(mob, number);
@@ -2072,7 +2077,11 @@ mod tests {
 
         let mob = world.mobs.get_mut(coyote).expect("the coyote");
         mob.health.take(u32::MAX);
+        // a corpse from another sim, dead for a time
+        world.mobs.died(coyote, NOW - TICK_MS);
         world.mobs.died(coyote, NOW);
+        world.signal_mob_died(coyote, NOW - TICK_MS);
+        assert!(world.signal_things.is_empty(), "it died there");
         world.run_slice_signals(NOW + TICK_MS);
         let trap = all_of(&world, TRAP);
         assert_eq!((trap.len(), all_of(&world, SHIELD).len()), (1, 1));

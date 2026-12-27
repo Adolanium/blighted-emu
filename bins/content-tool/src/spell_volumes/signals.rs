@@ -1005,7 +1005,9 @@ fn only_that_brings(mut stages: StageSignals) -> StageSignals {
     stages
 }
 
-/// `signals` without the watches, areas and interact that nothing of it turns on, and without the
+/// `signals` without the watches and areas that nothing of it turns on, without an interact that no
+/// named trigger turns on (that of Liang comes with his death: he is gathered by his prefab), and
+/// without the
 /// turns of what is not there. a damage volume opens by itself: only the turn that closes one that a signal
 /// leaves open stays
 fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
@@ -1014,7 +1016,8 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
         .watches
         .retain(|own| turned_on.contains(&own.entity));
     signals.areas.retain(|own| turned_on.contains(&own.entity));
-    signals.opens = signals.opens.filter(|own| turned_on.contains(&own.entity));
+    let by_name = self::turned_on(signals.named.iter().map(|own| &own.deeds));
+    signals.opens = signals.opens.filter(|own| by_name.contains(&own.entity));
     let watches = signals.watches.iter().map(|own| own.entity);
     let there: BTreeSet<u64> = watches
         .chain(signals.areas.iter().map(|own| own.entity))
@@ -1402,7 +1405,12 @@ mod tests {
         /// where the state is among the entities, and the name in an entity
         const STATE_AT: usize = 2;
         const NAME_AT: usize = 1;
-        let read_her = |on_from_start: bool| {
+        let read = |on_from_start: bool, by_death: bool| {
+            let opener = if by_death {
+                component(VITALS, 1, vec![triggers("m_onDeathEvent", GOES)])
+            } else {
+                named("ActivateInteract", &[(NOW, ACTIVATE)])
+            };
             let send = |to: u64, kind: u32| {
                 element(
                     "m_onStateEnterEvent",
@@ -1430,10 +1438,7 @@ mod tests {
                 (
                     ROOT,
                     true,
-                    vec![
-                        named("ActivateInteract", &[(NOW, ACTIVATE)]),
-                        component(GATHERABLE_CONTROLLER, 5, Vec::new()),
-                    ],
+                    vec![opener, component(GATHERABLE_CONTROLLER, 5, Vec::new())],
                 ),
                 (
                     NOW,
@@ -1466,7 +1471,7 @@ mod tests {
             keep_acting(&mut signals);
             signals
         };
-        let her = read_her(false);
+        let her = read(false, false);
         let opens = SignalInteract {
             entity: NOW,
             component: u64::from(COMPONENT),
@@ -1481,9 +1486,11 @@ mod tests {
         assert_eq!(her.gathered.turns, [turn(false)]);
         assert_eq!(her.gathered.spawns.len(), 1);
 
-        let other = read_her(true);
-        assert_eq!(other.opens, None);
-        assert!(other.gathered.is_empty());
+        // `abominable_liang_msq`: his death turns the interact on
+        for other in [read(true, false), read(false, true)] {
+            assert_eq!(other.opens, None);
+            assert!(other.gathered.is_empty());
+        }
     }
 
     /// `enc_quest_yonasboss01`: `YonasLocationStart` brings the trap at once and the shield after

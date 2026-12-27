@@ -426,12 +426,13 @@ impl SimWorld {
         let flight = if attack.hit_scan {
             None
         } else {
-            let flight = match clip.slice.as_deref() {
-                Some(slice) => data.projectile_flight(slice),
-                None => clip
-                    .speed_mps
-                    .map(|speed_mps| straight_flight(speed_mps, attack.range_m)),
-            };
+            let of_slice = clip.slice.as_deref();
+            let of_slice = of_slice.and_then(|slice| data.projectile_flight(slice));
+            // the slice of an ammo can have no flight of its own
+            let flight = of_slice.or_else(|| {
+                let speed_mps = clip.speed_mps?;
+                Some(straight_flight(speed_mps, attack.range_m))
+            });
             if flight.is_none() {
                 tracing::warn!(
                     mob = intent.mob,
@@ -642,7 +643,9 @@ impl SimWorld {
             lasts_ms: landing.goes_with_shot.then_some(shot.stuck_ms),
             ..Bringer::mob(shot.mob)
         };
-        if !self.bring_thing(&landing.asset, (shot.aim, yaw), bringer, now_ms) {
+        let is_thing = self.bring_thing(&landing.asset, (shot.aim, yaw), bringer, now_ms);
+        // retail (993 and 1007): of 14 shots of dead shooters no creature came
+        if !is_thing && self.stands(shot.mob) {
             // a creature, as the fiend of the swamp beast's egg
             let Position { x, y, z } = shot.aim;
             let z = self.mob_ground.floor_at(x, y, z).unwrap_or(z);
@@ -1426,6 +1429,30 @@ pub(super) mod tests {
         let hits = world.mob_shots_due(land_ms);
         assert!(stands(&world));
         assert!(hits.is_empty(), "its own row does no damage");
+    }
+
+    /// retail (993 and 1007): of 14 shots of dead shooters no creature came
+    #[test]
+    fn a_shot_of_a_dead_shooter_brings_no_creature() {
+        const EGG: [u8; 16] = [8; 16];
+        let shot = |data: &mut AiData| ProjectileEntity {
+            lands: Some(Landing {
+                asset: EGG,
+                goes_with_shot: false,
+            }),
+            ..anchor(data)
+        };
+        for (dead, orders) in [(false, 1), (true, 0)] {
+            let mut world = range_with(data_with(shot, Some(GRENADIER_ARC)));
+            world.mob_hits(vec![(bomb_throw(), None)], NOW);
+            let (mob, land_ms) = (world.mob_shots[0].mob, world.mob_shots[0].land_ms);
+            if dead {
+                let shooter = world.mobs.get_mut(mob).expect("the shooter");
+                shooter.health.take(u32::MAX);
+            }
+            world.mob_shots_due(land_ms);
+            assert_eq!(world.mobs.take_thing_orders().len(), orders);
+        }
     }
 
     /// retail (909): an ice arrow took 1,146 and its blast 421 more, 2 ms later

@@ -2000,8 +2000,9 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         placed: &Transform,
     ) -> Result<Vec<Spawn>, DungeonScriptsBuildError> {
         let mut spawns = Vec::new();
+        // two events of a stage to one spawner bring its creatures one time
+        let mut seen = HashSet::new();
         for sent in actions.iter().filter_map(sent_by) {
-            let mut seen = HashSet::new();
             for (what, delay_s) in events.happens(sent) {
                 let Happening::Reached { entity, kind } = what else {
                     continue;
@@ -3896,7 +3897,7 @@ mod tests {
         };
         let mut builder = EncounterBuilder::new(&mut source, mobs, &mut report);
         let mut spawns = |event: TriggerEvent| {
-            let actions = [CULTIST_ID, CHEST_ID].map(|entity| Action::EntityEvent {
+            let actions = [CULTIST_ID, CHEST_ID, CULTIST_ID].map(|entity| Action::EntityEvent {
                 entity,
                 event,
                 recursive: false,
