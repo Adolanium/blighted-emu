@@ -5462,9 +5462,10 @@ mod tests {
         assert!(mobs.at_door(entity));
         assert!(!mobs.knock_down(entity, 0), "it is there once");
         assert!(!mobs.hurt(entity, PLAYER, SPAWN_PLACE, 1, 0), "refused");
-        assert_eq!(mobs.targets().count(), 0);
+        tick(&mut mobs, &[], TICK_MS);
+        assert!(mobs.near_mobs().is_empty(), "the others do not see it");
         // nobody is near: it sleeps through its door
-        run(&mut mobs, &[], TICK_MS, SKELETON_DOOR_MS - TICK_MS);
+        run(&mut mobs, &[], 2 * TICK_MS, SKELETON_DOOR_MS - TICK_MS);
         assert!(mobs.take_own_deaths().is_empty());
         tick(&mut mobs, &[], SKELETON_DOOR_MS);
         let dying = mobs.take_own_deaths();
