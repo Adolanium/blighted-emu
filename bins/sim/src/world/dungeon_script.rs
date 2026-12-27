@@ -605,8 +605,12 @@ struct EncounterRun {
     wiped_by_time: bool,
     /// the script of its fight ordered a reset ([`DungeonRun::follow_script`])
     reset_ordered: bool,
-    /// Its time stands still: its players are dead ([`time_waits`]).
-    waits: bool,
+    /// The server time from which its clock stands still: its players are dead ([`time_waits`]).
+    waits_since_ms: Option<u64>,
+    /// How long its clock stood still in the waits that are over, ms ([`EncounterRun::clock`]).
+    held_ms: u64,
+    /// The server time of its last tick.
+    ticked_ms: u64,
     /// it began while every player was dead, and they still are
     began_beside_the_dead: bool,
     /// Its end went out as an outcome.
@@ -634,6 +638,37 @@ struct EncounterRun {
     fighters_stand: bool,
     /// Its arena's fight ended with a reset, and the sim has not sent the players out yet.
     arena_ended: bool,
+}
+
+impl EncounterRun {
+    /// The time on the encounter's own clock at server time `now_ms`: every time mark of its run
+    /// is on it, but those of its wipe and of the open world. It stands still while the encounter
+    /// waits ([`time_waits`]), so after a wait each stage and each spawn has the time left that it
+    /// had when its players died.
+    fn clock(&self, now_ms: u64) -> u64 {
+        self.waits_since_ms
+            .unwrap_or(now_ms)
+            .saturating_sub(self.held_ms)
+    }
+
+    /// The server time of `at_ms` on its clock, without the time of a wait that goes on: a client
+    /// gets one new start time after a wait, not one per tick.
+    fn server_time(&self, at_ms: u64) -> u64 {
+        at_ms.saturating_add(self.held_ms)
+    }
+
+    /// Its tick at server time `now_ms`: its clock `waits` from the tick before, or runs on.
+    fn set_waits(&mut self, waits: bool, now_ms: u64) {
+        match (waits, self.waits_since_ms) {
+            (true, None) => self.waits_since_ms = Some(self.ticked_ms),
+            (false, Some(since_ms)) => {
+                self.held_ms = self.held_ms.saturating_add(now_ms.saturating_sub(since_ms));
+                self.waits_since_ms = None;
+            }
+            _ => {}
+        }
+        self.ticked_ms = now_ms;
+    }
 }
 
 /// How the encounters of the open world start and end (see the module text).
@@ -1330,7 +1365,7 @@ impl DungeonRun {
                     _ => None,
                 });
                 TaskRun {
-                    started_ms,
+                    started_ms: started_ms.map(|started| run.server_time(started)),
                     count: count.unwrap_or_default().min(required.unwrap_or(u32::MAX)),
                     counts: required.is_some(),
                     timed: objective.is_some_and(|objective| objective.time_limit_s > 0),
@@ -1567,7 +1602,8 @@ impl DungeonRun {
             .iter()
             .position(|known| known.name == stage)?;
         let stage = run.stages.get(index)?;
-        matches!(stage.status, StageStatus::Running | StageStatus::Done).then_some(stage.started_ms)
+        matches!(stage.status, StageStatus::Running | StageStatus::Done)
+            .then(|| run.server_time(stage.started_ms))
     }
 
     /// The encounter events that the running intro stages (a name that holds
@@ -1591,7 +1627,7 @@ impl DungeonRun {
                     .iter()
                     .filter_map(move |objective| match &objective.kind {
                         ObjectiveSpec::EncounterEvent { event } => {
-                            Some((event.clone(), state.started_ms))
+                            Some((event.clone(), run.server_time(state.started_ms)))
                         }
                         _ => None,
                     })
@@ -1747,7 +1783,8 @@ impl DungeonRun {
             for index in done_now {
                 let event = format!("{}{DONE_EVENT_SUFFIX}", self.script.encounters[index].name);
                 for run in &mut self.encounters {
-                    run.events.push((event.clone(), now_ms));
+                    let own_ms = run.clock(now_ms);
+                    run.events.push((event.clone(), own_ms));
                 }
             }
         }
@@ -2064,19 +2101,24 @@ fn tick_encounter(
     view: &ScriptView,
     now_ms: u64,
 ) {
-    if std::mem::take(&mut run.reset_ordered) && run.status != EncounterStatus::Idle {
+    let fights = matches!(
+        run.status,
+        EncounterStatus::Due(_) | EncounterStatus::Running
+    );
+    if std::mem::take(&mut run.reset_ordered) && fights {
         reset(run, host);
         return;
     }
+    let own_ms = run.clock(now_ms);
     for (mob, event) in &view.events {
         if run.mobs.iter().any(|known| known.entity == *mob) {
-            run.events.push((event.clone(), now_ms));
+            run.events.push((event.clone(), own_ms));
         }
     }
     run.cutscenes_ended.extend(
         view.cutscenes_ended
             .iter()
-            .map(|cutscene| (*cutscene, now_ms)),
+            .map(|cutscene| (*cutscene, own_ms)),
     );
     run.cutscenes_playing.clone_from(&view.cutscenes_playing);
     run.fighters_stand = encounter.arena.as_ref().is_some_and(|arena| {
@@ -2084,7 +2126,7 @@ fn tick_encounter(
             run.fighters.contains(number) && key_arena::holds(&arena.bounds, *at)
         })
     });
-    note_deaths(run, host, now_ms);
+    note_deaths(run, host, own_ms);
     nested_due(run, host);
     run.engaged = {
         let radius = encounter
@@ -2095,11 +2137,13 @@ fn tick_encounter(
     };
     let nobody_lives = all_dead(view);
     run.began_beside_the_dead &= nobody_lives;
-    run.waits = time_waits(encounter, run, view);
-    timed_due(run, host, now_ms);
-    hazard_areas_due(run, host, now_ms);
-    gather_clocks_due(encounter, run, host, now_ms);
-    deactivators_due(encounter, run, host, now_ms);
+    let waits = time_waits(encounter, run, view);
+    run.set_waits(waits, now_ms);
+    let own_ms = run.clock(now_ms);
+    timed_due(run, host, own_ms);
+    hazard_areas_due(run, host, own_ms);
+    gather_clocks_due(encounter, run, host, own_ms);
+    deactivators_due(encounter, run, host, own_ms);
     for trigger in run
         .area_triggers
         .iter_mut()
@@ -2108,7 +2152,7 @@ fn tick_encounter(
         if view.living.iter().any(|player| {
             distance([player.x, player.y, player.z], trigger.at) <= AREA_TRIGGER_RADIUS_M
         }) {
-            trigger.fired_ms = Some(now_ms);
+            trigger.fired_ms = Some(own_ms);
         }
     }
     let reset_asked = !encounter.reset_event.is_empty()
@@ -2141,7 +2185,7 @@ fn tick_encounter(
         reset(run, host);
         return;
     }
-    run_tops(encounter, run, host, now_ms);
+    run_tops(encounter, run, host, own_ms);
 }
 
 /// Whether every player there is dead. One at death's door is not.
@@ -2151,9 +2195,10 @@ fn all_dead(view: &ScriptView) -> bool {
 
 /// Whether the time of an instance's running encounter stands still at this tick: every player is
 /// dead, or was at one time since, one is still dead or at death's door, and nobody living is in
-/// the volume. Then no stage ends by its time, none starts and no wave comes; a stage whose own
-/// objective is met still ends. It never lasts: a dead player lives again or leaves, and then the
-/// time runs on, also in an encounter that has no volume or whose players went another way.
+/// the volume. Then its clock stands ([`EncounterRun::clock`]): no stage ends by its time, none
+/// starts and no wave comes; a stage whose own objective is met still ends. It never lasts: a dead
+/// player lives again or leaves, and then the time runs on with what was left of it, also in an
+/// encounter that has no volume or whose players went another way.
 ///
 /// Not for an encounter that began beside the dead (Observed: the scripts of `QuestMorgaine` and
 /// five more reset at the death, and the new boss stood 0.1 s later), and not for one whose last
@@ -2161,14 +2206,14 @@ fn all_dead(view: &ScriptView) -> bool {
 ///
 /// This is our choice: none of the 11 recordings has a timed stage that ran while every player was
 /// dead. Without it `EncounterDock1` of `DungeonEbonscale00` (three waves of 55 s, a success at the
-/// time limit) would be won by the dead. The time that the client shows runs on (it has the start
-/// of the stage).
+/// time limit) would be won by the dead, or at once by the first one who comes back. The time that
+/// the client shows runs on in the wait; after it the client gets the new start of the stage.
 fn time_waits(encounter: &Encounter, run: &EncounterRun, view: &ScriptView) -> bool {
     let fallen = !view.dead.is_empty() || !view.downed.is_empty();
     run.status == EncounterStatus::Running
         && !run.open_world
         && !run.began_beside_the_dead
-        && (all_dead(view) || run.waits && fallen && !run.engaged)
+        && (all_dead(view) || run.waits_since_ms.is_some() && fallen && !run.engaged)
         && !is_won(encounter, run)
 }
 
@@ -2212,12 +2257,11 @@ fn wipe_over(encounter: &Encounter, run: &mut EncounterRun, wiped: bool, now_ms:
 
 /// Spawns the mobs of the slice spawns' delayed events that are due ([`TimedDue`]), and removes
 /// every mob whose slice spawn ended ([`EncounterMob::ends_ms`]): it goes without a death of
-/// its own and counts as destroyed. No mob comes while the encounter waits ([`time_waits`]).
+/// its own and counts as destroyed.
 fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
-    let waits = run.waits;
     let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut run.timed)
         .into_iter()
-        .partition(|timed| timed.due_ms <= now_ms && !waits);
+        .partition(|timed| timed.due_ms <= now_ms);
     run.timed = later;
     for timed in due {
         if timed.ends_ms.is_some_and(|ends| ends <= now_ms) {
@@ -2320,7 +2364,7 @@ fn run_tops(
 ) {
     while let Some(&stage) = encounter.top_stages.get(run.top) {
         if run.stages[stage].status == StageStatus::Pending {
-            if run.waits {
+            if run.waits_since_ms.is_some() {
                 return;
             }
             start_stage(encounter, run, host, stage, now_ms);
@@ -2338,8 +2382,8 @@ fn run_tops(
     run.ended_ms = Some(now_ms);
 }
 
-/// Whether the areas of `run`'s encounter and of its spawns still stand at `now_ms`: not
-/// [`AREAS_AFTER_SUCCESS_MS`] after its success.
+/// Whether the areas of `run`'s encounter and of its spawns still stand at `now_ms` on its clock:
+/// not [`AREAS_AFTER_SUCCESS_MS`] after its success.
 fn areas_stand(run: &EncounterRun, now_ms: u64) -> bool {
     run.status != EncounterStatus::Done
         || run
@@ -2356,7 +2400,7 @@ fn sync_own_areas(
     shown: bool,
     now_ms: u64,
 ) {
-    let stand = areas_stand(run, now_ms);
+    let stand = areas_stand(run, run.clock(now_ms));
     if !stand {
         for handle in std::mem::take(&mut run.spawn_areas) {
             host.close_slice_areas(handle);
@@ -2630,9 +2674,7 @@ fn step_stage(
     if run.stages[stage].status != StageStatus::Running {
         return run.stages[stage].status;
     }
-    if !run.waits {
-        spawn_due(encounter, run, host, stage, now_ms);
-    }
+    spawn_due(encounter, run, host, stage, now_ms);
     if area_stage_end(encounter, stage).is_some() {
         if !run.stages[stage].area_reached {
             return StageStatus::Running;
@@ -2643,7 +2685,7 @@ fn step_stage(
     // Its children, in order; a child that waits for its parent runs beside the next ones.
     while let Some(&child) = def.children.get(run.stages[stage].child) {
         if run.stages[child].status == StageStatus::Pending {
-            if run.waits {
+            if run.waits_since_ms.is_some() {
                 break;
             }
             start_stage(encounter, run, host, child, now_ms);
@@ -2674,8 +2716,7 @@ fn step_stage(
         }
         let started = run.stages[stage].started_ms;
         let limit_ms = u64::from(objective.time_limit_s).saturating_mul(MS_PER_S);
-        let timed_out =
-            objective.time_limit_s > 0 && !run.waits && now_ms.saturating_sub(started) >= limit_ms;
+        let timed_out = objective.time_limit_s > 0 && now_ms.saturating_sub(started) >= limit_ms;
         let met = objective_met(encounter, run, &*host, stage, &objective.kind, started);
         // A failure objective that runs out unmet is survived, never failed.
         let timed_out_unmet =
@@ -6921,13 +6962,67 @@ mod tests {
             assert_eq!(run.encounters[0].top, 0, "the wave stands by the dead");
         }
         assert_eq!(host.spawned.len(), 1, "no wave comes");
-        let mut again = run.clone();
-        let mut there = Host::default();
-        run.tick(&mut host, &one_back(PLACE), &[], T0 + all_waves_ms + 2);
-        assert_eq!(run.encounters[0].top, 1, "one fights on");
-        again.tick(&mut there, &view(&[SHRINE]), &[], T0 + all_waves_ms + 2);
-        assert_eq!(again.encounters[0].top, 1, "nobody is dead any more");
-        assert!(host.removed.is_empty());
+        // the last tick before the fall was 1 ms after the start of the wave
+        let back = T0 + all_waves_ms + 2;
+        let ends = back + u64::from(WAVE_S) * MS_PER_S - 1;
+        for (seen, name) in [
+            (one_back(PLACE), "one fights on"),
+            (view(&[SHRINE]), "nobody is dead any more"),
+        ] {
+            let mut run = run.clone();
+            let mut host = Host {
+                health: host.health.clone(),
+                ..Host::default()
+            };
+            run.tick(&mut host, &seen, &[], back);
+            assert_eq!(run.encounters[0].top, 0, "{name}: the wave goes on");
+            let started = run.stage_started_ms(1, "Wave_1");
+            assert_eq!(started, Some(back - 1), "{name}: the new start");
+            run.tick(&mut host, &seen, &[], ends - 1);
+            assert_eq!(run.encounters[0].top, 0, "{name}: it has its time left");
+            run.tick(&mut host, &seen, &[], ends);
+            assert_eq!(run.encounters[0].top, 1, "{name}: the time is over");
+            assert!(host.removed.is_empty());
+        }
+    }
+
+    /// a script that counts a lost fight leaves the encounters alone that the players won
+    #[test]
+    fn a_won_encounter_hears_no_reset() {
+        let kill = Stage {
+            spawns: vec![Spawn {
+                target: BOSS,
+                count: 1,
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: Some(BOSS),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            stages: vec![kill],
+            top_stages: vec![0],
+            ..boss_encounter()
+        };
+        let over = starts_over(&encounter);
+        let mut run = scripted(encounter);
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        let boss = host.spawned[0].0.clone();
+        host.kill(&boss);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        assert_eq!(run.encounters[0].status, EncounterStatus::Done);
+        run.follow_script(&[over], false);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3);
+        assert_eq!(run.encounters[0].status, EncounterStatus::Done);
+        assert_eq!(host.spawned.len(), 1, "no second boss");
     }
 
     /// The boss dies of its poison a second after the last player: the fight is won, and what comes
