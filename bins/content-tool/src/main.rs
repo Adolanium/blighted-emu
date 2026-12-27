@@ -1211,8 +1211,8 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let report = build_encounter_slices(&paks()?, &tables, layout)?;
             println!(
-                "{:?}: {:?} rows, missing {:?}",
-                report.paths, report.rows, report.missing
+                "{:?}: {:?} rows, {} creatures with signals, missing {:?}",
+                report.paths, report.rows, report.creatures, report.missing
             );
             vec![
                 FileRef::build(ENCOUNTER_ROOTS),

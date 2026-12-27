@@ -89,6 +89,15 @@ impl SimWorld {
         self.end_tree_things(|area| area.made_by == Some(by), now_ms);
     }
 
+    /// the damage volume of `entity` in the slice of the thing `by` goes off
+    pub(in crate::world) fn end_volume_by(&mut self, by: u64, entity: u64, now_ms: u64) {
+        let is_it = |area: &SpellArea| {
+            let mut volumes = area.spell.pulses.iter();
+            area.made_by == Some(by) && volumes.any(|volume| volume.entity == Some(entity))
+        };
+        self.end_tree_things(is_it, now_ms);
+    }
+
     /// the things of trees that `ends` picks go
     fn end_tree_things(&mut self, ends: impl Fn(&SpellArea) -> bool, now_ms: u64) {
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_areas)

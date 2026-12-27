@@ -50,6 +50,7 @@ mod walk_start;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::player_attacks::ShapePath;
 
@@ -60,7 +61,7 @@ use nw_ai::data::{
     AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, CageAction, EffectActivity,
     FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
     NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_CLIP, SPAWN_SLICE_COUNT, SPAWN_SLICE_ON_CLIENTS,
-    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SliceTriggerRef,
+    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SliceTriggerRef, markers_of,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -179,7 +180,7 @@ const STALL_MS: u64 = 2_000;
 const STALL_REACH_M: f32 = FLOOR_STEP_M;
 /// How long an ask of a way search off the tick lives ([`PathPool`]): its mob asks again after
 /// [`PATH_RETRY_MS`].
-pub const PATH_ASK_LIFE: std::time::Duration = std::time::Duration::from_millis(PATH_RETRY_MS);
+pub const PATH_ASK_LIFE: Duration = Duration::from_millis(PATH_RETRY_MS);
 /// A mob in a fight keeps a place of its way out each this far, for its way home when no search
 /// finds one, m (our engineering limit).
 const TRAIL_STEP_M: f32 = 2.0;
@@ -283,6 +284,7 @@ const STAGGER_TRACKER_EFFECT: &str = "AI_Staggered_Tracker";
 const STAGGER_EXIT_OFFSET_MS: u64 = 100;
 /// Milliseconds per second of a fragment length.
 const MS_PER_SECOND_F32: f32 = 1_000.0;
+const MICROS_PER_MS: u128 = 1_000;
 /// The procedural clips of a fragment and their parameters (Observed in `npc_boar_anims.adb`).
 const DAMAGE_CLIP: &str = "CAGE-Damage";
 const DAMAGE_ROW_PARAM: &str = "DamageTableRow";
@@ -1807,6 +1809,8 @@ struct Others<'a> {
     mobs: &'a [NearMob],
     /// The level's ground; `None` in a step of the engine's own actions.
     ground: Option<&'a (dyn Ground + Sync)>,
+    /// The status effects it holds ([`Surroundings::held`]).
+    held: Option<&'a HeldEffects>,
 }
 
 impl Others<'_> {
@@ -1816,6 +1820,7 @@ impl Others<'_> {
         seen: &[],
         mobs: &[],
         ground: None,
+        held: None,
     };
 }
 
@@ -2006,6 +2011,8 @@ struct MindState {
     own_move: Option<u32>,
     /// The status effect activities of the move that plays, when it has some.
     effect_run: Option<EffectRun>,
+    /// what plays on it with triggers of its slice
+    trigger_runs: Vec<TriggerRun>,
     /// Its own moves that played and whose tests have held since.
     own_moves_done: Vec<u32>,
     /// the newest call of a fight's script, until it starts
@@ -2096,6 +2103,53 @@ struct EffectRun {
     action: u32,
     serial: u32,
     on: Vec<bool>,
+}
+
+/// when the fragment of `cage`, which starts at `now_ms` on a mob with the tags `tags`, sets each
+/// of its markers
+fn marker_starts_ms(ai: &MobAi, tags: &[NameId], cage: &CageAction, now_ms: u64) -> Vec<u64> {
+    let has_tag = |tag: NameId| tags.contains(&tag);
+    let Some(named) = ai.names.named_clip.zip(ai.names.named_clip_name) else {
+        return Vec::new();
+    };
+    markers_of(cage, &has_tag, named)
+        .filter_map(|marker| Duration::try_from_secs_f32(marker.start_s).ok())
+        .filter_map(|start| u64::try_from(start.as_micros().div_ceil(MICROS_PER_MS)).ok())
+        .map(|after_ms| now_ms.saturating_add(after_ms))
+        .collect()
+}
+
+/// what plays an action on a mob
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerOf {
+    /// its tree
+    Tree,
+    /// a hit, a break of its guard, or a move of its own
+    Reaction,
+    /// the condition of the action, beside the others ([`EngineRun`])
+    Engine,
+}
+
+/// an action that plays and has triggers of the slice ([`CageAction::triggers`])
+#[derive(Debug, Clone, PartialEq)]
+struct TriggerRun {
+    of: TriggerOf,
+    action: u32,
+    started_ms: u64,
+    /// when its branches were looked at last
+    looked_ms: u64,
+    /// the starts of its markers to come
+    markers_ms: Vec<u64>,
+    /// which of its branches are on
+    on: Vec<bool>,
+}
+
+/// an action that plays, whose markers count from `from_ms` on
+#[derive(Debug, Clone, Copy)]
+struct MarkedPlay {
+    action: u32,
+    started_ms: u64,
+    from_ms: u64,
 }
 
 /// A mob's guard stamina.
@@ -2944,12 +2998,55 @@ impl MindState {
     /// The attack it plays ends: its damage windows, its homing clips and its root motion with
     /// it.
     fn end_attack(&mut self) {
+        self.end_triggers(TriggerOf::Tree);
         self.windows.clear();
         self.open_swing = None;
         self.collision_off_ms.clear();
         self.homing.clear();
         self.root = None;
         self.rest_beam_bones();
+    }
+
+    /// the move that a walk shows runs its triggers; one that goes on starts none anew
+    fn begin_shown_triggers(&mut self, ai: &MobAi, tags: &[NameId], now_ms: u64) {
+        let Some(action) = self.shown.map(|shown| shown.action) else {
+            return;
+        };
+        let goes_on = |run: &TriggerRun| run.of == TriggerOf::Tree && run.action == action;
+        if !self.trigger_runs.iter().any(goes_on) {
+            self.begin_triggers(ai, tags, (TriggerOf::Tree, action), now_ms);
+        }
+    }
+
+    /// what `of` plays ends: no branch of its triggers comes on any more
+    fn end_triggers(&mut self, of: TriggerOf) {
+        self.trigger_runs.retain(|run| run.of != of);
+    }
+
+    /// `of` starts `action` at `now_ms` on a mob with the tags `tags`: from now on its triggers run
+    /// ([`TreeMind::follow_triggers`]). a tree and a reaction play one action at a time
+    fn begin_triggers(
+        &mut self,
+        ai: &MobAi,
+        tags: &[NameId],
+        (of, action): (TriggerOf, u32),
+        now_ms: u64,
+    ) {
+        if of != TriggerOf::Engine {
+            self.end_triggers(of);
+        }
+        let cage = ai.cage_action(action);
+        let Some(cage) = cage.filter(|cage| !cage.triggers.is_empty()) else {
+            return;
+        };
+        self.trigger_runs.push(TriggerRun {
+            of,
+            action,
+            started_ms: now_ms,
+            looked_ms: now_ms,
+            markers_ms: marker_starts_ms(ai, tags, cage, now_ms),
+            on: vec![false; cage.triggers.len()],
+        });
     }
 
     /// One step at `now_ms` of the homing clips and the root motion of the action it plays, for
@@ -3566,6 +3663,7 @@ impl MindState {
     ) {
         self.show(ai, slot, task, now_ms);
         self.end_attack();
+        self.begin_triggers(ai, tags, (TriggerOf::Tree, action), now_ms);
         self.turn = None;
         let Some(cage) = ai.cage_action(action) else {
             return;
@@ -4447,6 +4545,7 @@ impl TreeMind {
                 engine_move: None,
                 own_move: None,
                 effect_run: None,
+                trigger_runs: Vec::new(),
                 own_moves_done: Vec::new(),
                 called: None,
                 call: None,
@@ -4769,22 +4868,45 @@ impl TreeMind {
         hit_angle_deg: Option<f32>,
         with: impl FnOnce(&MobCage<'_>) -> R,
     ) -> R {
+        let shown = self.shown_play(now_ms);
+        self.with_plays(ai, now_ms, held, (hit_angle_deg, shown.as_slice()), with)
+    }
+
+    /// the action it shows, with its markers from `from_ms` on
+    fn shown_play(&self, from_ms: u64) -> Option<MarkedPlay> {
+        self.shown().map(|shown| MarkedPlay {
+            action: shown.action,
+            started_ms: shown.started_ms,
+            from_ms,
+        })
+    }
+
+    /// [`Self::with_cage_hit`] with the markers that `plays` set
+    fn with_plays<R>(
+        &self,
+        ai: &MobAi,
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+        (hit_angle_deg, plays): (Option<f32>, &[MarkedPlay]),
+        with: impl FnOnce(&MobCage<'_>) -> R,
+    ) -> R {
         let data = ai.data();
         let tags = self.brain.tags();
         let has_tag = |tag: NameId| tags.contains(&tag);
-        let shown = self
-            .shown()
-            .and_then(|shown| Some((data.cage_actions.get(shown.action as usize)?, shown)));
         let has_marker = |marker: NameId| {
-            let (Some((cage, shown)), Some(clip), Some(param)) =
-                (shown, ai.names.named_clip, ai.names.named_clip_name)
-            else {
+            let (Some(clip), Some(param)) = (ai.names.named_clip, ai.names.named_clip_name) else {
                 return false;
             };
-            // Seconds into a fragment of a few seconds.
-            #[allow(clippy::cast_precision_loss, reason = "seconds into a fragment")]
-            let elapsed_s = now_ms.saturating_sub(shown.started_ms) as f32 / MS_PER_SECOND_F32;
-            data.sets_marker(cage, &has_tag, (elapsed_s, marker), (clip, param))
+            plays.iter().any(|play| {
+                // Seconds into a fragment of a few seconds.
+                #[allow(clippy::cast_precision_loss, reason = "seconds into a fragment")]
+                let into_s =
+                    |at_ms: u64| at_ms.saturating_sub(play.started_ms) as f32 / MS_PER_SECOND_F32;
+                let span_s = [into_s(play.from_ms), into_s(now_ms)];
+                ai.cage_action(play.action).is_some_and(|cage| {
+                    data.sets_marker_between(cage, &has_tag, (span_s, marker), (clip, param))
+                })
+            })
         };
         let has_effect = |effect: NameId| {
             let name = ai.name(effect);
@@ -4928,9 +5050,15 @@ impl TreeMind {
                 match step {
                     EngineStep::Start(action, tags_on) => {
                         self.state.engine_runs.push(EngineRun { action, tags_on });
+                        let run = (TriggerOf::Engine, action);
+                        self.state
+                            .begin_triggers(ai, self.brain.tags(), run, now_ms);
                     }
                     EngineStep::Stop(action, _, reset) => {
                         self.state.engine_runs.retain(|run| run.action != action);
+                        self.state
+                            .trigger_runs
+                            .retain(|run| (run.of, run.action) != (TriggerOf::Engine, action));
                         if let Some(guard) = self.state.guard.as_mut().filter(|_| reset) {
                             guard.stamina = guard.rules.stamina_max;
                         }
@@ -4959,15 +5087,8 @@ impl TreeMind {
     /// to hold (Observed: retail mobs played each at most once in a fight for each share it names;
     /// ours: `Kneeling_Start` of the Palatine guards also waits for a `Phase2` that the encounter
     /// sets). A stun holds the start back; a move that plays goes on in it.
-    fn run_own_moves(
-        &mut self,
-        ai: &MobAi,
-        at: Position,
-        now_ms: u64,
-        held: Option<&HeldEffects>,
-        thought: &mut Thought,
-    ) {
-        self.follow_call(ai, at, now_ms, thought);
+    fn run_own_moves(&mut self, ai: &MobAi, at: Position, now_ms: u64, held: Option<&HeldEffects>) {
+        self.follow_call(ai, at, now_ms);
         if self.state.own_move.is_some() {
             self.follow_effects(ai, now_ms, held);
             return;
@@ -5001,7 +5122,7 @@ impl TreeMind {
             .find(|action| !self.state.own_moves_done.contains(action));
         if let Some(action) = next {
             self.state.own_moves_done.push(action);
-            self.start_own_move(ai, at, now_ms, action, thought);
+            self.start_own_move(ai, at, now_ms, action);
             self.follow_effects(ai, now_ms, held);
         }
     }
@@ -5083,7 +5204,7 @@ impl TreeMind {
 
     /// the newest call takes the place of the one that plays, and the next move of the call that
     /// plays starts when none does
-    fn follow_call(&mut self, ai: &MobAi, at: Position, now_ms: u64, thought: &mut Thought) {
+    fn follow_call(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
         let ready = self.state.called.as_ref().is_some_and(|called| {
             !called.waits || self.state.own_move.is_some() || !self.attacks(ai)
         });
@@ -5100,7 +5221,7 @@ impl TreeMind {
             return;
         };
         match call.moves.pop_front() {
-            Some(action) => self.start_own_move(ai, at, now_ms, action, thought),
+            Some(action) => self.start_own_move(ai, at, now_ms, action),
             None if call.frees => self.state.call = None,
             None => {}
         }
@@ -5108,17 +5229,10 @@ impl TreeMind {
 
     /// The move of its own `action` of the mob at `at` starts at `now_ms`, when the length of its
     /// fragment is known or a fight's script called it ([`Self::call_moves`]): a reaction that
-    /// plays ends, the tree's plan stops, its tags apply, its triggers run, its damage windows open
+    /// plays ends, the tree's plan stops, its tags apply, its triggers start, its damage windows open
     /// and its animation moves the body, until its fragment is done
     /// ([`CageAction::end_offset_s`]).
-    fn start_own_move(
-        &mut self,
-        ai: &MobAi,
-        at: Position,
-        now_ms: u64,
-        action: u32,
-        thought: &mut Thought,
-    ) {
+    fn start_own_move(&mut self, ai: &MobAi, at: Position, now_ms: u64, action: u32) {
         let archetype = self.state.archetype;
         let Some(cage) = ai.cage_action(action) else {
             tracing::warn!(archetype, action, "a move of its own has no data");
@@ -5153,7 +5267,6 @@ impl TreeMind {
         let offset_ms = (offset_s * MS_PER_SECOND_F32).round() as u64;
         let ends_ms = length_ms.map(|length_ms| now_ms + length_ms.saturating_sub(offset_ms));
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
-        self.start_triggers(ai, cage, thought);
         self.state.reaction_until_ms = ends_ms;
         self.state.own_move = Some(action);
         self.state.serial = self.state.serial.wrapping_add(1);
@@ -5246,15 +5359,50 @@ impl TreeMind {
         self.state.effect_run = Some(EffectRun { action, serial, on });
     }
 
-    /// The `TriggerEntity` activities of `cage` run as it starts, each when the conditions of its
-    /// branches hold.
-    fn start_triggers(&self, ai: &MobAi, cage: &CageAction, thought: &mut Thought) {
-        let has_tag = |tag| self.brain.tags().contains(&tag);
-        for trigger in &cage.triggers {
-            if trigger.condition.holds(&has_tag) {
-                self.trigger(ai, trigger.trigger, thought);
+    /// the `TriggerEntity` activities of what plays run, each as its branch comes on: at the start,
+    /// with a marker of the animation, or as a tag or a status effect changes.
+    ///
+    /// Observed (retail 3135s, oquests triggers note 1.3): `LightFuse` of the bomber and
+    /// `WaterShieldON` of the undead officer hang on a marker alone, `WaterShield1OFF` on a tag that
+    /// changes, `Reborn` of the skeletons on a reaction
+    fn follow_triggers(
+        &mut self,
+        ai: &MobAi,
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+        thought: &mut Thought,
+    ) {
+        let mut runs = std::mem::take(&mut self.state.trigger_runs);
+        for run in &mut runs {
+            let Some(cage) = ai.cage_action(run.action) else {
+                continue;
+            };
+            let own = MarkedPlay {
+                action: run.action,
+                started_ms: run.started_ms,
+                from_ms: run.looked_ms,
+            };
+            // one beside the others reads the markers of the body too
+            let body = self
+                .shown_play(run.looked_ms)
+                .filter(|_| run.of == TriggerOf::Engine);
+            let plays: Vec<MarkedPlay> = std::iter::once(own).chain(body).collect();
+            let on: Vec<bool> = self.with_plays(ai, now_ms, held, (None, &plays), |mob| {
+                let branches = cage.triggers.iter();
+                branches
+                    .map(|trigger| trigger.condition.holds_with(mob))
+                    .collect()
+            });
+            for (trigger, (was, on)) in cage.triggers.iter().zip(run.on.iter().zip(&on)) {
+                if *on && !*was {
+                    self.trigger(ai, trigger.trigger, thought);
+                }
             }
+            run.on = on;
+            run.looked_ms = now_ms;
+            run.markers_ms.retain(|at_ms| *at_ms > now_ms);
         }
+        self.state.trigger_runs = runs;
     }
 
     /// The guard's regen at `now_ms` (none while a running engine action holds it; faster by
@@ -5699,7 +5847,12 @@ impl TreeMind {
         }
         self.state.next_tick_ms = 0;
         self.state.reaction_action = playing.then_some(action);
-        if !playing {
+        if playing {
+            let run = (TriggerOf::Reaction, action);
+            self.state
+                .begin_triggers(ai, self.brain.tags(), run, now_ms);
+        } else {
+            self.state.end_triggers(TriggerOf::Reaction);
             self.state.engine_move = None;
             if self.state.own_move.take().is_some() {
                 self.end_effects(ai);
@@ -5747,6 +5900,7 @@ impl TreeMind {
         state.called = None;
         state.call = None;
         state.effect_run = None;
+        state.trigger_runs.clear();
         state.engine_runs.clear();
         state.blocking = false;
         state.target = None;
@@ -5763,6 +5917,10 @@ impl TreeMind {
         let state = &self.state;
         now_ms >= state.next_tick_ms
             || state.windows.iter().any(|window| now_ms >= window.at_ms)
+            || state
+                .trigger_runs
+                .iter()
+                .any(|run| run.markers_ms.iter().any(|at_ms| now_ms >= *at_ms))
             || state.reaction_until_ms.is_some_and(|until| now_ms >= until)
     }
 
@@ -5801,6 +5959,7 @@ impl TreeMind {
             }
         }
         self.run_engine_actions(ai, *at, now_ms, around.held);
+        self.follow_triggers(ai, now_ms, around.held, &mut thought);
         // A stun that the tree dropped leaves the body.
         if self.state.stun_slot.is_some() && !self.plays_stun() {
             self.state.stun_slot = None;
@@ -5822,7 +5981,8 @@ impl TreeMind {
             }
         }
         self.end_stun(ai, now_ms, around.held);
-        self.run_own_moves(ai, *at, now_ms, around.held, &mut thought);
+        self.run_own_moves(ai, *at, now_ms, around.held);
+        self.follow_triggers(ai, now_ms, around.held, &mut thought);
         let had = self.state.target;
         let passive = self.passive(ai);
         let perceived = self.state.perceive(ai, *at, passive, around);
@@ -5847,6 +6007,7 @@ impl TreeMind {
             seen: around.seen,
             mobs: around.mobs,
             ground: Some(around.ground),
+            held: around.held,
         };
         self.state.drop_old_picks(now_ms);
         let acted_on = self.state.acted_on(ai, *at, now_ms, others);
@@ -6105,14 +6266,13 @@ impl TreeMind {
                         // The stun takes the body from the reaction.
                         self.state.reaction_until_ms = None;
                         self.state.reaction_action = None;
+                        self.state.end_triggers(TriggerOf::Reaction);
                     }
                     let turn = || self.state.picks.unit();
                     thought
                         .summons
                         .extend(called_beetle::called(ai, task, at, turn));
-                    if let Some(cage) = ai.cage_action(action) {
-                        self.start_triggers(ai, cage, thought);
-                    }
+                    self.follow_triggers(ai, now_ms, others.held, thought);
                 }
                 Command::EndTask { slot } => {
                     self.state.end_aim(slot);
@@ -6324,10 +6484,13 @@ impl TreeMind {
                     });
                     self.state.start_aim(ai.data(), slot, node);
                     self.state.show(ai, slot, task, now_ms);
+                    self.state
+                        .begin_shown_triggers(ai, self.brain.tags(), now_ms);
                 }
                 Command::StopMotion { slot } => {
                     self.state.end_aim(slot);
                     if self.state.motion.is_some_and(|motion| motion.slot == slot) {
+                        self.state.end_triggers(TriggerOf::Tree);
                         self.state.stop_moving();
                     }
                 }
@@ -6513,21 +6676,66 @@ impl TreeMind {
 
     /// Runs the slice triggers named `trigger` of the mob's archetype: each joins `thought`.
     fn trigger(&self, ai: &MobAi, trigger: NameId, thought: &mut Thought) {
+        thought.triggers.extend(self.slice_triggers(ai, trigger));
+    }
+
+    /// the components of its slice that `trigger` names
+    fn slice_triggers(&self, ai: &MobAi, trigger: NameId) -> Vec<SliceTriggerRef> {
         let name = ai.name(trigger);
-        let Some(arch) = ai.arch(self.state.archetype) else {
-            return;
-        };
-        let before = thought.triggers.len();
-        thought
-            .triggers
-            .extend(arch.triggers_named(name, |id| ai.name(id)).copied());
-        if thought.triggers.len() == before {
+        let arch = ai.arch(self.state.archetype);
+        let named: Vec<SliceTriggerRef> = arch
+            .into_iter()
+            .flat_map(|arch| arch.triggers_named(name, |id| ai.name(id)))
+            .copied()
+            .collect();
+        if named.is_empty() {
             tracing::debug!(
                 archetype = self.state.archetype,
                 trigger = name,
                 "trigger of no slice component"
             );
         }
+        named
+    }
+
+    /// the triggers of its `Death` action, for a mob that dies at `now_ms`, each with when it runs:
+    /// at once, or with the first marker of the action that turns its branch on.
+    ///
+    /// Observed (game data): `Reunion` of the brothers of Umberto and `Check_Death` of the jester
+    /// clones hang on `Death` alone
+    pub fn death_triggers(
+        &self,
+        ai: &MobAi,
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+    ) -> Vec<(u64, SliceTriggerRef)> {
+        let aliased = ai.aliased(self.state.archetype, ai.names.death);
+        let Some((action, cage)) =
+            aliased.and_then(|action| Some((action, ai.cage_action(action)?)))
+        else {
+            return Vec::new();
+        };
+        let mut looks_ms = vec![now_ms];
+        looks_ms.extend(marker_starts_ms(ai, self.brain.tags(), cage, now_ms));
+        looks_ms.sort_unstable();
+        let mut runs = Vec::new();
+        for trigger in &cage.triggers {
+            let holds = |at_ms: &u64| {
+                let dies = MarkedPlay {
+                    action,
+                    started_ms: now_ms,
+                    from_ms: *at_ms,
+                };
+                self.with_plays(ai, *at_ms, held, (None, &[dies]), |mob| {
+                    trigger.condition.holds_with(mob)
+                })
+            };
+            if let Some(at_ms) = looks_ms.iter().copied().find(holds) {
+                let named = self.slice_triggers(ai, trigger.trigger);
+                runs.extend(named.into_iter().map(|named| (at_ms, named)));
+            }
+        }
+        runs
     }
 
     /// Logs the start of a leash reset of mob `entity` by tree node `node` (the live check of the
@@ -7877,7 +8085,7 @@ pub mod test_support {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_ai::data::{FragmentLength, ProcWindow};
+    use nw_ai::data::{CageCondition, EntityTrigger, FragmentLength, ProcWindow};
     use nw_ai::node::{ActionTarget, AssetRef, Gates, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
@@ -10328,6 +10536,185 @@ mod tests {
         );
     }
 
+    /// `data` whose first creature has the triggers `names` in its slice, each with its place in
+    /// `names` as its component
+    fn slice_triggers_in(data: &mut AiData, names: &[&str]) -> Vec<SliceTriggerRef> {
+        let triggers: Vec<SliceTriggerRef> = (0_u64..)
+            .zip(names)
+            .map(|(component, name)| SliceTriggerRef {
+                name: name_in(data, name),
+                child: 1,
+                component,
+            })
+            .collect();
+        data.archetypes[0].triggers.extend(&triggers);
+        triggers
+    }
+
+    /// `trigger` in a branch that `condition` turns on
+    fn in_branch(trigger: SliceTriggerRef, condition: CageCondition) -> EntityTrigger {
+        EntityTrigger {
+            trigger: trigger.name,
+            condition,
+        }
+    }
+
+    /// an action `text` that sets `marker` from `start_s` to `end_s`, with no triggers
+    fn marked_action(
+        data: &mut AiData,
+        text: &str,
+        (marker, start_s, end_s): (NameId, f32, f32),
+    ) -> CageAction {
+        let name = name_in(data, text);
+        let kind = name_in(data, NAMED_CLIP);
+        let param = name_in(data, NAMED_CLIP_NAME);
+        CageAction {
+            action: name,
+            fragment: name,
+            fragment_cases: Vec::new(),
+            variants: vec![FragmentVariant {
+                tags: Vec::new(),
+                frag_tags: Vec::new(),
+                length: FragmentLength::Seconds(3.0),
+                windows: vec![ProcWindow {
+                    kind,
+                    start_s,
+                    end_s: Some(end_s),
+                    params: vec![(param, marker)],
+                    shapes: Vec::new(),
+                }],
+                root_motion: None,
+            }],
+            ..data.cage_actions[0].clone()
+        }
+    }
+
+    /// the first creature of `data` can play `cage`; its place in the list
+    fn action_in(data: &mut AiData, cage: CageAction) -> u32 {
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        let grid = data.archetypes[0].grid.expect("a grid") as usize;
+        let actions = &mut data.grids[grid].actions;
+        actions.push((cage.action, index));
+        actions.sort_unstable();
+        data.cage_actions.push(cage);
+        index
+    }
+
+    /// `Light_Fuse` of the bomber: `LightFuse` hangs on the marker of its animation alone, and
+    /// retail sent its 3135. ours: a marker between two looks counts, and one of a move that was cut
+    /// does not come
+    #[test]
+    fn a_trigger_comes_with_the_marker_of_its_move_and_not_after_a_cut() {
+        const SLOT: Slot = 0;
+        const MARKER_S: (f32, f32) = (0.5, 0.52);
+        const BEFORE_MS: u64 = 400;
+        const COMES_MS: u64 = 500;
+        const AFTER_MS: u64 = 600;
+        let mut data = test_ai_data();
+        let triggers = slice_triggers_in(&mut data, &["Stand", "LightFuse"]);
+        let marker = name_in(&mut data, "LightFuseMarker");
+        let mut cage = marked_action(&mut data, "Light_Fuse", (marker, MARKER_S.0, MARKER_S.1));
+        cage.triggers = vec![
+            in_branch(triggers[0], CageCondition::True),
+            in_branch(triggers[1], CageCondition::Marker(marker)),
+        ];
+        let task = cage.action;
+        let action = action_in(&mut data, cage);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        for cut in [false, true] {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.state
+                .play(&ai, &[], SLOT, task, action, None, NO_FACING_RAD, 0);
+            let came = |mind: &mut TreeMind, now_ms: u64| {
+                let mut thought = Thought::default();
+                mind.follow_triggers(&ai, now_ms, None, &mut thought);
+                thought.triggers
+            };
+            assert_eq!(came(&mut mind, 0), [triggers[0]]);
+            assert_eq!(came(&mut mind, BEFORE_MS), []);
+            if cut {
+                mind.state.end_attack();
+            }
+            let due = mind.state.trigger_runs.iter();
+            let due = due.flat_map(|run| &run.markers_ms).copied();
+            let due: Vec<u64> = due.collect();
+            let (starts, comes): (&[u64], &[SliceTriggerRef]) = if cut {
+                (&[], &[])
+            } else {
+                (&[COMES_MS], &triggers[1..])
+            };
+            assert_eq!(due, starts);
+            assert_eq!(came(&mut mind, AFTER_MS), comes);
+            assert_eq!(came(&mut mind, AFTER_MS + 1), [], "one time");
+        }
+    }
+
+    /// `WaterShield` of the undead officer runs beside his moves: retail sent `WaterShield1OFF` as
+    /// its tag changed
+    #[test]
+    fn an_action_beside_the_moves_runs_its_triggers_as_a_tag_changes() {
+        let mut data = test_ai_data();
+        let triggers = slice_triggers_in(&mut data, &["WaterShieldOFF", "WaterShieldON"]);
+        let [shield, off] = ["WaterShield", "ShieldOff"].map(|text| name_in(&mut data, text));
+        let mut cage = CageAction {
+            action: shield,
+            fragment: shield,
+            variants: Vec::new(),
+            activation: Some(CageCondition::True),
+            ..data.cage_actions[0].clone()
+        };
+        let not_off = CageCondition::Not(Box::new(CageCondition::Tag(off)));
+        cage.triggers = vec![
+            in_branch(triggers[0], CageCondition::Tag(off)),
+            in_branch(triggers[1], not_off),
+        ];
+        action_in(&mut data, cage);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let looks = |mind: &mut TreeMind, now_ms: u64| {
+            let mut thought = Thought::default();
+            mind.run_engine_actions(&ai, START, now_ms, None);
+            mind.follow_triggers(&ai, now_ms, None, &mut thought);
+            thought.triggers
+        };
+        assert_eq!(looks(&mut mind, 0), [triggers[1]]);
+        assert_eq!(looks(&mut mind, 100), []);
+        mind.brain.set_tag(off, true);
+        assert_eq!(looks(&mut mind, 200), [triggers[0]]);
+        mind.brain.set_tag(off, false);
+        assert_eq!(looks(&mut mind, 300), [triggers[1]], "it comes on again");
+    }
+
+    /// the lists of the game: `Check_Death` of a jester clone hangs on `Death` alone, other deaths
+    /// on a marker of its animation, and some on a tag that the mob lacks
+    #[test]
+    fn a_death_runs_its_triggers_at_once_or_with_their_marker() {
+        const DIES_MS: u64 = 1_000;
+        const MARKER_S: (f32, f32) = (0.75, 0.9);
+        let mut data = test_ai_data();
+        let triggers = slice_triggers_in(&mut data, &["Check_Death", "Reunion", "Never"]);
+        let [marker, lacks] = ["DeathMarker", "Lacks"].map(|text| name_in(&mut data, text));
+        let grid = data.archetypes[0].grid.expect("a grid") as usize;
+        let death = data.name_id(DEATH_ALIAS).expect("death");
+        let mut actions = data.grids[grid].actions.iter();
+        let its = actions.find(|(name, _)| *name == death);
+        let index = its.expect("its action").1 as usize;
+        let marked = marked_action(&mut data, "Marked", (marker, MARKER_S.0, MARKER_S.1));
+        let cage = &mut data.cage_actions[index];
+        cage.variants = marked.variants;
+        cage.triggers = vec![
+            in_branch(triggers[0], CageCondition::True),
+            in_branch(triggers[1], CageCondition::Marker(marker)),
+            in_branch(triggers[2], CageCondition::Tag(lacks)),
+        ];
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        assert_eq!(
+            mind.death_triggers(&ai, DIES_MS, None),
+            [(DIES_MS, triggers[0]), (DIES_MS + 750, triggers[1])]
+        );
+    }
+
     /// The cyclops's tree switches its eye beam on at its target, and off without an aim.
     #[test]
     fn a_beam_node_orders_its_beam_at_the_mobs_target() {
@@ -10516,6 +10903,7 @@ mod tests {
             seen: &[],
             mobs: &tagged,
             ground: None,
+            held: None,
         };
         // The planner asks inside the node's scope.
         let acts = |view: &View<'_>, node: NodeId| {
@@ -10697,6 +11085,7 @@ mod tests {
             seen: &[],
             mobs: &tagged,
             ground: None,
+            held: None,
         };
         assert_eq!(view.entities_with_tag("BurstReady"), 1);
         view.scope_targets(Some(tracker));
@@ -10795,6 +11184,7 @@ mod tests {
                 seen: &[],
                 mobs: &[tagged_mob(5, 2.0, place)],
                 ground: None,
+                held: None,
             },
         );
         assert_eq!(thought.calls, [TRANSITION; 2]);
@@ -10842,6 +11232,7 @@ mod tests {
                 seen: &[],
                 mobs: &[tagged_mob(5, FAR_M, place)],
                 ground: None,
+                held: None,
             },
         );
         assert_eq!(
@@ -11453,6 +11844,11 @@ mod tests {
             )],
         }];
         cage.own_move = true;
+        let triggers = slice_triggers_in(&mut data, &["EmpowerStart", "EmpowerMark"]);
+        cage.triggers = vec![
+            in_branch(triggers[0], CageCondition::True),
+            in_branch(triggers[1], CageCondition::Marker(marker)),
+        ];
         cage.effects = [
             (CageCondition::True, effect),
             (CageCondition::Marker(marker), marked),
@@ -11482,7 +11878,8 @@ mod tests {
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         mind.step(&ai, &mut at, &around(0, SHARE + 0.01));
         assert_eq!(mind.engine_fragment(), None, "above the share");
-        mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
+        let starts = mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
+        assert_eq!(starts.triggers, triggers[..1]);
         assert_eq!(mind.engine_fragment(), Some(own));
         assert_eq!(mind.shown().map(|shown| shown.action), Some(index));
         assert_eq!(mind.take_status_changes(), [(effect, true)]);
@@ -11527,7 +11924,8 @@ mod tests {
         assert_eq!(mind.take_status_changes(), [(effect, true)]);
 
         // a move that plays goes on in a stun, with its markers
-        mind.step(&ai, &mut at, &in_stun(STARTS_MS + 600));
+        let marks = mind.step(&ai, &mut at, &in_stun(STARTS_MS + 600));
+        assert_eq!(marks.triggers, triggers[1..]);
         assert_eq!(mind.engine_fragment(), Some(own), "it plays on");
         assert_eq!(mind.take_status_changes(), [(marked, true)]);
         mind.step(&ai, &mut at, &in_stun(STARTS_MS + 900));
@@ -12525,6 +12923,7 @@ mod tests {
                         .into_iter()
                         .collect::<Vec<_>>(),
                     ground: Some(&FlatGround(GROUND_Z)),
+                    held: None,
                 },
             );
             (ai, mind)

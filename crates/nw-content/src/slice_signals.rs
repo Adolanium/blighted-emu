@@ -101,7 +101,7 @@ pub struct SignalDeeds {
     /// the damage volumes that hit
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulses: Vec<PulseVolume>,
-    /// the watches and areas that go on and off
+    /// the watches and areas that go on and off, and the damage volumes that go off
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<SignalTurn>,
     /// when the slice goes
@@ -227,7 +227,7 @@ pub struct SignalLap {
     pub every_ms: u64,
 }
 
-/// a watch or an area that goes on or off
+/// a watch or an area that goes on or off, or a damage volume of an earlier signal that goes off
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalTurn {
     /// its entity

@@ -481,6 +481,7 @@ impl Maker<'_> {
         service_table::write(
             &TownPropsFile {
                 props: self.props.into_values().collect(),
+                ..TownPropsFile::default()
             },
             &report.props_path,
         )?;

@@ -124,6 +124,8 @@ struct Played<'a> {
 /// a damage volume of a slice
 #[derive(Debug, Clone, PartialEq)]
 pub struct SliceVolume {
+    /// its entity
+    entity: u64,
     volume: PulseVolume,
     /// it hits with the damage row of its spell
     source_row: bool,
@@ -391,6 +393,7 @@ impl<'a> Played<'a> {
             ..self.of_damage(&pulse.damage, shape, place, on_ms)
         };
         Some(SliceVolume {
+            entity: entity.id,
             volume,
             source_row: pulse.damage.source_row,
         })
@@ -426,6 +429,7 @@ impl<'a> Played<'a> {
                 targets.map(move |hits| (at_ms, hits))
             });
             hits.map(move |(at_ms, hits)| SliceVolume {
+                entity: entity.id,
                 source_row: burst.damage.source_row,
                 volume: PulseVolume {
                     hits,
@@ -463,6 +467,7 @@ impl<'a> Played<'a> {
             unblockable: false,
             shape,
             path: self.path(id, local, (from_ms, until_ms)),
+            entity: None,
         }
     }
 
@@ -947,6 +952,7 @@ mod tests {
         let slice = |takes_players: bool| SlicePulses {
             volumes: [true, false]
                 .map(|source_row| SliceVolume {
+                    entity: 1,
                     volume: volume.clone(),
                     source_row,
                 })

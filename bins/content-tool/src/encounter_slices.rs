@@ -16,6 +16,8 @@
 //!   `dg_enc_restlessshores_01_corruptedpriest_monolith`, whose root holds the manager, the place
 //!   and the client's beam). An object that is itself an encounter which activates at once runs its
 //!   first stage (Observed: the four `enc_worldevent_brazier_off_to_on` slices).
+//! - **Creatures.** in the object file: what the own triggers of the creatures of `mob-prefabs` do
+//!   on the server ([`nw_content::town_props::CreatureSignals`]).
 //!
 //! Every other component has its rest state ([`crate::slice_states`]). A variation component
 //! names the row of its variant in the variation table of this build; a vitals component has the
@@ -23,14 +25,15 @@
 //! group gives it. Observed (retail): the barrel `gimmick_static_pirate_explosive_barrel_10_12mb06`
 //! had 48 health at level 10, its spawner's `m_vitalsLevel`, and `..._6_12mb01` 30 at level 6.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
+use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;
-use nw_content::town_props::{TownPropRow, TownPropsFile};
+use nw_content::town_props::{CreatureSignals, TownPropRow, TownPropsFile};
 use nw_content::tree_things::BROUGHT_THINGS;
 use nw_content::variation_rows::VariationRows;
 use nw_formats::asset_catalog::SLICES_FOLDER;
@@ -56,14 +59,17 @@ use nw_world::stations::INTERACT_NAME;
 
 use crate::ai_data::launchers::metres;
 use crate::ai_data::{NW_TAG_COMPONENT_TYPE, nw_tags};
-use crate::collision::PakIndex;
+use crate::collision::{AssetKey, PakIndex};
+use crate::creature_animations::{AssetId, CreatureAnimationsError};
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;
 use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
 };
-use crate::spell_volumes::signals::{SignalsBySlice, brought_out, tagged_signals, whole_signals};
+use crate::spell_volumes::signals::{
+    SignalsBySlice, brought_out, creature_signals, tagged_signals, whole_signals,
+};
 use crate::war_forts::Slice;
 
 /// a tag this near to the middle of its slice is at the middle
@@ -78,6 +84,8 @@ pub struct EncounterSlicesReport {
     pub paths: [PathBuf; 2],
     /// Their rows.
     pub rows: [usize; 2],
+    /// the creatures whose own triggers do something on the server
+    pub creatures: usize,
     /// Slices named but not in the paks.
     pub missing: BTreeSet<String>,
 }
@@ -196,7 +204,12 @@ pub fn build_encounter_slices(
     let roots: Vec<String> = named.encounters.keys().cloned().collect();
     let of_roots = SliceSpawns::of_starts(index, roots.iter().cloned())?;
     let root_signals = tagged_signals(index, &of_roots, &roots)?;
+    let assets = index.slice_assets(SLICES_FOLDER)?;
+    let creatures = creature_slices(layout, &assets)?;
+    let of_creatures = SliceSpawns::of_starts(index, creatures.iter().cloned())?;
+    let creature_signals = creature_signals(index, &of_creatures, &creatures)?;
     let mut brought = brought_out(&root_signals);
+    brought.extend(brought_out(&creature_signals));
     brought.extend(BROUGHT_THINGS.map(str::to_owned));
     named.objects.extend(brought.iter().cloned());
     let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
@@ -220,7 +233,6 @@ pub fn build_encounter_slices(
             .collect(),
         mobs: named.mobs,
     };
-    let assets = index.slice_assets(SLICES_FOLDER)?;
     let table = |paths: Vec<String>,
                  of: SliceMembers,
                  mut signals: SignalsBySlice|
@@ -266,17 +278,63 @@ pub fn build_encounter_slices(
         missing,
         ..EncounterSlicesReport::default()
     };
-    let files: [(_, _, SliceMembers, _); 2] = [
-        (ENCOUNTER_ROOTS, roots, root_members, root_signals),
-        (ENCOUNTER_OBJECTS, objects, object_members, object_signals),
+    let creatures: Vec<CreatureSignals> = creature_signals
+        .into_iter()
+        .filter_map(|(slice, signals)| {
+            Some(CreatureSignals {
+                asset: assets.get(&slice)?.0,
+                slice,
+                signals,
+            })
+        })
+        .collect();
+    report.creatures = creatures.len();
+    let files: [(_, _, SliceMembers, _, _); 2] = [
+        (
+            ENCOUNTER_ROOTS,
+            roots,
+            root_members,
+            root_signals,
+            Vec::new(),
+        ),
+        (
+            ENCOUNTER_OBJECTS,
+            objects,
+            object_members,
+            object_signals,
+            creatures,
+        ),
     ];
-    for (place, (file, paths, of, signals)) in files.into_iter().enumerate() {
-        let table = table(paths, of, signals)?;
+    for (place, (file, paths, of, signals, creatures)) in files.into_iter().enumerate() {
+        let table = TownPropsFile {
+            creatures,
+            ..table(paths, of, signals)?
+        };
         report.paths[place] = layout.file(file);
         report.rows[place] = table.props.len();
         service_table::write(&table, &report.paths[place])?;
     }
     Ok(report)
+}
+
+/// the pak paths of the creatures of `layout`, whose assets `assets` names, in order
+fn creature_slices(
+    layout: &ContentLayout,
+    assets: &HashMap<String, AssetKey>,
+) -> Result<Vec<String>, ToolError> {
+    let prefabs = MobPrefabs::load(layout).map_err(CreatureAnimationsError::from)?;
+    let shown: HashSet<AssetId> = prefabs
+        .iter()
+        .filter(|(_, prefab)| !prefab.object)
+        .map(|((_, asset), _)| asset)
+        .collect();
+    let mut paths: Vec<String> = assets
+        .iter()
+        .filter(|(_, (asset, _))| shown.contains(asset))
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 /// where the tagged entity of `slice` stands off its middle; none when it is at the middle or there

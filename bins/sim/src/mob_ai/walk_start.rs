@@ -223,6 +223,7 @@ impl MindState {
         if let Some(cage) = self.shown.and_then(|shown| ai.cage_action(shown.action)) {
             self.open_windows(ai, tags, cage, now_ms, None, true);
         }
+        self.begin_shown_triggers(ai, tags, now_ms);
         self.strikes_nobody_in_flight(motion.kind);
     }
 

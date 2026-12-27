@@ -896,6 +896,7 @@ mod tests {
             unblockable: false,
             shape: PulseShape::Solid(ShapeKind::Sphere { radius_m: 2.0 }),
             path: PulsePath::default(),
+            entity: None,
         }];
         let ability = self::row(serde_json::json!({ "ability_id": "Test", "on_hit": true }));
         let mut world = fighting_mob(ability, vec![row], Vec::new());

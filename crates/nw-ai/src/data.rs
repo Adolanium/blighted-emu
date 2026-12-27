@@ -1484,9 +1484,20 @@ impl AiData {
         (elapsed_s, marker): (f32, NameId),
         named: (NameId, NameId),
     ) -> bool {
+        self.sets_marker_between(action, has_tag, ([elapsed_s; 2], marker), named)
+    }
+
+    /// [`Self::sets_marker`] at any time from `from_s` to `to_s` after its start
+    pub fn sets_marker_between(
+        &self,
+        action: &CageAction,
+        has_tag: &impl Fn(NameId) -> bool,
+        ([from_s, to_s], marker): ([f32; 2], NameId),
+        named: (NameId, NameId),
+    ) -> bool {
         markers_of(action, has_tag, named).any(|window| {
-            window.start_s <= elapsed_s
-                && window.end_s.is_none_or(|end| elapsed_s < end)
+            window.start_s <= to_s
+                && window.end_s.is_none_or(|end| from_s < end)
                 && self.same_text(window.marker, marker)
         })
     }
@@ -1740,6 +1751,11 @@ mod tests {
             !data.sets_marker(&cage, &none, (0.7, 3), (0, 1)),
             "after its end"
         );
+        // the looks of a tick can stand on both sides of a short marker
+        let between = |span_s| data.sets_marker_between(&cage, &none, (span_s, 3), (0, 1));
+        assert!(between([0.1, 0.7]));
+        assert!(between([0.0, 0.2]) && between([0.5, 0.9]));
+        assert!(!between([0.0, 0.1]) && !between([0.6, 0.9]));
     }
 
     #[test]

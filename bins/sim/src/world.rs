@@ -3302,6 +3302,7 @@ impl SimWorld {
         }
         for entity in self.mobs.take_respawned() {
             self.take_own_things_of(entity);
+            self.renew_signals_of(entity, self.last_now_ms);
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);

@@ -183,6 +183,17 @@ pub enum ToolError {
         /// Why.
         source: nw_world::level_script::LevelScriptError,
     },
+    /// No slice of this alias asset is in the catalog.
+    #[error("{0}: none of its slices is in the asset catalog")]
+    AliasWithoutSlices(String),
+    /// The named triggers of a slice do not read.
+    #[error("{path}: {source}")]
+    SliceTriggers {
+        /// The slice.
+        path: String,
+        /// Why.
+        source: nw_world::slice_triggers::SliceTriggerError,
+    },
     /// Spell slices with a measured side that are not in the paks or lack its component.
     #[error("measured sides without their spell slice: {}", .0.join(", "))]
     MeasuredSpellSides(Vec<String>),

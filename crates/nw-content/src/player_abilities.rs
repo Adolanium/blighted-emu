@@ -329,6 +329,10 @@ pub struct PulseVolume {
     /// where it is
     #[serde(default)]
     pub path: PulsePath,
+    /// its entity in a slice whose signals open it without an end: one of them can close it
+    /// ([`crate::slice_signals::SignalDeeds::turns`])
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<u64>,
 }
 
 /// whose base damage a volume hits with.

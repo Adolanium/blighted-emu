@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! what the named triggers of the tagged slices do on the server ([`SliceSignals`]), and what the
-//! slices that they bring out do by themselves.
+//! what the named triggers of the tagged slices and of the creatures do on the server
+//! ([`SliceSignals`]), and what the slices that they bring out do by themselves.
 //!
 //! a trigger sends its events (`m_entitiesToTrigger`) and [`EventSlice::happens`] follows them: a
 //! delayed event starts, a timeline plays, a spawner that waits for its trigger spawns, a volume
@@ -10,11 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets};
+use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets, PulseVolume};
 use nw_content::slice_signals::{
     SignalArea, SignalChoice, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop,
     SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
 };
+use nw_content::tree_things::SPAWNED_BY_CODE;
 use nw_formats::objectstream::Element;
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
 use nw_world::effect_areas::slice_areas;
@@ -25,7 +26,9 @@ use nw_world::level_script::{
 use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER, VITALS};
 use nw_world::slice_components::{SlicePart, replicated_components};
 use nw_world::slice_data::GUID_LEN;
-use nw_world::slice_triggers::{TriggeredEntity, slice_triggers};
+use nw_world::slice_triggers::{
+    SliceTriggerError, TRIGGER_ENTITY_COMPONENT_TYPE, TRIGGER_NAME, TriggeredEntity, slice_triggers,
+};
 
 use super::{
     Played, TimelineAssets, removal_s, rigid_of, shape_of, targets_of, timeline_paths, whole_ms,
@@ -33,7 +36,6 @@ use super::{
 use crate::ai_data::launchers::metres;
 use crate::ai_data::nw_tags;
 use crate::collision::PakIndex;
-use crate::creature_animations::CHARACTER_COLLIDER_FILTER;
 use crate::dungeon_scripts::affine_of;
 use crate::effect_areas::EffectAreasBuildError;
 use crate::error::ToolError;
@@ -47,9 +49,11 @@ use crate::tutorial_entities::{entered, left};
 use crate::war_forts::Slice;
 use crate::world::stream_of;
 
-/// the category of every mob. a volume with the filter of a mob's body
-/// ([`CHARACTER_COLLIDER_FILTER`]) meets every character (`default.collisionfilters`); only the mobs
-/// are taken here, as retail showed it for the arm of the leviathan
+/// the start of the filters of a mob's body (`AICharacterCollider_Lost`). a volume with one meets
+/// every character (`default.collisionfilters`); only the mobs are taken here, as retail showed it
+/// for the arm of the leviathan
+const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
+/// the category of every mob
 const EVERY_MOB: &str = "AI";
 
 /// the signals of slices, by pak path
@@ -79,6 +83,52 @@ pub(crate) fn tagged_signals(
 ) -> Result<SignalsBySlice, ToolError> {
     let is_tagged = |slice: &Slice| !nw_tags(&slice.root).is_empty();
     signals_of(index, spawns, paths, is_tagged, false)
+}
+
+/// what the own triggers of those of the creature slices `paths` do on the server, whose spawners
+/// `spawns` holds: the tree and the moves of a creature run them (`TriggerEntity`). a trigger that
+/// only the clients act on is left out, and so is what its own code brings already.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when a slice or a timeline cannot be read.
+pub(crate) fn creature_signals(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    paths: &[String],
+) -> Result<SignalsBySlice, ToolError> {
+    let has_trigger = |slice: &Slice| {
+        let mut parts = slice.parts().into_iter();
+        parts.any(|part| part.class == TRIGGER_ENTITY_COMPONENT_TYPE)
+    };
+    let mut all = signals_of(index, spawns, paths, has_trigger, false)?;
+    all.values_mut().for_each(keep_acting);
+    all.retain(|_, signals| !signals.named.is_empty());
+    Ok(all)
+}
+
+/// `signals` of a creature without the triggers that do nothing on the server, or only what its own
+/// code does already
+fn keep_acting(signals: &mut SliceSignals) {
+    signals.named.retain_mut(|own| {
+        own.deeds.spawns.retain(|spawn| {
+            let mut slices = spawn.choices().map(|choice| choice.slice.as_str());
+            !slices.any(|slice| SPAWNED_BY_CODE.contains(&slice))
+        });
+        acts_on_server(&own.deeds)
+    });
+}
+
+/// whether `deeds` do more than show something: a creature sends no states of its timers and
+/// timelines
+fn acts_on_server(deeds: &SignalDeeds) -> bool {
+    let shown_alone = SignalDeeds {
+        timers: deeds.timers.clone(),
+        timelines: deeds.timelines.clone(),
+        stops: deeds.stops.clone(),
+        ..SignalDeeds::default()
+    };
+    *deeds != shown_alone
 }
 
 /// what the slices `starts`, and those that they bring out, do by themselves; a creature does
@@ -146,7 +196,8 @@ fn signals_of(
                 slice_assets: spawns.assets(),
                 aliases: &aliases,
             };
-            Ok((slice.path.clone(), reader.signals(&slice.root, whole)?))
+            let signals = reader.signals(&slice.root, &slice.path, whole)?;
+            Ok((slice.path.clone(), signals))
         })
         .collect()
 }
@@ -187,7 +238,23 @@ fn aliases_of(
                 share: entry.percent,
             })
         };
-        aliases.insert(path, entries.iter().filter_map(choice).collect());
+        let mut choices = Vec::new();
+        let mut lost = Vec::new();
+        for entry in &entries {
+            match choice(entry) {
+                Some(choice) => choices.push(choice),
+                None => lost.push(entry.slice.path.as_str()),
+            }
+        }
+        if !lost.is_empty() {
+            let (count, all) = (lost.len(), entries.len());
+            let names = lost.join(", ");
+            println!("signals: {path}: {count} of {all} slices are not in the catalog: {names}");
+        }
+        if choices.is_empty() && !lost.is_empty() {
+            return Err(ToolError::AliasWithoutSlices(path));
+        }
+        aliases.insert(path, choices);
     }
     Ok(aliases)
 }
@@ -210,9 +277,9 @@ struct Switched {
 }
 
 impl SignalReader<'_> {
-    /// the signals of the slice, whose ObjectStream root is `root`; `whole`: with what it does by
-    /// itself
-    fn signals(&self, root: &Element, whole: bool) -> Result<SliceSignals, ToolError> {
+    /// the signals of the slice at `path`, whose ObjectStream root is `root`; `whole`: with what it
+    /// does by itself
+    fn signals(&self, root: &Element, path: &str, whole: bool) -> Result<SliceSignals, ToolError> {
         let areas = slice_areas(root).map_err(EffectAreasBuildError::from)?;
         let mut switched: Vec<Switched> = areas
             .iter()
@@ -223,6 +290,19 @@ impl SignalReader<'_> {
             .collect();
         let watched = self.watched();
         switched.extend(watched.iter().map(|(own, _, _)| *own));
+        for own in self
+            .script
+            .entities
+            .iter()
+            .filter(|own| own.pulse.is_some())
+        {
+            if !switched.iter().any(|known| known.entity == own.id) {
+                switched.push(Switched {
+                    entity: own.id,
+                    volume: own.id,
+                });
+            }
+        }
         let loads = self.slice.loads();
         let at_start: BTreeSet<u64> = loads
             .iter()
@@ -238,8 +318,14 @@ impl SignalReader<'_> {
             let happens = events.into_iter().flat_map(|sent| self.slice.happens(sent));
             self.deeds(happens.collect(), &switched, &at_start)
         };
-        // a slice with a trigger that has no name runs none, as in the ai data
-        let triggers = slice_triggers(root).unwrap_or_default();
+        let triggers = match slice_triggers(root) {
+            // a slice with a trigger that has no name runs none, as in the ai data
+            Err(SliceTriggerError::Missing(_, TRIGGER_NAME)) => Vec::new(),
+            read => read.map_err(|source| ToolError::SliceTriggers {
+                path: path.to_owned(),
+                source,
+            })?,
+        };
         let named = triggers.into_iter().map(|trigger| {
             let events = trigger.entities.iter().map(event_of).collect();
             SliceSignal {
@@ -367,7 +453,13 @@ impl SignalReader<'_> {
             .filter(|(_, at_s)| gone_s.is_none_or(|gone_s| *at_s <= gone_s))
             .collect();
         let played = Played::with(&self.slice, self.script, self.assets, happens);
-        let volumes = played.volumes().into_iter().map(|own| own.volume);
+        let volumes = played.volumes().into_iter().map(|own| {
+            let open = own.volume.every_ms.is_some() && own.volume.until_ms.is_none();
+            PulseVolume {
+                entity: open.then_some(own.entity),
+                ..own.volume
+            }
+        });
         let mut deeds = SignalDeeds {
             spawns: self.spawns(&played.happens),
             pulses: volumes
@@ -621,7 +713,8 @@ fn turns(happens: &[Timed], switched: &[Switched], at_start: &BTreeSet<u64>) -> 
 }
 
 /// `signals` without the watches and areas that nothing of it turns on, and without the turns of
-/// what is not there
+/// what is not there. a damage volume opens by itself: only the turn that closes one that a signal
+/// leaves open stays
 fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
     let turned_on: BTreeSet<u64> = signals
         .all_deeds()
@@ -637,6 +730,11 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
     let there: BTreeSet<u64> = watches
         .chain(signals.areas.iter().map(|own| own.entity))
         .collect();
+    let volumes = signals.all_deeds().flat_map(|deeds| &deeds.pulses);
+    let open: BTreeSet<u64> = volumes.filter_map(|volume| volume.entity).collect();
+    let stays = |turn: &SignalTurn| {
+        there.contains(&turn.entity) || (!turn.on && open.contains(&turn.entity))
+    };
     let named = signals.named.iter_mut().map(|own| &mut own.deeds);
     let watched = signals.watches.iter_mut().map(|own| &mut own.deeds);
     let own = [
@@ -646,7 +744,7 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
         &mut signals.broken,
     ];
     for deeds in own.into_iter().chain(named).chain(watched) {
-        deeds.turns.retain(|turn| there.contains(&turn.entity));
+        deeds.turns.retain(stays);
     }
     signals
 }
@@ -767,7 +865,7 @@ mod tests {
             slice_assets: &HashMap::from([(TRAP.to_owned(), TRAP_ASSET)]),
             aliases,
         };
-        reader.signals(root, true).expect("signals")
+        reader.signals(root, TRAP, true).expect("signals")
     }
 
     /// `admiralbrute_cannonstorm_wave`: a side takes its wave from an alias of four slices with 100
@@ -830,6 +928,41 @@ mod tests {
         assert!(!stays(settings, "m_destroySpawnsOnDestroyed", 1));
         assert!(stays(prefab, "m_removeWhenSpawnerDestroyed", 0));
         assert!(!stays(prefab, "m_removeWhenSpawnerDestroyed", 1));
+    }
+
+    /// `ai_fl_adiana_shadow`: `DeathTrigger` starts a delay that ends the slice. a trigger that only
+    /// shows something is for the clients alone
+    #[test]
+    fn a_creature_keeps_the_triggers_that_act_on_the_server() {
+        const SHOWS: u64 = 6;
+        let root = slice_of(vec![
+            (
+                ROOT,
+                true,
+                vec![
+                    named("DeathTrigger", &[(ROOT, TRIGGER)]),
+                    delay(9, "m_startDelayOnTrigger", Some(GOES)),
+                ],
+            ),
+            (GOES, true, vec![component(DESTROY_GDE_TYPE, 0, Vec::new())]),
+            (
+                SHOWS,
+                true,
+                vec![
+                    named("EnableVFX", &[(SHOWS, TRIGGER)]),
+                    delay(10, "m_startDelayOnTrigger", None),
+                ],
+            ),
+        ]);
+        let script = script_with(&root, Vec::new());
+        let mut signals = read(&root, &script, &TimelineAssets::default(), &[]);
+        assert_eq!(signals.named.len(), 2);
+        keep_acting(&mut signals);
+        let [dies] = signals.named.as_slice() else {
+            panic!("one trigger: {signals:?}");
+        };
+        assert_eq!(dies.name, "DeathTrigger");
+        assert_eq!(dies.deeds.gone_ms, Some(whole_ms(DELAY_S)));
     }
 
     /// `enc_quest_yonasboss01`: `YonasLocationStart` brings the trap at once and the shield after

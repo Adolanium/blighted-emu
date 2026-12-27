@@ -3286,6 +3286,7 @@ mod tests {
                 height_m: 3.25,
             },
             path: PulsePath::default(),
+            entity: None,
         };
         let touch = Box::new(SliceTouch {
             from_ms: 0,

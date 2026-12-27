@@ -60,6 +60,8 @@ pub struct RemoteSignal {
     pub name: String,
     /// the clients get the 3135 of the target from [`Mobs::take_triggers`]
     pub told: bool,
+    /// its own death sent it: what it does goes on on the body
+    pub dying: bool,
 }
 
 /// `off` metres from `at` in the frame of a thing turned `yaw_rad`
@@ -423,8 +425,7 @@ impl Mobs {
             };
             self.summon(from, summon, now_ms);
         }
-        self.triggers
-            .extend(sent.triggers.into_iter().map(|trigger| (from, trigger)));
+        self.run_own_triggers(from, sent.triggers, false);
         for (target, trigger) in sent.remote_triggers {
             self.trigger_remote(from, target, trigger);
         }

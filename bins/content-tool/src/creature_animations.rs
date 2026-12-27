@@ -84,7 +84,7 @@ const SHAPE_OFFSET_FIELD: &str = "m_shapeOffset";
 /// The component's collider configs; each holds a shape and an offset as the component does.
 const COLLIDER_CONFIGS_FIELD: &str = "m_characterColliderConfigs";
 /// The prefix of the body collider filters (`AICharacterCollider_Lost`, ...).
-pub(crate) const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
+const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 /// The balls of a `CharacterComponent` that push a player off, and the fields of each: its middle
 /// from the entity's place (x right, y forward, z up), its radius and the bone it is on.
 const REPULSORS_FIELD: &str = "m_repulsors";

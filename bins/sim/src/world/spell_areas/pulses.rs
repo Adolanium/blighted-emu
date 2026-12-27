@@ -470,17 +470,15 @@ impl SimWorld {
     }
 
     /// `volume` of the slice of `thing`, which stands at `place`, comes on at `now_ms` for the mob
-    /// `caster`, whose hits it gives
+    /// `caster`, whose hits it gives; it moves with him when he is the thing, and ends with him when
+    /// `with_caster`
     pub(in crate::world) fn open_thing_pulse(
         &mut self,
         (caster, thing): (u64, u64),
         place: (Position, f32),
-        volume: PulseVolume,
+        (volume, with_caster): (PulseVolume, bool),
         now_ms: u64,
     ) {
-        if !self.mob_lives(caster) {
-            return;
-        }
         let from_ms = volume.from_ms;
         let lasting_ms = volume.until_ms.map(|until| until.saturating_sub(from_ms));
         let volume = PulseVolume {
@@ -492,12 +490,13 @@ impl SimWorld {
             // one hit needs no time
             slice_life_ms: lasting_ms.or(volume.every_ms.is_none().then_some(0)),
             pulses: vec![volume],
+            attach_to_owner: caster == thing,
             ..SpellRow::default()
         };
         self.open_spell_area(SpellArea {
             // its thing shows it
             shown: true,
-            ends_with_caster: true,
+            ends_with_caster: with_caster,
             made_by: Some(thing),
             ..SpellArea::of_mob(caster, None, &spell, place, now_ms, 0.0)
         });
@@ -612,6 +611,7 @@ mod tests {
                 height_m: 3.25,
             },
             path: PulsePath::default(),
+            entity: None,
         }
     }
 

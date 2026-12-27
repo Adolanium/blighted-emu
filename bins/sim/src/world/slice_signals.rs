@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! what a signal of a tree does in the slice that gets it ([`SliceSignals`]): that of Yonas
 //! brings out the trap and the shield, the spawner of the magma balls throws them, the water of the
-//! leviathan rises.
+//! leviathan rises. a creature sends them to itself too (`TriggerEntity` in its tree or its moves):
+//! the helpers of Umberto as they die, a clone of the jesters that blows up.
 //!
 //! a thing joins the list with its first signal, or as it comes out for a signal, a move, a shot, a
 //! spell or a tree; what a slice does by itself runs only for those that came out.
@@ -20,6 +21,8 @@
 //! - a dead or gone sender brings nothing more and hits nobody, and what it did to the root of its
 //!   encounter ends with it and with its reset. on a thing that stays, only what a player set off
 //!   goes on then: its break and its gather.
+//! - what the death of a mob set off in its own slice goes on on its body, until that goes or the
+//!   mob comes back.
 //! - a body that stands in a volume as that comes on counts as one that steps in.
 //! - what came out for a mob goes at its reset too.
 
@@ -80,6 +83,8 @@ enum Source {
     Loads,
     /// the trigger of this component
     Named(u64),
+    /// the trigger of this component, as the mob itself died
+    Dying(u64),
     /// the watch at this place of the list
     Watch(usize),
     /// a gather that started
@@ -91,9 +96,12 @@ enum Source {
 }
 
 impl Source {
-    /// whether a player did it, so it goes on without the mob
-    const fn is_of_player(self) -> bool {
-        matches!(self, Self::Gathering | Self::Gathered | Self::Broken)
+    /// whether it goes on without the mob: a player did it, or the death of the mob
+    const fn outlives_mob(self) -> bool {
+        matches!(
+            self,
+            Self::Gathering | Self::Gathered | Self::Broken | Self::Dying(_)
+        )
     }
 }
 
@@ -322,7 +330,7 @@ impl SignalThing {
             since_ms: at_ms,
             source,
         });
-        if source.is_of_player() {
+        if source.outlives_mob() {
             on.source = source;
         }
     }
@@ -333,6 +341,11 @@ impl SimWorld {
     pub(super) fn run_slice_signals(&mut self, now_ms: u64) {
         let mut told = Vec::new();
         for signal in self.mobs.take_signals() {
+            // most own triggers of a creature are for the clients alone
+            let own = signal.sender == signal.target;
+            if own && !self.does_something(signal.target, &signal.name) {
+                continue;
+            }
             let Some(at) = self.signal_thing(signal.target, signal.sender, now_ms) else {
                 continue;
             };
@@ -347,7 +360,12 @@ impl SimWorld {
                     };
                     told.push((signal.target, address));
                 }
-                thing.start(Source::Named(named.component), &named.deeds, now_ms);
+                let source = if signal.dying {
+                    Source::Dying(named.component)
+                } else {
+                    Source::Named(named.component)
+                };
+                thing.start(source, &named.deeds, now_ms);
             }
         }
         self.send_triggers(&told);
@@ -409,15 +427,32 @@ impl SimWorld {
         self.signal_things = kept;
     }
 
+    /// mob `mob` came back: nothing of what its slice did before goes on
+    pub(super) fn renew_signals_of(&mut self, mob: u64, now_ms: u64) {
+        let (ends, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.signal_things)
+            .into_iter()
+            .partition(|thing| thing.number == mob);
+        self.signal_things = kept;
+        for mut thing in ends {
+            self.end_signal_thing(&mut thing, now_ms);
+        }
+    }
+
+    /// whether the slice of `number` has a trigger `name`
+    fn does_something(&self, number: u64, name: &str) -> bool {
+        self.signals_in(number)
+            .is_some_and(|signals| signals.named(name).next().is_some())
+    }
+
     /// what the mob set off on `thing` ends; whether something still goes on there: what a player
-    /// did, or the end of the thing itself. its hits end with the mob
+    /// or the death of the mob did, or the end of the thing itself. its hits end with the mob
     fn goes_on_alone(&mut self, thing: &mut SignalThing) -> bool {
         thing
             .due
-            .retain(|due| due.source.is_of_player() || matches!(due.deed, Deed::Gone));
+            .retain(|due| due.source.outlives_mob() || matches!(due.deed, Deed::Gone));
         let on = thing.on.iter();
         let ends: Vec<u64> = on
-            .filter(|(_, on)| !on.source.is_of_player())
+            .filter(|(_, on)| !on.source.outlives_mob())
             .map(|(entity, _)| *entity)
             .collect();
         for entity in ends {
@@ -516,14 +551,18 @@ impl SimWorld {
             self.encounter_roots.signals_of(number)
         } else if EncounterObjects::is_object(number) {
             self.encounter_objects.signals_of(number)
-        } else if let Some(asset) = self.mobs.asset(number) {
+        } else if let Some(vitals_id) = self.mobs.vitals_of(number) {
+            // one without a slice of its own has the usual one of its row
+            let looks = &self.content.mob_looks;
+            let usual = || Some(looks.look(vitals_id, None)?.asset.id);
+            let asset = self.mobs.asset(number).or_else(usual)?;
             self.encounter_objects.signals_of_asset(&asset)
         } else {
             self.spell_thing_signals(number)
         }
     }
 
-    /// where `number` stands and its turn; `None` once it is gone, or dead
+    /// where `number` stands or its body lies, and its turn; `None` once it is gone
     fn signal_place(&self, number: u64) -> Option<(Position, f32)> {
         if EncounterRoots::is_root(number) {
             self.encounter_roots.place_of(number)
@@ -531,7 +570,8 @@ impl SimWorld {
             self.encounter_objects.stance_of(number)
         } else if let Some(mob) = self.mobs.get(number) {
             let yaw_rad = self.mobs.facing(number).unwrap_or_default();
-            (!mob.health.is_dead()).then_some((mob.position, yaw_rad))
+            let shown = self.mobs.has_body(number);
+            shown.then_some((mob.position, yaw_rad))
         } else {
             self.spell_thing_place(number)
         }
@@ -539,14 +579,21 @@ impl SimWorld {
 
     /// whether the mob or object that sent the last signal of `thing` is still here
     fn sender_stands(&self, thing: &SignalThing) -> bool {
-        self.signal_place(self.mobs.master_of(thing.sender))
-            .is_some()
+        self.stands(self.mobs.master_of(thing.sender))
+    }
+
+    /// whether `number` is here, and lives when it is a mob
+    fn stands(&self, number: u64) -> bool {
+        let mob = self.mobs.get(number);
+        mob.is_none_or(|mob| !mob.health.is_dead()) && self.signal_place(number).is_some()
     }
 
     /// `number` goes, as its slice ends itself; a root stays with its encounter
     fn take_away(&mut self, number: u64, now_ms: u64) {
         if EncounterObjects::is_object(number) {
             self.encounter_objects.remove(number);
+        } else if self.mobs.died_ms(number).is_some() {
+            self.mobs.bury(number);
         } else if self.mobs.get(number).is_some() {
             self.mobs.dismiss(number);
         } else {
@@ -627,6 +674,7 @@ impl SimWorld {
                 Deed::Turn(turn) => {
                     thing.on.remove(&turn.entity);
                     self.close_signal_areas(thing, turn.entity);
+                    self.end_volume_by(thing.number, turn.entity, now_ms);
                 }
                 Deed::Spawn { spawn, again } => {
                     let round_ms = spawn.lap.map(|lap| lap.every_ms).filter(|_| again);
@@ -638,7 +686,14 @@ impl SimWorld {
                 }
                 Deed::Pulse(volume) => {
                     let caster = self.mobs.master_of(thing.sender);
-                    self.open_thing_pulse((caster, thing.number), thing.place, volume, now_ms);
+                    let dying = matches!(source, Source::Dying(_));
+                    if let Some(entity) = volume.entity {
+                        self.end_volume_by(thing.number, entity, now_ms);
+                    }
+                    if dying || self.mob_lives(caster) {
+                        let own = (caster, thing.number);
+                        self.open_thing_pulse(own, thing.place, (volume, !dying), now_ms);
+                    }
                     done.hits = true;
                 }
                 // its last state and hit come first
@@ -766,7 +821,7 @@ impl SimWorld {
             return false;
         };
         let slice = slice.to_owned();
-        if self.signal_place(self.mobs.master_of(mob)).is_some() {
+        if self.stands(self.mobs.master_of(mob)) {
             self.thing_comes(&slice, place, (mob, None), now_ms);
         }
         true
@@ -865,9 +920,10 @@ mod tests {
     use nw_content::town_props::TownProps;
 
     use super::super::spell_areas::tests::{MOB_AT, world_of};
-    use super::super::tests::{NOW, join, test_spawn};
+    use super::super::tests::{NOW, join, looks_with_body, test_spawn};
     use super::*;
     use crate::combat::test_support::test_source;
+    use crate::mob_ai::test_support::TEST_MOB_ROW;
     use crate::mobs::{RemoteSignal, mob_entity};
 
     const STAGE: &str = "slices/stage.dynamicslice";
@@ -933,6 +989,7 @@ mod tests {
             target,
             name: name.to_owned(),
             told: false,
+            dying: false,
         });
         world.run_slice_signals(now_ms);
     }
@@ -1256,6 +1313,133 @@ mod tests {
                 assert!(world.encounter_objects.stands(number), "his thing stays");
             }
         }
+    }
+
+    /// the slice of the mob is one of the creatures, whose own triggers do `signals`
+    fn as_creature(world: &mut SimWorld, signals: &serde_json::Value) {
+        const BODY_S: f32 = 60.0;
+        let vitals_id = world.mobs.vitals_of(mob_entity(0)).expect("its row");
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(vitals_id, BODY_S, BODY_S);
+        let look = content.mob_looks.look(vitals_id, None);
+        let creature = look.expect("its look").asset.id;
+        world.content = Arc::new(content);
+        let table = serde_json::json!({
+            "props": [],
+            "creatures": [{
+                "asset": hex::encode(creature),
+                "slice": "slices/creature.dynamicslice",
+                "signals": signals,
+            }],
+        });
+        let table = TownProps::parse(&table.to_string()).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+    }
+
+    /// the mob runs its own trigger `name` at `now_ms`
+    fn runs_own(world: &mut SimWorld, name: &str, dying: bool, now_ms: u64) {
+        world.mobs.send_signal(RemoteSignal {
+            sender: mob_entity(0),
+            target: mob_entity(0),
+            name: name.to_owned(),
+            told: true,
+            dying,
+        });
+        world.run_slice_signals(now_ms);
+    }
+
+    /// `ai_fl_adiana_shadow`: `DeathTrigger` starts two delayed events, 0.5 and 1.0 s, and the slice
+    /// goes. a trigger that only the clients act on sets nothing off
+    #[test]
+    fn a_creature_goes_as_its_own_trigger_says() {
+        let goes = serde_json::json!({ "gone_ms": 1_500 });
+        let signals = serde_json::json!({ "named": [named("DeathTrigger", 4, &goes)] });
+        let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
+        as_creature(&mut world, &signals);
+        let shadow = mob_entity(0);
+        runs_own(&mut world, "EnableVFX", false, NOW);
+        assert!(world.signal_things.is_empty());
+        runs_own(&mut world, "DeathTrigger", false, NOW);
+        assert_eq!(world.signal_things.len(), 1);
+        let mob = world.mobs.get_mut(shadow).expect("the shadow");
+        mob.health.take(u32::MAX);
+        world.mobs.died(shadow, NOW + TICK_MS);
+        world.run_slice_signals(NOW + 1_499);
+        assert!(world.mobs.has_body(shadow));
+        world.run_slice_signals(NOW + 1_500);
+        assert!(!world.mobs.has_body(shadow));
+        assert!(world.signal_things.is_empty());
+    }
+
+    /// `lost_twinjesters_stdclone_wrong`: `Check_Death` hits all near it 0.1 s after its death, and
+    /// its body goes at 2.0 s. what it did while it lived ends with it
+    #[test]
+    fn a_clone_blows_up_as_it_dies_and_its_body_goes() {
+        let blast = |from_ms: u64, every_ms: Option<u64>| {
+            serde_json::json!({
+                "every_ms": every_ms,
+                "damage_row": TEST_MOB_ROW,
+                "from_ms": from_ms,
+                "until_ms": every_ms.is_none().then_some(from_ms),
+                "entity": every_ms.map(|_| 8),
+                "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: 5.0 }),
+            })
+        };
+        let lives = serde_json::json!({ "pulses": [blast(0, Some(500))] });
+        let dies = serde_json::json!({ "pulses": [blast(100, None)], "gone_ms": 2_000 });
+        let signals = serde_json::json!({
+            "named": [named("Charge", 4, &lives), named("Check_Death", 5, &dies)],
+        });
+        let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
+        as_creature(&mut world, &signals);
+        let clone = mob_entity(0);
+        runs_own(&mut world, "Charge", false, NOW);
+        assert_eq!(world.spell_areas.len(), 1);
+        assert!(world.spell_areas[0].spell.attach_to_owner);
+        assert!(world.spell_areas[0].ends_with_caster);
+        let mob = world.mobs.get_mut(clone).expect("the clone");
+        mob.health.take(u32::MAX);
+        world.mobs.died(clone, NOW);
+        runs_own(&mut world, "Check_Death", true, NOW);
+        let lasts = |world: &SimWorld| {
+            let areas = world.spell_areas.iter();
+            areas.filter(|area| !area.ends_with_caster).count()
+        };
+        assert_eq!(lasts(&world), 0, "not yet");
+        world.run_slice_signals(NOW + 100);
+        assert_eq!(lasts(&world), 1);
+        world.run_slice_signals(NOW + 1_999);
+        assert!(world.mobs.has_body(clone));
+        world.run_slice_signals(NOW + 2_000);
+        assert!(!world.mobs.has_body(clone));
+    }
+
+    /// `anubianguardian_brute_boss`: `Enable_Obelisk_Damage` opens a volume and
+    /// `Disable_Obelisk_Damage` closes it. it opens one time, and it ends as the mob comes back
+    #[test]
+    fn a_later_trigger_closes_the_volume_of_an_earlier_one() {
+        const VOLUME: u64 = 8;
+        let open = serde_json::json!({ "pulses": [{
+            "every_ms": 1_000,
+            "damage_row": TEST_MOB_ROW,
+            "entity": VOLUME,
+            "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: 2.0 }),
+        }]});
+        let close = serde_json::json!({ "turns": [{ "entity": VOLUME, "on": false }] });
+        let signals = serde_json::json!({
+            "named": [named("Enable", 4, &open), named("Disable", 5, &close)],
+        });
+        let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
+        as_creature(&mut world, &signals);
+        runs_own(&mut world, "Enable", false, NOW);
+        runs_own(&mut world, "Enable", false, NOW + TICK_MS);
+        assert_eq!(world.spell_areas.len(), 1);
+        runs_own(&mut world, "Disable", false, NOW + 2 * TICK_MS);
+        assert!(world.spell_areas.is_empty());
+        runs_own(&mut world, "Enable", false, NOW + 3 * TICK_MS);
+        assert_eq!(world.spell_areas.len(), 1);
+        world.renew_signals_of(mob_entity(0), NOW + 4 * TICK_MS);
+        assert!(world.spell_areas.is_empty() && world.signal_things.is_empty());
     }
 
     /// retail: a mine of the priest outlives its spawner (893), and with the sandworm went a pool

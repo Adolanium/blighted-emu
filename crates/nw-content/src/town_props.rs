@@ -62,6 +62,22 @@ pub enum TownPropsError {
 pub struct TownPropsFile {
     /// The props.
     pub props: Vec<TownPropRow>,
+    /// the creatures whose own triggers do something on the server
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub creatures: Vec<CreatureSignals>,
+}
+
+/// what the triggers of a creature do in its own slice, as its tree or its moves run them
+/// (`TriggerEntity`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreatureSignals {
+    /// the asset of its slice
+    #[serde(with = "hex::serde")]
+    pub asset: [u8; ASSET_ID_LEN],
+    /// the pak path of its slice
+    pub slice: String,
+    /// what they do
+    pub signals: SliceSignals,
 }
 
 /// One row of the table file.
@@ -133,6 +149,7 @@ pub struct TownProp {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TownProps {
     props: Vec<TownProp>,
+    creatures: Vec<CreatureSignals>,
 }
 
 impl TownProps {
@@ -189,7 +206,15 @@ impl TownProps {
                 })
             })
             .collect::<Result<_, TownPropsError>>()?;
-        Ok(Self { props })
+        Ok(Self {
+            props,
+            creatures: file.creatures,
+        })
+    }
+
+    /// the creatures whose own triggers do something on the server
+    pub fn creatures(&self) -> &[CreatureSignals] {
+        &self.creatures
     }
 
     /// Its props of the level whose folder is `level`.
@@ -238,6 +263,26 @@ mod tests {
             prop.members,
             [hex::decode("010d010345e5aba94569fb6d19c803986b").expect("hex")]
         );
+    }
+
+    #[test]
+    fn a_creature_reads_with_what_its_own_triggers_do() {
+        let table = TownProps::parse(
+            r#"{"props": [], "creatures": [{
+                "asset": "8ef76855695d54529c2cb3e727280bbf",
+                "slice": "slices/characters/ai_fl_adiana_shadow.dynamicslice",
+                "signals": {"named": [{
+                    "name": "DeathTrigger", "child": 1, "component": 2,
+                    "deeds": {"gone_ms": 1500}
+                }]}
+            }]}"#,
+        )
+        .expect("table");
+        let [shadow] = table.creatures() else {
+            panic!("one creature");
+        };
+        let mut goes = shadow.signals.named("deathtrigger");
+        assert_eq!(goes.next().and_then(|own| own.deeds.gone_ms), Some(1_500));
     }
 
     #[test]

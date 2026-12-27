@@ -212,6 +212,7 @@ mod tests {
             unblockable: false,
             shape: PulseShape::Solid(ShapeKind::Sphere { radius_m }),
             path: PulsePath::default(),
+            entity: None,
         }
     }
 

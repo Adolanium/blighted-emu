@@ -883,6 +883,15 @@ struct Personal {
     leash_m: f32,
 }
 
+/// a trigger of its slice that the death of a mob runs
+#[derive(Debug, Clone, Copy)]
+struct DeathTrigger {
+    mob: u64,
+    died_ms: u64,
+    at_ms: u64,
+    trigger: SliceTriggerRef,
+}
+
 /// The mobs of one sim.
 pub struct Mobs {
     spawns: Arc<[VitalsSpawn]>,
@@ -962,6 +971,8 @@ pub struct Mobs {
     triggers: Vec<(u64, SliceTriggerRef)>,
     /// the signals that trees sent since the last [`Mobs::take_signals`]
     signals: Vec<RemoteSignal>,
+    /// what the deaths still run in the slices of the dead
+    death_triggers: Vec<DeathTrigger>,
     /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
     held: FxHashMap<u64, HeldEffects>,
     /// The players that are stealthed now ([`Mobs::set_stealthed`]).
@@ -1392,6 +1403,7 @@ impl Mobs {
             encounter_events: Vec::new(),
             triggers: Vec::new(),
             signals: Vec::new(),
+            death_triggers: Vec::new(),
             held: FxHashMap::default(),
             stealthed: Vec::new(),
             status_changes: Vec::new(),
@@ -2804,6 +2816,7 @@ impl Mobs {
         let mut clock = PartClock::new();
         self.respawn_due(players, &player_grid, now_ms);
         self.age_summoned(now_ms);
+        self.run_death_triggers(now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
@@ -2975,9 +2988,45 @@ impl Mobs {
             target,
             name: name.to_owned(),
             told: !found.is_empty(),
+            dying: false,
         });
         self.triggers
             .extend(found.into_iter().map(|trigger| (target, trigger)));
+    }
+
+    /// `from` ran `triggers` of its own slice (`TriggerEntity`): each goes to the clients that show
+    /// it as a 3135, and each name goes one time to its slice ([`Mobs::take_signals`]); `dying`: its
+    /// death did it
+    fn run_own_triggers(&mut self, from: u64, triggers: Vec<SliceTriggerRef>, dying: bool) {
+        let first = self.signals.len();
+        for trigger in &triggers {
+            let name = self.ai.name(trigger.name);
+            let mut sent = self.signals[first..].iter();
+            if !sent.any(|signal| signal.name.eq_ignore_ascii_case(name)) {
+                self.signals.push(RemoteSignal {
+                    sender: from,
+                    target: from,
+                    name: name.to_owned(),
+                    told: true,
+                    dying,
+                });
+            }
+        }
+        self.triggers
+            .extend(triggers.into_iter().map(|trigger| (from, trigger)));
+    }
+
+    /// the triggers of the deaths that are due by `now_ms` run, while the body is there
+    fn run_death_triggers(&mut self, now_ms: u64) {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.death_triggers)
+            .into_iter()
+            .partition(|own| own.at_ms <= now_ms);
+        self.death_triggers = later;
+        for own in due {
+            if self.died_ms(own.mob) == Some(own.died_ms) {
+                self.run_own_triggers(own.mob, vec![own.trigger], true);
+            }
+        }
     }
 
     /// A solid of the level turned (a gate, a wall, a door): each mob looks at the whole leg of its
@@ -3516,6 +3565,13 @@ impl Mobs {
             .and_then(|mob| mob.dead_since_ms)
     }
 
+    /// whether mob `entity` lives or its body is still shown
+    pub fn has_body(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| !mob.buried)
+    }
+
     /// The corpse of dead mob `entity` goes: it is not shown again until its respawn.
     pub fn bury(&mut self, entity: u64) {
         let Some(index) = spawn_index(entity) else {
@@ -3544,7 +3600,17 @@ impl Mobs {
             mob.visited_ms = now_ms;
             let at = mob.position;
             match &mut mob.mind {
-                Mind::Tree(mind) => mind.died(&ai, at, now_ms),
+                Mind::Tree(mind) => {
+                    let triggers = mind.death_triggers(&ai, now_ms, self.held.get(&entity));
+                    self.death_triggers
+                        .extend(triggers.into_iter().map(|(at_ms, trigger)| DeathTrigger {
+                            mob: entity,
+                            died_ms: now_ms,
+                            at_ms,
+                            trigger,
+                        }));
+                    mind.died(&ai, at, now_ms);
+                }
                 Mind::Chase(brain) => brain.died(),
                 Mind::Still => {}
             }

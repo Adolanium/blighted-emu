@@ -1822,6 +1822,8 @@ const STANDING_GATHERABLE_STATE: u8 = 4;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct EncounterObjects {
     kinds: HashMap<String, ObjectKind>,
+    /// what the own triggers of the creatures do in their slices, by asset
+    creatures: HashMap<[u8; 16], Arc<SliceSignals>>,
     /// The objects standing, by entity number.
     objects: HashMap<u64, StartObject>,
     /// The solids of those that stand ([`object_solids`]).
@@ -1879,8 +1881,14 @@ impl EncounterObjects {
                 ))
             })
             .collect();
+        let creatures = table
+            .creatures()
+            .iter()
+            .map(|creature| (creature.asset, Arc::new(creature.signals.clone())))
+            .collect();
         Self {
             kinds,
+            creatures,
             ..Self::default()
         }
     }
@@ -2319,11 +2327,14 @@ impl EncounterObjects {
         Some(slice)
     }
 
-    /// what the signals do in the slice of asset `asset`
+    /// what the signals do in the slice of asset `asset`: an object or a creature
     pub(super) fn signals_of_asset(&self, asset: &[u8; 16]) -> Option<Arc<SliceSignals>> {
         let mut kinds = self.kinds.values();
-        let kind = kinds.find(|kind| kind.asset == *asset && kind.signals.is_some())?;
-        kind.signals.clone()
+        let kind = kinds.find(|kind| kind.asset == *asset && kind.signals.is_some());
+        kind.map_or_else(
+            || self.creatures.get(asset).cloned(),
+            |kind| kind.signals.clone(),
+        )
     }
 
     /// the states of object `number`
