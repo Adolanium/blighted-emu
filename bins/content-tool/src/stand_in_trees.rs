@@ -976,7 +976,7 @@ fn attack_in_parts(
                 nodes += 1;
                 decoder.intern_node(Node {
                     name: task,
-                    utility: DEFAULT_UTILITY,
+                    utility: 0.0,
                     interruptable: false,
                     kind: NodeKind::Timer {
                         child: Some(step),
@@ -994,7 +994,9 @@ fn attack_in_parts(
     Ok((in_order(decoder, steps, utility)?, nodes + 1))
 }
 
-/// one part of an attack: the run `task` to the target with `run_nav`, or the move `task`
+/// one part of an attack: the run `task` to the target with `run_nav`, or the move `task`. it has no
+/// utility: a node gets the larger one of its own and its child's, so a part would hide the share
+/// of its attack
 fn attack_part(
     decoder: &mut TreeDecoder,
     task: NameId,
@@ -1011,7 +1013,7 @@ fn attack_part(
     };
     decoder.intern_node(Node {
         name: task,
-        utility: DEFAULT_UTILITY,
+        utility: 0.0,
         interruptable: false,
         kind,
     })
@@ -3130,6 +3132,76 @@ mod unit_tests {
         } else {
             children.to_vec()
         }
+    }
+
+    /// what a picker gets of a child: the largest utility of its nodes
+    fn picked_with(trees: &AiData, id: NodeId) -> f32 {
+        let under = below(trees, id);
+        let most = under.into_iter().map(|child| picked_with(trees, child));
+        most.fold(trees.node(id).utility, f32::max)
+    }
+
+    /// Bug, 2026-12-27: each part of an attack had the utility 1, which hid the share of the attack.
+    /// all 26 pickers of the built table took each attack as often as each other one
+    #[test]
+    fn the_share_of_each_attack_gets_to_its_picker() {
+        const CENTRE: Mark = Mark {
+            tag: "Centre",
+            arrival_m: 3.0,
+        };
+        const RARE: MeasuredAttack = MeasuredAttack {
+            tasks: &["Rare_CAGE_Task", "Rare_Loop_CAGE_Task"],
+            weight: 0.04,
+            range_m: (0.0, 5.0),
+            stands_s: Some((1.0, 2.0)),
+            phase: None,
+            time: None,
+            sets_tag: None,
+            from_mark: Some(CENTRE),
+            at_random: true,
+        };
+        const OFTEN: MeasuredAttack = MeasuredAttack {
+            tasks: &["Often_CAGE_Task"],
+            weight: 0.84,
+            stands_s: None,
+            from_mark: None,
+            at_random: false,
+            ..RARE
+        };
+        const FIGHT: MeasuredFight = MeasuredFight {
+            tree: "boss",
+            tag: None,
+            rounds: &[],
+            attacks: &[RARE, OFTEN],
+            chained: 1.0,
+            pause_s: (0.0, 0.0),
+            run_m: (5.0, 3.0),
+            strafe_m: None,
+        };
+        let mut decoder = TreeDecoder::default();
+        let tasks = [
+            RARE.tasks[0],
+            RARE.tasks[1],
+            OFTEN.tasks[0],
+            TASK_MOVE_COMBAT,
+        ];
+        let (grid, actions) = boss_grid(&mut decoder, &tasks);
+        let archetype = empty_archetype(&mut decoder, "boss", "boss", Some(0), &[]);
+        let empty = decoder.intern("");
+        let (picker, _) = measured_attacks(
+            &mut decoder,
+            &archetype,
+            (&grid, actions.as_slice()),
+            &FIGHT,
+            (None, empty),
+        )
+        .expect("the picker");
+        let trees = finished(decoder);
+        let shares: Vec<f32> = below(&trees, picker)
+            .into_iter()
+            .map(|pick| picked_with(&trees, pick))
+            .collect();
+        assert_eq!(shares, [RARE.weight, OFTEN.weight]);
     }
 
     /// `Hercyne_Typhon` (retail, 5 howls): the marked player is a random one, and the way of the
