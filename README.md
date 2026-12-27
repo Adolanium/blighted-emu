@@ -222,6 +222,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `mobs/mob-prefabs.json` | install | `content-tool mob-prefabs` (reads the bundle): for each vitals row and creature slice that shows it, the asset, the components and the first states of its spawn card | Mobs are not shown to clients |
 | `mobs/spawner-buckets.json` | install | `content-tool spawner-buckets`: the buff buckets each spawner slice gives its mobs | A mob gets the buffs of its own vitals row alone |
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
+| `mobs/creature-poses.bin` | derived | `content-tool creature-animations`: where each clip of a creature moves the joints of its hit parts | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
 | `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the territory areas and the mob prefab table; each breach has its difficulty per territory level; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
 | `instances/level-scripts.bin` | install | `content-tool level-scripts`: the compiled Slayer scripts of the dungeon, trial and raid levels, read out of the game program | No level script runs |

@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use nw_content::creature_animations::VolumeForm;
 use nw_content::layout::{ContentLayout, HIT_VOLUMES};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;

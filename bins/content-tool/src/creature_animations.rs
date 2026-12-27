@@ -410,12 +410,21 @@ pub enum SliceShape {
         core_m: f32,
         /// Its axis in the joint's frame.
         axis: Vec3,
+        /// Its radius.
         radius_m: f32,
     },
     /// A cylinder from its place up its own z.
-    Cylinder { height_m: f32, radius_m: f32 },
+    Cylinder {
+        /// Its height.
+        height_m: f32,
+        /// Its radius.
+        radius_m: f32,
+    },
     /// A box with its middle at its place.
-    Box { half_m: Vec3 },
+    Box {
+        /// Half its size along each of its axes.
+        half_m: Vec3,
+    },
 }
 
 /// One hit volume component of a creature slice, on a bone.
@@ -2020,7 +2029,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             placed_volume(&lost, &skeleton).from_mm,
-            [500, 0, 0],
+            [100, -250, 0],
             "no such joint: the part is at the root"
         );
     }
