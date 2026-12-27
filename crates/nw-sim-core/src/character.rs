@@ -72,12 +72,10 @@ pub const STEP_DOWN_M: f32 = 0.282;
 /// how far under a scripted body's middle its floor may be and still hold it, m
 /// (`FUN_142a29f70`, `DAT_147fdfb04`)
 const SCRIPT_HOLD_M: f32 = 0.4;
-/// how far over its rest a body that starts to fall off a rim still stands, m. Inferred: the
-/// client's own trace stands at gaps up to 0.167 and not at 0.350, its tolerance is Unknown
-const RIM_STAND_M: f32 = 0.2;
 /// how far over its rest a scripted body still rests on it, m. Inferred: our choice, a crack
 const REST_GAP_M: f32 = 0.01;
-/// how near a contact is a plane that a step goes along, m (`RockNRoll::CharacterDesc`)
+/// how near a contact is a plane that a step goes along, m (`RockNRoll::CharacterDesc`,
+/// `FUN_140b04b00`: the player's controller keeps it, `FUN_140b057c0`)
 const CONTACT_DISTANCE_M: f32 = 0.01;
 /// how near a floor's contact supports a body, m (`FUN_1416b71c0`, `0x14804e27c`)
 const SUPPORT_GAP_M: f32 = 0.09;
@@ -2111,10 +2109,11 @@ impl Character {
             self.swims_by_script(ground, next, sea_level_m)
                 && swim_height_at(ground, next, sea_level_m).is_none()
         });
+        let mut leaves_floor = None;
         if let Some(step) = floating {
             self.float(&mut next, step, dt_s, ground);
         } else if let Some(step) = height_step {
-            self.script_height(&mut next, (step, intent.jump), dt_s, ground, swim);
+            leaves_floor = self.script_height(&mut next, (step, intent.jump), dt_s, ground, swim);
         } else if let Some(height_m) = (!halts && !self.swimming)
             .then(|| climbed_height(ground, start, next, dt_s))
             .flatten()
@@ -2135,6 +2134,9 @@ impl Character {
         }
         self.supported =
             self.swimming || leaves_supported(ground, (start, next), shape, self.supported);
+        if let Some(falls) = leaves_floor.filter(|_| !self.supported) {
+            self.vertical = falls;
+        }
         // a fall ends there. the client's landing came right after such a step (records 7677, 15437)
         if flew && self.supported && step.gravity > 0.0 && next.z < start.z {
             self.vertical = Vertical::Grounded;
@@ -2364,11 +2366,12 @@ impl Character {
     /// jumps. Observed (`FUN_142a29f70`): the body goes up by the clip's root and what the script
     /// adds, and down by a speed that grows by gravity's share while it is off the floor and
     /// gravity is on, and is 0 else. So a jump holds its height over a drop until its clip lifts
-    /// it. A body on a rim falls as soon as no floor holds its middle
-    /// ([`Self::script_floor_holds`]), and still stands while its round bottom is at the rim
-    /// ([`RIM_STAND_M`]). A body that runs off its floor onto a lower one keeps its height while it
-    /// is supported ([`leaves_supported`]) and then falls: no client code puts it down on the
-    /// lower floor.
+    /// it. A body on a rim sinks as soon as no floor holds its middle
+    /// ([`Self::script_floor_holds`]). A body that runs off its floor onto a lower one keeps its
+    /// height while it is supported ([`leaves_supported`]) and then falls: no client code puts it
+    /// down on the lower floor. Gives how a body that left its floor falls once this step leaves it
+    /// unsupported: until then the script takes it as on the floor (`FUN_1448956f0`, slot `0xe0`,
+    /// the bit of `FUN_142a256a0`).
     fn script_height(
         &mut self,
         next: &mut Position,
@@ -2376,7 +2379,7 @@ impl Character {
         dt_s: f32,
         ground: &(impl Ground + ?Sized),
         swim: f32,
-    ) {
+    ) -> Option<Vertical> {
         let start = self.position;
         let on_floor = self.vertical == Vertical::Grounded;
         // Inferred: a clip that shakes the root on the floor does not lift the body off it.
@@ -2427,22 +2430,20 @@ impl Character {
                 });
             if let Some((at, _)) = slid {
                 *next = keep_head_room(ground, start, at, self.capsule_shape());
-                return;
+                return None;
             }
-            let Some(over_m) = over_m else {
+            if over_m.is_none() {
                 self.script_fall_mps = 0.0;
                 if step.gravity <= 0.0 {
                     self.press_on_floor(next, ground);
                 }
                 self.walk(next, NO_MORE_SLOPE_M, ground, (swim, (false, false)));
-                return;
-            };
+                return None;
+            }
             next.z = height_m;
             *next = keep_head_room(ground, start, *next, self.capsule_shape());
-            if over_m > RIM_STAND_M && self.script_fall_mps > 0.0 {
-                self.vertical = Vertical::Falling(-self.script_fall_mps);
-            }
-            return;
+            return (self.script_fall_mps > 0.0)
+                .then_some(Vertical::Falling(-self.script_fall_mps));
         }
         let rise_m = if step.gravity > 0.0 && self.follows_floor(ground) {
             self.follow_floor(next, ground)
@@ -2462,21 +2463,23 @@ impl Character {
         } else {
             (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground)
         };
-        let stands = landed
-            || ((leaves_rim || keeps_height)
-                && ground
-                    .floor_at(next.x, next.y, next.z)
-                    .is_some_and(|rest| next.z - rest <= RIM_STAND_M));
         let rise_mps = if dt_s > 0.0 {
             (next.z - start.z) / dt_s
         } else {
             0.0
         };
-        self.vertical = match (stands, jumps) {
-            (true, _) => Vertical::Grounded,
-            (false, true) => Vertical::Jumping(rise_mps),
-            (false, false) => Vertical::Falling(rise_mps),
+        let in_air = if jumps {
+            Vertical::Jumping(rise_mps)
+        } else {
+            Vertical::Falling(rise_mps)
         };
+        let leaves_floor = !landed && (leaves_rim || keeps_height);
+        self.vertical = if landed || leaves_floor {
+            Vertical::Grounded
+        } else {
+            in_air
+        };
+        leaves_floor.then_some(in_air)
     }
 
     /// how fast it falls after `dt_s` with the share `gravity` of gravity, m/s
@@ -3720,6 +3723,55 @@ mod tests {
                 "record {}",
                 step.record
             );
+        }
+    }
+
+    /// a runner off an edge stands for its script until a step leaves it unsupported: the client's
+    /// falls began in the records 29208, 49485 and 49732 (trace of 2026-12-26), one after the last
+    /// step here. ours began two of them one and two records sooner
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_fall_begins_when_the_support_ends() {
+        const FALLS: [[[f32; 3]; 5]; 3] = [
+            [
+                [10966.095, 7634.345, 156.35],
+                [10966.07, 7634.165, 156.355],
+                [10966.062, 7633.996, 156.353],
+                [10966.066, 7633.838, 156.337],
+                [10966.087, 7633.689, 156.306],
+            ],
+            [
+                [11127.499, 7324.994, 169.189],
+                [11127.645, 7325.019, 169.274],
+                [11127.818, 7325.025, 169.252],
+                [11127.998, 7325.011, 169.22],
+                [11128.18, 7324.989, 169.183],
+            ],
+            [
+                [11131.911, 7301.677, 169.24],
+                [11131.814, 7301.62, 169.213],
+                [11131.697, 7301.557, 169.171],
+                [11131.588, 7301.474, 169.122],
+                [11131.489, 7301.373, 169.063],
+            ],
+        ];
+        let (ground, sea) = open_world();
+        let place = |[x, y, z]: [f32; 3]| Position { x, y, z };
+        for places in FALLS {
+            let mut runner = Character::new(place(places[0]));
+            let mut stood = Vec::new();
+            for pair in places.windows(2) {
+                runner.go_on_at(place(pair[0]));
+                let step = ScriptedStep {
+                    move_m: [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]],
+                    yaw: 0.0,
+                    lift_m: 0.0,
+                    gravity: 1.0,
+                };
+                runner.step_scripted(input(1, 0), step, &ground, sea);
+                stood.push(runner.is_grounded());
+            }
+            assert_eq!(stood, [true, true, true, false], "from {:?}", places[0]);
         }
     }
 
