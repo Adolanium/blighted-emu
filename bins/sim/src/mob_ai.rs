@@ -6413,12 +6413,17 @@ const NAMED_TYPE: &str = "Named";
 const ELITE_TYPES: [&str; 4] = ["Elite", "Dungeon", "Raid", "Catacombs"];
 const BOSS_TYPE: &str = "Boss";
 
+/// whether vitals `CreatureType` `creature_type` is a boss's, the mini bosses too
+pub fn is_boss_type(creature_type: &str) -> bool {
+    creature_type.contains(BOSS_TYPE)
+}
+
 /// The chase distance of a mob of vitals `CreatureType` `creature_type` where the data gives
 /// none: elite and boss mobs [`ELITE_CHASE_M`], named mobs [`NAMED_CHASE_M`], every other
 /// [`NORMAL_CHASE_M`] (player's design choice 2026-11-12).
 pub fn chase_fallback_m(creature_type: Option<&str>) -> f32 {
     let kind = creature_type.unwrap_or_default();
-    if kind.contains(BOSS_TYPE) || ELITE_TYPES.iter().any(|elite| kind.starts_with(elite)) {
+    if is_boss_type(kind) || ELITE_TYPES.iter().any(|elite| kind.starts_with(elite)) {
         ELITE_CHASE_M
     } else if kind.starts_with(NAMED_TYPE) {
         NAMED_CHASE_M
