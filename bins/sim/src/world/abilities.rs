@@ -2064,6 +2064,7 @@ mod tests {
             thrown: None,
             gifts: Vec::new(),
             trail: None,
+            casts: Vec::new(),
         }
     }
 

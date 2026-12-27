@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! the volumes of the spell slices that hurt ([`PulseVolume`]) or give status effects
-//! ([`GiftVolume`]): when each comes on and goes off, its shape, and where its timelines move it.
+//! ([`GiftVolume`]): when each comes on and goes off, its shape, and where its timelines move it;
+//! and the spells that the slices cast by themselves ([`SliceCast`]).
 //!
 //! Observed (build 25810808): 98 slices of 103 spells hold volumes with a beat, 85 or more slices
 //! volumes that hit one time. a delayed event or a clip of a
@@ -19,7 +20,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use nw_content::generated::SpellData;
 use nw_content::player_abilities::{
-    GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+    CastNear, GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceCast,
+    SliceTouch,
 };
 use nw_content::player_attacks::ShapeKind;
 use nw_content::slice_signals::SignalArea;
@@ -36,6 +38,7 @@ use nw_world::level_script::timeline_asset_layers;
 use nw_world::level_script::{
     ScriptEntity, SliceScript, TimelineLayer, Transform, VolumeDamage, slice_script,
 };
+use nw_world::slice_components::{SlicePart, slice_parts};
 use nw_world::timeline_moves::{MoveClip, moved_place, timeline_moves};
 
 use crate::collision::detector_volume;
@@ -45,6 +48,7 @@ use crate::slice_events::{
     ACTIVATE, DEACTIVATE, EventSlice, Happening, TRIGGER, Timed, timeline_path,
 };
 use crate::spell_slices::VITALS_ROW_FIELD;
+use crate::spell_throws::AutoSpell;
 use crate::tutorial_entities::entered;
 
 /// the time between two poses of a volume that moves
@@ -139,10 +143,7 @@ impl TimelineAssets {
 
 /// the paths of the timeline assets of the slice `root`
 pub(crate) fn timeline_paths(root: &Element) -> BTreeSet<String> {
-    nw_world::slice_components::slice_parts(root)
-        .iter()
-        .filter_map(timeline_path)
-        .collect()
+    slice_parts(root).iter().filter_map(timeline_path).collect()
 }
 
 /// a layer that moves an entity: when its timeline starts, its clips, and the timeline's length
@@ -189,6 +190,8 @@ pub struct SlicePulses {
     volumes: Vec<SliceVolume>,
     /// those that give status effects, in slice order
     gifts: Vec<SliceGift>,
+    /// the spells that it casts by itself, in slice order
+    casts: Vec<SliceCast>,
     /// how long the slice stands by itself, ms
     life_ms: Option<u64>,
     /// one of its detection volumes takes players
@@ -213,6 +216,11 @@ impl SlicePulses {
     /// how long the slice stands by itself, ms
     pub(crate) const fn life_ms(&self) -> Option<u64> {
         self.life_ms
+    }
+
+    /// the spells that it casts by itself
+    pub(crate) fn casts(&self) -> &[SliceCast] {
+        &self.casts
     }
 
     /// its volumes that give effects in a cast of the spell `row`
@@ -297,7 +305,7 @@ fn takers_of(filter: &str, for_friends: bool) -> Vec<PulseTargets> {
     }
 }
 
-/// whether the slice `root` has a volume that hurts or gives effects, or goes by itself
+/// whether the slice `root` has a volume that hurts or gives effects, casts a spell or goes by itself
 ///
 /// # Errors
 ///
@@ -308,7 +316,12 @@ pub(crate) fn acts_by_itself(root: &Element) -> Result<bool, String> {
     let acts = |entity: &ScriptEntity| {
         entity.pulse.is_some() || !entity.bursts.is_empty() || entity.destroys_slice
     };
-    Ok(!areas.is_empty() || script.entities.iter().any(acts))
+    let casts = |part: &SlicePart<'_>| AutoSpell::of(part).is_some();
+    Ok(
+        !areas.is_empty()
+            || script.entities.iter().any(acts)
+            || slice_parts(root).iter().any(casts),
+    )
 }
 
 /// what the volumes of the slice `root` do, and the entity and the effects of each that gives
@@ -342,6 +355,7 @@ pub(crate) fn slice_pulses(
     let pulses = SlicePulses {
         volumes: played.volumes(),
         gifts,
+        casts: played.casts(&slice),
         life_ms: played.removed_s.map(whole_ms),
         takes_players: detectors.any(|entity| {
             let hits = targets_of(&entity.detection_filter);
@@ -506,6 +520,42 @@ impl<'a> Played<'a> {
         areas.iter().filter_map(on).collect()
     }
 
+    /// the spells that the entities of `slice` that something turns on cast by themselves
+    fn casts(&self, slice: &EventSlice<'_>) -> Vec<SliceCast> {
+        let placed = |id: u64, at_ms: u64| rigid_of(&affine_of(&self.place(id, seconds(at_ms))));
+        let near = |watcher: u64| {
+            let (volume, _) = slice
+                .entities
+                .get(&watcher)?
+                .parts
+                .iter()
+                .find_map(entered)?;
+            let (shape, local) = shape_of(self.script.entity(volume)?);
+            Some(CastNear {
+                shape,
+                place: placed(volume, 0).then_local(&local),
+            })
+        };
+        let entities = self.script.entities.iter();
+        let own = entities.filter_map(|entity| {
+            let mut parts = slice.entities.get(&entity.id)?.parts.iter();
+            let cast = parts.find_map(AutoSpell::of)?;
+            let (on_ms, off_ms) = self.on_ms(entity.id)?;
+            let from_ms = on_ms + cast.after_ms;
+            let over_ms = cast.lasts_ms.map(|lasts_ms| on_ms + lasts_ms);
+            Some(SliceCast {
+                spell: cast.spell,
+                from_ms,
+                until_ms: off_ms.into_iter().chain(over_ms).min(),
+                every_ms: cast.every_ms,
+                place: placed(entity.id, from_ms),
+                near: cast.near.and_then(near),
+            })
+        });
+        own.filter(|cast| cast.until_ms.is_none_or(|until_ms| cast.from_ms < until_ms))
+            .collect()
+    }
+
     /// when the entity `id` comes on and goes off, ms; `None` for one that nothing turns on
     fn on_ms(&self, id: u64) -> Option<(u64, Option<u64>)> {
         let on_s = first(&self.happens, |entity, kind| {
@@ -668,12 +718,8 @@ impl<'a> Played<'a> {
     /// the way of a volume on the entity `id`, which is on from `from_ms` to `until_ms` and has its
     /// shape at `local` in it
     fn path(&self, id: u64, local: &Rigid, (from_ms, until_ms): (u64, Option<u64>)) -> PulsePath {
-        let pose = |at_ms: u64| {
-            // times of seconds
-            #[allow(clippy::cast_precision_loss)]
-            let at_s = (at_ms as f64 / MS_PER_SECOND) as f32;
-            rigid_of(&affine_of(&self.place(id, at_s))).then_local(local)
-        };
+        let pose =
+            |at_ms: u64| rigid_of(&affine_of(&self.place(id, seconds(at_ms)))).then_local(local);
         // the end of its last move that does not come again, and the lap of the one that does
         let once_ms = self
             .moves_of(id)
@@ -733,6 +779,12 @@ fn first(happens: &[Timed], wanted: impl Fn(u64, u32) -> bool) -> Option<f32> {
 )]
 fn whole_ms(at_s: f32) -> u64 {
     (f64::from(at_s) * MS_PER_SECOND).round() as u64
+}
+
+/// `at_ms` in seconds
+#[allow(clippy::cast_precision_loss, reason = "times of seconds")]
+fn seconds(at_ms: u64) -> f32 {
+    (at_ms as f64 / MS_PER_SECOND) as f32
 }
 
 /// who the collision filter `filter` takes
@@ -989,6 +1041,55 @@ mod tests {
             entity: VOLUME,
             kind,
         }
+    }
+
+    /// the numbers of `anubian_lotus_scarab_ancient_sun_player`; `typhon_spell_risingthorn_cast` looks
+    /// for nobody. an entity that nothing turns on casts nothing (the split of the gorilla's orb)
+    #[test]
+    fn a_slice_casts_by_itself_from_the_entities_that_are_on() {
+        const BEAM: &str = "Anubian_Lotus_Scarab_Ancient_Sun_Beam_Player";
+        let float = |name: &str, value: f32| element(name, &value.to_be_bytes(), Vec::new());
+        let names = |name: &str, id: u64| {
+            let id = element("id", &id.to_be_bytes(), Vec::new());
+            element(name, &[], vec![id])
+        };
+        let caster = |near: Option<u64>| {
+            let spell = element("m_spellName", BEAM.as_bytes(), Vec::new());
+            let entry = element("element", &[], vec![spell]);
+            let mut fields = vec![
+                element("m_spellEntries", &[], vec![entry]),
+                float("m_lifetime", 21.5),
+                float("m_initialCastDelay", 0.1),
+                float("m_cooldown", 7.0),
+            ];
+            fields.extend(near.map(|near| names("m_detectionVolumeEventEntityId", near)));
+            component([7; 16], 2, fields)
+        };
+        let watches = component(
+            VOLUME_EVENTS,
+            1,
+            vec![names("m_detectionVolumeEntity", VOLUME)],
+        );
+        let casts = |on: bool, near: Option<u64>| {
+            let root = slice_of(vec![
+                (VOLUME, true, Vec::new()),
+                (ARM, true, vec![watches.clone()]),
+                (REMOVES, on, vec![caster(near)]),
+            ]);
+            assert_eq!(acts_by_itself(&root), Ok(true));
+            let (pulses, _) = slice_pulses(&root, &TimelineAssets::default()).expect("a slice");
+            pulses.casts().to_vec()
+        };
+        let own = casts(true, Some(ARM));
+        let [cast] = &own[..] else {
+            panic!("one spell: {own:?}");
+        };
+        assert_eq!(cast.spell, BEAM);
+        let times = (cast.from_ms, cast.until_ms, cast.every_ms);
+        assert_eq!(times, (100, Some(21_500), Some(7_000)));
+        assert!(cast.near.is_some());
+        assert_eq!(casts(true, None)[0].near, None);
+        assert!(casts(false, None).is_empty());
     }
 
     fn played<'a>(

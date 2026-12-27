@@ -50,8 +50,8 @@ pub enum PlayerAbilitiesError {
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
-/// ([`SpellRow::pulses`]). Form 8 holds the volumes that give effects ([`SpellRow::gifts`]) and what
-/// a spell leaves on its way ([`SpellRow::trail`]).
+/// ([`SpellRow::pulses`]). Form 8 holds the volumes that give effects ([`SpellRow::gifts`]), what a
+/// spell leaves on its way ([`SpellRow::trail`]) and what it casts by itself ([`SpellRow::casts`]).
 const TABLE_VERSION: u32 = 8;
 
 /// The number of a file's form.
@@ -142,6 +142,9 @@ pub struct SpellRow {
     /// what it leaves on the way of the one that it goes with
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail: Option<Box<SpellTrail>>,
+    /// what it casts by itself while it stands
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub casts: Vec<SliceCast>,
     /// what a player that steps into it sets off
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch: Option<Box<SliceTouch>>,
@@ -209,6 +212,40 @@ impl GiftVolume {
         area.shape = area.shape.in_spell(row)?;
         Some(Self { area, ..self })
     }
+}
+
+/// a spell that a thing of a spell's slice casts by itself (`AutoSpellComponent`), at its own place
+/// and from the caster of that one.
+///
+/// Observed (retail): Typhon's thorns 2.53 to 2.60 s after their thing and then each 2.0 s (58 in two
+/// recordings), Thorpe's puddle at 2.2 to 2.3 s (198), the blade of the heiress at 3.1 to 3.3 s (36)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceCast {
+    /// the spell
+    pub spell: String,
+    /// the first one, ms after the slice starts
+    pub from_ms: u64,
+    /// when it stops; `None`: with the slice
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// the time from one to the next, ms; `None`: one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// the place of the thing that casts it, in the slice
+    pub place: Rigid,
+    /// it waits for a player in here
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<CastNear>,
+}
+
+/// the volume in which a thing looks for a player to cast at. Observed (retail, 962 and 967): a sun
+/// of the lotus scarab with nobody in its 20 m cast nothing until one came in, and then each 7 s
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CastNear {
+    /// its shape
+    pub shape: PulseShape,
+    /// its place in the slice
+    pub place: Rigid,
 }
 
 /// what a spell of `CastingTypes` `Burnout` leaves behind the one that it goes with: its
@@ -738,6 +775,7 @@ impl SpellRow {
             structures: false,
             rain: None,
             trail: None,
+            casts: Vec::new(),
             touch: None,
             thrown: None,
         }
@@ -776,6 +814,7 @@ impl SpellRow {
             structures: false,
             rain: None,
             trail: None,
+            casts: Vec::new(),
             touch: None,
             thrown: None,
         }

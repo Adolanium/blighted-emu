@@ -1305,6 +1305,8 @@ pub struct SpellPlace {
 const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
+/// the `CastingTypes` of a beam
+const BEAM_CAST: &str = "BeamAttack";
 /// the `CastingTypes` of a spell that goes from target to target
 const CHAIN_CAST: &str = "Chain";
 /// the `Duration` of a spell without an end of its own, ms
@@ -1319,13 +1321,15 @@ impl SpellPlace {
             row.char_rel_pos_offset_y,
             row.char_rel_pos_offset_z,
         ];
-        // a projectile that its own slice moves starts at its launch place
+        // a projectile that its own slice moves starts at its launch place, and so does a beam.
+        // Observed (retail, 962): 16 of 16 beams 5.0 m over the scarab's sun (`ProjPosOffsetZ` 5)
+        let launched = casts(BEAM_CAST) || (on_caster && casts(PROJECTILE_CAST));
         let of_launch = [
             row.proj_pos_offset_x,
             row.proj_pos_offset_y,
             row.proj_pos_offset_z,
         ]
-        .map(|offset| offset.filter(|_| on_caster && casts(PROJECTILE_CAST)));
+        .map(|offset| offset.filter(|_| launched));
         // offsets of metres
         let offset_m = std::array::from_fn(|axis| {
             (from_caster[axis].unwrap_or_default() + of_launch[axis].unwrap_or_default()) as f32
@@ -2489,8 +2493,9 @@ impl CombatData {
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
     /// it, and each the damage volumes of its slice ([`SpellRow::pulses`], and the damage row that
     /// it hits with beside them), whether it meets a fort's structures
-    /// ([`SpellRow::structures`]), its rain, its trail, its touch, the effects that its slice gives and
-    /// how it is thrown; the rest of it stays as its `SpellData` row makes it.
+    /// ([`SpellRow::structures`]), its rain, its trail, its touch, the effects that its slice gives,
+    /// the spells that it casts and how it is thrown; the rest of it stays as its `SpellData` row
+    /// makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
@@ -2507,6 +2512,7 @@ impl CombatData {
                 spell.row.pulses.clone_from(&row.pulses);
                 spell.row.gifts.clone_from(&row.gifts);
                 spell.row.trail.clone_from(&row.trail);
+                spell.row.casts.clone_from(&row.casts);
                 spell.row.slice_life_ms = row.slice_life_ms;
                 spell.row.structures = row.structures;
                 spell.row.rain.clone_from(&row.rain);

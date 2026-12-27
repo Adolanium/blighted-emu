@@ -28,6 +28,7 @@
 mod effect_casts;
 mod effect_volumes;
 mod mob_buff_areas;
+mod own_casts;
 mod pulses;
 mod rain;
 mod thrown;
@@ -308,6 +309,8 @@ pub(super) struct SpellArea {
     given: effect_volumes::GiftRuns,
     /// how far its trail is
     trailing: trail::Trailing,
+    /// when each of [`SpellRow::casts`] is due, ms after its start; empty until the first pass
+    casts_due_ms: Vec<u64>,
 }
 
 impl SpellArea {
@@ -400,6 +403,7 @@ impl SpellArea {
             // a player's spell gives by its row and the areas of `effect_areas`
             own.gifts.clear();
             own.trail = None;
+            own.casts.clear();
         }
         Self {
             caster,
@@ -432,6 +436,7 @@ impl SpellArea {
             while_effect: None,
             given: effect_volumes::GiftRuns::default(),
             trailing: trail::Trailing::default(),
+            casts_due_ms: Vec::new(),
         }
     }
 
@@ -956,6 +961,7 @@ impl SimWorld {
             results.extend(self.pulse_pass(&mut area, now_ms));
             self.gift_pass(&mut area, now_ms);
             self.trail_pass(&mut area, now_ms);
+            self.own_cast_pass(&mut area, now_ms);
             if !area.ended && now_ms >= area.ends_ms {
                 area.ended = true;
                 if area.spell.lasting_ms().is_some() && area.spell.clear_on_end {
@@ -972,7 +978,7 @@ impl SimWorld {
                 self.keep_spell_entity(number, now_ms);
             }
         }
-        // the trails opened some
+        // the trails and the things opened some
         open.append(&mut self.spell_areas);
         self.spell_areas = open;
         results.extend(self.tick_placed_traps(now_ms));
@@ -1923,6 +1929,7 @@ pub(super) mod tests {
             thrown: None,
             gifts: Vec::new(),
             trail: None,
+            casts: Vec::new(),
         }
     }
 

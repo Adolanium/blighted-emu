@@ -2859,6 +2859,7 @@ mod tests {
             thrown: None,
             gifts: Vec::new(),
             trail: None,
+            casts: Vec::new(),
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {

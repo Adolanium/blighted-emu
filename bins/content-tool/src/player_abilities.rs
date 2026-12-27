@@ -31,7 +31,7 @@ use crate::melee_shapes::WeaponBody;
 use crate::player_attacks::{
     AnimationSources, BundleRows, CAST_CLIP, ClipPlay, WeaponStance, fragment_attack, weapon_body,
 };
-use crate::spell_throws::throw_of;
+use crate::spell_throws::{is_of_a_mob, throw_of};
 use crate::spell_volumes::SlicePulses;
 
 /// Milliseconds per second.
@@ -196,10 +196,18 @@ impl<'a> AbilityRows<'a> {
             (slice_lasting_ms, blasts, pulses),
         );
         let own_row_hits = !volumes.is_some_and(SlicePulses::idles_own_row);
+        let casts = volumes.map_or_else(Vec::new, |volumes| volumes.casts().to_vec());
+        for cast in &casts {
+            if !self.spells.contains_key(&cast.spell.to_lowercase()) {
+                let why = format!("casts {} by itself: no row", cast.spell);
+                skipped.push((row.spell_id.clone(), why));
+            }
+        }
         SpellRow {
             damage_row: spell.damage_row.clone().filter(|_| own_row_hits),
             slice_life_ms: volumes.and_then(SlicePulses::life_ms),
             gifts: volumes.map_or_else(Vec::new, |volumes| volumes.gifts(row)),
+            casts,
             trail: self.trail(row, sources, skipped).map(Box::new),
             structures: prefab.is_some_and(|prefab| sources.structure_slices.contains(&prefab)),
             rain: rain_of(row, sources).map(Box::new),
@@ -271,7 +279,8 @@ impl<'a> AbilityRows<'a> {
 
     /// Every spell of the game data by id: a player's script can cast any of them, also ones no
     /// action list of a weapon names. A flying spell with no flight goes into `skipped`; it stays in
-    /// the table for the volumes of its slice, its rain or its trail, which a mob casts.
+    /// the table for the volumes of its slice, its rain or its trail, and when its profile is that of
+    /// a mob: a mob casts it, and takes what its slice does from here.
     fn every_spell(
         &self,
         sources: &AnimationSources,
@@ -283,9 +292,9 @@ impl<'a> AbilityRows<'a> {
             .into_iter()
             .filter_map(|(id, row)| {
                 let spell = self.spell(id, sources, skipped, true)?;
-                let flies = row.ranged_attack_profile.is_some();
-                let of_a_mob = spell.has_volumes() || spell.rain.is_some() || spell.trail.is_some();
-                (spell.projectile.is_some() || !flies || of_a_mob).then_some(spell)
+                let stays = row.ranged_attack_profile.as_deref().is_none_or(is_of_a_mob);
+                let acts = spell.has_volumes() || spell.rain.is_some() || spell.trail.is_some();
+                (spell.projectile.is_some() || stays || acts).then_some(spell)
             })
             .collect()
     }
