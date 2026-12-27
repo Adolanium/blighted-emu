@@ -23,6 +23,9 @@
 //!   of 6,270 open-world 405 with a known position, and are the list in 2,795 of them (a box of
 //!   448 m: 3,185); the own place alone was the list in 496. The exact rule is Unknown (the
 //!   lists also keep a place the player came from).
+//! - Of the 405 with a known position (2026-12-27, 9,189), a list held 3.0 places; a box of one
+//!   place's size holds 4.0. With the player 256 m from a neighbour place (on a line of half a
+//!   place, where the client asks) the list held that neighbour 16 % of the time.
 //! - The layer is `0` in the open world and a 16-digit hex id in an instance (a dungeon, a race,
 //!   a story instance): 507 ledgers sent `0`, and 113 switched between `0` and an id when the
 //!   player went into an instance and out.
@@ -61,6 +64,10 @@ const NEAR_PLACES: i64 = 1;
 /// The share of a place on each side of the player that the listed places cover: the box of one
 /// place's size centred on the player (module note).
 const LISTED_HALF_SHARE: f32 = 0.5;
+/// How far short of half a place the box ends, metres, so that a player on a line of half a place
+/// gets neither neighbour across that line. Inferred width: 8 m gives lists of 3.05 places on
+/// the retail positions, where retail's held 2.99.
+const HALF_LINE_GAP_M: f32 = 8.0;
 /// How far short of its far side the box ends, metres: it covers its near side, not its far one.
 const BOX_END_M: f32 = 0.001;
 
@@ -146,10 +153,10 @@ impl VoiceService {
 
     /// The positional channels listed to a player at `position` (metres east, north) on layer
     /// `layer` (405): its own place first, then the other places that the box of one place's
-    /// size centred on it overlaps (module note).
+    /// size centred on it, less [`HALF_LINE_GAP_M`] on each side, overlaps (module note).
     pub fn positional_channels(&self, position: [f32; 2], layer: &str) -> Vec<String> {
         let own = self.place_of(position);
-        let half_m = self.cell_size_m * LISTED_HALF_SHARE;
+        let half_m = (self.cell_size_m * LISTED_HALF_SHARE - HALF_LINE_GAP_M).max(0.0);
         // The box covers [position - half, position + half): a box that ends on a line between
         // two places does not reach into the next one.
         let span = |axis: usize| {
@@ -375,6 +382,13 @@ mod tests {
         let mut sorted = listed.clone();
         sorted.sort();
         assert_eq!(sorted, ["017017_0", "017018_0", "018017_0", "018018_0"]);
+        // Retail `99f_msq_er_reunitefamily` at 879.954 s: the player at (6688.271, 4352.428),
+        // 0.4 m past a line of half a place, 405 `012008_0`, `013008_0`.
+        assert_eq!(
+            service.positional_channels([6_688.271, 4_352.428], OPEN_WORLD_LAYER),
+            ["013008_0", "012008_0"],
+            "no place across the line the player is on"
+        );
         // In the middle of a place on one axis: two places.
         let two = service.positional_channels([18.1 * 512.0, 17.5 * 512.0], OPEN_WORLD_LAYER);
         assert_eq!(two, ["018017_0", "017017_0"]);
