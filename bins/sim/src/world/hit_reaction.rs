@@ -235,7 +235,8 @@ struct HitFacts {
     stunned: bool,
     uninterruptible: bool,
     frozen: bool,
-    /// A full-body reaction plays (the `Reaction` tag).
+    /// A reaction plays, a full-body or an additive one (the tags `Reaction` and `Reaction_UB`;
+    /// the compiled `FUN_142179750` takes both).
     reacting: bool,
 }
 
@@ -436,7 +437,7 @@ impl SimWorld {
             stunned,
             uninterruptible,
             frozen,
-            reacting: tags.reacting,
+            reacting: tags.reacting || tags.upper_reacting,
         };
         let action = hit.action(blow.power_level);
         let breakout = vitals.reaction_count.at(now_ms) + blow.breakout;
