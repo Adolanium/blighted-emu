@@ -114,6 +114,11 @@ Names of kinds 1, 2, 5 and 7 from the engine primitives (`primitive_cube.rnr`: b
 "Compound Shape children"). Every margin in the build is 0. Triangle winding: counter-clockwise
 seen from outside (the galleon deck's top faces up, its underside down).
 
+**Later finding.** Some closed meshes are inside out, 651 of the open world. The client's ray test
+(`FUN_141419480`) meets a triangle from both sides, so it does not matter there. Retail players and
+mobs stand on the tops of these rocks. `CollisionIndex::new` turns each such shell outward as it
+takes the file; the files keep the asset's order. Open meshes stay as they are.
+
 Reader: `crates/nw-formats/src/rnr.rs`; its local-data test is in `crates/nw-oodle`.
 
 ## 4. The collision file

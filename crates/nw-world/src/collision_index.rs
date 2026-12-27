@@ -9,7 +9,8 @@
 //!
 //! A convex shape and a closed mesh (each edge of its triangles shared by exactly two of them,
 //! once each way) are solid: [`CollisionIndex::contains`] holds the points inside them. An open
-//! mesh (a deck slab of one face) is only its surface.
+//! mesh (a deck slab of one face) is only its surface. A closed mesh that the assets hold inside
+//! out is turned as the index takes it ([`face_shells_outward`]).
 //!
 //! A body that stands in one state of its level entity only ([`crate::collision::StatedBody`])
 //! is in the index all the time; every query leaves it out while the entity is in the other
@@ -807,7 +808,12 @@ impl CollisionIndex {
     /// out of range or whose place cannot be inverted is left out.
     /// A body that stands in one state of its entity only ([`LevelCollision::stated`]) stands
     /// while the entity is in that state ([`Self::entity_states`]).
-    pub fn new(collision: LevelCollision) -> Self {
+    pub fn new(mut collision: LevelCollision) -> Self {
+        let closed = collision
+            .geometries
+            .iter_mut()
+            .map(face_shells_outward)
+            .collect();
         let local_bounds: Vec<Bounds> = collision.geometries.iter().map(geometry_bounds).collect();
         let states = EntityStates::of(&collision, &local_bounds);
         let entities: Vec<Option<u64>> = (0u32..)
@@ -833,7 +839,7 @@ impl CollisionIndex {
             local_bounds,
             trees: geometries.iter().map(mesh_tree).collect(),
             faces: geometries.iter().map(flat_faces).collect(),
-            closed: geometries.iter().map(is_closed_mesh).collect(),
+            closed,
             geometries,
         };
         Self::over(
@@ -2597,16 +2603,101 @@ fn shape_contains(geometry: &Geometry, local: Vec3) -> bool {
     }
 }
 
-/// Whether `geometry` is a closed mesh: with its corners welded by place, each edge of its
-/// triangles is used by exactly two of them, once in each direction. Triangles with two equal
-/// corners are left out.
-fn is_closed_mesh(geometry: &Geometry) -> bool {
+/// Turns the shells of a closed mesh that face in, and gives whether `geometry` is closed.
+///
+/// Retail players and mobs stand on the tops of such rocks. The client meets a triangle from
+/// both sides, so it never needed them right. A shell all inside another one is the wall of a
+/// hollow and keeps facing in. A shell that faces out stays, also one inside another: the houses
+/// are full of beams in walls.
+fn face_shells_outward(geometry: &mut Geometry) -> bool {
     let Geometry::Mesh { points, triangles } = geometry else {
         return false;
     };
-    if triangles.is_empty() {
+    let Some(corner_of) = closed_mesh_corners(points, triangles) else {
         return false;
+    };
+    for triangle in inside_out(points, triangles, &shells_of(&corner_of, triangles)) {
+        triangles[triangle].swap(1, 2);
     }
+    true
+}
+
+/// The triangles of the `shells` that face in and are not the wall of a hollow.
+fn inside_out(points: &[Vec3], triangles: &[[u16; 3]], shells: &[Vec<usize>]) -> Vec<usize> {
+    let in_another = |own: usize, shell: &[usize]| {
+        shells
+            .iter()
+            .enumerate()
+            .any(|(other, around)| other != own && lies_inside(points, triangles, shell, around))
+    };
+    shells
+        .iter()
+        .enumerate()
+        .filter(|&(own, shell)| faces_in(points, triangles, shell) && !in_another(own, shell))
+        .flat_map(|(_, shell)| shell.iter().copied())
+        .collect()
+}
+
+/// The triangles of each shell of a mesh: those that hang together by their welded corners.
+fn shells_of(corner_of: &[u32], triangles: &[[u16; 3]]) -> Vec<Vec<usize>> {
+    fn root(joined: &mut [usize], mut corner: usize) -> usize {
+        while joined[corner] != corner {
+            joined[corner] = joined[joined[corner]];
+            corner = joined[corner];
+        }
+        corner
+    }
+    let welded = |corner: u16| corner_of[usize::from(corner)] as usize;
+    let mut joined: Vec<usize> = (0..corner_of.len()).collect();
+    for &[a, b, c] in triangles {
+        for other in [b, c] {
+            let from = root(&mut joined, welded(other));
+            joined[from] = root(&mut joined, welded(a));
+        }
+    }
+    let mut shells: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, triangle) in triangles.iter().enumerate() {
+        let shell = root(&mut joined, welded(triangle[0]));
+        shells.entry(shell).or_default().push(index);
+    }
+    shells.into_values().collect()
+}
+
+/// Whether the signed volume of the closed `shell` is negative.
+fn faces_in(points: &[Vec3], triangles: &[[u16; 3]], shell: &[usize]) -> bool {
+    let origin = points[usize::from(triangles[shell[0]][0])];
+    let volume: f64 = shell
+        .iter()
+        .map(|&triangle| {
+            let [a, b, c] =
+                triangles[triangle].map(|corner| sub(points[usize::from(corner)], origin));
+            f64::from(dot(a, cross(b, c)))
+        })
+        .sum();
+    volume < 0.0
+}
+
+/// Whether every corner of `shell` is inside the closed shell `around`.
+fn lies_inside(points: &[Vec3], triangles: &[[u16; 3]], shell: &[usize], around: &[usize]) -> bool {
+    let corners_of =
+        |triangle: usize| triangles[triangle].map(|corner| points[usize::from(corner)]);
+    shell
+        .iter()
+        .flat_map(|&triangle| corners_of(triangle))
+        .all(|corner| {
+            let crossings = around
+                .iter()
+                .filter_map(|&face| triangle_hit(corners_of(face), corner, PARITY_DIRECTION))
+                .filter(|hit| hit.t > 0.0)
+                .count();
+            crossings % 2 == 1
+        })
+}
+
+/// The welded number of each point of a closed mesh; `None` for an open one. A mesh is closed
+/// when, with its corners welded by place, each edge of its triangles is used by exactly two of
+/// them, once in each direction. Triangles with two equal corners are left out.
+fn closed_mesh_corners(points: &[Vec3], triangles: &[[u16; 3]]) -> Option<Vec<u32>> {
     let mut welded: HashMap<[u32; AXES], u32> = HashMap::new();
     let corner_of: Vec<u32> = points
         .iter()
@@ -2621,7 +2712,7 @@ fn is_closed_mesh(geometry: &Geometry) -> bool {
         let [Some(a), Some(b), Some(c)] =
             triangle.map(|corner| corner_of.get(corner as usize).copied())
         else {
-            return false;
+            return None;
         };
         let corners = [a, b, c];
         if corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2] {
@@ -2634,10 +2725,11 @@ fn is_closed_mesh(geometry: &Geometry) -> bool {
             edge.1 += if a < b { 1 } else { -1 };
         }
     }
-    !edges.is_empty()
+    let closed = !edges.is_empty()
         && edges
             .values()
-            .all(|&(faces, balance)| faces == 2 && balance == 0)
+            .all(|&(faces, balance)| faces == 2 && balance == 0);
+    closed.then_some(corner_of)
 }
 
 /// The level designers' navigation marks of a level ([`NavMark`]): where a mob has no floor.
@@ -3347,6 +3439,125 @@ mod tests {
             rest.is_some_and(|rest| (rest - expected).abs() < TOLERANCE),
             "{rest:?} against {expected}"
         );
+    }
+
+    /// Which way the faces of a test cube point.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Facing {
+        Out,
+        In,
+    }
+
+    /// One mesh of cubes, each by its half side, its middle and its facing.
+    fn cubes(parts: &[(f32, Vec3, Facing)]) -> Geometry {
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        for &(half, middle, facing) in parts {
+            let first = small_index(points.len());
+            let (corners, faces) = box_triangles([half; AXES]);
+            points.extend(corners.into_iter().map(|corner| add(corner, middle)));
+            triangles.extend(faces.into_iter().map(|[a, b, c]| {
+                let face = if facing == Facing::Out {
+                    [a, b, c]
+                } else {
+                    [a, c, b]
+                };
+                face.map(|corner| u16::try_from(first + corner).expect("a corner"))
+            }));
+        }
+        Geometry::Mesh { points, triangles }
+    }
+
+    fn placed_once(geometry: Geometry, place: Affine) -> CollisionIndex {
+        index(vec![geometry], vec![Body { geometry: 0, place }])
+    }
+
+    fn assert_floor(index: &CollisionIndex, feet: Vec3, expected: f32) {
+        let floor = index.floor_at(feet[0], feet[1], feet[2]);
+        assert!(
+            floor.is_some_and(|floor| (floor - expected).abs() < TOLERANCE),
+            "{floor:?} at {feet:?}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn a_cube_turned_inward_is_the_right_cube() {
+        const OUTSIDE: Vec3 = [-5.0, 0.1, 0.2];
+        const OVER: Vec3 = [0.1, 0.2, 2.5];
+        const MIDDLE: Vec3 = [0.1, 0.1, 0.2];
+        let cube = |facing| placed_once(cubes(&[(1.0, [0.0; AXES], facing)]), IDENTITY_AFFINE);
+        let (right, turned) = (cube(Facing::Out), cube(Facing::In));
+        assert_eq!(turned.shapes.geometries, right.shapes.geometries);
+        assert_floor(&turned, [0.2, 0.1, 1.0], 1.0);
+        let wall = turned.entering_hit(OUTSIDE, MIDDLE).expect("a wall");
+        assert!((wall.point[0] + 1.0).abs() < TOLERANCE, "{wall:?}");
+        assert!((wall.normal[0] + 1.0).abs() < TOLERANCE, "{wall:?}");
+        let plane = turned.entering_hit(OVER, MIDDLE).expect("a plane");
+        assert!((plane.point[UP] - 1.0).abs() < TOLERANCE, "{plane:?}");
+        assert!((plane.normal[UP] - 1.0).abs() < TOLERANCE, "{plane:?}");
+    }
+
+    #[test]
+    fn only_the_inward_cube_of_a_mesh_turns() {
+        const LEFT: Vec3 = [-5.0, 0.0, 0.0];
+        const RIGHT: Vec3 = [5.0, 0.0, 0.0];
+        let pair = |second| cubes(&[(1.0, LEFT, Facing::Out), (1.0, RIGHT, second)]);
+        let mixed = placed_once(pair(Facing::In), IDENTITY_AFFINE);
+        assert_eq!(mixed.shapes.geometries, [pair(Facing::Out)]);
+        assert_floor(&mixed, [-5.1, 0.2, 1.0], 1.0);
+        assert_floor(&mixed, [5.1, 0.2, 1.0], 1.0);
+    }
+
+    #[test]
+    fn a_hollow_in_a_cube_keeps_its_own_floor() {
+        const IN_HOLLOW: Vec3 = [0.1, 0.2, -2.0];
+        const IN_WALL: Vec3 = [3.0, 0.2, 0.1];
+        let hollow = cubes(&[
+            (4.0, [0.0; AXES], Facing::Out),
+            (2.0, [0.0; AXES], Facing::In),
+        ]);
+        let index = placed_once(hollow.clone(), IDENTITY_AFFINE);
+        assert_eq!(index.shapes.geometries, [hollow]);
+        assert_floor(&index, IN_HOLLOW, -2.0);
+        assert_floor(&index, [0.1, 0.2, 4.0], 4.0);
+        assert!(index.contains(IN_WALL));
+        assert!(!index.contains([0.1, 0.2, 0.0]));
+    }
+
+    #[test]
+    fn a_solid_inside_a_solid_keeps_facing_out() {
+        let beam_in_wall = cubes(&[
+            (4.0, [0.0; AXES], Facing::Out),
+            (2.0, [0.0; AXES], Facing::Out),
+        ]);
+        let index = placed_once(beam_in_wall.clone(), IDENTITY_AFFINE);
+        assert_eq!(index.shapes.geometries, [beam_in_wall]);
+    }
+
+    #[test]
+    fn an_open_mesh_keeps_its_faces() {
+        let Geometry::Mesh { points, triangles } = deck() else {
+            panic!("a mesh");
+        };
+        let upside_down = Geometry::Mesh {
+            points,
+            triangles: triangles.into_iter().map(|[a, b, c]| [a, c, b]).collect(),
+        };
+        let index = placed_once(upside_down.clone(), IDENTITY_AFFINE);
+        assert_eq!(index.shapes.geometries, [upside_down]);
+    }
+
+    #[test]
+    fn a_turned_cube_faces_out_on_a_mirrored_body_too() {
+        let mut mirrored = moved(20.0, 0.0, 0.0);
+        mirrored[0][0] = -1.0;
+        let index = placed_once(cubes(&[(1.0, [0.0; AXES], Facing::In)]), mirrored);
+        assert_floor(&index, [20.2, 0.1, 1.0], 1.0);
+        let wall = index
+            .entering_hit([10.0, 0.1, 0.2], [20.0, 0.1, 0.2])
+            .expect("a wall");
+        assert!((wall.point[0] - 19.0).abs() < TOLERANCE, "{wall:?}");
+        assert!((wall.normal[0] + 1.0).abs() < TOLERANCE, "{wall:?}");
     }
 
     #[test]

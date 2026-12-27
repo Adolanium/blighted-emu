@@ -128,8 +128,8 @@ pub enum Refusal {
 /// 2. no solid is over the feet from the step height to the body's height, and the body's middle
 ///    is inside no closed solid (live 2026-12-21: the floor under the Fire Cannon's 8 m wall is
 ///    the terrain, and the lines of the other checks run wholly inside the wall's mesh, so a
-///    mob body 1.5 m deep in it stood; retail moving mobs are deep in a solid at 43 of 1,883,119
-///    samples, all low tree parts, walk map findings sections 16 and 17);
+///    mob body 1.5 m deep in it stood; some retail mobs do live inside a rock, and no rule is
+///    known that tells them apart, walk map findings section 19);
 /// 3. at each point of [`ring`]: the ground has a floor; from the floor of the grid point one
 ///    step nearer the feet, that floor is no more than a step up or down, or the slope's rise
 ///    over that step when it is more; the point is not closed for a mob; and no solid stands on
