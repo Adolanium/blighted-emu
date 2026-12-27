@@ -7035,6 +7035,51 @@ pub(super) mod tests {
         assert_eq!(struck(breaking, None).breakout, 2.0, "the second in a row");
     }
 
+    /// [`shaking`] with a full cell of the reaction count.
+    const fn counted(power_level: u32, hit_stun: u32) -> Blow {
+        Blow {
+            breakout: 1.0,
+            ..shaking(power_level, hit_stun)
+        }
+    }
+
+    /// The reaction count that player 1 has after the `hits`, each a time after [`NOW`] in retail
+    /// records of 1/30 s, a blow and its guard.
+    fn count_after(world: &mut SimWorld, hits: &[(u64, Blow, Option<Guard>)]) -> f32 {
+        const RECORDS_PER_S: u64 = 30;
+        let entity = world.player_by_number(1).expect("player");
+        for &(record, blow, guard) in hits {
+            let at_ms = NOW + record * 1_000 / RECORDS_PER_S;
+            world.react_to_hit(entity, mob(), blow, guard, at_ms);
+        }
+        let player = world.world.get::<Player>(entity).expect("player");
+        player.script.hit.as_ref().expect("the hit").breakout
+    }
+
+    /// The records after a hit in which retail has its count at 0 again: a flinch 16 (4,963 of
+    /// 6,541), a held block 19, a stagger its `HitStun`, a knockdown the record after its marker at
+    /// 50. A hit in the record of the end still adds to the count, one 2 records later does not.
+    #[test]
+    fn a_hit_adds_to_the_count_until_the_reaction_is_over() {
+        const LATER: u64 = 2;
+        for (first, guard, end) in [
+            (counted(0, 0), None, 16),
+            (counted(2, 15), Some(Guard::Held), 19),
+            (counted(1, 15), None, 15),
+            (counted(2, 20), None, 20),
+            (counted(3, 30), None, 30),
+            (counted(4, 30), None, 50),
+        ] {
+            let next = |record| {
+                let hits = [(0, first, guard), (record, counted(0, 0), None)];
+                count_after(&mut reacting_fight(), &hits)
+            };
+            let level = first.power_level;
+            assert_eq!(next(end), 2.0, "level {level}, record {end}");
+            assert_eq!(next(end + LATER), 1.0, "level {level}, after record {end}");
+        }
+    }
+
     /// Player 1's input record `number` of a still client: the at-rest inputs of every retail
     /// record, its camera behind the body.
     fn still_record(world: &SimWorld, number: u16) -> InputRecord {

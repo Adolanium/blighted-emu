@@ -154,10 +154,12 @@ impl Grit {
 /// rows' `StunBreakoutIncrement` cells (0 to 1). A dodge ends the row, and so does the end of the last
 /// hit reaction. Observed in 30 retail ledgers: each hit adds its row's cell, with a flinch (982
 /// hits) as with a stagger (824), and the count is 0 again in the record in which the reaction ends.
+/// A hit in that same record still adds to it (22 of 28): the client drops the count at the end of
+/// its update. 2 records later a new hit starts at its own cell (24 of 30).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct ReactionCount {
     count: f32,
-    /// When the last reaction ends.
+    /// When the last reaction ends: the last time a hit adds to the count.
     until_ms: u64,
 }
 
@@ -173,7 +175,7 @@ impl ReactionCount {
         self.until_ms = self.until_ms.max(until_ms);
     }
 
-    /// The count at `now_ms`.
+    /// The count that a hit at `now_ms` adds to.
     fn at(self, now_ms: u64) -> f32 {
         if now_ms <= self.until_ms {
             self.count
@@ -496,8 +498,8 @@ impl SimWorld {
         };
         let melee_unblocked = !blow.ranged && guard.is_none();
         let Some(action) = action else {
-            // `UpperBodyReaction`: its end goes out a record before the fragment is over.
-            let end_after_ms = reaction_end_ms(entry.length_ms);
+            // `UpperBodyReaction`: it plays its whole fragment
+            let end_after_ms = entry.length_ms;
             if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
                 vitals.reaction_count.lasts_until(now_ms + end_after_ms);
             }
@@ -512,11 +514,13 @@ impl SimWorld {
             }
             return;
         };
-        let end_after_ms = reaction_end_ms(entry.stun_ms(blow.hit_stun));
+        let stun_ms = entry.stun_ms(blow.hit_stun);
+        let end_after_ms = reaction_end_ms(stun_ms);
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return;
         };
-        vitals.reaction_count.lasts_until(now_ms + end_after_ms);
+        // the count goes on a record longer than the reaction on the wire
+        vitals.reaction_count.lasts_until(now_ms + stun_ms);
         tracing::debug!(
             player = number,
             fragment = row.fragment,
