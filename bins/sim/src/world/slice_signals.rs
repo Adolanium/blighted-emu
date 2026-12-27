@@ -376,12 +376,12 @@ impl SignalThing {
         });
     }
 
-    /// the first thing that is due by `now_ms`
+    /// the first thing that is due by `now_ms`; its end comes after all else of its time
     fn next_due(&mut self, now_ms: u64) -> Option<Due> {
         let due = self.due.iter().enumerate();
         let (at, _) = due
             .filter(|(_, due)| due.at_ms <= now_ms)
-            .min_by_key(|(_, due)| due.at_ms)?;
+            .min_by_key(|(_, due)| (due.at_ms, matches!(due.deed, Deed::Gone)))?;
         Some(self.due.remove(at))
     }
 
@@ -1447,6 +1447,8 @@ mod tests {
             own["stays"] = true.into();
         }
         let row = SpellRow {
+            // a made-up name: a real one takes its life from the ability table
+            id: "Test_Bringer".to_owned(),
             duration_ms: None,
             ..bomb("Enemy")
         };
@@ -1473,18 +1475,20 @@ mod tests {
         }]});
         Arc::make_mut(&mut world.content).spell_slices =
             SpellSlices::parse(&slices.to_string()).expect("slices");
+        let from = world.mobs.get(mob_entity(0)).expect("the mob").position;
         tree_cast(&mut world, mob_entity(0), &id, NOW);
 
         let mut came: Vec<(u64, String)> = Vec::new();
         for since_ms in (0..=1_000).step_by(usize::try_from(TICK_MS).expect("a tick")) {
-            world.tick_spell_areas(NOW + since_ms);
+            // in the order of the server tick
             world.run_slice_signals(NOW + since_ms);
+            world.tick_spell_areas(NOW + since_ms);
             for thing in &world.signal_things {
                 let Some(slice) = world.encounter_objects.slice_of(thing.number) else {
                     continue;
                 };
                 if came.iter().all(|(_, before)| before != slice) {
-                    let away_m = thing.place.0.horizontal_distance(MOB_AT);
+                    let away_m = thing.place.0.horizontal_distance(from);
                     assert!((away_m - 1.0).abs() < 0.01, "{slice}: {away_m}");
                     came.push((since_ms, slice.to_owned()));
                 }
@@ -1531,11 +1535,10 @@ mod tests {
                 "{ours} for {retail}"
             );
         }
-        // who asked for them is gone
-        let left = world.signal_things.len();
+        // who asked for them is gone, and the stage with it
         world.signal_things[0].sender = u64::MAX;
         world.run_slice_signals(NOW + 42_000);
-        assert_eq!(world.signal_things.len(), left);
+        assert_eq!(world.signal_things.len(), RETAIL_MS.len(), "no new ball");
     }
 
     /// retail (`ai_mammoth_force_plant`, 1796240530384): its delayed event was done 0.51 s after
@@ -1669,9 +1672,10 @@ mod tests {
             });
         let arm = mob_entity(0);
         let health = |world: &SimWorld| world.mobs.get(arm).map(|mob| mob.health.current());
-        let whole = world.mobs.get(arm).expect("the arm").health.max();
+        let found = world.mobs.get(arm).expect("the arm");
+        let (whole, at) = (found.health.max(), found.position);
         let loss = (f64::from(whole) * SHARE).round() as u32;
-        let at = [MOB_AT.x, MOB_AT.y, MOB_AT.z];
+        let at = [at.x, at.y, at.z];
         for (eye, dead) in (0..3).zip(1_u32..) {
             let number = world
                 .spawn_tree_object(EYE_SLICE, at, 0.0, Some(arm))
@@ -2226,7 +2230,7 @@ mod tests {
     /// that his death brings stands on after him, as in retail, until its slice ends it
     #[test]
     fn a_clip_lets_one_go_and_the_thing_of_a_death_stands_on() {
-        const SHIELD: &str = "slices/characters/mage_arcane_shield.dynamicslice";
+        const SHIELD: &str = "slices/characters/auras/mage_arcane_shield.dynamicslice";
         const TOMBSTONE: &str = "slices/characters/cryptkeeper_tombstone_minion.dynamicslice";
         const STANDS_MS: u64 = 6_000;
         let (shield, tombstone) = ([1; 16], [2; 16]);
@@ -2343,9 +2347,13 @@ mod tests {
     fn each_tiger_at_the_door_gets_a_stack_of_each_volume() {
         use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
 
-        use super::super::tests::{MANY, MAX_PLAYERS, settings, table, world_with_combat};
+        use super::super::tests::{
+            MANY, MAX_PLAYERS, looks_with_body, settings, table, world_with_combat,
+        };
         use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        use nw_world::records::VitalsSpawn;
         const EFFECT: &str = "AI_Joven_Oro_Death";
+        const BODY_S: f32 = 300.0;
         const VOLUME: u64 = 0x14e7;
         const RADIUS_M: f32 = 80.0;
         let signals = serde_json::json!({
@@ -2368,7 +2376,11 @@ mod tests {
         world.set_table(&table(&["sim-a"])).expect("table");
         // the asset of the look of the test mob carries `signals` as a creature
         // (`TownPropsFile::creatures`, as `signals_in` reads it)
-        let asset = world.mobs.asset(mob_entity(0)).expect("an asset");
+        let vitals_id = world.mobs.vitals_of(mob_entity(0)).expect("its row");
+        let content = Arc::make_mut(&mut world.content);
+        content.mob_looks = looks_with_body(vitals_id, BODY_S, BODY_S);
+        let look = content.mob_looks.look(vitals_id, None).expect("its look");
+        let asset = look.asset.id;
         let props = serde_json::json!({
             "props": [],
             "creatures": [{ "asset": hex::encode(asset), "slice": "tiger", "signals": signals }],
@@ -2386,10 +2398,15 @@ mod tests {
                 ..StatusEffectSource::default()
             });
         let first = mob_entity(0);
-        let second = world
-            .mobs
-            .spawn_gm(test_spawn(MOB_AT.x + 1.0), None, Some(asset))
-            .expect("the second");
+        let at = world.mobs.get(first).expect("the first").position;
+        let beside = VitalsSpawn {
+            position: [at.x + 1.0, at.y, at.z],
+            ..test_spawn(at.x)
+        };
+        let second = world.mobs.spawn_gm(beside, None, None).expect("the second");
+        for tiger in [first, second] {
+            world.mobs.wake(tiger);
+        }
         let stacks = |world: &SimWorld, mob: u64| {
             let rules = &world.content.status_effects;
             let held = world.mob_effects.get(&mob);

@@ -530,6 +530,12 @@ impl SpellArea {
         self.rain.is_some() && self.ends_ms == u64::MAX
     }
 
+    /// whether a mob has one of it at a time: a rain without an end, or a beat without one that
+    /// hangs on its caster
+    fn goes_on_once(&self) -> bool {
+        self.rains_on() || (self.spell.attach_to_owner && self.beats_without_end())
+    }
+
     /// until when it stands: its own end, or that of the thing of a mob
     fn stands_until_ms(&self) -> u64 {
         match self.caster {
@@ -898,13 +904,13 @@ impl SimWorld {
                 ends_with_reset: true,
                 ..area
             };
-            if area.rains_on() || (area.ends_with_reset && area.spell.attach_to_owner) {
+            if area.goes_on_once() {
                 // a tree casts it again for its next target: a rain and a beat area on the caster
                 // itself (`AI_GraveDigger_Siphon`) go on once. A beat area at its own place stays,
                 // its first hit may not have come yet
                 let before = |_: &Mobs, old: &SpellArea| {
                     old.ends_with_reset
-                        && old.rains_on()
+                        && old.goes_on_once()
                         && old.source == mob
                         && old.spell.id == area.spell.id
                         && old.starts_ms < now_ms

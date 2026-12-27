@@ -27,6 +27,7 @@ impl SimWorld {
         let start = area.trailing.of_move;
         if start.is_some() && self.mobs.move_start_of(area.source) != start {
             area.ends_ms = area.ends_ms.min(now_ms);
+            area.thing_ends_ms = area.thing_ends_ms.min(now_ms);
         } else {
             let mut last = area.trailing.last.unwrap_or_else(|| {
                 self.drop_on_trail(area, &trail.dropped, area.centre, now_ms);

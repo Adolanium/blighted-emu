@@ -224,6 +224,11 @@ impl SpellArea {
     }
 }
 
+/// whether a volume of a mob that hits `hits` takes players
+const fn takes_players(hits: &PulseTargets) -> bool {
+    matches!(hits, PulseTargets::Players | PulseTargets::Foes)
+}
+
 impl SimWorld {
     /// Whether mob `mob` lives and holds the effect that casts `pulses`.
     pub(super) fn holds_pulses(&self, mob: u64, pulses: &Pulses) -> bool {
@@ -330,6 +335,7 @@ impl SimWorld {
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let (over, end_ms) = (area.pulses_over(now_ms), area.pulses_end_ms());
         let volumes = std::mem::take(&mut area.spell.pulses);
+        let by_mob = matches!(area.caster, AreaCaster::Mob { .. });
         let mut results = Vec::new();
         if !volumes.is_empty() {
             let frame = self.area_frame(area);
@@ -359,6 +365,9 @@ impl SimWorld {
                         })
                         .map(|placed| {
                             let mut met = self.targets_met(&area.caster, &volume.hits, &placed);
+                            if by_mob && !volume.spares_downed && takes_players(&volume.hits) {
+                                met.extend(self.downed_met(&placed));
+                            }
                             met.retain(|target| {
                                 !volume.needs_sight || self.is_seen_from(placed.at(), *target)
                             });
@@ -547,6 +556,19 @@ impl SimWorld {
                 .filter_map(|player| Some(self.world.get::<Player>(player)?.number))
                 .collect(),
         }
+    }
+
+    /// the players at death's door that `placed` meets: only a volume that does not spare them
+    /// takes them
+    fn downed_met(&mut self, placed: &Placed<'_>) -> Vec<u64> {
+        let mut players = self.world.query::<(&Player, &Body, &Vitals)>();
+        players
+            .iter(&self.world)
+            .filter(|(_, body, vitals)| {
+                vitals.downed() && placed.meets(body.motion.position(), PLAYER_CAPSULE)
+            })
+            .map(|(player, ..)| player.number)
+            .collect()
     }
 
     /// Whether nothing solid stands between `from` and the target `number`, each a man's middle
