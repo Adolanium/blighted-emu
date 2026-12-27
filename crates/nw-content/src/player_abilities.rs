@@ -50,7 +50,7 @@ pub enum PlayerAbilitiesError {
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
 /// ([`SpellRow::pulses`]).
-const TABLE_VERSION: u32 = 6;
+const TABLE_VERSION: u32 = 10;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -125,6 +125,10 @@ pub struct SpellRow {
     /// entity and its volumes with a beat ([`SpellRow::pulses_end_ms`])
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_life_ms: Option<u64>,
+    /// no retail recording shows its new life: its slice does not cut its `Duration`, and its
+    /// entity stays a moment at least
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_old_life: bool,
     /// the volumes of its slice that hit at a beat, in slice order
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulses: Vec<PulseVolume>,
@@ -634,6 +638,7 @@ impl SpellRow {
             blasts,
             ahead_box: AheadBox::of(row),
             slice_life_ms: None,
+            keeps_old_life: false,
             pulses,
             structures: false,
             rain: None,
@@ -666,6 +671,7 @@ impl SpellRow {
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: life_ms,
+            keeps_old_life: false,
             pulses,
             structures: false,
             rain: None,
@@ -717,6 +723,7 @@ impl SpellRow {
         self.timed_ms()
             .map(|timed_ms| {
                 self.slice_life_ms
+                    .filter(|_| !self.keeps_old_life)
                     .map_or(timed_ms, |life| life.min(timed_ms))
             })
             .or(self.slice_lasting_ms.filter(|_| self.projectile.is_none()))
@@ -1064,6 +1071,12 @@ mod tests {
         };
         assert_eq!(lasting(LIFE_MS), Some(LIFE_MS));
         assert_eq!(lasting(DURATION_MS + LIFE_MS), Some(DURATION_MS));
+        let unrecorded = SpellRow {
+            slice_life_ms: Some(LIFE_MS),
+            keeps_old_life: true,
+            ..spell_row(serde_json::json!({ "spell_id": "Held", "duration": DURATION_MS }))
+        };
+        assert_eq!(unrecorded.lasting_ms(), Some(DURATION_MS));
     }
 
     #[test]

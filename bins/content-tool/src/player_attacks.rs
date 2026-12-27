@@ -2831,6 +2831,7 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             slice_life_ms: None,
+            keeps_old_life: false,
             attach_to_owner: false,
             siphon: false,
             blasts: Vec::new(),

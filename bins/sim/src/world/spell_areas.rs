@@ -1296,15 +1296,16 @@ impl SimWorld {
         let born = states.first().cloned();
         states.extend(rest_states(&slice)?);
         // with no `Duration`, the slice goes when it removes itself, after its area too
+        let old = area.spell.keeps_old_life;
         let own_ms = area.spell.slice_life_ms;
-        let own_ms = own_ms.filter(|_| area.spell.timed_ms().is_none());
+        let own_ms = own_ms.filter(|_| !old && area.spell.timed_ms().is_none());
         let gone_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(own_ms.unwrap_or_default()));
-        let until_ms = if gone_ms > area.starts_ms {
-            gone_ms
+        let until_ms = if old || gone_ms <= area.starts_ms {
+            gone_ms.max(area.starts_ms.saturating_add(ONE_PASS_ENTITY_MS))
         } else {
-            area.starts_ms.saturating_add(ONE_PASS_ENTITY_MS)
+            gone_ms
         };
         // the end of its volumes with a beat takes it down
         let until_ms = if area.spell.pulses.is_empty() {
@@ -1918,6 +1919,7 @@ pub(super) mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,
+            keeps_old_life: false,
             pulses: Vec::new(),
             structures: false,
             rain: None,
@@ -2186,15 +2188,18 @@ pub(super) mod tests {
         join(&mut world, PLAYER, MOB_AT.x);
         Arc::make_mut(&mut world.content).spell_slices =
             nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
-        for (duration_ms, slice_life_ms, goes_ms) in [
-            (i64::try_from(SHORT_MS).expect("ms"), None, SHORT_MS),
-            (-1, Some(LIFE_MS), LIFE_MS),
-            (-1, None, ONE_PASS_ENTITY_MS),
+        let short_ms = i64::try_from(SHORT_MS).expect("ms");
+        for (duration_ms, slice_life_ms, keeps_old_life, goes_ms) in [
+            (short_ms, None, false, SHORT_MS),
+            (-1, Some(LIFE_MS), false, LIFE_MS),
+            (-1, None, false, ONE_PASS_ENTITY_MS),
+            (short_ms, None, true, ONE_PASS_ENTITY_MS),
         ] {
             let spell = SpellRow {
                 id: "VoidGauntlet_DrainingTether".to_owned(),
                 duration_ms: Some(duration_ms),
                 slice_life_ms,
+                keeps_old_life,
                 ..bomb("Enemy")
             };
             world.spell_entities.clear();
