@@ -313,16 +313,21 @@ pub const NAMED_CLIP: &str = "CAGE-Named";
 /// The param of [`NAMED_CLIP`] with the marker's name.
 pub const NAMED_CLIP_NAME: &str = "Name";
 
-/// the clip that spawns a slice, and its params: the slice, the number of its place in the area
-/// spawner of the creature, that only the clients spawn it, that the area spawner brings it, and
-/// how many come
+/// the clip that spawns a slice
 pub const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
+/// its param with the slice
 pub const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
+/// its param with the number of the place in the area spawner of the creature
 pub const SPAWN_SLICE_PLACE: &str = "SpawnLocationOverrideIndex";
+/// its param that only the clients spawn it
 pub const SPAWN_SLICE_ON_CLIENTS: &str = "SpawnOnClientsOnly";
+/// its param that the area spawner brings it
 pub const SPAWN_SLICE_AREA: &str = "UseAreaSpawner";
+/// its param of how many come
 pub const SPAWN_SLICE_COUNT: &str = "SpawnCount";
+/// its param that the slice goes with the end of the clip
 pub const SPAWN_SLICE_ENDS: &str = "DespawnOnExit";
+/// its param with the key of the place to spawn at
 pub const SPAWN_SLICE_TARGET: &str = "TargetPosBlackboardKey";
 /// the move of the creature as its thing is broken
 pub const SPAWN_SLICE_BREAKS: &str = "SliceDestructionCageAction";

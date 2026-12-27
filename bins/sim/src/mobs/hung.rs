@@ -176,6 +176,7 @@ mod tests {
     use std::sync::Arc;
 
     use nw_ai::data::{Creature, OwnLauncher, OwnLink};
+    use nw_content::mob_prefabs::ASSET_ID_LEN;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::super::tests::{Flat, PLAYER, SPAWN_X, TICK_MS, every, player_at, spawn_at};

@@ -1227,6 +1227,13 @@ mod tests {
         );
     }
 
+    fn row(own: Option<&str>) -> SpellData {
+        serde_json::from_value(serde_json::json!({
+            "spell_id": "Spell", "damage_table_row": own,
+        }))
+        .expect("row")
+    }
+
     #[test]
     fn a_volume_has_its_row_and_its_shape() {
         let script = script();
@@ -1298,12 +1305,6 @@ mod tests {
     /// last spike alone has a row that stays; the wave of Isabella hits by its volume alone
     #[test]
     fn a_volume_takes_the_row_of_its_spell_and_a_wave_only_its_own() {
-        let row = |own: Option<&str>| -> SpellData {
-            serde_json::from_value(serde_json::json!({
-                "spell_id": "Spell", "damage_table_row": own,
-            }))
-            .expect("row")
-        };
         let on = vec![(reached(ACTIVATE), 1.0)];
         let volume = PulseVolume {
             every_ms: None,
@@ -1318,6 +1319,7 @@ mod tests {
                 })
                 .to_vec(),
             gifts: Vec::new(),
+            casts: Vec::new(),
             life_ms: None,
             takes_players,
             touch: None,

@@ -59,7 +59,7 @@ use nw_world::slice_components::{ReplicatedComponent, replicated_components, sli
 use nw_world::stations::INTERACT_NAME;
 
 use crate::ai_data::launchers::metres;
-use crate::ai_data::{NW_TAG_COMPONENT_TYPE, nw_tags};
+use crate::ai_data::nw_tags;
 use crate::collision::{AssetKey, PakIndex};
 use crate::creature_animations::{AssetId, CreatureAnimationsError};
 use crate::dungeon_scripts::vitals_levels;

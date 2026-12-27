@@ -1045,11 +1045,12 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
 #[cfg(test)]
 mod tests {
     use nw_content::dungeon_gates::StopPlace;
+    use nw_world::collision::Geometry;
     use nw_world::level_script::{
-        AssetRef, DESTROY_GDE_TYPE, EncounterStage, Geometry, PREFAB_SPAWNER_TYPE, Spawner,
-        SpawnerRules, TriggerEvent, VitalsVariant, slice_script,
+        AssetRef, DESTROY_GDE_TYPE, EncounterStage, PREFAB_SPAWNER_TYPE, Spawner, SpawnerRules,
+        VitalsVariant, slice_script,
     };
-    use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
+    use nw_world::slice_triggers::{TRIGGER_ENTITY_COMPONENT_TYPE, TriggerEvent};
 
     use super::*;
     use crate::gatherable_states::STATE_EVENTS;

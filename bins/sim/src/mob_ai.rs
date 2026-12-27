@@ -1926,6 +1926,7 @@ fn spawn_places(
 pub struct BroughtThing {
     /// the asset of its slice
     pub asset: [u8; ASSET_ID_LEN],
+    /// where it stands
     pub at: Position,
     /// radians
     pub yaw_rad: f32,
