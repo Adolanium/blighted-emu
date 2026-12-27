@@ -62,8 +62,8 @@ use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
-pub use objects::PlacedObject;
 use objects::{ObjectMind, Sent};
+pub use objects::{PlacedObject, SpawnMark, ThingOrder, turned_off};
 
 mod comeback;
 mod companions;
@@ -976,6 +976,10 @@ pub struct Mobs {
     beam_orders: Vec<(u64, BeamOrder)>,
     /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
     launch_orders: Vec<(u64, Position)>,
+    /// the things that the trees made since the last [`Mobs::take_thing_orders`]
+    thing_orders: Vec<ThingOrder>,
+    /// the mobs whose reset ended since the last [`Mobs::take_reset`]
+    reset: Vec<u64>,
     /// The way searches off the tick ([`Mobs::search_paths_off_tick`]); `None`: in the tick.
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
@@ -1169,6 +1173,8 @@ struct Step {
     casts: Vec<SpellCast>,
     /// The beams its tree switched.
     beams: Vec<BeamOrder>,
+    /// its reset ended
+    reset: bool,
 }
 
 /// A mob that a tree spawned.
@@ -1252,6 +1258,7 @@ impl TickView<'_> {
             casts: Vec::new(),
             self_hits: Vec::new(),
             beams: Vec::new(),
+            reset: false,
         };
         if let Mind::Tree(mind) = &mob.mind
             && !mind.due(self.now_ms)
@@ -1299,6 +1306,7 @@ impl TickView<'_> {
                 "mob healed at the end of its reset"
             );
         }
+        step.reset = thought.healed;
         step.sent = Sent::of(&mut thought);
         step.acquired = thought.acquired;
         step.ticked = thought.ticked;
@@ -1375,6 +1383,8 @@ impl Mobs {
             self_hits: Vec::new(),
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
+            thing_orders: Vec::new(),
+            reset: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
             standing_by: BTreeSet::new(),
@@ -2407,9 +2417,9 @@ impl Mobs {
 
     /// The tree of mob or object `owner` spawned `summon`: its mobs, of the level and minion row of
     /// the summoner (of an object: the mob that spawned it)
-    /// ([`SliceVitals`](crate::mob_ai::SliceVitals)), stand at the
-    /// summon's place (else the summoner's) on a ring, awake. A slice without a vitals id in the
-    /// mob prefab table (no retail card of it) spawns nothing: the client could not show it.
+    /// ([`SliceVitals`](crate::mob_ai::SliceVitals)), stand at
+    /// their places ([`Mobs::summon_places`]), awake. A slice without a vitals id in the mob prefab
+    /// table is no creature: the world makes it ([`Mobs::take_thing_orders`]).
     /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
     /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets). It
     /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
@@ -2426,16 +2436,24 @@ impl Mobs {
         ) else {
             return;
         };
+        let places = self.summon_places(owner, &summon, home);
         let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset, caster) else {
-            tracing::debug!(owner, "summon of a slice without a card");
+            let thing = |(at, yaw_rad)| ThingOrder {
+                mob: summoner,
+                by: owner,
+                asset: summon.asset,
+                at,
+                yaw_rad,
+            };
+            self.thing_orders.extend(places.into_iter().map(thing));
             return;
         };
-        let at = summon.at.unwrap_or(home);
-        for (x, y) in ring(at.x, at.y, summon.count) {
+        for (at, yaw_rad) in places {
             let spawn = VitalsSpawn {
                 vitals_id,
                 level,
-                position: [x, y, at.z],
+                position: [at.x, at.y, at.z],
+                yaw_rad,
                 ..VitalsSpawn::default()
             };
             let Some(index) = self.free_extra_index() else {
@@ -2492,15 +2510,18 @@ impl Mobs {
         }
     }
 
+    /// whether mob `index` lives
+    fn is_alive(&self, index: u32) -> bool {
+        self.live
+            .get(&index)
+            .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+    }
+
     /// How many of the mobs that each tree spawned still live, by summoner.
     fn living_minions(&self) -> FxHashMap<u64, u32> {
         let mut minions = FxHashMap::default();
         for (index, summoned) in &self.summoned {
-            if self
-                .live
-                .get(index)
-                .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
-            {
+            if self.is_alive(*index) {
                 *minions.entry(summoned.owner).or_insert(0) += 1;
             }
         }
@@ -2768,6 +2789,9 @@ impl Mobs {
                 self.encounter_events.push((mob_entity(step.index), name));
             }
             let mob = mob_entity(step.index);
+            if step.reset {
+                self.reset.push(mob);
+            }
             self.reach_others(mob, step.sent, ground, now_ms);
             for (effect, on) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
@@ -2927,6 +2951,16 @@ impl Mobs {
     /// The places the mobs' trees shot at since the last call: (mob, place).
     pub fn take_launch_orders(&mut self) -> Vec<(u64, Position)> {
         std::mem::take(&mut self.launch_orders)
+    }
+
+    /// the things that the trees made since the last call
+    pub fn take_thing_orders(&mut self) -> Vec<ThingOrder> {
+        std::mem::take(&mut self.thing_orders)
+    }
+
+    /// the mobs whose reset ended since the last call
+    pub fn take_reset(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.reset)
     }
 
     /// The launcher of the slice of mob or object `entity`, when it runs a tree.
@@ -4283,6 +4317,9 @@ mod tests {
             0,
         );
         assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
+        let orders = mobs.take_thing_orders();
+        assert_eq!(orders.len(), ADDS as usize, "the world makes it");
+        assert!(orders.iter().all(|order| order.by == mob_entity(0)));
         mobs.summon(
             mob_entity(0),
             Summon {
@@ -4524,6 +4561,7 @@ mod tests {
             mob.health.max(),
             "the reset healed it"
         );
+        assert_eq!(mobs.take_reset(), [entity], "once");
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
     }
 

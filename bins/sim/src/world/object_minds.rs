@@ -32,6 +32,7 @@ impl SimWorld {
                 yaw_rad: yaw_deg.to_radians(),
                 tags: tags.to_vec(),
                 owner,
+                marks: Vec::new(),
             });
         }
         Some(entity)
