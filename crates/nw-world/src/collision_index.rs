@@ -2429,9 +2429,26 @@ fn geometry_bounds(geometry: &Geometry) -> Bounds {
             bounds.grow(*half_extents);
         }
         Geometry::Sphere { radius } => spread(&mut bounds, [0.0; AXES], *radius),
-        Geometry::Capsule { from, to, radius } | Geometry::Cylinder { from, to, radius } => {
+        Geometry::Capsule { from, to, radius } => {
             spread(&mut bounds, *from, *radius);
             spread(&mut bounds, *to, *radius);
+        }
+        // its ends are flat: it has nothing past them, as in the client's box (`FUN_140ca29f0`)
+        Geometry::Cylinder { from, to, radius } => {
+            let along = sub(*to, *from);
+            let length_sq: f32 = along.iter().map(|part| part * part).sum();
+            let reach = along.map(|part| {
+                let across = if length_sq > 0.0 {
+                    (1.0 - part * part / length_sq).max(0.0)
+                } else {
+                    1.0
+                };
+                radius * across.sqrt()
+            });
+            for end in [*from, *to] {
+                bounds.grow(sub(end, reach));
+                bounds.grow(add(end, reach));
+            }
         }
     }
     bounds

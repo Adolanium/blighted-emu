@@ -3691,6 +3691,27 @@ const fn deferred_state(state: Option<SliceState>, moving: bool) -> Option<Optio
     }
 }
 
+/// A cylinder `geometry` moved along its axis so that its middle is at its origin; another kind as
+/// it is.
+///
+/// Inferred: the one such volume (the Fire Cannon's `Teleporter_Volume`, 4.5 m high) stands 2.1 m
+/// over the floor of the gap that it empties, so its author meant its middle. The client's physics
+/// cylinder goes up from its place (`FUN_14169ea40`) and would start over the head of each player
+/// in the gap. No recording has a player there.
+fn about_its_middle(geometry: Geometry) -> Geometry {
+    match geometry {
+        Geometry::Cylinder { from, to, radius } => {
+            let half: [f32; AXES] = std::array::from_fn(|axis| (to[axis] - from[axis]) * HALF);
+            Geometry::Cylinder {
+                from: std::array::from_fn(|axis| from[axis] - half[axis]),
+                to: std::array::from_fn(|axis| to[axis] - half[axis]),
+                radius,
+            }
+        }
+        other => other,
+    }
+}
+
 /// The teleports of `slice_teleports` (each with the seconds it is on) of a slice placed at
 /// `place`, in the world; a volume of a shape that is no detection shape is left out.
 fn placed_teleports(
@@ -3701,9 +3722,12 @@ fn placed_teleports(
         .iter()
         .filter_map(|(read, on_s)| {
             let to = compose(place, &read.to);
+            let mut volume =
+                detector_volume(&read.shape, read.offset, &compose(place, &read.place))?;
+            volume.shape = about_its_middle(volume.shape);
             Some(GapTeleport {
                 on_s: *on_s,
-                volume: detector_volume(&read.shape, read.offset, &compose(place, &read.place))?,
+                volume,
                 to: [to[0][AXES], to[1][AXES], to[2][AXES]],
             })
         })
@@ -5817,6 +5841,31 @@ mod tests {
             slice_teleports_on(&stays_on, &layers),
             Err(CollisionError::TimelineTeleport { .. })
         ));
+    }
+
+    /// the Fire Cannon's volume: its place is 2.1 m over the feet of who stands in the gap
+    #[test]
+    fn a_teleport_cylinder_reaches_half_its_height_under_its_place() {
+        const HEIGHT_M: f32 = 4.5;
+        const FEET_M: f32 = -2.1;
+        let read = TeleportRead {
+            shape: query(
+                types::QUERY_SHAPE_CYLINDER,
+                &[("m_height", HEIGHT_M), ("m_radius", 1.95)],
+                &[],
+            ),
+            offset: [0.0; AXES],
+            place: IDENTITY_AFFINE,
+            to: IDENTITY_AFFINE,
+            layer: test_layer(1, &[]).1,
+        };
+        let placed = placed_teleports(&[(read, [29.65, 29.85])], &IDENTITY_AFFINE);
+        let [teleport] = placed.as_slice() else {
+            panic!("one volume: {placed:?}");
+        };
+        let holds = |z: f32| teleport.volume.contains([0.0, 0.0, z]);
+        assert!(holds(FEET_M) && holds(-FEET_M));
+        assert!(!holds(-HEIGHT_M) && !holds(HEIGHT_M));
     }
 
     /// Solids of one entity that turn at the same times share a group; others get their own.
