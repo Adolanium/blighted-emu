@@ -21,6 +21,7 @@ pub mod loop_clock;
 pub mod maintenance;
 pub mod mob_ai;
 pub mod mob_homing;
+pub mod mob_leap;
 pub mod mobs;
 pub mod objectives;
 pub mod offline;
