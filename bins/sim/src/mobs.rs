@@ -10211,7 +10211,9 @@ mod retail_tests {
         let resolved = crate::mob_ai::resolve_ai(&world, &ai);
         let picked: Vec<usize> = (0..world.vitals.len())
             .filter(|index| {
+                // a spawn with a luck has no mob before its throw
                 !world.vitals[*index].is_encounter
+                    && world.vitals[*index].luck.is_none()
                     && resolved[*index]
                         .as_ref()
                         .is_some_and(|spawn| spawn.route.is_some())
@@ -10248,8 +10250,11 @@ mod retail_tests {
         mobs.set_cells(every);
         const BASE: u64 = 1_000_000;
         const RUN_UNTIL_MS: u64 = 12_000;
-        const AFTER_MS: u64 = 60_000;
         const SETTLED_MS: u64 = 20_000;
+        // a mob that finds no way home is made anew there after [`STRANDED_MS`]
+        const AFTER_MS: u64 = STRANDED_MS + 2 * SETTLED_MS;
+        /// how many found no way home on 2026-12-27
+        const STRANDED_MOST: usize = 186;
         const SWEEP_THREADS: usize = 16;
         const SEARCH_PROBES: usize = 40;
         const SEARCH_AHEAD_M: f32 = 12.0;
@@ -10292,6 +10297,8 @@ mod retail_tests {
         let end_ms = RUN_UNTIL_MS + AFTER_MS;
         let mut chased = vec![false; homes.len()];
         let mut stuck_ms = vec![0u64; homes.len()];
+        let mut last = homes.clone();
+        let mut stranded = 0;
         // real time, as live: the path pool answers in wall time
         let run_started = Instant::now();
         for now in (0..end_ms).step_by(TICK_MS as usize) {
@@ -10324,7 +10331,25 @@ mod retail_tests {
             if now % 6_000 < TICK_MS {
                 eprintln!("SWEEP at {now} ms, {:?}", started.elapsed());
             }
-            for (entity, _, state) in mobs.awake_states() {
+            for i in mobs.take_respawned().into_iter().filter_map(spawn_index) {
+                let i = i as usize;
+                let away_m = last[i].horizontal_distance(homes[i]);
+                let is_stranded = away_m > AWAY_FROM_HOME_M;
+                stranded += usize::from(is_stranded);
+                eprintln!(
+                    "SWEEP ANEW at {now} ms spawn {} vitals {} {}, {away_m:.1} m from home {:?} at {:?}",
+                    picked[i],
+                    spawns[i].vitals_id,
+                    if is_stranded {
+                        "found no way home"
+                    } else {
+                        "did not end its reset"
+                    },
+                    homes[i],
+                    last[i],
+                );
+            }
+            for (entity, position, state) in mobs.awake_states() {
                 let Some(i) = spawn_index(entity) else {
                     continue;
                 };
@@ -10332,6 +10357,7 @@ mod retail_tests {
                 if i >= homes.len() {
                     continue;
                 }
+                last[i] = position;
                 chased[i] |= mobs.target(entity).is_some();
                 if state.returning && now >= end_ms - SETTLED_MS {
                     stuck_ms[i] += TICK_MS;
@@ -10351,10 +10377,14 @@ mod retail_tests {
             }
         }
         eprintln!(
-            "SWEEP done: {} mobs, {} chased, {bad} bad, {:?}",
+            "SWEEP done: {} mobs, {} chased, {stranded} found no way home, {bad} bad, {:?}",
             homes.len(),
             chased.iter().filter(|c| **c).count(),
             started.elapsed()
+        );
+        assert!(
+            stranded <= STRANDED_MOST,
+            "{stranded} mobs found no way home"
         );
     }
 

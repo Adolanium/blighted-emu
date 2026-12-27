@@ -239,13 +239,11 @@ pub mod test_support {
         PlayerAttacks::load(&nw_content::layout::repo_layout()).expect("player attack table")
     }
 
-    /// The stances of the installed player attack table.
+    /// The stances of the installed player attack table, by their keys: the table has no order.
     pub fn test_stances() -> Vec<Stance> {
         let attacks = test_player_attacks();
-        attacks
-            .stances()
-            .map(|(_, stance)| stance.clone())
-            .collect()
+        let stances: std::collections::BTreeMap<u32, &Stance> = attacks.stances().collect();
+        stances.into_values().cloned().collect()
     }
 
     /// The installed tables of the player's script, read once for all tests.
