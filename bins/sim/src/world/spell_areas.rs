@@ -759,8 +759,9 @@ impl SimWorld {
                 ends_with_reset: area.is_endless(),
                 ..area
             };
-            if area.rains_on() {
-                // a tree casts it again for its next target: it goes on once. A beat area stays,
+            if area.rains_on() || (area.ends_with_reset && area.spell.attach_to_owner) {
+                // a tree casts it again for its next target: a rain and a beat area on the caster
+                // itself (`AI_GraveDigger_Siphon`) go on once. A beat area at its own place stays,
                 // its first hit may not have come yet
                 let before = |_: &Mobs, old: &SpellArea| {
                     old.ends_with_reset
