@@ -3448,8 +3448,16 @@
               "proof": "tests"
             },
             {
-              "check": "A downed player who holds the interact key to give up (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). Before, the server did not read the call and the give up did nothing. The call's layout comes from the client, not from a capture: a live check is open.",
-              "proof": "tests"
+              "check": "A downed player gives up with the give up key, from 3 s after the fall on, dies at once and can respawn (2026-12-27, written, not built). Retail: 176 of 176 deaths 3 to 5 s after a fall came with this key press. Before, the server waited for a call (3897) that no retail capture has, so the key did nothing.",
+              "proof": "code"
+            },
+            {
+              "check": "A downed player in water dies at once (2026-12-27, written, not built). Retail: 3 of 3 deaths in deep water had no death's door, and none of 371 stays at death's door was in deep water.",
+              "proof": "code"
+            },
+            {
+              "check": "A burn, poison or bleed does not end a downed player, and a siege weapon's shot does (2026-12-27, tests written, not run). Retail: none of 45 hits that ended a downed player was damage over time. The game data sets no such shot to spare a downed player.",
+              "proof": "code"
             },
             {
               "check": "The respawn points, town points, shrine points and inn names come from the level's own objects (2026-12-23, tests). Before, they were three lists in the server's code. A dead player whose client names no point comes back at the nearest town, outpost, shrine or permanent camp.",
