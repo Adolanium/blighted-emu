@@ -406,6 +406,16 @@ const SIBLING_TREES: [(&str, &str); 14] = [
     ),
 ];
 
+/// the tree of the seraph's torrent, a thing of a spell; `Server.pak` lacks it
+const TORRENT_TREE: &str =
+    "sharedassets/ai/behaviortrees/inquisitor/inquisitor_seraphim_torrent_behavior.behaviortree";
+/// the tree of a ghost's swarm: one node that walks to its target
+const SWARM_TREE: &str = "sharedassets/ai/behaviortrees/ghost/plague_swarm_base.behaviortree";
+/// how fast the torrent goes to its player, more than the 5.0 of its slice's `RunToTarget`, so its
+/// tree sets it. Observed (retail, 33 torrents of five recordings, as
+/// `quest_28005-SQ-The-Heartless-Seraph`, unix ms 1792434556147): 5.7 to 6.7 m/s
+const TORRENT_MPS: f32 = 6.0;
+
 /// Standard `Server.pak` sub-trees reused by grid-built stand-in trees.
 const BASEAI_STUN: &str = "sharedassets/ai/behaviortrees/baseai/stun.behaviortree";
 const BASEAI_DISTANCE_LEASH: &str =
@@ -538,7 +548,8 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 ///
 /// 1. Leaves the three FTUE tutorial trees unbound so the tutorial keeps its measured script.
 /// 2. Binds known sibling trees from `Server.pak` ([`SIBLING_TREES`]).
-/// 3. For any remaining archetype whose grid holds at least one valid attack action for its
+/// 3. Gives the seraph's torrent the walk of a ghost's swarm at its own speed ([`TORRENT_TREE`]).
+/// 4. For any remaining archetype whose grid holds at least one valid attack action for its
 ///    default tags, builds a stand-in tree from `Server.pak`'s `baseai/` sub-trees and the
 ///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
 ///    creature families; `damage_tables`: the rows of each slice damage table).
@@ -590,6 +601,11 @@ pub fn fill_missing_trees(
             filled += 1;
             continue;
         }
+        if first_path == TORRENT_TREE {
+            archetype.trees[0].tree = torrent_tree(decoder)?;
+            filled += usize::from(archetype.trees[0].tree.is_some());
+            continue;
+        }
         let Some(grid_index) = archetype.grid else {
             continue;
         };
@@ -611,6 +627,24 @@ pub fn fill_missing_trees(
         }
     }
     Ok(filled)
+}
+
+/// the tree of the torrent: the walk of [`SWARM_TREE`] at [`TORRENT_MPS`]; `None` without that tree
+fn torrent_tree(decoder: &mut TreeDecoder) -> Result<Option<u32>, DecodeError> {
+    let walk = decoder
+        .tree_by_path(SWARM_TREE)
+        .and_then(|(_, root)| decoder.node_of(root?))
+        .cloned();
+    let Some(mut walk) = walk else {
+        return Ok(None);
+    };
+    let NodeKind::Navigation(nav) = &mut walk.kind else {
+        return Ok(None);
+    };
+    nav.motion.max_speed = Param::literal(Value::Float(TORRENT_MPS));
+    nav.motion.sets_max_speed = true;
+    let root = decoder.intern_node(walk)?;
+    decoder.add_built_tree(TORRENT_TREE, root, 1).map(Some)
 }
 
 /// Attack tasks discovered from one archetype's grid for its default tags.
@@ -1685,6 +1719,52 @@ mod unit_tests {
             archetypes[2].trees[0].tree.is_some(),
             "spider receives a grid-built stand-in tree"
         );
+    }
+
+    #[test]
+    fn the_torrent_walks_as_a_swarm_at_its_own_speed() {
+        let mut decoder = TreeDecoder::default();
+        let task = decoder.intern(TASK_MOVE_COMBAT);
+        let run = decoder.intern(NAV_RUN_TO_TARGET);
+        let nav = default_navigation(task, Some(run), task);
+        let walk = Node {
+            name: task,
+            utility: 0.0,
+            interruptable: true,
+            kind: NodeKind::Navigation(Box::new(nav)),
+        };
+        let root = decoder.intern_node(walk).expect("a node");
+        decoder
+            .add_built_tree(SWARM_TREE, root, 1)
+            .expect("the swarm's tree");
+        let mut archetypes = vec![empty_archetype(
+            &mut decoder,
+            "slices/characters/spellslices/torrent.dynamicslice",
+            TORRENT_TREE,
+            None,
+            &[],
+        )];
+        let filled = fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &[],
+            &[],
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
+        let (index, root) = decoder.tree_by_path(TORRENT_TREE).expect("its tree");
+        assert_eq!((filled, archetypes[0].trees[0].tree), (1, Some(index)));
+        let NodeKind::Navigation(own) =
+            &decoder.node_of(root.expect("a root")).expect("a node").kind
+        else {
+            panic!("a walk");
+        };
+        assert_eq!(own.motion.nav_config, Some(run));
+        assert_eq!(
+            own.motion.max_speed,
+            Param::literal(Value::Float(TORRENT_MPS))
+        );
+        assert!(own.motion.sets_max_speed);
     }
 
     /// The Lost Legacy boss's instance tree is not in `Server.pak`; he runs his base tree, which
