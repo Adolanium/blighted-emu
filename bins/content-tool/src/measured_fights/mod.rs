@@ -9,9 +9,11 @@
 //!
 //! A creature that plays some moves in a fixed order has them in its [`MeasuredFight::rounds`]
 //! ([`echidna`]). One whose attacks wait each for a time of its own has it at them
-//! ([`twin_jesters`]).
+//! ([`twin_jesters`]). One that picks among all attacks of its own list, but plays some moves at
+//! their time, has only those here ([`timed_rounds`]).
 
 mod echidna;
+mod lost_thorpe;
 mod table;
 mod twin_jesters;
 
@@ -36,6 +38,8 @@ pub struct RoundMove {
     pub range_m: Option<(f32, f32)>,
     /// The least and the most time from its end to its next start; `None`: no time of its own.
     pub again_s: Option<(f32, f32)>,
+    /// The creature stands in the middle of it, for this long; `None` when it runs there.
+    pub stands_s: Option<(f32, f32)>,
 }
 
 /// Moves that a creature plays as soon as their time is over, before any attack that it picks:
@@ -44,6 +48,8 @@ pub struct RoundMove {
 pub struct MeasuredRound {
     /// The least and the most time from the end of one of its moves to the next one.
     pub again_s: (f32, f32),
+    /// The least and the most time from the start of a fight to its first move; `None`: at once.
+    pub first_s: Option<(f32, f32)>,
     /// The moves, the first choice first.
     pub moves: &'static [RoundMove],
 }
@@ -67,7 +73,7 @@ pub struct MeasuredAttack {
     /// The least and the most distance to the target at its start.
     pub range_m: (f32, f32),
     /// The creature stands in the middle of it, for this long; `None` when it runs there.
-    pub stands_s: Option<f32>,
+    pub stands_s: Option<(f32, f32)>,
     /// The phase it is played in; `None`: in each.
     pub phase: Option<FightPhase>,
     /// Its own time; `None`: only the pause of the fight.
@@ -89,7 +95,7 @@ impl MeasuredAttack {
     }
 
     const fn stands(mut self, seconds: f32) -> Self {
-        self.stands_s = Some(seconds);
+        self.stands_s = Some((seconds, seconds));
         self
     }
 }
@@ -142,6 +148,15 @@ pub fn measured_fight(
         .iter()
         .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
         .find(|fight| fight.tree == tree && fight.tag.is_none_or(&has_tag))
+}
+
+/// The timed moves of a creature with the missing tree `tree` that picks its attacks from its list.
+pub fn timed_rounds(tree: &str) -> &'static [MeasuredRound] {
+    if tree == lost_thorpe::TREE {
+        &lost_thorpe::ROUNDS
+    } else {
+        &[]
+    }
 }
 
 #[cfg(test)]
@@ -237,8 +252,44 @@ mod tests {
         );
     }
 
+    /// Bug, 2026-12-26: he never recalled his relic. Without a bearer the recall fails; the other
+    /// end casts `AI_LostThorpe_RelicChannel_03`, which kills the raid.
+    #[test]
+    fn lost_thorpe_recalls_his_relic_at_its_time_and_fails() {
+        let [recall] = timed_rounds(lost_thorpe::TREE) else {
+            panic!("the recall alone");
+        };
+        assert!(recall.first_s.is_some(), "not as the fight starts");
+        let [only] = recall.moves else {
+            panic!("one way");
+        };
+        assert_eq!(
+            only.tasks.last(),
+            Some(&"Attack_RelicRecall_Fail_CAGE_Task")
+        );
+        assert!(only.stands_s.is_some(), "he holds it for a time");
+        assert!(measured_fight(lost_thorpe::TREE, |_| true).is_none());
+        assert!(timed_rounds("another").is_empty());
+    }
+
+    fn can_be_played(tree: &str, rounds: &[MeasuredRound]) {
+        for round in rounds {
+            for (least_s, most_s) in round.first_s.into_iter().chain([round.again_s]) {
+                assert!(least_s < most_s, "{tree}");
+            }
+            assert!(!round.moves.is_empty(), "{tree}");
+            for x in round.moves {
+                assert!(!x.tasks.is_empty(), "{tree}");
+                for (least, most) in x.range_m.into_iter().chain(x.again_s).chain(x.stands_s) {
+                    assert!(least < most, "{:?}", x.tasks);
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_fight_can_be_played() {
+        can_be_played(lost_thorpe::TREE, timed_rounds(lost_thorpe::TREE));
         for fight in table::MEASURED_FIGHTS
             .iter()
             .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
@@ -258,16 +309,7 @@ mod tests {
             if let Some((least_m, most_m)) = fight.strafe_m {
                 assert!(least_m < most_m && most_m < from_m, "{}", fight.tree);
             }
-            for round in fight.rounds {
-                assert!(round.again_s.0 < round.again_s.1, "{}", fight.tree);
-                assert!(!round.moves.is_empty(), "{}", fight.tree);
-                for x in round.moves {
-                    assert!(!x.tasks.is_empty(), "{}", fight.tree);
-                    for (least, most) in x.range_m.into_iter().chain(x.again_s) {
-                        assert!(least < most, "{:?}", x.tasks);
-                    }
-                }
-            }
+            can_be_played(fight.tree, fight.rounds);
             for attack in fight.attacks {
                 assert!(!attack.tasks.is_empty(), "{}", fight.tree);
                 assert!(attack.weight > 0.0, "{:?}", attack.tasks);

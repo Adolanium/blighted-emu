@@ -44,6 +44,7 @@ pub(super) const UNDER_HALF: FightPhase = FightPhase {
 const BIG_MOVES: MeasuredRound = MeasuredRound {
     // 15 rounds
     again_s: (14.9, 16.1),
+    first_s: None,
     moves: &[
         // 8 plays
         RoundMove {
@@ -55,6 +56,7 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
             phase: Some(UNDER_HALF),
             range_m: None,
             again_s: Some((43.8, 58.2)),
+            stands_s: None,
         },
         // 12 plays
         RoundMove {
@@ -66,6 +68,7 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
             phase: None,
             range_m: None,
             again_s: Some((29.4, 39.7)),
+            stands_s: None,
         },
         // 5 plays
         RoundMove {
@@ -76,6 +79,7 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
             phase: Some(OVER_HALF),
             range_m: None,
             again_s: None,
+            stands_s: None,
         },
     ],
 };
@@ -83,18 +87,21 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
 /// Her rock chunk, 25 plays.
 const ROCK_CHUNK: MeasuredRound = MeasuredRound {
     again_s: (17.4, 18.0),
+    first_s: None,
     moves: &[
         RoundMove {
             tasks: &["Attack_RockChunk_CAGE_Task"],
             phase: Some(OVER_HALF),
             range_m: Some((3.8, 13.5)),
             again_s: None,
+            stands_s: None,
         },
         RoundMove {
             tasks: &["Attack_RockChunk_Phase2_CAGE_Task"],
             phase: Some(UNDER_HALF),
             range_m: Some((3.8, 5.9)),
             again_s: None,
+            stands_s: None,
         },
     ],
 };
