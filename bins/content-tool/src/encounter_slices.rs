@@ -51,7 +51,8 @@ use nw_world::seasonal_spawns::{ROW_LEVEL, SeasonalSpawns};
 use nw_world::slice_components::{ReplicatedComponent, replicated_components, slice_parts};
 use nw_world::stations::INTERACT_NAME;
 
-use crate::ai_data::nw_tags;
+use crate::ai_data::launchers::metres;
+use crate::ai_data::{NW_TAG_COMPONENT_TYPE, nw_tags};
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;
@@ -61,6 +62,8 @@ use crate::slice_states::{
 };
 use crate::war_forts::Slice;
 
+/// a tag this near to the middle of its slice is at the middle
+const AT_MIDDLE_M: f32 = 0.001;
 /// A quaternion that turns nothing.
 const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -218,6 +221,7 @@ pub fn build_encounter_slices(
                     .collect::<Result<_, ToolError>>()?,
                 lore_title: lore_title(&slice),
                 nw_tags: nw_tags(&slice.root),
+                tag_off: tag_off(&slice),
                 ..TownPropRow::default()
             });
         }
@@ -255,6 +259,23 @@ pub fn build_encounter_slices(
         service_table::write(&table, &report.paths[place])?;
     }
     Ok(report)
+}
+
+/// where the tagged entity of `slice` stands off its middle; none when it is at the middle or there
+/// is none. each of the 278 tagged slices of build 25810808 has one tagged entity; that of
+/// `enc_gruntmaster` is 10 m up, that of the hercyne echidna 8 m to the side
+fn tag_off(slice: &Slice) -> Option<[f32; 3]> {
+    let tagged = slice
+        .parts()
+        .into_iter()
+        .find(|part| part.class == NW_TAG_COMPONENT_TYPE)?;
+    let off = metres(
+        slice
+            .script
+            .spawned_placement_of(tagged.entity_id)
+            .translation,
+    );
+    off.iter().any(|m| m.abs() > AT_MIDDLE_M).then_some(off)
 }
 
 /// The title of the lore note that a player reads on `slice`: its name, as `LoreData` and the
@@ -398,7 +419,7 @@ pub(crate) fn object_vitals(tables: &Tables, level: Option<u32>) -> Result<RowVi
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::Element;
-    use nw_world::level_script::{EncounterManager, ScriptEntity, SliceScript};
+    use nw_world::level_script::{EncounterManager, ScriptEntity, SliceScript, Transform};
 
     use super::*;
     use crate::slice_states::tests::{component, slice};
@@ -440,6 +461,33 @@ mod tests {
             MemberState::Recorded { class, body } if *class == of => Some(body.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_tag_off_the_middle_of_its_slice_keeps_its_place() {
+        const ROOT: u64 = 9;
+        let of = |class, off| {
+            let entities = vec![
+                ScriptEntity {
+                    id: ROOT,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: ENTITY_ID,
+                    parent: Some(ROOT),
+                    local: Transform {
+                        translation: off,
+                        ..Transform::default()
+                    },
+                    ..ScriptEntity::default()
+                },
+            ];
+            tag_off(&read(vec![component(class, 1, Vec::new())], entities))
+        };
+        let echidna = [0.0, 8.0, 0.0];
+        assert_eq!(of(NW_TAG_COMPONENT_TYPE, echidna), Some([0.0, 8.0, 0.0]));
+        assert_eq!(of(NW_TAG_COMPONENT_TYPE, [0.0; 3]), None);
+        assert_eq!(of(POSITION, echidna), None);
     }
 
     #[test]
