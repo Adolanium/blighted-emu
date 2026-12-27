@@ -2,7 +2,8 @@
 //! The objects of the encounters that take part in the trees of the mobs ([`crate::mobs`]): the
 //! core of Yonas and its marks, and the cannons that Isabella's slice sets up as she comes. The
 //! tagged things of spells are places for the trees too, until they break or go: the small withered
-//! of a brute run to its `Spew` and eat.
+//! of a brute run to its `Spew` and eat. so are the tagged roots of the encounters while they show:
+//! Horus flies to `Horus_Teleport_Location`, which is his own encounter.
 //!
 //! Observed (recordings 857, 957 and 964): three cannons stand from the start of Isabella's
 //! fight to its end.
@@ -23,19 +24,30 @@ impl SimWorld {
         owner: Option<u64>,
     ) -> Option<u64> {
         let entity = self.encounter_objects.spawn(slice, at, yaw_deg)?;
-        if let Some((asset, tags)) = self.encounter_objects.tree_look(slice) {
-            let [x, y, z] = at;
+        let [x, y, z] = at;
+        let yaw_rad = yaw_deg.to_radians();
+        let look = self
+            .encounter_objects
+            .tree_look(slice, Position { x, y, z }, yaw_rad);
+        if let Some((asset, tags, at)) = look {
             self.mobs.add_object(&PlacedObject {
                 entity,
                 asset,
-                at: Position { x, y, z },
-                yaw_rad: yaw_deg.to_radians(),
+                at,
+                yaw_rad,
                 tags: tags.to_vec(),
                 owner,
                 marks: Vec::new(),
             });
         }
         Some(entity)
+    }
+
+    /// the root of encounter `encounter` came to show: its tags are places for the trees
+    pub(super) fn add_root_tags(&mut self, encounter: usize) {
+        if let Some((entity, place, tags)) = self.encounter_roots.tree_look(encounter) {
+            self.mobs.add_tagged_thing(entity, place, tags);
+        }
     }
 
     /// The launchers that the slice of the new mob `mob` sets up stand.
@@ -56,10 +68,11 @@ impl SimWorld {
 
     /// The trees forget the objects that went.
     pub(super) fn forget_gone_objects(&mut self) {
-        let objects = &self.encounter_objects;
+        let (objects, roots) = (&self.encounter_objects, &self.encounter_roots);
         let (shown, things) = (&self.spell_entities, &self.spell_things);
         self.mobs.keep_objects(|entity| {
             objects.stands(entity)
+                || roots.is_tree_place(entity)
                 || shown.iter().any(|(number, _)| *number == entity)
                     && !things.iter().any(|thing| thing.is_broken(entity))
         });

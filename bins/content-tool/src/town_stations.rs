@@ -266,6 +266,7 @@ impl Maker<'_> {
             members,
             lore_title: None,
             nw_tags: Vec::new(),
+            tag_off: None,
         });
         Ok(())
     }

@@ -4452,7 +4452,9 @@ impl SimWorld {
         for (index, owned) in owned.iter().enumerate() {
             if let Some((manager, stages)) = run.client_status(index) {
                 let shown = *owned && run.chosen(index) && run.stands(index);
-                self.encounter_roots.set(index, shown, manager, &stages);
+                if self.encounter_roots.set(index, shown, manager, &stages) {
+                    self.add_root_tags(index);
+                }
                 if let Some(difficulty) = run.script.encounters[index].difficulty {
                     self.encounter_roots.set_difficulty(index, difficulty);
                 }

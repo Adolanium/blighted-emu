@@ -57,14 +57,14 @@ pub enum TownPropsError {
 }
 
 /// The table file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TownPropsFile {
     /// The props.
     pub props: Vec<TownPropRow>,
 }
 
 /// One row of the table file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TownPropRow {
     /// The folder of its level; `None` in a table that names slices, not places.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +85,9 @@ pub struct TownPropRow {
     /// The networked tags of its slice (`NWTagComponent`), by which the trees of the mobs find it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nw_tags: Vec<String>,
+    /// where the tagged entity stands off the slice's middle, metres; none for one at the middle
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_off: Option<[f32; 3]>,
 }
 
 /// The crafting station, at one tier, whose slice spawns a prop.
@@ -100,7 +103,7 @@ pub struct PropStation {
 
 /// One prop: its slice asset and the states of its spawn group, each as the bytes of one
 /// bundle member (component, class, body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TownProp {
     /// The slice asset's id.
     pub asset: [u8; ASSET_ID_LEN],
@@ -116,10 +119,12 @@ pub struct TownProp {
     pub lore_title: Option<String>,
     /// The networked tags of its slice.
     pub nw_tags: Vec<String>,
+    /// where the tagged entity stands off the slice's middle, metres
+    pub tag_off: Option<[f32; 3]>,
 }
 
 /// The props of a level.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TownProps {
     props: Vec<TownProp>,
 }
@@ -173,6 +178,7 @@ impl TownProps {
                     station: row.station,
                     lore_title: row.lore_title.clone(),
                     nw_tags: row.nw_tags.clone(),
+                    tag_off: row.tag_off,
                 })
             })
             .collect::<Result<_, TownPropsError>>()?;

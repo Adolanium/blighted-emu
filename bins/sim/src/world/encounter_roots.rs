@@ -59,6 +59,7 @@ use nw_sim_core::Position;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
+use crate::mobs::turned_off;
 use crate::player_content::{MobLook, lore_title_key};
 
 use super::crafting::{CARD_COMPONENT, dynamic_ref};
@@ -120,6 +121,10 @@ struct Root {
     objective: Option<RootObjective>,
     /// Its key arena, for the root of one.
     arena: Option<RootArena>,
+    /// the networked tags of its slice, and where they stand
+    tags: Vec<String>,
+    tag_at: Position,
+    yaw_rad: f32,
 }
 
 /// The objective of an encounter's root (encounter objectives note): the task tree of the
@@ -646,12 +651,12 @@ impl EncounterRoots {
             .collect();
         let mut roots = Self::default();
         for (index, encounter) in encounters.iter().enumerate() {
-            let half_yaw = encounter.yaw_deg.to_radians() / 2.0;
+            let yaw_rad = encounter.yaw_deg.to_radians();
+            let half_yaw = yaw_rad / 2.0;
+            let row = by_slice.get(encounter.slice.as_str());
             let layout = match &encounter.arena {
                 Some(arena) => Some(arena_layout(arena)),
-                None => by_slice
-                    .get(encounter.slice.as_str())
-                    .and_then(|row| mined_layout(row, index, encounter.position, half_yaw)),
+                None => row.and_then(|row| mined_layout(row, index, encounter.position, half_yaw)),
             };
             let Some(RootLayout {
                 members,
@@ -690,6 +695,11 @@ impl EncounterRoots {
                     state: KeyArenaState::default(),
                     waits: false,
                 }),
+                tags: row.map_or_else(Vec::new, |row| row.nw_tags.clone()),
+                tag_at: row
+                    .and_then(|row| row.tag_off)
+                    .map_or(position, |off| turned_off(position, yaw_rad, off)),
+                yaw_rad,
             });
         }
         roots
@@ -701,15 +711,22 @@ impl EncounterRoots {
     }
 
     /// Encounter `encounter` is `manager` and its stages `stages`, and this sim owns it
-    /// (`owned`); a change goes to the players who see its root.
-    pub(super) fn set(&mut self, encounter: usize, owned: bool, manager: u32, stages: &[u32]) {
+    /// (`owned`); a change goes to the players who see its root. whether the root shows from now on
+    pub(super) fn set(
+        &mut self,
+        encounter: usize,
+        owned: bool,
+        manager: u32,
+        stages: &[u32],
+    ) -> bool {
         let Some(root) = self
             .by_encounter
             .get(&encounter)
             .and_then(|index| self.roots.get_mut(*index))
         else {
-            return;
+            return false;
         };
+        let came = owned && !root.shown;
         let mut changed = root.shown != owned || root.manager != manager;
         root.shown = owned;
         root.manager = manager;
@@ -719,6 +736,24 @@ impl EncounterRoots {
         if changed {
             root.version += 1;
         }
+        came
+    }
+
+    /// the root of encounter `encounter`, the place and the turn of its tags, and the tags, which
+    /// the trees of the mobs read
+    pub(super) fn tree_look(&self, encounter: usize) -> Option<(u64, (Position, f32), &[String])> {
+        let index = *self.by_encounter.get(&encounter)?;
+        let root = self.roots.get(index)?;
+        let number = ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(index).ok()?;
+        Some((number, (root.tag_at, root.yaw_rad), &root.tags))
+    }
+
+    /// whether root `number` shows and has tags
+    pub(super) fn is_tree_place(&self, number: u64) -> bool {
+        number
+            .checked_sub(ENCOUNTER_ROOT_ENTITY_BASE)
+            .and_then(|index| self.roots.get(usize::try_from(index).ok()?))
+            .is_some_and(|root| root.shown && !root.tags.is_empty())
     }
 
     /// The root of encounter `encounter` tells the difficulty it runs at, when its slice has the
@@ -945,6 +980,8 @@ struct ObjectKind {
     lore_title: Option<String>,
     /// The networked tags of its slice, by which the trees of the mobs find it.
     nw_tags: Vec<String>,
+    /// where the tagged entity stands off the object's middle
+    tag_off: Option<[f32; 3]>,
 }
 
 /// A delayed event of a start object that starts when the object breaks.
@@ -1655,6 +1692,7 @@ impl EncounterObjects {
                         defended,
                         lore_title: row.lore_title.clone(),
                         nw_tags: row.nw_tags.clone(),
+                        tag_off: row.tag_off,
                     },
                 ))
             })
@@ -1683,11 +1721,18 @@ impl EncounterObjects {
             })
     }
 
-    /// The asset of slice `slice` and its networked tags, which the trees of the mobs read.
-    pub(super) fn tree_look(&self, slice: &str) -> Option<([u8; 16], &[String])> {
-        self.kinds
-            .get(slice)
-            .map(|kind| (kind.asset, &kind.nw_tags[..]))
+    /// The asset of slice `slice` and its networked tags, which the trees of the mobs read, with
+    /// their place for an object at `at`, turned `yaw_rad`.
+    pub(super) fn tree_look(
+        &self,
+        slice: &str,
+        at: Position,
+        yaw_rad: f32,
+    ) -> Option<([u8; 16], &[String], Position)> {
+        self.kinds.get(slice).map(|kind| {
+            let tag_at = kind.tag_off.map_or(at, |off| turned_off(at, yaw_rad, off));
+            (kind.asset, &kind.nw_tags[..], tag_at)
+        })
     }
 
     /// Where standing start object `number` is, with the vitals id and level of its card.
@@ -1748,6 +1793,7 @@ impl EncounterObjects {
                 defended: None,
                 lore_title: None,
                 nw_tags: Vec::new(),
+                tag_off: None,
             },
         );
     }
@@ -2412,6 +2458,44 @@ pub(in crate::world) mod tests {
             ],
             "the first stage's history gains (2, in progress)"
         );
+    }
+
+    /// the gruntmaster looks for `CenterTarget` 10 m over the middle of his encounter; here it is off
+    /// to the side too, so the turn of the encounter counts
+    #[test]
+    fn the_tag_of_a_root_stands_where_its_slice_has_it_while_the_root_shows() {
+        const TAG: &str = "CenterTarget";
+        let mut file: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"props": [{{"asset": "{}", "slice": "{SLICE}"}}]}}"#,
+            "6e".repeat(16)
+        ))
+        .expect("a row");
+        file["props"][0]["members"] = serde_json::json!(MEMBERS);
+        file["props"][0]["nw_tags"] = serde_json::json!([TAG]);
+        file["props"][0]["tag_off"] = serde_json::json!([0.0, 8.0, 10.0]);
+        let table = TownProps::parse(&file.to_string()).expect("table");
+        let turned = Encounter {
+            yaw_deg: 90.0,
+            ..encounter(STAGES)
+        };
+        let mut roots = EncounterRoots::build(&table, &[turned]);
+        let (number, (at, _), tags) = roots.tree_look(0).expect("a root");
+        assert_eq!(tags, [TAG]);
+        let off = [at.x - AT[0], at.y - AT[1], at.z - AT[2]];
+        let wanted = [-8.0, 0.0, 10.0];
+        assert!(
+            off.iter()
+                .zip(wanted)
+                .all(|(own, wanted)| (own - wanted).abs() < 0.01),
+            "{off:?}"
+        );
+        assert!(!roots.is_tree_place(number), "not shown yet");
+        let stages = [STATUS_NOT_STARTED; STAGES];
+        assert!(roots.set(0, true, STATUS_NOT_STARTED, &stages), "it came");
+        assert!(roots.is_tree_place(number));
+        assert!(!roots.set(0, true, STATUS_IN_PROGRESS, &stages), "it stood");
+        assert!(!roots.set(0, false, STATUS_NOT_STARTED, &stages), "it went");
+        assert!(!roots.is_tree_place(number));
     }
 
     /// The minor grove's objectives component (the mined member's component number).
