@@ -1121,14 +1121,15 @@ impl SimWorld {
         mob: Option<(u64, &'a [String])>,
         reached_limits: &'a [String],
     ) -> LootContext<'a> {
-        let player = self
+        let held = self
             .player_by_number(number)
-            .and_then(|entity| self.world.get::<Player>(entity))
-            .and_then(|player| {
-                self.content
-                    .player_loot_levels
-                    .of(u64::from(player.experience))
-            });
+            .and_then(|entity| self.world.get::<Player>(entity));
+        let pvp_rank = held.map(|player| u32::from(player.masteries.pvp_rank()));
+        let player = held.and_then(|player| {
+            self.content
+                .player_loot_levels
+                .of(u64::from(player.experience))
+        });
         let enemy = mob
             .and_then(|(mob, _)| self.mobs.level(mob))
             .map(loot_level);
@@ -1137,6 +1138,7 @@ impl SimWorld {
             content: enemy,
             player,
             poi: None,
+            pvp_rank,
             tags: mob.map_or(&[], |(_, tags)| tags),
             reached_limits,
         }
@@ -6907,6 +6909,7 @@ mod retail_tests {
             content: None,
             player: Some(LOOT_LEVEL),
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };
@@ -6941,6 +6944,7 @@ mod retail_tests {
                 content: None,
                 player: Some(LOOT_LEVEL),
                 poi: None,
+                pvp_rank: None,
                 tags,
                 reached_limits: &[],
             })

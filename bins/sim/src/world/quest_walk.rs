@@ -2637,6 +2637,7 @@ impl SimWorld {
             content: None,
             player: None,
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };

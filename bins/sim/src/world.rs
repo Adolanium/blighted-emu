@@ -4550,8 +4550,12 @@ impl SimWorld {
                         Some(if points {
                             mastery.checked_points(experience)
                         } else {
-                            u32::from(mastery.rank_of(experience).0)
-                        })
+                            // the PvP rank is the reward track's, not one of the points
+                            u32::from(if mastery.id.eq_ignore_ascii_case(game_event_log::PVP_XP) {
+                                player.masteries.pvp_rank()
+                            } else {
+                                mastery.rank_of(experience).0
+                            })
                     }
                 };
                 let territories = player_territories(content, &player.territories);
@@ -16002,6 +16006,7 @@ pub(crate) mod tests {
             content: Some(nw_content::loot::loot_level(TEST_LEVEL)),
             player: None,
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };
