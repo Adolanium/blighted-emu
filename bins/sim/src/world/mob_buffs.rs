@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use nw_content::mutations::MutationCatalog;
+use nw_content::passive_abilities::runs_on_mob_events;
 use nw_content::status_effects::StatusEffectRule;
 
 use super::SimWorld;
@@ -17,6 +18,13 @@ use super::status_effects::Application;
 /// Whether `rule` lowers the hits its holder takes and ends by itself.
 fn guards_for_a_time(rule: &StatusEffectRule) -> bool {
     rule.duration_ms.is_some() && rule.absorption.iter().any(|(_, share)| *share > 0.0)
+}
+
+/// whether `rule` gives its holder an ability that mobs run: the colour of a meatbag
+/// (`AI_Upyr_Green_Meatbag`)
+fn gives_mob_ability(rule: &StatusEffectRule) -> bool {
+    let ability = rule.equip_ability.as_deref();
+    ability.is_some_and(runs_on_mob_events)
 }
 
 impl SimWorld {
@@ -32,23 +40,26 @@ impl SimWorld {
         }
         for entity in made {
             self.buff_mob(entity);
-            self.hold_start_guard(entity);
+            self.hold_start_effects(entity);
             self.set_up_own_things(entity);
         }
         self.share_mob_effects();
     }
 
     /// New mob `entity` holds those start effects of its slice that lower the hits it takes and
-    /// end by themselves. One without an end is left off: nothing here is proven to take it off,
-    /// and a mob that no hit can hurt would never die.
-    fn hold_start_guard(&mut self, entity: u64) {
+    /// end by themselves, and those with an ability of its own. A guard without an end is left
+    /// off: nothing here is proven to take it off, and a mob that no hit can hurt would never die.
+    fn hold_start_effects(&mut self, entity: u64) {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let effects: Vec<&str> = self
             .mobs
             .start_effects(entity)
             .into_iter()
-            .filter(|id| rules.by_id(id).is_some_and(guards_for_a_time))
+            .filter(|id| {
+                let rule = rules.by_id(id);
+                rule.is_some_and(|rule| guards_for_a_time(rule) || gives_mob_ability(rule))
+            })
             .collect();
         for effect in effects {
             let held = self.mob_effects.entry(entity).or_default();
@@ -120,6 +131,7 @@ mod tests {
     /// leviathan arm: `BaseDuration` 10 s and -1, every `ABS*` 0.9 and 1.
     const TIMED_GUARD: &str = "AI_Empress_OpenWorld_PedestalProtection";
     const ENDLESS_GUARD: &str = "AI_Invulnerability";
+    const BAG_COLOUR: &str = "AI_Upyr_Green_Meatbag";
     const GUARD_S: f64 = 10.0;
     const GUARD_MS: u64 = 10_000;
     const GUARD_ABSORPTION: f64 = 0.9;
@@ -174,6 +186,10 @@ mod tests {
                 { "status_id": SPAWNER_BUFF },
                 { "status_id": TIMED_GUARD, "base_duration": GUARD_S, "abs_standard": GUARD_ABSORPTION },
                 { "status_id": ENDLESS_GUARD, "base_duration": -1.0, "abs_standard": 1.0 },
+                {
+                    "status_id": BAG_COLOUR, "base_duration": -1.0,
+                    "equip_ability": "AI_Meatbag_Green_Consumed",
+                },
             ])),
             damage_type_data: table(serde_json::json!([standard])),
             vitals_base_data: table(serde_json::json!([{
@@ -324,5 +340,14 @@ mod tests {
             sword_hit_takes(&mut world, mob, NOW + GUARD_MS * 2),
             SWORD_HIT
         );
+    }
+
+    /// a meatbag has its colour from its spawn on, for the vampire that eats of it
+    #[test]
+    fn a_mob_holds_the_start_effect_with_an_ability_of_its_own() {
+        let mut world = world_starting_with(&[BAG_COLOUR, ENDLESS_GUARD]);
+        tick(&mut world, NOW);
+        assert!(holds(&world, mob_entity(0), BAG_COLOUR));
+        assert!(!holds(&world, mob_entity(0), ENDLESS_GUARD));
     }
 }
