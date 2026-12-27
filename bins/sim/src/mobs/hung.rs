@@ -8,7 +8,6 @@
 //! came 62 to 65 ms after the broodmother (981, 999, 1018), at her level 75; it played its death as
 //! she died (-18, 0 and 15 ms), stayed on her body and went with that.
 
-use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{Health, Position};
 use rustc_hash::FxHashMap;
 

@@ -1293,6 +1293,7 @@ mod tests {
     use nw_content::player_attacks::ShapeKind;
     use nw_content::spell_slices::SpellSlices;
     use nw_content::town_props::TownProps;
+    use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::encounter_state::STATUS_NOT_STARTED;
     use nw_world::dungeon_scripts::Encounter;
 

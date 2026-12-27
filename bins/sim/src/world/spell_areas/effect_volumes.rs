@@ -53,7 +53,7 @@ impl SimWorld {
             let present = placed.map_or_else(Vec::new, |placed| {
                 self.targets_met(&area.caster, &gift.area.hits, &placed)
             });
-            self.give(area, gift, (inside, &present), now_ms);
+            self.give_in_volume(area, gift, (inside, &present), now_ms);
         }
         area.spell.gifts = gifts;
         area.given.inside = inside;
@@ -63,12 +63,12 @@ impl SimWorld {
     pub(super) fn end_gifts(&mut self, area: &SpellArea, now_ms: u64) {
         let mut inside = area.given.inside.clone();
         for (gift, inside) in area.spell.gifts.iter().zip(&mut inside) {
-            self.give(area, gift, (inside, &[]), now_ms);
+            self.give_in_volume(area, gift, (inside, &[]), now_ms);
         }
     }
 
     /// `present` stand in the volume `gift` of `area` at `now_ms`, and `inside` did before
-    fn give(
+    fn give_in_volume(
         &mut self,
         area: &SpellArea,
         gift: &GiftVolume,
@@ -145,7 +145,7 @@ mod tests {
         world
     }
 
-    fn holds(world: &SimWorld, effect: &str) -> bool {
+    fn holds(world: &mut SimWorld, effect: &str) -> bool {
         let player = world.player_by_number(1).expect("player");
         let player = world.world.get::<Player>(player).expect("player");
         player.status_effects.holds(lowercase_crc32(effect))
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn a_volume_gives_after_its_delay_and_takes_back_on_the_way_out() {
         let mut world = gas(volume(&[GAS], &[], PulseTargets::Players));
-        let mut at = |world: &mut SimWorld, after_ms: u64| {
+        let at = |world: &mut SimWorld, after_ms: u64| {
             world.tick_spell_areas(NOW + after_ms);
             holds(world, GAS)
         };
@@ -183,11 +183,11 @@ mod tests {
         let mut world = gas(endless);
         world.tick_spell_areas(NOW + ON_MS);
         world.tick_spell_areas(NOW + ON_MS + DELAY_MS);
-        assert!(holds(&world, GAS));
+        assert!(holds(&mut world, GAS));
         world.spell_areas[0].ends_with_caster = true;
         kill(&mut world);
         world.tick_spell_areas(NOW + ON_MS + 2 * DELAY_MS);
-        assert!(!holds(&world, GAS));
+        assert!(!holds(&mut world, GAS));
         assert!(world.spell_areas.is_empty());
     }
 
@@ -202,9 +202,9 @@ mod tests {
         let player = world.player_by_number(1).expect("player");
         let giver = SpellGiver::plain(mob(), 0.0);
         world.spell_effects_on_player(player, &[SHIELD.to_owned()], giver, false);
-        assert!(holds(&world, SHIELD));
+        assert!(holds(&mut world, SHIELD));
         world.tick_spell_areas(NOW);
         world.tick_spell_areas(NOW + DELAY_MS);
-        assert!(!holds(&world, SHIELD));
+        assert!(!holds(&mut world, SHIELD));
     }
 }

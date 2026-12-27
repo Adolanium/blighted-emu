@@ -11,7 +11,7 @@ use nw_ai::data::{Archetype, CageAction, Grid, ProcWindow};
 use nw_ai::node::NodeKind;
 use nw_ai::value::NameId;
 
-use crate::ai_data::{task_of, tree_nodes};
+use crate::ai_data::task_of;
 use crate::player_attacks::CAST_CLIP;
 use crate::stand_in_trees::{WINDOW_DAMAGE, WINDOW_RANGED};
 use crate::wipes::windows_of;

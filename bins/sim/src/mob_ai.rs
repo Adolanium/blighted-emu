@@ -59,11 +59,11 @@ use nw_ai::brain::{
 };
 use nw_ai::data::{
     AiData, AmmoPlace, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, BroughtThings,
-    CageAction, EffectActivity, FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP,
-    NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_AREA,
-    SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SPAWN_SLICE_COUNT,
-    SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE,
-    SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
+    CageAction, EffectActivity, FragmentLength, FragmentVariant, Hearing, HitFacts, MobCage,
+    NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach, ProcWindow,
+    SPAWN_SLICE_AREA, SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION,
+    SPAWN_SLICE_COUNT, SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM,
+    SPAWN_SLICE_PLACE, SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -8672,8 +8672,8 @@ mod tests {
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
-        TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in, test_ai,
-        test_ai_data, test_ai_with, test_launcher,
+        TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, TEST_RANGED_ATTACK,
+        nearest_ally_in, test_ai, test_ai_data, test_ai_with, test_launcher,
     };
     use super::*;
     use crate::mobs::MobBody;
@@ -13618,7 +13618,7 @@ mod tests {
         }];
         data.cage_actions[action as usize].variants[0].windows = vec![clip];
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
-        let at = Position::default();
+        let at = START;
         let holds = || {
             let mut mind = TreeMind::new(&ai, 0, at, 0.0, 1, None).expect("a tree");
             let cage = ai.cage_action(action).expect("the attack");
@@ -13682,7 +13682,7 @@ mod tests {
             ),
         ];
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
-        let mind = TreeMind::new(&ai, 0, Position::default(), 0.0, 1, None).expect("a tree");
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let brings = |effects: &[&str]| {
             let held = HeldEffects {
                 effects: effects.iter().map(|id| (*id).to_owned()).collect(),

@@ -2010,8 +2010,8 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
-    let mut spell_roots: HashMap<String, Element> = HashMap::new();
     let mut volume_filters: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pulse_slices: HashMap<String, Element> = HashMap::new();
     let mut filters = CollisionFilters::default();
     source.for_each_entry(
         |path| {

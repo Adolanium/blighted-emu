@@ -261,7 +261,7 @@ pub(super) struct SpellArea {
     held_off_m: [f32; 3],
     /// The caster's number, the source of the effects.
     source: u64,
-    spell: SpellRow,
+    pub(super) spell: SpellRow,
     /// The spell data id of the spell that casts its spell, for an inner one.
     parent: Option<u32>,
     centre: Position,
@@ -302,7 +302,7 @@ pub(super) struct SpellArea {
     /// The last pass of those volumes: when, and where the area was and how it was turned.
     pulsed: Option<(u64, Rigid)>,
     /// It goes as its mob dies ([`nw_content::combat::SpellPlace::ends_with_caster`]).
-    ends_with_caster: bool,
+    pub(super) ends_with_caster: bool,
     /// it goes as the reset of its mob ends: one that a move cast, and what comes out of that. One
     /// of a buff or a mutation stays.
     ///

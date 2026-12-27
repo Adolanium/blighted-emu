@@ -29,7 +29,7 @@ impl SimWorld {
             area.ends_ms = area.ends_ms.min(now_ms);
         } else {
             let mut last = area.trailing.last.unwrap_or_else(|| {
-                self.leave(area, &trail.dropped, area.centre, now_ms);
+                self.drop_on_trail(area, &trail.dropped, area.centre, now_ms);
                 area.centre
             });
             if let Some(to) = self.area_owner_at(area) {
@@ -47,7 +47,7 @@ impl SimWorld {
                         y: from.y + (to.y - from.y) * share,
                         z: from.z + (to.z - from.z) * share,
                     };
-                    self.leave(area, &trail.dropped, last, now_ms);
+                    self.drop_on_trail(area, &trail.dropped, last, now_ms);
                 }
             }
             area.trailing.last = Some(last);
@@ -56,7 +56,7 @@ impl SimWorld {
     }
 
     /// `area` leaves one `dropped` at `at`
-    fn leave(&mut self, area: &SpellArea, dropped: &SpellRow, at: Position, now_ms: u64) {
+    fn drop_on_trail(&mut self, area: &SpellArea, dropped: &SpellRow, at: Position, now_ms: u64) {
         self.open_spell_area(SpellArea::of(
             area.caster.clone(),
             area.source,
