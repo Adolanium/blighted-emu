@@ -52,7 +52,7 @@ use nw_formats::caf::Caf;
 use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
-    Condition, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
+    Condition, DeathActivity, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
     FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip,
     StaminaActivities, StateCase, StatusEffectChange, StatusTest, TagActivity as NwTagActivity,
     TagChange, ValueCompare, parse_tree, same_condition_name,
@@ -785,6 +785,7 @@ struct ListAction {
     /// the mob lists write it, never `Clear`).
     tags: Vec<NwTagActivity>,
     triggers: Vec<NwEntityTrigger>,
+    death: Option<DeathActivity>,
     motion_multiplier: Option<f32>,
     facing: Option<FacingMode>,
     activation: Option<Condition>,
@@ -953,6 +954,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
             effects: Vec::new(),
             tags: Vec::new(),
             triggers: Vec::new(),
+            death: None,
             motion_multiplier,
             facing,
             activation: None,
@@ -966,6 +968,7 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
     for action in &mut out {
         if let Some(list_action) = parsed.action(&action.name) {
             action.triggers.clone_from(&list_action.triggers);
+            action.death = list_action.death;
             action.tags.clone_from(&list_action.tag_activities);
             action.activation.clone_from(&list_action.activation);
             action.deactivation.clone_from(&list_action.deactivation);
@@ -3125,6 +3128,7 @@ impl<'a> CageBuilder<'a> {
             }),
             own_move,
             gives_way: own_move && action.body == BodyUse::Free,
+            death: action.death,
             // a branch with a test that the runtime does not know gives nothing
             effects: action
                 .effects

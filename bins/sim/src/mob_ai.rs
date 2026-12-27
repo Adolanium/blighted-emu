@@ -51,6 +51,7 @@ mod walk_start;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::player_attacks::ShapePath;
 
@@ -73,7 +74,7 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
-use nw_formats::mannequin::PARAM_LIST_SEPARATOR;
+use nw_formats::mannequin::{DeathActivity, PARAM_LIST_SEPARATOR};
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
@@ -173,7 +174,7 @@ const STALL_MS: u64 = 2_000;
 const STALL_REACH_M: f32 = FLOOR_STEP_M;
 /// How long an ask of a way search off the tick lives ([`PathPool`]): its mob asks again after
 /// [`PATH_RETRY_MS`].
-pub const PATH_ASK_LIFE: std::time::Duration = std::time::Duration::from_millis(PATH_RETRY_MS);
+pub const PATH_ASK_LIFE: Duration = Duration::from_millis(PATH_RETRY_MS);
 /// A mob in a fight keeps a place of its way out each this far, for its way home when no search
 /// finds one, m (our engineering limit).
 const TRAIL_STEP_M: f32 = 2.0;
@@ -2085,6 +2086,8 @@ struct MindState {
     /// The status effects its tree put on it (`true`) or took off it since the last
     /// [`TreeMind::take_status_changes`] (`StatusEffectDecorator`).
     status_changes: Vec<(NameId, bool)>,
+    /// The death that a move gave it since the last [`TreeMind::take_death`].
+    death: Option<DeathActivity>,
     /// The actions the engine runs by their condition.
     engine_runs: Vec<EngineRun>,
     /// The action of the reaction that plays (the grid's `Reaction`, or a broken guard's).
@@ -2189,11 +2192,13 @@ enum MoveOf {
     Tree { slot: Slot, waited: bool },
 }
 
-/// A move with status effect activities that plays, and which of them are on.
+/// A move that changes the mob itself ([`CageAction::changes_mob`]) and plays, and which of its
+/// status effect activities are on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EffectRun {
     of: MoveOf,
     action: u32,
+    started_ms: u64,
     on: Vec<bool>,
 }
 
@@ -4598,6 +4603,7 @@ impl TreeMind {
                 node_picks: Vec::new(),
                 aim: None,
                 status_changes: Vec::new(),
+                death: None,
                 engine_runs: Vec::new(),
                 reaction_action: None,
                 engine_move: None,
@@ -5272,7 +5278,7 @@ impl TreeMind {
     }
 
     /// The move `action` of `of` starts: its status effect branches that hold apply their changes
-    /// on enter.
+    /// on enter, and its death comes when it is due.
     fn start_effects(
         &mut self,
         ai: &MobAi,
@@ -5280,26 +5286,33 @@ impl TreeMind {
         now_ms: u64,
         held: Option<&HeldEffects>,
     ) {
-        let Some(cage) = ai
-            .cage_action(action)
-            .filter(|cage| !cage.effects.is_empty())
-        else {
+        let Some(cage) = ai.cage_action(action).filter(|cage| cage.changes_mob()) else {
             return;
         };
         self.state.effect_runs.push(EffectRun {
             of,
             action,
+            started_ms: now_ms,
             on: vec![false; cage.effects.len()],
         });
         self.follow_effects(ai, now_ms, held);
     }
 
-    /// The status effect branches of the moves that play follow their conditions: one that comes
-    /// on applies its changes on enter, one that goes off those on exit. The world puts each
-    /// effect on the mob or takes it off whole (`OnlyRemoveOneStack` is not read).
+    /// The deaths of the moves that play come when they are due, and their status effect branches
+    /// follow their conditions: one that comes on applies its changes on enter, one that goes off
+    /// those on exit. The world puts each effect on the mob or takes it off whole
+    /// (`OnlyRemoveOneStack` is not read).
     fn follow_effects(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
         if self.state.effect_runs.is_empty() {
             return;
+        }
+        let due = |run: &EffectRun| {
+            let death = ai.cage_action(run.action)?.death?;
+            let after = Duration::try_from_secs_f32(death.after_s?).ok()?;
+            (Duration::from_millis(now_ms.saturating_sub(run.started_ms)) >= after).then_some(death)
+        };
+        if let Some(death) = self.state.effect_runs.iter().find_map(due) {
+            self.state.death = Some(death);
         }
         let on: Vec<Vec<bool>> = self.with_cage(ai, now_ms, held, |mob| {
             self.state
@@ -5321,7 +5334,8 @@ impl TreeMind {
         }
     }
 
-    /// The moves that `ends` names are over: their status effect branches that are on go off.
+    /// The moves that `ends` names are over: their status effect branches that are on go off, and
+    /// a death that waits for the end comes.
     fn end_effects(&mut self, ai: &MobAi, ends: impl Fn(MoveOf) -> bool) {
         let ended: Vec<EffectRun> = self
             .state
@@ -5329,6 +5343,10 @@ impl TreeMind {
             .extract_if(.., |run| ends(run.of))
             .collect();
         for run in ended {
+            let death = ai.cage_action(run.action).and_then(|cage| cage.death);
+            if let Some(death) = death.filter(|death| death.after_s.is_none()) {
+                self.state.death = Some(death);
+            }
             self.change_effects(ai, run.action, &run.on, &vec![false; run.on.len()]);
         }
     }
@@ -5632,6 +5650,11 @@ impl TreeMind {
     /// damage and show to the clients.
     pub fn take_status_changes(&mut self) -> Vec<(NameId, bool)> {
         std::mem::take(&mut self.state.status_changes)
+    }
+
+    /// The death that a move gave it since the last call.
+    pub fn take_death(&mut self) -> Option<DeathActivity> {
+        self.state.death.take()
     }
 
     /// Another mob's tree gives it `order` (`AssignOrder`); its tree runs at once.
@@ -7784,6 +7807,7 @@ pub mod test_support {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            death: None,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -7894,6 +7918,7 @@ pub mod test_support {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            death: None,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -12287,6 +12312,68 @@ mod tests {
                 (wanted_ms..=wanted_ms + 2 * STEP_MS).contains(at_ms),
                 "{at_ms} for {wanted_ms}"
             );
+        }
+    }
+
+    /// The death of a move comes on its start (`Despawn`), after its delay (`Death_Interact_End`)
+    /// or at its end (`Attack_SelfExplode`), once.
+    #[test]
+    fn a_move_of_the_tree_kills_its_mob_when_its_death_is_due() {
+        const STEP_MS: u64 = 33;
+        const DELAY_S: f32 = 0.4;
+        const LONG_ENOUGH_MS: u64 = 2_500;
+        for (after_s, due_s) in [
+            (Some(0.0), 0.0),
+            (Some(DELAY_S), DELAY_S),
+            (None, TEST_ATTACK_S),
+        ] {
+            let death = DeathActivity {
+                after_s,
+                clears_credit: true,
+            };
+            let mut data = test_ai_data();
+            let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+            let action = data.grids[0].action(task).expect("its action") as usize;
+            data.cage_actions[action].death = Some(death);
+            let ai = test_ai_with(data, &[]);
+            let ground = FlatGround(GROUND_Z);
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let (mut at, mut started_ms, mut died_ms) = (START, None, None);
+            for now_ms in (0..LONG_ENOUGH_MS).step_by(STEP_MS as usize) {
+                mind.step(
+                    &ai,
+                    &mut at,
+                    &Surroundings {
+                        now_ms,
+                        seen: &[Seen {
+                            entity: PLAYER,
+                            position: east(1.0),
+                            facing: None,
+                        }],
+                        ground: &ground,
+                        health_share: 1.0,
+                        entity: 1,
+                        mobs: &[],
+                        held: None,
+                        paths: None,
+                    },
+                );
+                if started_ms.is_none() && mind.attacking() {
+                    started_ms = Some(now_ms);
+                }
+                if let Some(taken) = mind.take_death() {
+                    assert_eq!(taken, death);
+                    died_ms = Some(now_ms);
+                    break;
+                }
+            }
+            let due_ms = started_ms.expect("it attacks") + (due_s * MS_PER_SECOND_F32) as u64;
+            let died_ms = died_ms.expect("it dies");
+            assert!(
+                (due_ms..=due_ms + 2 * STEP_MS).contains(&died_ms),
+                "{died_ms} for {due_ms}"
+            );
+            assert!(mind.take_death().is_none());
         }
     }
 

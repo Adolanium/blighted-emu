@@ -2060,6 +2060,7 @@ mod unit_tests {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            death: None,
             effects: Vec::new(),
             regen_off: None,
             stamina_reset: None,

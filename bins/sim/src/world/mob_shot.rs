@@ -57,6 +57,7 @@
 use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::{Flight, ShapeKind};
 use nw_content::status_effects::RowKey;
+use nw_formats::mannequin::DeathActivity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Rigid, Vec3, add, length, scale, sub};
 use nw_messages::facet::facet_entity;
@@ -784,16 +785,52 @@ impl SimWorld {
         let left = state.health.current();
         tracing::debug!(mob = target, attacker = mob, amount, left, "mob hurt");
         match damage {
-            Damage::Killed => {
-                self.mobs.died(target, now_ms);
-                if let Some(killer) = self.last_credited(target) {
-                    self.mob_killed(target, killer, now_ms);
-                }
-                Some(AttackOutcome::Killed { target })
-            }
+            Damage::Killed => Some(self.mob_ended_by_mob(target, now_ms)),
             Damage::AlreadyDead => None,
             Damage::Hurt => Some(AttackOutcome::Hit { target, amount }),
         }
+    }
+
+    /// mob `target` has no health left and no player took the last of it: the kill is the player's
+    /// that last hurt it
+    fn mob_ended_by_mob(&mut self, target: u64, now_ms: u64) -> AttackOutcome {
+        self.mobs.died(target, now_ms);
+        if let Some(killer) = self.last_credited(target) {
+            self.mob_killed(target, killer, now_ms);
+        }
+        AttackOutcome::Killed { target }
+    }
+
+    /// the mobs whose own move killed them ([`nw_ai::data::CageAction::death`]) die, whatever
+    /// guards their health
+    pub(super) fn mob_own_deaths(&mut self, now_ms: u64) -> Vec<AttackOutcome> {
+        self.mobs
+            .take_own_deaths()
+            .into_iter()
+            .filter_map(|(mob, death)| self.mob_own_death(mob, death, now_ms))
+            .collect()
+    }
+
+    /// the death that a move of mob `mob` gave it: with its credit cleared it is nobody's kill
+    pub(super) fn mob_own_death(
+        &mut self,
+        mob: u64,
+        death: DeathActivity,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        let state = self.mobs.get_mut(mob)?;
+        if state.health.take(state.health.current()) != Damage::Killed {
+            return None;
+        }
+        tracing::debug!(
+            mob,
+            clears_credit = death.clears_credit,
+            "mob killed by its move"
+        );
+        if death.clears_credit {
+            self.kill_credits.forget(mob);
+        }
+        Some(self.mob_ended_by_mob(mob, now_ms))
     }
 
     /// the hits of mobs on themselves whose windows came

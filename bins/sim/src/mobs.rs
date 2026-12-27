@@ -38,6 +38,7 @@ use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::{HitVolume, Repulsor};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_formats::mannequin::DeathActivity;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
@@ -1035,6 +1036,8 @@ pub struct Mobs {
     status_changes: Vec<(u64, String, bool)>,
     /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
     casts: Vec<(u64, SpellCast)>,
+    /// The mobs that a move of theirs killed since the last [`Mobs::take_own_deaths`].
+    own_deaths: Vec<(u64, DeathActivity)>,
     /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
     /// table, row))
     self_hits: Vec<(u64, (String, String))>,
@@ -1225,6 +1228,8 @@ struct Step {
     hits: Vec<MobAttackIntent>,
     /// its hits on itself: (damage table, row)
     self_hits: Vec<(String, String)>,
+    /// The death that its move gave it.
+    death: Option<DeathActivity>,
     acquired: Option<u64>,
     sleeps: bool,
     /// Its tree ran.
@@ -1327,6 +1332,7 @@ impl TickView<'_> {
             status_changes: Vec::new(),
             casts: Vec::new(),
             self_hits: Vec::new(),
+            death: None,
             beams: Vec::new(),
             reset: false,
         };
@@ -1393,6 +1399,7 @@ impl TickView<'_> {
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
         step.self_hits = thought.self_hits;
+        step.death = mind.take_death();
         step.beams = thought.beams;
         step.hits = thought
             .hits
@@ -1462,6 +1469,7 @@ impl Mobs {
             status_changes: Vec::new(),
             casts: Vec::new(),
             self_hits: Vec::new(),
+            own_deaths: Vec::new(),
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
             thing_orders: Vec::new(),
@@ -2919,6 +2927,7 @@ impl Mobs {
             }
             self.self_hits
                 .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
+            self.own_deaths.extend(step.death.map(|death| (mob, death)));
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
             self.beam_orders
@@ -3103,6 +3112,11 @@ impl Mobs {
     pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
         let arch = self.ai.arch(self.tree(entity)?.archetype())?;
         arch.beams.iter().find(|beam| beam.name == name)
+    }
+
+    /// The mobs that a move of theirs killed since the last call.
+    pub fn take_own_deaths(&mut self) -> Vec<(u64, DeathActivity)> {
+        std::mem::take(&mut self.own_deaths)
     }
 
     /// the hits of mobs on themselves since the last call: (mob, (damage table, row))

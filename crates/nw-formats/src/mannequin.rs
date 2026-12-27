@@ -101,6 +101,13 @@ const THEN_ACTIVITY_ELEMENT: &str = "ThenActivity";
 const CAST_SPELL_ELEMENT: &str = "CastSpell";
 /// The activity that runs a `TriggerEntityComponent` of the character's slice.
 const TRIGGER_ENTITY_ELEMENT: &str = "TriggerEntity";
+/// The activity that kills its character (`DeathAction`, read by `FUN_142ad8240`).
+const DEATH_ELEMENT: &str = "Death";
+const TRIGGER_OPTION_ATTRIBUTE: &str = "TriggerOption";
+/// The `TriggerOption` that waits for the end of the action.
+const ON_EXIT_VALUE: &str = "OnExit";
+const DEATH_DELAY_ATTRIBUTE: &str = "DelayTime";
+const CLEAR_CONTRIBUTORS_ATTRIBUTE: &str = "ClearContributors";
 /// The trigger name of its `<Default>`.
 const TRIGGER_NAME_ATTRIBUTE: &str = "TriggerName";
 const CAST_RAYCAST_ELEMENT: &str = "CastSpellRaycast";
@@ -2833,6 +2840,8 @@ pub struct Action {
     pub casts: Vec<SpellCast>,
     /// The slice triggers its `TriggerEntity` activities run, in file order.
     pub triggers: Vec<EntityTrigger>,
+    /// Its `Death` activity, when one is among its activities (no mob list has one under a branch).
+    pub death: Option<DeathActivity>,
     /// Its activation on a status effect: an `<ActivationCondition>` whose `And` holds one test
     /// `<IfHasStatusEffect>` (not under a `Not`), the effect and the rest of the `And`.
     pub on_status_effect: Option<(String, Condition)>,
@@ -3382,6 +3391,17 @@ pub struct EntityTrigger {
     pub name: String,
 }
 
+/// A `Death` activity: the action kills its character.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeathActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end. Observed: with no `TriggerOption` it comes on the start (`Minion_Despawn`: 186 of 199
+    /// retail plays, most within 70 ms).
+    pub after_s: Option<f32>,
+    /// `ClearContributors="true"`: no player gets credit for it.
+    pub clears_credit: bool,
+}
+
 /// The active ability parts of an action (the `playeractions_ability_*` lists).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AbilityUse {
@@ -3781,6 +3801,30 @@ fn entity_triggers(action: &Node) -> Vec<EntityTrigger> {
         true
     });
     found
+}
+
+/// The `Death` activity directly among the activities of `action`.
+fn death_activity(action: &Node) -> Option<DeathActivity> {
+    let default = action
+        .children
+        .iter()
+        .filter(|child| child.name == ACTIVITIES_ELEMENT)
+        .flat_map(|activities| &activities.children)
+        .find(|activity| activity.name == DEATH_ELEMENT)?
+        .children
+        .iter()
+        .find(|child| child.name == DEFAULT_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let delay_s = default
+        .attribute(DEATH_DELAY_ATTRIBUTE)
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_default();
+    Some(DeathActivity {
+        after_s: (!at_end).then_some(delay_s),
+        clears_credit: default
+            .attribute(CLEAR_CONTRIBUTORS_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+    })
 }
 
 /// The spell an activity casts and how: `<CastSpell><Default SpellName>`, or a raycast,
@@ -4457,6 +4501,7 @@ impl ActionList {
                                 ..trigger
                             })
                             .collect(),
+                        death: death_activity(action),
                         on_status_effect: on_status_effect(action)
                             .map(|(effect, rest)| (effect, rest.resolved(&conditions, 0))),
                         sets_tags: sets_tags(action),
@@ -6685,6 +6730,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// `Despawn` of `baseai_spawn.actionlist`, `Minion_Despawn` of `baseai_summon_reset.actionlist`,
+    /// `Attack_SelfExplode` of `autoguided_surprise_combat.actionlist` and `Death_Interact_End` of
+    /// `isabella_phase2_combat.actionlist` (build 25810808), cut to their deaths.
+    #[test]
+    fn a_death_activity_keeps_its_time_and_its_credit() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Despawn" FragmentName="Idle"><Activities><Death><Default TriggerOption="OnEnter" DelayTime="0.0" SkipDeathsDoor="true" ClearContributors="true"/></Death></Activities></Action>
+ <Action Name="Minion_Despawn" FragmentName="r_Death"><Activities><Death><Default DelayTime="0.0"/></Death></Activities></Action>
+ <Action Name="Attack_SelfExplode" FragmentName="SelfExplode"><Activities><Death><Default TriggerOption="OnExit" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Death_Interact_End" FragmentName="End"><Activities><Death><Default TriggerOption="OnUpdate" DelayTime="18.25" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Idle" FragmentName="Idle"><Activities/></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let death = |name: &str| list.action(name).expect("action").death;
+        let dies = |after_s, clears_credit| {
+            Some(DeathActivity {
+                after_s,
+                clears_credit,
+            })
+        };
+        assert_eq!(death("Despawn"), dies(Some(0.0), true));
+        assert_eq!(death("Minion_Despawn"), dies(Some(0.0), false));
+        assert_eq!(death("Attack_SelfExplode"), dies(None, false));
+        assert_eq!(death("Death_Interact_End"), dies(Some(18.25), false));
+        assert_eq!(death("Idle"), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
-use nw_formats::mannequin::ValueCompare;
+use nw_formats::mannequin::{DeathActivity, ValueCompare};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 23;
+const SCHEMA_VERSION: u32 = 24;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1039,6 +1039,9 @@ pub struct CageAction {
     /// the tree takes its place at once. Observed (retail, 35 `Meatbag_Consume_Intro`): the next
     /// action came 0.01 to 0.23 s later in 33 of them.
     pub gives_way: bool,
+    /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
+    /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
+    pub death: Option<DeathActivity>,
     /// Its `ModifyStatusEffects` activities, in file order.
     pub effects: Vec<EffectActivity>,
     /// Its `ActivateBlock` activities.
@@ -1122,6 +1125,11 @@ impl CageAction {
         self.blocks
             .iter()
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
+    }
+
+    /// Whether it changes the mob itself while it plays: its status effects or its death.
+    pub fn changes_mob(&self) -> bool {
+        !self.effects.is_empty() || self.death.is_some()
     }
 
     /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
@@ -1798,6 +1806,7 @@ mod tests {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            death: None,
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,

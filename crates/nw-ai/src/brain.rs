@@ -156,8 +156,8 @@ pub enum Command {
         /// The node's slot.
         slot: Slot,
     },
-    /// The task, move or strafe of `slot` with status effects of its own
-    /// ([`CageAction::effects`]) is over, at its end or cancelled.
+    /// The task, move or strafe of `slot` that changes the mob itself
+    /// ([`CageAction::changes_mob`]) is over, at its end or cancelled.
     TaskOver {
         /// The node's slot.
         slot: Slot,
@@ -2740,7 +2740,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             self.task_running(task, false);
             if self
                 .cage_action(task)
-                .is_some_and(|(_, action)| !action.effects.is_empty())
+                .is_some_and(|(_, action)| action.changes_mob())
             {
                 self.out.push(Command::TaskOver { slot });
             }
