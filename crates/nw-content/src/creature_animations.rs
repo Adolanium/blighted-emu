@@ -131,6 +131,53 @@ impl Repulsor {
     }
 }
 
+/// A body that a clip puts in the place of a creature's own ([`CreatureRow::named_bodies`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedBody {
+    /// `m_configId`, the clip names it (`ConfigId`)
+    pub name: String,
+    /// as [`CreatureRow::collider_radius_mm`]
+    pub radius_mm: u32,
+    /// as [`CreatureRow::collider_offset_mm`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_mm: Option<[i32; 2]>,
+    /// as [`CreatureRow::collider_line_mm`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_mm: Option<[i32; 2]>,
+}
+
+impl NamedBody {
+    /// The radius of its capsule, m.
+    pub fn radius_m(&self) -> f32 {
+        radius_m(self.radius_mm)
+    }
+
+    /// Its capsule's middle from the creature's place, m (right, forward).
+    pub fn offset_m(&self) -> [f32; 2] {
+        ground_m(self.offset_mm)
+    }
+
+    /// Half its capsule's middle line on the ground plane, m (right, forward).
+    pub fn half_line_m(&self) -> [f32; 2] {
+        ground_m(self.line_mm)
+    }
+}
+
+/// The radius of a body, m.
+fn radius_m(mm: u32) -> f32 {
+    // A radius of a few metres in millimetres is exact in an f32.
+    #[allow(clippy::cast_precision_loss)]
+    let mm = mm as f32;
+    mm / MM_PER_M
+}
+
+/// A way of a body on the ground plane, m; zero for none.
+fn ground_m(mm: Option<[i32; 2]>) -> [f32; 2] {
+    // A way of a few metres in millimetres is exact in an f32.
+    #[allow(clippy::cast_precision_loss)]
+    mm.unwrap_or_default().map(|mm| mm as f32 / MM_PER_M)
+}
+
 /// One hit volume of a creature ([`CreatureRow::hit_volumes`]): a capsule (a sphere when its
 /// ends are one point) in the creature's root space, x right, y forward, z up, mm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +270,11 @@ pub struct CreatureRow {
     /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The bodies that its `ChangeCharacterCollider` clips put in the place of that capsule
+    /// (`m_characterColliderConfigs`): a bear on two legs, a staggered mammoth. Empty in an older
+    /// table, which has the first of them as the capsule itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_bodies: Vec<NamedBody>,
     /// The balls of its body that push a player off (`m_repulsors` of its slice's
     /// `CharacterComponent`), at its root. One on a bone is left out: where the bone is in each
     /// pose is not in the table. Empty in an older table.
@@ -278,6 +330,7 @@ pub struct CreatureAnimation {
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
+    named_bodies: Vec<NamedBody>,
     repulsors: Vec<Repulsor>,
     hit_volumes: Vec<HitVolume>,
     skin_gatherable: Option<String>,
@@ -297,29 +350,25 @@ impl CreatureAnimation {
 
     /// The radius of its body's capsule, m ([`CreatureRow::collider_radius_mm`]).
     pub fn collider_radius_m(&self) -> Option<f32> {
-        // A radius of a few metres in millimetres is exact in an f32.
-        #[allow(clippy::cast_precision_loss)]
-        self.collider_radius_mm.map(|mm| mm as f32 / MM_PER_M)
+        self.collider_radius_mm.map(radius_m)
     }
 
     /// The ground-plane offset of that capsule from its place, m (right, forward;
     /// [`CreatureRow::collider_offset_mm`]): zero without one.
     pub fn collider_offset_m(&self) -> [f32; 2] {
-        // An offset of a few metres in millimetres is exact in an f32.
-        #[allow(clippy::cast_precision_loss)]
-        self.collider_offset_mm
-            .unwrap_or_default()
-            .map(|mm| mm as f32 / MM_PER_M)
+        ground_m(self.collider_offset_mm)
     }
 
     /// Half the ground-plane middle line of that capsule, m (right, forward;
     /// [`CreatureRow::collider_line_mm`]): zero for an upright one.
     pub fn collider_half_line_m(&self) -> [f32; 2] {
-        // A line of a few metres in millimetres is exact in an f32.
-        #[allow(clippy::cast_precision_loss)]
-        self.collider_line_mm
-            .unwrap_or_default()
-            .map(|mm| mm as f32 / MM_PER_M)
+        ground_m(self.collider_line_mm)
+    }
+
+    /// The bodies that its clips put in the place of that capsule
+    /// ([`CreatureRow::named_bodies`]).
+    pub fn named_bodies(&self) -> &[NamedBody] {
+        &self.named_bodies
     }
 
     /// The balls that push a player off it ([`CreatureRow::repulsors`]).
@@ -488,6 +537,7 @@ impl CreatureAnimations {
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
+                        named_bodies: row.named_bodies,
                         repulsors: row.repulsors,
                         hit_volumes: row.hit_volumes,
                         skin_gatherable: row.skin_gatherable,
@@ -589,6 +639,16 @@ mod tests {
         radius_mm: 650,
     };
 
+    /// the mammoth's
+    fn staggered_body() -> NamedBody {
+        NamedBody {
+            name: "Staggered".to_owned(),
+            radius_mm: 1_500,
+            offset_mm: Some([0, -2_500]),
+            line_mm: Some([0, 500]),
+        }
+    }
+
     fn boar_row() -> CreatureRow {
         CreatureRow {
             asset: BOAR.to_owned(),
@@ -619,6 +679,7 @@ mod tests {
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
+            named_bodies: vec![staggered_body()],
             repulsors: vec![BOAR_REPULSOR],
             hit_volumes: Vec::new(),
             skin_gatherable: Some("Boar".to_owned()),
@@ -658,6 +719,13 @@ mod tests {
         assert_eq!(boar.collider_radius_m(), Some(0.5));
         assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
         assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
+        let [staggered] = boar.named_bodies() else {
+            panic!("one named body");
+        };
+        assert_eq!(*staggered, staggered_body());
+        assert_eq!(staggered.radius_m(), 1.5);
+        assert_eq!(staggered.offset_m(), [0.0, -2.5]);
+        assert_eq!(staggered.half_line_m(), [0.0, 0.5]);
         assert_eq!(boar.repulsors(), [BOAR_REPULSOR]);
         assert_eq!(BOAR_REPULSOR.middle_m(2.0), [0.0, 0.3, 1.0]);
         assert_eq!(BOAR_REPULSOR.radius_m(2.0), 1.3);
@@ -682,6 +750,7 @@ mod tests {
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
         assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
         assert_eq!(row.collider_half_line_m(), [0.0, 0.0], "nor a lying line");
+        assert_eq!(row.named_bodies(), [], "nor a named body");
         assert_eq!(row.repulsors(), [], "nor a repulsor");
     }
 
