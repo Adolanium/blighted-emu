@@ -3610,6 +3610,28 @@
               "proof": "tests"
             }
           ]
+        },
+        {
+          "name": "PvP reward track",
+          "proof": "code",
+          "checks": [
+            {
+              "check": "PvP experience counts: the server holds the points of the PvP rank, also past the full track, and the rank is saved and goes with a player to the next sim (tests written, not run yet).",
+              "proof": "code"
+            },
+            {
+              "check": "Each stage shows three rewards when its points are reached; one of a stage is taken for its azoth salt cost: items, coins, faction tokens, umbral shards, skins and emotes (tests written, not run yet).",
+              "proof": "code"
+            },
+            {
+              "check": "Rank up at the full track: one rank, the track starts again, and the salt and item of the new rank come, as retail paid them (tests written, not run yet).",
+              "proof": "code"
+            },
+            {
+              "check": "Open: which rewards the retail server held back from a draw is not known. A reward taken once and a reward type already taken stay out here; retail showed artifacts about half as often as the pool weights give.",
+              "proof": "none"
+            }
+          ]
         }
       ]
     },
@@ -7767,6 +7789,7 @@
     }
   ],
   "nextSteps": [
+    "**PvP reward track: live check.** Join a faction, earn PvP experience up to each stage, take one reward of each kind, rank up at the full track, then log out and in and go to another sim: the rank, the points and the drawn and taken rewards stay.",
     "**Play check of the mob fight fixes (2026-12-26, not played).** The content tables must be built again first.\n\n- Fight wolves, bison, an alligator and a dryad soldier: hits land when the swing touches you, no jump back, no slide in an idle pose, animals run away.\n- Walk behind a risen, a boar or a swamp fiend: it turns first, then it starts to walk, then it runs.\n- Use the Claw Shot in a group of mobs: only the one it hits is pulled. Use the mortar and the grenade: the blast hurts.\n- Use up the last potion of a quick slot: the slot is empty, and a new stack works.\n- Walk to a glyph chest: the lid is there and solid.",
     "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: press Q for the void blade, do light and heavy attacks, press Q again. The normal gauntlet attacks must come back at once. Do light chains with two other weapons too.\n- Solo dungeons: set `allowed = true` in `[solo_dungeons]`, start the servers and the game again. Go alone into one expedition, one raid and one season trial, and come out again. Then open a raid door, walk away without entering, and see that the raid of one ends.",
     "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
