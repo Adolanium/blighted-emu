@@ -22,13 +22,15 @@ use nw_messages::mount::MountClientMsg;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
     BundleMember, COOLDOWNS_COMPONENT, ClientControls, ClientInputMsg, ClientKey, EntitySlots,
-    FacetHeader, InputDevice, MOUNT_FACET, MemberState, ReplicatedList, SlotRead, SlotUpdate,
+    FacetHeader, InputDevice, InputRecord, MOUNT_FACET, MemberState, ReplicatedList, SlotRead,
+    SlotUpdate,
 };
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
 use nw_world::WorldFile;
 
 use super::gathering::tests::{place_nodes, request};
+use super::gear::ItemReason;
 use super::level_flow::AchievementRules;
 use super::members::own_state_counter;
 use super::progression::Masteries;
@@ -338,6 +340,11 @@ impl Drive {
     }
 
     fn send(&mut self, controls: ClientControls) {
+        self.send_with(controls, |_| {});
+    }
+
+    /// Sends a record of `controls` after `change` wrote its own in it.
+    fn send_with(&mut self, controls: ClientControls, change: impl FnOnce(&mut InputRecord)) {
         let mut record = camera_record(
             self.counter,
             self.at(),
@@ -353,6 +360,7 @@ impl Drive {
         let summoning = u64::from(mount.phase_word() == "summoning") << SUMMONING_FLAG_BIT;
         let riding = u64::from(mount.rides()) << RIDING_FLAG_BIT;
         record.bit_0 = Some(self.device.record_flags() | summoning | riding);
+        change(&mut record);
         self.before = controls;
         let layers = self.player().slayer.layers().to_vec();
         let input = ClientInputMsg {
@@ -1677,6 +1685,94 @@ fn each_action_of_a_player_shows_its_effect() {
     let ran_m = back.horizontal_distance(drive.at());
     assert_no_error(&drive.errors);
     assert!(ran_m > RAN_M, "ran {ran_m} m from the respawn point");
+}
+
+/// The autorun (retail `brim_runtoggle_spam`): one record presses its key, the records after it hold
+/// the forward navigation input alone. It runs as far as the forward key does, and stops with it.
+#[test]
+fn the_autorun_runs_like_the_forward_key() {
+    const RUN: usize = 200;
+    const SAME_M: f32 = 0.5;
+    const AUTORUN_KEY: (usize, u32) = (1, 24);
+    const FORWARD_NAV: (usize, u32) = (0, 14);
+    let weapon = installed().weapons[0].0.as_str();
+    let ran = |run: &dyn Fn(&mut Drive)| {
+        let mut drive = Drive::new(&[weapon], false);
+        drive.hold(&[], TAP);
+        drive.ends("log in");
+        let from = drive.at();
+        run(&mut drive);
+        let ran_m = from.horizontal_distance(drive.at());
+        let played = drive.ends("run");
+        assert!(
+            played.iter().any(|played| played.starts_with("Sprint")),
+            "{played:?}"
+        );
+        drive.hold(&[], REST);
+        let stopped = drive.at();
+        drive.hold(&[], REST);
+        assert_eq!(stopped, drive.at(), "it stands");
+        assert_no_error(&drive.errors);
+        ran_m
+    };
+    let press = |drive: &mut Drive, (value, bit): (usize, u32)| {
+        let controls = ClientControls::new(drive.device);
+        drive.send_with(controls, |record| record.slots.values[value] |= 1 << bit);
+    };
+    let by_key_m = ran(&|drive| {
+        drive.hold(&[], 1);
+        drive.hold(&[ClientKey::Forward], RUN);
+    });
+    let by_autorun_m = ran(&|drive| {
+        press(drive, AUTORUN_KEY);
+        for _ in 0..RUN {
+            press(drive, FORWARD_NAV);
+        }
+    });
+    assert!(
+        (by_key_m - by_autorun_m).abs() < SAME_M,
+        "{by_key_m} m by the key, {by_autorun_m} m by the autorun"
+    );
+}
+
+/// Each boost item (the gemstone dusts and the oakflesh balms, use tag `Boost`) in a quick slot is
+/// used by its key: one less in the slot, and its effect is on the player.
+#[test]
+fn a_boost_item_in_a_quick_slot_is_used_by_its_key() {
+    const BOOSTS: [&str; 8] = [
+        "GemstoneDustT2",
+        "GemstoneDustT3",
+        "GemstoneDustT4",
+        "GemstoneDustT5",
+        "OakfleshBalmT2",
+        "OakfleshBalmT3",
+        "OakfleshBalmT4",
+        "OakfleshBalmT5",
+    ];
+    const HELD: u32 = 2;
+    let weapon = installed().weapons[0].0.as_str();
+    for boost in BOOSTS {
+        let mut drive = Drive::new(&[weapon], false);
+        let item = installed().content.kits.item(boost).expect("boost");
+        let gear = drive.player_mut().into_inner().gear.as_mut().expect("gear");
+        gear.renew(item, (HELD, slot::QUICK_SLOT_1), 0, ItemReason::GmGive);
+        drive.hold(&[], TAP);
+        drive.tap(ClientKey::QuickSlot1, REST);
+        let played = drive.ends("use");
+        assert_no_error(&drive.errors);
+        let gear = drive.player().gear.as_ref().expect("gear");
+        let left: u32 = gear
+            .carried()
+            .iter()
+            .filter(|stack| stack.item_id == boost)
+            .map(|stack| stack.quantity)
+            .sum();
+        assert_eq!(left, HELD - 1, "{boost}: {played:?}");
+        assert!(
+            drive.player().status_effects.holds(lowercase_crc32(boost)),
+            "{boost}: its effect"
+        );
+    }
 }
 
 /// A tap and a hold of the attack key hurt the mob in reach, with each weapon, and the hold more
