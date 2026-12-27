@@ -1733,6 +1733,11 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
     }
 }
 
+/// The category that the placed floors have as their filter: pavilion bases, wall platforms and
+/// rock slabs. Retail players stood on them at 120 places where the level had no floor of theirs
+/// and at 0 places on the floor more than 1 m lower (2026-12-26).
+const FLOOR_CATEGORY: &str = "Terrain";
+
 /// The collision filters of [`COLLISION_FILTERS_ENTRY`]. Per filter it holds its name, its
 /// description, its base filters, the categories it is in and the categories it collides with
 /// (`EditableCollisionFilter`, the client's class table).
@@ -1805,7 +1810,8 @@ impl CollisionFilters {
 
     /// The filters that block the filter `mover` (`Player` or `AI`): a filter blocks it when the
     /// categories it is in meet the categories the mover collides with (`Structure` is in
-    /// `Static` by its base and `Player` collides with `Static` by its base `Character`).
+    /// `Static` by its base and `Player` collides with `Static` by its base `Character`). The
+    /// category [`FLOOR_CATEGORY`] is a filter of its own here too ([`Self::categories`]).
     ///
     /// # Errors
     ///
@@ -1818,6 +1824,7 @@ impl CollisionFilters {
         Ok(self
             .filters
             .keys()
+            .chain(self.categories.get(FLOOR_CATEGORY))
             .filter(|name| !self.categories(name).is_disjoint(&collides))
             .cloned()
             .collect())
@@ -5476,7 +5483,21 @@ mod tests {
         let blocking = filters.blocking("Player").expect("a player filter");
         let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["Static", "Structure"]);
+        assert_eq!(names, ["Static", "Structure", "Terrain"]);
+    }
+
+    #[test]
+    fn a_floor_with_a_category_as_its_filter_blocks_who_collides_with_it() {
+        let filters = CollisionFilters::of(&filter_file(
+            &["Player", "Projectile", "Static", "Terrain"],
+            &[
+                ("Player", &[], &["Player"], &["Terrain"]),
+                ("Projectile", &[], &["Projectile"], &["Static"]),
+            ],
+        ));
+        let blocking = |mover| filters.blocking(mover).expect("a filter");
+        assert_eq!(blocking("Player"), HashSet::from(["Terrain".to_owned()]));
+        assert!(blocking("Projectile").is_empty());
     }
 
     #[test]

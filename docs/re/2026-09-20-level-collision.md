@@ -74,6 +74,11 @@ base `Static`; `Empty` is "Filter to use when disabling collision"). A body bloc
 when the categories of its filter (with its bases) meet the categories the player collides with.
 A pair test in both directions would make `Structure` (empty collides-with list) solid for no
 one, yet the player stands on the `Structure` deck. (Observed)
+The client makes a filter of each category's name too (`FUN_140ce31f0`) and finds it by name
+(`FUN_140c98530`). 332 placed bodies have the category `Terrain` as their filter: floors (pavilion
+bases, wall platforms, rock slabs). They hold the player and the mobs: where such a top lay more
+than 1 m over the floor of our file, retail players stood on the top at 120 places on 19 bodies
+and on our floor at none (2026-12-26). (Observed)
 
 The player (`slices/player.dynamicslice`): capsule shape component with filter `Player`,
 `m_radius` 0.41, `m_maxSlope` 70; character controller `m_enableStepUp` true,
