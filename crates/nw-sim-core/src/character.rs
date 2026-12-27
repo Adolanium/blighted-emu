@@ -25,7 +25,7 @@ use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds, TurnRates};
 
 use crate::equip_load::EquipLoad;
-use crate::footing::WaterDepth;
+use crate::footing::{SHALLOW_DEPTH_M, WaterDepth};
 use crate::mount_ride::{climbed_height, rides_over};
 use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
 use crate::round_bottom::RoundBottom;
@@ -118,12 +118,6 @@ pub const SWIM_DEPTH_M: f32 = 1.41;
 /// ([`Character::set_script_swims`]).
 const SWIM_ENTRY_DEPTH_M: f32 = 1.40;
 
-/// The feet of a body on a floor at least this deep under the water's surface wade, m
-/// (Observed: the own state's water depth went from very shallow to shallow at feet depths of
-/// 0.894 to 0.945 m and back at 0.835 to 0.897 m in about 50 changes in six lakes of an
-/// open-world capture, two of them both at 0.897 m; in the newchar swim to shore it went to very
-/// shallow between 0.874 and 0.842 m, and the sprint started there. No hysteresis).
-pub const WADE_DEPTH_M: f32 = 0.895;
 /// The share of road under the body from which it is on a road (`playeractions_global.actionlist`
 /// `Traversal_Road_Sprint_Speed_Boost`: `IfOnRoad` `GreaterThanOrEqual` 0.1). `IfOnRoad` reads
 /// the share at the place as it is (`FUN_142c41000`), not the `RoadStateComponent`'s state with
@@ -2145,12 +2139,12 @@ impl Character {
         [next.x - start.x, next.y - start.y]
     }
 
-    /// Whether it wades: on a floor out of the swim, its feet at least [`WADE_DEPTH_M`] under
+    /// Whether it wades: on a floor out of the swim, its feet in shallow water or deeper under
     /// the water `surface` there.
     fn is_wading(&self, surface: Option<f32>) -> bool {
         !self.swimming
             && self.is_grounded()
-            && surface.is_some_and(|surface| surface - self.position.z >= WADE_DEPTH_M)
+            && surface.is_some_and(|surface| surface - self.position.z >= SHALLOW_DEPTH_M)
     }
 
     /// The posture after the record's toggles (`ToggleCrouch`, `ToggleProne`: no change while
@@ -5445,7 +5439,7 @@ mod tests {
 
     #[test]
     fn a_rider_in_water_takes_the_water_s_speeds() {
-        // The water 0.5 m over the feet is very shallow, 1 m shallow (the wade depth 0.895 m).
+        // The water 0.5 m over the feet is very shallow, 1 m shallow.
         const VERY_SHALLOW_SEA_M: f32 = 0.5;
         const SHALLOW_SEA_M: f32 = 1.0;
         let paces = riding_paces();
