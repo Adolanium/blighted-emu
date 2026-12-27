@@ -12688,13 +12688,11 @@ pub(crate) mod tests {
                 .combat
                 .hit(NOW + 1, false);
         }
-        // The own player's later places are offsets: only the others carry a pos10 now.
         let fight = tick(&mut world, NOW + 33);
-        assert_eq!(
-            seen_by(&world, &fight.messages, &connection(1)),
-            [3],
-            "the one it fights"
-        );
+        // `join` spawns the own player before its card, so its half range and pos10 go again
+        let mut others = seen_by(&world, &fight.messages, &connection(1));
+        others.retain(|number| *number != 1);
+        assert_eq!(others, [3], "the one it fights");
     }
 
     /// Runs `records` of player 1's pad with its left stick at `stick` and its camera at `view`,

@@ -900,6 +900,7 @@ mod local_data_tests {
         /// The bed is out of the ledge band.
         const DEEP_M: f32 = 6.0;
         const FALL_MPS: f32 = 4.0;
+        const FRAME_US: u64 = 33_333;
         /// The records at each depth: more than a start of a state takes.
         const HELD: u16 = 20;
         // whether each record at each depth of `depths` swims, all in one play. a bed at
@@ -923,6 +924,8 @@ mod local_data_tests {
                             control: CONTROL_FREE,
                             body: PlayerBody {
                                 state_number: counter,
+                                // the swim ends only after a while
+                                time_anchor_us: BODY.time_anchor_us + u64::from(counter) * FRAME_US,
                                 place: [0.0, 0.0, SURFACE_M - depth],
                                 data_bits: with_floor_bit(DATA_BITS_ACTIVE, bed_depth.is_none()),
                                 water_depth: WaterDepth::of(*depth).wire(),
