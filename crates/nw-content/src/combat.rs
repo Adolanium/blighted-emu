@@ -226,6 +226,8 @@ impl CardVitals {
 
 /// ms in a second of a `DeathsDoorTime`.
 const DOOR_MS_PER_S: f64 = 1_000.0;
+/// the longest death's door that a mob goes to, s. the longest that ends by its time is 30
+const LONGEST_DOOR_S: f64 = 60.0;
 
 /// A mob type.
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +262,17 @@ pub struct MobType {
     pub taken_by_type: Vec<(u8, f64)>,
     /// Its `DeathsDoorTime`: the longest it stays at death's door; 0 without one.
     pub door_ms: u64,
+}
+
+/// a `DeathsDoorTime` of `seconds` in ms.
+///
+/// the doors of hours are those of the two tigers of Ebonscale, the arms of a leviathan, Isabella and
+/// Yonas (9,999 and 99,999 s): only a signal of their fight ends one, and the sim does not send all of
+/// them. these die at health 0, or nobody could end the fight
+fn door_ms_of(seconds: Option<f64>) -> u64 {
+    let seconds = seconds.filter(|seconds| *seconds <= LONGEST_DOOR_S);
+    // whole seconds or parts of one: a u64 holds it
+    seconds.map_or(0, |seconds| (seconds * DOOR_MS_PER_S) as u64)
 }
 
 impl MobType {
@@ -1535,10 +1548,7 @@ impl CombatSource {
                                 .difficulty_tier_override
                                 .and_then(|tier| u32::try_from(tier).ok()),
                             taken_by_type: taken_by_type(row, &damage_types),
-                            // Whole seconds or parts of one: a u64 holds it.
-                            door_ms: row
-                                .deaths_door_time
-                                .map_or(0, |seconds| (seconds * DOOR_MS_PER_S) as u64),
+                            door_ms: door_ms_of(row.deaths_door_time),
                         },
                     )
                 })
@@ -2928,6 +2938,13 @@ mod tests {
             taken_by_type: Vec::new(),
             door_ms: 0,
         }
+    }
+
+    /// game data: 6 s of a skeleton, 9.2 s of Imhotep, 9,999 s of a tiger of Ebonscale
+    #[test]
+    fn a_door_of_hours_is_none() {
+        let doors = [None, Some(6.0), Some(9.2), Some(9_999.0)];
+        assert_eq!(doors.map(door_ms_of), [0, 6_000, 9_200, 0]);
     }
 
     #[test]
