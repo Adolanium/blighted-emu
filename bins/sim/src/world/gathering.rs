@@ -127,6 +127,9 @@ pub(super) const GATHERABLE_ENTITY_BASE: u64 = 1 << 39;
 const CARD_COMPONENT: u64 = 0;
 const CONTROLLER_COMPONENT: u64 = 3;
 const INTERACT_COMPONENT: u64 = 4;
+/// the slots of a beast glyph lock ([`Gatherable::glyph_lock`])
+const GLYPH_LOCK_CONTROLLER_COMPONENT: u64 = 2;
+const GLYPH_LOCK_INTERACT_COMPONENT: u64 = 3;
 /// `gatherableState` values (client enum): Healthy 4, Depleted 8.
 const HEALTHY: u8 = 4;
 const DEPLETED: u8 = 8;
@@ -140,6 +143,8 @@ pub(super) enum NodeLayout {
     Plant,
     /// The Fire Cannon of a breaking walls vignette ([`Gatherable::breaking_walls_cannon`]).
     BreakingWallsCannon,
+    /// the lock of a beast glyph page ([`Gatherable::glyph_lock`])
+    GlyphLock,
 }
 
 impl NodeLayout {
@@ -149,6 +154,8 @@ impl NodeLayout {
             Some(Self::Plant)
         } else if gatherable.breaking_walls_cannon() {
             Some(Self::BreakingWallsCannon)
+        } else if gatherable.glyph_lock() {
+            Some(Self::GlyphLock)
         } else {
             None
         }
@@ -713,8 +720,10 @@ impl SimWorld {
         for node in shared {
             let left_ms = node.respawn_at_unix_ms.saturating_sub(now_unix_ms);
             let layout = self.node_layout(node.point);
-            self.nodes
-                .restore(node, now_ms.saturating_add(left_ms), layout);
+            let respawn_at_ms = now_ms.saturating_add(left_ms);
+            self.nodes.restore(node, respawn_at_ms, layout);
+            self.encounter_objects
+                .bring_gathered(&node.gde_ref, respawn_at_ms);
         }
     }
 
@@ -1789,6 +1798,8 @@ impl SimWorld {
                 };
                 self.nodes
                     .deplete(&gather.request.target, harvest, respawn_at_ms);
+                self.encounter_objects
+                    .bring_gathered(&gather.request.target, respawn_at_ms);
                 if gather.gatherable.tradeskill.is_some() {
                     self.expedition_node_gathered();
                 }
@@ -2524,6 +2535,7 @@ const fn interact_component(layout: NodeLayout) -> u64 {
     match layout {
         NodeLayout::Plant => INTERACT_COMPONENT,
         NodeLayout::BreakingWallsCannon => CANNON_INTERACT_COMPONENT,
+        NodeLayout::GlyphLock => GLYPH_LOCK_INTERACT_COMPONENT,
     }
 }
 
@@ -2718,6 +2730,7 @@ impl Node {
             NodeLayout::BreakingWallsCannon => {
                 (CANNON_CONTROLLER_COMPONENT, interact_component(layout))
             }
+            NodeLayout::GlyphLock => (GLYPH_LOCK_CONTROLLER_COMPONENT, interact_component(layout)),
         };
         let card = with_card.then_some(BundleMember {
             component: CARD_COMPONENT,
@@ -2742,7 +2755,7 @@ impl Node {
             },
         ];
         let cannon = match layout {
-            NodeLayout::Plant => Vec::new(),
+            NodeLayout::Plant | NodeLayout::GlyphLock => Vec::new(),
             NodeLayout::BreakingWallsCannon => self.cannon_members(with_card),
         };
         card.into_iter().chain(states).chain(cannon).collect()
@@ -3394,6 +3407,24 @@ pub(crate) mod tests {
             MemberState::GatherableController(state) => state.gatherable_state,
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_harvested_glyph_lock_is_off_in_slots_2_and_3() {
+        let mut nodes = Nodes::default();
+        let saved = DepletedNode {
+            gde_ref: [3; RAW_ID_LEN],
+            point: FLINT_POINT,
+            position: AT,
+            respawn_at_unix_ms: 0,
+        };
+        nodes.restore(&saved, 1, Some(NodeLayout::GlyphLock));
+        let slots: Vec<u64> = nodes.nodes[0]
+            .members(NodeLayout::GlyphLock, true)
+            .iter()
+            .map(|member| member.component)
+            .collect();
+        assert_eq!(slots, [0, 2, 3]);
     }
 
     #[test]

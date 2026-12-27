@@ -41,7 +41,7 @@ use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
 use nw_content::slice_signals::{SliceSignals, StageSignals};
 use nw_content::spell_slices::SliceMark;
-use nw_content::town_props::{TownProp, TownProps};
+use nw_content::town_props::{GatheredSpawn, TownProp, TownProps};
 use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
 use nw_messages::encounter_state::{
     History, MANAGER_CLASS, SPAWN_TAG_CLASS, STAGE_CLASS, STATUS_NOT_STARTED, manager_body,
@@ -59,6 +59,7 @@ use nw_messages::{
     Writer,
 };
 use nw_sim_core::Position;
+use nw_world::capitals::capital_of_facet;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
@@ -1938,6 +1939,8 @@ pub(super) struct EncounterObjects {
     kinds: HashMap<String, ObjectKind>,
     /// what the own triggers of the creatures do in their slices, by asset
     creatures: HashMap<[u8; 16], Arc<SliceSignals>>,
+    /// what gathering a level object brings out, by its capital
+    gathered: HashMap<u64, Vec<GatheredSpawn>>,
     /// The objects standing, by entity number.
     objects: HashMap<u64, StartObject>,
     /// The solids of those that stand ([`object_solids`]).
@@ -2001,9 +2004,17 @@ impl EncounterObjects {
             .iter()
             .map(|creature| (creature.asset, Arc::new(creature.signals.clone())))
             .collect();
+        let mut gathered: HashMap<u64, Vec<GatheredSpawn>> = HashMap::new();
+        for spawn in table.gathered() {
+            gathered
+                .entry(spawn.capital)
+                .or_default()
+                .push(spawn.clone());
+        }
         Self {
             kinds,
             creatures,
+            gathered,
             ..Self::default()
         }
     }
@@ -2118,6 +2129,24 @@ impl EncounterObjects {
     /// entity number, or `None` for a slice that is no start object of the table.
     pub(super) fn spawn(&mut self, slice: &str, at: [f32; 3], yaw_deg: f32) -> Option<u64> {
         self.spawn_turned(slice, at, yaw_turn(yaw_deg.to_radians() / 2.0))
+    }
+
+    /// the level object `gde_ref` was harvested: what that brings out stands until `until_ms`,
+    /// when the object grows back
+    pub(super) fn bring_gathered(
+        &mut self,
+        gde_ref: &[u8; nw_messages::RAW_ID_LEN],
+        until_ms: u64,
+    ) {
+        let capital = capital_of_facet(nw_messages::facet_of_raw_id(gde_ref));
+        for brought in self.gathered.get(&capital).cloned().unwrap_or_default() {
+            if let Some(object) = self
+                .spawn_turned(&brought.slice, brought.at, brought.turn)
+                .and_then(|number| self.objects.get_mut(&number))
+            {
+                object.vanish_at_ms = Some(until_ms);
+            }
+        }
     }
 
     /// [`Self::spawn`] with the quaternion `turn` (x, y, z, w).
@@ -3268,6 +3297,37 @@ pub(in crate::world) mod tests {
         assert!(!objects.stands(number));
         assert_eq!(objects.slice_of(number), None);
         assert_eq!(objects.numbers_near(near, 10.0).count(), 0);
+    }
+
+    #[test]
+    fn a_gathered_object_brings_its_page_until_it_grows_back() {
+        const SLICE: &str = "slices/pois/lore/lore_tales_of_elysian_wilds_01_01_alt.dynamicslice";
+        const TITLE: &str = "@ElysianWilds_Title_01_01";
+        /// the lock of `Mount-quest`: its entity id and its capital
+        const LOCK: [u8; nw_messages::RAW_ID_LEN] =
+            [211, 107, 5, 7, 145, 76, 123, 196, 0, 0, 0, 0, 0, 0, 0, 0];
+        const GROWS_BACK_MS: u64 = 360_000;
+        let capital = capital_of_facet(nw_messages::facet_of_raw_id(&LOCK));
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "d7839ad129215ac49df622d7e70a3d39", "slice": "{SLICE}",
+            "members": ["010d010300000000000000000c3107", "02b22d010200000000"],
+            "lore_title": "{TITLE}"}}],
+            "gathered": [{{"capital": {capital}, "slice": "{SLICE}",
+            "at": [{}, {}, {}], "turn": [0.0, 0.0, 0.0, 1.0]}}]}}"#,
+            AT[0], AT[1], AT[2]
+        ))
+        .expect("table");
+        let at = Position {
+            x: AT[0],
+            y: AT[1],
+            z: AT[2],
+        };
+        let mut objects = EncounterObjects::build(&table);
+        objects.bring_gathered(&LOCK, GROWS_BACK_MS);
+        objects.tick(GROWS_BACK_MS - 1, 0);
+        assert!(objects.has_lore(TITLE, at, 3.0));
+        objects.tick(GROWS_BACK_MS, 0);
+        assert!(!objects.has_lore(TITLE, at, 3.0), "the lock grew back");
     }
 
     /// Card 10 of the tarot pages lies on no level: an encounter leaves its note

@@ -51,6 +51,9 @@ const PLANT_LAYOUT_OTHERS: [&str; 11] = [
 /// and `99d_msq_04_destroymines` among them) had the same slots. Its other gatherable,
 /// `Gimmick_BreakingWallsCannon`, has no retail gather, so its slots are Unknown.
 const BREAKING_WALLS_CANNONS: [&str; 1] = ["Gimmick_BreakingWallsCannon_Vignette"];
+/// the lock of a beast glyph page: the retail card of its harvest had the gatherable controller
+/// in slot 2 and the interact in slot 3 (`Mount-quest`, 130.9 s)
+const GLYPH_LOCKS: [&str; 1] = ["09FL_BeastGlyphLock"];
 
 /// One gatherable of `javelindata_gatherables`.
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +229,13 @@ impl Gatherable {
             || PLANT_LAYOUT_OTHERS
                 .iter()
                 .any(|id| id.eq_ignore_ascii_case(&self.id))
+    }
+
+    /// its node entity is a beast glyph lock ([`GLYPH_LOCKS`])
+    pub fn glyph_lock(&self) -> bool {
+        GLYPH_LOCKS
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&self.id))
     }
 
     /// Its node entity is the Fire Cannon of a breaking walls vignette

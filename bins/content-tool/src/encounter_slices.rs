@@ -15,7 +15,8 @@
 //!   only spawns a mob is no object; one that runs an encounter of its own is (Observed:
 //!   `dg_enc_restlessshores_01_corruptedpriest_monolith`, whose root holds the manager, the place
 //!   and the client's beam). An object that is itself an encounter which activates at once runs its
-//!   first stage (Observed: the four `enc_worldevent_brazier_off_to_on` slices).
+//!   first stage (Observed: the four `enc_worldevent_brazier_off_to_on` slices). So is the lore
+//!   page that gathering a level object brings out ([`GatheredSpawn`]), with its place.
 //! - **Creatures.** in the object file: what the own triggers of the creatures of `mob-prefabs` do
 //!   on the server ([`nw_content::town_props::CreatureSignals`]).
 //!
@@ -30,14 +31,16 @@ use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::combat::{CombatData, CombatRows};
-use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
+use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, OPEN_WORLD_LEVEL};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;
 use nw_content::slice_signals::StageSignals;
-use nw_content::town_props::{CreatureSignals, TownPropRow, TownPropsFile};
+use nw_content::town_props::{CreatureSignals, GatheredSpawn, TownPropRow, TownPropsFile};
 use nw_content::tree_things::{BROUGHT_THINGS, is_brought_thing};
 use nw_content::variation_rows::VariationRows;
-use nw_formats::asset_catalog::SLICES_FOLDER;
+use nw_formats::asset_catalog::{
+    ASSET_CATALOG_ENTRY, DYNAMIC_SLICE_EXTENSION, SLICES_FOLDER, paths_of,
+};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::encounter_state::{
     History, MANAGER_CLASS, NO_SPAWN_TAG, SPAWN_TAG_CLASS, STAGE_CLASS, STATUS_IN_PROGRESS,
@@ -47,11 +50,13 @@ use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPo
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_messages::{BundleMember, MemberState, VitalsData, VitalsState};
 use nw_sim_core::combat::{first_vitals, mob_max_health};
+use nw_world::WorldFile;
 use nw_world::camps::{POSITION, VITALS};
+use nw_world::capitals::{capital_asset, capital_id};
 use nw_world::catacomb_tiles::CatacombTiles;
 use nw_world::cocoons::container_of;
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
-use nw_world::level_script::{SPAWNER_SETTINGS_TYPE, VARIATION_DATA_TYPE};
+use nw_world::level_script::{SPAWNER_SETTINGS_TYPE, Transform, VARIATION_DATA_TYPE};
 use nw_world::prefab_slices::ALC;
 use nw_world::random_encounters::RandomEncounters;
 use nw_world::seasonal_spawns::{ROW_LEVEL, SeasonalSpawns};
@@ -60,10 +65,13 @@ use nw_world::stations::INTERACT_NAME;
 
 use crate::ai_data::launchers::metres;
 use crate::ai_data::nw_tags;
-use crate::collision::{AssetKey, PakIndex};
+use crate::collision::{AssetKey, CollisionError, PakIndex};
 use crate::creature_animations::{AssetId, CreatureAnimationsError};
-use crate::dungeon_scripts::vitals_levels;
+use crate::dungeon_scripts::{DungeonScriptsBuildError, PakSlices, vitals_levels};
 use crate::error::ToolError;
+use crate::loot_locks::brought_when_depleted;
+use crate::roads::without_azcs;
+use crate::slice_events::SliceTimelines;
 use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
@@ -78,6 +86,10 @@ use crate::war_forts::Slice;
 
 /// a tag this near to the middle of its slice is at the middle
 const AT_MIDDLE_M: f32 = 0.001;
+/// the field of a gatherable component: a slice without it is not gathered
+const GATHERABLE_FIELD: &str = "m_gatherableEntryId";
+/// the scale of a capital that names none
+const UNSCALED: f32 = 1.0;
 /// A quaternion that turns nothing.
 const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -205,6 +217,10 @@ pub fn build_encounter_slices(
     layout: &ContentLayout,
 ) -> Result<EncounterSlicesReport, ToolError> {
     let mut named = Named::of(layout)?;
+    let gathered = gathered_pages(index, &WorldFile::load(layout, OPEN_WORLD_LEVEL)?)?;
+    named
+        .objects
+        .extend(gathered.iter().map(|page| page.slice.clone()));
     let roots: Vec<String> = named.encounters.keys().cloned().collect();
     let of_roots = SliceSpawns::of_starts(index, roots.iter().cloned())?;
     let root_signals = tagged_signals(index, &of_roots, &roots)?;
@@ -308,13 +324,14 @@ pub fn build_encounter_slices(
         })
         .collect();
     report.creatures = creatures.len();
-    let files: [(_, _, SliceMembers, _, _, _); 2] = [
+    let files: [(_, _, SliceMembers, _, _, _, _); 2] = [
         (
             ENCOUNTER_ROOTS,
             roots,
             root_members,
             root_signals,
             stages,
+            Vec::new(),
             Vec::new(),
         ),
         (
@@ -324,11 +341,15 @@ pub fn build_encounter_slices(
             object_signals,
             StagesBySlice::new(),
             creatures,
+            gathered,
         ),
     ];
-    for (place, (file, paths, of, signals, stages, creatures)) in files.into_iter().enumerate() {
+    for (place, (file, paths, of, signals, stages, creatures, gathered)) in
+        files.into_iter().enumerate()
+    {
         let table = TownPropsFile {
             creatures,
+            gathered,
             ..table(paths, of, signals, stages)?
         };
         report.paths[place] = layout.file(file);
@@ -336,6 +357,80 @@ pub fn build_encounter_slices(
         service_table::write(&table, &report.paths[place])?;
     }
     Ok(report)
+}
+
+/// the lore pages that gathering a level object of `world` brings out, with their places
+///
+/// Observed (build 25810808, `Mount-quest` 130.9 s): the harvest of the beast glyph lock of
+/// `lore_tales_of_elysian_wilds_01_01` brought the page `..._01_01_alt` to the lock's place
+fn gathered_pages(index: &PakIndex, world: &WorldFile) -> Result<Vec<GatheredSpawn>, ToolError> {
+    let assets = world
+        .capitals
+        .iter()
+        .filter_map(|capital| capital_asset(&capital.slice_asset_id))
+        .collect();
+    let catalog = index.read(ASSET_CATALOG_ENTRY)?;
+    let paths = paths_of(&catalog, &assets).map_err(CollisionError::from)?;
+    let wanted: Vec<String> = paths
+        .values()
+        .filter(|path| path.ends_with(DYNAMIC_SLICE_EXTENSION))
+        .cloned()
+        .collect();
+    let field = lowercase_crc32(GATHERABLE_FIELD).to_be_bytes();
+    let gatherables = index.read_each(&wanted, |path, bytes| {
+        let bytes = without_azcs(bytes).map_err(|source| DungeonScriptsBuildError::Azcs {
+            path: path.to_owned(),
+            source,
+        })?;
+        bytes
+            .windows(field.len())
+            .any(|window| window == field)
+            .then(|| Slice::read(path, bytes))
+            .transpose()
+    });
+    let mut timelines = SliceTimelines::new(PakSlices::new(index));
+    let mut slices = PakSlices::new(index);
+    // the pages of each gathered slice, with their places in it
+    let mut pages: HashMap<String, Vec<(String, Transform)>> = HashMap::new();
+    for (path, read) in gatherables {
+        let Some(slice) = read?? else {
+            continue;
+        };
+        timelines.read(&slice.script)?;
+        for (page, _, place) in brought_when_depleted(&slice, &timelines, &mut slices)? {
+            if index.has(&page) && lore_title(&Slice::entry(index, &page)?).is_some() {
+                pages.entry(path.clone()).or_default().push((page, place));
+            }
+        }
+    }
+    let mut gathered = Vec::new();
+    for capital in &world.capitals {
+        let own = capital_asset(&capital.slice_asset_id)
+            .and_then(|key| pages.get(paths.get(&key)?.as_str()));
+        let (Some(own), Some(id)) = (own, capital_id(&capital.id)) else {
+            continue;
+        };
+        let stands = Transform::placed(
+            capital.position,
+            capital.rotation,
+            capital.scale.unwrap_or(UNSCALED),
+        );
+        for (page, place) in own {
+            let at = stands.then(place);
+            let Some(turn) = at.quaternion() else {
+                continue;
+            };
+            #[allow(clippy::cast_possible_truncation, reason = "a place and a turn")]
+            gathered.push(GatheredSpawn {
+                capital: id,
+                slice: page.clone(),
+                at: at.translation.map(|value| value as f32),
+                turn: turn.map(|value| value as f32),
+            });
+        }
+    }
+    gathered.sort_by(|a, b| (a.capital, &a.slice).cmp(&(b.capital, &b.slice)));
+    Ok(gathered)
 }
 
 /// the pak paths of the creatures of `layout`, whose assets `assets` names, in order
