@@ -1474,7 +1474,9 @@ fn scale_of(row: &AbilityData) -> Scale {
 /// `Ability_Blunderbuss_AzothShrapnelBlast` lose their `BaseDamage` once more for each stack.
 /// Inferred, from the game's text ("for each stack"), with no retail hit counted:
 /// `Upgrade_Firestaff_PillarofFire_Dmg`, `GlobalPerk_Ability_Flail_Burst` and
-/// `MasteryPerk_Ability_Flail_Eruption`.
+/// `MasteryPerk_Ability_Flail_Eruption`. The flail's two texts:
+/// `PerkID_Ability_Flail_Burst_Description` (2 %) and
+/// `PerkID_WeaponMastery_Flail_Burst_Description` (8 %).
 fn stacked_target_effect(row: &AbilityData) -> Option<Scale> {
     let ids = list_of(row.target_status_effect.as_deref());
     let at_least = row
