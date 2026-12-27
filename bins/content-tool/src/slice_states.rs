@@ -22,6 +22,7 @@
 //!   on each side, active when it is at one of the grid's heights;
 //! - a projectile spawner has its `m_curAmmo` when it has `m_usesAmmo`, else none;
 //! - a slayer script names none of its spawned entities yet;
+//! - a transform link has an empty entry per joint: the ids of what hangs there come later;
 //! - an ownership names no owner and the rule `m_initialPermissionRule`, or the first that its
 //!   `m_canBe...` fields allow.
 
@@ -31,6 +32,7 @@ use nw_messages::keyed_list::KeyedList;
 use nw_messages::player_components::ALIGN_TO_TERRAIN_TYPE_INDEX;
 use nw_messages::temporary_affiliation::{Affiliation, TemporaryAffiliationState};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
+use nw_messages::transform_links::{TRANSFORM_LINK_TYPE_INDEX, transform_links};
 use nw_messages::turrets::{PROJECTILE_SPAWNER_TYPE_INDEX, ProjectileSpawnerState};
 use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
 use nw_messages::{
@@ -88,6 +90,10 @@ pub const BOSS_PHASE: ComponentClass = uuid(0x735b_7bc7_87c7_4fed_ae64_eb03_a080
 pub const MARKER: ComponentClass = uuid(0x9802_1a39_d35a_423d_bdcd_86aa_c61c_6207);
 /// The temporary affiliation component (member class 3563).
 pub const TEMPORARY_AFFILIATION: ComponentClass = uuid(0x171f_a882_c8af_41df_bd19_09cb_bfeb_1c1c);
+/// The transform link component: the slices that hang on joints of the creature (member class 5980).
+pub const TRANSFORM_LINK: ComponentClass = uuid(0x7f24_ebe2_1729_4d59_9ef1_937d_d5bf_7654);
+/// The joints of a transform link, and the attachment and the slice of each.
+pub(crate) const LINKED: &str = "m_attachmentDatas";
 
 /// `MB::MarkerComponentReplicatedState`.
 pub const MARKER_TYPE_INDEX: u64 = 5399;
@@ -198,6 +204,11 @@ pub fn rest_state(component: &ReplicatedComponent) -> Option<MemberState> {
             refs_set: Some(true),
             ..TerritoryInterfaceState::default()
         })),
+        TRANSFORM_LINK => {
+            let joints = component.field(LINKED)?.children.len();
+            let body = transform_links(FIRST_LIST_VERSION, vec![None; joints]).ok()?;
+            Some(recorded(TRANSFORM_LINK_TYPE_INDEX, body))
+        }
         DOOR => Some(MemberState::Door(DoorComponentState::of(DoorState::Closed))),
         CONTAINER => Some(MemberState::Container(ContainerState {
             bonus_max_encumbrance: Some(0),
@@ -526,6 +537,24 @@ pub(crate) mod tests {
             Some(PRIVATE_RULE)
         );
         assert_eq!(rule(Vec::new()), Some(PUBLIC_RULE));
+    }
+
+    /// the card of an arm of the leviathan (404): component 22, three joints
+    #[test]
+    fn a_transform_link_has_an_empty_entry_per_joint() {
+        const EMPTY: &str = "0000000000000000000000000000000000000000ffffffff";
+        let joints = (0..3).map(|_| element("element", &[], Vec::new()));
+        let joints = element(LINKED, &[], joints.collect());
+        let states = states(&slice(
+            true,
+            vec![component(TRANSFORM_LINK, 22, vec![joints])],
+        ));
+        let [state] = states.as_slice() else {
+            panic!("one state: {states:?}");
+        };
+        assert!(state.starts_with("16"), "{state}");
+        let body = format!("010100010203{}", EMPTY.repeat(3));
+        assert!(state.ends_with(&body), "{state}");
     }
 
     #[test]
