@@ -83,11 +83,17 @@ fn ms_of(seconds: f64) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
 /// How long after the end of a played move the tree makes a new plan, ms: a server tick. The next
-/// step of a sequence does not wait. Observed (retail, the time between the starts of two
-/// attacks): 142 pairs of one sequence come 11 ms after ours in the middle, 170 pairs over a new
-/// plan 53 ms (ours with no wait at all). Without our game: 35 of 37 first attacks are followed
-/// later by a new idle, turn or strafe than by the next step of their sequence, 63 ms in the
-/// middle.
+/// step of a sequence does not wait.
+///
+/// observed (retail, the start ticks of the moves of one mob, read by hand):
+/// - crawler, `Attack_Crawler_Slash_R`: `_Slash_L` of its sequence 31 ticks later (507 to 538,
+///   600 to 631), a new plan 32 (694 to 726, 866 to 898, 898 to 930)
+/// - acolyte, `Acolyte_Cast_One_Projectile`: the second one 34 ticks later (558 to 592, 690 to
+///   724), a new plan 35 (592 to 627, 110 to 145, 1331 to 1366)
+/// - naga minion, `Attack_Stretch_Swipe_L`: `_Swipe_R` 23 ticks later (436 to 459), an idle 24
+///   (368 to 392)
+///
+/// the recordings: `2026-12-26-mob-trees-against-the-client.md`, section 31
 const NEW_PLAN_MS: u64 = 33;
 /// How long a task the tree waits for plays when the length of its entry is Unknown, seconds.
 /// Design choice (no source has these lengths: build 25810808 leaves about 80 such tasks, for
