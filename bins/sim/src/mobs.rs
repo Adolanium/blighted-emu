@@ -1026,6 +1026,8 @@ pub struct Mobs {
     held: FxHashMap<u64, HeldEffects>,
     /// The players that are stealthed now ([`Mobs::set_stealthed`]).
     stealthed: Vec<u64>,
+    /// the players at death's door now ([`Mobs::set_downed`])
+    downed: Vec<u64>,
     /// The status effects the mobs' trees put on them (`true`) or took off since the last
     /// [`Mobs::take_status_changes`]: (mob, effect id, put on).
     status_changes: Vec<(u64, String, bool)>,
@@ -1269,6 +1271,8 @@ struct TickView<'a> {
     held: &'a FxHashMap<u64, HeldEffects>,
     /// The stealthed players.
     stealthed: &'a [u64],
+    /// the players at death's door
+    downed: &'a [u64],
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
 }
@@ -1352,12 +1356,14 @@ impl TickView<'_> {
             held: self.held.get(&mob_entity(index)),
             paths: self.paths,
         };
-        mind.set_stealthed(
+        let near_of = |players: &[u64]| {
             seen.iter()
                 .map(|player| player.entity)
-                .filter(|player| self.stealthed.contains(player))
-                .collect(),
-        );
+                .filter(|player| players.contains(player))
+                .collect()
+        };
+        mind.set_stealthed(near_of(self.stealthed));
+        mind.set_downed(near_of(self.downed));
         mind.count_minions(self.minions.get(&mob_entity(index)).copied().unwrap_or(0));
         let mut thought = mind.step(self.ai, &mut mob.position, &around);
         step.sleeps &= mind.target().is_none();
@@ -1440,6 +1446,7 @@ impl Mobs {
             triggers: Vec::new(),
             held: FxHashMap::default(),
             stealthed: Vec::new(),
+            downed: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
             self_hits: Vec::new(),
@@ -2861,6 +2868,7 @@ impl Mobs {
                 minions: &minions,
                 held: &self.held,
                 stealthed: &self.stealthed,
+                downed: &self.downed,
                 paths: self.paths.as_ref(),
             };
             let fighting = trees
@@ -2997,6 +3005,7 @@ impl Mobs {
         now_ms: u64,
     ) {
         mind.set_stealthed(self.stealthed.clone());
+        mind.set_downed(self.downed.clone());
         let around = Surroundings {
             now_ms,
             seen,
@@ -3014,6 +3023,12 @@ impl Mobs {
     /// ([`TreeMind::set_stealthed`]).
     pub fn set_stealthed(&mut self, players: Vec<u64>) {
         self.stealthed = players;
+    }
+
+    /// the players at death's door now: a boss whose foes are all down wins
+    /// ([`TreeMind::set_downed`])
+    pub fn set_downed(&mut self, players: Vec<u64>) {
+        self.downed = players;
     }
 
     /// The status effects the sim holds on each mob whose effects changed, for the mobs' next

@@ -200,6 +200,9 @@ const ROUTE_POINT_AT_SPAWN_M: f32 = 1.0;
 const LEASH_OPT_OUT_PARAM: &str = "Leash_Opt_Out";
 /// `Target_Vitals_State` and `Vitals_State` of a living entity (see the module notes).
 const ALIVE_VITALS_STATE: i64 = 4;
+/// `Target_Vitals_State` of a player at death's door (game data: `HasDownedTarget` of the leash
+/// wants it before the finisher).
+const DOWNED_VITALS_STATE: i64 = 1;
 /// The vitals state filter of an `EntityQueryCondition` that filters nothing (Inferred: "Check
 /// For Players" holds it in `MatchingVitalsState` and in `NotMatchingVitalsState` at once).
 const NO_VITALS_STATE_FILTER: i64 = 6;
@@ -2079,6 +2082,8 @@ struct MindState {
     stealth_senses: Option<StealthSenses>,
     /// The stealthed players near it ([`TreeMind::set_stealthed`]).
     stealthed: Vec<u64>,
+    /// the players near it at death's door ([`TreeMind::set_downed`])
+    downed: Vec<u64>,
     /// Its vitals row's difficulty tier ([`TreeMind::set_difficulty_tier`]).
     difficulty_tier: Option<u32>,
     /// The place it guards ([`SpawnAi::guard_objective`]).
@@ -4529,6 +4534,7 @@ impl TreeMind {
                 chase_fallback_m: None,
                 stealth_senses: None,
                 stealthed: Vec::new(),
+                downed: Vec::new(),
                 difficulty_tier: None,
                 guard_objective: spawn_ai
                     .and_then(|overrides| overrides.guard_objective)
@@ -5549,6 +5555,11 @@ impl TreeMind {
     /// The players near it that are stealthed now.
     pub fn set_stealthed(&mut self, players: Vec<u64>) {
         self.state.stealthed = players;
+    }
+
+    /// the players near it that are at death's door now
+    pub fn set_downed(&mut self, players: Vec<u64>) {
+        self.state.downed = players;
     }
 
     /// a look over the leg it walks
@@ -6998,16 +7009,20 @@ impl World for View<'_> {
         // operand is the placeholder text `Unused`) with their right operand. A state of 6
         // (past the last state: both fields of "Check For Players" hold it) is no filter, and a
         // radius of 0 is the node's limit of 200 m. The threat filter is 2 with an empty text
-        // in every node (Inferred: no filter). Only living entities are known here, so a query
-        // for another state than alive finds none (Unknown: the states of the dead).
+        // in every node (Inferred: no filter). No dead entity is known here (Unknown: the states
+        // of the dead).
+        // a player at death's door is not alive. Observed (`victorymark.py`): at 36 retail starts
+        // of a boss's `Victory` the player was down 30 times, dead 6 times and never alive
         let state = |param: &Param| match param.resolve(&board) {
             Some(Value::Int(state)) if state != NO_VITALS_STATE_FILTER => Some(state),
             _ => None,
         };
-        let wants_alive = state(&params.matching_vitals_state)
-            .is_none_or(|state| state == ALIVE_VITALS_STATE)
-            && state(&params.not_matching_vitals_state)
-                .is_none_or(|state| state != ALIVE_VITALS_STATE);
+        let matching = state(&params.matching_vitals_state);
+        let not_matching = state(&params.not_matching_vitals_state);
+        let wanted = |own: i64| {
+            matching.is_none_or(|state| state == own)
+                && not_matching.is_none_or(|state| state != own)
+        };
         let centre = match params.center.resolve(&board) {
             Some(Value::Vec3([x, y, z])) => Position { x, y, z },
             _ => self.at,
@@ -7024,13 +7039,19 @@ impl World for View<'_> {
             });
         let within = |at: Position| at.horizontal_distance(centre) <= radius_m;
         let tag = self.ai.name(params.tag_filter);
-        let found = if !wants_alive {
-            0
-        } else if tag.is_empty() || tag == PLAYER_TAG {
+        let found = if tag.is_empty() || tag == PLAYER_TAG {
             self.others
                 .seen
                 .iter()
-                .filter(|player| within(player.position))
+                .filter(|player| {
+                    let downed = self.state.downed.contains(&player.entity);
+                    within(player.position)
+                        && wanted(if downed {
+                            DOWNED_VITALS_STATE
+                        } else {
+                            ALIVE_VITALS_STATE
+                        })
+                })
                 .count()
         } else {
             self.others
@@ -7038,6 +7059,7 @@ impl World for View<'_> {
                 .iter()
                 .filter(|mob| {
                     mob.entity != self.others.entity
+                        && wanted(ALIVE_VITALS_STATE)
                         && within(mob.position)
                         && mob.tags.iter().any(|own| self.ai.name(*own) == tag)
                 })
@@ -10874,6 +10896,46 @@ mod tests {
             !passes(&player_at(150.0), 0.0),
             "a radius of 0 is the limit of 200 m"
         );
+    }
+
+    /// a boss wins when the last player near goes down: the one who still stands holds it back
+    #[test]
+    fn an_entity_query_for_the_living_leaves_out_a_player_who_is_down() {
+        const DOWN: u64 = 1;
+        const STANDS: u64 = 2;
+        let mut data = test_ai_data();
+        let none = name_in(&mut data, "");
+        let player = name_in(&mut data, PLAYER_TAG);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let query = |matching: i64| EntityQueryParams {
+            gates: nw_ai::node::Gates::default(),
+            center: Param {
+                key: None,
+                value: None,
+            },
+            radius: Param::literal(Value::Float(0.0)),
+            tag_filter: player,
+            matching_vitals_state: Param::literal(Value::Int(matching)),
+            not_matching_vitals_state: Param::literal(Value::Int(NO_VITALS_STATE_FILTER)),
+            in_threat_filter: Param::literal(Value::Int(2)),
+            in_threat_filter_string: none,
+        };
+        let seen = [DOWN, STANDS].map(|entity| Seen {
+            entity,
+            position: START,
+            facing: None,
+        });
+        let finds = |mind: &TreeMind, seen: &[Seen], matching: i64| {
+            let mut view = mind.state.view(&ai, START, 0, false);
+            view.others.seen = seen;
+            view.entity_query(&query(matching), &NoBoard)
+        };
+        assert!(finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it stands");
+        mind.set_downed(vec![DOWN]);
+        assert!(!finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it is down");
+        assert!(finds(&mind, &seen[..1], DOWNED_VITALS_STATE));
+        assert!(finds(&mind, &seen, ALIVE_VITALS_STATE), "one stands");
     }
 
     /// Its tree knows the target where it stood 0.3 s ago; a new target at once.

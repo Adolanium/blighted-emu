@@ -3655,6 +3655,20 @@ impl SimWorld {
         own.chain(next_door).collect()
     }
 
+    /// those of [`Self::players_seen`] who are at death's door
+    fn players_downed(&mut self) -> Vec<u64> {
+        let mut query = self.world.query::<(&Player, &Vitals)>();
+        let own = query
+            .iter(&self.world)
+            .filter(|(_, vitals)| vitals.downed())
+            .map(|(player, _)| player.number);
+        let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
+        let next_door = ghosts
+            .filter(|ghost| ghost.player.as_ref().is_some_and(|player| player.downed))
+            .map(|ghost| ghost.entity);
+        own.chain(next_door).collect()
+    }
+
     /// Runs the mobs with the living players of this sim and the player ghosts of others; each
     /// mob reads the status effects held on it, and those its tree put on it join them.
     fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
@@ -3669,6 +3683,8 @@ impl SimWorld {
             .map(|player| player.number)
             .collect();
         self.mobs.set_stealthed(stealthed);
+        let downed = self.players_downed();
+        self.mobs.set_downed(downed);
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);

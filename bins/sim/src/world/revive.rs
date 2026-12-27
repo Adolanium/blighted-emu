@@ -383,6 +383,22 @@ mod tests {
         assert_eq!(revived.health.current(), REVIVED_HEALTH);
     }
 
+    /// a mob still sees a player at death's door, as one who is down; a dead one it does not see
+    #[test]
+    fn the_mobs_know_who_is_down() {
+        let known = |world: &mut SimWorld| {
+            let seen = world.players_seen();
+            let sees = seen.iter().any(|player| player.entity == DEAD);
+            (sees, world.players_downed())
+        };
+        let mut world = door_world();
+        assert_eq!(known(&mut world), (true, vec![]));
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        assert_eq!(known(&mut world), (true, vec![DEAD]));
+        world.tick_deaths_door(NOW + DOOR_MS);
+        assert_eq!(known(&mut world), (false, vec![]));
+    }
+
     /// The own vitals the client of `DEAD` gets from `from_ms` to `to_ms`.
     fn own_vitals(world: &mut SimWorld, from_ms: u64, to_ms: u64) -> Vec<nw_messages::VitalsSlot0> {
         (from_ms..to_ms)
