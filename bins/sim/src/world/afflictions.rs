@@ -805,6 +805,11 @@ impl SimWorld {
     fn add_affliction_effect(&mut self, entity: Entity, id: &str, depth: u8) {
         let crc = lowercase_crc32(id);
         let held = self.held_chain_effects(entity);
+        let ticks_on = self.holds_effect(entity, crc)
+            && self
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.afflictions.runs.iter().any(|run| run.effect == crc));
         let now_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let added = self
@@ -826,7 +831,10 @@ impl SimWorld {
         for equipped in content.afflictions.equipped_by(crc) {
             self.add_affliction_effect(entity, equipped, depth);
         }
-        self.start_affliction_tick(entity, crc);
+        // one more application keeps the beat of the held one
+        if !ticks_on {
+            self.start_affliction_tick(entity, crc);
+        }
         self.effect_applied(entity, crc, &held, depth);
     }
 
@@ -1019,10 +1027,11 @@ pub(super) mod tests {
     const BLIGHT_FULL_MS: u64 = 180_000;
     /// Retail curse meter: item 5, resistance 60, full for 0.89 s, no gain while full.
     const CURSE_ID: u8 = 5;
-    /// A hit adds 2 at 0.1 s (a light load); the potion takes 20 a second for 10 s.
+    /// A hit adds 2 after 0.75 s (a light load); the potion takes 20 a second for 10 s.
     const HIT_GAIN: f32 = 2.0;
-    const HIT_FIRST_MS: u64 = 100;
     const HIT_PERIOD_MS: u64 = 750;
+    /// its row has a `DelayInitialTick`
+    const HIT_FIRST_MS: u64 = HIT_PERIOD_MS;
     const ABSORB_FALL: f32 = -20.0;
     const ABSORB_PERIOD_MS: u64 = 1_000;
     /// Hits that fill the meter: 20 x 2 = 40.
@@ -1407,9 +1416,22 @@ pub(super) mod tests {
         at(&mut world, start + HIT_FIRST_MS + HIT_PERIOD_MS);
         assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
         world.erosion_hit_taken(entity);
-        at(&mut world, start + 2 * HIT_PERIOD_MS);
+        at(&mut world, start + HIT_FIRST_MS + 2 * HIT_PERIOD_MS);
         let lists = take(&mut world, entity).expect("second gain");
         assert_eq!(lists.cold, None, "the cold item is shown already");
+    }
+
+    #[test]
+    fn a_second_hit_keeps_the_beat_of_the_first() {
+        let (mut world, entity) = world();
+        world.erosion_joined(entity);
+        let start = world.server_ms;
+        world.erosion_hit_taken(entity);
+        at(&mut world, start + HIT_FIRST_MS / 2);
+        world.erosion_hit_taken(entity);
+        assert_eq!(value(&world, entity, EROSION), 0.0);
+        at(&mut world, start + HIT_FIRST_MS);
+        assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
     }
 
     #[test]
