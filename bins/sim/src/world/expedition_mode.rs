@@ -69,8 +69,12 @@
 //!   15, 37, 40, 41); the run past its time to beat sets `5f770ef6` 1 to 0 and the multiplier -1
 //!   (run 40, 2400.009 s after the start). **Inferred**: a named kill is a kill of a mob of the
 //!   creature type `DungeonBoss` or `DungeonMiniBoss` (the client's score data names them; no
-//!   capture holds the named list's ids); a team wipe is every participant dead or at death's
-//!   door at once.
+//!   capture holds the named list's ids).
+//! - A team wipe is a lost fight: it counts when the fight's encounter starts again
+//!   ([`super::dungeon_script::ScriptOutcome::TeamWipe`]). Observed (11 recordings, 41 counts): 37 come as the
+//!   last dead player lives again, two 1.3 s after the last death (recording 990 at 2,292.5 and
+//!   2,714.4 s); all dead at one time out of a boss fight counts none (990 at 1,261 s). Unknown:
+//!   three at a fall (972 at 1,339.2 s, 995 at 1,522.5 s, 1029 at 8,570.3 s).
 //! - `gatherablesCollected` (`8f3d2f0e`, its lower-case CRC) counts the resource nodes any
 //!   player of the run gathered, in normal and mutated runs, and each adds the expedition's
 //!   points ([`nw_content::measured::ExpeditionRun::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
@@ -379,8 +383,6 @@ struct RunScore {
     gathered: u64,
     /// The bonuses still met.
     multiplier: u64,
-    /// Every participant is down now (a team wipe counted).
-    wiped: bool,
 }
 
 impl Default for RunScore {
@@ -395,7 +397,6 @@ impl Default for RunScore {
             kills: 0,
             gathered: 0,
             multiplier: FIRST_MULTIPLIER,
-            wiped: false,
         }
     }
 }
@@ -971,7 +972,6 @@ impl SimWorld {
         for _ in 0..died {
             self.score_run(DEATH_POINTS, |score| score.deaths += 1);
         }
-        self.count_team_wipe();
         self.run_clock();
         self.end_time_limit();
         self.tick_run_curse();
@@ -1162,25 +1162,9 @@ impl SimWorld {
         self.change_game_mode_state(slot, change);
     }
 
-    /// A team wipe counts when every participant is dead or at death's door, once until one of
-    /// them stands again; the first one costs the multiplier its wipe bonus (module text).
-    fn count_team_wipe(&mut self) {
-        let Some(expedition) = self.expedition_mut() else {
-            return;
-        };
-        let down = !expedition.participants.is_empty()
-            && expedition
-                .participants
-                .iter()
-                .all(|participant| participant.status & (DEAD_BIT | DEATHS_DOOR_BIT) != 0);
-        if !down {
-            expedition.score.wiped = false;
-            return;
-        }
-        if expedition.score.wiped {
-            return;
-        }
-        expedition.score.wiped = true;
+    /// A lost fight counts as a team wipe; the first one costs the multiplier its wipe bonus
+    /// (module text).
+    pub(super) fn score_team_wipe(&mut self) {
         self.score_run(TEAM_WIPE_POINTS, |score| {
             if score.team_wipes == 0 {
                 score.multiplier = score.multiplier.saturating_sub(1);
@@ -2903,7 +2887,7 @@ pub(super) mod tests {
         assert_eq!(value_of(&world, SCORE), 500);
         assert_eq!(value_of(&world, SCORE_NEGATIVE), 1);
         assert_eq!(value_of(&world, DEATHS), 1);
-        assert_eq!(value_of(&world, TEAM_WIPES), 0, "one player stands");
+        assert_eq!(value_of(&world, TEAM_WIPES), 0, "a death is no wipe");
         set_dead(&mut world, first, false);
         world.server_ms += 854 * MS_PER_S;
         world.complete_expedition_run();
@@ -2935,6 +2919,7 @@ pub(super) mod tests {
             set_dead(world, first, false);
             set_dead(world, second, false);
             world.tick_expedition_mode();
+            world.score_team_wipe();
         };
         wipe(&mut world);
         assert_eq!(value_of(&world, TEAM_WIPES), 1);

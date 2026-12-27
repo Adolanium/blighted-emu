@@ -16,8 +16,8 @@
 //!   its children; a child whose objectives all wait for the parent runs beside the others and
 //!   ends with the parent;
 //! - an objective's time limit ends it (`m_succeedOnTimeout`) or fails its stage; a failed
-//!   stage or a wipe (every player in the instance dead) resets the encounter: its mobs go and
-//!   it starts again ([`wipe_resets`]).
+//!   stage or a wipe (its fighters fell, the last dead one is back and nobody fights on) resets
+//!   the encounter: its mobs go and it starts again ([`wipe_resets`]).
 //!
 //! The open world's encounters (its spawn groups: `WorldEvent_SpawnGroup_Single_Master` and
 //! the others of [`nw_world::dungeon_scripts::OPEN_WORLD_LEVEL`]) run by the same stages, with
@@ -283,8 +283,12 @@ pub(super) struct ScriptView {
     pub(super) numbered: Vec<(u64, Position)>,
     /// Some player is in the instance (living or dead).
     pub(super) present: bool,
-    /// Some player is at death's door: no place in `living`, but not dead.
-    pub(super) downed: bool,
+    /// The players at death's door, by entity number: no place in `living`, but not dead.
+    pub(super) downed: Vec<u64>,
+    /// The dead players, by entity number.
+    pub(super) dead: Vec<u64>,
+    /// The living players in combat, by entity number.
+    pub(super) fighting: Vec<u64>,
     /// The encounter events the mobs' trees sent: (mob, event id).
     pub(super) events: Vec<(u64, String)>,
     /// The client cutscenes the players ended since the last tick (6705), by id: the CRC-32 of
@@ -598,6 +602,10 @@ struct EncounterRun {
     participants: std::collections::BTreeMap<u64, u64>,
     /// Since when every player is dead ([`wipe_resets`]).
     wiped_since_ms: Option<u64>,
+    /// Who fought in it and fell ([`wipe_resets`]).
+    fight: Fight,
+    /// It was reset after a fighter's death in this tick.
+    lost: bool,
     /// Its end went out as an outcome.
     reported: bool,
     /// Open world: since when no player is near.
@@ -641,6 +649,8 @@ pub(super) enum ScriptOutcome {
     EncounterDone(usize),
     /// Every encounter ended.
     Completed,
+    /// The players lost a fight of an instance: its encounter starts again.
+    TeamWipe,
 }
 
 /// The script of the running instance.
@@ -1699,6 +1709,15 @@ impl DungeonRun {
                 before.log_changes(&EncounterState::of(&self.encounters[index]), encounter);
             }
         }
+        // Fights lost together are one wipe (Observed: 40 of 41 counts rise by one; Unknown: the
+        // rise by two, recording 990 at 1,999.2 s).
+        let mut lost = false;
+        for run in &mut self.encounters {
+            lost |= std::mem::take(&mut run.lost);
+        }
+        if lost {
+            outcomes.push(ScriptOutcome::TeamWipe);
+        }
         // A script with a wave order hears of each encounter's end ([`wave_order`]).
         if !self.held_by.is_empty() {
             for index in done_now {
@@ -2086,12 +2105,15 @@ fn tick_encounter(
     if run.status != EncounterStatus::Running {
         return;
     }
+    let fell = run.fight.lost_a_fighter();
     let wipe_over = wipe_resets(encounter, run, view, now_ms);
     if wipe_over || reset_asked {
+        let lost = fell || run.fight.lost_a_fighter();
         // one reset for one wipe: an instance's encounter may stand again before the respawn
         let wiped_since_ms = run.wiped_since_ms.filter(|_| !run.open_world);
         reset(run, host);
         run.wiped_since_ms = wiped_since_ms;
+        run.lost = lost;
         return;
     }
     if waits {
@@ -2103,7 +2125,63 @@ fn tick_encounter(
 
 /// Whether every player there is dead. One at death's door is not.
 fn all_dead(view: &ScriptView) -> bool {
-    view.present && view.living.is_empty() && !view.downed
+    view.present && view.living.is_empty() && view.downed.is_empty()
+}
+
+/// The players of an instance's encounter while it runs, and which of them fell.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Fight {
+    /// The players who stood in its volume.
+    entered: std::collections::BTreeSet<u64>,
+    /// The players who died since the last time nobody was dead or at death's door.
+    fell: std::collections::BTreeSet<u64>,
+    /// The dead of the last tick.
+    dead: Vec<u64>,
+    /// Every player was dead at one time since then.
+    all_fell: bool,
+}
+
+impl Fight {
+    /// Takes in the players of `view`; `inside` tells a place in the encounter's volume.
+    fn note(&mut self, view: &ScriptView, inside: &impl Fn(Position) -> bool) {
+        let there = view.numbered.iter().filter(|(_, at)| inside(*at));
+        self.entered.extend(there.map(|(number, _)| *number));
+        self.fell.extend(&view.dead);
+        self.all_fell |= all_dead(view);
+    }
+
+    /// Whether one of its fighters fell.
+    fn lost_a_fighter(&self) -> bool {
+        !self.fell.is_disjoint(&self.entered)
+    }
+
+    /// Whether the players lost it at this tick ([`wipe_resets`]): the last dead one is back, and
+    /// nobody fights on.
+    fn is_lost(&mut self, view: &ScriptView, inside: &impl Fn(Position) -> bool) -> bool {
+        let dead_before = std::mem::replace(&mut self.dead, view.dead.clone());
+        if self.fell.is_empty() || !view.dead.is_empty() || !view.downed.is_empty() {
+            return false;
+        }
+        let fights = |number: &u64| view.fighting.contains(number);
+        // one who came back earlier fights on only when he is in the fight again
+        let fights_on = view.numbered.iter().any(|(number, at)| {
+            let back = self.fell.contains(number);
+            inside(*at) && (!back || fights(number) && !dead_before.contains(number))
+        });
+        if !fights_on
+            && view
+                .fighting
+                .iter()
+                .any(|number| !self.fell.contains(number))
+        {
+            // he ran out of the volume and still fights: the choice waits
+            return false;
+        }
+        let lost = !fights_on && (self.all_fell || self.lost_a_fighter());
+        self.fell.clear();
+        self.all_fell = false;
+        lost
+    }
 }
 
 /// What `encounter` of an instance does while every player is dead: no stage ends, by a win or by
@@ -2134,6 +2212,12 @@ fn stand_beside_the_dead(
 
 /// Whether a wipe resets `encounter` at `now_ms`. A player at death's door is not dead: no wipe.
 ///
+/// Observed (retail, 11 recordings of dungeons, raids and trials): 37 of the 41 team wipes the run
+/// counts come as the last dead player lives again, and in 27 of those an encounter in view changes
+/// within 0.6 s. Others came back up to 16 s before him, and all were never dead at one time
+/// (recording 1007 at 1,504.8 s, ten players). At 229 of the 237 other times the last dead one came
+/// back, no encounter changed.
+///
 /// Observed (retail, 144 recordings with a player at death's door): the boss of a solo trial or a
 /// dungeon stands with its old health until the dead player lives again, and 0.1 s later a new one
 /// with full health does (38 deaths; one player was dead for 13.0 s, 16.4 s after the fall, with a
@@ -2141,6 +2225,7 @@ fn stand_beside_the_dead(
 /// a reset event, came new within 0.1 s of the death (6 of 6, 1.5 to 3.5 s after the fall).
 /// Inferred: the trees of such bosses send that event at the death of their target
 /// (`TargetDeath` of `medea_basebehavior`), so every encounter with one resets at the death.
+/// Inferred: who stands in the encounter's volume, or is in combat, fights on.
 ///
 /// The open world keeps the grace period, counted from the death.
 fn wipe_resets(
@@ -2158,10 +2243,18 @@ fn wipe_resets(
             .wiped_since_ms
             .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms);
     }
+    let radius = encounter
+        .detection_radius_m
+        .unwrap_or(DEFAULT_VOLUME_RADIUS_M);
+    let inside = |at: Position| detects(encounter, at, radius);
+    run.fight.note(view, &inside);
+    let lost_a_fighter = run.fight.lost_a_fighter();
+    let lost = run.fight.is_lost(view, &inside);
     if encounter.reset_event.is_empty() {
-        was_wiped && !wiped
+        lost
     } else {
-        wiped && !was_wiped
+        // the reset at the death took its fighters out
+        lost && lost_a_fighter || wiped && !was_wiped
     }
 }
 
@@ -4338,6 +4431,7 @@ impl SimWorld {
                 ScriptOutcome::Completed => {
                     self.instance_run_ended(&run, "every encounter done", now_ms);
                 }
+                ScriptOutcome::TeamWipe => self.score_team_wipe(),
             }
         }
         self.dungeon_run = Some(run);
@@ -4391,10 +4485,16 @@ impl SimWorld {
             let at = body.motion.position();
             view.present = true;
             view.everyone.push(at);
-            view.downed |= vitals.downed();
-            if !vitals.health.is_dead() {
+            if vitals.downed() {
+                view.downed.push(player.number);
+            } else if vitals.health.is_dead() {
+                view.dead.push(player.number);
+            } else {
                 view.living.push(at);
                 view.numbered.push((player.number, at));
+                if player.combat.in_combat() {
+                    view.fighting.push(player.number);
+                }
             }
         }
     }
@@ -5052,10 +5152,20 @@ mod tests {
         }
     }
 
+    /// The number of the first player of [`view`].
+    const FIRST_PLAYER: u64 = 1_000;
+
+    /// Living players at `players`, by number from [`FIRST_PLAYER`] on; the first one is dead when
+    /// there are none.
     fn view(players: &[[f32; 3]]) -> ScriptView {
+        let dead = players.is_empty().then_some(FIRST_PLAYER);
         ScriptView {
             living: players.iter().map(|at| position(*at)).collect(),
             everyone: players.iter().map(|at| position(*at)).collect(),
+            numbered: (FIRST_PLAYER..)
+                .zip(players.iter().map(|at| position(*at)))
+                .collect(),
+            dead: dead.into_iter().collect(),
             present: true,
             ..ScriptView::default()
         }
@@ -6751,6 +6861,120 @@ mod tests {
         assert_eq!(host.removed, [1], "one time");
     }
 
+    /// A place out of the volume of [`boss_encounter`].
+    const SHRINE: [f32; 3] = [PLACE[0] + 200.0, PLACE[1], PLACE[2]];
+    const ANN: u64 = 1;
+    const BEN: u64 = 2;
+
+    /// The living players at their places, with the dead ones and the ones in combat.
+    fn team(living: &[(u64, [f32; 3])], dead: &[u64], fighting: &[u64]) -> ScriptView {
+        let places: Vec<[f32; 3]> = living.iter().map(|(_, at)| *at).collect();
+        ScriptView {
+            numbered: living
+                .iter()
+                .map(|(number, at)| (*number, position(*at)))
+                .collect(),
+            dead: dead.to_vec(),
+            fighting: fighting.to_vec(),
+            ..view(&places)
+        }
+    }
+
+    /// Runs `views`, a millisecond apart, over a boss fight that runs with nobody in it; the boss
+    /// mobs taken away and the wipes counted after each.
+    fn fight_of(views: &[ScriptView]) -> Vec<(usize, usize)> {
+        let encounter = Encounter {
+            auto_activate: true,
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        let mut wipes = 0;
+        let mut now = T0;
+        run.tick(
+            &mut host,
+            &team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[]),
+            &[],
+            now,
+        );
+        views
+            .iter()
+            .map(|seen| {
+                now += 1;
+                let outcomes = run.tick(&mut host, seen, &[], now);
+                wipes += usize::from(outcomes.contains(&ScriptOutcome::TeamWipe));
+                (host.removed.len(), wipes)
+            })
+            .collect()
+    }
+
+    /// Retail recording 1007 at 1,504.8 s: some were back before the last one died.
+    #[test]
+    fn a_team_loses_its_fight_when_the_last_dead_one_is_back() {
+        assert_eq!(
+            fight_of(&[
+                team(&[(ANN, PLACE), (BEN, PLACE)], &[], &[ANN, BEN]),
+                team(&[(BEN, PLACE)], &[ANN], &[BEN]),
+                team(&[(ANN, SHRINE)], &[BEN], &[]),
+                team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[]),
+                team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[]),
+            ]),
+            [(0, 0), (0, 0), (0, 0), (1, 1), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn a_fight_goes_on_while_a_player_stands_in_it() {
+        assert_eq!(
+            fight_of(&[
+                team(&[(ANN, PLACE), (BEN, PLACE)], &[], &[ANN, BEN]),
+                team(&[(BEN, PLACE)], &[ANN], &[BEN]),
+                team(&[(ANN, SHRINE), (BEN, PLACE)], &[], &[BEN]),
+                team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[]),
+            ]),
+            [(0, 0); 4]
+        );
+    }
+
+    /// Ann came back and is in the fight again before Ben, who died after her, is back.
+    #[test]
+    fn a_player_who_came_back_to_the_fight_holds_it() {
+        assert_eq!(
+            fight_of(&[
+                team(&[(ANN, PLACE), (BEN, PLACE)], &[], &[ANN, BEN]),
+                team(&[(BEN, PLACE)], &[ANN], &[BEN]),
+                team(&[(ANN, SHRINE)], &[BEN], &[]),
+                team(&[(ANN, PLACE)], &[BEN], &[ANN]),
+                team(&[(ANN, PLACE), (BEN, SHRINE)], &[], &[ANN]),
+            ]),
+            [(0, 0); 5]
+        );
+    }
+
+    #[test]
+    fn a_player_who_runs_out_of_the_fight_loses_it_when_his_combat_ends() {
+        assert_eq!(
+            fight_of(&[
+                team(&[(ANN, PLACE), (BEN, PLACE)], &[], &[ANN, BEN]),
+                team(&[(BEN, SHRINE)], &[ANN], &[BEN]),
+                team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[BEN]),
+                team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[]),
+            ]),
+            [(0, 0), (0, 0), (0, 0), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn a_death_out_of_the_fight_loses_no_fight() {
+        assert_eq!(
+            fight_of(&[
+                team(&[(BEN, SHRINE)], &[ANN], &[]),
+                team(&[(ANN, SHRINE), (BEN, SHRINE)], &[], &[]),
+            ]),
+            [(0, 0); 2]
+        );
+    }
+
     /// The three waves of `EncounterDock1` of `DungeonEbonscale00`: 55 s each, a success at the
     /// time limit.
     #[test]
@@ -6829,7 +7053,8 @@ mod tests {
             run.tick(&mut host, &view(&[PLACE]), &[], T0);
             run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
             let down = ScriptView {
-                downed: true,
+                downed: vec![FIRST_PLAYER],
+                dead: Vec::new(),
                 ..view(&[])
             };
             run.tick(&mut host, &down, &[], T0 + 2);
@@ -9626,11 +9851,7 @@ mod tests {
         let here = view(&[PLACE]);
         run.tick(&mut host, &here, &[], T0);
         assert_eq!(host.open_area_slices(), [PORTAL_SLICE, HAZARD_SLICE]);
-        let wiped = ScriptView {
-            living: Vec::new(),
-            ..here.clone()
-        };
-        run.tick(&mut host, &wiped, &[], T0 + 1);
+        run.tick(&mut host, &view(&[]), &[], T0 + 1);
         run.tick(&mut host, &here, &[], T0 + 2);
         assert_eq!(
             host.open_area_slices(),
