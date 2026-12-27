@@ -4,8 +4,9 @@
 //!
 //! The client sends a connect request (version 5) on the system channel about every 30 ms, with
 //! one more `0x01` byte per retry, until the connect ack arrives. The server answers the first
-//! request with a reliable connect ack. Both sides ack received datagrams within
-//! [`ACK_DELAY_MS`] and send an ack after [`KEEP_ALIVE_MS`] without traffic: the acks of any
+//! request with a reliable connect ack. Both sides ack received datagrams within their ack delay
+//! ([`SERVER_ACK_DELAY_MS`], [`CLIENT_ACK_DELAY_MS`]), name each one in
+//! [`ACK_SENDS`](crate::receiver::ACK_SENDS) acks, and send an ack after [`KEEP_ALIVE_MS`] without traffic: the acks of any
 //! ack-only datagrams still unacked, else a keepalive. The caller reads the time, moves the
 //! bytes, and drops a silent connection.
 
@@ -13,15 +14,18 @@ use crate::datagram::decode_datagram;
 use crate::error::CarrierError;
 use crate::frame::SYSTEM_CHANNEL;
 use crate::receiver::{Inbound, Message, ReceiveLimits, Receiver};
-use crate::sender::{Delivery, Sender};
+use crate::sender::{Delivery, SendCounts, Sender};
 use crate::system::{Acks, CARRIER_VERSION, DISCONNECT_REASON_NONE, SystemMessage};
 
 /// Time between connect requests (about 30 ms in the captures).
 pub const CONNECT_RETRY_MS: u64 = 30;
 /// Connect requests before the client gives up (3 s).
 pub const MAX_CONNECT_ATTEMPTS: usize = 100;
-/// Most time between a received datagram and its ack.
-pub const ACK_DELAY_MS: u64 = 33;
+/// Most time between a received datagram and the server's ack, and between its repeats. The
+/// retail server sends an ack each 16 ms (retail ledgers, 2026-12-27: median gap 16 ms).
+pub const SERVER_ACK_DELAY_MS: u64 = 16;
+/// The same for the client (retail ledgers: median gap 32 to 35 ms).
+pub const CLIENT_ACK_DELAY_MS: u64 = 33;
 /// Time without sent traffic before a keepalive ack.
 pub const KEEP_ALIVE_MS: u64 = 1000;
 /// Byte added to the connect request per retry (captures).
@@ -82,6 +86,17 @@ pub enum Event {
     },
 }
 
+/// What one side saw on its link; the counts only grow.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinkCounts {
+    /// The sending side.
+    pub send: SendCounts,
+    /// Datagram sequence numbers of the peer that did not come in turn.
+    pub skipped: u64,
+    /// Datagrams of the peer that came after a newer one.
+    pub late: u64,
+}
+
 /// One carrier connection.
 #[derive(Debug)]
 pub struct Connection {
@@ -128,6 +143,23 @@ impl Connection {
         self.state
     }
 
+    /// What this side saw on its link so far.
+    pub fn link_counts(&self) -> LinkCounts {
+        let (skipped, late) = self.receiver.order_counts();
+        LinkCounts {
+            send: self.sender.counts(),
+            skipped,
+            late,
+        }
+    }
+
+    const fn ack_delay_ms(&self) -> u64 {
+        match self.role {
+            Role::Server => SERVER_ACK_DELAY_MS,
+            Role::Client => CLIENT_ACK_DELAY_MS,
+        }
+    }
+
     /// Time of the last received datagram; the caller drops a silent connection.
     pub const fn last_received_ms(&self) -> u64 {
         self.last_received_ms
@@ -152,7 +184,7 @@ impl Connection {
         self.last_received_ms = now_ms;
         let inbound = self.receiver.receive(&datagram)?;
         if self.receiver.wants_ack() {
-            self.ack_due_ms.get_or_insert(now_ms + ACK_DELAY_MS);
+            self.ack_due_ms.get_or_insert(now_ms + self.ack_delay_ms());
         }
         let mut events = Vec::new();
         for item in inbound {
@@ -272,11 +304,14 @@ impl Connection {
             self.next_connect_ms = now_ms + CONNECT_RETRY_MS;
         }
         if self.ack_due_ms.is_some_and(|due| now_ms >= due) {
-            self.ack_due_ms = None;
             if let Some(acks) = self.receiver.take_acks() {
                 self.sender
                     .send(SYSTEM_UNRELIABLE, &SystemMessage::Acks(acks).encode())?;
             }
+            self.ack_due_ms = self
+                .receiver
+                .wants_ack()
+                .then(|| now_ms + self.ack_delay_ms());
         }
         if self.state == ConnectionState::Connected
             && self.sender.is_idle()
@@ -299,6 +334,7 @@ mod tests {
     use super::*;
     use crate::datagram::decode_datagram;
     use crate::frame::decode_frames;
+    use crate::receiver::ACK_SENDS;
     use crate::sender::{MAX_CHUNK_PAYLOAD, RESEND_AFTER_MS};
 
     const START: u64 = 5_000;
@@ -343,7 +379,7 @@ mod tests {
     /// Lets every pending ack go out; returns the time after.
     fn settle(client: &mut Connection, server: &mut Connection, mut now: u64) -> u64 {
         for _ in 0..SETTLE_ROUNDS {
-            now += ACK_DELAY_MS;
+            now += CLIENT_ACK_DELAY_MS;
             exchange(client, server, now);
         }
         now
@@ -435,20 +471,50 @@ mod tests {
         for bytes in client.poll(now).expect("poll") {
             server.receive(now, &bytes).expect("receive");
         }
-        let early: Vec<Vec<u8>> = server.poll(now + ACK_DELAY_MS - 1).expect("early");
+        let early: Vec<Vec<u8>> = server.poll(now + SERVER_ACK_DELAY_MS - 1).expect("early");
         assert!(early.is_empty());
-        assert_eq!(server.poll(now + ACK_DELAY_MS).expect("due").len(), 1);
+        assert_eq!(
+            server.poll(now + SERVER_ACK_DELAY_MS).expect("due").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn each_datagram_is_acked_three_times_like_retail() {
+        let (mut client, mut server) = connected_pair();
+        let mut now = settle(&mut client, &mut server, START) + STEP;
+        client.send(DATA_CHANNEL, false, HELLO).expect("send");
+        let sent = client.poll(now).expect("poll");
+        let sequence = decode_datagram(&sent[0]).expect("decode").sequence;
+        server.receive(now, &sent[0]).expect("receive");
+        let mut named = 0;
+        for _ in 0..=ACK_SENDS {
+            now += SERVER_ACK_DELAY_MS;
+            for bytes in server.poll(now).expect("poll") {
+                let body = decode_datagram(&bytes).expect("decode").body;
+                for frame in decode_frames(&body).expect("frames") {
+                    if let Ok(SystemMessage::Acks(acks)) = SystemMessage::decode(&frame.payload) {
+                        named += u8::from(acks.contains(sequence));
+                    }
+                }
+            }
+        }
+        assert_eq!(named, ACK_SENDS);
     }
 
     #[test]
     fn an_idle_connection_sends_a_keepalive() {
         let (mut client, mut server) = connected_pair();
-        let now = settle(&mut client, &mut server, START);
-        let quiet = now + KEEP_ALIVE_MS;
-        let datagrams = server.poll(quiet).expect("poll");
-        assert_eq!(datagrams.len(), 1);
+        let mut now = settle(&mut client, &mut server, START);
+        // the first keepalives name the ack-only datagrams that are owed their repeats
+        let mut last = Vec::new();
+        for _ in 0..ACK_SENDS {
+            now += KEEP_ALIVE_MS;
+            last = server.poll(now).expect("poll");
+            assert_eq!(last.len(), 1);
+        }
         let frames =
-            decode_frames(&decode_datagram(&datagrams[0]).expect("decode").body).expect("frames");
+            decode_frames(&decode_datagram(&last[0]).expect("decode").body).expect("frames");
         assert_eq!(
             SystemMessage::decode(&frames[0].payload),
             Ok(SystemMessage::Acks(Acks::KeepAlive))

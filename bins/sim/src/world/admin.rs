@@ -224,6 +224,8 @@ impl SimWorld {
         let position =
             nw_sim_core::landing_place(&*self.ground, drop_start, self.settings.ocean_level_m)
                 .unwrap_or(drop_start);
+        // without it the client falls through the level it has not loaded yet
+        self.send_loading_screen(target, entity);
         self.place_player(target, position, None, Placement::Drop, now_ms);
         AdminReply::Done
     }
@@ -726,7 +728,8 @@ mod tests {
 
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+    use crate::world::tests::{NOW, SERVER_TIME, admit_at, messages_to, tick, world_with_spawns};
+    use nw_messages::ServerMessage;
 
     const PLAYER: u64 = 41;
     const TARGET: Point = Point {
@@ -798,6 +801,19 @@ mod tests {
         assert_eq!(
             (player.x, player.y, player.z),
             (TARGET.x, TARGET.y, TARGET.z)
+        );
+    }
+
+    #[test]
+    fn a_teleport_shows_the_loading_screen() {
+        let mut world = admitted();
+        world.admin(&teleport(PLAYER, TARGET), NOW);
+        let messages = messages_to(&tick(&mut world, NOW).messages, PLAYER);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, ServerMessage::TeleportWithLoadingScreen(_))),
+            "{messages:?}"
         );
     }
 

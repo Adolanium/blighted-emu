@@ -1217,7 +1217,7 @@ impl SimWorld {
             self.complete_unstuck(entity, number, target, now_ms);
         }
         for (entity, number) in homecomings {
-            self.send_plot_transition(entity, number);
+            self.send_loading_screen(entity, number);
         }
     }
 
@@ -1363,11 +1363,7 @@ impl SimWorld {
             self.send_travel(entity, &[housing(number, fast_travel_failed)]);
             return;
         }
-        let loading = ServerMessage::TeleportWithLoadingScreen(TeleportWithLoadingScreenMsg {
-            header: header(player_component::PLAYER, number),
-            flag: LOADING_SCREEN,
-        });
-        self.send_travel(entity, &[loading, housing(number, fast_travel_completed)]);
+        self.send_loading_screen(entity, number);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             // The places behind the player are far away now.
             player.travel.breadcrumbs.clear();
@@ -1752,7 +1748,7 @@ impl SimWorld {
             player.travel.inside = player.travel.plot;
             player.travel.due.housing = true;
         }
-        self.send_plot_transition(entity, number);
+        self.send_loading_screen(entity, number);
     }
 
     /// Player `number` leaves the house it is in; an empty plot (outside one) changes nothing.
@@ -1765,10 +1761,12 @@ impl SimWorld {
             player.travel.inside = None;
             player.travel.due.housing = true;
         }
-        self.send_plot_transition(entity, number);
+        self.send_loading_screen(entity, number);
     }
 
-    fn send_plot_transition(&mut self, entity: Entity, number: u64) {
+    /// The client's loading screen and the end of the channel, ahead of a move: the client
+    /// stops its records until the level of the new place is in.
+    pub(super) fn send_loading_screen(&mut self, entity: Entity, number: u64) {
         let loading = ServerMessage::TeleportWithLoadingScreen(TeleportWithLoadingScreenMsg {
             header: header(player_component::PLAYER, number),
             flag: LOADING_SCREEN,

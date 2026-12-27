@@ -13,10 +13,10 @@ pub mod receiver;
 pub mod sender;
 pub mod system;
 
-pub use connection::{Connection, ConnectionState, Event, Role};
+pub use connection::{Connection, ConnectionState, Event, LinkCounts, Role};
 pub use datagram::{Datagram, MAX_DATAGRAM_LEN, decode_datagram, encode_datagram};
 pub use error::CarrierError;
 pub use frame::{Frame, MESSAGE_CHANNEL, SYSTEM_CHANNEL, decode_frames, encode_frames};
 pub use receiver::{Inbound, Message, ReceiveLimits, Receiver};
-pub use sender::{Delivery, Sender};
+pub use sender::{Delivery, SendCounts, Sender};
 pub use system::{Acks, SystemMessage};

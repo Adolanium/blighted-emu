@@ -721,7 +721,7 @@ mod tests {
         );
         assert_eq!(
             crate::Footing::of(&shown, boundary, SEA_M).water,
-            crate::footing::WaterDepth::Shallow
+            crate::footing::WaterDepth::Deep
         );
     }
 

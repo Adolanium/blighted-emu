@@ -1476,6 +1476,25 @@ impl InputRecord {
         rule.apply(&mut self.row_16, &before.row_16);
     }
 
+    /// Leaves out every row that `layout` does not hold.
+    fn keep_rows(&mut self, layout: RowLayout) {
+        self.row_1 = self.row_1.filter(|_| layout.row_1);
+        self.row_2 = self.row_2.filter(|_| layout.row_2);
+        self.row_3_position = self.row_3_position.filter(|_| layout.row_3_position);
+        self.row_3_id = self.row_3_id.filter(|_| layout.row_3_id);
+        self.row_4 = self.row_4.filter(|_| layout.row_4);
+        self.row_5_position = self.row_5_position.filter(|_| layout.row_5_position);
+        self.row_5_block = self.row_5_block.filter(|_| layout.row_5_block);
+        self.row_6 = self.row_6.filter(|_| layout.row_6);
+        self.row_10 = self.row_10.filter(|_| layout.row_10);
+        self.row_11 = self.row_11.filter(|_| layout.row_11);
+        self.row_12 = self.row_12.filter(|_| layout.row_12);
+        self.row_13 = self.row_13.filter(|_| layout.row_13);
+        self.row_14 = self.row_14.filter(|_| layout.row_14);
+        self.row_15 = self.row_15.filter(|_| layout.row_15);
+        self.row_16 = self.row_16.filter(|_| layout.row_16);
+    }
+
     /// Which fixed fields (mask bits 0 to 8) the record holds.
     fn fixed_present(&self) -> [bool; FIXED_BITS as usize] {
         [
@@ -1562,7 +1581,9 @@ impl ClientInputMsg {
     /// the client writes it (the copy rule, module text): each record leaves out the fields
     /// equal to those of the record before it, the first record those equal to the cleared
     /// record's, and each mask names the fields left in. It holds at most
-    /// [`MAX_HISTORY_RECORDS`] records: older ones are not sent.
+    /// [`MAX_HISTORY_RECORDS`] records: older ones are not sent. A full record can hold rows
+    /// copied from an older one that its prefix or gate turns off; they are not written, as the
+    /// client's reader `FUN_142a26d30` reads a row only when they turn it on.
     pub fn history(records: Vec<InputRecord>) -> Self {
         let mut written = Vec::with_capacity(records.len().min(MAX_HISTORY_RECORDS));
         let mut carried = Carried::default();
@@ -1577,6 +1598,7 @@ impl ClientInputMsg {
             if let Some(gate) = record.row_4 {
                 carried.gate = gate;
             }
+            record.keep_rows(RowLayout::new(record.mask, carried.prefix, carried.gate));
             written.push(record);
             before = full;
         }
@@ -3698,6 +3720,51 @@ mod tests {
         assert_eq!(
             (filled.row_4, filled.row_5_block),
             (newer.row_4, newer.row_5_block)
+        );
+    }
+
+    /// Live 2026-12-27 record 1973: gate 0, but row 5 copied from a record with a homing
+    /// target. Writing that one record stopped the player's script.
+    #[test]
+    fn a_record_that_holds_the_rows_of_an_older_gate_is_written_without_them() {
+        let newer = InputRecord {
+            row_4: Some(GATE),
+            row_5_position: Some(position()),
+            row_5_block: Some([9; ROW_5_BLOCK_LEN]),
+            ..InputRecord::frame(
+                2,
+                INPUT_FRAME_S,
+                [0.5, 0.25],
+                position(),
+                &ClientControls::default(),
+                &ClientControls::default(),
+            )
+        };
+        let older = InputRecord {
+            u16_after_mask: 1,
+            row_4: Some(0),
+            row_5_position: None,
+            row_5_block: None,
+            ..newer.clone()
+        };
+        let read = ClientInputMsg::decode(
+            &ClientInputMsg::history(vec![newer.clone(), older])
+                .encode()
+                .expect("encode"),
+        )
+        .expect("decode");
+        let filled = read.filled_records()[1].clone();
+        assert_eq!(
+            (filled.row_4, filled.row_5_position, filled.row_5_block),
+            (Some(0), newer.row_5_position, newer.row_5_block)
+        );
+        let alone = ClientInputMsg::history(vec![filled]);
+        let written = &ClientInputMsg::decode(&alone.encode().expect("encode"))
+            .expect("decode")
+            .records[0];
+        assert_eq!(
+            (written.row_4, written.row_5_position, written.row_5_block),
+            (None, None, None)
         );
     }
 
