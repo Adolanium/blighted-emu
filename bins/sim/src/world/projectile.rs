@@ -76,9 +76,6 @@ const PIECE_S: f32 = TICK_MS as f32 / MS_PER_SECOND;
 /// The radius of the crosshair's look: a line (Inferred: the client's camera ray; no retail
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
-/// The most bodies one passing shot hits (Observed: the piercing hits of 8,000 retail shots name
-/// at most 3 creatures).
-const PASSED_BODIES_MOST: usize = 3;
 /// How far a pose can take a hit part from its creature's place, as a multiple of the reach of its
 /// parts at rest (Inferred). It only picks the creatures whose pose a shot or a swing reads.
 const POSED_REACH_SHARE: f32 = 2.0;
@@ -104,8 +101,6 @@ pub(super) struct Shot {
     falloff: Option<DamageFalloff>,
     /// `m_projectileAccelDelayDist`: gravity starts once it flew so far
     drop_after_m: f32,
-    /// It goes on through the bodies it touches.
-    passes_bodies: bool,
 }
 
 impl Shot {
@@ -119,7 +114,6 @@ impl Shot {
             splash_m: 0.0,
             falloff: None,
             drop_after_m: 0.0,
-            passes_bodies: false,
         }
     }
 
@@ -155,7 +149,6 @@ impl Shot {
             splash_m: 0.0,
             falloff: None,
             drop_after_m: 0.0,
-            passes_bodies: false,
         }
     }
 
@@ -175,20 +168,6 @@ impl Shot {
     /// Whether it takes time to get there; a hit scan does not.
     pub(super) const fn flies(&self) -> bool {
         self.flight.is_some()
-    }
-
-    /// The shot, going on through the bodies it touches when `passes_bodies`. One with a splash
-    /// stops at the first (Inferred: its splash is its impact's).
-    pub(super) const fn with_passing(self, passes_bodies: bool) -> Self {
-        Self {
-            passes_bodies,
-            ..self
-        }
-    }
-
-    /// Whether a body it touches does not end it.
-    fn passes(&self) -> bool {
-        self.passes_bodies && self.splash_m <= 0.0
     }
 
     /// The shot, hitting every mob within `splash_m` of the body it meets.
@@ -291,20 +270,16 @@ pub(super) struct AirShot {
     fired_ms: u64,
     /// How far along the ground it got at the last look.
     flown_m: f32,
-    /// The bodies a passing shot went through.
-    passed: Vec<u64>,
 }
 
 /// Where a shot in the air got at a tick.
 enum Flew {
     /// Still in the air.
     On(AirShot),
-    /// It met a body that ends it.
+    /// It met a body.
     Struck(ProjectileFlight),
     /// It met none: it lies on the level, or its flight ended in the air.
     Missed(Option<ProjectileFlight>),
-    /// The same after it went through a body.
-    Passed(Option<ProjectileFlight>),
 }
 
 /// What a shot in the air met first.
@@ -704,7 +679,7 @@ impl SimWorld {
         shooter: Entity,
         (shot, line): (&Shot, ShotLine),
         (from_m, to_m): (f32, f32),
-        (mobs, passed): (&[(u64, Position, Capsule)], &[u64]),
+        mobs: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> Option<Struck> {
         let (from, aim) = line;
@@ -722,7 +697,6 @@ impl SimWorld {
         });
         places
             .iter()
-            .filter(|(target, _, _)| !passed.contains(target))
             .filter_map(|&(target, at, body)| {
                 let posed = self
                     .hit_box_of(target)
@@ -753,14 +727,12 @@ impl SimWorld {
     }
 
     /// Flies the shot `air` on to where it is at `now_ms`, among the mobs `mobs`, and opens the
-    /// inner spells of its spell where it ends. A passing shot's hits on the bodies it goes
-    /// through land in `through`. `None` when its shooter left.
+    /// inner spells of its spell where it ends. `None` when its shooter left.
     fn shot_flies(
         &mut self,
         mut air: AirShot,
         mobs: &[(u64, Position, Capsule)],
         now_ms: u64,
-        through: &mut Vec<ProjectileFlight>,
     ) -> Option<Flew> {
         let shooter = self.by_connection.get(&air.load.attacker).copied()?;
         let projectile = air.shot.flight?;
@@ -778,33 +750,7 @@ impl SimWorld {
             .distance_at(flown_s.min(projectile.lifetime_s))
             .min(stop_m);
         let stretch = (air.flown_m, to_m);
-        let struck = if air.shot.passes() {
-            while air.passed.len() < PASSED_BODIES_MOST {
-                let among = (mobs, air.passed.as_slice());
-                let Some(struck) =
-                    self.first_struck(shooter, (&air.shot, air.line), stretch, among, now_ms)
-                else {
-                    break;
-                };
-                air.passed.push(struck.target);
-                // its projectile flies on
-                through.push(ProjectileFlight {
-                    load: ShotLoad {
-                        entity: None,
-                        ..air.load.clone()
-                    },
-                    end: FlightEnd::Struck {
-                        target: struck.target,
-                        on_head: struck.on_head,
-                        volume: struck.volume,
-                    },
-                    land_ms: now_ms,
-                });
-            }
-            None
-        } else {
-            self.first_struck(shooter, (&air.shot, air.line), stretch, (mobs, &[]), now_ms)
-        };
+        let struck = self.first_struck(shooter, (&air.shot, air.line), stretch, mobs, now_ms);
         let (end, met) = if let Some(struck) = struck {
             let end = ShotEnd::Body {
                 target: struck.target,
@@ -831,11 +777,6 @@ impl SimWorld {
             end,
             land_ms: now_ms,
         };
-        let ended = if air.passed.is_empty() {
-            Flew::Missed
-        } else {
-            Flew::Passed
-        };
         Some(match end {
             ShotEnd::Body { target, .. } => {
                 let (on_head, volume) = met;
@@ -845,8 +786,8 @@ impl SimWorld {
                     volume,
                 }))
             }
-            ShotEnd::Level { stop, .. } => ended(Some(flight(FlightEnd::Level(stop)))),
-            ShotEnd::Free => ended(None),
+            ShotEnd::Level { stop, .. } => Flew::Missed(Some(flight(FlightEnd::Level(stop)))),
+            ShotEnd::Free => Flew::Missed(None),
         })
     }
 
@@ -873,7 +814,6 @@ impl SimWorld {
             stop,
             fired_ms: now_ms,
             flown_m: 0.0,
-            passed: Vec::new(),
         });
     }
 
@@ -1293,14 +1233,13 @@ impl SimWorld {
             // so no mob of the list dies while they fly.
             let mobs = self.mob_places_now();
             for air in in_air {
-                match self.shot_flies(air, &mobs, now_ms, &mut due) {
+                match self.shot_flies(air, &mobs, now_ms) {
                     Some(Flew::On(air)) => self.shots_in_air.push(air),
                     Some(Flew::Struck(flight)) => due.push(flight),
                     Some(Flew::Missed(flight)) => {
                         results.push(Ok(AttackOutcome::Missed));
                         due.extend(flight);
                     }
-                    Some(Flew::Passed(flight)) => due.extend(flight),
                     None => {}
                 }
             }

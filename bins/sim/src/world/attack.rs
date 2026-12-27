@@ -2771,14 +2771,12 @@ impl SimWorld {
                 flight,
                 falloff,
                 drop_after_m,
-                passes_bodies,
                 ..
             } => self.fire(
                 swing,
                 Shot::projectile(range_m, radius_m, flight)
                     .with_falloff(falloff)
-                    .with_drop_after(drop_after_m)
-                    .with_passing(passes_bodies),
+                    .with_drop_after(drop_after_m),
                 position,
                 &places,
                 now_ms,
@@ -9075,53 +9073,45 @@ pub(super) mod tests {
     }
 
     /// retail: the hit comes at the landing, against the creature where it is then
-    /// The arrow flies 20 m in 0.2 s.
-    const ARROW_AWAY_M: f32 = 20.0;
-    const ARROW_NEAR_MS: u64 = 10;
-    const ARROW_THERE_MS: u64 = 250;
-    /// After the end of its range.
-    const ARROW_OVER_MS: u64 = 2_000;
-
-    /// A fight where `shot` flies from [`ARROW_AWAY_M`] east of the mob, aimed `lead_m` north of
-    /// it.
-    fn shot_in_the_air(shot: Shot, lead_m: f32) -> SimWorld {
+    #[test]
+    fn a_shot_in_the_air_meets_the_mob_where_it_is_when_it_gets_there() {
         use crate::world::mob_timeline::yaw_toward;
         use crate::world::projectile::AimLine;
 
-        let mut world = fight_at(MOB_X + ARROW_AWAY_M);
-        tick(&mut world, NOW);
-        let place = world.mobs.places(mob()).expect("a mob").0;
-        let from = Position {
-            x: place.x + ARROW_AWAY_M,
-            ..place
-        };
-        let toward = Position {
-            y: place.y + lead_m,
-            ..place
-        };
-        let aim = AimLine {
-            yaw: yaw_toward(from, toward),
-            pitch: 0.0,
-        };
-        world.send_in_air(
-            &connection(1),
-            (shot, ShotHit::plain(LIGHT)),
-            (from, aim),
-            None,
-            NOW,
-        );
-        assert!(world.projectile_flights_due(NOW + ARROW_NEAR_MS).is_empty());
-        world
-    }
-
-    #[test]
-    fn a_shot_in_the_air_meets_the_mob_where_it_is_when_it_gets_there() {
+        /// 0.2 s of flight of the arrow
+        const AWAY_M: f32 = 20.0;
         const ASIDE_M: f32 = 5.0;
+        const NEAR_MS: u64 = 10;
+        const THERE_MS: u64 = 250;
+        /// after the end of its range
+        const OVER_MS: u64 = 2_000;
         // led: aimed beside the mob, which walks there; not led: the mob walks away from the line
         for (lead_m, walk_m, hits) in [(ASIDE_M, ASIDE_M, true), (0.0, ASIDE_M, false)] {
-            let mut world = shot_in_the_air(arrow(), lead_m);
+            let mut world = fight_at(MOB_X + AWAY_M);
+            tick(&mut world, NOW);
+            let place = world.mobs.places(mob()).expect("a mob").0;
+            let from = Position {
+                x: place.x + AWAY_M,
+                ..place
+            };
+            let toward = Position {
+                y: place.y + lead_m,
+                ..place
+            };
+            let aim = AimLine {
+                yaw: yaw_toward(from, toward),
+                pitch: 0.0,
+            };
+            world.send_in_air(
+                &connection(1),
+                (arrow(), ShotHit::plain(LIGHT)),
+                (from, aim),
+                None,
+                NOW,
+            );
+            assert!(world.projectile_flights_due(NOW + NEAR_MS).is_empty());
             world.mobs.get_mut(mob()).expect("a mob").position.y += walk_m;
-            let results = world.projectile_flights_due(NOW + ARROW_THERE_MS);
+            let results = world.projectile_flights_due(NOW + THERE_MS);
             if hits {
                 assert!(
                     matches!(results[..], [Ok(AttackOutcome::Hit { .. })]),
@@ -9130,27 +9120,11 @@ pub(super) mod tests {
             } else {
                 assert!(results.is_empty(), "past it: {results:?}");
                 assert_eq!(
-                    world.projectile_flights_due(NOW + ARROW_OVER_MS),
+                    world.projectile_flights_due(NOW + OVER_MS),
                     [Ok(AttackOutcome::Missed)]
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_passing_shot_hurts_a_mob_once_and_flies_on() {
-        let mut world = shot_in_the_air(arrow().with_passing(true), 0.0);
-        let results = world.projectile_flights_due(NOW + ARROW_THERE_MS);
-        assert!(
-            matches!(results[..], [Ok(AttackOutcome::Hit { .. })]),
-            "{results:?}"
-        );
-        assert_eq!(world.shots_in_air.len(), 1);
-        for after_ms in [ARROW_THERE_MS + ARROW_NEAR_MS, ARROW_OVER_MS] {
-            let results = world.projectile_flights_due(NOW + after_ms);
-            assert!(results.is_empty(), "no second hit and no miss: {results:?}");
-        }
-        assert!(world.shots_in_air.is_empty());
     }
 
     /// a test arrow
