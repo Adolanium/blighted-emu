@@ -2566,7 +2566,10 @@ impl SimWorld {
             return None;
         }
         if health > 0.0 {
-            if let Some(mob) = self.mobs.get_mut(mob) {
+            // a heal of the same step as the death does not raise the mob
+            if let Some(mob) = self.mobs.get_mut(mob)
+                && !mob.health.is_dead()
+            {
                 mob.health.heal(amount);
             }
             return None;

@@ -8219,6 +8219,33 @@ pub(super) mod tests {
         assert!(held, "{effect}");
     }
 
+    /// `Mut_Fir_Curse3_Minor_Damage` (-0.5) kills a mob at health 1, and `AI_Heal_10percent`
+    /// comes in the same step
+    #[test]
+    fn a_heal_at_once_does_not_raise_a_mob_that_just_died() {
+        const DAMAGE: &str = "Mut_Fir_Curse3_Minor_Damage";
+        const HEAL: &str = "AI_Heal_10percent";
+        let mut world = fight();
+        let tables = nw_content::Tables {
+            status_effect_data: vec![sheet(
+                serde_json::from_value(serde_json::json!([
+                    { "status_id": DAMAGE, "health_modifier_percent": -0.5 },
+                    { "status_id": HEAL, "health": 1, "health_modifier_percent": 0.1 },
+                ]))
+                .expect("rows"),
+            )],
+            ..nw_content::Tables::default()
+        };
+        Arc::make_mut(&mut world.content).status_effects =
+            nw_content::status_effects::StatusEffectRules::from_tables(&tables);
+        let mob_of_world = world.mobs.get_mut(mob()).expect("mob");
+        mob_of_world.health = Health::at(1, mob_of_world.health.max());
+        mob_holds(&mut world, DAMAGE);
+        mob_holds(&mut world, HEAL);
+        world.pay_at_once(mob(), NOW);
+        assert!(mob_health(&mut world).is_dead());
+    }
+
     /// retail's `Dynasty_Heavy_Named_08QP08a` hits 0.875 for a row of 0.7
     #[test]
     fn a_mob_with_the_damage_buff_hits_a_quarter_harder() {
