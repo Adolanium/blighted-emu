@@ -511,7 +511,7 @@ mod tests {
     use std::sync::Arc;
 
     use nw_ai::build::Build;
-    use nw_ai::data::{AiData, Creature, FragmentLength, OwnLauncher};
+    use nw_ai::data::{AiData, CageAction, CageCondition, Creature, FragmentLength, OwnLauncher};
     use nw_ai::keys::EngineKey;
     use nw_ai::node::{AssetRef, Gates, NodeId, NodeKind, ProjectileParams};
     use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
@@ -708,12 +708,14 @@ mod tests {
         assert!(mobs.take_left().contains(&minion));
     }
 
-    /// `SummonReset` of a boss orders `Despawn`, and the tree of what it called plays
-    /// `Minion_Despawn`, whose `Death` kills it
+    /// the death move of a caller orders `Despawn`, and the tree of what it called plays
+    /// `Minion_Despawn`, whose `Death` kills it. Retail: in 102 of 134 plays the caller had died,
+    /// lost its target or reset in the 3 s before, 186 of 199 plays ended with a dead mob
     #[test]
     fn a_despawn_order_of_the_caller_kills_the_mob_it_called() {
         const DESPAWN: u32 = 3_967_816_091;
         const DESPAWN_TASK: &str = "Minion_Despawn_CAGE_Task";
+        const DEATH_MOVE: &str = "Death";
         const DESPAWN_S: f32 = 1.0;
         const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
         let death = DeathActivity {
@@ -731,6 +733,15 @@ mod tests {
         let mut data = cannon_of(build, root);
         let task = data.name_id(DESPAWN_TASK).expect("the task");
         let action = data.grids[0].action(task).expect("its action") as usize;
+        let dies = CageAction {
+            action: data.intern(DEATH_MOVE),
+            orders: vec![(CageCondition::True, DESPAWN)],
+            ..data.cage_actions[action].clone()
+        };
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.grids[0].actions.push((dies.action, index));
+        data.grids[0].aliases = vec![(dies.action, dies.action)];
+        data.cage_actions.push(dies);
         data.cage_actions[action].death = Some(death);
         data.creatures.push(Creature {
             asset: MINION,
@@ -756,7 +767,7 @@ mod tests {
         mobs.call(called, DESPAWN);
         shots(&mut mobs, 1_000);
         assert_eq!(mobs.take_own_deaths(), [], "the order of another");
-        mobs.call(caller, DESPAWN);
+        mobs.died(caller, 2_000);
         shots(&mut mobs, 2_000);
         assert_eq!(mobs.take_own_deaths(), [(called, death)]);
     }
