@@ -88,7 +88,7 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
-use self::brought::{brought_things, hit_thing, landing_thing};
+use self::brought::{brought_things, comes_with, hit_thing, landing_thing};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
     LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
@@ -2839,13 +2839,17 @@ fn ranged_shots(
         let on_hit = impact
             .as_ref()
             .and_then(|hit| hit_thing(&hit.path, hit.guid));
+        let mut brought_by_impact = None;
         let impact = impact.and_then(|impact| {
             let root = impact_bytes
                 .get(&impact.path)
                 .ok_or_else(|| "not in the paks".to_owned())
                 .and_then(|bytes| slice_root(bytes));
             match root {
-                Ok(root) => projectile_impact(decoder, &root, impact.guid),
+                Ok(root) => {
+                    brought_by_impact = comes_with(&root);
+                    projectile_impact(decoder, &root, impact.guid)
+                }
                 Err(reason) => {
                     report.skipped.insert(impact.path, reason);
                     None
@@ -2859,7 +2863,9 @@ fn ranged_shots(
             stuck_lifetime_s,
             ownership_component,
             // a hit that hurts nobody shows its thing
-            lands: lands.or(on_hit.filter(|_| impact.is_none())),
+            lands: lands
+                .or(on_hit.filter(|_| impact.is_none()))
+                .or(brought_by_impact),
             impact,
         });
     }

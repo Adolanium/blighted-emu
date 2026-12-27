@@ -34,20 +34,28 @@ pub(super) fn landing_thing(root: &Element) -> Option<[u8; 16]> {
         let slice = own.spawner.as_ref()?.slice.as_ref()?;
         is_brought_thing(&pak_path(&slice.path)).then_some(slice.guid)
     };
-    let mut landings = script
-        .entities
-        .iter()
-        .filter_map(|own| own.collision)
-        .peekable();
-    // the collision of the ball of Isabella names no entity: its spawner that waits for a
-    // trigger brings the mound
-    if landings.peek().is_none() {
-        let waits = |own: &&ScriptEntity| own.spawner.as_ref().is_some_and(|own| own.on_trigger);
-        return script.entities.iter().filter(waits).find_map(brought);
-    }
-    landings.find_map(|(entity, event)| {
+    let mut landings = script.entities.iter().filter_map(|own| own.collision);
+    let turned_on = landings.find_map(|(entity, event)| {
         let own = script.entity(entity)?;
         brought(own).filter(|_| event == TriggerEvent::Activate)
+    });
+    // else the landing reaches it another way: by a trigger (the ice blast), by a delay in
+    // between (Morgaine's potion) or with no entity named (the ball of Isabella)
+    let waits = |own: &&ScriptEntity| own.spawner.as_ref().is_some_and(|own| own.on_trigger);
+    turned_on.or_else(|| script.entities.iter().filter(waits).find_map(brought))
+}
+
+/// the thing that the slice `root` of a shot's impact brings as it comes: the pellet of the
+/// sandworm
+pub(super) fn comes_with(root: &Element) -> Option<[u8; 16]> {
+    let script = slice_script(root).ok()?;
+    let mut spawners = script
+        .entities
+        .iter()
+        .filter_map(|own| own.spawner.as_ref());
+    spawners.find_map(|own| {
+        let slice = own.slice.as_ref().filter(|_| own.on_initialize)?;
+        is_brought_thing(&pak_path(&slice.path)).then_some(slice.guid)
     })
 }
 
@@ -204,6 +212,19 @@ mod tests {
         let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, waits]);
         let ball = slice_of(vec![(1, true, vec![spawner])]);
         assert_eq!(landing_thing(&ball), Some(ASSET));
+    }
+
+    /// `sandworm_arenaencounter_wormpellet_projectile_rapid_aoe`
+    #[test]
+    fn an_impact_brings_what_its_spawner_makes_as_it_comes() {
+        const PELLET: &str =
+            "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_wormpellet.dynamicslice";
+        let names = asset_value("m_sliceAsset", ASSET, PELLET);
+        let at_once = element("m_spawnOnInitialize", &[1], Vec::new());
+        let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, at_once]);
+        let aoe = slice_of(vec![(1, true, vec![spawner])]);
+        assert_eq!(comes_with(&aoe), Some(ASSET));
+        assert_eq!(comes_with(&shot(PELLET, ACTIVATE)), None);
     }
 
     /// `m_spawnOnHitAsset` of the fireball of the fire champion

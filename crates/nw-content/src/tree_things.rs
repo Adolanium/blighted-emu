@@ -102,8 +102,9 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
     &ROWS
 }
 
-/// what a move, a shot, a spell or a tree of a boss brings and that is no creature. it runs by the
-/// deeds of its own slice ([`crate::slice_signals`]), and so does all that it brings.
+/// what a move, a shot, a spell or a tree of a boss brings. a thing runs by the deeds of its own
+/// slice ([`crate::slice_signals`]), and so does all that it brings; a creature that a shot brings
+/// is a mob like any summon.
 ///
 /// Observed (retail cards):
 /// - the sandworm (968): 32 acid spews, 10 short and 28 long pools of a bite, 5 times 8 spawners of
@@ -116,7 +117,9 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 ///   outlive it.
 /// - the fire champion: 1,223 pictures of his fireball where it hit, each 2.0 s.
 /// - Isabella: 868 mounds where her shattering ball landed, each 1.5 s.
-pub const BROUGHT_THINGS: [&str; 20] = [
+/// - what more the shots name where they land: the pedestal of the empress's pearl and the fiend
+///   of the swamp beast's egg (creatures), the ice blast, Morgaine's pool and the worm pellet.
+pub const BROUGHT_THINGS: [&str; 25] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -137,6 +140,11 @@ pub const BROUGHT_THINGS: [&str; 20] = [
     "slices/characters/bt/test_corruption_mound.dynamicslice",
     "slices/characters/spellslices/evilknight_firechampion/evil_knight_fire_champion_fireball_impact.dynamicslice",
     "slices/characters/worldboss/firechampion/evil_knight_fire_champion_worldboss_fireball_impact.dynamicslice",
+    "slices/characters/dynasty_empress_solo_pearl_pedestal.dynamicslice",
+    "slices/characters/trialboss/avarice/unstable_swamp_fiend_avarice.dynamicslice",
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_ice_attack_aoe.dynamicslice",
+    "slices/characters/soultrial/morgaine/ai_morgaine_poison_pool.dynamicslice",
+    "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_wormpellet.dynamicslice",
 ];
 
 /// whether `path` is one of [`BROUGHT_THINGS`]
