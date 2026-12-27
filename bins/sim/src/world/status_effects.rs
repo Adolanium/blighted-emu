@@ -1387,19 +1387,6 @@ impl StatusEffects {
         (PLAIN_POTENCY - absorbed + weakness).max(0.0)
     }
 
-    /// The share of a hit of damage type `tag` that those held effects among `crcs` let through:
-    /// one less their absorption, at least 0.
-    pub(super) fn let_through_of(&self, rules: &StatusEffectRules, tag: u8, crcs: &[u32]) -> f64 {
-        let held = self.stacked_rules(rules);
-        let guards = held.filter(|(rule, _)| crcs.contains(&rule.crc));
-        let absorbed: f64 = guards
-            .flat_map(|(rule, _)| &rule.absorption)
-            .filter(|(damage_type, _)| *damage_type == tag)
-            .map(|(_, share)| share)
-            .sum();
-        (PLAIN_POTENCY - absorbed).max(0.0)
-    }
-
     /// One plus the sum of `value` over the held effects, at least 0: the multiple of a rate the
     /// effects raise or lower.
     fn scale_of(&self, rules: &StatusEffectRules, value: impl Fn(&StatusEffectRule) -> f64) -> f64 {
