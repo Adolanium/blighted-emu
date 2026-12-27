@@ -1026,8 +1026,10 @@ pub struct Mobs {
     held: FxHashMap<u64, HeldEffects>,
     /// The players that are stealthed now ([`Mobs::set_stealthed`]).
     stealthed: Vec<u64>,
-    /// the players at death's door now ([`Mobs::set_downed`])
+    /// the players at death's door now ([`Mobs::set_fallen`])
     downed: Vec<u64>,
+    /// the dead players ([`Mobs::set_fallen`])
+    dead: Vec<Seen>,
     /// The status effects the mobs' trees put on them (`true`) or took off since the last
     /// [`Mobs::take_status_changes`]: (mob, effect id, put on).
     status_changes: Vec<(u64, String, bool)>,
@@ -1273,6 +1275,8 @@ struct TickView<'a> {
     stealthed: &'a [u64],
     /// the players at death's door
     downed: &'a [u64],
+    /// the dead players
+    dead: &'a [Seen],
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
 }
@@ -1331,7 +1335,7 @@ impl TickView<'_> {
         {
             return step;
         }
-        let seen = self.seen(index, mob.position);
+        let mut seen = self.seen(index, mob.position);
         step.sleeps = seen.is_empty();
         if !step.sleeps {
             mob.near_ms = self.now_ms;
@@ -1346,6 +1350,13 @@ impl TickView<'_> {
         if mind.target().is_some() {
             mob.near_ms = self.now_ms;
         }
+        let dead = mind.target().and_then(|target| {
+            let mut dead = self.dead.iter();
+            let player = dead.find(|player| player.entity == target)?;
+            (player.position.horizontal_distance(mob.position) <= self.wake_m).then_some(*player)
+        });
+        seen.extend(dead);
+        mind.set_dead_target(dead.map(|player| player.entity));
         let around = Surroundings {
             now_ms: self.now_ms,
             seen: &seen,
@@ -1447,6 +1458,7 @@ impl Mobs {
             held: FxHashMap::default(),
             stealthed: Vec::new(),
             downed: Vec::new(),
+            dead: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
             self_hits: Vec::new(),
@@ -2869,6 +2881,7 @@ impl Mobs {
                 held: &self.held,
                 stealthed: &self.stealthed,
                 downed: &self.downed,
+                dead: &self.dead,
                 paths: self.paths.as_ref(),
             };
             let fighting = trees
@@ -3025,10 +3038,11 @@ impl Mobs {
         self.stealthed = players;
     }
 
-    /// the players at death's door now: a boss whose foes are all down wins
-    /// ([`TreeMind::set_downed`])
-    pub fn set_downed(&mut self, players: Vec<u64>) {
-        self.downed = players;
+    /// the players at death's door now, and the dead ones: a mob ends a player who is down when
+    /// nobody else is there, a boss whose foes are all down wins ([`TreeMind::set_downed`], [`TreeMind::set_dead_target`])
+    pub fn set_fallen(&mut self, downed: Vec<u64>, dead: Vec<Seen>) {
+        self.downed = downed;
+        self.dead = dead;
     }
 
     /// The status effects the sim holds on each mob whose effects changed, for the mobs' next
@@ -3693,7 +3707,17 @@ impl Mobs {
         }
     }
 
-    /// Every mob forgets `player` (it left, died or handed off).
+    /// `player` died: a mob with a pace forgets it, one with a tree keeps it while there is nobody
+    /// else ([`TreeMind::set_dead_target`])
+    pub fn player_died(&mut self, player: u64) {
+        for index in &self.awake {
+            if let Some(Mind::Chase(brain)) = self.live.get_mut(index).map(|mob| &mut mob.mind) {
+                brain.forget(player);
+            }
+        }
+    }
+
+    /// Every mob forgets `player` (it left, came back to life or handed off).
     pub fn forget(&mut self, player: u64) {
         for index in &self.awake {
             if let Some(mob) = self.live.get_mut(index) {
@@ -6478,6 +6502,48 @@ mod retail_tests {
             *seen = Some(shown.serial);
             out.push(fragment.to_owned());
         }
+    }
+
+    /// a mob ends a player who is down as retail does: a fidget, 1.5 s of idle, then its finisher
+    /// (recording 874: `Combat_Fidget` 0.51 s after the fall, `Combat_Idle` 2.32 s, `Attack_Bite`
+    /// 3.78 s). it keeps the dead player until the player is gone
+    #[test]
+    fn a_retail_chameleon_finishes_a_player_who_is_down() {
+        const ID: &str = "Chameleon";
+        const ASSET: &str = "c3d0d74ae4255f5a956f6b2c36e35d16";
+        const FALL_MS: u64 = 3_000;
+        const DOWN_MS: u64 = 12_000;
+        const FINISH: [&str; 3] = ["Combat_Fidget", "Combat_Idle", "Attack_Bite"];
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(ASSET))],
+        );
+        let player = player_at(SPAWN_X + 2.0);
+        let (mut fragments, mut serial) = (Vec::new(), None);
+        for now in (0..FALL_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[player], now, &Flat, 1);
+            played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+        }
+        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "{fragments:?}");
+        mobs.set_fallen(vec![PLAYER], Vec::new());
+        fragments.clear();
+        for now in (FALL_MS..FALL_MS + DOWN_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[player], now, &Flat, 1);
+            played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+        }
+        assert!(
+            fragments.windows(FINISH.len()).any(|run| run == FINISH),
+            "{fragments:?}"
+        );
+        let died = FALL_MS + DOWN_MS;
+        mobs.set_fallen(Vec::new(), vec![player]);
+        for step in 0..10 {
+            mobs.tick(&[], died + step * TICK_MS, &Flat, 1);
+        }
+        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "nobody else");
+        mobs.set_fallen(Vec::new(), Vec::new());
+        mobs.tick(&[], died + 10 * TICK_MS, &Flat, 1);
+        assert_eq!(mobs.target(mob_entity(0)), None, "the player is gone");
     }
 
     /// Retail: 73 to 89 % of the stuns of players started the mob's fragment `Stun` 0.43 to

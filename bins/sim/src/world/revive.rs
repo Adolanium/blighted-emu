@@ -206,7 +206,9 @@ impl SimWorld {
 mod tests {
     use nw_messages::client_input::REVIVE_PLAYER_KIND;
 
+    use super::super::attack::Life;
     use super::*;
+    use crate::mob_ai::Seen;
     use crate::world::tests::{connection, join, world};
 
     /// A lethal hit.
@@ -383,20 +385,21 @@ mod tests {
         assert_eq!(revived.health.current(), REVIVED_HEALTH);
     }
 
-    /// a mob still sees a player at death's door, as one who is down; a dead one it does not see
+    /// a mob knows a player at death's door as one who is down, and a dead one as dead
     #[test]
     fn the_mobs_know_who_is_down() {
         let known = |world: &mut SimWorld| {
-            let seen = world.players_seen();
-            let sees = seen.iter().any(|player| player.entity == DEAD);
-            (sees, world.players_downed())
+            let sees = |seen: &Seen| seen.entity == DEAD;
+            let mut players = world.players_and_lives().into_iter();
+            let life = players.find_map(|(seen, life)| sees(&seen).then_some(life));
+            (life, world.players_seen().iter().any(sees))
         };
         let mut world = door_world();
-        assert_eq!(known(&mut world), (true, vec![]));
+        assert_eq!(known(&mut world), (Some(Life::Alive), true));
         world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
-        assert_eq!(known(&mut world), (true, vec![DEAD]));
+        assert_eq!(known(&mut world), (Some(Life::DeathsDoor), true));
         world.tick_deaths_door(NOW + DOOR_MS);
-        assert_eq!(known(&mut world), (false, vec![]));
+        assert_eq!(known(&mut world), (Some(Life::Dead), false));
     }
 
     /// The own vitals the client of `DEAD` gets from `from_ms` to `to_ms`.

@@ -288,7 +288,7 @@ pub use gm_chat::{GmChat, answer_lines};
 pub use gm_elsewhere::Elsewhere;
 pub use war_fight::CAPTURE_RADIUS_M as WAR_CAPTURE_RADIUS_M;
 
-use attack::{PendingMobSwing, Vitals};
+use attack::{Life, PendingMobSwing, Vitals};
 
 use crate::combat::{AttackOutcome, AttackRefusal, CombatSettings};
 use crate::login::{SessionIds, WorldIds, level_change_messages, login_level_info, login_messages};
@@ -3629,50 +3629,57 @@ impl SimWorld {
     /// The players a mob may meet, of this sim and of the ghosts near it: a downed one too, as a
     /// mob's hit finishes it (retail `NH-MSQ-5.1`), but no dead one.
     fn players_seen(&mut self) -> Vec<Seen> {
+        let players = self.players_and_lives().into_iter();
+        players
+            .filter(|(_, life)| *life != Life::Dead)
+            .map(|(seen, _)| seen)
+            .collect()
+    }
+
+    /// every player of this sim and of the ghosts near it, with its life
+    fn players_and_lives(&mut self) -> Vec<(Seen, Life)> {
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        let own = query
-            .iter(&self.world)
-            .filter(|(_, _, vitals)| !vitals.is_dead())
-            .map(|(player, body, _)| Seen {
+        let own = query.iter(&self.world).map(|(player, body, vitals)| {
+            let seen = Seen {
                 entity: player.number,
                 position: body.motion.position(),
                 facing: player.body_facing(),
-            });
+            };
+            (seen, vitals.life())
+        });
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
-        let next_door = ghosts
-            .filter(|ghost| {
-                ghost.mob.is_none()
-                    && ghost
-                        .player
-                        .as_ref()
-                        .is_none_or(|player| player.health > 0 || player.downed)
-            })
-            .map(|ghost| Seen {
+        let next_door = ghosts.filter(|ghost| ghost.mob.is_none()).map(|ghost| {
+            let player = ghost.player.as_ref();
+            let seen = Seen {
                 entity: ghost.entity,
                 position: ghost.position,
-                facing: ghost.player.as_ref().and_then(|player| player.facing),
-            });
-        own.chain(next_door).collect()
-    }
-
-    /// those of [`Self::players_seen`] who are at death's door
-    fn players_downed(&mut self) -> Vec<u64> {
-        let mut query = self.world.query::<(&Player, &Vitals)>();
-        let own = query
-            .iter(&self.world)
-            .filter(|(_, vitals)| vitals.downed())
-            .map(|(player, _)| player.number);
-        let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
-        let next_door = ghosts
-            .filter(|ghost| ghost.player.as_ref().is_some_and(|player| player.downed))
-            .map(|ghost| ghost.entity);
+                facing: player.and_then(|player| player.facing),
+            };
+            let life = match player {
+                Some(player) if player.downed => Life::DeathsDoor,
+                Some(player) if player.health == 0 => Life::Dead,
+                _ => Life::Alive,
+            };
+            (seen, life)
+        });
         own.chain(next_door).collect()
     }
 
     /// Runs the mobs with the living players of this sim and the player ghosts of others; each
     /// mob reads the status effects held on it, and those its tree put on it join them.
     fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
-        let seen = self.players_seen();
+        let mut seen = Vec::new();
+        let (mut downed, mut dead) = (Vec::new(), Vec::new());
+        for (player, life) in self.players_and_lives() {
+            match life {
+                Life::Alive => seen.push(player),
+                Life::DeathsDoor => {
+                    downed.push(player.entity);
+                    seen.push(player);
+                }
+                Life::Dead => dead.push(player),
+            }
+        }
         self.forget_gone_objects();
         self.share_mob_effects();
         let stealthed = self
@@ -3683,8 +3690,7 @@ impl SimWorld {
             .map(|player| player.number)
             .collect();
         self.mobs.set_stealthed(stealthed);
-        let downed = self.players_downed();
-        self.mobs.set_downed(downed);
+        self.mobs.set_fallen(downed, dead);
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);

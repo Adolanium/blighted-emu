@@ -5,7 +5,8 @@
 //!
 //! Observed (24,923 picks and 24,153 drops of 1,015 retail ledgers): every kind of mob sends
 //! them, the look target changes with the pick (median 10 ms), and the drop comes at the mob's
-//! death, at the player's death, at another target and when the mob gives up, in view or not.
+//! death, at another target, when the mob gives up, in view or not, and for a dead player with
+//! nobody else near when that player comes back (`fallen.py`: 394 of 453 drops).
 //! Findings `2026-12-26-target-messages.md`.
 
 use std::collections::{BTreeSet, HashMap};
@@ -111,7 +112,8 @@ mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
 
     use super::super::tests::{
-        BORDER_X, CELL_M, NOW, join, messages_to, slot, table, test_spawn, tick, world_with_spawns,
+        BORDER_X, CELL_M, NOW, connection, join, messages_to, slot, table, test_spawn, tick,
+        world_with_spawns,
     };
     use super::*;
     use crate::mobs::mob_entity;
@@ -120,6 +122,8 @@ mod tests {
     const TICK_MS: u64 = 33;
     /// More than any test mob has.
     const LETHAL: u32 = 1_000_000;
+    /// long enough after a death for a respawn
+    const RESPAWN_MS: u64 = 2_000;
 
     /// The picks (true) and drops (false) that player [`PLAYER`] gets in the tick at `now`.
     fn told(world: &mut SimWorld, now: u64) -> Vec<(bool, TargetMsg)> {
@@ -170,14 +174,21 @@ mod tests {
     }
 
     #[test]
-    fn a_mob_drops_a_player_who_dies() {
+    fn a_mob_drops_a_dead_player_who_comes_back() {
         let mob = mob_entity(0);
         let (mut world, _) = fight();
         let died = NOW + 10 * TICK_MS;
         world.apply_hit(PLAYER, mob, LETHAL, 0, died);
-        let told = told_over(&mut world, died, 10);
+        assert_eq!(told_over(&mut world, died, 10), [], "there is nobody else");
+        assert_eq!(world.mobs.target(mob), Some(PLAYER));
+        world
+            .request_respawn(&connection(PLAYER), None, died + RESPAWN_MS)
+            .expect("respawn");
         assert_eq!(world.mobs.target(mob), None);
-        assert_eq!(told, [(false, target_message(PLAYER, mob))]);
+        assert_eq!(
+            told(&mut world, died + RESPAWN_MS),
+            [(false, target_message(PLAYER, mob))]
+        );
     }
 
     /// A mob of the next sim that targets the player tells it too.

@@ -27,8 +27,9 @@
 //!   long to reach a new target before `UnreachableTargetLeash` sends it home). It stands still
 //!   while no search gave an answer ([`MindState::unreached_ms`]).
 //! - `Target_Score`: [`HELD_TARGET_SCORE`] while it has a target.
-//! - `Target_Vitals_State`, `Vitals_State`: 4 while alive (Inferred: the trees name the test
-//!   `$Target_Vitals_State Equal 4` "HasAliveTarget", 154 times; a dead player is no target).
+//! - `Target_Vitals_State`: 4 alive, 1 at death's door, 3 dead (game data: the trees name their tests
+//!   "HasAliveTarget" 4, "HasDownedTarget" 1 and "HasDeadOrDownedTarget" 1 or 3). `Vitals_State`:
+//!   always 4.
 //! - `Health_Percent`: 0 to 100 (Observed: the trees compare it with 5 to 100, and 33.33 and
 //!   66.67 for thirds).
 //! - `Spawn_Pos`, `Last_Damage_Pos`, `Full_Body_Reaction`, `Waypoint_Pos`, `Waypoint_Duration`.
@@ -203,6 +204,8 @@ const ALIVE_VITALS_STATE: i64 = 4;
 /// `Target_Vitals_State` of a player at death's door (game data: `HasDownedTarget` of the leash
 /// wants it before the finisher).
 const DOWNED_VITALS_STATE: i64 = 1;
+/// `Target_Vitals_State` of a dead player (game data: `HasDeadOrDownedTarget` wants 1 or 3).
+const DEAD_VITALS_STATE: i64 = 3;
 /// The vitals state filter of an `EntityQueryCondition` that filters nothing (Inferred: "Check
 /// For Players" holds it in `MatchingVitalsState` and in `NotMatchingVitalsState` at once).
 const NO_VITALS_STATE_FILTER: i64 = 6;
@@ -1910,7 +1913,7 @@ impl Summon {
 pub struct Surroundings<'a> {
     /// The sim time.
     pub now_ms: u64,
-    /// The players it may take as targets.
+    /// The players it may take as targets, and its own dead target ([`TreeMind::set_dead_target`]).
     pub seen: &'a [Seen],
     /// The level's ground: the terrain and the level collision's structures.
     pub ground: &'a (dyn Ground + Sync),
@@ -2084,6 +2087,8 @@ struct MindState {
     stealthed: Vec<u64>,
     /// the players near it at death's door ([`TreeMind::set_downed`])
     downed: Vec<u64>,
+    /// its target, when that player is dead ([`TreeMind::set_dead_target`])
+    dead: Option<u64>,
     /// Its vitals row's difficulty tier ([`TreeMind::set_difficulty_tier`]).
     difficulty_tier: Option<u32>,
     /// The place it guards ([`SpawnAi::guard_objective`]).
@@ -3205,6 +3210,17 @@ impl MindState {
         })
     }
 
+    /// the `Target_Vitals_State` of `player`
+    fn life_of(&self, player: u64) -> i64 {
+        if self.dead == Some(player) {
+            DEAD_VITALS_STATE
+        } else if self.downed.contains(&player) {
+            DOWNED_VITALS_STATE
+        } else {
+            ALIVE_VITALS_STATE
+        }
+    }
+
     /// Picks the target by a rule of our own (Inferred), not by the points of the slice's
     /// targeting profile: where the two differ, this rule names the retail target far more often
     /// (first picks with no damage done: 708 of 1,037 against 117 for the points multiplied and
@@ -3214,6 +3230,13 @@ impl MindState {
     /// (`LockTargetSelection`); else the top threat that it may see; else, for a mob that is not
     /// `passive`, the nearest player in its ambient vision cone (the slice profile: the angle from
     /// its facing to each side, and its distance).
+    ///
+    /// a target who falls (down or dead) is kept while there is nobody else, or while the tree
+    /// locks it, and nobody picks a fallen player anew. Observed (`fallen.py`, 651 falls of the
+    /// recorded player): with no other player near, 394 of 453 drops came in the last second
+    /// before that player was back, up to 30 s after the fall; with others near, 91 of 174 came
+    /// within 3 s, and the 9 of them with a known time of death all came before it. New picks of
+    /// him (`fallenpicks.py`): 21 in 8,158 s fallen, 24,603 in 174,368 s alive
     ///
     /// The combat vision distance does not end a chase (Observed, `aggro/chase.py` over the 19
     /// MSQ ledgers, 2026-11-12: of 147 retail mobs that walked home alive, half still ran at the
@@ -3245,10 +3268,17 @@ impl MindState {
             .filter(|player| !self.spared.contains(&player.entity))
             .copied()
             .collect();
-        let seen: &[Seen] = if self.resetting(ai) { &[] } else { &open };
+        let open = if self.resetting(ai) { Vec::new() } else { open };
+        let (fallen, seen): (Vec<Seen>, Vec<Seen>) = open
+            .into_iter()
+            .partition(|player| self.life_of(player.entity) != ALIVE_VITALS_STATE);
+        let seen = seen.as_slice();
         let near = |entity: u64| seen.iter().find(|player| player.entity == entity).copied();
-        let had = self.target;
-        if self.target.is_some_and(|target| near(target).is_none()) {
+        let (had, had_reason) = (self.target, self.target_reason);
+        let kept = fallen.into_iter().find(|player| had == Some(player.entity));
+        if self.target.is_some_and(|target| near(target).is_none())
+            && !(self.locked && kept.is_some())
+        {
             self.target = None;
             self.target_reason = Some(TargetReason::OutOfSight);
         }
@@ -3301,6 +3331,10 @@ impl MindState {
                 })
                 .or(self.target_reason);
         }
+        let kept = kept.filter(|_| self.target.is_none() || self.target == had);
+        if kept.is_some() {
+            (self.target, self.target_reason) = (had, had_reason);
+        }
         if self.target.is_some() && had.is_none() {
             // The fight takes over from the damage reaction (Inferred).
             self.last_damage = None;
@@ -3316,7 +3350,7 @@ impl MindState {
             self.unsure_ms = None;
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
-        let target = self.target.and_then(near).map(|player| {
+        let target = kept.or_else(|| self.target.and_then(near)).map(|player| {
             let position = self.manual.unwrap_or(player.position);
             let known = self.known_place(around.now_ms, position);
             self.target_known_at = Some(known);
@@ -4535,6 +4569,7 @@ impl TreeMind {
                 stealth_senses: None,
                 stealthed: Vec::new(),
                 downed: Vec::new(),
+                dead: None,
                 difficulty_tier: None,
                 guard_objective: spawn_ai
                     .and_then(|overrides| overrides.guard_objective)
@@ -5560,6 +5595,12 @@ impl TreeMind {
     /// the players near it that are at death's door now
     pub fn set_downed(&mut self, players: Vec<u64>) {
         self.state.downed = players;
+    }
+
+    /// its target, when that player is dead and among the seen ([`Surroundings::seen`]): it keeps
+    /// the player while it finds nobody else
+    pub const fn set_dead_target(&mut self, player: Option<u64>) {
+        self.state.dead = player;
     }
 
     /// a look over the leg it walks
@@ -6864,7 +6905,7 @@ impl World for View<'_> {
             }
             EngineKey::TargetVitalsState => {
                 target?;
-                Value::Int(ALIVE_VITALS_STATE)
+                Value::Int(state.life_of(state.target?))
             }
             EngineKey::VitalsState => Value::Int(ALIVE_VITALS_STATE),
             EngineKey::TimeSinceTargetReachable => {
@@ -7009,8 +7050,7 @@ impl World for View<'_> {
         // operand is the placeholder text `Unused`) with their right operand. A state of 6
         // (past the last state: both fields of "Check For Players" hold it) is no filter, and a
         // radius of 0 is the node's limit of 200 m. The threat filter is 2 with an empty text
-        // in every node (Inferred: no filter). No dead entity is known here (Unknown: the states
-        // of the dead).
+        // in every node (Inferred: no filter). Of the dead it knows its own target only.
         // a player at death's door is not alive. Observed (`victorymark.py`): at 36 retail starts
         // of a boss's `Victory` the player was down 30 times, dead 6 times and never alive
         let state = |param: &Param| match param.resolve(&board) {
@@ -7044,13 +7084,7 @@ impl World for View<'_> {
                 .seen
                 .iter()
                 .filter(|player| {
-                    let downed = self.state.downed.contains(&player.entity);
-                    within(player.position)
-                        && wanted(if downed {
-                            DOWNED_VITALS_STATE
-                        } else {
-                            ALIVE_VITALS_STATE
-                        })
+                    within(player.position) && wanted(self.state.life_of(player.entity))
                 })
                 .count()
         } else {
@@ -10936,6 +10970,81 @@ mod tests {
         assert!(!finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it is down");
         assert!(finds(&mind, &seen[..1], DOWNED_VITALS_STATE));
         assert!(finds(&mind, &seen, ALIVE_VITALS_STATE), "one stands");
+        mind.set_dead_target(Some(DOWN));
+        assert!(!finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it is dead");
+        assert!(finds(&mind, &seen[..1], DEAD_VITALS_STATE));
+    }
+
+    /// a mob keeps a target who is down or dead, and its tree knows it, until another player is there
+    /// (a tree that locks its target ends its move first) or the fallen one is gone
+    #[test]
+    fn a_mob_keeps_its_fallen_target_while_there_is_nobody_else() {
+        use super::test_support::TEST_SIGHT_M;
+        const FALLEN: u64 = 7;
+        const OTHER: u64 = 8;
+        const STEP_MS: u64 = 100;
+        let ai = test_ai(&[]);
+        let ground = FlatGround(GROUND_Z);
+        let [fallen, other] = [FALLEN, OTHER].map(|entity| Seen {
+            entity,
+            position: east(TEST_SIGHT_M - 1.0),
+            facing: None,
+        });
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut now_ms = 0;
+        let mut sees = |mind: &mut TreeMind, seen: &[Seen]| {
+            let around = alone_with(now_ms, seen, &ground);
+            let known = mind.state.perceive(&ai, START, false, &around).target;
+            now_ms += STEP_MS;
+            let mut view = mind.state.view(&ai, START, now_ms, false);
+            view.target = known;
+            (
+                mind.target(),
+                view.engine_value(EngineKey::TargetVitalsState),
+            )
+        };
+        let state = |state: i64| Some(Value::Int(state));
+        assert_eq!(
+            sees(&mut mind, &[fallen]),
+            (Some(FALLEN), state(ALIVE_VITALS_STATE))
+        );
+        mind.set_downed(vec![FALLEN]);
+        assert_eq!(
+            sees(&mut mind, &[fallen]),
+            (Some(FALLEN), state(DOWNED_VITALS_STATE))
+        );
+        let mut group = mind.clone();
+        group.state.locked = true;
+        assert_eq!(
+            sees(&mut group, &[fallen, other]),
+            (Some(FALLEN), state(DOWNED_VITALS_STATE)),
+            "its tree locks it"
+        );
+        group.state.locked = false;
+        assert_eq!(
+            sees(&mut group, &[fallen, other]),
+            (Some(OTHER), state(ALIVE_VITALS_STATE))
+        );
+        mind.set_downed(Vec::new());
+        mind.set_dead_target(Some(FALLEN));
+        assert_eq!(
+            sees(&mut mind, &[fallen]),
+            (Some(FALLEN), state(DEAD_VITALS_STATE))
+        );
+        let mut left = mind.clone();
+        left.set_dead_target(None);
+        assert_eq!(sees(&mut left, &[]), (None, None), "the player is gone");
+        assert_eq!(
+            sees(&mut mind, &[fallen, other]),
+            (Some(OTHER), state(ALIVE_VITALS_STATE))
+        );
+        let mut fresh = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        fresh.set_downed(vec![FALLEN]);
+        assert_eq!(
+            sees(&mut fresh, &[fallen]),
+            (None, None),
+            "never its target"
+        );
     }
 
     /// Its tree knows the target where it stood 0.3 s ago; a new target at once.

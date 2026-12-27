@@ -4,8 +4,9 @@
 //! [`SimWorld::attack`] is the one attack of a player: it checks the attack (parent spec section
 //! 9: range and attack rate), rolls the hit, and applies it with [`SimWorld::apply_hit`], which
 //! mob attacks and hits from other sims use too. A player at 0 health is dead: it cannot move or
-//! attack, every mob forgets it, its character is saved at once, and it lives again with full
-//! health where it died when its client asks (M6-B spec section 8).
+//! attack, a mob keeps it as its target only while there is nobody else
+//! ([`crate::mob_ai::TreeMind::set_dead_target`]), its character is saved at once, and it lives again
+//! with full health where it died when its client asks (M6-B spec section 8).
 //!
 //! Hits and deaths send messages (M6-B spec section 7): a hit made sends the attacker a 2071, a
 //! hit applied on a player sends it a 3601, and a death a 4299. A mob's melee hit on a player
@@ -3078,7 +3079,8 @@ impl SimWorld {
         }
         let entity = self.player_by_number(target)?;
         let player = self.world.get::<Player>(entity)?;
-        if player.frozen || self.takes_no_damage(entity) {
+        let dead = self.world.get::<Vitals>(entity).is_none_or(Vitals::is_dead);
+        if dead || player.frozen || self.takes_no_damage(entity) {
             return None;
         }
         let connection = player.connection.clone();
@@ -3189,7 +3191,7 @@ impl SimWorld {
         duel || self.content.deaths_door.takes(mode, gap)
     }
 
-    /// Player `entity` (`target`) died to `attacker`: its mobs forget it, its quests count the
+    /// Player `entity` (`target`) died to `attacker`: its mobs hear of it, its quests count the
     /// death, its worn items wear, its weapon goes away, its departure is saved and its client
     /// gets its death recap.
     pub(super) fn player_died(
@@ -3199,7 +3201,7 @@ impl SimWorld {
         attacker: u64,
         connection: ConnectionRef,
     ) {
-        self.mobs.forget(target);
+        self.mobs.player_died(target);
         if let Some(player) = self.world.get::<Player>(entity) {
             let at = player.tracked.position();
             tracing::info!(
@@ -10091,7 +10093,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_dead_player_is_forgotten_by_mobs() {
+    fn a_mob_keeps_its_dead_target_until_the_player_lives_again() {
         let mut world = fight();
         world
             .attack(&connection(1), mob(), LIGHT, NOW)
@@ -10100,8 +10102,16 @@ pub(super) mod tests {
         assert_eq!(world.mobs.target(mob()), Some(1), "its attacker");
         world.apply_hit(1, mob(), LETHAL, 0, NOW + TICK_MS);
         tick(&mut world, NOW + 2 * TICK_MS);
+        assert_eq!(world.mobs.target(mob()), Some(1), "there is nobody else");
+        assert_eq!(
+            world.apply_hit(1, mob(), LETHAL, 0, NOW + 2 * TICK_MS),
+            None
+        );
+        let back = NOW + TICK_MS + MIN_RESPAWN_MS;
+        world
+            .request_respawn(&connection(1), None, back)
+            .expect("respawn");
         assert_eq!(world.mobs.target(mob()), None);
-        assert_eq!(world.mobs.state(mob()), Some(MobState::Idle));
     }
 
     #[test]
