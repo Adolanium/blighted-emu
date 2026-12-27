@@ -1118,7 +1118,17 @@ impl SimWorld {
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
     /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
     pub(super) fn attack_places(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
-        let mut places = self.target_places();
+        let mobs = self.target_places();
+        self.places_met_by(entity, mobs)
+    }
+
+    /// `places` of the mobs with everything else that an attack of player `entity` can meet
+    /// ([`SimWorld::attack_places`]).
+    pub(super) fn places_met_by(
+        &mut self,
+        entity: Entity,
+        mut places: Vec<(u64, Position, Capsule)>,
+    ) -> Vec<(u64, Position, Capsule)> {
         if let Some(from) = self
             .world
             .get::<Body>(entity)
@@ -2651,15 +2661,28 @@ impl SimWorld {
             .map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon)
     }
 
+    /// Every living, not returning mob, here or a ghost, with its place and body.
+    fn living_mobs(&mut self) -> Vec<(u64, Position, Capsule)> {
+        self.mob_states()
+            .filter(|(_, _, state)| state.health > 0 && !state.returning)
+            .map(|(mob, at, _)| (mob, at, self.mobs.capsule(mob)))
+            .collect()
+    }
+
+    /// [`SimWorld::target_places`] with each mob only where it is now: what a shot in the air
+    /// meets.
+    pub(super) fn mob_places_now(&mut self) -> Vec<(u64, Position, Capsule)> {
+        self.living_mobs()
+            .into_iter()
+            .map(|(mob, at, body)| (mob, self.mobs.body_centre(mob, at), body))
+            .collect()
+    }
+
     /// Every living, not returning mob, here or a ghost, with its body, centred
     /// ([`crate::mobs::Mobs::body_centre`]) at each place where it stood in the look-back
     /// ([`super::mob_trail`]): the client shows it a little behind the server.
     pub(super) fn target_places(&mut self) -> Vec<(u64, Position, Capsule)> {
-        let candidates: Vec<(u64, Position, Capsule)> = self
-            .mob_states()
-            .filter(|(_, _, state)| state.health > 0 && !state.returning)
-            .map(|(mob, at, _)| (mob, at, self.mobs.capsule(mob)))
-            .collect();
+        let candidates = self.living_mobs();
         let places: Vec<(u64, Position, Capsule)> = candidates
             .iter()
             .flat_map(|(mob, at, body)| {
@@ -2853,6 +2876,11 @@ impl SimWorld {
             effects,
             ..ShotHit::plain(damage_row)
         };
+        if shot.flies() {
+            let spell = spell.map(|(spell, caster)| (spell.clone(), caster));
+            self.send_in_air(&swing.attacker, (shot, hit), (position, line), spell, now_ms);
+            return Vec::new();
+        }
         let (outcomes, end) = self.cast(
             &swing.attacker,
             (shot, hit),
@@ -9032,6 +9060,61 @@ pub(super) mod tests {
         for shot in 1..=2 {
             let dealt = shot_deals(&mut world, arrow(), mob());
             assert_eq!(dealt.len(), 1, "shot {shot}");
+        }
+    }
+
+    /// retail: the hit comes at the landing, against the creature where it is then
+    #[test]
+    fn a_shot_in_the_air_meets_the_mob_where_it_is_when_it_gets_there() {
+        use crate::world::mob_timeline::yaw_toward;
+        use crate::world::projectile::AimLine;
+
+        /// 0.2 s of flight of the arrow
+        const AWAY_M: f32 = 20.0;
+        const ASIDE_M: f32 = 5.0;
+        const NEAR_MS: u64 = 10;
+        const THERE_MS: u64 = 250;
+        /// after the end of its range
+        const OVER_MS: u64 = 2_000;
+        // led: aimed beside the mob, which walks there; not led: the mob walks away from the line
+        for (lead_m, walk_m, hits) in [(ASIDE_M, ASIDE_M, true), (0.0, ASIDE_M, false)] {
+            let mut world = fight_at(MOB_X + AWAY_M);
+            tick(&mut world, NOW);
+            let place = world.mobs.places(mob()).expect("a mob").0;
+            let from = Position {
+                x: place.x + AWAY_M,
+                ..place
+            };
+            let toward = Position {
+                y: place.y + lead_m,
+                ..place
+            };
+            let aim = AimLine {
+                yaw: yaw_toward(from, toward),
+                pitch: 0.0,
+            };
+            world.send_in_air(
+                &connection(1),
+                (arrow(), ShotHit::plain(LIGHT)),
+                (from, aim),
+                None,
+                NOW,
+            );
+            assert!(world.projectile_flights_due(NOW + NEAR_MS).is_empty());
+            world.mobs.get_mut(mob()).expect("a mob").position.y += walk_m;
+            let results = world.projectile_flights_due(NOW + THERE_MS);
+            if hits {
+                assert!(
+                    matches!(results[..], [Ok(AttackOutcome::Hit { .. })]),
+                    "{results:?}"
+                );
+            } else {
+                assert!(results.is_empty(), "past it: {results:?}");
+                assert_eq!(
+                    world.projectile_flights_due(NOW + OVER_MS),
+                    [Ok(AttackOutcome::Missed)]
+                );
+            }
         }
     }
 

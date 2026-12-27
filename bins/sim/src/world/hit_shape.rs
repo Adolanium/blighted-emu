@@ -262,17 +262,16 @@ impl PlacedVolume {
 }
 
 /// The hit volume of `volumes` that a sphere of `radius_m` on the way `ends` touches first (the
-/// first of equals); `None` when it touches none.
+/// first of equals), and the share of the way at which it does; `None` when it touches none.
 pub(super) fn first_touched(
     volumes: &[PlacedVolume],
     ends: [Vec3; 2],
     radius_m: f32,
-) -> Option<MetVolume> {
+) -> Option<(MetVolume, f32)> {
     volumes
         .iter()
         .filter_map(|volume| Some((volume.met, volume.first_touch(ends, radius_m)?)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(met, _)| met)
 }
 
 /// The hit volume of `volumes` nearest by `gap` (the first of equals); `None` without volumes.
@@ -826,7 +825,7 @@ mod tests {
                 ends,
                 radius_m,
             )
-            .map(|met| (met.index, met.headshot))
+            .map(|(met, _)| (met.index, met.headshot))
         };
         assert_eq!(first(&[], 0.0, ends), Some((1, true)), "the nearer one");
         let up = Rigid::translation([0.0, 0.0, RISE_M]);

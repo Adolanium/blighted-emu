@@ -899,7 +899,7 @@ pub(super) fn abilities_on<'a>(
 }
 
 /// A player that casts a spell.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Caster {
     pub(super) entity: Entity,
     pub(super) connection: ConnectionRef,
