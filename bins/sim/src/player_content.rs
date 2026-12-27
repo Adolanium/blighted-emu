@@ -223,6 +223,10 @@ pub struct ObjectiveRow {
     pub next_objective: Option<String>,
     /// `PushObjectiveOnReqMet`: the game gives it to a player who meets its requirement.
     pub pushed: bool,
+    /// `PushObjectiveOnReqRetrigger`: may be given again after a drop
+    pub push_again: bool,
+    /// `RequiredLevel`: shown level the push waits for
+    pub required_level: Option<i64>,
     /// `ScheduleId`.
     pub schedule: Option<String>,
     /// `ShouldResetInProgressQuestOnScheduleEnd`.
@@ -454,6 +458,8 @@ impl QuestBook {
                     progression_reward: cell(row.progression_reward.as_ref()),
                     next_objective: cell(row.objective_reward.as_ref()),
                     pushed: row.push_objective_on_req_met.unwrap_or_default(),
+                    push_again: row.push_objective_on_req_retrigger.unwrap_or_default(),
+                    required_level: row.required_level,
                     schedule: cell(row.schedule_id.as_ref()),
                     resets_at_schedule_end: row
                         .should_reset_in_progress_quest_on_schedule_end
@@ -517,6 +523,14 @@ impl QuestBook {
             missions: HashMap::new(),
             mission_by_crc: HashMap::new(),
         }
+    }
+
+    /// the `PushObjectiveOnReqMet` objectives, by id
+    pub(crate) fn pushed(&self) -> Vec<&ObjectiveRow> {
+        let mut pushed: Vec<&ObjectiveRow> =
+            self.objectives.values().filter(|row| row.pushed).collect();
+        pushed.sort_by(|a, b| a.id.cmp(&b.id));
+        pushed
     }
 
     /// Whether objective `id` (any case) is a board mission (`Type` `Mission` or
