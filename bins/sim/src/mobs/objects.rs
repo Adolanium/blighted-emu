@@ -832,7 +832,7 @@ mod tests {
     /// height is not that of our floor
     #[test]
     fn the_vent_manager_comes_out_at_the_place_of_its_mark() {
-        let [mark] = PLACED_MARKS;
+        let [mark, _] = PLACED_MARKS;
         let [x, y, z] = mark.at;
         let place = Position { x, y, z };
         let mut data = cannon_data();

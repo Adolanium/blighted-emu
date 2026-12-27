@@ -150,17 +150,51 @@ pub struct PlacedMark {
     pub at: [f32; 3],
 }
 
-/// the places. Observed: the manager of the corrupted naga comes out at `VentManager`, and its card
-/// stood at this very place in each of the three fights of recording 1029
-pub const PLACED_MARKS: [PlacedMark; 1] = [PlacedMark {
-    level: "nw_dungeon_shattermtn_00",
-    tag: "VentManager",
-    at: [668.0373, 689.387_27, 143.467],
-}];
+/// the places.
+///
+/// Observed:
+/// - the manager of the corrupted naga comes out at `VentManager`, and its card stood at this very
+///   place in each of the three fights of recording 1029
+/// - the bog monster runs to `ArenaPosition` and grows his roots there. in recordings 868, 955 and
+///   972 he ended five runs from all sides round this place, and no slice of the game names a thing
+///   with the tag; the height is that of his encounter
+pub const PLACED_MARKS: [PlacedMark; 2] = [
+    PlacedMark {
+        level: "nw_dungeon_shattermtn_00",
+        tag: "VentManager",
+        at: [668.0373, 689.387_27, 143.467],
+    },
+    PlacedMark {
+        level: "nw_dungeon_edengrove_00",
+        tag: "ArenaPosition",
+        at: [804.95, 1_300.29, 173.17],
+    },
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// retail (868 at 1792948893396, 955 at 1793384632856, 1793384748349 and 1793384799414, 972 at
+    /// 1782066915909): where the bog monster stood as his roots came; his run ends within 0.2 m
+    #[test]
+    fn the_bog_monster_ends_his_runs_at_his_mark() {
+        const ENDS: [[f32; 2]; 5] = [
+            [804.99, 1_300.45],
+            [805.04, 1_300.15],
+            [804.87, 1_300.38],
+            [804.95, 1_300.44],
+            [804.90, 1_300.40],
+        ];
+        const ARRIVES_M: f32 = 0.2;
+        let mut marks = PLACED_MARKS.iter();
+        let mark = marks.find(|mark| mark.tag == "ArenaPosition");
+        let [x, y, _] = mark.expect("his mark").at;
+        for [end_x, end_y] in ENDS {
+            let off_m = (end_x - x).hypot(end_y - y);
+            assert!(off_m <= ARRIVES_M, "{off_m}");
+        }
+    }
 
     #[test]
     fn each_thing_has_its_row() {

@@ -11,11 +11,11 @@
 //!   or that stands with an encounter ([`nw_world::dungeon_scripts::StandingMark`]),
 //!   and for each slice that these spawn or that a signal of a tree brings out
 //!   ([`crate::spell_volumes::signals`]), and for the things of [`BROUGHT_THINGS`], when it has a
-//!   place component and no ALC (a slice with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
-//!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
-//!   `monolith`, whose root holds the manager, the place and the client's beam). An object that is itself an encounter which activates
-//!   at once runs its first stage (Observed: the four `enc_worldevent_brazier_off_to_on`
-//!   slices).
+//!   place component and no ALC (a slice with one is a mob, `mob-prefabs`). A target slice that
+//!   only spawns a mob is no object; one that runs an encounter of its own is (Observed:
+//!   `dg_enc_restlessshores_01_corruptedpriest_monolith`, whose root holds the manager, the place
+//!   and the client's beam). An object that is itself an encounter which activates at once runs its
+//!   first stage (Observed: the four `enc_worldevent_brazier_off_to_on` slices).
 //!
 //! Every other component has its rest state ([`crate::slice_states`]). A variation component
 //! names the row of its variant in the variation table of this build; a vitals component has the
