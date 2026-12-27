@@ -2372,7 +2372,9 @@ impl SimWorld {
     /// another player only: none of 8,991 retail 4298 in 14 ledgers names the player it goes to,
     /// and `newchar-retail-2026-09-18` got none for the out-of-combat heal at 807.435 s or the
     /// food heal at 1015.028 s); damage as an over-time 3601 (retail flags `08 00`), or as a hit
-    /// when it kills, which runs the death.
+    /// when it kills, which runs the death. A player at death's door (health 0) takes none
+    /// (Observed: 69 of retail's 371 stays there began with an over-time hit, none got another
+    /// before the player was up again, and none of the 45 hits that ended a stay was one).
     pub(super) fn player_vitals_tick(
         &mut self,
         entity: Entity,
@@ -2779,6 +2781,31 @@ mod tests {
 
     /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test
     /// (`playeractions_sprint.actionlist`), holds for its time and stops at its end.
+    /// retail: no over-time hit reached a downed player in 371 stays, 69 of which one began
+    #[test]
+    fn a_downed_player_takes_no_damage_over_time() {
+        use crate::world::attack::tests::put_at_door;
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        const DELAY_MS: u64 = 1_000;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        put_at_door(&mut world, PLAYER, (NOW, DELAY_MS));
+        let burn = VitalsTick {
+            source: 7,
+            health: -50.0,
+            stamina: 0.0,
+            damage_type: None,
+            cast: None,
+        };
+        let _ = world.take_messages();
+        world.player_vitals_tick(entity, PLAYER, burn, NOW + 2 * DELAY_MS);
+        let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+        assert!(vitals.downed(), "still down");
+        assert!(world.take_messages().is_empty());
+    }
+
     #[test]
     fn a_player_in_god_mode_takes_no_damage_over_time() {
         use crate::world::admin::GodMode;

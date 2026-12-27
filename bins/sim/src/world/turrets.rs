@@ -1232,7 +1232,9 @@ impl SimWorld {
     /// A turret shot of player `shooter` hits body `number` for `amount` at `now_ms`: its
     /// outcome; a hit that landed counts as the shooter's `DamageWithSiegeWeapons` on the
     /// Outpost Rush war board (Inferred: the board's row of the damage a player dealt with a
-    /// siege weapon; [`super::outpost_rush::board`]).
+    /// siege weapon; [`super::outpost_rush::board`]). It ends a player at death's door (Observed:
+    /// `m_doNotKillOnDeathsDoor` is off in every shot and area of the turret, platform and dropper
+    /// slices of the game).
     fn turret_body_hit(
         &mut self,
         number: u64,
@@ -2524,6 +2526,26 @@ pub(crate) mod tests {
             })
             .expect("spawner");
         (state, interactors, spawner)
+    }
+
+    /// no shot of a turret spares a player at death's door
+    #[test]
+    fn a_turret_shot_ends_a_downed_player() {
+        use crate::world::attack::tests::put_at_door;
+        use crate::world::tests::join;
+        const DOWNED: u64 = 1;
+        const SHOOTER: u64 = 2;
+        const DELAY_MS: u64 = 1_000;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, DOWNED, 0.0);
+        join(&mut world, SHOOTER, 20.0);
+        put_at_door(&mut world, DOWNED, (NOW, DELAY_MS));
+        let mut shot = |at_ms| world.turret_body_hit(DOWNED, SHOOTER, 1, at_ms);
+        assert!(shot(NOW + DELAY_MS - 1).is_none(), "the delay");
+        assert!(matches!(
+            shot(NOW + DELAY_MS),
+            Some(Ok(AttackOutcome::Killed { target: DOWNED }))
+        ));
     }
 
     #[test]
