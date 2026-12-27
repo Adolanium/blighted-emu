@@ -106,8 +106,9 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
     &ROWS
 }
 
-/// what a move, a shot, a spell or a tree of a boss brings and that is no creature. it runs by the
-/// deeds of its own slice ([`crate::slice_signals`]), and so does all that it brings.
+/// what a move, a shot, a spell or a tree of a boss brings. a thing runs by the deeds of its own
+/// slice ([`crate::slice_signals`]), and so does all that it brings. a creature is none of them: it
+/// comes as a mob, by its clip or by its shot ([`LANDING_CREATURES`]).
 ///
 /// Observed (retail cards):
 /// - the sandworm (968): 32 acid spews, 10 short and 28 long pools of a bite, 5 times 8 spawners of
@@ -118,7 +119,13 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 ///   those of the catacombs.
 /// - the restless priest (893, 943 and 950): his mines come out 60 to 68 ms after their spawner and
 ///   outlive it.
-pub const BROUGHT_THINGS: [&str; 17] = [
+/// - the fire champion: 1,223 pictures of his fireball where it hit, each 2.0 s.
+/// - Isabella: 868 mounds where her shattering ball landed, each 1.5 s.
+/// - the slices that a `SpawnSlice` clip names and that are no creature, as the blast of the
+///   sandworm's emerge (968, 13.5 s into the move). the two homing projectiles stay out: nothing
+///   moves them here. a slice that nothing of its own takes away again stays out too.
+/// - what more the shots name where they land: the ice blast, Morgaine's pool and the worm pellet.
+pub const BROUGHT_THINGS: [&str; 44] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -136,6 +143,43 @@ pub const BROUGHT_THINGS: [&str; 17] = [
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_3.dynamicslice",
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_4.dynamicslice",
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_5.dynamicslice",
+    "slices/characters/bt/test_corruption_mound.dynamicslice",
+    "slices/characters/spellslices/evilknight_firechampion/evil_knight_fire_champion_fireball_impact.dynamicslice",
+    "slices/characters/worldboss/firechampion/evil_knight_fire_champion_worldboss_fireball_impact.dynamicslice",
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_ice_attack_aoe.dynamicslice",
+    "slices/characters/soultrial/morgaine/ai_morgaine_poison_pool.dynamicslice",
+    "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_wormpellet.dynamicslice",
+    "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_emerge_explosion_aoe.dynamicslice",
+    "slices/characters/auras/shaman_healing_aura.dynamicslice",
+    "slices/characters/bt/corruptionmound_bear.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_backflowerintro.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_endclear.dynamicslice",
+    "slices/characters/spellslices/admiralbrute/admiralbrute_blackpowder_area.dynamicslice",
+    "slices/characters/spellslices/ai_medusa_deathclear.dynamicslice",
+    "slices/characters/spellslices/ai_swamp_soldier_aoe.dynamicslice",
+    "slices/characters/spellslices/anubianguardian_horus_aoeteleport_leavebehind.dynamicslice",
+    "slices/characters/spellslices/invasion_priest_shield.dynamicslice",
+    "slices/characters/spellslices/mammoth/ai_mammoth_tectonic_stomp_vfx.dynamicslice",
+    "slices/characters/spellslices/naga_fire/firenaga_projection_intro.dynamicslice",
+    "slices/characters/spellslices/sulfur_elemental_entity_swarm.dynamicslice",
+    "slices/characters/spellslices/twin_jesters/twinjesters_ai_destroyinterludeclones.dynamicslice",
+    "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_area.dynamicslice",
+    "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_cannon_leap.dynamicslice",
+    "slices/characters/worldboss/mammoth_firstlight/wb_mammoth_fl_mahantaram_tectonic_stomp_vfx.dynamicslice",
+    "slices/encounters/msq/ai_adiana_phaseorbs.dynamicslice",
+    "slices/test/vfx/vfx_veg_bend_2m.dynamicslice",
+    "slices/test/vfx/vfx_veg_bend_pullin_01.dynamicslice",
+    "slices/test/vfx/vfx_veg_push_2m.dynamicslice",
+];
+
+/// the creatures that a shot brings where it lands: the pedestal of the empress's pearl and the
+/// fiend of the swamp beast's egg.
+///
+/// Observed: 4 pedestals came with the start of her second phase and one more with each pearl
+/// that landed, 18 cards in 6 throws
+pub const LANDING_CREATURES: [&str; 2] = [
+    "slices/characters/dynasty_empress_solo_pearl_pedestal.dynamicslice",
+    "slices/characters/trialboss/avarice/unstable_swamp_fiend_avarice.dynamicslice",
 ];
 
 /// the creatures of an area spawner clip that our own code already brings, so their clips bring
@@ -150,6 +194,11 @@ pub const SPAWNED_BY_CODE: [&str; 3] = [
 /// whether `path` is one of [`BROUGHT_THINGS`]
 pub fn is_brought_thing(path: &str) -> bool {
     BROUGHT_THINGS.contains(&path)
+}
+
+/// whether a shot can bring `path` where it lands: a thing or one of [`LANDING_CREATURES`]
+pub fn comes_of_a_shot(path: &str) -> bool {
+    is_brought_thing(path) || LANDING_CREATURES.contains(&path)
 }
 
 /// a tagged place that a tree of the game looks for and that no slice of the client holds
@@ -221,5 +270,24 @@ mod tests {
             assert!(is_tree_thing_slice(thing.slice));
         }
         assert_eq!(tree_thing(&[0; ASSET_ID_LEN]), None);
+    }
+
+    /// retail: 968 (the blast of the emerge) and 30 cards of the shaman's aura
+    #[test]
+    fn what_a_clip_names_and_is_no_creature_is_brought() {
+        for path in [
+            "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_emerge_explosion_aoe.dynamicslice",
+            "slices/characters/auras/shaman_healing_aura.dynamicslice",
+        ] {
+            assert!(is_brought_thing(path), "{path}");
+            assert!(comes_of_a_shot(path), "{path}");
+        }
+        let still = "slices/characters/simple/naga_angryearth_homing_projectile.dynamicslice";
+        assert!(!is_brought_thing(still));
+        // a creature is a mob, not a thing
+        for creature in LANDING_CREATURES {
+            assert!(!is_brought_thing(creature), "{creature}");
+            assert!(comes_of_a_shot(creature), "{creature}");
+        }
     }
 }

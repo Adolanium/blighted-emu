@@ -60,8 +60,8 @@ use nw_ai::brain::{
 use nw_ai::data::{
     AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, CageAction, EffectActivity,
     FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
-    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_CLIP, SPAWN_SLICE_COUNT, SPAWN_SLICE_ON_CLIENTS,
-    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SliceTriggerRef, markers_of,
+    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_AREA, SPAWN_SLICE_CLIP, SPAWN_SLICE_COUNT,
+    SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SliceTriggerRef, markers_of,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -115,6 +115,12 @@ pub(crate) const IMMEDIATE_VICINITY_M: f32 = 3.8;
 /// the sight cone of a mob, up to 3.5 m from it): one at 0.5 to 3 m/s woke it 93 times of 95, as
 /// one at a run did.
 const HEARD_SPEED_MPS: f32 = 0.5;
+/// the place of the creature in itself
+const AT_ITSELF: BroughtPlace = BroughtPlace {
+    at: [0.0; 3],
+    yaw_rad: 0.0,
+};
+
 /// A player this fast makes the noise of a sprint, m/s. Inferred: the middle between the run of
 /// `playeractions_nav.actionlist` (4.0) and the sprint of `playeractions_sprint.actionlist` (5.5).
 const SPRINT_NOISE_MPS: f32 = 4.75;
@@ -458,6 +464,7 @@ struct Names {
     spawn_place: Option<NameId>,
     spawn_on_clients: Option<NameId>,
     spawn_count: Option<NameId>,
+    spawn_area: Option<NameId>,
     run_config: Option<NameId>,
     flee_config: Option<NameId>,
     reset: Option<NameId>,
@@ -592,6 +599,7 @@ impl MobAi {
             spawn_place: name(SPAWN_SLICE_PLACE),
             spawn_on_clients: name(SPAWN_SLICE_ON_CLIENTS),
             spawn_count: name(SPAWN_SLICE_COUNT),
+            spawn_area: name(SPAWN_SLICE_AREA),
             run_config: name(RUN_CONFIG),
             flee_config: name(FLEE_CONFIG),
             reset: name(RESET_EFFECT),
@@ -3943,7 +3951,8 @@ impl MindState {
     /// that starts at `now_ms`; a clip for the clients alone brings none. `SpawnCount` of them
     /// come, on the place that the clip names, else each on its own place of the slice until
     /// none is left (Observed: the 3 fiends of Fulgoris stand on its one place, the 2 hounds of a
-    /// priest on 2 of its 4)
+    /// priest on 2 of its 4). a clip without the area spawner brings to the creature itself
+    /// (Observed: 53 shields of the invasion priest within 0.01 m)
     fn open_spawns(&mut self, ai: &MobAi, windows: &[ProcWindow], now_ms: u64) {
         let mut creatures = ai.data().brought_things.iter();
         let Some(own) = creatures.find(|own| own.archetype == self.archetype) else {
@@ -3997,7 +4006,12 @@ impl MindState {
                 reason = "seconds of a fragment"
             )]
             let at_ms = now_ms + (clip.start_s * MS_PER_S).round() as u64;
-            let places = spawn_places(&own.places, named, count, &mut self.picks);
+            let at_itself = text(ai.names.spawn_area).is_some_and(|area| area != PARAM_TRUE);
+            let places = if at_itself {
+                vec![AT_ITSELF; count]
+            } else {
+                spawn_places(&own.places, named, count, &mut self.picks)
+            };
             if places.is_empty() {
                 let (archetype, slice) = (self.archetype, ai.name(*name));
                 tracing::warn!(archetype, slice, ?named, count, "a move brings to no place");
@@ -12457,6 +12471,10 @@ mod tests {
                     name_in(&mut data, SPAWN_SLICE_ON_CLIENTS),
                     name_in(&mut data, on_clients),
                 ),
+                (
+                    name_in(&mut data, SPAWN_SLICE_AREA),
+                    name_in(&mut data, if place == "-1" { "false" } else { PARAM_TRUE }),
+                ),
             ],
             shapes: Vec::new(),
         };
@@ -12468,6 +12486,7 @@ mod tests {
             clip(other, "1", "false"),
             clip(slice, "3", "true"),
             clip(slice, "4", "false"),
+            clip(slice, "-1", "false"),
         ];
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
         let action = data.grids[0].action(task).expect("its action");
@@ -12492,7 +12511,10 @@ mod tests {
         };
         assert_eq!(things(AT_MS - 1), []);
         let came = things(AT_MS);
-        assert_eq!(came.len(), RETAIL.len());
+        assert_eq!(came.len(), RETAIL.len() + 1);
+        // the clip without the area spawner
+        let last = came.last().expect("a thing");
+        assert_eq!((last.at, last.yaw_rad), (BOSS, YAW_RAD));
         for (thing, [x, y, z]) in came.iter().zip(RETAIL) {
             assert_eq!((thing.asset, thing.yaw_rad), (WEAK_POINT, YAW_RAD));
             let off = [thing.at.x - x, thing.at.y - y, thing.at.z - z];

@@ -1238,6 +1238,9 @@ impl SimWorld {
         let until_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
+        // its spawners bring on their own clock, and what does not stay goes with it
+        let held_ms = slice.signals.loads.held_ms();
+        let until_ms = until_ms.max(now_ms.saturating_add(held_ms));
         // the end of its volumes with a beat takes it down
         let until_ms = if area.spell.pulses.is_empty() {
             until_ms

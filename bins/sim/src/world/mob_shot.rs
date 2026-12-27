@@ -613,8 +613,14 @@ impl SimWorld {
                 .filter(|outcome| matches!(outcome, AttackOutcome::Hit { .. }))
                 .map(|_| shot.target);
             outcomes.extend(own_hit);
-            if let Some((thing, yaw)) = &shot.lands {
-                self.bring_thing(thing, (shot.aim, *yaw), shot.mob, now_ms);
+            if let Some((thing, yaw)) = &shot.lands
+                && !self.bring_thing(thing, (shot.aim, *yaw), shot.mob, now_ms)
+            {
+                // a creature, as the fiend of the swamp beast's egg
+                let Position { x, y, z } = shot.aim;
+                let z = self.mob_ground.floor_at(x, y, z).unwrap_or(z);
+                let stands = vec![(Position { x, y, z }, *yaw)];
+                self.mobs.bring_out(shot.mob, *thing, stands, now_ms);
             }
             if let Some((impact, yaw)) = &shot.impact {
                 outcomes.extend(self.land_impact(&shot, (impact, *yaw), spared, now_ms));

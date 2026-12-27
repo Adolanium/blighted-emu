@@ -68,6 +68,7 @@ use crate::slice_states::{
     BEAM_ATTACK, EVENT_TIMELINE, TEMPORARY_AFFILIATION, TIMELINE, member, rest_members,
     temporary_affiliations,
 };
+use crate::spell_spawns::spawner_deeds;
 use crate::spell_throws::is_of_a_mob;
 use crate::spell_volumes::mob_category;
 use crate::spell_volumes::signals::{tagged_signals, whole_signals};
@@ -135,7 +136,7 @@ pub(crate) fn prefab_slice(hint: Option<&str>) -> Option<String> {
 }
 
 /// The slice path of each spell of `tables` (module doc).
-fn slice_paths(tables: &Tables) -> BTreeMap<SpellKey, String> {
+pub(crate) fn slice_paths(tables: &Tables) -> BTreeMap<SpellKey, String> {
     let rows = || {
         let sheets = tables.spell_data.iter().flat_map(|table| &table.rows);
         sheets.chain(tree_thing_rows())
@@ -557,6 +558,12 @@ pub fn build_spell_slices(
     for (path, signals) in signals {
         if let Some(row) = rows.get_mut(&path) {
             row.signals = signals;
+        }
+    }
+    let others = rows.keys().filter(|path| !is_brought_thing(path));
+    for (path, deeds) in spawner_deeds(index, others.cloned().collect())? {
+        if let Some(row) = rows.get_mut(&path) {
+            row.signals.loads = deeds;
         }
     }
     let walking = |(path, row): (&String, &SpellSliceRow)| row.walk.as_ref().map(|_| path.clone());

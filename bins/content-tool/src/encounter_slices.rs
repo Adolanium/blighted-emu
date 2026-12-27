@@ -67,6 +67,7 @@ use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
 };
+use crate::spell_spawns::brought_by_spells;
 use crate::spell_volumes::signals::{
     SignalsBySlice, brought_out, creature_signals, tagged_signals, whole_signals,
 };
@@ -211,6 +212,7 @@ pub fn build_encounter_slices(
     let mut brought = brought_out(&root_signals);
     brought.extend(brought_out(&creature_signals));
     brought.extend(BROUGHT_THINGS.map(str::to_owned));
+    brought.extend(brought_by_spells(index, tables)?);
     named.objects.extend(brought.iter().cloned());
     let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
     let objects: Vec<String> = spawns.paths().map(str::to_owned).collect();

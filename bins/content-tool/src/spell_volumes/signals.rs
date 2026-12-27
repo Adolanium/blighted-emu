@@ -188,8 +188,7 @@ fn signals_of(
         .iter()
         .map(|slice| {
             let reader = SignalReader {
-                slice: EventSlice::new(&slice.root, &slice.script, &assets.layers)
-                    .waking_children(),
+                slice: EventSlice::new(&slice.root, &slice.script, &assets.layers),
                 script: &slice.script,
                 assets: &assets,
                 spawners: spawns.of(&slice.path),
@@ -858,7 +857,7 @@ mod tests {
         aliases: &Aliases,
     ) -> SliceSignals {
         let reader = SignalReader {
-            slice: EventSlice::new(root, script, &assets.layers).waking_children(),
+            slice: EventSlice::new(root, script, &assets.layers),
             script,
             assets,
             spawners,

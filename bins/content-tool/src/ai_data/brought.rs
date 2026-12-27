@@ -4,7 +4,7 @@
 //!
 //! a `SpawnSlice` clip names the slice and the number of one of the places of the creature's own
 //! area spawner, which names no slice. a shot turns a spawner of its slice on where it lands
-//! (`m_onProjectileCollisionEvent`).
+//! (`m_onProjectileCollisionEvent`), or names it as what comes of a hit (`m_spawnOnHitAsset`).
 //!
 //! Observed (retail):
 //! - 968: the acid of the sandworm stood on her places 3 to 8, the master of her targets on 2.
@@ -20,10 +20,10 @@ use nw_ai::data::{
 };
 use nw_ai::value::NameId;
 use nw_content::spell_slices::SliceMark;
-use nw_content::tree_things::{SPAWNED_BY_CODE, is_brought_thing};
+use nw_content::tree_things::{SPAWNED_BY_CODE, comes_of_a_shot, is_brought_thing};
 use nw_formats::mannequin::pak_path;
 use nw_formats::objectstream::Element;
-use nw_world::level_script::slice_script;
+use nw_world::level_script::{ScriptEntity, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
 use super::{AiDataReport, read_entries, slice_assets, slice_root};
@@ -35,13 +35,38 @@ use crate::spell_slices::spawn_marks;
 /// the thing that the shot of slice `root` brings where it lands
 pub(super) fn landing_thing(root: &Element) -> Option<[u8; 16]> {
     let script = slice_script(root).ok()?;
+    let brought = |own: &ScriptEntity| {
+        let slice = own.spawner.as_ref()?.slice.as_ref()?;
+        comes_of_a_shot(&pak_path(&slice.path)).then_some(slice.guid)
+    };
     let mut landings = script.entities.iter().filter_map(|own| own.collision);
-    landings.find_map(|(entity, event)| {
-        let spawner = script.entity(entity)?.spawner.as_ref();
-        let slice = spawner?.slice.as_ref()?;
-        let brings = event == TriggerEvent::Activate && is_brought_thing(&pak_path(&slice.path));
-        brings.then_some(slice.guid)
+    let turned_on = landings.find_map(|(entity, event)| {
+        let own = script.entity(entity)?;
+        brought(own).filter(|_| event == TriggerEvent::Activate)
+    });
+    // else the landing reaches it another way: by a trigger (the ice blast), by a delay in
+    // between (Morgaine's potion) or with no entity named (the ball of Isabella)
+    let waits = |own: &&ScriptEntity| own.spawner.as_ref().is_some_and(|own| own.on_trigger);
+    turned_on.or_else(|| script.entities.iter().filter(waits).find_map(brought))
+}
+
+/// the thing that the slice `root` of a shot's impact brings as it comes: the pellet of the
+/// sandworm
+pub(super) fn comes_with(root: &Element) -> Option<[u8; 16]> {
+    let script = slice_script(root).ok()?;
+    let mut spawners = script
+        .entities
+        .iter()
+        .filter_map(|own| own.spawner.as_ref());
+    spawners.find_map(|own| {
+        let slice = own.slice.as_ref().filter(|_| own.on_initialize)?;
+        comes_of_a_shot(&pak_path(&slice.path)).then_some(slice.guid)
     })
+}
+
+/// the thing of the slice `path` of asset `guid` that a shot names as what comes of its hit
+pub(super) fn hit_thing(path: &str, guid: [u8; 16]) -> Option<[u8; 16]> {
+    comes_of_a_shot(&pak_path(path)).then_some(guid)
 }
 
 /// whether a clip with `params` is one of the area spawner of its creature
@@ -140,7 +165,7 @@ pub(super) fn brought_things(
                 };
                 own.places = marks.map(place).collect();
                 if own.places.is_empty() {
-                    let reason = "its clips bring things and it has no place for them".to_owned();
+                    let reason = "its clips bring things and it has no numbered place".to_owned();
                     report.skipped.insert(format!("{path}: places"), reason);
                 }
             }
@@ -202,6 +227,42 @@ mod tests {
         assert_eq!(landing_thing(&shot(TISSUE, ACTIVATE + 1)), None);
         let other = "slices/characters/swamp_fiend.dynamicslice";
         assert_eq!(landing_thing(&shot(other, ACTIVATE)), None);
+    }
+
+    /// `isabella_phase1_shattering_spell_ball`: its collision names no entity
+    #[test]
+    fn a_shot_without_a_target_brings_what_waits_for_a_trigger() {
+        const MOUND: &str = "slices/characters/bt/test_corruption_mound.dynamicslice";
+        let names = asset_value("m_sliceAsset", ASSET, MOUND);
+        let waits = element("m_spawnOnTrigger", &[1], Vec::new());
+        let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, waits]);
+        let ball = slice_of(vec![(1, true, vec![spawner])]);
+        assert_eq!(landing_thing(&ball), Some(ASSET));
+    }
+
+    /// `sandworm_arenaencounter_wormpellet_projectile_rapid_aoe`
+    #[test]
+    fn an_impact_brings_what_its_spawner_makes_as_it_comes() {
+        const PELLET: &str =
+            "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_wormpellet.dynamicslice";
+        let names = asset_value("m_sliceAsset", ASSET, PELLET);
+        let at_once = element("m_spawnOnInitialize", &[1], Vec::new());
+        let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, at_once]);
+        let aoe = slice_of(vec![(1, true, vec![spawner])]);
+        assert_eq!(comes_with(&aoe), Some(ASSET));
+        assert_eq!(comes_with(&shot(PELLET, ACTIVATE)), None);
+    }
+
+    /// `m_spawnOnHitAsset` of the fireball of the fire champion
+    #[test]
+    fn a_hit_picture_comes_as_a_thing() {
+        const IMPACT: &str = "slices/characters/spellslices/evilknight_firechampion/evil_knight_fire_champion_fireball_impact.dynamicslice";
+        assert_eq!(hit_thing(IMPACT, ASSET), Some(ASSET));
+        assert_eq!(hit_thing(TISSUE, ASSET), Some(ASSET));
+        // the pearl of the empress names a creature
+        let pedestal = nw_content::tree_things::LANDING_CREATURES[0];
+        assert_eq!(hit_thing(pedestal, ASSET), Some(ASSET));
+        assert_eq!(hit_thing("slices/a.dynamicslice", ASSET), None);
     }
 
     /// `Attack_EmpowerSpell_Intro` of the ice boss writes the name with backslashes
