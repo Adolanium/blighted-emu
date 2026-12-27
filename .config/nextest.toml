@@ -11,7 +11,8 @@ sim-slow = { max-threads = 3 }
 # 637 s each (2026-12-25). They run next to the slow group: in its places the run would pass its
 # time limit.
 sim-script-sweep = { max-threads = 4 }
-# Movement tests on the real level's player ground: about 1.1 GB each.
+# Movement tests on the real level's player ground: about 1.3 GB each. Ten at once stood still at
+# the memory cap (2026-12-27): a new test that loads the level belongs in here.
 sim-level = { max-threads = 2 }
 
 [profile.sim]
@@ -45,9 +46,12 @@ test-group = "sim-script-sweep"
 slow-timeout = { period = "60s", terminate-after = 13 }
 
 [[profile.sim.overrides]]
-filter = """(package(nw-sim-core) & test(/^(character|level_ground)::tests::/) & test(/railing|stairs|table_edge|fault_places|fire_cannon/))
+filter = """(package(nw-sim-core) & test(/^(character|level_ground|tracking)::tests::/)
+        & test(/scripted|a_fall_|a_runner|a_step_|supported_body|railing|stairs|rubble|ridge|door_post|table_edge|fault_places|fire_cannon|galleon|on_the_ship/))
     | (package(sim) & (
         test(=world::admin::tests::a_teleport_to_the_prydwen_landmark_lands_on_its_terrain)
         | test(=world::abilities::tests::the_retail_rain_of_arrows_opens_where_the_look_meets_the_real_ground)
+        | test(=world::gathering::wall_cannon::tests::the_balls_hit_the_level_where_retail_s_did)
+        | (test(/^world::script_step::/) & test(/ledge|town_wall|climb|leaning_rock/))
     ))"""
 test-group = "sim-level"

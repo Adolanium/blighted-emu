@@ -1037,7 +1037,11 @@ mod tests {
 
     #[test]
     fn a_table_finds_a_stance_by_its_key() {
-        let text = serde_json::to_string(&[greatsword()]).expect("json");
+        let file = TableFile {
+            version: TABLE_VERSION,
+            stances: [greatsword()],
+        };
+        let text = serde_json::to_string(&file).expect("json");
         let table = PlayerAttacks::parse(&text).expect("table");
         assert_eq!(
             table.stance(stance_key("2H_Melee,GreatSword")),
@@ -1185,17 +1189,14 @@ mod tests {
     }
 
     #[test]
-    fn an_older_table_without_shapes_or_combos_still_reads() {
-        let text = r#"[{"tags":"1H_Melee,Sword","light":{"action":"Attack_Primary_C1","fragment":"Attack_Primary","damage_row":"1H_Sword_Attack1","hit":{"kind":"Melee","window_ms":[333,433],"homing":null}},"light_from_ms":0,"heavy_from_ms":null,"heavy":null,"charged_at_ms":null,"charged":null,"dodge_invulnerable_ms":null,"uses":[]}]"#;
+    fn a_stance_without_shapes_or_combos_still_reads() {
+        let text = r#"{"version":1,"stances":[{"tags":"1H_Melee,Sword","light":{"action":"Attack_Primary_C1","fragment":"Attack_Primary","damage_row":"1H_Sword_Attack1","hit":{"kind":"Melee","window_ms":[333,433],"homing":null}},"light_from_ms":0,"heavy_from_ms":null,"heavy":null,"charged_at_ms":null,"charged":null,"dodge_invulnerable_ms":null,"uses":[]}]}"#;
         let table = PlayerAttacks::parse(text).expect("table");
         let stance = table.stance(stance_key("1H_Melee,Sword")).expect("stance");
         assert!(stance.combo.is_empty() && stance.variants.is_empty());
         let light = stance.attack(AttackKind::Light).expect("light");
         assert!(matches!(&light.hit, AttackHit::Melee { shapes } if shapes.is_empty()));
-        assert_eq!(
-            light.can_transition_ms, None,
-            "an older table has no marker"
-        );
+        assert_eq!(light.can_transition_ms, None, "it has no marker");
     }
 
     #[test]

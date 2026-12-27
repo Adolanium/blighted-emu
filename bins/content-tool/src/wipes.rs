@@ -434,12 +434,14 @@ mod built_table_tests {
     use nw_content::layout::repo_layout;
 
     use super::*;
+    use crate::measured_fights::measured_fight;
     use crate::stand_in_trees::{BASEAI_TARGET_DEATH_BOSS, tests::entries};
 
     /// every creature: a tree that is not in `Server.pak` is ours, whatever its path, and starts no
     /// move that ends a fight, also not as the finisher of a downed player. The trees of the game do,
     /// each with its own condition, and so does their sub-tree for a boss whose foes are all dead
-    /// ([`BASEAI_TARGET_DEATH_BOSS`]), that ours hold too; the test prints them
+    /// ([`BASEAI_TARGET_DEATH_BOSS`]), that ours hold too; the test prints them. A round that retail
+    /// recordings show may end in one (the howl of Typhon at the player that he marked)
     #[test]
     fn no_tree_that_we_built_starts_a_wipe() {
         let layout = repo_layout();
@@ -457,6 +459,13 @@ mod built_table_tests {
             .and_then(|tree| tree.root)
             .expect("the sub-tree of the bosses");
         let all_dead = tree_nodes(&data.nodes, &data.child_ids, all_dead);
+        let shown = |path: &str, task: &str| {
+            let fight = measured_fight(path.split('#').next().unwrap_or_default(), |_| false);
+            let rounds = fight.into_iter().flat_map(|fight| fight.rounds);
+            let moves = rounds.flat_map(|round| round.moves);
+            let mut ends = moves.filter_map(|own| own.then).flat_map(|then| then.ends);
+            ends.any(|(end, _)| *end == task)
+        };
         let (mut built, mut found) = (0, BTreeSet::new());
         for creature in &data.archetypes {
             for index in creature.trees.iter().filter_map(|tree| tree.tree) {
@@ -472,7 +481,9 @@ mod built_table_tests {
                         && wipes.task(&data, creature, task)
                     {
                         let guarded = all_dead.iter().any(|own| std::ptr::eq(*own, kind));
-                        found.insert((is_built && !guarded, data.name(task), path));
+                        let task = data.name(task);
+                        let is_ours = is_built && !guarded && !shown(path, task);
+                        found.insert((is_ours, task, path));
                     }
                 }
             }

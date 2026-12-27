@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(ids(&drawn), ["again"]);
         // with nothing taken, two of one type may show
         let drawn = catalog.draw_order(1, &[], &mut |total| total - 1);
-        assert_eq!(ids(&drawn), ["second", "first", "again"]);
+        assert_eq!(ids(&drawn), ["second", "first", "again", "once"]);
     }
 
     #[test]

@@ -971,9 +971,12 @@ mod tests {
         };
         let id = lowercase_crc32;
         let slice = |name: &str| format!("slices/spells/{name}.dynamicslice");
-        let things = TREE_THINGS
-            .iter()
-            .map(|thing| ((id(thing.spell), None), thing.slice.to_owned()));
+        // the last thing has its row in the game
+        let things = tree_thing_rows().iter().map(|row| {
+            let own = TREE_THINGS.iter().find(|thing| thing.spell == row.spell_id);
+            let path = own.expect("a thing").slice.to_owned();
+            ((id(&row.spell_id), None), path)
+        });
         let expected: BTreeMap<SpellKey, String> = [
             ((id("Throw"), None), slice("throw")),
             ((id("Boom"), Some(id("Throw"))), slice("boom")),

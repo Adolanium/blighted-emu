@@ -4314,9 +4314,9 @@ pub(crate) mod tests {
         const PLAIN: &str = r#"<IfDamaged RequireDamageWasBlocked="false" RequireHitVolumeName="" RequireRanged="false"/>"#;
         const ON_BACK: &str = r#"<IfDamaged RequireHitVolumeName="Back" RequireRanged="true"/>"#;
         const DEATH: &str = r#"<Death><Default TriggerOption="OnEnter" SkipDeathsDoor="true" ClearContributors="false"/></Death>"#;
-        let action = |hit: &str, death: &str| {
+        let action = |name: &str, hit: &str, death: &str| {
             format!(
-                r#"<Action Name="ExplosiveReaction" FragmentName="r_Explosive_B" ServerStarted="true">
+                r#"<Action Name="{name}" FragmentName="r_Explosive_B" ServerStarted="true">
   <ActivationCondition><And>{hit}<IfMannequinTag TagName="LitFuse"/><Not><IfGritValue RequireGritActive="true" ComparisonValue="0" ComparisonType="GreaterThan"/></Not></And></ActivationCondition>
   <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.3"/></DeactivationCondition>
   <Activities><SetReactionFragment><Default ReactionTablePath="CAGE/EmptyReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment>{death}</Activities>
@@ -4325,9 +4325,9 @@ pub(crate) mod tests {
         };
         let text = format!(
             "<ActionList><Actions>{}{}{}</Actions></ActionList>",
-            action(PLAIN, DEATH),
-            action(PLAIN, ""),
-            action(ON_BACK, DEATH)
+            action("ExplosiveReaction", PLAIN, DEATH),
+            action("WithNoDeath", PLAIN, ""),
+            action("OnBack", ON_BACK, DEATH)
         );
         let parsed = list_actions(&text).expect("list");
         let moves: Vec<(bool, bool)> = parsed

@@ -2056,9 +2056,8 @@ mod tests {
             ..LevelSpawn::default()
         });
         let guide = from_tables(&tables, &level);
-        let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
         assert_eq!(
-            tasks[0].places,
+            guide.spawns_of(BOSS),
             [[GIVER_PLACE[0], GIVER_PLACE[1]]],
             "a spawn of the level stands for the script's"
         );

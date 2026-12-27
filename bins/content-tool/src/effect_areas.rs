@@ -1048,8 +1048,8 @@ mod tests {
             ],
         );
         let transform = node("element", vec![value("m_localTM", &local_tm(LOCAL_AT))]);
-        let entity = node(
-            "element",
+        let entity = typed(
+            nw_world::travel_slices::ENTITY,
             vec![
                 node("Id", vec![value("id", &ENTITY.to_be_bytes())]),
                 node("Components", vec![transform, area, volume]),

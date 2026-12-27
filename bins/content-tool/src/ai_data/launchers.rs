@@ -684,7 +684,7 @@ mod tests {
             own.later.into_iter().collect::<Vec<_>>()
         };
         assert_eq!(later(true, true, false), [""; 0]);
-        assert_eq!(later(true, false, true), [VENT]);
+        assert_eq!(later(true, false, true), [""; 0], "nothing turns it on");
         assert_eq!(later(false, true, true), [VENT]);
     }
 

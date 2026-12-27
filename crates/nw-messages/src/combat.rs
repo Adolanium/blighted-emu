@@ -1192,7 +1192,8 @@ mod tests {
     }
 
     /// Retail (a shared retail capture, with made-up names): a player with a company killed with a
-    /// musket, and one without a company with the ground of a fire staff.
+    /// musket, and one without a company with the ground of a fire staff. The print of the first one
+    /// ends after 200 bytes, so its last 3 (of an effect that a shot has not) are Inferred.
     #[test]
     fn the_recap_of_a_player_s_kill_is_the_retail_body() {
         const NAME: &str = "Test Player";
@@ -1203,7 +1204,7 @@ mod tests {
                            36f6d70616e7900f73f34b4b53ef8f8fa3d9090913f80000000de3f6eeef03f6fef\
                            f13f6dedef3f80000000080427020402001b010000000000000000c839f1f53f03\
                            200000000100ffffffff00000033000005a5659202879145c92f32162a8e550864\
-                           49c54d5a00000000";
+                           49c54d5a00000000000000";
         const GROUND: &str = "0b5465737420506c617965722430303030303030302d313131312d323232322d33333\
                               3332d343434343434343434343434000000000042a2000047224f000000003f8000\
                               003f8000003f8000003f80000000003f8000003f8000003f8000003f8000000008\

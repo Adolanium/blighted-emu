@@ -3622,7 +3622,11 @@ mod tests {
         const AT: [f32; 3] = [100.0, 200.0, 50.0];
         // half of a turn of 45 degrees about the up axis
         const HALF_TURN: f32 = std::f32::consts::FRAC_PI_8;
-        let own_shape = named("element", vec![value("m_radius", &HALF_M.to_be_bytes())]);
+        let radius = vec![value("m_radius", &HALF_M.to_be_bytes())];
+        let own_shape = typed(
+            named("element", radius),
+            crate::collision::types::QUERY_SHAPE_SPHERE,
+        );
         let script = |shape: Geometry, shape_entity: Option<u64>, exact: bool| SliceScript {
             entities: vec![
                 ScriptEntity {
@@ -4188,17 +4192,15 @@ mod tests {
             ];
             typed(named("element", fields), PREFAB_SPAWNER_TYPE)
         };
+        let own = |id: u64, name: &str, at: [f32; 3], path: &str| {
+            typed(
+                entity(id, name, vec![transform(NO_PARENT, at), waits(path)]),
+                nw_world::travel_slices::ENTITY,
+            )
+        };
         let root = slice(vec![
-            entity(
-                CULTIST_ID,
-                "Cultist",
-                vec![transform(NO_PARENT, LOCATION_OFFSET), waits(SPAWNER)],
-            ),
-            entity(
-                CHEST_ID,
-                "Chest",
-                vec![transform(NO_PARENT, [1.0; 3]), waits(CHEST)],
-            ),
+            own(CULTIST_ID, "Cultist", LOCATION_OFFSET, SPAWNER),
+            own(CHEST_ID, "Chest", [1.0; 3], CHEST),
         ]);
         let script = slice_script(&root).expect("script");
         let layers = HashMap::new();

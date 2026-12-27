@@ -3230,7 +3230,8 @@ mod tests {
                 effects: vec!["Fire".to_owned(); usize::from(stacks)],
                 ..TestWorld::default()
             };
-            !starts(&data, &mut brain(&data), &mut world, PERIOD_MS).is_empty()
+            let started = starts(&data, &mut brain(&data), &mut world, PERIOD_MS);
+            started.iter().any(|(task, _)| task == "Gore")
         };
         assert!(gores(WANTED));
         assert!(!gores(WANTED - 1), "one stack short");
