@@ -375,10 +375,11 @@ pub async fn run_fleet<B: FleetBot>(
         }
         let (http, fleet, new_client) = (http.clone(), Arc::clone(&fleet), Arc::clone(&new_client));
         let bot = new_bot(n);
-        let hold = fleet
-            .duration
-            .map_or_else(|| Hold::UntilStopped(stop.clone()), Hold::For);
-        bots.spawn(async move { run_bot(&http, &fleet, n, &*new_client, bot, hold).await });
+        let stay = Stay {
+            ends: fleet.duration.map(|time| Instant::now() + time),
+            stop: stop.clone(),
+        };
+        bots.spawn(async move { run_bot(&http, &fleet, n, &*new_client, bot, stay).await });
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
             // An error means the sender is gone: nobody can stop the run, so only the pause ends.
@@ -398,53 +399,86 @@ pub async fn run_fleet<B: FleetBot>(
     }
 }
 
+/// How long a bot plays: until its time is over or the run is told to stop.
+#[derive(Debug, Clone)]
+struct Stay {
+    ends: Option<Instant>,
+    stop: watch::Receiver<bool>,
+}
+
+impl Stay {
+    /// The hold of the next connection, and whether the bot logs in again after it: with
+    /// `relog_after` it logs out in between while enough time is left.
+    fn hold(&self, relog_after: Option<Duration>) -> (Hold, bool) {
+        let Some(ends) = self.ends else {
+            return (Hold::UntilStopped(self.stop.clone()), false);
+        };
+        let left = ends.saturating_duration_since(Instant::now());
+        let relog_after = relog_after.filter(|stay| *stay + RECONNECT_PAUSE < left);
+        let hold = Hold::AtMost(relog_after.unwrap_or(left), self.stop.clone());
+        (hold, relog_after.is_some())
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// Whether no time is left for one more login.
+    fn is_over(&self) -> bool {
+        self.is_stopped()
+            || self
+                .ends
+                .is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends)
+    }
+
+    /// Waits [`RECONNECT_PAUSE`], or until the run is told to stop.
+    async fn pause(&mut self) {
+        let stopped = async {
+            let nobody_can_stop = self.stop.wait_for(|stop| *stop).await.is_err();
+            if nobody_can_stop {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(RECONNECT_PAUSE) => {}
+            () = stopped => {}
+        }
+    }
+}
+
 async fn run_bot<B: FleetBot>(
     http: &Client,
     fleet: &FleetSettings,
     n: usize,
     new_client: &(dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync),
     mut bot: B,
-    hold: Hold,
+    mut stay: Stay,
 ) -> B::Report {
-    let ends = match &hold {
-        Hold::For(time) => Some(Instant::now() + *time),
-        Hold::UntilStopped(_) => None,
-    };
     let mut got_in = false;
     loop {
-        let this_hold = match &hold {
-            Hold::UntilStopped(stop) => Hold::UntilStopped(stop.clone()),
-            Hold::For(_) => Hold::For(ends.map_or(Duration::ZERO, |ends| {
-                ends.saturating_duration_since(Instant::now())
-            })),
-        };
-        let (this_hold, relogs) = match (this_hold, fleet.relog_after) {
-            (Hold::For(left), Some(stay)) if stay + RECONNECT_PAUSE < left => {
-                (Hold::For(stay), true)
-            }
-            (hold, _) => (hold, false),
-        };
-        let ran =
-            connect_and_run(http, fleet, n, new_client, &mut bot, this_hold, &mut got_in).await;
+        let (hold, relogs) = stay.hold(fleet.relog_after);
+        let ran = connect_and_run(http, fleet, n, new_client, &mut bot, hold, &mut got_in).await;
         if bot.stopped() {
             return bot.report(&ran.unwrap_or_default());
         }
         let why = match after_run(ran, fleet.reconnect, !got_in) {
-            AfterRun::Report(outcome) if relogs && !outcome.closed_by_server => {
+            AfterRun::Report(outcome)
+                if relogs && !outcome.closed_by_server && !stay.is_stopped() =>
+            {
                 LOGGED_OUT.to_owned()
             }
             AfterRun::Report(outcome) => return bot.report(&outcome),
             AfterRun::Fail(error) => return B::failed(error),
             AfterRun::Again(why) => why,
         };
-        let over = match &hold {
-            Hold::UntilStopped(stop) => *stop.borrow(),
-            Hold::For(_) => ends.is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends),
-        };
-        if over {
+        if stay.is_over() {
             return B::failed(why);
         }
-        tokio::time::sleep(RECONNECT_PAUSE).await;
+        stay.pause().await;
+        if stay.is_stopped() {
+            // Out of the game when the run ends: what it did until then still counts.
+            return bot.report(&RepOutcome::default());
+        }
         bot.reconnecting(&why);
     }
 }
@@ -745,6 +779,46 @@ mod tests {
         .await
         .expect("a stopped fleet ends");
         assert!(run.bots.is_empty(), "{} bots started", run.bots.len());
+    }
+
+    #[test]
+    fn a_stop_ends_a_timed_stay_and_its_relogs() {
+        const PLAYS: Duration = Duration::from_secs(600);
+        const RELOG: Duration = Duration::from_secs(60);
+        let (stop, stopped) = watch::channel(false);
+        let stay = Stay {
+            ends: Some(Instant::now() + PLAYS),
+            stop: stopped,
+        };
+        let (relog_hold, relogs) = stay.hold(Some(RELOG));
+        assert!(relogs);
+        assert!(relog_hold.is_over(Some(RELOG)));
+        let (hold, relogs) = stay.hold(None);
+        assert!(!relogs);
+        assert!(!hold.is_over(Some(RELOG)) && !stay.is_over());
+        stop.send(true).expect("a receiver is left");
+        assert!(hold.is_over(Some(RELOG)) && stay.is_over());
+        let (_, relogs) = stay.hold(Some(PLAYS));
+        assert!(!relogs, "no time is left for a second login");
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_pause_before_the_next_login() {
+        const FAR_LESS: Duration = Duration::from_secs(2);
+        let (stop, stopped) = watch::channel(false);
+        let mut stay = Stay {
+            ends: None,
+            stop: stopped,
+        };
+        let waits = tokio::spawn(async move {
+            stay.pause().await;
+            stay.is_stopped()
+        });
+        stop.send(true).expect("a receiver is left");
+        let stopped = tokio::time::timeout(FAR_LESS, waits)
+            .await
+            .expect("the pause ends");
+        assert!(stopped.expect("joined"));
     }
 
     #[test]
