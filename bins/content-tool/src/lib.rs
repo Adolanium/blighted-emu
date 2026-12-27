@@ -87,6 +87,7 @@ pub mod territory_names;
 pub mod tile_ways;
 pub mod town_stations;
 pub mod tutorial_entities;
+mod unseen_moves;
 pub mod war_forts;
 pub mod water;
 pub mod way_map;

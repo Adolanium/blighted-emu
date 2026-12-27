@@ -35,9 +35,10 @@ use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
 use crate::measured_fights::{
-    FightPhase, MeasuredFight, MeasuredRound, measured_fight, timed_rounds,
+    FightPhase, MeasuredAttack, MeasuredFight, MeasuredRound, measured_fight, timed_rounds,
 };
 use crate::player_attacks::CAST_CLIP;
+use crate::unseen_moves::never_picked;
 use crate::wipes::{Wipes, windows_of};
 
 /// Janszoon's missing tree.
@@ -821,10 +822,13 @@ fn discover_grid_attacks(
                 _ => {}
             }
         }
+        // Its reach still counts: the aggressor starts its near axe strikes up to 4.8 m away
+        // (Observed, 17 in retail), farther than each of them reaches.
+        let picked = !never_picked(decoder.name(archetype.slice), decoder.name(task_id));
         if has_ranged || has_spell {
-            ranged_or_spell.push(task_id);
+            ranged_or_spell.extend(picked.then_some(task_id));
         } else if has_damage {
-            melee.push(task_id);
+            melee.extend(picked.then_some(task_id));
             let reach = homing_reach.max(shape_radius + MELEE_CHASE_STOP_M);
             max_reach = max_reach.max(reach);
         }
@@ -1197,7 +1201,10 @@ fn measured_attacks(
 ) -> Result<(NodeId, u32), DecodeError> {
     let mut picks = Vec::with_capacity(fight.attacks.len());
     let mut expanded = 0;
-    for attack in fight.attacks {
+    let slice = decoder.name(archetype.slice).to_owned();
+    let picked =
+        |attack: &&MeasuredAttack| !attack.tasks.iter().any(|task| never_picked(&slice, task));
+    for attack in fight.attacks.iter().filter(picked) {
         let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), attack.tasks) else {
             continue;
         };
@@ -2096,6 +2103,39 @@ mod unit_tests {
             3,
             "a table without rows leaves all"
         );
+    }
+
+    /// Bug, 2026-12-26: the hercyne rat bit like the plague rat, whose grid it shares.
+    #[test]
+    fn a_creature_picks_no_move_that_retail_never_shows_and_keeps_its_reach() {
+        const LIST: &str = "rat/rat_combat.actionlist";
+        let mut decoder = TreeDecoder::default();
+        let slash = make_action(&mut decoder, LIST, "Slash", WINDOW_DAMAGE, &[]);
+        let mut bite = make_action(&mut decoder, LIST, "Bite", WINDOW_DAMAGE, &[]);
+        bite.variants[0].windows[0].params[0].1 = decoder.intern("2.5");
+        let actions = vec![slash, bite];
+        let slash_task = decoder.intern("Attack_SlashLeft_CAGE_Task");
+        let bite_task = decoder.intern("Attack_BigBite_CAGE_Task");
+        let mut tasks = vec![(slash_task, 0), (bite_task, 1)];
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("rat/rat.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let mut attacks_of = |slice: &str| {
+            let archetype = empty_archetype(&mut decoder, slice, "rat", Some(0), &[]);
+            let wipes = Wipes::default();
+            discover_grid_attacks(&decoder, &archetype, (&grid, None), (&actions, &wipes))
+        };
+        let plague = attacks_of("rat/wildlife_rat_plaguerat.dynamicslice");
+        let hercyne = attacks_of("rat/wildlife_rat_hercynerat.dynamicslice");
+        assert_eq!(plague.melee.len(), 2);
+        assert_eq!(hercyne.melee, [slash_task]);
+        let lost_m = plague.melee_range_m - hercyne.melee_range_m;
+        assert!(lost_m.abs() < f32::EPSILON, "{lost_m} m of its reach");
     }
 
     #[test]
