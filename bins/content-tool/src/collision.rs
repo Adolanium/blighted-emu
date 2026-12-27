@@ -1741,6 +1741,7 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
 /// rock slabs. Retail players stood on them at 120 places where the level had no floor of theirs
 /// and at 0 places on the floor more than 1 m lower (2026-12-26).
 const FLOOR_CATEGORY: &str = "Terrain";
+
 /// The `m_axis` of a capsule at length 1, up when it is zero, as the client takes it for a body
 /// (`FUN_1416987a0`) and for a hit volume (`FUN_14169e890`)
 pub(crate) fn unit_axis(axis: [f32; AXES]) -> [f32; AXES] {

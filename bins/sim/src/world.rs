@@ -18534,6 +18534,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_solid_that_turns_ends_the_looks_of_the_mobs_over_their_ways() {
+        use nw_world::collision::{
+            Body, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, SliceState, Stands,
+            StatedBody,
+        };
+        const GATE: u64 = 0x17;
+        let gate = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [1.0; 3],
+            }],
+            bodies: vec![Body {
+                geometry: 0,
+                place: IDENTITY_AFFINE,
+            }],
+            stated: vec![StatedBody {
+                body: BodySource::Level(0),
+                stands: Stands {
+                    entity: GATE,
+                    state: SliceState::Healthy,
+                },
+            }],
+            ..LevelCollision::default()
+        });
+        let mut world = world_for_a_run(0.0);
+        world.set_entity_states(Arc::clone(gate.entity_states()), None);
+        let mob = crate::mobs::mob_entity(0);
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let tree = world.mobs.tree_mut(mob).expect("a tree");
+        tree.walk_a_looked_leg(at);
+        let looked = |world: &SimWorld| world.mobs.tree(mob).expect("a tree").has_look_over_leg();
+        world.set_entity_state(GATE, SliceState::Healthy, NOW);
+        assert!(looked(&world), "no solid turned");
+        world.set_entity_state(GATE, SliceState::Depleted, NOW);
+        assert!(!looked(&world), "the gate turned");
+    }
+
+    #[test]
     fn a_swing_lands_on_a_hit_volume_of_a_cow_beyond_its_capsule() {
         use nw_content::creature_animations::{HitVolume, Repulsor};
         use nw_content::player_attacks::ShapeKind;
