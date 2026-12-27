@@ -34,8 +34,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nw_content::Tables;
 use nw_content::player_abilities::{SpellBlast, SpellRow, hits_in_own_volume, rain_shot};
 use nw_content::player_attacks::{
-    AttackHit, AttackMotion, BasicAttack, ChargeStep, DamageFalloff, Flight, HitCase, HitReaction,
-    MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
+    AttackHit, AttackMotion, BasicAttack, Bounce, ChargeStep, DamageFalloff, Flight, HitCase,
+    HitReaction, MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
 };
 use nw_content::tree_things::tree_thing_rows;
 use nw_formats::azcs::{decode_azcs, is_azcs};
@@ -176,6 +176,9 @@ const RADIUS_FIELD: &str = "m_projectileradius";
 /// The distance a shot flies before its gravity starts.
 const DROP_AFTER_FIELD: &str = "m_projectileacceldelaydist";
 const HIT_SCAN_FIELD: &str = "m_ishitscan";
+const BOUNCE_COUNT_FIELD: &str = "m_bouncecountmax";
+const BOUNCE_PERPENDICULAR_FIELD: &str = "m_bouncefrictionperpendicular";
+const BOUNCE_PARALLEL_FIELD: &str = "m_bouncefrictionparallel";
 pub(crate) const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
 pub(crate) const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
 const FIRE_PITCH_FIELD: &str = "m_projectilefireangleoffsetpitchdeg";
@@ -386,6 +389,8 @@ pub struct RangedShot {
     pub launch: Option<ShotLaunch>,
     /// how it loses damage over distance, for a shot of [`FALLOFF_PROFILE`]
     pub falloff: Option<DamageFalloff>,
+    /// how it bounces off the level (`m_bounceCountMax` above 0)
+    pub bounce: Option<Bounce>,
 }
 
 /// The attacks of the ranged attack database in `root`, in stream order. The index counts every
@@ -476,10 +481,23 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     hit_scan,
                     launch,
                     falloff,
+                    bounce: bounce_of(entry.data),
                 },
             ))
         })
         .collect()
+}
+
+/// The bounce of the attack of `data`; `None` when it does not bounce.
+fn bounce_of(data: &Element) -> Option<Bounce> {
+    let child = |field: &str| data.child(lowercase_crc32(field));
+    let count = child(BOUNCE_COUNT_FIELD)?.as_u32().ok()?;
+    let float = |field: &str| child(field)?.as_f32().ok();
+    (count > 0).then_some(Bounce {
+        count,
+        perpendicular: float(BOUNCE_PERPENDICULAR_FIELD)?,
+        parallel: float(BOUNCE_PARALLEL_FIELD)?,
+    })
 }
 
 /// The first element of `element` (itself included, depth first) whose name CRC is `crc`.
@@ -2589,6 +2607,7 @@ mod tests {
             hit_scan: true,
             launch: None,
             falloff: None,
+            bounce: None,
         };
         let weapon = |profile: &str| WeaponStance {
             attach: None,
@@ -2724,6 +2743,7 @@ mod tests {
                 hit_scan: false,
                 launch: None,
                 falloff: None,
+                bounce: None,
             };
             ((PROFILE.to_owned(), name.to_owned()), shot)
         };
@@ -2842,6 +2862,7 @@ mod tests {
             hit_scan: false,
             launch: None,
             falloff: None,
+            bounce: None,
         };
         let sources = AnimationSources {
             player: vec![AnimDatabase::parse(&adb).expect("player")],
@@ -2938,6 +2959,7 @@ mod tests {
                     hit_scan: false,
                     launch: None,
                     falloff: None,
+                    bounce: None,
                 },
             )]),
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
@@ -2975,6 +2997,7 @@ mod tests {
             slice_life_ms: None,
             areas_from_ms: None,
             keeps_old_life: false,
+            split: None,
             attach_to_owner: false,
             siphon: false,
             blasts: Vec::new(),
@@ -3260,6 +3283,7 @@ mod tests {
                     length_m: 80.0,
                     most: 1.0,
                 }),
+                bounce: None,
             })
         );
         // `basic_arrow.dynamicslice`: 100 m/s, 25 more over 1 s, `m_accel` (0, 0, -9.8), 10 s.

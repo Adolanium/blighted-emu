@@ -889,6 +889,12 @@ pub(super) fn run_record(
     {
         *free.entry(lowercase_crc32(id)).or_default() += count;
     }
+    let cooldown_cuts = content
+        .attribute_bonuses
+        .cooldown_cuts_of(abilities_on.iter().copied())
+        .map(|(id, share)| (lowercase_crc32(id), share))
+        .collect();
+    player.abilities.set_cooldown_cuts(cooldown_cuts);
     let free_uses = free
         .into_iter()
         .filter(|(ability, given)| player.abilities.free_use_left(*ability, *given))

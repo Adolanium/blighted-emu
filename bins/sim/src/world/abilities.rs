@@ -504,6 +504,9 @@ pub(super) struct AbilityRun {
     /// The free uses taken of each ability's cooldown since it last counted from 0
     /// (`NumFreeCooldownsPerUse`), by the CRC-32 of its lowercase id.
     free_uses_taken: BTreeMap<u32, u32>,
+    /// The shares its passives add to one ability's cooldown each, by the CRC-32 of its
+    /// lowercase id.
+    cooldown_cuts: Vec<(u32, f64)>,
     /// The move markers of the running fragments after the newest record.
     markers: MoveMarkers,
     /// What the world must do, until the next tick takes it ([`AbilityRun::take_events`]).
@@ -552,6 +555,11 @@ impl AbilityRun {
             .sum();
         // A share of a few tenths.
         (1.0 + share).max(0.0) as f32
+    }
+
+    /// Sets the shares of one ability's cooldown each, for the cooldowns that start from here.
+    pub(super) fn set_cooldown_cuts(&mut self, cuts: Vec<(u32, f64)>) {
+        self.cooldown_cuts = cuts;
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -658,7 +666,13 @@ impl AbilityRun {
             let Some(seconds) = tables.cooldowns_s.get(&ability) else {
                 return;
             };
-            let share = (1.0 + record.stats.cooldown).max(0.0);
+            let own: f64 = self
+                .cooldown_cuts
+                .iter()
+                .filter(|(of, _)| *of == ability)
+                .map(|(_, share)| share)
+                .sum();
+            let share = (1.0 + record.stats.cooldown + own).max(0.0);
             // A cooldown of some seconds.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let time_ms = (f64::from(*seconds) * f64::from(MS_PER_S) * share).round() as u64;
@@ -1800,8 +1814,8 @@ fn effect_crcs(rules: &StatusEffectRules, effects: &[String]) -> Vec<u32> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_content::player_abilities::{AheadBox, SpellBlast};
-    use nw_content::player_attacks::Flight;
+    use nw_content::player_abilities::{AheadBox, SpellBlast, SpellLaunch};
+    use nw_content::player_attacks::{Bounce, Flight};
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
     use nw_sim_core::Motion;
 
@@ -2053,6 +2067,7 @@ mod tests {
             slice_life_ms: None,
             areas_from_ms: None,
             keeps_old_life: false,
+            split: None,
             pulses: Vec::new(),
             structures: false,
             spares_downed: false,
@@ -2264,6 +2279,10 @@ mod tests {
         assert_eq!(mana.current, 0.0, "a new delay at each empty");
     }
 
+    /// the grenade's fuse (build 25810808)
+    const GRENADE_FUSE_S: f32 = 1.5;
+    const GRENADE_FUSE_MS: u64 = 1_500;
+
     /// A world with mobs at `xs` (the test spawns' line) and player 1 at [`CASTER_X`] looking
     /// west at them, after a tick that wakes them.
     fn spell_fight(xs: &[f32]) -> (SimWorld, Entity) {
@@ -2300,9 +2319,99 @@ mod tests {
                     launch: None,
                 }),
                 falloff: None,
+                bounce: None,
             }),
             ..spell()
         }
+    }
+
+    /// The splitting grenade as a bolt: it bounces, and its three small grenades go off
+    /// [`SMALL_BLAST_MS`] after they land.
+    fn grenade() -> SpellRow {
+        const SMALL_BLAST_MS: u64 = 1_000;
+        let small = SpellRow {
+            id: "Spell_Test_Small_Grenade".to_owned(),
+            duration_ms: Some(100),
+            blasts: vec![SpellBlast {
+                after_ms: SMALL_BLAST_MS,
+                until_ms: None,
+                radius_m: SPLASH_M,
+                damage_row: DAMAGE_ROW.to_owned(),
+                on_impact: false,
+                spares_downed: false,
+            }],
+            ..bolt(None)
+        };
+        let mut thrown = bolt(None);
+        if let Some(projectile) = &mut thrown.projectile {
+            projectile.bounce = Some(Bounce {
+                count: 4,
+                perpendicular: 0.46,
+                parallel: 0.48,
+            });
+            if let Some(flight) = &mut projectile.flight {
+                flight.lifetime_s = GRENADE_FUSE_S;
+            }
+        }
+        SpellRow {
+            secondary: Some(Box::new(small)),
+            split: Some(SpellLaunch {
+                angles_deg: vec![-120.0, 0.0, 120.0],
+                min_up_m: vec![1.0; 3],
+                max_up_m: vec![5.0; 3],
+                z_offset_m: 0.2,
+                distance_m: 10.0,
+            }),
+            ..thrown
+        }
+    }
+
+    /// Casts the grenade after a press of ability key `key`.
+    fn throw_grenade(world: &mut SimWorld, caster: Entity, key: usize) {
+        world
+            .world
+            .get_mut::<Player>(caster)
+            .expect("player")
+            .ability_key = Some(key);
+        world.cast_ability_spell(caster, "Test", &grenade(), CastKind::Plain, NOW);
+        assert_eq!(world.bouncing_shots.len(), 1, "in the air");
+    }
+
+    /// Retail `8ff763d9bb3b605e`: the next press of its ability key sets a flying grenade off.
+    #[test]
+    fn a_second_press_sets_the_grenade_off_into_three() {
+        let (mut world, caster) = spell_fight(&[]);
+        throw_grenade(&mut world, caster, 1);
+        world.player_swings_due(NOW + 100);
+        world.ability_key_pressed(caster, 0, NOW + 100);
+        assert_eq!(world.bouncing_shots.len(), 1, "another key");
+        world.ability_key_pressed(caster, 1, NOW + 100);
+        assert_eq!(world.bouncing_shots.len(), 3, "its small grenades");
+    }
+
+    #[test]
+    fn a_grenade_goes_off_at_its_fuse_and_its_small_ones_open_where_they_end() {
+        let (mut world, caster) = spell_fight(&[]);
+        throw_grenade(&mut world, caster, 0);
+        let fuse_ms = NOW + GRENADE_FUSE_MS;
+        world.player_swings_due(fuse_ms - 1);
+        assert_eq!(world.bouncing_shots.len(), 1, "not yet");
+        world.player_swings_due(fuse_ms);
+        assert_eq!(world.bouncing_shots.len(), 3, "its small grenades");
+        world.player_swings_due(fuse_ms + LATER_MS);
+        assert!(world.bouncing_shots.is_empty(), "the small ones ended");
+        assert_eq!(world.spell_areas.len(), 3, "their blasts to come");
+    }
+
+    #[test]
+    fn a_grenade_goes_off_on_a_mob_and_hits_it() {
+        let (mut world, caster) = spell_fight(&[MOB_X]);
+        throw_grenade(&mut world, caster, 0);
+        assert_eq!(
+            hit_mobs(world.player_swings_due(NOW + BOLT_FLIGHT_MS)),
+            vec![mob_entity(0)]
+        );
+        assert_eq!(world.bouncing_shots.len(), 3, "its small grenades");
     }
 
     /// The mobs hit in `results`.
@@ -2402,6 +2511,7 @@ mod tests {
                     launch: None,
                 }),
                 falloff: None,
+                bounce: None,
             }),
             ..bolt(None)
         };

@@ -39,6 +39,10 @@ pub struct ProjectileState {
     /// Child 4, `timeAnchorMicroseconds`: microseconds since 2000-01-01 (Inferred; which
     /// clock is Unknown).
     pub time_anchor_us: Option<u64>,
+    /// Child 5, `timeOffsetStartAccel`: ms after the anchor at which its gravity starts
+    pub accel_ms: Option<u16>,
+    /// Child 6, `timeOffsetBounceMilliseconds`: ms after the anchor of its last bounce
+    pub bounce_ms: Option<u16>,
     /// Child 7, `collidedWithGDEId`: the facet entity of what it hit.
     pub collided_with: Option<u64>,
     /// Child 8, `collidedWithHitVolumeIndex`.
@@ -125,8 +129,8 @@ impl ProjectileState {
             self.velocity.is_some(),
             self.gravity_override.is_some(),
             self.time_anchor_us.is_some(),
-            false,
-            false,
+            self.accel_ms.is_some(),
+            self.bounce_ms.is_some(),
             self.collided_with.is_some(),
             self.hit_volume.is_some(),
             self.flags.is_some(),
@@ -152,6 +156,8 @@ impl ProjectileState {
                     .map(|gravity| writer.u16(half_bits(gravity))),
             ),
             4 => drop(self.time_anchor_us.map(|time| writer.u64(time))),
+            5 => drop(self.accel_ms.map(|offset| writer.u16(offset))),
+            6 => drop(self.bounce_ms.map(|offset| writer.u16(offset))),
             7 => drop(self.collided_with.map(|target| writer.u64(target))),
             8 => drop(self.hit_volume.map(|volume| writer.u8(volume))),
             9 => drop(self.flags.map(|flags| writer.u8(flags))),
@@ -279,6 +285,18 @@ mod tests {
             ..ProjectileState::default()
         };
         assert_eq!(hex(&world_hit), "018145e66ec845a908ae15610401");
+    }
+
+    /// Retail `8ff763d9bb3b605e`: a splitting grenade's bounce, 371 ms after its anchor.
+    #[test]
+    fn the_bounce_of_a_retail_grenade_writes_the_same_bytes() {
+        let bounce = ProjectileState {
+            position: Some(at(0x4582_abbe, 0x45c9_cef5, 0x2514)),
+            velocity: Some([-4.996, 10.234_375, 1.619]),
+            bounce_ms: Some(371),
+            ..ProjectileState::default()
+        };
+        assert_eq!(hex(&bounce), "01454582abbe45c9cef52514c4ff491e3e7a0173");
     }
 
     #[test]

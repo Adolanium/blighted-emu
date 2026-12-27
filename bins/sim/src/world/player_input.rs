@@ -113,6 +113,8 @@ struct AfterMove {
     reaction_count: ReactionCount,
     /// What its script asks of the world.
     batches: Vec<ScriptBatch>,
+    /// The ability keys its new records pressed, oldest first.
+    pressed: Vec<usize>,
 }
 
 impl SimWorld {
@@ -552,9 +554,14 @@ impl SimWorld {
             swaps,
             reaction_count,
             batches,
+            pressed,
         } = after;
         let entity = *self.by_connection.get(connection)?;
         self.script_batches.extend(batches);
+        // A press of the ability key that threw a bouncing shot sets it off.
+        for key in pressed {
+            self.ability_key_pressed(entity, key, now_ms);
+        }
         if let Some((counter, frame_s)) = clock_ahead {
             self.note_suspect(
                 entity,
@@ -687,6 +694,7 @@ fn run_move(
     let first_input = player.input_time.at_ms.is_none();
     // The newest record past the server's time: its counter and frame time.
     let mut clock_ahead = None;
+    let mut pressed = Vec::new();
     for (record, seen) in before
         .records
         .iter()
@@ -721,6 +729,10 @@ fn run_move(
             continue;
         }
         player.input_counter = Some(counter);
+        if let Some(key) = record.ability_key() {
+            player.ability_key = Some(key);
+            pressed.push(key);
+        }
         // The frame time a record names is the client's word: it is cut to the longest
         // frame of the input, and a record whose frame is past the server time that passed
         // is written down. The record still moves the body: the movement comes first, and
@@ -900,6 +912,7 @@ fn run_move(
         swaps,
         reaction_count: vitals.reaction_count,
         batches,
+        pressed,
     }
 }
 

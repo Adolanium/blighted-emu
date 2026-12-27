@@ -176,6 +176,22 @@ fn segment_support(ends: [Vec3; 2], direction: Vec3) -> Vec3 {
 }
 
 impl PlacedVolume {
+    /// The standing capsule of a body without hit volumes, its foot at `at`.
+    pub(super) fn standing(at: Position, body: Capsule) -> Self {
+        let [low, high] = [body.radius_m, body.height_m - body.radius_m]
+            .map(|up_m| [at.x, at.y, at.z + up_m.max(body.radius_m)]);
+        Self {
+            met: MetVolume {
+                name_crc: 0,
+                index: 0,
+                headshot: false,
+                legshot: false,
+            },
+            ends: [low, high],
+            form: PlacedForm::Round(body.radius_m),
+        }
+    }
+
     /// The farthest point along `direction` of its core: the volume without its round radius.
     fn support(&self, direction: Vec3) -> Vec3 {
         let end = segment_support(self.ends, direction);

@@ -206,6 +206,7 @@ mod tests {
         hit_scan: false,
         launch: None,
         falloff: None,
+        bounce: None,
     };
 
     fn thrown(cells: serde_json::Value, attack: ThrownAttack) -> SpellThrow {

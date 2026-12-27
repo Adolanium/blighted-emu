@@ -94,6 +94,8 @@ pub(super) struct LiveShot {
     component: u64,
     /// When its time anchor goes out, and the anchor; `None` once it went.
     anchor: Option<(u64, u64)>,
+    /// when it starts to fall after its anchor, ms, sent with it
+    falls_after_ms: Option<u16>,
     /// How long it stays after a hit, ms.
     stuck_ms: u64,
     /// When it leaves the views.
@@ -140,6 +142,8 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
                 velocity: change.velocity.or(state.velocity),
                 gravity_override: change.gravity_override.or(state.gravity_override),
                 time_anchor_us: change.time_anchor_us.or(state.time_anchor_us),
+                accel_ms: change.accel_ms.or(state.accel_ms),
+                bounce_ms: change.bounce_ms.or(state.bounce_ms),
                 collided_with: change.collided_with.or(state.collided_with),
                 hit_volume: change.hit_volume.or(state.hit_volume),
                 flags: change.flags.or(state.flags),
@@ -271,6 +275,7 @@ impl SimWorld {
                 now_ms.saturating_add(TIME_ANCHOR_MS),
                 self.server_ms.saturating_mul(US_PER_MS),
             )),
+            falls_after_ms: None,
             stuck_ms: spawn.stuck_ms,
             until_ms: now_ms
                 .saturating_add(spawn.flying_ms)
@@ -316,6 +321,7 @@ impl SimWorld {
             number,
             component: CARD_COMPONENT,
             anchor: None,
+            falls_after_ms: None,
             stuck_ms: 0,
             until_ms: now_ms.saturating_add(lasting_ms),
         });
@@ -400,6 +406,47 @@ impl SimWorld {
         );
     }
 
+    /// The shot of slot key `number` starts to fall `falls_after_ms` after its time anchor,
+    /// which names that too.
+    pub(super) fn shot_entity_falls_after(&mut self, number: u64, falls_after_ms: u64) {
+        if let Some(live) = self
+            .live_shots
+            .iter_mut()
+            .find(|live| live.number == number)
+        {
+            live.falls_after_ms = Some(u16::try_from(falls_after_ms).unwrap_or(u16::MAX));
+        }
+    }
+
+    /// The shot entity of slot key `number` bounced at `at` and goes on at `velocity`,
+    /// `since_ms` after its time anchor.
+    pub(super) fn shot_entity_bounced(
+        &mut self,
+        number: u64,
+        (at, velocity): (Position, [f32; 3]),
+        since_ms: u64,
+    ) {
+        let Some(component) = self
+            .live_shots
+            .iter()
+            .find(|live| live.number == number)
+            .map(|live| live.component)
+        else {
+            return;
+        };
+        let bounce = ProjectileState {
+            position: WorldPosition::from_metres(at.x, at.y, at.z),
+            velocity: Some(velocity),
+            bounce_ms: Some(u16::try_from(since_ms).unwrap_or(u16::MAX)),
+            ..ProjectileState::default()
+        };
+        self.stations.change_camp(
+            number,
+            |members| merge_state(members, bounce),
+            vec![state_member(component, bounce)],
+        );
+    }
+
     /// the shot entity of slot key `number` leaves the views at once
     pub(super) fn end_shot_entity(&mut self, number: u64) {
         self.live_shots.retain(|live| live.number != number);
@@ -422,6 +469,7 @@ impl SimWorld {
                 shot.anchor = None;
                 let anchor = ProjectileState {
                     time_anchor_us: Some(anchor_us),
+                    accel_ms: shot.falls_after_ms,
                     ..ProjectileState::default()
                 };
                 self.stations.change_camp(

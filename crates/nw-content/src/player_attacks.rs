@@ -152,6 +152,18 @@ pub struct ShotLaunch {
     pub pitch_deg: f32,
 }
 
+/// The bounce of a ranged attack: `m_bounceCountMax` above 0.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Bounce {
+    /// `m_bounceCountMax`
+    pub count: u32,
+    /// `m_bounceFrictionPerpendicular`: the share of the speed across the surface it keeps,
+    /// turned back
+    pub perpendicular: f32,
+    /// `m_bounceFrictionParallel`: the share of the speed along the surface it keeps
+    pub parallel: f32,
+}
+
 /// how a shot loses damage over distance: the three cells of its row in the client's
 /// `rangedattackdatabase.radb`, read by `content-tool player-attacks`. Observed (retail bow shots
 /// at mobs): straight from `m_projectileDamageFalloffDist`, and the second cell is the length of

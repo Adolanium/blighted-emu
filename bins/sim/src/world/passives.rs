@@ -2751,6 +2751,7 @@ pub(super) mod tests {
             slice_life_ms: None,
             areas_from_ms: None,
             keeps_old_life: false,
+            split: None,
             pulses: Vec::new(),
             structures: false,
             spares_downed: false,

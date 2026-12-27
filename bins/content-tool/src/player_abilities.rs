@@ -426,6 +426,7 @@ fn spell_projectile(
         drop_after_m: shot.drop_after_m,
         flight,
         falloff: shot.falloff,
+        bounce: shot.bounce,
     })
 }
 
@@ -1192,6 +1193,7 @@ mod tests {
                         hit_scan: false,
                         launch: None,
                         falloff: Some(FALLOFF),
+                        bounce: None,
                     },
                 ),
                 (
@@ -1204,6 +1206,7 @@ mod tests {
                         hit_scan: true,
                         launch: None,
                         falloff: None,
+                        bounce: None,
                     },
                 ),
             ]),
@@ -1478,6 +1481,7 @@ mod tests {
                 drop_after_m: 0.0,
                 flight: Some(FLIGHT),
                 falloff: Some(FALLOFF),
+                bounce: None,
             }),
         );
         let beam = spell_projectile(&sources, PROFILE, BEAM, &row(BEAM, "Items/None"));
