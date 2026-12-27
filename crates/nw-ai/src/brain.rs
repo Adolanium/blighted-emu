@@ -26,9 +26,9 @@
 //! boar's interruptable `Run` (mid band, 3 to 7 m) was cut after 470 ms when the target came
 //! within the close band and the boar started `Attack_Gore` at 3.22 m; `Combat_Idle` entries of
 //! the club sailors ended after 134 to 999 ms, when their attack cooldown ran out, although the
-//! idle fragment loops. A finished plan is followed by a new plan in the same tick (retail: the
-//! boar's second `Move_Combat` started 0 ms after its `Attack_Gore` ended). A mob for which nothing
-//! plans waits for the clock or a watched fact, or for the end of its hit reaction.
+//! idle fragment loops. A plan that ends with a played move is followed by a new
+//! plan a tick later ([`NEW_PLAN_MS`]), any other in the same tick. A mob for which nothing plans
+//! waits for the clock or a watched fact, or for the end of its hit reaction.
 //!
 //! The runtime does not move, animate or damage anything: it emits [`Command`]s and reads the
 //! world through [`World`].
@@ -82,10 +82,13 @@ const ANCHOR_TO_ORIGIN: f64 = 1.0;
 fn ms_of(seconds: f64) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
-/// How long after the end of a task the tree goes on, ms: a server tick. Observed (retail,
-/// 27,737 moves whose end falls on a tick): the next move starts 2 ticks after it in 12,980, 1 in
-/// 5,443 and 3 in 4,834. One of them comes from the tick the move starts and ends in.
-const TREE_HEARS_END_MS: u64 = 33;
+/// How long after the end of a played move the tree makes a new plan, ms: a server tick. The next
+/// step of a sequence does not wait. Observed (retail, the time between the starts of two
+/// attacks): 142 pairs of one sequence come 11 ms after ours in the middle, 170 pairs over a new
+/// plan 53 ms (ours with no wait at all). Without our game: 35 of 37 first attacks are followed
+/// later by a new idle, turn or strafe than by the next step of their sequence, 63 ms in the
+/// middle.
+const NEW_PLAN_MS: u64 = 33;
 /// How long a task the tree waits for plays when the length of its entry is Unknown, seconds.
 /// Design choice (no source has these lengths: build 25810808 leaves about 80 such tasks, for
 /// example the Anubian brute's `Alert_Turn` and the naga's `Combat_Turn`): the middle of the
@@ -524,6 +527,8 @@ struct TreeRun {
     /// The last plan made found nothing to do: the next one waits for the clock or a fact. Not
     /// set during a hit reaction ([`Ctx::reacting`]).
     planless: bool,
+    /// The tree makes its next plan from this time on ([`NEW_PLAN_MS`]).
+    plans_from_ms: u64,
 }
 
 impl TreeRun {
@@ -538,6 +543,7 @@ impl TreeRun {
             anew: false,
             evaluated_ms: None,
             planless: false,
+            plans_from_ms: 0,
         }
     }
 
@@ -1034,6 +1040,9 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             // (Inferred; otherwise a UtilitySelector would fix its weighted pick while, for
             // example, the boar's Turn still runs).
             let idle = self.tree().active.is_empty();
+            if idle && self.now < self.tree().plans_from_ms {
+                return false;
+            }
             if idle || self.interruptable() {
                 self.watch();
                 let finished = idle && (!self.tree().planless || self.reacting());
@@ -2475,7 +2484,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     return LeafStart::Done(Status::Success);
                 }
                 LeafStart::Wait(State::Leaf {
-                    done_at: Deadline::of(done_at.map(|end| end + TREE_HEARS_END_MS)),
+                    done_at: Deadline::of(done_at),
                     fail_at: Deadline::of(self.fail_at(&cage.fail_timeout)),
                 })
             }
@@ -2692,6 +2701,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                         MotionOutcome::Failed => Status::Failure,
                     }
                 } else if done_at.reached(self.now) {
+                    self.tree_mut().plans_from_ms = self.now + NEW_PLAN_MS;
                     Status::Success
                 } else if fail_at.reached(self.now) {
                     Status::Failure
@@ -2999,10 +3009,10 @@ mod tests {
         );
     }
 
-    /// Retail: the next move of a mob starts one to three ticks after the end of the move before
-    /// it, never in the tick of that end.
+    /// Retail: the next step of a sequence starts with the end of the step before it, a new plan a
+    /// tick later. Bug, 2026-12-26: the steps waited too.
     #[test]
-    fn the_next_move_starts_a_tick_after_the_end_of_the_move_before() {
+    fn a_step_follows_at_once_and_a_new_plan_a_tick_later() {
         let mut build = Build::default();
         let first = build.gore("Gore");
         let second = build.gore("Bite");
@@ -3021,8 +3031,9 @@ mod tests {
             played(&out, &data)
         };
         assert_eq!(started(0, &mut mob), ["Gore"]);
-        assert!(started(end_ms, &mut mob).is_empty(), "the tick of its end");
-        assert_eq!(started(end_ms + TICK_MS, &mut mob), ["Bite"]);
+        assert_eq!(started(end_ms, &mut mob), ["Bite"], "the next step");
+        assert!(started(2 * end_ms, &mut mob).is_empty(), "the end of both");
+        assert_eq!(started(2 * end_ms + TICK_MS, &mut mob), ["Gore"]);
     }
 
     /// The ms at which each task starts, over the ticks until `until_ms`.
@@ -3087,7 +3098,7 @@ mod tests {
         assert_eq!(turn, [("Combat_Turn".to_owned(), ends_ms)]);
     }
 
-    /// The end of a move starts the next as the tree hears it and leaves the clock alone.
+    /// The end of a move starts a plan a tick later and leaves the clock alone.
     #[test]
     fn the_end_of_a_move_does_not_restart_the_second() {
         let data = gore_when_near(false);
@@ -3098,13 +3109,13 @@ mod tests {
         assert_eq!(gore, [("Gore".to_owned(), 0)]);
         world.set(EngineKey::TargetDist, Value::Float(9.0));
         let gore_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
-        let heard_ms = gore_ms + TREE_HEARS_END_MS;
-        let idle = starts(&data, &mut mob, &mut world, heard_ms + TICK_MS);
+        let plans_ms = gore_ms + NEW_PLAN_MS;
+        let idle = starts(&data, &mut mob, &mut world, plans_ms + TICK_MS);
         let [(task, at_ms)] = idle.as_slice() else {
             panic!("{idle:?}");
         };
         assert_eq!(task, "Idle");
-        assert!((heard_ms..heard_ms + TICK_MS).contains(at_ms), "{at_ms}");
+        assert!((plans_ms..plans_ms + TICK_MS).contains(at_ms), "{at_ms}");
         world.set(EngineKey::TargetDist, Value::Float(2.0));
         let again = starts(&data, &mut mob, &mut world, 2 * PERIOD_MS);
         assert_eq!(again, [("Gore".to_owned(), 2 * PERIOD_MS)]);
@@ -3296,12 +3307,7 @@ mod tests {
         let done_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
         assert!(run(&data, &mut mob, &mut world, done_ms - TICK_MS).is_empty());
         assert_eq!(
-            run(
-                &data,
-                &mut mob,
-                &mut world,
-                done_ms + TREE_HEARS_END_MS + TICK_MS
-            ),
+            run(&data, &mut mob, &mut world, done_ms + NEW_PLAN_MS + TICK_MS),
             ["Idle"]
         );
     }
@@ -4154,7 +4160,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(played(&out), vec![(0, Some(turn_ends_ms))]);
-        world.now = turn_ends_ms + TREE_HEARS_END_MS;
+        world.now = turn_ends_ms;
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert_eq!(
@@ -4183,7 +4189,7 @@ mod tests {
                 .any(|command| matches!(command, Command::PlayTask { action: 1, .. }))
         };
         assert!(!plays_gore(&out), "the turn plays first");
-        world.now = ms_of(f64::from(UNKNOWN_LENGTH_S)) + TREE_HEARS_END_MS;
+        world.now = ms_of(f64::from(UNKNOWN_LENGTH_S));
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert!(plays_gore(&out), "the gore follows the turn");

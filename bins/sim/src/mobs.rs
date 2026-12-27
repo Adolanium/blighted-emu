@@ -4049,8 +4049,7 @@ mod tests {
         );
         assert!(*first_ms >= ms(TEST_HIT_S) && *first_ms <= ms(TEST_HIT_S) + TICK_MS);
         let gap = strikes[1].0 - first_ms;
-        // the tree hears the end of its strike a tick later, and its cooldown starts then
-        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S) + TICK_MS;
+        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S);
         assert!(
             gap >= expected && gap <= expected + NEXT_PLAN_MS,
             "its attack, its cooldown, then its next plan: {gap} ms"
@@ -5243,8 +5242,7 @@ mod tests {
             .map(|(at, _)| *at)
             .collect();
         let gap = first[1] - first[0];
-        // the tree hears the end of its strike a tick later
-        let expected = ms(TEST_ATTACK_S) + TICK_MS + INTERVAL_MS;
+        let expected = ms(TEST_ATTACK_S) + INTERVAL_MS;
         assert!(gap >= expected && gap <= expected + NEXT_PLAN_MS, "{gap}");
         // Its leash: past 20 m it resets.
         let entity = mob_entity(0);
