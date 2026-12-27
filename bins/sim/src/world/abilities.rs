@@ -2405,10 +2405,12 @@ mod tests {
 
     #[test]
     fn a_grenade_goes_off_on_a_mob_and_hits_it() {
+        /// To the mob ([`CASTER_X`] - [`MOB_X`]) at [`BOLT_SPEED_MPS`], and a little.
+        const GRENADE_FLIGHT_MS: u64 = 400;
         let (mut world, caster) = spell_fight(&[MOB_X]);
         throw_grenade(&mut world, caster, 0);
         assert_eq!(
-            hit_mobs(world.player_swings_due(NOW + BOLT_FLIGHT_MS)),
+            hit_mobs(world.player_swings_due(NOW + GRENADE_FLIGHT_MS)),
             vec![mob_entity(0)]
         );
         assert_eq!(world.bouncing_shots.len(), 3, "its small grenades");

@@ -14,8 +14,12 @@
 //! blast comes from there.
 
 use nw_formats::rigid::{Vec3, add, dot, length, scale, sub};
+use nw_sim_core::tick::TICKS_PER_SECOND;
 
 use super::*;
+
+/// Milliseconds per second, for whole ticks.
+const MS_PER_S: u64 = 1_000;
 
 /// How far off a surface a bounced shot starts its next way, m, so that it does not meet the
 /// same face again.
@@ -62,12 +66,14 @@ fn seconds(ms: u64) -> f32 {
     ms as f32 / MS_PER_SECOND
 }
 
-/// When a shot of `speed_mps` starts to fall after it leaves, ms: on the first tick once it
-/// flew `drop_after_m`.
+/// When a shot of `speed_mps` starts to fall after it leaves, ms: on the first tick of the 30 Hz
+/// clock once it flew `drop_after_m` (whole ticks of 1/30 s, not of the rounded
+/// [`TICK_MS`]). Retail `8ff763d9bb3b605e`: 99 to 100 ms for 2 m at 25 m/s.
 fn falls_after_ms(drop_after_m: f32, speed_mps: f32) -> u64 {
-    flight_ms(drop_after_m / speed_mps)
-        .div_ceil(TICK_MS)
-        .saturating_mul(TICK_MS)
+    let ticks = flight_ms(drop_after_m / speed_mps)
+        .saturating_mul(TICKS_PER_SECOND)
+        .div_ceil(MS_PER_S);
+    ticks.saturating_mul(MS_PER_S) / TICKS_PER_SECOND
 }
 
 /// The velocity a shot of `velocity` leaves a surface of outward normal `normal` with.
@@ -573,7 +579,7 @@ mod tests {
 
     #[test]
     fn the_grenade_starts_to_fall_on_the_tick_after_two_metres() {
-        assert_eq!(falls_after_ms(2.0, 25.0), 99);
+        assert_eq!(falls_after_ms(2.0, 25.0), 100);
         assert_eq!(falls_after_ms(0.0, 5.0), 0);
     }
 
