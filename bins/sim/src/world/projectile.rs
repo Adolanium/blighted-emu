@@ -549,9 +549,9 @@ impl SimWorld {
             .mobs
             .pose(target)
             .zip(self.mob_timelines.shown_entry(target, server_ms))
-            .map(|(pose, (fragment, tail, time_s))| {
+            .map(|(pose, (fragment, tail, tags, time_s))| {
                 let speed_mps = self.mob_trails.speed_mps(target, now_ms);
-                pose.moves(fragment, tail, time_s, speed_mps)
+                pose.moves((fragment, tail, &tags), time_s, speed_mps)
             })
             .unwrap_or_default();
         Some(posed_volumes(volumes, &moves, place, facing, size))

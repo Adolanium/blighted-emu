@@ -17,10 +17,11 @@ use std::sync::Arc;
 use nw_formats::rigid::{Rigid, quat_normalize};
 use serde::{Deserialize, Serialize};
 
+use crate::creature_animations::TagRow;
 use crate::layout::write_atomic;
 
 /// The first bytes of the file; the digits count its format.
-pub const MAGIC: &[u8; 8] = b"NWPOSE02";
+pub const MAGIC: &[u8; 8] = b"NWPOSE03";
 /// Samples of a clip per second.
 pub const STEPS_PER_S: f32 = 15.0;
 /// The values of one joint in one sample: rotation x, y, z, w and translation x, y, z.
@@ -104,17 +105,67 @@ pub struct PoseClip {
     pub choices: Vec<PoseChoice>,
 }
 
-/// The clips of the options of one fragment; `None` for an option without one.
-pub type PoseOptions = Vec<Option<Vec<PoseClip>>>;
+/// The bits of the tag state that one tag of an entry needs: the byte, the mask of its group and
+/// the value in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagNeed(pub u8, pub u8, pub u8);
 
-/// The fragments that creatures of one skeleton, database and tags play.
+impl TagNeed {
+    /// The bits of the tag of row `[byte, shift, value]` among the tag rows `rows` of its
+    /// definition: a group holds the values 1 to the count of its tags.
+    pub fn of([byte, shift, value]: TagRow, rows: impl Iterator<Item = TagRow>) -> Self {
+        let most = rows
+            .filter(|row| row[0] == byte && row[1] == shift)
+            .map(|row| row[2])
+            .fold(value, u8::max);
+        let mask = u8::MAX >> most.leading_zeros();
+        Self(byte, mask << shift, value << shift)
+    }
+
+    fn holds(self, state: &[u8]) -> bool {
+        let Self(byte, mask, bits) = self;
+        state
+            .get(usize::from(byte))
+            .is_some_and(|value| value & mask == bits)
+    }
+}
+
+/// One entry of a fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoseEntry {
+    /// The tags it needs.
+    pub needs: Vec<TagNeed>,
+    /// Its clips; `None` for an entry without one.
+    pub clips: Option<Vec<PoseClip>>,
+}
+
+/// The clips of the option of `entries` that an entry of last byte `tail` plays for the tag state
+/// `tags`: Mannequin picks among the entries whose every tag is on, those with the most tags.
+fn option_for<'a>(entries: &'a [PoseEntry], tail: u8, tags: &[u8]) -> Option<&'a [PoseClip]> {
+    let fits = |entry: &&PoseEntry| entry.needs.iter().all(|need| need.holds(tags));
+    let most = entries
+        .iter()
+        .filter(fits)
+        .map(|entry| entry.needs.len())
+        .max()?;
+    let options = || {
+        entries
+            .iter()
+            .filter(fits)
+            .filter(|entry| entry.needs.len() == most)
+    };
+    let option = usize::from(tail).checked_rem(options().count())?;
+    options().nth(option)?.clips.as_deref()
+}
+
+/// The fragments that creatures of one skeleton, database and tag definition play.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoseSet {
     /// The fragments (numbers in the controller definitions) that stand in for one without a
     /// clip, the first that has one.
     pub fallbacks: Vec<u16>,
-    /// The options of each fragment number.
-    pub fragments: BTreeMap<u16, PoseOptions>,
+    /// The entries of each fragment number, in file order.
+    pub fragments: BTreeMap<u16, Vec<PoseEntry>>,
 }
 
 /// The pose data of one creature.
@@ -308,18 +359,20 @@ impl CreaturePose {
     }
 
     /// The move of each hit volume from its bind pose when fragment `fragment`, of an entry of
-    /// last byte `tail`, has played for `time_s` on a mob that goes `speed_mps` over the
-    /// ground. A volume of no moved joint, and every volume without a clip, stays.
-    pub fn moves(&self, fragment: u16, tail: u8, time_s: f32, speed_mps: f32) -> Vec<Rigid> {
+    /// last byte `tail`, has played for `time_s` on a mob of tag state `tags` that goes
+    /// `speed_mps` over the ground. A volume of no moved joint, and every volume without a clip,
+    /// stays.
+    pub fn moves(
+        &self,
+        (fragment, tail, tags): (u16, u8, &[u8]),
+        time_s: f32,
+        speed_mps: f32,
+    ) -> Vec<Rigid> {
         let creature = &self.table.index.creatures[self.creature];
         let set = &self.table.index.sets[creature.set as usize];
         let clips = std::iter::once(fragment)
             .chain(set.fallbacks.iter().copied())
-            .find_map(|number| {
-                let options = set.fragments.get(&number)?;
-                let option = usize::from(tail).checked_rem(options.len())?;
-                options[option].as_deref()
-            });
+            .find_map(|number| option_for(set.fragments.get(&number)?, tail, tags));
         let sample = clips.and_then(|clips| self.sample(clips, time_s, speed_mps));
         creature
             .joints
@@ -398,6 +451,7 @@ mod tests {
     const RISE_M: f32 = 1.0;
     const DURATION_MS: u32 = 1_000;
     const TOLERANCE_M: f32 = 0.01;
+    const ALERTED: TagNeed = TagNeed(0, 0x20, 0x20);
 
     /// A table of one creature with one joint and one volume off it: clip 0 lifts the joint by
     /// up to [`RISE_M`] over its second, clip 1 holds it turned.
@@ -430,6 +484,10 @@ mod tests {
             choices,
         };
         let choice = |track, pace_mm_s| PoseChoice { track, pace_mm_s };
+        let entry = |needs: &[TagNeed], clips| PoseEntry {
+            needs: needs.to_vec(),
+            clips: Some(clips),
+        };
         PoseTable {
             index: PoseIndex {
                 tracks: vec![
@@ -440,10 +498,19 @@ mod tests {
                 sets: vec![PoseSet {
                     fallbacks: vec![IDLE],
                     fragments: BTreeMap::from([
-                        (IDLE, vec![Some(vec![clip(vec![choice(0, 0)], false)])]),
+                        (
+                            IDLE,
+                            vec![
+                                entry(&[], vec![clip(vec![choice(0, 0)], false)]),
+                                entry(&[ALERTED], vec![clip(vec![choice(1, 0)], false)]),
+                            ],
+                        ),
                         (
                             WALK,
-                            vec![Some(vec![clip(vec![choice(0, 0), choice(1, 3_000)], true)])],
+                            vec![entry(
+                                &[],
+                                vec![clip(vec![choice(0, 0), choice(1, 3_000)], true)],
+                            )],
                         ),
                     ]),
                 }],
@@ -465,7 +532,12 @@ mod tests {
     fn a_pose_follows_the_clip_time_the_pace_and_the_fallback() {
         let (asset, pose) = CreaturePose::of_table(table()).next().expect("a creature");
         assert_eq!(asset, ASSET);
-        let at = |fragment, time_s, speed| pose.moves(fragment, 0, time_s, speed);
+        let at = |fragment, time_s, speed| pose.moves((fragment, 0, &[0]), time_s, speed);
+        let in_a_fight = pose.moves((IDLE, 0, &[ALERTED.2]), 0.53, 0.0);
+        assert!(
+            height(&in_a_fight).abs() < TOLERANCE_M,
+            "the entry of the fight's tag, not the idle one"
+        );
         assert!(
             (height(&at(IDLE, 0.53, 0.0)) - 0.53).abs() < TOLERANCE_M,
             "between steps"
@@ -489,6 +561,15 @@ mod tests {
         );
         assert!((fast[0].rotation[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
         assert_eq!(fast[1], Rigid::IDENTITY, "a volume of a lost joint stays");
+    }
+
+    #[test]
+    fn a_tag_of_a_group_needs_the_bits_of_its_group() {
+        let group = [[1, 2, 1], [1, 2, 2], [1, 2, 3], [1, 4, 1]];
+        let need = TagNeed::of([1, 2, 1], group.into_iter());
+        assert_eq!(need, TagNeed(1, 0b1100, 0b0100));
+        assert!(need.holds(&[0, 0b1_0100]));
+        assert!(!need.holds(&[0, 0b1100]), "another tag of the group");
     }
 
     #[test]

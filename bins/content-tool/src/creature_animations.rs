@@ -15,7 +15,7 @@ use std::path::Path;
 use nw_ai::data::FragmentLength;
 use nw_content::Tables;
 use nw_content::creature_animations::{
-    CreatureRow, HitVolume, NamedBody, ReactionPace, Repulsor, VolumeForm, tag_row,
+    CreatureRow, HitVolume, NamedBody, ReactionPace, Repulsor, TagRow, VolumeForm, tag_row,
 };
 use nw_content::creature_poses::PoseTable;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
@@ -1442,6 +1442,10 @@ pub fn build_rows(
             }
         };
         let default_tags = files.tags_of(mannequin);
+        let tags: BTreeMap<String, TagRow> = tags
+            .iter()
+            .map(|(tag, bits)| (tag.clone(), tag_row(bits)))
+            .collect();
         let weapon = files.weapon(mannequin.main_hand.as_ref());
         let database = files.database(mannequin);
         let fragment_ticks = database
@@ -1476,7 +1480,7 @@ pub fn build_rows(
                 asset: name.clone(),
                 character,
                 database: path.zip(database),
-                tags: default_tags.clone(),
+                tags: tags.clone(),
                 fragments: &controller.fragments,
                 bones: mannequin
                     .hit_volumes
@@ -1491,10 +1495,7 @@ pub fn build_rows(
             fragments: controller.fragments.clone(),
             scopes: controller.scopes.clone(),
             actions: grid.actions,
-            tags: tags
-                .iter()
-                .map(|(tag, bits)| (tag.clone(), tag_row(bits)))
-                .collect::<BTreeMap<_, _>>(),
+            tags,
             default_tags,
             fragment_ticks,
             reaction_paces,

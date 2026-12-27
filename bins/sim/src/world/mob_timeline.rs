@@ -1047,17 +1047,16 @@ struct MobTimeline {
     started: bool,
     /// States sent since its spawn, up to [`DRAW_STATES`] + 1.
     states: u32,
-    /// The entry it shows, and the one before it: a client shows a mob a little late.
+    /// The entry it shows.
     playing: Option<PlayedEntry>,
-    before: Option<PlayedEntry>,
 }
 
-/// An entry that a mob showed from `start_ms` (server ms).
+/// An entry that a mob shows, and its tag state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlayedEntry {
     fragment: u16,
     tail: u8,
-    start_ms: u64,
+    tags: [u8; FRAG_TAGS_LEN],
 }
 
 impl MobTimeline {
@@ -1099,7 +1098,6 @@ impl MobTimeline {
             started: false,
             states: 0,
             playing: None,
-            before: None,
         }
     }
 
@@ -1111,33 +1109,34 @@ impl MobTimeline {
             .unwrap_or(animations.idle)
     }
 
-    /// Keeps the entry it shows now.
-    fn keep_entry(&mut self, animations: &Animations) {
-        let entry = self.entry_now(animations);
-        let now = PlayedEntry {
-            fragment: entry.fragment,
-            tail: entry.tail,
-            start_ms: self.entry_start_ms,
-        };
-        if self.playing != Some(now) {
-            self.before = self.playing.replace(now);
+    /// The tag state it shows now.
+    fn tags_now(&self, animations: &Animations) -> [u8; FRAG_TAGS_LEN] {
+        match (self.tree_tags, self.alert, self.phase_two) {
+            (Some(tags), _, _) => tags,
+            (None, false, _) => animations.calm_tags,
+            (None, true, true) => animations.phase_two_tags.unwrap_or(animations.alert_tags),
+            (None, true, false) => animations.alert_tags,
         }
     }
 
-    /// The fragment number and entry byte it showed at `at_ms` (server ms), and how long it had
-    /// played then, s; `None` before its first state.
-    fn shown_entry(&self, at_ms: u64) -> Option<(u16, u8, f32)> {
+    /// Keeps the entry it shows now.
+    fn keep_entry(&mut self, animations: &Animations) {
+        let entry = self.entry_now(animations);
+        self.playing = Some(PlayedEntry {
+            fragment: entry.fragment,
+            tail: entry.tail,
+            tags: self.tags_now(animations),
+        });
+    }
+
+    /// The fragment number, entry byte and tag state it shows at `now_ms` (server ms), and how
+    /// long it has played then, s; `None` before its first state.
+    fn shown_entry(&self, now_ms: u64) -> Option<(u16, u8, [u8; FRAG_TAGS_LEN], f32)> {
         let playing = self.playing?;
-        if let Some(before) = self.before.filter(|_| at_ms < playing.start_ms) {
-            // an entry is seconds long
-            #[allow(clippy::cast_precision_loss)]
-            let seconds = at_ms.saturating_sub(before.start_ms) as f32 / MS_PER_SECOND_F32;
-            return Some((before.fragment, before.tail, seconds));
-        }
-        // as above
+        // an entry is seconds long
         #[allow(clippy::cast_precision_loss)]
-        let seconds = self.ticks_at(at_ms) as f32 / TICKS_PER_SECOND as f32;
-        Some((playing.fragment, playing.tail, seconds))
+        let seconds = self.ticks_at(now_ms) as f32 / TICKS_PER_SECOND as f32;
+        Some((playing.fragment, playing.tail, playing.tags, seconds))
     }
 
     fn stamp(&self, now_ms: u64) -> AlcStamp {
@@ -1220,12 +1219,7 @@ impl MobTimeline {
                 .filter(|switch| now_ms >= switch.at_ms)
                 .map_or(entry, |switch| entry.at_speed(switch.speed)),
             ticks: self.shown_ticks(now_ms, Some(animations)),
-            tags: match (self.tree_tags, self.alert, self.phase_two) {
-                (Some(tags), _, _) => tags,
-                (None, false, _) => animations.calm_tags,
-                (None, true, true) => animations.phase_two_tags.unwrap_or(animations.alert_tags),
-                (None, true, false) => animations.alert_tags,
-            },
+            tags: self.tags_now(animations),
         }
     }
 
@@ -1730,8 +1724,8 @@ impl MobTrack {
     }
 
     /// [`MobTimeline::shown_entry`] of its timeline.
-    pub(super) fn shown_entry(&self, at_ms: u64) -> Option<(u16, u8, f32)> {
-        self.timeline?.shown_entry(at_ms)
+    pub(super) fn shown_entry(&self, now_ms: u64) -> Option<(u16, u8, [u8; FRAG_TAGS_LEN], f32)> {
+        self.timeline?.shown_entry(now_ms)
     }
 
     /// When its newest state went out (server ms); its card when it sent none yet.

@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::creature_poses::{
-    JOINT_VALUES, PoseChoice, PoseClip, PoseCurve, PoseOptions, PoseSet, PoseTable, PoseTrack,
-    PosedCreature, sample_values, step_count, step_time_s,
+    JOINT_VALUES, PoseChoice, PoseClip, PoseCurve, PoseEntry, PoseSet, PoseTable, PoseTrack,
+    PosedCreature, TagNeed, sample_values, step_count, step_time_s,
 };
+use nw_content::creature_animations::TagRow;
 use nw_formats::caf::Caf;
 use nw_formats::mannequin::{AnimClip, AnimDatabase, Fragment};
 use nw_formats::skeleton::Skeleton;
@@ -34,8 +35,8 @@ pub(crate) struct PosedSlice<'a> {
     pub character: (&'a str, &'a Skeleton),
     /// The path of its animation database and the database.
     pub database: Option<(&'a str, &'a AnimDatabase)>,
-    /// Its tags at rest.
-    pub tags: Vec<String>,
+    /// The bits of each tag of its tag definition.
+    pub tags: BTreeMap<String, TagRow>,
     /// Its fragments, in the order of their numbers.
     pub fragments: &'a [String],
     /// The bone of each of its hit volumes.
@@ -147,15 +148,25 @@ impl<'a> Builder<'a> {
             .collect();
         let mut fragments = BTreeMap::new();
         if let Some((_, database)) = slice.database {
-            let tags: Vec<&str> = slice.tags.iter().map(String::as_str).collect();
+            let need = |tag: &String| {
+                let row = slice
+                    .tags
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(tag))?;
+                Some(TagNeed::of(*row.1, slice.tags.values().copied()))
+            };
             for (number, name) in (1_u16..).zip(slice.fragments) {
-                let options: PoseOptions = database
-                    .options(name, &tags)
-                    .into_iter()
-                    .map(|fragment| self.option(slice.character, joints, fragment))
+                // an entry with a tag the definition does not have never plays
+                let entries: Vec<PoseEntry> = database
+                    .entries(name)
+                    .filter_map(|fragment| {
+                        let needs = fragment.tags.iter().map(need).collect::<Option<_>>()?;
+                        let clips = self.option(slice.character, joints, fragment);
+                        Some(PoseEntry { needs, clips })
+                    })
                     .collect();
-                if options.iter().any(Option::is_some) {
-                    fragments.insert(number, options);
+                if entries.iter().any(|entry| entry.clips.is_some()) {
+                    fragments.insert(number, entries);
                 }
             }
         }
@@ -355,7 +366,7 @@ mod tests {
             asset: "00".repeat(16),
             character: (CHARACTER, &skeleton),
             database: Some((DATABASE, &database)),
-            tags: Vec::new(),
+            tags: BTreeMap::new(),
             fragments: &fragments,
             bones: vec!["head", "Tail"],
         };
@@ -363,12 +374,12 @@ mod tests {
         let table = pose_table(&[slice], &HashMap::new(), &lengths);
         assert_eq!(table.index.creatures[0].joints, vec![Some(0), None]);
         let options = &table.index.sets[0].fragments[&1];
-        let clips = options[0].as_deref().expect("clips");
+        let clips = options[0].clips.as_deref().expect("clips");
         assert_eq!(clips.len(), 1, "one clip: the upper body layer is left out");
         assert_eq!(table.index.sets[0].fallbacks, vec![1]);
         let pose = CreaturePose::of_table(table).next().expect("a creature").1;
         assert_eq!(
-            pose.moves(1, 0, 0.5, 0.0),
+            pose.moves((1, 0, &[]), 0.5, 0.0),
             vec![Rigid::IDENTITY; 2],
             "no clip file: the bind pose"
         );

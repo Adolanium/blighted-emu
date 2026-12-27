@@ -45,7 +45,7 @@ pub enum CreatureAnimationsError {
 }
 
 /// One tag's bits: byte, shift, value.
-type TagRow = [u8; 3];
+pub type TagRow = [u8; 3];
 
 /// The pace of one reaction fragment option that has a `HitStun` procedural clip
 /// ([`CreatureRow::reaction_paces`]).
