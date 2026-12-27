@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! quests the game gives with no npc (`PushObjectiveOnReqMet`), once the level and
-//! achievement fit. retail pushed the mount quest the moment level 20 was reached
-//! (Playthrough_Part_01, 4155.5 s). the tutorial starts its own quest
+//! quests the game gives with no npc: the ones marked `PushObjectiveOnReqMet`, once the level
+//! and achievement fit, and the rank 1 quest at a faction pick. retail pushed the mount quest
+//! the moment level 20 was reached (Playthrough_Part_01, 4155.5 s), and three level 65 quests
+//! the moment `Quest_18026` set their achievement (NH-MSQ-10.3, 254.6 s). the tutorial starts
+//! its own quest
+
+use nw_content::factions::{COVENANT, MARAUDERS, SYNDICATE};
 
 use super::*;
 use crate::player_content::requirement_met;
+
+/// the rank 1 quest of each faction. retail journals hold the 9806 row of each, never the
+/// 9804, 9809 or 9812 one
+const FIRST_RANK_QUESTS: [(u8, &str); 3] = [
+    (SYNDICATE, "9806_S_0001_RankUp"),
+    (MARAUDERS, "9806_M_0001_RankUp"),
+    (COVENANT, "9806_C_0001_RankUp"),
+];
 
 /// what the last push test read
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,15 +76,10 @@ impl SimWorld {
             player.push_sight = Some(sight);
         }
         for (objective, push_again) in due {
-            match self.start_quest(number, &objective, now_ms) {
-                Ok(()) => tracing::info!(player = number, objective, "quest pushed"),
-                Err(QuestRefusal::Active | QuestRefusal::Done) => {}
-                Err(refusal) => {
-                    tracing::debug!(player = number, objective, ?refusal, "no pushed quest");
-                    continue;
-                }
-            }
-            if !push_again && let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            if self.push_quest(number, &objective, now_ms)
+                && !push_again
+                && let Some(mut player) = self.world.get_mut::<Player>(entity)
+            {
                 let known = player.pushed_quests.contains(&objective);
                 if !known {
                     player.pushed_quests.push(objective);
@@ -80,6 +87,30 @@ impl SimWorld {
                 }
             }
         }
+    }
+
+    /// player `number` joined or changed to `faction`: its rank 1 quest starts, as retail's
+    /// journal gets it at the pick (Covenant_complete 100.5 s, CAP-0087 254.7 s)
+    pub(super) fn give_rank_quest(&mut self, number: u64, faction: u8, now_ms: u64) {
+        if let Some((_, objective)) = FIRST_RANK_QUESTS
+            .iter()
+            .find(|(known, _)| *known == faction)
+        {
+            self.push_quest(number, objective, now_ms);
+        }
+    }
+
+    /// whether the player has the quest now: started, or running or done before
+    fn push_quest(&mut self, number: u64, objective: &str, now_ms: u64) -> bool {
+        match self.start_quest(number, objective, now_ms) {
+            Ok(()) => tracing::info!(player = number, objective, "quest pushed"),
+            Err(QuestRefusal::Active | QuestRefusal::Done) => {}
+            Err(refusal) => {
+                tracing::debug!(player = number, objective, ?refusal, "no pushed quest");
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -127,7 +158,14 @@ mod tests {
                 pushed(ONCE, None, None, false),
                 pushed(AT_LEVEL, Some(SECOND_LEVEL), None, true),
                 pushed(GATED, None, Some(GATE), true),
-            ],
+            ]
+            .into_iter()
+            .chain(FIRST_RANK_QUESTS.map(|(_, id)| ObjectiveRow {
+                id: id.to_owned(),
+                root: TASK.to_owned(),
+                resets_on_faction_change: true,
+                ..ObjectiveRow::default()
+            })),
             TaskBook::new(vec![TaskRow {
                 task_id: TASK.to_owned(),
                 kind: "TaskKillContribution".to_owned(),
@@ -189,6 +227,15 @@ mod tests {
             .set_achievement(&rules, GATE);
         world.tick_pushed_quests(NOW);
         assert_eq!(running(&world), [GATED, ONCE]);
+    }
+
+    #[test]
+    fn a_faction_pick_starts_its_rank_quest_and_a_switch_swaps_it() {
+        let (mut world, entity) = world();
+        world.set_faction(entity, PLAYER, COVENANT, NOW);
+        assert_eq!(running(&world), ["9806_C_0001_RankUp"]);
+        world.set_faction(entity, PLAYER, SYNDICATE, NOW);
+        assert_eq!(running(&world), ["9806_S_0001_RankUp"]);
     }
 
     #[test]
