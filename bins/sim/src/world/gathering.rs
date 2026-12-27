@@ -4337,6 +4337,14 @@ pub(crate) mod tests {
         world.content = Arc::new(content);
         let (at, _) = world.mobs.places(mob).expect("her place");
         join(&mut world, NUMBER, at.x);
+        let player = world.player_by_number(NUMBER).expect("the player");
+        let beside = world
+            .world
+            .get::<Body>(player)
+            .expect("body")
+            .motion
+            .position();
+        world.mobs.get_mut(mob).expect("her").position = beside;
         makes_isabella(&mut world, mob);
 
         let most = world.mobs.get(mob).expect("her").health.max();

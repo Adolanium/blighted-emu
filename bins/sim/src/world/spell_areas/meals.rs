@@ -126,6 +126,7 @@ mod tests {
     const STAND_X: f32 = CELL_M / 2.0;
     const POWER_EVERY_S: f64 = 5.0;
     const AREA_MS: i64 = 5_000;
+    const PLAYERS: u32 = 6;
 
     fn vampire() -> u64 {
         mob_entity(0)
@@ -213,6 +214,7 @@ mod tests {
     fn meal_world() -> SimWorld {
         let spawns = [0.0, 2.0, 3.0].map(|away_m| test_spawn(STAND_X + away_m));
         let mut world = world_with_spawns(spawns.to_vec());
+        world.settings.max_players = PLAYERS;
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, 1, STAND_X + 1.0);
         let mut source = test_source();

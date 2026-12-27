@@ -324,8 +324,9 @@ mod tests {
     #[test]
     fn the_homing_shot_of_the_naga_leaves_her_trail_and_takes_it_away() {
         const HOMING: TreeThing = TREE_THINGS[5];
-        const TRAIL: &str = "AI_Naga_AngryEarth_Poison_Trail";
-        const POOL: &str = "AI_Naga_AngryEarth_Poison_Trail_Pool";
+        // made-up names: a real one takes its trail from the ability table
+        const TRAIL: &str = "Test_Naga_Trail";
+        const POOL: &str = "Test_Naga_Trail_Pool";
         const LIVES_MS: u64 = 10_000;
         let mut data = test_ai_data();
         data.archetypes[0].initial_effects = vec![data.intern(TRAIL)];

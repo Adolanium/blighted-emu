@@ -263,7 +263,8 @@ mod tests {
     fn the_effects_of_an_ability_give_theirs_at_their_beat() {
         const SPIN: &str = "Test_Spin";
         const ROUND: &str = "Test_Spin_Round";
-        const BEAT_S: f64 = 0.8;
+        /// that of the siren. the champion's is 0.8, and none of his balls comes so late
+        const BEAT_S: f64 = 1.1;
         const STEP_MS: u64 = 50;
         // its time and its beat, s
         const GIVEN: [(&str, f64, f64); 6] = [

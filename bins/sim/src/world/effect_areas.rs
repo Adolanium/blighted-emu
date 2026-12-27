@@ -1524,7 +1524,7 @@ mod tests {
     #[test]
     fn an_area_and_the_step_pay_an_instant_effect_one_time() {
         use crate::mobs::mob_entity;
-        use crate::world::tests::{NOW, join, test_spawn, world_with_spawns};
+        use crate::world::tests::{NOW, join, table, test_spawn, world_with_spawns};
         use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
         const EYE: &str = "AI_CorruptedLeviathan_EyeballDamage_Tentacle";
         // small, so two applications of potency 2 leave the mob alive
@@ -1534,6 +1534,7 @@ mod tests {
         const MOB_X: f32 = 3.0;
         const STEP_MS: u64 = 100;
         let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, NUMBER, 0.0);
         std::sync::Arc::make_mut(&mut world.content).status_effects =
             StatusEffectRules::build(StatusEffectSource {

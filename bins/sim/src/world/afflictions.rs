@@ -1335,6 +1335,7 @@ pub(super) mod tests {
     fn at(world: &mut SimWorld, ms: u64) {
         world.server_ms = ms;
         world.tick_afflictions();
+        world.tick_status_effects(ms);
     }
 
     fn hot_items(lists: &AfflictionLists) -> Vec<(u8, HotLong)> {

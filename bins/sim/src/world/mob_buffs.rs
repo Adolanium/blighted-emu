@@ -107,7 +107,8 @@ mod tests {
     use crate::player_content::PlayerContent;
     use crate::world::WorldIds;
     use crate::world::tests::{
-        CELL_M, NOW, connection, join, settings, slot, table as cells, test_spawn, tick,
+        CELL_M, NOW, SERVER_TIME, connection, join, settings, slot, table as cells, test_spawn,
+        tick,
     };
 
     const HEALTH_BUFF: &str = "Test_Health_Buff";
@@ -314,7 +315,10 @@ mod tests {
         assert!(holds(&world, mob, TIMED_GUARD));
         assert!(!holds(&world, mob, ENDLESS_GUARD), "nothing takes it off");
         assert_eq!(sword_hit_takes(&mut world, mob, NOW + TICK_MS), GUARDED_HIT);
-        tick(&mut world, NOW + GUARD_MS * 2);
+        // the effects go by the server's clock
+        world
+            .tick(NOW + GUARD_MS * 2, SERVER_TIME + GUARD_MS * 2)
+            .expect("tick");
         assert!(!holds(&world, mob, TIMED_GUARD));
         assert_eq!(
             sword_hit_takes(&mut world, mob, NOW + GUARD_MS * 2),

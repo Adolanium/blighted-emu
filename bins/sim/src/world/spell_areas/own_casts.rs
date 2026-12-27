@@ -94,14 +94,15 @@ mod tests {
     use crate::config::TICK_MS;
     use crate::world::tests::{NOW, join, test_spawn};
 
-    const THING: &str = "AI_Typhon_RisingThorn_Cast";
-    const THORNS: &str = "AI_Typhon_RisingThorn_AOE";
+    // made-up names: a real one takes its casts from the ability table
+    const THING: &str = "Test_Typhon_Thing";
+    const THORNS: &str = "Test_Typhon_Thorns";
     const THING_MS: i64 = 7_000;
     const THORNS_MS: i64 = 1_000;
     const UP_M: f32 = 1.0;
     const CLOSE_M: f32 = 0.01;
     const PLAYER: u64 = 1;
-    const SUN: &str = "Anubian_Lotus_Scarab_Ancient_Sun_Multi";
+    const SUN: &str = "Test_Scarab_Sun";
     const SUN_ASSET: &str = "bd3d3fac76e95624a76f6f67cd4140b0";
 
     /// the thorns of `typhon_spell_risingthorn_cast`
@@ -262,7 +263,7 @@ mod tests {
     /// 27.0 s, though its volume is off after 1.45 s
     #[test]
     fn a_blade_casts_after_its_volume_is_off_and_goes_with_its_slice() {
-        const BLADE: &str = "AI_LostHeiress_PurgingBlade_Destroyable";
+        const BLADE: &str = "Test_Heiress_Blade";
         const LIFE_MS: u64 = 27_000;
         let mut world = world_of_thing(SpellRow {
             slice_lasting_ms: Some(1_450),

@@ -3301,7 +3301,7 @@ pub(super) mod tests {
         };
         let mut world = opened_mutated_with(vec![nw_world::records::VitalsSpawn {
             vitals_id: lowercase_crc32(crate::combat::test_support::TEST_MOB),
-            level: 1,
+            level: crate::combat::test_support::TEST_LEVEL,
             position: [at.x, at.y, at.z],
             ..nw_world::records::VitalsSpawn::default()
         }]);

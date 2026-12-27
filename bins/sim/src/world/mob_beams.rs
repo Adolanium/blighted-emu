@@ -625,7 +625,9 @@ mod tests {
     use nw_content::combat::{MobSpell, SpellPlace};
     use nw_content::player_abilities::SpellRow;
     use nw_content::spell_slices::SpellSlices;
-    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+    use nw_content::status_effects::{
+        Control, EffectSourceRow, StatusEffectRules, StatusEffectSource,
+    };
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::ServerMessage;
     use nw_sim_core::Motion;
@@ -1093,6 +1095,10 @@ mod tests {
             effects: vec![EffectSourceRow {
                 base_duration_s: Some(2.0),
                 categories: Some("Debuff+Stun+CC".to_owned()),
+                control: Control {
+                    stunned: true,
+                    ..Control::default()
+                },
                 ..effect_row(STUN)
             }],
             ..StatusEffectSource::default()

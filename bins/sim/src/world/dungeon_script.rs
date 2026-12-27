@@ -7905,6 +7905,7 @@ mod tests {
         const DIES_AFTER_S: f32 = 5.0;
         const DEATHS_MS: u64 = 6_000;
         const AWAY_M: f32 = 3.0;
+        const PLAYER: u64 = 1;
         for (clears_credit, status) in [(true, StageStatus::Running), (false, StageStatus::Done)] {
             let mut data = test_ai_data();
             let task = data.name_id(TEST_IDLE_TASK).expect("the idle task");
@@ -7926,6 +7927,8 @@ mod tests {
                     home
                 })
                 .collect();
+            // the mobs of an event take the nearest player as they come
+            world.mobs.forget(PLAYER);
             run_wave(&mut world, DEATHS_MS);
             assert_eq!(wave_status(&world), status, "clears {clears_credit}");
             for (mob, home) in mobs.iter().zip(homes) {
@@ -10167,7 +10170,7 @@ mod tests {
         let here = view(&[PLACE]);
         run.tick(&mut host, &here, &[], T0);
         assert_eq!(host.open_area_slices(), [PORTAL_SLICE, HAZARD_SLICE]);
-        run.tick(&mut host, &view(&[]), &[], T0 + 1);
+        run.order_reset(lowercase_crc32(&myrkgard_event().name));
         run.tick(&mut host, &here, &[], T0 + 2);
         assert_eq!(
             host.open_area_slices(),

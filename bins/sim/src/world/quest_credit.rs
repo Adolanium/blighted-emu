@@ -709,7 +709,9 @@ mod tests {
     #[test]
     fn a_player_who_got_up_forgets_who_put_it_down() {
         let (mut world, foe) = foe_down(MOB_X);
-        world.world.get_mut::<Vitals>(foe).expect("vitals").rise();
+        let mut vitals = world.world.get_mut::<Vitals>(foe).expect("vitals");
+        vitals.rise();
+        vitals.health.refill();
         world.apply_hit(FOE, FOE, LETHAL, 0, NOW + 1);
         assert!(world.give_up_deaths_door(foe, FOE, NOW + 2));
         assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);

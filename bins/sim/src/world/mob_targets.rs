@@ -176,6 +176,7 @@ mod tests {
 
     #[test]
     fn a_mob_drops_a_dead_player_who_comes_back() {
+        const OUT_OF_SIGHT_M: f32 = 200.0;
         let mob = mob_entity(0);
         let (mut world, _) = fight();
         let died = NOW + 10 * TICK_MS;
@@ -186,10 +187,10 @@ mod tests {
             .request_respawn(&connection(PLAYER), None, died + RESPAWN_MS)
             .expect("respawn");
         assert_eq!(world.mobs.target(mob), None);
-        assert_eq!(
-            told(&mut world, died + RESPAWN_MS),
-            [(false, target_message(PLAYER, mob))]
-        );
+        // it comes back out of the sight of the mob
+        world.mobs.get_mut(mob).expect("the mob").position.x += OUT_OF_SIGHT_M;
+        let after = told(&mut world, died + RESPAWN_MS);
+        assert_eq!(after, [(false, target_message(PLAYER, mob))]);
     }
 
     /// A mob of the next sim that targets the player tells it too.

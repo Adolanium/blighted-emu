@@ -18737,14 +18737,19 @@ pub(crate) mod tests {
             StatedBody,
         };
         const GATE: u64 = 0x17;
+        let mut world = world_for_a_run(0.0);
+        let mob = crate::mobs::mob_entity(0);
+        world.mobs.wake(mob);
+        // its first step puts it on the floor
+        tick(&mut world, NOW);
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let mut place = IDENTITY_AFFINE;
+        [place[0][3], place[1][3], place[2][3]] = [at.x, at.y, at.z];
         let gate = CollisionIndex::new(LevelCollision {
             geometries: vec![Geometry::Box {
                 half_extents: [1.0; 3],
             }],
-            bodies: vec![Body {
-                geometry: 0,
-                place: IDENTITY_AFFINE,
-            }],
+            bodies: vec![Body { geometry: 0, place }],
             stated: vec![StatedBody {
                 body: BodySource::Level(0),
                 stands: Stands {
@@ -18754,10 +18759,7 @@ pub(crate) mod tests {
             }],
             ..LevelCollision::default()
         });
-        let mut world = world_for_a_run(0.0);
         world.set_entity_states(Arc::clone(gate.entity_states()), None);
-        let mob = crate::mobs::mob_entity(0);
-        let at = world.mobs.get(mob).expect("the mob").position;
         let tree = world.mobs.tree_mut(mob).expect("a tree");
         tree.walk_a_looked_leg(at);
         let looked = |world: &SimWorld| world.mobs.tree(mob).expect("a tree").has_look_over_leg();

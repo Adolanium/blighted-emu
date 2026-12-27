@@ -1030,6 +1030,14 @@ mod tests {
         let mob = mob_entity(0);
         let beside = world.mobs.get(mob).expect("mob").position.x + 1.0;
         join(&mut world, PLAYER, beside);
+        let player = world.player_by_number(PLAYER).expect("player");
+        let at = world
+            .world
+            .get::<super::super::Body>(player)
+            .expect("body")
+            .motion
+            .position();
+        world.mobs.get_mut(mob).expect("mob").position = at;
         world.last_now_ms = NOW;
         let most = world.mobs.get(mob).expect("mob").health.max();
         world.note_mob_damage(mob, PLAYER, most);
