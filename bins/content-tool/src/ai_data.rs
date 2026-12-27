@@ -3089,9 +3089,11 @@ impl<'a> CageBuilder<'a> {
                 end_offset_s(condition, own)
             }),
             own_move,
+            // a branch with a test that the runtime does not know gives nothing
             effects: action
                 .effects
                 .iter()
+                .filter(|(condition, _)| answers(condition))
                 .map(|(condition, change)| effect_activity(decoder, condition, change))
                 .collect(),
             blocks: action

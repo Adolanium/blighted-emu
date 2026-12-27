@@ -758,6 +758,22 @@ impl SimWorld {
         amount: u32,
         now_ms: u64,
     ) -> Option<AttackOutcome> {
+        let outcome = self.mob_takes_from_mob(mob, target, amount, now_ms)?;
+        if matches!(outcome, AttackOutcome::Hit { .. }) {
+            self.player_hit_effects(target, mob, (RowKey::of(table, row), None), amount);
+        }
+        Some(outcome)
+    }
+
+    /// `amount` of mob `mob`, which can be the target itself, off the health of mob `target`:
+    /// no threat, and the kill is the player's that last hurt it
+    pub(super) fn mob_takes_from_mob(
+        &mut self,
+        mob: u64,
+        target: u64,
+        amount: u32,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
         if self.mobs.invulnerable(target).is_some() {
             return None;
         }
@@ -774,10 +790,7 @@ impl SimWorld {
                 Some(AttackOutcome::Killed { target })
             }
             Damage::AlreadyDead => None,
-            Damage::Hurt => {
-                self.player_hit_effects(target, mob, (RowKey::of(table, row), None), amount);
-                Some(AttackOutcome::Hit { target, amount })
-            }
+            Damage::Hurt => Some(AttackOutcome::Hit { target, amount }),
         }
     }
 

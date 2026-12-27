@@ -2488,6 +2488,12 @@ impl SimWorld {
             }
             return;
         }
+        // an effect of a mob, its own too (`TerminateAI`, `GruntFrenzy`), gives no threat
+        if self.mobs.get(tick.source).is_some() {
+            let amount = self.floored_hit(mob, tick.source, amount);
+            self.mob_takes_from_mob(tick.source, mob, amount, now_ms);
+            return;
+        }
         let outcome = self.apply_hit(mob, tick.source, amount, 0, now_ms);
         let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
         let Some(connection) = self
