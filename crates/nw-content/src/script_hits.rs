@@ -42,6 +42,15 @@ impl TaggedAttack {
     }
 }
 
+/// The shot of a script's step ([`ScriptHits::shot`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptShot {
+    /// the attack as this shot
+    pub attack: BasicAttack,
+    /// its row has two or more shots and none has the step's name: the first one
+    pub guessed: bool,
+}
+
 /// The hits, shots and spells a player's script names.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptHits {
@@ -78,18 +87,7 @@ impl ScriptHits {
             .map(str::to_lowercase)
             .collect();
         tags.extend_from_slice(more);
-        let own = [
-            &stance.light,
-            &stance.heavy,
-            &stance.charged,
-            &stance.aimed,
-            &stance.aimed_charged,
-        ];
-        let combo = stance
-            .combo
-            .iter()
-            .flat_map(|step| [&step.light, &step.heavy, &step.charged]);
-        for attack in own.into_iter().chain(combo).flatten() {
+        for attack in stance.own_attacks() {
             self.add_attack(attack, tags.clone());
         }
         for variant in &stance.variants {
@@ -163,30 +161,36 @@ impl ScriptHits {
         .unwrap_or_default()
     }
 
-    /// The shot of `played` with damage row `row` ([`WEAPON_ROW`]: its weapon's own); `None`
-    /// when no table has it.
+    /// The shot of `played` with the name `name` (CRC-32 of the lower-case id) and damage row
+    /// `row` ([`WEAPON_ROW`]: its weapon's own); `None` when no table has the row. A name that is
+    /// not there gives the first shot of the row.
+    // an upgrade's shot has the row of the plain one, only the names differ: the Shrapnel Blast
     #[must_use]
-    pub fn shot(&self, played: PlayedSequence<'_>, row: u32) -> Option<BasicAttack> {
+    pub fn shot(&self, played: PlayedSequence<'_>, name: u32, row: u32) -> Option<ScriptShot> {
         let of_row = |id: &str| row == WEAPON_ROW || lowercase_crc32(id) == row;
         self.fitting(played, |attack| {
             if matches!(attack.hit, AttackHit::Melee { .. }) {
                 return None;
             }
-            let case = attack
-                .hit_cases
-                .iter()
-                .find(|case| of_row(&case.damage_row));
+            let cases = || {
+                let cases = attack.hit_cases.iter();
+                cases.filter(|case| of_row(&case.damage_row))
+            };
+            let named = cases().find(|case| lowercase_crc32(&case.shot_name) == name);
+            let case = named.or_else(|| cases().next());
             if case.is_none() && !of_row(&attack.damage_row) {
                 return None;
             }
+            let first = case.map(|case| &case.shot_name);
+            let many = cases().any(|case| Some(&case.shot_name) != first);
             let mut shot = attack.clone();
             if let Some(case) = case {
-                shot.damage_row.clone_from(&case.damage_row);
-                shot.hit = case.hit.clone();
-                shot.ranged_attack = case.ranged_attack;
-                shot.spell.clone_from(&case.spell);
+                shot.take_case(case.clone());
             }
-            Some(shot)
+            Some(ScriptShot {
+                attack: shot,
+                guessed: many && named.is_none(),
+            })
         })
     }
 
@@ -203,10 +207,11 @@ fn lower(tags: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::mannequin::Condition;
     use nw_formats::rigid::Rigid;
 
     use super::*;
-    use crate::player_attacks::ShapeKind;
+    use crate::player_attacks::{HitCase, ShapeKind};
 
     const FRAGMENT: &str = "Attack_Primary";
     const ROW: &str = "Sword_Light";
@@ -280,8 +285,53 @@ mod tests {
             fragment: FRAGMENT,
             tags: &[],
         };
-        assert_eq!(hits.shot(played, WEAPON_ROW), Some(shot.clone()));
-        assert_eq!(hits.shot(played, lowercase_crc32(ROW)), Some(shot));
-        assert_eq!(hits.shot(played, lowercase_crc32("other")), None);
+        let only = Some(ScriptShot {
+            attack: shot,
+            guessed: false,
+        });
+        assert_eq!(hits.shot(played, 0, WEAPON_ROW), only);
+        assert_eq!(hits.shot(played, 0, lowercase_crc32(ROW)), only);
+        assert_eq!(hits.shot(played, 0, lowercase_crc32("other")), None);
+    }
+
+    /// The Azoth Shrapnel Blast (build 25810808): its three shots have one row, 12 m plain and
+    /// 16 m with an upgrade; the retail script's three steps name them.
+    #[test]
+    fn a_shot_is_the_case_that_the_script_names() {
+        const PLAIN: (u32, &str, f32) = (0x29a8_64ef, "BlunderbussASB_Spreadshot", 12.0);
+        const UPGRADED: (u32, &str, f32) = (0x2b04_0134, "BlunderbussASB_Spreadshot_mod1", 16.0);
+        let hit = |range_m| AttackHit::HitScan {
+            fire_ms: 0,
+            range_m,
+        };
+        let case = |(_, name, range_m): (u32, &str, f32)| HitCase {
+            condition: Condition::True,
+            damage_row: ROW.to_owned(),
+            hit: hit(range_m),
+            ranged_attack: None,
+            shot_name: name.to_owned(),
+            spell: None,
+        };
+        let blast = BasicAttack {
+            hit_cases: vec![case(PLAIN), case(UPGRADED)],
+            ..attack(hit(PLAIN.2))
+        };
+        let mut hits = ScriptHits::default();
+        hits.add_attack(&blast, Vec::new());
+        let played = PlayedSequence {
+            fragment: FRAGMENT,
+            tags: &[],
+        };
+        let fired = |name| {
+            hits.shot(played, name, lowercase_crc32(ROW))
+                .map(|shot| (shot.attack.hit, shot.guessed))
+        };
+        assert_eq!(fired(PLAIN.0), Some((hit(PLAIN.2), false)));
+        assert_eq!(fired(UPGRADED.0), Some((hit(UPGRADED.2), false)));
+        assert_eq!(
+            fired(0),
+            Some((hit(PLAIN.2), true)),
+            "no such name: the first of the row, and it says so"
+        );
     }
 }

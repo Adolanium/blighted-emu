@@ -447,6 +447,19 @@ impl Fired<'_> {
     pub(super) fn share(&self) -> f64 {
         self.potency * self.scale
     }
+
+    /// potency of an effect it puts on: times the stacks it counts on the target. retail's void
+    /// blade heal at 3 disintegrate stacks is one stack of potency 3
+    fn applied_potency(&self) -> f64 {
+        match self.ability.scale {
+            Scale::Effects {
+                side: Side::Other,
+                stacks: true,
+                ..
+            } => self.share(),
+            _ => self.potency,
+        }
+    }
 }
 
 /// Where a hit met its target: on the head or the leg (a ranged shot), from behind.
@@ -1546,6 +1559,27 @@ impl SimWorld {
         Some(self.spell_damage_base(entity) * row.coefficient)
     }
 
+    /// hit of a self heal with a damage row and `UseHealScalingValue`: the row's share of the
+    /// heal base, as for a friend
+    fn own_row_heal(
+        &mut self,
+        (entity, number): (Entity, u64),
+        id: &str,
+        applied: &AppliedHit,
+    ) -> Option<f64> {
+        let AppliedHit::Row(row) = applied else {
+            return None;
+        };
+        let scales = self
+            .content
+            .status_effects
+            .by_id(id)
+            .is_some_and(|rule| rule.scales_with_healer);
+        let coefficient = self.combat.data.attack(row).filter(|_| scales)?.coefficient;
+        let base = self.spell_heal_base(entity) * coefficient;
+        Some(self.effect_heal(id, (number, base), number))
+    }
+
     /// Carries out `effect`, a [`Effect::Cleanse`] or a [`Effect::EffectTime`] of an ability of
     /// `giver`, on the effects of `on` (a mob of this sim or a player) at `now_ms`. The damage that
     /// the effects a cleanse burns up had left lands at once. Gives back how many effects a
@@ -1739,7 +1773,7 @@ impl SimWorld {
         for fired in fired {
             let ability = fired.ability;
             let copies_f = fired.share();
-            let potency = fired.potency;
+            let potency = fired.applied_potency();
             let mut taken_off = 0;
             let hit_amount = match &ability.applied_hit {
                 AppliedHit::Row(row) => self.row_hit(entity, row),
@@ -1758,13 +1792,15 @@ impl SimWorld {
                         side: Side::Holder,
                         ids,
                     } => {
-                        let application = Application {
-                            potency,
-                            hit_amount,
-                            ..Application::plain(number)
-                        };
-                        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                            for id in ids {
+                        for id in ids {
+                            let application = Application {
+                                potency,
+                                hit_amount: self
+                                    .own_row_heal((entity, number), id, &ability.applied_hit)
+                                    .unwrap_or(hit_amount),
+                                ..Application::plain(number)
+                            };
+                            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                                 player
                                     .status_effects
                                     .add_named(rules, id, application, server_ms);

@@ -52,16 +52,17 @@ pub enum PlayerAbilitiesError {
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
 /// ([`SpellRow::pulses`]). Form 7 says which volumes leave a downed player be
 /// ([`PulseVolume::spares_downed`]). Form 8 holds the volumes that take their targets in the box
-/// around their shape ([`PulseShape::Boxed`]). Form 11 holds the volumes that give effects
+/// around their shape ([`PulseShape::Boxed`]). Form 9 holds the name of each shot
+/// ([`crate::player_attacks::HitCase::shot_name`]). Form 11 holds the volumes that give effects
 /// ([`SpellRow::gifts`]), what a spell leaves on its way ([`SpellRow::trail`]) and what it casts by
 /// itself ([`SpellRow::casts`]).
 const TABLE_VERSION: u32 = 11;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
-struct FormNumber {
+pub(crate) struct FormNumber {
     #[serde(default)]
-    version: u32,
+    pub(crate) version: u32,
 }
 
 /// A `SpellData` row, as far as the server reads it.

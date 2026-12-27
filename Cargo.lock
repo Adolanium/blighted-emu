@@ -996,6 +996,7 @@ dependencies = [
  "nw-sim-core",
  "nw-world",
  "png",
+ "postcard",
  "prettyplease",
  "proc-macro2",
  "quote",

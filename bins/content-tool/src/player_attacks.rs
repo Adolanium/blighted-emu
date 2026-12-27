@@ -1112,10 +1112,9 @@ fn with_damage_end(clip: &ProcClip, length_s: f64) -> ProcClip {
     }
 }
 
-/// The hit of one clip of an attack's fragment: its damage row, when and how it hits, its shot
-/// ([`RangedShot::index`]) and the flying spell of a cast clip ([`BasicAttack::spell`]), else
-/// why it has none ([`fragment_attack`]).
-type ClipHit = Result<(String, AttackHit, u64, Option<Box<SpellRow>>), String>;
+/// The hit of one clip of an attack's fragment, as a `True` case, else why it has none
+/// ([`fragment_attack`]).
+type ClipHit = Result<HitCase, String>;
 
 /// The spell row of a spell id, with its status effects and inner spells
 /// ([`crate::player_abilities::AbilityRows`]); `None` when the spell table has no such row.
@@ -1321,36 +1320,32 @@ pub(crate) fn fragment_attack(
             .ok_or_else(|| format!("{fragment_name}: no ranged attack {profile}/{name}"))
     };
     // The attack of the ranged or cast `clips` that may play (`clips_in`), each hit and shot as
-    // `hit_of` says: the first clip's hit when none has a run-time condition, else each clip is
-    // a case in file order, a clip without a condition a `True` one ([`BasicAttack::hit_cases`]).
-    // Observed (`player_blunderbuss.adb`, build 25810808): the Azoth Shrapnel Blast fires
-    // `BlunderbussASB_Spreadshot` on `NoMods`, `BlunderbussASB_Spreadshot_mod1` on `ASB_Mod1`
-    // and `BlunderbussASB_Spreadshot_mod2v2` on `Discord`, each an `IfAbilityActive` test of an
-    // upgrade; read with tags alone only `NoMods` held.
+    // `hit_of` says: the first clip's hit, and each clip that says another hit a case in file
+    // order, a clip without a condition a `True` one ([`BasicAttack::hit_cases`]). Observed
+    // (build 25810808): the Azoth Shrapnel Blast fires `BlunderbussASB_Spreadshot` on `NoMods`
+    // and its other two shots on upgrade tests, which read with tags alone did not hold; Rapid
+    // Shot fires three clips with no condition, the third on its own row
+    // `Bow_RapidAttack_KnockBack`, which the script's third shot names.
     let clips_attack = |clips: Vec<(&ProcClip, Option<Condition>)>,
                         hit_of: &dyn Fn(&ProcClip) -> ClipHit| {
         let cased = clips.iter().any(|(_, condition)| condition.is_some());
-        let kept = if cased { clips.len() } else { 1 };
-        let cases = clips
+        let mut cases = clips
             .into_iter()
-            .take(kept)
             .map(|(clip, condition)| {
-                let (damage_row, hit, shot, spell) = hit_of(clip)?;
                 Ok(HitCase {
                     condition: condition.unwrap_or(Condition::True),
-                    damage_row,
-                    hit,
-                    ranged_attack: Some(shot),
-                    spell,
+                    ..hit_of(clip)?
                 })
             })
             .collect::<Result<Vec<HitCase>, String>>()?;
+        // two clips that say the same shot (`Ability_Dagger_Throw_4`) are one case
+        cases.dedup();
         let first = cases
             .first()
             .ok_or_else(|| format!("{fragment_name}: no clip to hit by"))?;
         let mut clip_attack = attack(&first.damage_row, first.hit.clone(), first.ranged_attack);
         clip_attack.spell.clone_from(&first.spell);
-        if cased {
+        if cased || cases.len() > 1 {
             clip_attack.hit_cases = cases;
         }
         Ok::<BasicAttack, String>(clip_attack)
@@ -1359,12 +1354,20 @@ pub(crate) fn fragment_attack(
         let profile = weapon.profile.as_ref().ok_or_else(|| {
             format!("{fragment_name}: ranged attack of a weapon without a profile")
         })?;
-        let ranged = ranged_attack(profile, clip.param(RANGED_ATTACK_NAME).unwrap_or_default())?;
+        let name = clip.param(RANGED_ATTACK_NAME).unwrap_or_default();
+        let ranged = ranged_attack(profile, name)?;
         let damage_row = clip
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: ranged clip without a row"))?;
         let hit = ranged_hit(ms(clip.start_s), ranged, weapon.ammo_prefab.as_ref())?;
-        Ok((damage_row.to_owned(), hit, ranged.index, None))
+        Ok(HitCase {
+            condition: Condition::True,
+            damage_row: damage_row.to_owned(),
+            hit,
+            ranged_attack: Some(ranged.index),
+            shot_name: name.to_owned(),
+            spell: None,
+        })
     };
     let (ranged_clips, _) = clips_in(RANGED_CLIP);
     if !ranged_clips.is_empty() {
@@ -1377,12 +1380,14 @@ pub(crate) fn fragment_attack(
             .ok_or_else(|| format!("{fragment_name}: no projectile spell {spell}"))?;
         let shot = ranged_attack(profile, name)?;
         let hit = ranged_hit(ms(start_s), shot, Some(prefab))?;
-        Ok((
-            damage_row.clone(),
+        Ok(HitCase {
+            condition: Condition::True,
+            damage_row: damage_row.clone(),
             hit,
-            shot.index,
-            spell_of(spell).map(Box::new),
-        ))
+            ranged_attack: Some(shot.index),
+            shot_name: String::new(),
+            spell: spell_of(spell).map(Box::new),
+        })
     };
     // Cast clips, else a spell the action casts while a marker clip is on.
     let (cast_clips, _) = clips_in(CAST_CLIP);
@@ -1402,10 +1407,10 @@ pub(crate) fn fragment_attack(
         })
     });
     if let Some((start_s, spell)) = marker_cast {
-        let (damage_row, hit, shot, spell) = spell_hit(start_s, spell)?;
+        let cast = spell_hit(start_s, spell)?;
         return Ok(BasicAttack {
-            spell,
-            ..attack(&damage_row, hit, Some(shot))
+            spell: cast.spell,
+            ..attack(&cast.damage_row, cast.hit, cast.ranged_attack)
         });
     }
     if fragments.is_empty() {
@@ -2742,28 +2747,32 @@ mod tests {
             BLAST,
         )
         .expect("the blast");
-        let case = |condition: &str, shot: u64, range_m: f32, fire_ms: u64| HitCase {
-            condition: sources.actions[0]
-                .condition(condition)
-                .cloned()
-                .expect("condition"),
-            damage_row: ROW.to_owned(),
-            hit: AttackHit::Projectile {
-                fire_ms,
-                range_m,
-                radius_m: 0.0,
-                flight: FLIGHT,
-                falloff: None,
-            },
-            ranged_attack: Some(shot),
-            spell: None,
-        };
+        let case =
+            |condition: &str, (name, shot): (&str, u64), range_m: f32, fire_ms: u64| HitCase {
+                condition: sources.actions[0]
+                    .condition(condition)
+                    .cloned()
+                    .expect("condition"),
+                damage_row: ROW.to_owned(),
+                hit: AttackHit::Projectile {
+                    fire_ms,
+                    range_m,
+                    radius_m: 0.0,
+                    flight: FLIGHT,
+                    falloff: None,
+                },
+                ranged_attack: Some(shot),
+                shot_name: name.to_owned(),
+                spell: None,
+            };
+        let first = (FIRST_UPGRADE, FIRST_UPGRADE_SHOT);
+        let second = (SECOND_UPGRADE, SECOND_UPGRADE_SHOT);
         assert_eq!(
             blast.hit_cases,
             [
-                case("NoMods", PLAIN_SHOT, PLAIN_M, PLAIN_FIRE_MS),
-                case("ASB_Mod1", FIRST_UPGRADE_SHOT, UPGRADED_M, UPGRADED_FIRE_MS),
-                case("Discord", SECOND_UPGRADE_SHOT, UPGRADED_M, UPGRADED_FIRE_MS),
+                case("NoMods", (PLAIN, PLAIN_SHOT), PLAIN_M, PLAIN_FIRE_MS),
+                case("ASB_Mod1", first, UPGRADED_M, UPGRADED_FIRE_MS),
+                case("Discord", second, UPGRADED_M, UPGRADED_FIRE_MS),
             ]
         );
         assert_eq!(
@@ -2771,6 +2780,108 @@ mod tests {
             (ROW, &blast.hit_cases[0].hit, Some(PLAIN_SHOT)),
             "the first case's"
         );
+    }
+
+    /// Rapid Shot, cut (`player_bow.adb`, build 25810808): three ranged clips with no
+    /// condition, the third on its own row. Each row is a case, the first one the attack's.
+    /// Dagger Throw's fourth throw has two clips that say the same shot: one, with no cases.
+    #[test]
+    fn each_clip_that_says_another_hit_is_a_case_and_equal_clips_are_one() {
+        const RAPID: &str = "Ability_Bow_RapidShot";
+        const THROW: &str = "Ability_Dagger_Throw_4";
+        const TAGS: [&str; 1] = ["Bow"];
+        const PROFILE: &str = "Bow";
+        const SHOT: &str = "TripleShot";
+        const PREFAB: &str = "Items/Weapons/Arrow";
+        const STANDARD: &str = "Bow_RapidAttack_Standard";
+        const KNOCKBACK: &str = "Bow_RapidAttack_KnockBack";
+        const INDEX: u64 = 260;
+        const RANGE_M: f32 = 100.0;
+        const FIRE_MS: [u64; 3] = [333, 867, 1_733];
+        const FLIGHT: Flight = Flight {
+            base_speed_mps: 100.0,
+            extra_speed_mps: 0.0,
+            time_for_max_speed_s: 0.0,
+            gravity_mps2: 0.0,
+            lifetime_s: 1.0,
+            launch: None,
+        };
+        let clip = |row: &str| {
+            format!(
+                r#"<Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="{SHOT}"/><DamageTableRow value="{row}"/></ProceduralParams></Procedural>"#
+            )
+        };
+        let adb = format!(
+            r#"<AnimDB><FragmentList>
+ <{RAPID}><Fragment Tags="Bow"><ProcLayer>
+  <Blend ExitTime="0.33333334"/>{standard}<Blend ExitTime="0.53333336"/>{standard}<Blend ExitTime="0.86666667"/>{knockback}
+ </ProcLayer></Fragment></{RAPID}>
+ <{THROW}><Fragment Tags="Bow"><ProcLayer>
+  <Blend ExitTime="0.33333334"/>{standard}
+ </ProcLayer><ProcLayer>
+  <Blend ExitTime="0.33333334"/>{standard}
+ </ProcLayer></Fragment></{THROW}>
+</FragmentList></AnimDB>"#,
+            standard = clip(STANDARD),
+            knockback = clip(KNOCKBACK),
+        );
+        let shot = RangedShot {
+            index: INDEX,
+            range_m: RANGE_M,
+            radius_m: 0.0,
+            hit_scan: false,
+            launch: None,
+            falloff: None,
+        };
+        let sources = AnimationSources {
+            player: vec![AnimDatabase::parse(&adb).expect("player")],
+            ranged: HashMap::from([((PROFILE.to_owned(), SHOT.to_owned()), shot)]),
+            flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
+            ..sources()
+        };
+        let weapon = WeaponStance {
+            attach: None,
+            profile: Some(PROFILE.to_owned()),
+            ammo_prefab: Some(PREFAB.to_owned()),
+            equip_types: BTreeSet::new(),
+            definitions: BTreeSet::new(),
+        };
+        let built = |fragment: &str| {
+            fragment_attack(
+                &sources,
+                (&rows(), &|_| None),
+                &weapon,
+                Ok(&None),
+                &TAGS,
+                fragment,
+                fragment,
+            )
+            .expect("the shot")
+        };
+        let rapid = built(RAPID);
+        let cases: Vec<(&str, &AttackHit)> = rapid
+            .hit_cases
+            .iter()
+            .map(|case| (case.damage_row.as_str(), &case.hit))
+            .collect();
+        let at = |fire_ms| AttackHit::Projectile {
+            fire_ms,
+            range_m: RANGE_M,
+            radius_m: 0.0,
+            flight: FLIGHT,
+            falloff: None,
+        };
+        assert_eq!(
+            cases,
+            [STANDARD, STANDARD, KNOCKBACK]
+                .into_iter()
+                .zip(&FIRE_MS.map(at))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rapid.damage_row, STANDARD);
+        let throw = built(THROW);
+        assert_eq!(throw.damage_row, STANDARD);
+        assert!(throw.hit_cases.is_empty(), "{:?}", throw.hit_cases);
     }
 
     /// The flying spell of a cast clip comes with the fragment's hit: the musket's Sticky Bomb

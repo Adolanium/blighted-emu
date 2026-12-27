@@ -5645,6 +5645,86 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_self_heal_row_takes_the_target_stacks_as_its_potency() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        use nw_content::passive_abilities::{EffectMatch, PassiveAbilities};
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const PASSIVE: &str = "Upgrade_VoidGauntlet_VoidBlade_HealOnHvy";
+        const REND: &str = "VoidGauntlet_Disintegrate";
+        const HEAL: &str = "VoidGauntlet_VoidBlade_HealOnHvy";
+        const HEAL_SHARE: f64 = 0.05;
+        const MOST_STACKS: u8 = 3;
+        /// Past the heal's `BaseDuration` of 0.1 s.
+        const HEAL_GONE_MS: u64 = 200;
+        let rows: [nw_content::generated::AbilityData; 1] =
+            [serde_json::from_value(serde_json::json!({
+                "ability_id": PASSIVE,
+                "on_hit": true,
+                "damage_table_row": LIGHT,
+                "status_effect_damage_table_row_override": LIGHT,
+                "self_apply_status_effect": HEAL,
+                "target_status_effect": REND,
+                "target_status_effect_comparison": "GreaterThanOrEqual",
+                "target_status_effect_stack_size": 1
+            }))
+            .expect("row")];
+        let effect = |id: &str| EffectSourceRow {
+            status_id: id.to_owned(),
+            stack_max: Some(i64::from(MOST_STACKS)),
+            ..EffectSourceRow::default()
+        };
+        let healed = |stacks: u8| {
+            let mut world = fight();
+            let mut content = (*world.content).clone();
+            content.attribute_bonuses = AttributeBonuses::build([(0, 0, PASSIVE.to_owned())], []);
+            content.passive_abilities = PassiveAbilities::build(&rows, []);
+            content.status_effects = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    effect(REND),
+                    EffectSourceRow {
+                        base_duration_s: Some(0.1),
+                        tick_s: Some(1.0),
+                        hit_share: Some(HEAL_SHARE),
+                        scales_with_healer: true,
+                        ..effect(HEAL)
+                    },
+                ],
+                ..StatusEffectSource::default()
+            });
+            world.content = Arc::new(content);
+            let rules = world.content.status_effects.clone();
+            for _ in 0..stacks {
+                let effects = world.mob_effects.entry(mob()).or_default();
+                effects.add_by_id(&rules, REND, 1.0, 1, NOW);
+            }
+            world
+                .attack(&connection(1), mob(), LIGHT, NOW)
+                .expect("hit");
+            let entity = world.by_connection[&connection(1)];
+            let later_ms = world.server_ms + HEAL_GONE_MS;
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let held = player.status_effects.stacks_of(
+                &rules,
+                &EffectMatch::Ids(vec![HEAL.to_owned()]),
+                None,
+            );
+            let changes = player.status_effects.tick(&rules, later_ms, 0.0);
+            let heal: f64 = changes.iter().map(|change| change.health).sum();
+            let coefficient = world.combat.data.attack(LIGHT).expect("row").coefficient;
+            let base = world.spell_heal_base(entity) * coefficient * world.healer_scaling(1);
+            (held, heal / (base * HEAL_SHARE))
+        };
+        for stacks in [1, MOST_STACKS] {
+            let (held, shares) = healed(stacks);
+            assert_eq!(held, 1, "one stack, as retail's");
+            assert!(
+                (shares - f64::from(stacks)).abs() < 1e-6,
+                "{stacks} stacks heal {shares} shares of the Focus heal base"
+            );
+        }
+    }
+
+    #[test]
     fn a_hit_above_its_ceiling_is_clamped_and_flagged() {
         use nw_content::attribute_bonuses::AttributeBonuses;
         use nw_content::passive_abilities::PassiveAbilities;

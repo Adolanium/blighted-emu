@@ -522,13 +522,16 @@ impl StatusEffects {
 
     /// The duration `ms` of `rule` after the `EffectDurationMods` of the held effects for its
     /// categories, the shares its holder's abilities add and the giver's `given`, at most its
-    /// `DurationMax`.
+    /// `DurationMax`. One that ends by its one payment keeps its time.
     fn scaled_duration(
         &self,
         rules: &StatusEffectRules,
         rule: &StatusEffectRule,
         (ms, given): (u64, f64),
     ) -> u64 {
+        if rule.pays_once {
+            return ms;
+        }
         let factor: f64 = self
             .rules(rules)
             .flat_map(|held| &held.duration_mods)
@@ -1069,7 +1072,7 @@ impl StatusEffects {
     /// Adds `ms` to the end of each timed effect it holds that `matched` names (a passive's
     /// [`nw_content::passive_abilities::Effect::Lengthen`]): a longer one to at most its
     /// `DurationMax` after `now_ms` as [`Self::add`] caps a new duration, a shorter one (`ms`
-    /// below 0) to `now_ms` at the least.
+    /// below 0) to `now_ms` at the least. One that ends by its one payment keeps its time.
     pub(super) fn lengthen(
         &mut self,
         rules: &StatusEffectRules,
@@ -1084,7 +1087,7 @@ impl StatusEffects {
             let Some(ends_ms) = held.ends_ms else {
                 continue;
             };
-            if !matched.matches(rules, held.crc) {
+            if rule.pays_once || !matched.matches(rules, held.crc) {
                 continue;
             }
             let changed = ends_ms.saturating_add_signed(ms);
@@ -1101,7 +1104,7 @@ impl StatusEffects {
 
     /// Changes the time left at `now_ms` of each timed effect it holds that `matched` names, of
     /// those `source` applied when it names one, by `share` of it (Inferred), to at most its
-    /// `DurationMax` when that lengthens it.
+    /// `DurationMax` when that lengthens it. One that ends by its one payment keeps its time.
     pub(super) fn change_time(
         &mut self,
         rules: &StatusEffectRules,
@@ -1113,7 +1116,8 @@ impl StatusEffects {
             let (Some(rule), Some(ends_ms)) = (rules.get(held.crc), held.ends_ms) else {
                 continue;
             };
-            if source.is_some_and(|source| held.source != source)
+            if rule.pays_once
+                || source.is_some_and(|source| held.source != source)
                 || !matched.matches(rules, held.crc)
             {
                 continue;
@@ -4706,6 +4710,58 @@ mod tests {
         effects.add(&rules, crc(&rules, STUN), hit_by(MOB), START_MS);
         let stun = &effects.held[effects.index(crc(&rules, STUN)).expect("stun")];
         assert_eq!(stun.ends_ms, Some(START_MS + 1_600), "2 s x (1 - 0.2)");
+    }
+
+    /// The flail's disease payment comes 1 s after the hit, also under the warhammer's debuff cut.
+    #[test]
+    fn a_debuff_cut_does_not_take_a_one_payment_effect_away() {
+        const DISEASE: &str = "Status_Conqueror_Flail_DiseaseConsumption";
+        const CUT: &str = "Warhammer_Pass_DebuffShorten";
+        const SHARE: f64 = -0.3;
+        const PAID_MS: u64 = 1_000;
+        const CUT_MS: u64 = 750;
+        const LATER_MS: u64 = 5_000;
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    base_duration_s: Some(0.0),
+                    duration_max_s: Some(1.0),
+                    delay_s: Some(1.0),
+                    tick_s: Some(1.0),
+                    hit_share: Some(SHARE),
+                    categories: Some("Debuff".to_owned()),
+                    ..row(DISEASE)
+                },
+                EffectSourceRow {
+                    base_duration_s: Some(-1.0),
+                    duration_mods: Some("Debuff=-0.25".to_owned()),
+                    ..row(CUT)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let mut held = StatusEffects::default();
+        held.add(
+            &rules,
+            crc(&rules, CUT),
+            Application::plain(PLAYER),
+            START_MS,
+        );
+        held.add(&rules, crc(&rules, DISEASE), hit_by(PLAYER), START_MS);
+        // nor does a passive that shortens the time left
+        let every = EffectMatch::Categories(vec!["debuff".to_owned()]);
+        held.change_time(&rules, (&every, None), -0.5, START_MS);
+        held.lengthen(&rules, &every, -CUT_MS.cast_signed(), START_MS);
+        let mut paid_after = |ms: u64| -> Vec<f64> {
+            held.tick(&rules, START_MS + ms, MAX_HEALTH)
+                .iter()
+                .map(|tick| tick.health)
+                .collect()
+        };
+        assert_eq!(paid_after(CUT_MS), [] as [f64; 0], "not yet");
+        assert_eq!(paid_after(PAID_MS), [SHARE * HIT]);
+        assert_eq!(paid_after(LATER_MS), [] as [f64; 0], "one payment");
+        assert!(held.index(crc(&rules, DISEASE)).is_none(), "gone");
     }
 
     /// Retail own bodies (component 44 of open world ledgers): every own state carries the

@@ -71,6 +71,8 @@ const PERCENT: f64 = 100.0;
 const MS_PER_SECOND: f64 = 1000.0;
 /// The copies of an ability that count when its row does not stack.
 const ONE_COPY: u32 = 1;
+/// The `TargetStatusEffectStackSize` of a row whose numbers grow with the target's stacks.
+const PER_STACK_SIZE: i64 = 1;
 /// The copies that count of an ability that stacks with no `IsStackableMax` (Observed:
 /// `FUN_1467ead40` stops at a max alone when the row has one).
 const EVERY_COPY: u32 = u32::MAX;
@@ -686,7 +688,8 @@ pub enum Scale {
         max: Option<u32>,
     },
     /// With the matched effects a side holds (`PerStatusEffectOnTarget`,
-    /// `PerStatusEffectOnSelf`), or their stacks (`PerStatusEffectStackOnSelf`; Inferred).
+    /// `PerStatusEffectOnSelf`), or their stacks (`PerStatusEffectStackOnSelf`; Inferred), and
+    /// with the target's stacks of the one effect a row names ([`stacked_target_effect`]).
     Effects {
         /// Whose effects.
         side: Side,
@@ -1445,7 +1448,7 @@ fn scale_of(row: &AbilityData) -> Scale {
             max: whole(max),
         })
     });
-    if let Some(effects) = effects {
+    if let Some(effects) = effects.or_else(|| stacked_target_effect(row)) {
         effects
     } else if count(row.num_around_me) {
         Scale::Crowd {
@@ -1464,6 +1467,38 @@ fn scale_of(row: &AbilityData) -> Scale {
     } else {
         Scale::One
     }
+}
+
+/// The scale of a row that names one `TargetStatusEffect` with a `TargetStatusEffectStackSize`
+/// of 1 and `GreaterThanOrEqual`: its numbers count each stack of it on the target, unless
+/// `DisableScalePerTargetSEStack`. A row with no stack size ("targets with rapier's bleed") or
+/// with a category does not grow.
+///
+/// Observed in the retail hits of one press: `Ability_Blunderbuss_SplittingGrenade` and
+/// `Ability_Blunderbuss_AzothShrapnelBlast` lose their `BaseDamage` once more for each stack.
+/// Inferred, from the game's text ("for each stack"), with no retail hit counted:
+/// `Upgrade_Firestaff_PillarofFire_Dmg`, `GlobalPerk_Ability_Flail_Burst` and
+/// `MasteryPerk_Ability_Flail_Eruption`. The flail's two texts:
+/// `PerkID_Ability_Flail_Burst_Description` (2 %) and
+/// `PerkID_WeaponMastery_Flail_Burst_Description` (8 %).
+fn stacked_target_effect(row: &AbilityData) -> Option<Scale> {
+    let ids = list_of(row.target_status_effect.as_deref());
+    let at_least = row
+        .target_status_effect_comparison
+        .as_deref()
+        .and_then(Compare::of)
+        == Some(Compare::GreaterOrEqual);
+    let grows = ids.len() == 1
+        && row.target_status_effect_stack_size == Some(PER_STACK_SIZE)
+        && at_least
+        && row.disable_scale_per_target_se_stack != Some(true);
+    grows.then(|| Scale::Effects {
+        side: Side::Other,
+        matched: EffectMatch::Ids(ids),
+        stacks: true,
+        // a row that consumes stacks counts the consumed ones ("for each consumed stack")
+        max: whole(row.remove_target_status_effects_num_stacks),
+    })
 }
 
 /// The effects of a list cell of ids, else of one of categories.
@@ -2424,6 +2459,65 @@ mod tests {
             }))),
             None
         );
+    }
+
+    /// Rows of build 25810808: a row of one named target effect from 1 stack on grows with its
+    /// stacks. Tondo's bonus on a bleeding target (`Rapier_Slash_Mod3`, no stack size), a row of
+    /// a category, one of 3 stacks and one that turns it off do not.
+    #[test]
+    fn a_row_of_one_target_effect_from_one_stack_on_counts_its_stacks() {
+        const SMOLDER: &str = "FireStaff_Pyro_DOT";
+        let scale = |fields: serde_json::Value| {
+            let mut cells = serde_json::json!({
+                "ability_id": "Stacked",
+                "on_hit": true,
+                "base_damage": 0.05
+            });
+            let columns = cells.as_object_mut().expect("columns");
+            columns.extend(fields.as_object().expect("fields").clone());
+            PassiveAbility::of_row(&row(cells))
+                .expect("a passive")
+                .scale
+        };
+        let from_one = serde_json::json!({
+            "target_status_effect": SMOLDER,
+            "target_status_effect_stack_size": 1,
+            "target_status_effect_comparison": "GreaterThanOrEqual"
+        });
+        assert_eq!(
+            scale(from_one.clone()),
+            Scale::Effects {
+                side: Side::Other,
+                matched: EffectMatch::Ids(vec![SMOLDER.to_owned()]),
+                stacks: true,
+                max: None,
+            }
+        );
+        let mut consuming = from_one.clone();
+        consuming["remove_target_status_effects_list"] = SMOLDER.into();
+        consuming["remove_target_status_effects_num_stacks"] = 1.into();
+        assert!(matches!(
+            scale(consuming),
+            Scale::Effects { max: Some(1), .. }
+        ));
+        let mut disabled = from_one;
+        disabled["disable_scale_per_target_se_stack"] = true.into();
+        for fields in [
+            disabled,
+            serde_json::json!({"target_status_effect": "Rapier_Bleed_DOT"}),
+            serde_json::json!({
+                "target_status_effect_category": "Burn",
+                "target_status_effect_stack_size": 1,
+                "target_status_effect_comparison": "GreaterThanOrEqual"
+            }),
+            serde_json::json!({
+                "target_status_effect": SMOLDER,
+                "target_status_effect_stack_size": 3,
+                "target_status_effect_comparison": "GreaterThanOrEqual"
+            }),
+        ] {
+            assert_eq!(scale(fields.clone()), Scale::One, "{fields}");
+        }
     }
 
     /// Rows of build 25810808: the start of the next play ends the count of a row with a timed

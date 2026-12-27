@@ -389,6 +389,8 @@ pub struct StatusEffectRule {
     /// other players) and 3 without one; the other 10 are the potions (-1, a consumable's own
     /// script); none of the 2,671 timed effects.
     pub instant: bool,
+    /// it ends by its one payment ([`one_payment_s`]), so no share of its time ends it sooner
+    pub pays_once: bool,
     /// `DurationMax`: the longest it may last after the mods.
     pub duration_max_ms: Option<u64>,
     /// `TickRate`: the time between two of its vitals changes; `None`: it does not tick.
@@ -1385,31 +1387,99 @@ impl StatusEffectRules {
 }
 
 /// the limits of a `ValueLimits` cell, as sums; a 0 is no limit (`FUN_1467f13a0` passes over it)
+
 fn value_limits(
+
     cell: &str,
+
     damage_types: &HashMap<String, (u8, DamageCategory)>,
+
 ) -> Vec<(LimitedValue, f64)> {
+
     let damage_type = |name: &str| damage_types.get(&name.to_lowercase()).map(|(tag, _)| *tag);
+
     cell.split(LIMIT_SEPARATOR)
+
         .filter_map(|entry| {
+
             let (column, limit) = entry.split_once(LIMIT_VALUE_SEPARATOR)?;
+
             let value = LimitedValue::of(column.trim(), damage_type)?;
+
             let limit: f64 = limit.trim().parse().ok()?;
+
             (limit != 0.0).then_some(match value {
+
                 LimitedValue::Damage(_) => (value, limit - PLAIN_DAMAGE),
+
                 _ => (value, limit),
+
             })
+
         })
+
         .collect()
+
 }
 
+
+
 /// When the first change of an effect with a change each `tick_s` comes, s: at once, or with
+
 /// `DelayInitialTick` set (`delay`) after one `TickRate`, whatever its number. The client reads the
+
 /// column as a yes or no (`FUN_1444b5570`). Observed (retail, 30 whirls of the fire champion): the
+
 /// balls of `AI_Evil_Knight_Fire_Champion_Spin_F`, `_R`, `_B` and `_L` (0.3 to 0.9 s long, a
+
 /// `TickRate` of 0.2 to 0.8, all with a 1 here) come 0.2 s apart
+
 pub fn first_tick_s(delay: Option<f64>, tick_s: Option<f64>) -> Option<f64> {
+
     tick_s.filter(|_| delay.is_some_and(|delay| delay != 0.0))
+
+}
+
+
+
+/// `BaseDuration` is 0 or not set.
+
+fn is_instant(row: &EffectSourceRow) -> bool {
+
+    row.base_duration_s
+
+        .is_none_or(|seconds| seconds.abs() < f64::EPSILON)
+
+}
+
+
+
+/// a `TickRate` or `DurationMax` that is not set
+
+const UNSET_S: f64 = 0.0;
+
+
+
+/// an instant share of one hit pays once when its `DurationMax` holds one change only. a row
+
+/// with room for more, or with no `DurationMax`, goes on as long as it is held
+
+fn one_payment_s(row: &EffectSourceRow) -> Option<f64> {
+
+    let set = |seconds: Option<f64>| seconds.filter(|seconds| *seconds > UNSET_S);
+
+    let first = first_tick_s(row.delay_s, row.tick_s).unwrap_or(UNSET_S);
+
+    let one_change = set(row.duration_max_s)
+
+        .zip(set(row.tick_s))
+
+        .is_some_and(|(max, tick)| first + tick > max);
+
+    let share = row.hit_share.is_some_and(|share| share != 0.0);
+
+    (is_instant(row) && share && one_change).then_some(first)
+
 }
 
 /// The rule of `row`, the effect of CRC-32 `crc` and wire key `key`.
@@ -1421,6 +1491,7 @@ fn rule(
 ) -> StatusEffectRule {
     let ms = |seconds: f64| (seconds * MS_PER_SECOND).round() as u64;
     let positive_ms = |seconds: Option<f64>| seconds.filter(|seconds| *seconds > 0.0).map(ms);
+    let payment_s = one_payment_s(row);
     let type_of = |name: &str| damage_types.get(&name.trim().to_lowercase()).copied();
     let own_type = row.damage_type.as_deref().and_then(type_of);
     let typed = |values: &[(String, f64)]| {
@@ -1433,10 +1504,9 @@ fn rule(
         id: row.status_id.clone(),
         crc,
         key,
-        duration_ms: positive_ms(row.base_duration_s),
-        instant: row
-            .base_duration_s
-            .is_none_or(|seconds| seconds.abs() < f64::EPSILON),
+        duration_ms: positive_ms(row.base_duration_s).or_else(|| payment_s.map(ms)),
+        instant: is_instant(row),
+        pays_once: payment_s.is_some(),
         duration_max_ms: positive_ms(row.duration_max_s),
         // a rate that rounds to 0 ms would tick forever
         tick_ms: positive_ms(row.tick_s).filter(|ms| *ms > 0),
@@ -1742,6 +1812,42 @@ mod tests {
         let change = eye(0.0, Some(0.0)).expect("a change");
         assert!((change + LOSS).abs() < 0.1, "{change}");
         assert_eq!(eye(5.0, Some(1.0)), None, "one with a time");
+    }
+
+    #[test]
+    fn a_share_of_one_hit_is_paid_once_when_one_change_fits() {
+        const DISEASE: &str = "Status_Conqueror_Flail_DiseaseConsumption";
+        const DODGE_BALL: &str = "Status_Conquerors_DodgeCorruptionBall_Damage";
+        const HEAL_AREA: &str = "Celestial_Heal_Self";
+        const RICOCHET: &str = "Musket_Pass_Ricochet_Damage";
+        const DISEASE_DELAY_MS: u64 = 1_000;
+        // retail rows: (id, `DurationMax`, `DelayInitialTick`, `TickRate`, share of the hit)
+        let rows = [
+            (DISEASE, 1.0, Some(1.0), Some(1.0), -0.3),
+            (DODGE_BALL, 1.0, None, Some(1.0), -0.6),
+            (HEAL_AREA, 0.0, None, Some(1.1), 0.24),
+            (RICOCHET, 1.0, None, Some(0.0), -0.5),
+        ];
+        let mut source = source();
+        source
+            .effects
+            .extend(rows.map(|(id, max, delay, tick, share)| EffectSourceRow {
+                base_duration_s: Some(0.0),
+                duration_max_s: Some(max),
+                delay_s: delay,
+                tick_s: tick,
+                hit_share: Some(share),
+                ..row(id)
+            }));
+        let rules = StatusEffectRules::build(source);
+        let duration = |id: &str| rules.by_id(id).expect("rule").duration_ms;
+        let once = [DISEASE, DODGE_BALL, HEAL_AREA, RICOCHET]
+            .map(|id| rules.by_id(id).expect("rule").pays_once);
+        assert_eq!(once, [true, false, false, false]);
+        assert_eq!(duration(DISEASE), Some(DISEASE_DELAY_MS), "paid once");
+        assert_eq!(duration(DODGE_BALL), None, "held by its area");
+        assert_eq!(duration(HEAL_AREA), None, "no `DurationMax`: it goes on");
+        assert_eq!(duration(RICOCHET), None, "no `TickRate`: as before");
     }
 
     #[test]

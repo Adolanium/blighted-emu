@@ -30,7 +30,7 @@ use nw_formats::rigid::Rigid;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, PLAYER_ATTACKS, write_atomic};
-use crate::player_abilities::SpellRow;
+use crate::player_abilities::{FormNumber, SpellRow};
 
 /// The separator of a weapon row's `MannequinTag` cell (`2H_Melee,GreatSword`).
 const MANNEQUIN_TAG_SEPARATOR: char = ',';
@@ -94,6 +94,27 @@ pub enum PlayerAttacksError {
     /// The file is not the table's JSON.
     #[error("player attack table: {0}")]
     Json(#[from] serde_json::Error),
+    /// The file has the form of another version.
+    #[error(
+        "player attack table: form {found} in place of {TABLE_VERSION}: run `content-tool \
+         player-attacks`"
+    )]
+    Version {
+        /// The number of its form; 0 for a file with none.
+        found: u32,
+    },
+}
+
+/// The number of the table's form. Form 1 holds the name of each shot ([`HitCase::shot_name`]);
+/// the files before it were a bare list.
+const TABLE_VERSION: u32 = 1;
+
+/// The table file.
+#[derive(Serialize, Deserialize)]
+struct TableFile<S> {
+    /// The number of its form (`TABLE_VERSION`).
+    version: u32,
+    stances: S,
 }
 
 /// How a projectile flies (its slice's projectile component, Observed fields).
@@ -249,10 +270,12 @@ pub struct BasicAttack {
     #[serde(default)]
     pub can_transition_ms: Option<u64>,
     /// The ranged clips, else the cast clips, of its fragment when one has a named `Condition`
-    /// that reads the character's state, in file order (a clip without one is a `True` case): it
-    /// hits as the first whose condition holds as it starts, and not at all when none holds
-    /// ([`BasicAttack::pick_case`]); its own row, hit and shot are the first case's. Empty: it
-    /// always hits as its row and hit say. Observed (`player_bow.adb`, build 25810808):
+    /// that reads the character's state or they say different hits, in file order (a clip without
+    /// a condition is a `True` case): it hits as the first whose condition holds as it starts,
+    /// and not at all when none holds ([`BasicAttack::pick_case`]); its own row, hit and shot are
+    /// the first case's. A script's shot takes the case of the shot and the row it names
+    /// ([`crate::script_hits::ScriptHits::shot`]). Empty: it always hits as its row and hit say.
+    /// Observed (`player_bow.adb`, build 25810808):
     /// `Ability_Bow_ExplosiveArrow` casts `Spell_Ability_Bow_Explosive_Base` on
     /// `Bow_ExplosiveArrow_NoUpgrade` (`Ability_Bow_SplinterShot` active, not
     /// `Upgrade_Bow_SplinterShot_FiveA`) and `Spell_Ability_Bow_Explosive_Upgrade` on
@@ -292,6 +315,9 @@ pub struct HitCase {
     /// Its shot's flat index in the ranged attack database ([`BasicAttack::ranged_attack`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranged_attack: Option<u64>,
+    /// that shot's name in the database, which a script's shot names; empty for a spell's
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shot_name: String,
     /// The flying spell of its cast clip ([`BasicAttack::spell`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell: Option<Box<SpellRow>>,
@@ -372,14 +398,20 @@ impl BasicAttack {
         if self.hit_cases.is_empty() {
             return true;
         }
-        let Some(case) = self.hit_cases.iter().find(|case| holds(&case.condition)) else {
+        let case = self.hit_cases.iter().find(|case| holds(&case.condition));
+        let Some(case) = case.cloned() else {
             return false;
         };
-        self.damage_row = case.damage_row.clone();
-        self.hit = case.hit.clone();
-        self.ranged_attack = case.ranged_attack;
-        self.spell.clone_from(&case.spell);
+        self.take_case(case);
         true
+    }
+
+    /// it hits as `case`
+    pub(crate) fn take_case(&mut self, case: HitCase) {
+        self.damage_row = case.damage_row;
+        self.hit = case.hit;
+        self.ranged_attack = case.ranged_attack;
+        self.spell = case.spell;
     }
 }
 
@@ -559,6 +591,33 @@ pub struct Stance {
     pub reactions: Vec<HitReaction>,
 }
 
+impl Stance {
+    /// Its own basic attacks and its combo steps'.
+    pub fn own_attacks(&self) -> impl Iterator<Item = &BasicAttack> {
+        let own = [
+            &self.light,
+            &self.heavy,
+            &self.charged,
+            &self.aimed,
+            &self.aimed_charged,
+        ];
+        let combo = self
+            .combo
+            .iter()
+            .flat_map(|step| [&step.light, &step.heavy, &step.charged]);
+        own.into_iter().chain(combo).flatten()
+    }
+
+    /// Every basic attack of it: its own and its variants' stances'.
+    pub fn attacks(&self) -> Vec<&BasicAttack> {
+        let variants = self
+            .variants
+            .iter()
+            .flat_map(|variant| variant.stance.attacks());
+        self.own_attacks().chain(variants).collect()
+    }
+}
+
 /// One row of the player reaction table with a stance's entry of its fragment: the engine's
 /// `SetReactionFragment` plays the fragment of the first row whose power level and tests hold for
 /// the hit ([`Stance::reaction`]).
@@ -700,7 +759,7 @@ impl PlayerAttacks {
     ///
     /// # Errors
     ///
-    /// Returns [`PlayerAttacksError`] when the file is missing or bad.
+    /// Returns [`PlayerAttacksError`] when the file is missing, bad or of another form.
     pub fn load(layout: &ContentLayout) -> Result<Self, PlayerAttacksError> {
         let path = layout.file(PLAYER_ATTACKS);
         let text = std::fs::read_to_string(&path)
@@ -712,10 +771,15 @@ impl PlayerAttacks {
     ///
     /// # Errors
     ///
-    /// Returns [`PlayerAttacksError::Json`] when the text is not the table.
+    /// Returns [`PlayerAttacksError`] when the text is not the table or has another form.
     pub fn parse(text: &str) -> Result<Self, PlayerAttacksError> {
-        let stances: Vec<Stance> = serde_json::from_str(text)?;
-        Ok(Self::of_stances(stances))
+        // a bare list has no number
+        let found = serde_json::from_str(text).map_or(0, |FormNumber { version }| version);
+        if found != TABLE_VERSION {
+            return Err(PlayerAttacksError::Version { found });
+        }
+        let file: TableFile<Vec<Stance>> = serde_json::from_str(text)?;
+        Ok(Self::of_stances(file.stances))
     }
 
     /// The table of `stances`.
@@ -762,7 +826,11 @@ pub fn write_stances(path: &Path, stances: &[Stance]) -> Result<(), PlayerAttack
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(io)?;
     }
-    write_atomic(path, &serde_json::to_vec_pretty(stances)?).map_err(io)
+    let file = TableFile {
+        version: TABLE_VERSION,
+        stances,
+    };
+    write_atomic(path, &serde_json::to_vec_pretty(&file)?).map_err(io)
 }
 
 #[cfg(test)]
@@ -885,6 +953,7 @@ mod tests {
             damage_row: row.to_owned(),
             hit: SHOT,
             ranged_attack: Some(shot),
+            shot_name: String::new(),
             spell: None,
         };
         let mut attack = melee("Bow_SpreadShot");
@@ -1254,34 +1323,26 @@ mod tests {
 
     /// The stances of the player attack table of the repository's content layout.
     fn built_stances() -> Vec<Stance> {
-        let path = crate::layout::repo_layout().file(PLAYER_ATTACKS);
-        let text = std::fs::read_to_string(path).expect("player attack table");
-        serde_json::from_str(&text).expect("stances")
+        let table = PlayerAttacks::load(&crate::layout::repo_layout()).expect("the table");
+        table.by_key.into_values().collect()
     }
 
-    /// Every basic attack of `stance`: its own, its combo steps' and its variants' stances'.
-    fn all_attacks(stance: &Stance) -> Vec<&BasicAttack> {
-        let own = [
-            &stance.light,
-            &stance.heavy,
-            &stance.charged,
-            &stance.aimed,
-            &stance.aimed_charged,
-        ];
-        let steps = stance
-            .combo
-            .iter()
-            .flat_map(|step| [&step.light, &step.heavy, &step.charged]);
-        own.into_iter()
-            .chain(steps)
-            .flatten()
-            .chain(
-                stance
-                    .variants
-                    .iter()
-                    .flat_map(|variant| all_attacks(&variant.stance)),
-            )
-            .collect()
+    #[test]
+    fn a_table_of_an_older_form_names_the_command_to_run() {
+        for old in ["[]", r#"[{"tags":"Bow"}]"#, r#"{"stances":[]}"#] {
+            let error = PlayerAttacks::parse(old).expect_err("an old form");
+            assert!(matches!(error, PlayerAttacksError::Version { found: 0 }));
+            assert!(error.to_string().contains("content-tool player-attacks"));
+        }
+    }
+
+    #[test]
+    fn a_written_table_reads_back() {
+        let path = std::env::temp_dir().join(format!("stances-{}.json", std::process::id()));
+        write_stances(&path, &[]).expect("write");
+        let text = std::fs::read_to_string(&path).expect("read");
+        std::fs::remove_file(&path).expect("the test file");
+        assert!(PlayerAttacks::parse(&text).expect("the table").is_empty());
     }
 
     #[test]
@@ -1305,7 +1366,7 @@ mod tests {
         const MORTAR_AIMED_MS: u64 = 1_611;
         let stances = built_stances();
         for stance in &stances {
-            for attack in all_attacks(stance) {
+            for attack in stance.attacks() {
                 assert!(
                     attack.length_ms > 0,
                     "{} {}: {attack:?}",
