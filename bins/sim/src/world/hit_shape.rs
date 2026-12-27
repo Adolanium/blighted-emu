@@ -66,11 +66,11 @@ pub(crate) fn body_frame(at: Position, facing: f32) -> Rigid {
     }
 }
 
-/// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, its place in
-/// the creature's list, which a shot names, and its head shot and leg shot flags ([`HitVolume`]).
 /// Halvings that find where a sphere first touches a volume: a way of 8 m over 2^12 is 2 mm.
 const TOUCH_HALVINGS: u32 = 12;
 
+/// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, its place in
+/// the creature's list, which a shot names, and its head shot and leg shot flags ([`HitVolume`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MetVolume {
     pub(super) name_crc: u32,
