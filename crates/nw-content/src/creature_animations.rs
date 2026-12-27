@@ -144,6 +144,9 @@ pub struct NamedBody {
     /// as [`CreatureRow::collider_line_mm`]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_mm: Option<[i32; 2]>,
+    /// its lowest and its highest point above the creature's place, mm. the pounce body of an
+    /// echidna starts 3 m up
+    pub heights_mm: [i32; 2],
 }
 
 impl NamedBody {
@@ -161,6 +164,11 @@ impl NamedBody {
     pub fn half_line_m(&self) -> [f32; 2] {
         ground_m(self.line_mm)
     }
+
+    /// Its lowest and its highest point above the creature's place, m.
+    pub fn heights_m(&self) -> [f32; 2] {
+        metres(self.heights_mm)
+    }
 }
 
 /// The radius of a body, m.
@@ -173,9 +181,13 @@ fn radius_m(mm: u32) -> f32 {
 
 /// A way of a body on the ground plane, m; zero for none.
 fn ground_m(mm: Option<[i32; 2]>) -> [f32; 2] {
+    metres(mm.unwrap_or_default())
+}
+
+fn metres(mm: [i32; 2]) -> [f32; 2] {
     // A way of a few metres in millimetres is exact in an f32.
     #[allow(clippy::cast_precision_loss)]
-    mm.unwrap_or_default().map(|mm| mm as f32 / MM_PER_M)
+    mm.map(|mm| mm as f32 / MM_PER_M)
 }
 
 /// One hit volume of a creature ([`CreatureRow::hit_volumes`]): a capsule (a sphere when its
@@ -646,6 +658,7 @@ mod tests {
             radius_mm: 1_500,
             offset_mm: Some([0, -2_500]),
             line_mm: Some([0, 500]),
+            heights_mm: [-1_506, 1_506],
         }
     }
 
@@ -726,6 +739,7 @@ mod tests {
         assert_eq!(staggered.radius_m(), 1.5);
         assert_eq!(staggered.offset_m(), [0.0, -2.5]);
         assert_eq!(staggered.half_line_m(), [0.0, 0.5]);
+        assert_eq!(staggered.heights_m(), [-1.506, 1.506]);
         assert_eq!(boar.repulsors(), [BOAR_REPULSOR]);
         assert_eq!(BOAR_REPULSOR.middle_m(2.0), [0.0, 0.3, 1.0]);
         assert_eq!(BOAR_REPULSOR.radius_m(2.0), 1.3);

@@ -913,6 +913,7 @@ impl MobLooks {
                     radius_m: creature.collider_radius_m()?,
                     offset_m: creature.collider_offset_m(),
                     half_line_m: creature.collider_half_line_m(),
+                    heights_m: None,
                 },
                 named: creature
                     .named_bodies()
@@ -922,6 +923,7 @@ impl MobLooks {
                             radius_m: named.radius_m(),
                             offset_m: named.offset_m(),
                             half_line_m: named.half_line_m(),
+                            heights_m: Some(named.heights_m()),
                         };
                         (named.name.clone(), body)
                     })

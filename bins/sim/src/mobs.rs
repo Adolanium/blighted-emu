@@ -434,6 +434,10 @@ pub struct MobBody {
     /// Half its capsule's middle line on the ground plane: right, forward ([`UPRIGHT`] for an
     /// upright capsule).
     pub half_line_m: [f32; 2],
+    /// its lowest and its highest point above its place, for the contact with a player. `None`: the
+    /// table does not keep them for a creature's own body, it goes from its place to the height of
+    /// [`DEFAULT_MOB_CAPSULE`]
+    pub heights_m: Option<[f32; 2]>,
 }
 
 /// The body of a creature without one in the creature table: [`DEFAULT_MOB_CAPSULE`]'s radius at
@@ -442,6 +446,7 @@ pub const DEFAULT_MOB_BODY: MobBody = MobBody {
     radius_m: DEFAULT_MOB_CAPSULE.radius_m,
     offset_m: [0.0; 2],
     half_line_m: UPRIGHT,
+    heights_m: None,
 };
 
 /// The bodies of a creature: its own, and those that its `ChangeCharacterCollider` clips put in
@@ -2250,8 +2255,9 @@ impl Mobs {
     }
 
     /// The bodies of mob `entity` at `place` facing `yaw` that a player meets who sees it as it
-    /// was at `at_ms`: its capsule and the
-    /// balls that push a player off ([`MobBodies::repulsors`]). A ball is as wide at each of its
+    /// was at `at_ms`: its capsule, at the heights of a named body ([`MobBody::heights_m`]: a player
+    /// walks free under an echidna in its pounce), and the balls that push a player off
+    /// ([`MobBodies::repulsors`]). A ball is as wide at each of its
     /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob
     /// of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
     pub fn bodies_facing(
@@ -2265,8 +2271,19 @@ impl Mobs {
             .bodies
             .repulsors(self.vitals_of(entity), self.asset(entity));
         let capsule = with_capsule.then(|| {
-            self.capsule_at(entity, yaw, at_ms)
-                .body_at(self.centre_at(entity, place, yaw, at_ms))
+            let body = self
+                .capsule_at(entity, yaw, at_ms)
+                .body_at(self.centre_at(entity, place, yaw, at_ms));
+            let Some(heights_m) = self.body(entity, at_ms).heights_m else {
+                return body;
+            };
+            let scale = self.model_scale(entity);
+            let [low_m, high_m] = heights_m.map(|metres| metres * scale);
+            CharacterBody {
+                feet_m: place.z + low_m,
+                height_m: high_m - low_m,
+                ..body
+            }
         });
         let scale = if balls.is_empty() {
             PLAIN_SCALE
@@ -7552,7 +7569,7 @@ mod retail_tests {
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
-                    half_line_m: UPRIGHT,
+                    ..DEFAULT_MOB_BODY
                 },
             )],
         )));
@@ -7583,21 +7600,33 @@ mod retail_tests {
         /// the mammoth's
         const OWN: MobBody = MobBody {
             radius_m: 1.1,
-            offset_m: [0.0, 0.0],
             half_line_m: [0.0, 1.0],
+            ..DEFAULT_MOB_BODY
         };
         const STAGGERED: MobBody = MobBody {
             radius_m: 1.5,
             offset_m: [0.0, -2.5],
             half_line_m: [0.0, 0.5],
+            heights_m: Some([-1.506, 1.506]),
         };
+        /// the echidna's
+        const POUNCE: MobBody = MobBody {
+            radius_m: 1.0,
+            heights_m: Some([3.0, 6.0]),
+            ..DEFAULT_MOB_BODY
+        };
+        const POUNCE_MS: u64 = 2_000;
+        const PLAYER_HEIGHT_M: f32 = 1.8;
         let mut mobs = retail_mobs(
             vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
             &[(ID, asset(ASSET))],
         );
         let creature = CreatureBody {
             own: OWN,
-            named: vec![("Staggered".to_owned(), STAGGERED)],
+            named: vec![
+                ("Staggered".to_owned(), STAGGERED),
+                ("PounceAttack".to_owned(), POUNCE),
+            ],
         };
         mobs.set_bodies(Arc::new(MobBodies::new(
             [],
@@ -7609,7 +7638,7 @@ mod retail_tests {
         let scale = mobs.model_scale(mob);
         let place = at(&mobs, 0);
         let yaw = mobs.facing(mob);
-        let meets = |mobs: &Mobs, at_ms: u64, body: MobBody| {
+        let meets = |mobs: &Mobs, at_ms: u64, body: MobBody, on_ground: bool| {
             let met = mobs
                 .bodies_facing(mob, place, yaw, at_ms)
                 .next()
@@ -7621,17 +7650,23 @@ mod retail_tests {
             );
             assert!((met.radius_m - body.radius_m * scale).abs() < 1e-4);
             assert!((met.x - middle.x).hypot(met.y - middle.y) < 1e-4);
+            assert_eq!(met.spans(place.z, place.z + PLAYER_HEIGHT_M), on_ground);
         };
-        meets(&mobs, CLIP_MS, OWN);
+        meets(&mobs, CLIP_MS, OWN, true);
         let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {
             panic!("a tree");
         };
         mind.wear(Some(0), CLIP_MS);
-        meets(&mobs, CLIP_MS - 1, OWN);
-        meets(&mobs, CLIP_MS, STAGGERED);
+        meets(&mobs, CLIP_MS - 1, OWN, true);
+        meets(&mobs, CLIP_MS, STAGGERED, true);
         assert!((mobs.capsule(mob).radius_m - STAGGERED.radius_m * scale).abs() < 1e-4);
         let middle = mobs.body_centre(mob, place);
         assert!((middle.horizontal_distance(place) - 2.5 * scale).abs() < 1e-3);
+        let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {
+            panic!("a tree");
+        };
+        mind.wear(Some(1), POUNCE_MS);
+        meets(&mobs, POUNCE_MS, POUNCE, false);
     }
 
     #[test]

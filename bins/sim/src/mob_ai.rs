@@ -8396,6 +8396,7 @@ mod tests {
             radius_m: 0.7,
             offset_m: [0.0, 0.1],
             half_line_m: [0.0, 0.45],
+            ..DEFAULT_MOB_BODY
         };
         /// the hound's nose, the middle line's end and the radii before it
         const TOUCH_M: f32 =
@@ -8460,11 +8461,11 @@ mod tests {
             radius_m: 1.0,
             offset_m: [0.0, 0.55],
             half_line_m: [0.0, 1.35],
+            ..DEFAULT_MOB_BODY
         };
         const TWO_LEGS: MobBody = MobBody {
             radius_m: 0.9,
-            offset_m: [0.0, 0.0],
-            half_line_m: crate::mobs::UPRIGHT,
+            ..DEFAULT_MOB_BODY
         };
         let bear = CreatureBody {
             own: FOUR_LEGS,
@@ -8623,7 +8624,7 @@ mod tests {
         mind.set_body(MobBody {
             radius_m: RADIUS_M,
             offset_m: [0.0, AHEAD_M],
-            half_line_m: crate::mobs::UPRIGHT,
+            ..DEFAULT_MOB_BODY
         });
         let target = Position {
             y: START.y + 3.0,
