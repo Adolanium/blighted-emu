@@ -65,9 +65,22 @@ With these, channel-1 bundles can go unreliable again. Large bundles are still s
 
 **Inferred.** With one ack per datagram, one lost ack on the way to the client makes the client count the datagrams in it as lost. `nw-carrier` now repeats each ack as retail does. A live test must confirm the drop in warnings. `rep-gateway` logs each client warning with the link counts (lost, resent, skipped, late).
 
-**Observed (code).** `FUN_146470070` (`GameConnectionWrapper::UpdateWarnings`) keeps the time of each warning. It drops the times older than `client-connection.warnings.dialog-sample-period-time-seconds`. It opens the pop-up when `period-occurrences-dialog-trigger` is not 0 and the count left is at least that value. The two `ui` pairs work the same way for the small icon. Each setting is 0 in the program file.
+**Observed (code).** `FUN_146470070` (`GameConnectionWrapper::UpdateWarnings`) keeps the time of each warning. It drops the times older than `client-connection.warnings.dialog-sample-period-time-seconds`. It opens the pop-up when `period-occurrences-dialog-trigger` is not 0 and the count left is at least that value. The two `ui` pairs work the same way for the small icon.
 
-**Unknown.** The values of the `client-connection.warnings.*` settings. Searched: the program file, every entry of the game packs but the media entries (only `client.json` names `client-connection`, and it has no `warnings`), the client tables, the remote config copy and the unpacked text files. Also unknown: how much of the loss is real loss on the player's line.
+**Observed (code, start values).** The client sets them at start (`0x14616afd4` to `0x14616b202`). Known-right check: the same code sets `rep-default-port` 33435, the value in `client.json`.
+
+| Setting | Value |
+|---|---|
+| `ui-sample-period-time-seconds`, `period-occurrences-ui-trigger` | 2, 3 |
+| `ui-high-sample-period-time-seconds`, `period-occurrences-ui-high-trigger` | 4, 4 |
+| `dialog-sample-period-time-seconds`, `period-occurrences-dialog-trigger` | 6, 6 |
+| `ui-display-time-seconds` | 1 |
+| `ui-latency-threshold-ms`, `ui-latency-high-threshold-ms` | 200, 250 |
+| `post-loading-screen-suppress-period-ms` | 2000 |
+
+So the pop-up opens at 6 warnings in 6 seconds, and the small icon at 3 warnings in 2 seconds.
+
+**Unknown.** How much of the loss is real loss on the player's line.
 
 ## 4. Exit to desktop and exit to main menu
 
