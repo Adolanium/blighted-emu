@@ -38,6 +38,7 @@ use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::{HitVolume, Repulsor};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::slice_signals::SpawnRow;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
@@ -969,6 +970,8 @@ pub struct Mobs {
     left: Vec<u64>,
     /// Mobs that died or left since the last [`Mobs::take_ended`].
     ended: Vec<u64>,
+    /// the mobs that died since the last [`Mobs::take_deaths`], with the server ms
+    deaths: Vec<(u64, u64)>,
     /// Mobs that respawned since the last [`Mobs::take_respawned`].
     respawned: Vec<u64>,
     /// Mobs that fell asleep since the last [`Mobs::take_slept`].
@@ -1426,6 +1429,7 @@ impl Mobs {
             wake_scans: 0,
             left: Vec::new(),
             ended: Vec::new(),
+            deaths: Vec::new(),
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
@@ -1583,6 +1587,12 @@ impl Mobs {
     /// The mobs that died or left since the last call, by entity number: their effects go.
     pub fn take_ended(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.ended)
+    }
+
+    /// the mobs that died since the last call, by entity number, with the server ms: what the death
+    /// event of their slices does starts
+    pub fn take_deaths(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.deaths)
     }
 
     /// Notes that mob `entity` is no longer here.
@@ -2546,6 +2556,18 @@ impl Mobs {
         places: Vec<(Position, f32)>,
         now_ms: u64,
     ) {
+        self.bring_out_as(owner, (asset, None), places, now_ms);
+    }
+
+    /// [`Self::bring_out`] of a creature that its spawner makes a `row`. with a summoner above the
+    /// level of its own row it is no lower than that (Inferred: as its other helpers).
+    pub fn bring_out_as(
+        &mut self,
+        owner: u64,
+        (asset, row): ([u8; ASSET_ID_LEN], Option<SpawnRow>),
+        places: Vec<(Position, f32)>,
+        now_ms: u64,
+    ) {
         let summoner = self.master_of(owner);
         let Some((caster, level)) = spawn_index(summoner)
             .and_then(|index| self.spawn_of(index))
@@ -2553,7 +2575,26 @@ impl Mobs {
         else {
             return;
         };
-        let Some(vitals_id) = self.ai.summoned_vitals(&asset, caster) else {
+        let raised = self.raised_level(summoner).unwrap_or_default();
+        let given = row.map(|row| {
+            let of_row = || self.data.own_level(row.vitals_id).unwrap_or(level);
+            let own = Some(row.level)
+                .filter(|own| *own > 0)
+                .unwrap_or_else(of_row);
+            let level = own.max(raised);
+            SpawnRow { level, ..row }
+        });
+        let summoned = || {
+            Some(SpawnRow {
+                vitals_id: self.ai.summoned_vitals(&asset, caster)?,
+                category_id: 0,
+                level,
+            })
+        };
+        let row = given
+            .filter(|row| self.rows_of(row.vitals_id, row.level).is_ok())
+            .or_else(summoned);
+        let Some(row) = row else {
             let thing = |(at, yaw_rad)| ThingOrder {
                 mob: summoner,
                 by: owner,
@@ -2567,8 +2608,9 @@ impl Mobs {
         };
         for (at, yaw_rad) in places {
             let spawn = VitalsSpawn {
-                vitals_id,
-                level,
+                vitals_id: row.vitals_id,
+                category_id: row.category_id,
+                level: row.level,
                 position: [at.x, at.y, at.z],
                 yaw_rad,
                 ..VitalsSpawn::default()
@@ -3656,6 +3698,7 @@ impl Mobs {
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = self.live.get_mut(&index) {
             self.ended.push(entity);
+            self.deaths.push((entity, now_ms));
             mob.dead_since_ms = Some(now_ms);
             mob.visited_ms = now_ms;
             let at = mob.position;
@@ -4639,6 +4682,54 @@ mod tests {
         mobs.bury(add);
         assert!(!mobs.live_entities().contains(&add), "gone with its corpse");
         assert!(mobs.take_left().contains(&add));
+    }
+
+    /// retail: the hound of a coyote of level 63 has the row and the 64 of its spawner (839), the
+    /// ogres of Thorpe (45) the 46 of their own row (893, 943, 950). a row that no table has gives
+    /// what the slice and the summoner give
+    #[test]
+    fn a_spawner_gives_its_creature_a_row_and_a_level() {
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const CATEGORY: u32 = 9;
+        const OF_SPAWNER: u32 = TEST_LEVEL + 1;
+        let vitals_id = lowercase_crc32(TEST_MOB);
+        let mut source = crate::combat::test_support::test_source();
+        let (_, row) = source.levels[0];
+        source.levels.push((OF_SPAWNER, row));
+        let mut combat = test_combat();
+        let rows = nw_content::combat::CombatRows::default();
+        combat.data = Arc::new(CombatData::build(source, &rows).expect("rows"));
+        let coyote = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let mut mobs = Mobs::new(vec![coyote].into(), &combat);
+        mobs.ai = Arc::new(
+            MobAi::empty()
+                .with_slice_vitals(SliceVitals::of([(vitals_id, SLICE, true)], HashMap::new())),
+        );
+        mobs.set_cells(every);
+        let mut comes = |row: SpawnRow| {
+            let before = mobs.live_entities();
+            let place = (player_at(SPAWN_X).position, 0.0);
+            mobs.bring_out_as(mob_entity(0), (SLICE, Some(row)), vec![place], 0);
+            let mut all = mobs.live_entities().into_iter();
+            let new = all.find(|mob| !before.contains(mob)).expect("one more");
+            (mobs.vitals_of(new), mobs.category_of(new), mobs.level(new))
+        };
+        let given = SpawnRow {
+            vitals_id,
+            category_id: CATEGORY,
+            level: OF_SPAWNER,
+        };
+        let own = (Some(vitals_id), Some(CATEGORY), Some(OF_SPAWNER));
+        assert_eq!(comes(given), own);
+        let unknown = SpawnRow {
+            vitals_id: 1,
+            ..given
+        };
+        let summoned = comes(unknown);
+        assert_eq!(
+            (summoned.0, summoned.2),
+            (Some(vitals_id), Some(TEST_LEVEL))
+        );
     }
 
     /// recording 938, 1790410115491: the archer of the baroness's memory comes, shoots and is gone

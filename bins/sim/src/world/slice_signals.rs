@@ -144,6 +144,8 @@ enum Source {
     Gathered,
     /// a hit broke it
     Broken,
+    /// the mob itself died
+    Died,
     /// a stage of its encounter sent the event of this kind to this entity
     Stage { entity: u64, event: u32 },
 }
@@ -153,8 +155,13 @@ impl Source {
     const fn outlives_mob(self) -> bool {
         matches!(
             self,
-            Self::Gathering | Self::Gathered | Self::Broken | Self::Dying(_)
+            Self::Gathering | Self::Gathered | Self::Broken | Self::Dying(_) | Self::Died
         )
+    }
+
+    /// whether the death of the mob set it off, so that what comes of it needs no living mob
+    const fn is_death(self) -> bool {
+        matches!(self, Self::Dying(_) | Self::Died)
     }
 }
 
@@ -457,6 +464,9 @@ impl SimWorld {
             }
         }
         self.send_triggers(&told);
+        for (mob, died_ms) in self.mobs.take_deaths() {
+            self.signal_mob_died(mob, died_ms);
+        }
         let mut kept = Vec::new();
         let mut takes = Vec::new();
         for mut thing in std::mem::take(&mut self.signal_things) {
@@ -687,6 +697,20 @@ impl SimWorld {
         thing.start(Source::Broken, &signals.broken, now_ms);
     }
 
+    /// mob `mob` died at `died_ms`: what the death event of its slice does starts on its body
+    fn signal_mob_died(&mut self, mob: u64, died_ms: u64) {
+        let signals = self.signals_in(mob);
+        let Some(signals) = signals.filter(|signals| !signals.broken.is_empty()) else {
+            return;
+        };
+        let Some(at) = self.signal_thing(mob, mob, died_ms) else {
+            return;
+        };
+        let thing = &mut self.signal_things[at];
+        thing.sender = mob;
+        thing.start(Source::Died, &signals.broken, died_ms);
+    }
+
     /// the place in the list of the thing `number`, which joins it when its slice has signals. it
     /// stands for some time already, so the volumes that its slice turns on are on
     fn signal_thing(&mut self, number: u64, sender: u64, now_ms: u64) -> Option<usize> {
@@ -862,7 +886,7 @@ impl SimWorld {
                     } else {
                         self.mobs.master_of(thing.sender)
                     };
-                    let dying = thing.alone || matches!(source, Source::Dying(_));
+                    let dying = thing.alone || source.is_death();
                     if let Some(entity) = volume.entity {
                         self.end_volume_by(thing.number, entity, now_ms);
                     }
@@ -953,7 +977,8 @@ impl SimWorld {
         (spawn, count): (&SignalSpawn, u32),
         now_ms: u64,
     ) {
-        if !self.sender_stands(thing) {
+        let alone = thing.alone || source.is_death();
+        if !(alone || self.sender_stands(thing)) {
             return;
         }
         let (at, yaw_rad) = thing.place;
@@ -980,7 +1005,7 @@ impl SimWorld {
             sender: thing.sender,
             owner: thing.sender,
             by: (!spawn.stays).then_some(thing.number),
-            alone: thing.alone,
+            alone,
             stage_of: thing.stage_of,
         };
         let slices: Vec<&SignalChoice> = spawn.choices().collect();
@@ -1013,7 +1038,9 @@ impl SimWorld {
             creatures.entry(picked.asset).or_default().push(stands);
         }
         for (asset, places) in creatures {
-            self.mobs.bring_out(thing.sender, asset, places, now_ms);
+            let creature = (asset, spawn.row);
+            self.mobs
+                .bring_out_as(thing.sender, creature, places, now_ms);
         }
     }
 
@@ -1201,9 +1228,9 @@ mod tests {
     /// a tick
     const TICK_MS: u64 = 33;
 
-    /// a world with a mob, whose objects are the slices of `kinds` with their signals
-    fn world_with(kinds: &[(&str, serde_json::Value)]) -> SimWorld {
-        let props: Vec<_> = kinds
+    /// the objects of the slices of `kinds` with their signals; their assets are 1 and up
+    fn props_of(kinds: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+        kinds
             .iter()
             .zip(1_u8..)
             .map(|((slice, signals), number)| {
@@ -1214,8 +1241,12 @@ mod tests {
                     "signals": signals,
                 })
             })
-            .collect();
-        let table = serde_json::json!({ "props": props }).to_string();
+            .collect()
+    }
+
+    /// a world with a mob, whose objects are the slices of `kinds` with their signals
+    fn world_with(kinds: &[(&str, serde_json::Value)]) -> SimWorld {
+        let table = serde_json::json!({ "props": props_of(kinds) }).to_string();
         let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
         let table = TownProps::parse(&table).expect("table");
         world.encounter_objects = EncounterObjects::build(&table);
@@ -1585,6 +1616,15 @@ mod tests {
 
     /// the slice of the mob is one of the creatures, whose own triggers do `signals`
     fn as_creature(world: &mut SimWorld, signals: &serde_json::Value) {
+        as_creature_with(world, signals, &[]);
+    }
+
+    /// [`as_creature`] in a world whose objects are the slices of `kinds` with their signals
+    fn as_creature_with(
+        world: &mut SimWorld,
+        signals: &serde_json::Value,
+        kinds: &[(&str, serde_json::Value)],
+    ) {
         const BODY_S: f32 = 60.0;
         let vitals_id = world.mobs.vitals_of(mob_entity(0)).expect("its row");
         let mut content = (*world.content).clone();
@@ -1593,7 +1633,7 @@ mod tests {
         let creature = look.expect("its look").asset.id;
         world.content = Arc::new(content);
         let table = serde_json::json!({
-            "props": [],
+            "props": props_of(kinds),
             "creatures": [{
                 "asset": hex::encode(creature),
                 "slice": "slices/creature.dynamicslice",
@@ -1852,6 +1892,66 @@ mod tests {
         assert!(world.mobs.has_body(clone));
         world.run_slice_signals(NOW + 2_000);
         assert!(!world.mobs.has_body(clone));
+    }
+
+    /// `corrupted_leviathan`: 1.0 s after its death an area on the body gives those near an effect, and
+    /// it ends with the body. retail (404, 367, 1028): its arms die 1.3 to 2.0 s after it.
+    /// `legion_desert_coyote_elite` (1026, 11 of 11): the spawner of its hound comes with its death and
+    /// stands on without it
+    #[test]
+    fn the_death_of_a_creature_turns_on_its_area_and_brings_its_things() {
+        const AREA: u64 = 11;
+        const AFTER_MS: u64 = 1_000;
+        let mut trap = spawn(TRAP, 1, 10);
+        trap["stays"] = true.into();
+        let shield = spawn(SHIELD, 2, 10);
+        let signals = serde_json::json!({
+            "broken": {
+                "turns": [{ "entity": AREA, "at_ms": AFTER_MS, "on": true }],
+                "spawns": [trap, shield],
+            },
+            "areas": [{
+                "entity": AREA,
+                "effects": ["AI_Fulgoris_Victory"],
+                "remove_on_exit": true,
+                "reapply_ms": 250,
+                "hits": PulseTargets::Players,
+                "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: 50.0 }),
+            }],
+        });
+        let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
+        let none = serde_json::json!({});
+        as_creature_with(
+            &mut world,
+            &signals,
+            &[(TRAP, none.clone()), (SHIELD, none)],
+        );
+        join(&mut world, PLAYER, MOB_AT.x);
+        let coyote = mob_entity(0);
+        world.run_slice_signals(NOW);
+        assert!(world.signal_things.is_empty(), "it lives");
+
+        let mob = world.mobs.get_mut(coyote).expect("the coyote");
+        mob.health.take(u32::MAX);
+        world.mobs.died(coyote, NOW);
+        world.run_slice_signals(NOW + TICK_MS);
+        let trap = all_of(&world, TRAP);
+        assert_eq!((trap.len(), all_of(&world, SHIELD).len()), (1, 1));
+        let held = |world: &SimWorld| {
+            let mut things = world.signal_things.iter();
+            let body = things.find(|thing| thing.number == coyote);
+            body.map(|thing| thing.inside[0].len())
+        };
+        world.run_slice_signals(NOW + AFTER_MS - 1);
+        assert_eq!(held(&world), Some(0));
+        world.run_slice_signals(NOW + AFTER_MS);
+        assert_eq!(held(&world), Some(1));
+
+        world.mobs.bury(coyote);
+        world.run_slice_signals(NOW + AFTER_MS + TICK_MS);
+        assert_eq!(held(&world), None);
+        assert!(world.encounter_objects.stands(trap[0]));
+        assert!(all_of(&world, SHIELD).is_empty(), "it went with the body");
     }
 
     /// `anubianguardian_brute_boss`: `Enable_Obelisk_Damage` opens a volume and

@@ -14,10 +14,10 @@ use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets, PulseVol
 use nw_content::slice_signals::{
     SignalArea, SignalChoice, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop,
     SignalTake, SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
-    StageEvent, StageSignals,
+    SpawnRow, StageEvent, StageSignals,
 };
 use nw_content::tree_things::SPAWNED_BY_CODE;
-use nw_formats::objectstream::Element;
+use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
 use nw_world::effect_areas::{SliceArea, slice_areas};
 use nw_world::level_script::{
@@ -56,6 +56,16 @@ use crate::world::stream_of;
 /// for the arm of the leviathan
 const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 
+/// what is read of a slice beside its named triggers, watches and areas
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Triggers,
+    /// what the death event of its vitals does too
+    Death,
+    /// all that it does by itself
+    Whole,
+}
+
 /// the signals of slices, by pak path
 pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
 
@@ -89,12 +99,17 @@ pub(crate) fn tagged_signals(
     paths: &[String],
 ) -> Result<SignalsBySlice, ToolError> {
     let is_tagged = |slice: &Slice| !nw_tags(&slice.root).is_empty();
-    signals_of(index, spawns, paths, is_tagged, false)
+    signals_of(index, spawns, paths, is_tagged, Reads::Triggers)
 }
 
-/// what the own triggers of those of the creature slices `paths` do on the server, whose spawners
-/// `spawns` holds: the tree and the moves of a creature run them (`TriggerEntity`). a trigger that
-/// only the clients act on is left out, and so is what its own code brings already.
+/// what the own triggers and the death of those of the creature slices `paths` do on the server,
+/// whose spawners `spawns` holds: the tree and the moves of a creature run the triggers
+/// (`TriggerEntity`), its vitals send the death event (`m_onDeathEvent`). what only the clients act
+/// on is left out, and so is what its own code brings already.
+///
+/// Observed (retail): the arms of the leviathan die 1.3 to 2.0 s after him (404, 367, 1028), by an
+/// area that his death turns on after 1.0 s; a hound came with the death of 15 of 16 coyotes (839,
+/// 1026), an avalancher 2.75 s after its dryad (725), a power-up with each thrall (433, 731)
 ///
 /// # Errors
 ///
@@ -104,25 +119,36 @@ pub(crate) fn creature_signals(
     spawns: &SliceSpawns,
     paths: &[String],
 ) -> Result<SignalsBySlice, ToolError> {
-    let has_trigger = |slice: &Slice| {
+    let sends = |slice: &Slice| {
         let mut parts = slice.parts().into_iter();
-        parts.any(|part| part.class == TRIGGER_ENTITY_COMPONENT_TYPE)
+        parts.any(|part| [TRIGGER_ENTITY_COMPONENT_TYPE, VITALS].contains(&part.class))
     };
-    let mut all = signals_of(index, spawns, paths, has_trigger, false)?;
+    let mut all = signals_of(index, spawns, paths, sends, Reads::Death)?;
     all.values_mut().for_each(keep_acting);
-    all.retain(|_, signals| !signals.named.is_empty());
+    all.retain(|_, signals| !(signals.named.is_empty() && signals.broken.is_empty()));
     Ok(all)
 }
 
-/// `signals` of a creature without the triggers that do nothing on the server, or only what its own
-/// code does already
+/// `signals` of a creature without what does nothing on the server, or only what its own code does
+/// already. how long its body lies is in its prefab ([`crate::body_times`])
 fn keep_acting(signals: &mut SliceSignals) {
     signals.named.retain_mut(|own| {
-        own.deeds.spawns.retain(|spawn| {
-            let mut slices = spawn.choices().map(|choice| choice.slice.as_str());
-            !slices.any(|slice| SPAWNED_BY_CODE.contains(&slice))
-        });
+        drop_coded_spawns(&mut own.deeds);
         acts_on_server(&own.deeds)
+    });
+    let dies = &mut signals.broken;
+    drop_coded_spawns(dies);
+    dies.gone_ms = None;
+    if !acts_on_server(dies) {
+        *dies = SignalDeeds::default();
+    }
+}
+
+/// `deeds` without what [`SPAWNED_BY_CODE`] names
+fn drop_coded_spawns(deeds: &mut SignalDeeds) {
+    deeds.spawns.retain(|spawn| {
+        let mut slices = spawn.choices().map(|choice| choice.slice.as_str());
+        !slices.any(|slice| SPAWNED_BY_CODE.contains(&slice))
     });
 }
 
@@ -157,7 +183,7 @@ pub(crate) fn whole_signals(
     let mut next = starts;
     while !next.is_empty() {
         let paths: Vec<String> = next.into_iter().collect();
-        let read = signals_of(index, spawns, &paths, is_thing, true)?;
+        let read = signals_of(index, spawns, &paths, is_thing, Reads::Whole)?;
         next = brought_out(&read);
         all.extend(read);
         next.retain(|path| !all.contains_key(path));
@@ -186,17 +212,16 @@ pub(crate) fn stage_signals(
     Ok(all)
 }
 
-/// the signals of those of the slices `paths` that `wanted` picks; `whole`: with what each does by
-/// itself
+/// the signals of those of the slices `paths` that `wanted` picks
 fn signals_of(
     index: &PakIndex,
     spawns: &SliceSpawns,
     paths: &[String],
     wanted: impl Fn(&Slice) -> bool + Sync,
-    whole: bool,
+    reads: Reads,
 ) -> Result<SignalsBySlice, ToolError> {
     let signals =
-        |reader: &SignalReader<'_>, slice: &Slice| reader.signals(&slice.root, &slice.path, whole);
+        |reader: &SignalReader<'_>, slice: &Slice| reader.signals(&slice.root, &slice.path, reads);
     read_with(index, spawns, paths, wanted, signals)
 }
 
@@ -316,9 +341,8 @@ struct Switched {
 }
 
 impl SignalReader<'_> {
-    /// the signals of the slice at `path`, whose ObjectStream root is `root`; `whole`: with what it
-    /// does by itself
-    fn signals(&self, root: &Element, path: &str, whole: bool) -> Result<SliceSignals, ToolError> {
+    /// the signals of the slice at `path`, whose ObjectStream root is `root`
+    fn signals(&self, root: &Element, path: &str, reads: Reads) -> Result<SliceSignals, ToolError> {
         let areas = slice_areas(root).map_err(EffectAreasBuildError::from)?;
         let mut switched: Vec<Switched> = areas
             .iter()
@@ -373,11 +397,13 @@ impl SignalReader<'_> {
                 .collect(),
             ..SliceSignals::default()
         };
-        if whole {
+        if reads == Reads::Whole {
             signals.loads = self.deeds(loads, &switched, &at_start);
             signals.gathering = after(self.gathering_starts());
             let states = gatherable_states(&self.slice, |_| true);
             signals.gathered = after(way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE));
+        }
+        if reads != Reads::Triggers {
             signals.broken = after(self.breaks());
         }
         signals.areas = areas
@@ -571,7 +597,7 @@ impl SignalReader<'_> {
             .collect()
     }
 
-    /// what the vitals of the slice send as a hit breaks it
+    /// what the vitals of the slice send as a hit breaks it or as the creature dies
     fn breaks(&self) -> Vec<Event> {
         let parts = self.slice.entities.values().flat_map(|own| &own.parts);
         parts
@@ -700,6 +726,7 @@ impl SignalReader<'_> {
                     places,
                     lap: laps.get(&(entity, at_ms)).copied(),
                     again_ms: comes_again_ms(own),
+                    row: row_of(own),
                 };
                 push_new(&mut spawns, spawn);
             }
@@ -909,6 +936,17 @@ fn comes_again_ms(own: &ScriptEntity) -> Option<[u64; 2]> {
     Some(rules.respawn_s.map(whole_ms))
 }
 
+/// the rows and the level that the spawner of `own` gives its creature
+fn row_of(own: &ScriptEntity) -> Option<SpawnRow> {
+    let gives = own.variant.as_ref();
+    let gives = gives.filter(|variant| !variant.vitals_id.is_empty())?;
+    Some(SpawnRow {
+        vitals_id: lowercase_crc32(&gives.vitals_id),
+        category_id: lowercase_crc32(&gives.category_id),
+        level: gives.level,
+    })
+}
+
 /// the entities that one of `deeds` turns on
 fn turned_on<'a>(deeds: impl Iterator<Item = &'a SignalDeeds>) -> BTreeSet<u64> {
     let turns = deeds.flat_map(|deeds| &deeds.turns);
@@ -971,7 +1009,7 @@ mod tests {
     use nw_content::dungeon_gates::StopPlace;
     use nw_world::level_script::{
         AssetRef, DESTROY_GDE_TYPE, EncounterStage, Geometry, PREFAB_SPAWNER_TYPE, Spawner,
-        SpawnerRules, TriggerEvent, slice_script,
+        SpawnerRules, TriggerEvent, VitalsVariant, slice_script,
     };
     use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
 
@@ -1083,7 +1121,7 @@ mod tests {
             slice_assets: &HashMap::from([(TRAP.to_owned(), TRAP_ASSET)]),
             aliases,
         };
-        reader.signals(root, TRAP, true).expect("signals")
+        reader.signals(root, TRAP, Reads::Whole).expect("signals")
     }
 
     /// a spawner of an area waits for the trigger of a stage. as it goes off it takes what it brought,
@@ -1253,6 +1291,59 @@ mod tests {
         };
         assert_eq!(dies.name, "DeathTrigger");
         assert_eq!(dies.deeds.gone_ms, Some(whole_ms(DELAY_S)));
+    }
+
+    /// `legion_desert_coyote_elite`: its death brings a spawner that names the row of its hound, and
+    /// its body goes by its prefab. a death that only shows something is for the clients alone
+    #[test]
+    fn a_creature_keeps_what_its_death_brings() {
+        const HOUND: &str = "Damned_Hound_62";
+        const HOUND_LEVEL: u32 = 64;
+        let dies = |brings_hound: bool| {
+            let root = slice_of(vec![
+                (
+                    ROOT,
+                    true,
+                    vec![component(VITALS, 1, vec![triggers("m_onDeathEvent", NOW)])],
+                ),
+                (
+                    NOW,
+                    true,
+                    vec![
+                        delay(8, "m_startDelayOnTrigger", Some(LATER)),
+                        delay(9, "m_startDelayOnTrigger", Some(GOES)),
+                    ],
+                ),
+                (LATER, true, vec![holds_nothing()]),
+                (GOES, true, vec![component(DESTROY_GDE_TYPE, 0, Vec::new())]),
+            ]);
+            let waiting = brings_hound.then(|| waits(LATER)).into_iter().collect();
+            let mut script = script_with(&root, waiting);
+            let spawner = script.entities.iter_mut().find(|own| own.id == LATER);
+            spawner.expect("entity").variant = Some(VitalsVariant {
+                vitals_id: HOUND.to_owned(),
+                level: HOUND_LEVEL,
+                ..VitalsVariant::default()
+            });
+            let spawners = [brings(LATER, &[0.0])];
+            let mut signals = read(&root, &script, &TimelineAssets::default(), &spawners);
+            assert!(signals.broken.gone_ms.is_some());
+            keep_acting(&mut signals);
+            signals.broken
+        };
+        let deeds = dies(true);
+        assert_eq!(deeds.gone_ms, None);
+        let [hound] = deeds.spawns.as_slice() else {
+            panic!("one hound: {deeds:?}");
+        };
+        assert_eq!(hound.at_ms, whole_ms(DELAY_S));
+        let row = SpawnRow {
+            vitals_id: lowercase_crc32(HOUND),
+            category_id: 0,
+            level: HOUND_LEVEL,
+        };
+        assert_eq!(hound.row, Some(row));
+        assert!(dies(false).is_empty());
     }
 
     /// `enc_quest_yonasboss01`: `YonasLocationStart` brings the trap at once and the shield after

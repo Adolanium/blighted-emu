@@ -27,7 +27,7 @@ pub struct SliceSignals {
     /// as a player has gathered it
     #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
     pub gathered: SignalDeeds,
-    /// as a hit breaks it
+    /// as a hit breaks it, or as the creature dies
     #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
     pub broken: SignalDeeds,
     /// the volumes that do something as a body steps in or out
@@ -243,6 +243,24 @@ pub struct SignalSpawn {
     /// keeps its number (`m_maintainPopulation`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again_ms: Option<[u64; 2]>,
+    /// what its spawner makes of a creature that comes out; `None`: what the slice and the bringer
+    /// make of it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<SpawnRow>,
+}
+
+/// the rows and the level that a spawner gives its creature (`AIVariantProviderComponent`).
+///
+/// Observed (retail): 526 of 526 cards of 6 such rows had them, as the hound (66) that comes as a
+/// coyote (63) dies (839) and the ogres (46) of Thorpe (45) (893, 943, 950)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnRow {
+    /// crc32 of the lower-case vitals id
+    pub vitals_id: u32,
+    /// crc32 of the lower-case vitals category id, 0 for none: kill tasks count by it
+    pub category_id: u32,
+    /// 0 for the level of the vitals row
+    pub level: u32,
 }
 
 impl SignalSpawn {
@@ -373,6 +391,7 @@ mod tests {
             places: Vec::new(),
             lap: None,
             again_ms: None,
+            row: None,
         };
         let walls = SignalDeeds {
             spawns: vec![spawn(50), spawn(400), spawn(200)],

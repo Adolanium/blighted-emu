@@ -108,6 +108,7 @@ mod tests {
             places: Vec::new(),
             lap: None,
             again_ms: None,
+            row: None,
         };
         SliceSignals {
             loads: SignalDeeds {
