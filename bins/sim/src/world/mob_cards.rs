@@ -90,6 +90,12 @@ impl MobTimelines {
         self.0.get(&mob)?.track.shown_entry(now_ms)
     }
 
+    /// Mob `mob` shows fragment `fragment` from `now_ms` on.
+    #[cfg(test)]
+    pub(super) fn plays(&mut self, mob: u64, fragment: u16, now_ms: u64) {
+        self.track(mob).plays(fragment, now_ms);
+    }
+
     /// Mob `mob` swings at its target.
     pub(super) fn attacked(&mut self, mob: u64) {
         self.track(mob).attacked();

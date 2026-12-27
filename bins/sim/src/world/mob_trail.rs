@@ -332,6 +332,23 @@ mod tests {
     }
 
     #[test]
+    fn a_trail_gives_the_pace_of_its_mob() {
+        const TOLERANCE_MPS: f32 = 0.1;
+        let mut trails = MobTrails::default();
+        assert_eq!(trails.speed_mps(MOB, 0), 0.0, "an unknown mob");
+        let ticks = 2 * LOOK_BACK_MS / TICK_MS;
+        for tick in 0..=ticks {
+            #[allow(clippy::cast_precision_loss)]
+            let walked_m = tick as f32 * M_A_TICK;
+            trails.record(tick * TICK_MS, std::iter::once(place(walked_m)));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let pace = M_A_TICK * 1_000.0 / TICK_MS as f32;
+        let measured = trails.speed_mps(MOB, ticks * TICK_MS);
+        assert!((measured - pace).abs() < TOLERANCE_MPS, "{measured}");
+    }
+
+    #[test]
     fn a_trail_keeps_the_last_places_and_forgets_gone_mobs() {
         let mut trails = MobTrails::default();
         trails.record(0, std::iter::once(place(0.0)));

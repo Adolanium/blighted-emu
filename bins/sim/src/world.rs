@@ -18668,6 +18668,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_shot_meets_the_head_where_the_pose_holds_it() {
+        use nw_content::creature_animations::{HitVolume, VolumeForm};
+        use nw_content::creature_poses::{
+            CreaturePose, PoseChoice, PoseClip, PoseCurve, PoseEntry, PoseIndex, PoseSet,
+            PoseTable, PoseTrack, PosedCreature, sample_values,
+        };
+        use nw_formats::rigid::Rigid;
+
+        const HEAD_UP_M: f32 = 1.46;
+        const HEAD_MM: [i32; 3] = [0, 1_200, 1_460];
+        const HEAD_RADIUS_MM: u32 = 250;
+        const LIFT_M: f32 = 2.0;
+        const AWAY_M: f32 = 10.0;
+        const IDLE: u16 = 1;
+        let cow = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        let head = HitVolume {
+            name: "Head".to_owned(),
+            from_mm: HEAD_MM,
+            to_mm: HEAD_MM,
+            radius_mm: HEAD_RADIUS_MM,
+            form: VolumeForm::Round,
+            headshot: true,
+            legshot: false,
+        };
+        // a clip that holds the head higher
+        let lifted = PoseTable {
+            index: PoseIndex {
+                tracks: vec![PoseTrack {
+                    steps: 1,
+                    joints: vec![PoseCurve(0, false)],
+                    duration_ms: 1_000,
+                }],
+                sets: vec![PoseSet {
+                    fallbacks: Vec::new(),
+                    fragments: std::collections::BTreeMap::from([(
+                        IDLE,
+                        vec![PoseEntry {
+                            needs: Vec::new(),
+                            clips: Some(vec![PoseClip {
+                                start_ms: 0,
+                                from_ms: 0,
+                                speed_milli: 1_000,
+                                looped: true,
+                                choices: vec![PoseChoice {
+                                    track: 0,
+                                    pace_mm_s: 0,
+                                }],
+                            }]),
+                        }],
+                    )]),
+                }],
+                creatures: vec![PosedCreature {
+                    asset: String::new(),
+                    set: 0,
+                    joints: vec![Some(0)],
+                }],
+            },
+            values: sample_values(&Rigid::translation([0.0, 0.0, LIFT_M])).to_vec(),
+        };
+        let (_, pose) = CreaturePose::of_table(lifted).next().expect("a creature");
+        let bodies = crate::mobs::MobBodies::default()
+            .with_hit_volumes(crate::mobs::ByLook::new(
+                [],
+                [(cow, [head][..].into())],
+            ))
+            .with_poses(crate::mobs::ByLook::new([], [(cow, Arc::new(pose))]));
+        let mut world = world_for_a_run(0.0);
+        world.mobs.set_bodies(Arc::new(bodies));
+        let mob = crate::mobs::mob_entity(0);
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let yaw = world.mobs.facing(mob).expect("a tree");
+        // a level shot from before the mob, at `up_m` over its feet
+        let shot = projectile::Shot::hit_scan(2.0 * AWAY_M);
+        let meets_head = |world: &SimWorld, up_m: f32| {
+            let ahead = crate::mobs::body_centre(at, yaw, [0.0, AWAY_M]);
+            let from = Position {
+                z: at.z + up_m - hit_shape::PLAYER_CAPSULE.height_m / 2.0,
+                ..ahead
+            };
+            let aim = projectile::AimLine {
+                yaw: mob_timeline::yaw_toward(from, at),
+                pitch: 0.0,
+            };
+            world
+                .met_part((&shot, (from, aim)), mob, 0)
+                .expect("hit parts")
+                .0
+        };
+        let heights = [HEAD_UP_M, HEAD_UP_M + LIFT_M];
+        assert_eq!(heights.map(|up_m| meets_head(&world, up_m)), [true, false]);
+        world.mob_timelines.plays(mob, IDLE, 0);
+        assert_eq!(heights.map(|up_m| meets_head(&world, up_m)), [false, true]);
+    }
+
+    #[test]
     fn a_running_player_gets_its_place_in_every_own_state_and_a_still_one_none() {
         // Live 2026-09-18: with no own place while running, Thorpe's intro never started (no
         // 6703); retail sends the place in every state of a run (clean running capture).

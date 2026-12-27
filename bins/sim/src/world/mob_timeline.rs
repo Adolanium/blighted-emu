@@ -1723,6 +1723,26 @@ impl MobTrack {
         frame
     }
 
+    /// Shows fragment `fragment` from `now_ms` on.
+    #[cfg(test)]
+    pub(super) fn plays(&mut self, fragment: u16, now_ms: u64) {
+        let mut timeline = MobTimeline::new(
+            now_ms,
+            Position {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            None,
+        );
+        timeline.playing = Some(PlayedEntry {
+            fragment,
+            tail: 0,
+            tags: [0; FRAG_TAGS_LEN],
+        });
+        self.timeline = Some(timeline);
+    }
+
     /// [`MobTimeline::shown_entry`] of its timeline.
     pub(super) fn shown_entry(&self, now_ms: u64) -> Option<(u16, u8, [u8; FRAG_TAGS_LEN], f32)> {
         self.timeline?.shown_entry(now_ms)
@@ -1820,6 +1840,20 @@ mod tests {
             Some(StepScope::Changed(animation)) => Some(animation),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_mob_shows_the_entry_it_plays_and_how_long() {
+        const FRAGMENT: u16 = 7;
+        const AT_MS: u64 = 5_000;
+        const LATER_MS: u64 = 2_000;
+        let mut track = MobTrack::default();
+        assert_eq!(track.shown_entry(AT_MS), None, "no state yet");
+        track.plays(FRAGMENT, AT_MS);
+        assert_eq!(
+            track.shown_entry(AT_MS + LATER_MS),
+            Some((FRAGMENT, 0, [0; FRAG_TAGS_LEN], 2.0))
+        );
     }
 
     /// The installed creature animation table.

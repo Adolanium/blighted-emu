@@ -2953,7 +2953,8 @@ mod tests {
     /// build 25810808: `Bow/Basic` 30, 80, 1 and `Musket/Basic` 40, 200, 1. only the bow's fall is
     /// proven on retail
     #[test]
-    fn only_a_bow_s_shot_gets_the_damage_fall_of_the_database() {
+    fn a_shot_gets_its_drop_distance_and_only_a_bow_s_the_damage_fall() {
+        const DROP_AFTER_M: f32 = 35.0;
         let crc = lowercase_crc32;
         let float =
             |field: &str, value: f32| Element::with_value(crc(field), value.to_be_bytes().to_vec());
@@ -2971,6 +2972,7 @@ mod tests {
                             float(FALLOFF_START_FIELD, start),
                             float(FALLOFF_LENGTH_FIELD, length),
                             float(FALLOFF_MOST_FIELD, most),
+                            float(DROP_AFTER_FIELD, DROP_AFTER_M),
                         ],
                     ),
                 ],
@@ -3009,6 +3011,7 @@ mod tests {
         );
         assert_eq!(falloff("Musket"), None);
         assert_eq!(falloff("Blunderbuss"), None);
+        assert!(shots.values().all(|shot| shot.drop_after_m == DROP_AFTER_M));
     }
 
     #[test]
