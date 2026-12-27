@@ -2698,7 +2698,7 @@
               "proof": "tests"
             },
             {
-              "check": "Some mobs take only three quarters of that stamina loss (tests only, tests not run yet, 2026-11-13): about 72 instead of 95 for a great sword heavy. In the retail captures it goes by the mob, not the player: humanoid heavies and the Seraphim take the full loss, beasts and big bodies (bears, dragons, ogres, brutes, the stag, mammoths, the werewolf lords) three quarters. No game value sets it; the rule that fits the captures best is used: a mob whose character file holds the large status effect visuals list, or whose game data calls it a beast. One undead pirate brute and one Inquisitor warden in the captures do not fit it. Not seen with the game client.",
+              "check": "Some mobs take only three quarters of that stamina loss (tests ran 2026-12-27, not played): about 72 instead of 95 for a great sword heavy. In the retail captures it goes by the mob, not the player: humanoid heavies and the Seraphim take the full loss, beasts and big bodies (bears, dragons, ogres, brutes, the stag, mammoths, the werewolf lords) three quarters. No game value sets it; the rule that fits the captures best is used: a mob whose character file holds the large status effect visuals list, or whose game data calls it a beast. One undead pirate brute and one Inquisitor warden in the captures do not fit it. Not seen with the game client.",
               "proof": "tests"
             },
             {
@@ -3322,19 +3322,19 @@
               "proof": "none"
             },
             {
-              "check": "Affliction meters as retail for every kind of the player's vitals (blight, curse, poison, bleed, disease, frostbite, spores, drowning, fatigue, immobilized, stunned, erosion): a gain less the held `AFA` absorb, a top of the player's resistance plus the kind's `Max` (blight and curse 60, poison 50, erosion 40), a hold after each change, then the kind's fall, a full meter adds its effect (for example `Blight`) and falls over its full time (blight 180 s), a gain on a full blight starts its fall again, curse and poison take none while full, a full meter ends when its effect ends, a death ends every meter; the client's meters list each kind by its id. Built 2026-11-13 from 871 retail captures and the client code; tests not run yet.",
+              "check": "Affliction meters as retail for every kind of the player's vitals (blight, curse, poison, bleed, disease, frostbite, spores, drowning, fatigue, immobilized, stunned, erosion): a gain less the held `AFA` absorb, a top of the player's resistance plus the kind's `Max` (blight and curse 60, poison 50, erosion 40), a hold after each change, then the kind's fall, a full meter adds its effect (for example `Blight`) and falls over its full time (blight 180 s), a gain on a full blight starts its fall again, curse and poison take none while full, a full meter ends when its effect ends, a death ends every meter; the client's meters list each kind by its id. Built 2026-11-13 from 871 retail captures and the client code; tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
-              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (2026-12-27, written, not built and not tested). An effect that no hit gave takes no armor, as on retail. It stays right when the creature is gone, and thorns give back a share of the player's own hit.",
+              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (built 2026-12-27, not played). An effect that no hit gave takes no armor, as on retail. It stays right when the creature is gone, and thorns give back a share of the player's own hit.",
               "proof": "code"
             },
             {
-              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm. The ground of a gate, such as the lava of the Great Cleave, follows the present state of its gate.",
+              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (built 2026-12-27, not played). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm. The ground of a gate, such as the lava of the Great Cleave, follows the present state of its gate.",
               "proof": "code"
             },
             {
-              "check": "A kill pit of an expedition kills a player at once, past death's door, and the death message names no killer (2026-12-27, written, not built and not tested).",
+              "check": "A kill pit of an expedition kills a player at once, past death's door, and the death message names no killer (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
@@ -3342,7 +3342,7 @@
               "proof": "none"
             },
             {
-              "check": "Status effects that fill or empty a meter tick it while held (the Fulgoris gas 5 blight a second, the corruption touches, the sandworm acid pools, the catacombs erosion potion and shrine). Built 2026-11-13; tests not run yet.",
+              "check": "Status effects that fill or empty a meter tick it while held (the Fulgoris gas 5 blight a second, the corruption touches, the sandworm acid pools, the catacombs erosion potion and shrine). Built 2026-11-13; tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
@@ -3350,11 +3350,11 @@
               "proof": "tests"
             },
             {
-              "check": "The level areas put their effects on the players in them as retail: the corruption patches of the open world (`ApplyCurse`, `ApplyCurseL1`), the blight patches (`ApplyBlight`), the sulfur pools (`Env_SulfurPool_DoT`) and the coastal `Breath` and `Fatigue` boxes, each from its chunk slice's area and volume, taken off when the player leaves; the meters fill from them. Built 2026-11-13 (a new content file, `effect-areas`); tests not run yet.",
+              "check": "The level areas put their effects on the players in them as retail: the corruption patches of the open world (`ApplyCurse`, `ApplyCurseL1`), the blight patches (`ApplyBlight`), the sulfur pools (`Env_SulfurPool_DoT`) and the coastal `Breath` and `Fatigue` boxes, each from its chunk slice's area and volume, taken off when the player leaves; the meters fill from them. Built 2026-11-13 (a new content file, `effect-areas`); tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
-              "check": "The Fulgoris gas and spew pools put their gas on the players in them as retail: after 0.5 s and again every 0.5 s while the player stays (the blight ticks keep their 1 s beat), and the gas stays on after the player leaves. Built 2026-11-13; tests not run yet.",
+              "check": "The Fulgoris gas and spew pools put their gas on the players in them as retail: after 0.5 s and again every 0.5 s while the player stays (the blight ticks keep their 1 s beat), and the gas stays on after the player leaves. Built 2026-11-13; tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
@@ -3374,7 +3374,7 @@
               "proof": "tests"
             },
             {
-              "check": "The corruption areas of an invasion fort put `ApplyCurseL4` on the players in them from the invasion's start to its end, as retail (the fort's `Setup` stage spawns four of them). Built 2026-11-13; tests not run yet.",
+              "check": "The corruption areas of an invasion fort put `ApplyCurseL4` on the players in them from the invasion's start to its end, as retail (the fort's `Setup` stage spawns four of them). Built 2026-11-13; tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
@@ -3428,11 +3428,11 @@
               "proof": "tests"
             },
             {
-              "check": "Only a mob's finisher, a boss's victory, or an area, shot or beam that the game data allows ends a downed player; ordinary moves do nothing to them (2026-12-26, code only, not built). Retail: ordinary moves reached a downed player 72 times and ended none.",
+              "check": "Only a mob's finisher, a boss's victory, or an area, shot or beam that the game data allows ends a downed player; ordinary moves do nothing to them (built 2026-12-27, not played). Retail: ordinary moves reached a downed player 72 times and ended none.",
               "proof": "code"
             },
             {
-              "check": "A mob keeps a dead player as its target over a server border too, and lets go when the player is gone, is moved away or lives again (2026-12-26, code only, not built).",
+              "check": "A mob keeps a dead player as its target over a server border too, and lets go when the player is gone, is moved away or lives again (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
@@ -3464,23 +3464,23 @@
               "proof": "tests"
             },
             {
-              "check": "A downed player gives up with the give up key, from 3 s after the fall on, dies at once and can respawn (2026-12-27, written, not built). Retail: 176 of 176 deaths 3 to 5 s after a fall came with this key press. Before, the server waited for a call (3897) that no retail capture has, so the key did nothing.",
+              "check": "A downed player gives up with the give up key, from 3 s after the fall on, dies at once and can respawn (built 2026-12-27, not played). Retail: 176 of 176 deaths 3 to 5 s after a fall came with this key press. Before, the server waited for a call (3897) that no retail capture has, so the key did nothing.",
               "proof": "code"
             },
             {
-              "check": "A downed player in water dies at once (2026-12-27, written, not built). Retail: 3 of 3 deaths in deep water had no death's door, and none of 371 stays at death's door was in deep water.",
+              "check": "A downed player in water dies at once (built 2026-12-27, not played). Retail: 3 of 3 deaths in deep water had no death's door, and none of 371 stays at death's door was in deep water.",
               "proof": "code"
             },
             {
-              "check": "A burn, poison or bleed does not end a downed player, and a siege weapon's shot does (2026-12-27, tests written, not run). Retail: none of 45 hits that ended a downed player was damage over time. The game data sets no such shot to spare a downed player.",
+              "check": "A burn, poison or bleed does not end a downed player, and a siege weapon's shot does (tests ran 2026-12-27, not played). Retail: none of 45 hits that ended a downed player was damage over time. The game data sets no such shot to spare a downed player.",
+              "proof": "tests"
+            },
+            {
+              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (built 2026-12-27, not played). Retail: 143 of 150 deaths.",
               "proof": "code"
             },
             {
-              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (2026-12-27, written, not built and not tested). Retail: 143 of 150 deaths.",
-              "proof": "code"
-            },
-            {
-              "check": "The death recap of a player who was killed by a player shows the name, the company and its crest, the icon, the PvP rank and the weapon with its perks, and how long the player lived since the last respawn (2026-12-27, written, not built and not tested). Not done: the best survival time is not saved, and a killer in the area of another server shows no company, weapon or rank. The PvP rank is always 0 until the PvP track gives ranks.",
+              "check": "The death recap of a player who was killed by a player shows the name, the company and its crest, the icon, the PvP rank and the weapon with its perks, and how long the player lived since the last respawn (built 2026-12-27, not played). Not done: the best survival time is not saved, and a killer in the area of another server shows no company, weapon or rank. The PvP rank is always 0 until the PvP track gives ranks.",
               "proof": "code"
             },
             {
@@ -3616,16 +3616,16 @@
           "proof": "code",
           "checks": [
             {
-              "check": "PvP experience counts: the server holds the points of the PvP rank, also past the full track, and the rank is saved and goes with a player to the next sim (tests written, not run yet).",
-              "proof": "code"
+              "check": "PvP experience counts: the server holds the points of the PvP rank, also past the full track, and the rank is saved and goes with a player to the next sim (tests ran 2026-12-27, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Each stage shows three rewards when its points are reached; one of a stage is taken for its azoth salt cost: items, coins, faction tokens, umbral shards, skins and emotes (tests written, not run yet).",
-              "proof": "code"
+              "check": "Each stage shows three rewards when its points are reached; one of a stage is taken for its azoth salt cost: items, coins, faction tokens, umbral shards, skins and emotes (tests ran 2026-12-27, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Rank up at the full track: one rank, the track starts again, and the salt and item of the new rank come, as retail paid them (tests written, not run yet).",
-              "proof": "code"
+              "check": "Rank up at the full track: one rank, the track starts again, and the salt and item of the new rank come, as retail paid them (tests ran 2026-12-27, not played).",
+              "proof": "tests"
             },
             {
               "check": "Open: which rewards the retail server held back from a draw is not known. A reward taken once and a reward type already taken stay out here; retail showed artifacts about half as often as the pool weights give.",
@@ -4305,35 +4305,35 @@
               "proof": "tests"
             },
             {
-              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (2026-12-27, written, not built and not tested). The eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
+              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (built 2026-12-27, not played). The eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
               "proof": "code"
             },
             {
-              "check": "A mob that can not get back to its place dies there, as on retail, and nobody gets the credit when the game data says so. A move of rage or a blast that kills its mob does so (2026-12-27, written, not built and not tested).",
+              "check": "A mob that can not get back to its place dies there, as on retail, and nobody gets the credit when the game data says so. A move of rage or a blast that kills its mob does so (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "Called mobs die when their caller has lost its target, dies or resets, also by the order of a hit reaction or of a death move (2026-12-27, written, not built and not tested).",
+              "check": "Called mobs die when their caller has lost its target, dies or resets, also by the order of a hit reaction or of a death move (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "Creatures count the stacks of an effect, such as the hits that a gorilla boss takes before it changes its move (2026-12-27, written, not built and not tested). Not done: the auras that tell two boss guards who stands near them.",
+              "check": "Creatures count the stacks of an effect, such as the hits that a gorilla boss takes before it changes its move (built 2026-12-27, not played). Not done: the auras that tell two boss guards who stands near them.",
               "proof": "code"
             },
             {
-              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it, and its body goes after 7 s, as in 85 of 91 retail deaths. A hit that does no harm does not light it (2026-12-27, written, not built and not tested).",
+              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it, and its body goes after 7 s, as in 85 of 91 retail deaths. A hit that does no harm does not light it (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "Goats, sheep, cows and about 100 more creatures have the body size of the game data, and a player runs through a creature that the game lets players pass (2026-12-27, written, not built and not tested).",
+              "check": "Goats, sheep, cows and about 100 more creatures have the body size of the game data, and a player runs through a creature that the game lets players pass (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "An effect that raises or lowers the most health of a creature works in a fight too: the creature keeps its share of health when the effect starts, and goes back when it ends (2026-12-27, written, not built and not tested).",
+              "check": "An effect that raises or lowers the most health of a creature works in a fight too: the creature keeps its share of health when the effect starts, and goes back when it ends (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (2026-12-27, written, not built and not tested).",
+              "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (built 2026-12-27, not played).",
               "proof": "code"
             }
           ]
@@ -4687,7 +4687,7 @@
               "proof": "none"
             },
             {
-              "check": "Quest walk: a topic an NPC holds through its conversation states counts as that NPC's, and a pin task (`neverbetrue`) beside another step no longer stops a quest; the Monarch's Bluffs story from Fragments of Truth to its end has its own walk test (tests only, not run yet).",
+              "check": "Quest walk: a topic an NPC holds through its conversation states counts as that NPC's, and a pin task (`neverbetrue`) beside another step no longer stops a quest; the Monarch's Bluffs story from Fragments of Truth to its end has its own walk test (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -4695,7 +4695,7 @@
               "proof": "tests"
             },
             {
-              "check": "An open world encounter shows its live objective (3857 on its root) as retail: one task and one container per objective of its user waves (the tree of 74 retail roots), the task's count from its first kill or spawn, the timed task starts, the instance in the completed list at the end; the mined frozen bodies are no longer sent (code and tests written 2026-11-13, not run; the `dungeon-scripts` content file is not rebuilt yet)",
+              "check": "An open world encounter shows its live objective (3857 on its root) as retail: one task and one container per objective of its user waves (the tree of 74 retail roots), the task's count from its first kill or spawn, the timed task starts, the instance in the completed list at the end; the mined frozen bodies are no longer sent (tests ran 2026-12-27, not played)",
               "proof": "tests"
             },
             {
@@ -4847,7 +4847,7 @@
               "proof": "none"
             },
             {
-              "check": "The holdout trial (Strength of a Soul) runs as a world event (tests ran 2026-11-12; glyph change written 2026-11-13, not run yet): setup, the start glyph, the 60 s holdout with its guardian waves, 60 s to get out and the cleanup, with the root's stage states as retail; the gathered glyph goes empty with its 3 s delayed event and goes at its end, as retail; the one-way door spawns at the holdout's start at its retail place and turn with its retail states (closed door) and goes 10 s after the end.",
+              "check": "The holdout trial (Strength of a Soul) runs as a world event (tests ran 2026-12-27, not played): setup, the start glyph, the 60 s holdout with its guardian waves, 60 s to get out and the cleanup, with the root's stage states as retail; the gathered glyph goes empty with its 3 s delayed event and goes at its end, as retail; the one-way door spawns at the holdout's start at its retail place and turn with its retail states (closed door) and goes 10 s after the end.",
               "proof": "tests"
             },
             {
@@ -4855,11 +4855,11 @@
               "proof": "tests"
             },
             {
-              "check": "The doors of the level's capitals (the Dunwood gates of Nighthaven, the main story barriers, teleport doors; 21 capitals in the captures) show near a player with their retail states: a closed door and, by slice, a slayer script, timelines, delayed events, an obstruction or a depleted gatherable (code and tests written 2026-11-13, not run; the `level-doors` content file is not built yet).",
+              "check": "The doors of the level's capitals (the Dunwood gates of Nighthaven, the main story barriers, teleport doors; 21 capitals in the captures) show near a player with their retail states: a closed door and, by slice, a slayer script, timelines, delayed events, an obstruction or a depleted gatherable (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "The holdout trial and the stronghold siren show their tracker entries on their roots (objectives state: the objective at the first task's stage, the tasks as they count, the end); the siren's cannon wave counts each cannonball gather's end (code and tests written 2026-11-13, not run; the `dungeon-scripts` content file is not rebuilt yet).",
+              "check": "The holdout trial and the stronghold siren show their tracker entries on their roots (objectives state: the objective at the first task's stage, the tasks as they count, the end); the siren's cannon wave counts each cannonball gather's end (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -5123,7 +5123,7 @@
               "proof": "tests"
             },
             {
-              "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Unit test written; builds and lints clean, test suites not run. Not seen live.",
+              "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Tests ran 2026-12-27, not played. Not seen live.",
               "proof": "tests"
             },
             {
@@ -5165,7 +5165,7 @@
               "proof": "tests"
             },
             {
-              "check": "Rested experience as retail: after 8 hours or more away a character's rested pool fills (1 % of a level bar an hour past the 8 hours, at most 1.5 bars, the pool holding half of it as the bonus), each experience gain takes its own size again from the pool, the top level empties it, and the client gets the pool at login and with each change. Saved in the database (built 2026-11-13, tests not run yet).",
+              "check": "Rested experience as retail: after 8 hours or more away a character's rested pool fills (1 % of a level bar an hour past the 8 hours, at most 1.5 bars, the pool holding half of it as the bonus), each experience gain takes its own size again from the pool, the top level empties it, and the client gets the pool at login and with each change. Saved in the database (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -5173,7 +5173,7 @@
               "proof": "tests"
             },
             {
-              "check": "Kill credit as retail: a kill that other players hit gives each credited player 0.7 of the experience, 0.8 of the coins and 0.7 of the standing for two players, less for more (up to ten). Built 2026-11-13, tests not run yet; the hit hook is in the attack code.",
+              "check": "Kill credit as retail: a kill that other players hit gives each credited player 0.7 of the experience, 0.8 of the coins and 0.7 of the standing for two players, less for more (up to ten). Built 2026-11-13, tests ran 2026-12-27; the hit hook is in the attack code.",
               "proof": "tests"
             },
             {
@@ -5450,19 +5450,19 @@
               "proof": "tests"
             },
             {
-              "check": "A stopped gather keeps its work done when its gatherable's `ResetGatherTimeOnEndInteraction` is 0 or empty and its object is shared (not instanced): the next gather of the same object starts with the amount left (retail sun disk shield: 20.0, then 10.85, then 3.06), counted in whole steps of 0.1 s; the harvest takes it (tests only, tests not run yet).",
+              "check": "A stopped gather keeps its work done when its gatherable's `ResetGatherTimeOnEndInteraction` is 0 or empty and its object is shared (not instanced): the next gather of the same object starts with the amount left (retail sun disk shield: 20.0, then 10.85, then 3.06), counted in whole steps of 0.1 s; the harvest takes it (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "An object whose variant has `InteractOnlyOnQuest` is gathered only by a player with an active quest task that names its interact tag, as the client allows it; others are refused (tests only, tests not run yet).",
+              "check": "An object whose variant has `InteractOnlyOnQuest` is gathered only by a player with an active quest task that names its interact tag, as the client allows it; others are refused (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "The own gather state counts the gatherers as retail: 0 for an object whose slice names an instanced loot entity (chests of `master_lootcontainer`, `master_quest_instanced` quest objects, the well), 1 for any other object, and back to 0 at the gather's end; only an instanced loot container locks itself for its opener, a shared one (glyph locks, PvP doubloon chests) is depleted for everyone and keeps its work (tests only, tests not run yet; the world files must be built again).",
+              "check": "The own gather state counts the gatherers as retail: 0 for an object whose slice names an instanced loot entity (chests of `master_lootcontainer`, `master_quest_instanced` quest objects, the well), 1 for any other object, and back to 0 at the gather's end; only an instanced loot container locks itself for its opener, a shared one (glyph locks, PvP doubloon chests) is depleted for everyone and keeps its work (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "A group gatherable (`NumRequiredToGather` above 1: the Restless Shores monolith, the siege totem) takes several gatherers; its work goes on only while enough of them gather, the work done stays on the node when one leaves, and each gatherer's own state gets the new count (tests only, tests not run yet).",
+              "check": "A group gatherable (`NumRequiredToGather` above 1: the Restless Shores monolith, the siege totem) takes several gatherers; its work goes on only while enough of them gather, the work done stays on the node when one leaves, and each gatherer's own state gets the new count (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -5470,31 +5470,31 @@
               "proof": "none"
             },
             {
-              "check": "The own gather state's `m_gatherRefCount` steps by one for each change of the gather's status and of its gatherer count, also in the count-change states, and at a group node's end once more for each gatherer that ended before in the same tick (retail: 11,437 of 11,944 steps); open-world gathers, the tutorial chest, broken quest objects and the Outpost Rush stone all count on one counter per player (tests only, tests not run yet).",
+              "check": "The own gather state's `m_gatherRefCount` steps by one for each change of the gather's status and of its gatherer count, also in the count-change states, and at a group node's end once more for each gatherer that ended before in the same tick (retail: 11,437 of 11,944 steps); open-world gathers, the tutorial chest, broken quest objects and the Outpost Rush stone all count on one counter per player (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "A gather of an instanced object (a chest, a quest object such as the well, any loot type) locks that object for its gatherer alone, with a loot tracker entry as retail (state 2, the slice's loot type, not privileged, the variant's interact tag): until a roll of its respawn time (3,600 s without one), never after the next daily reset; the object stays for every other player (tests only, tests not run yet).",
+              "check": "A gather of an instanced object (a chest, a quest object such as the well, any loot type) locks that object for its gatherer alone, with a loot tracker entry as retail (state 2, the slice's loot type, not privileged, the variant's interact tag): until a roll of its respawn time (3,600 s without one), never after the next daily reset; the object stays for every other player (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "Every daily and weekly reset (loot limits, recipe cooldowns, instance entry counts, gather locks, elite chests) is 05:00 local time of the server region's time zone with its daylight saving time, weekly on Tuesday: retail US East 09:00 UTC in summer and 10:00 UTC from 2026-11-01, EU Central 03:00 UTC in summer and 04:00 UTC from 2026-10-25 (tests only, tests not run yet).",
+              "check": "Every daily and weekly reset (loot limits, recipe cooldowns, instance entry counts, gather locks, elite chests) is 05:00 local time of the server region's time zone with its daylight saving time, weekly on Tuesday: retail US East 09:00 UTC in summer and 10:00 UTC from 2026-11-01, EU Central 03:00 UTC in summer and 04:00 UTC from 2026-10-25 (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "A looted instanced object's tracker entry leaves the player's replicated list beyond its slice's area of interest radius (`m_aoiRadius`, now in the world files: 80 m for loot containers, 100 m for instanced quest objects) and comes back within it, looted at the return, with the same reset; an entry that ends at the daily reset comes back ending whole seconds after the return at that reset; the lock stays while it is off the list (tests only, tests not run yet).",
+              "check": "A looted instanced object's tracker entry leaves the player's replicated list beyond its slice's area of interest radius (`m_aoiRadius`, now in the world files: 80 m for loot containers, 100 m for instanced quest objects) and comes back within it, looted at the return, with the same reset; an entry that ends at the daily reset comes back ending whole seconds after the return at that reset; the lock stays while it is off the list (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "A whole gather in one gather state steps `m_gatherRefCount` by 2 on an instanced object and by 3 on a shared one (retail: 465 and 402 states); the sim sends it when a player breaks a quest object or comes into a proximity quest object's sphere, with no tracker entry for a shared object (tests only, tests not run yet).",
+              "check": "A whole gather in one gather state steps `m_gatherRefCount` by 2 on an instanced object and by 3 on a shared one (retail: 465 and 402 states); the sim sends it when a player breaks a quest object or comes into a proximity quest object's sphere, with no tracker entry for a shared object (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "A proximity quest object (`Master_Quest_Proximity_Instanced`) gives the player who comes into its detection sphere, while a quest counts its event, a type 4 tracker entry in the same record as the whole gather state: the variant's interact tag, the player's place, a lock of a roll of the respawn time capped at the daily reset, the slice's 100 m range; it sets off nothing more while locked (retail: 232 entries; tests only, tests not run yet).",
+              "check": "A proximity quest object (`Master_Quest_Proximity_Instanced`) gives the player who comes into its detection sphere, while a quest counts its event, a type 4 tracker entry in the same record as the whole gather state: the variant's interact tag, the player's place, a lock of a roll of the respawn time capped at the daily reset, the slice's 100 m range; it sets off nothing more while locked (retail: 232 entries; tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "The broken quest objects (nodules, damageable tablets) and the tutorial chest have a tracker range: the slice's `m_aoiRadius` (100 m for instanced quest objects; 80 m for the tutorial chest, seen leave the list in the retail new character run), and a broken instanced object's lock follows the respawn roll as other instanced gathers (tests only, tests not run yet).",
+              "check": "The broken quest objects (nodules, damageable tablets) and the tutorial chest have a tracker range: the slice's `m_aoiRadius` (100 m for instanced quest objects; 80 m for the tutorial chest, seen leave the list in the retail new character run), and a broken instanced object's lock follows the respawn roll as other instanced gathers (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -6427,7 +6427,7 @@
               "proof": "tests"
             },
             {
-              "check": "In a mutated Frenzied or Fiendish expedition with a major curse every player gets the curse's major effect (Fiendish in a fire week: Blood Offering), Desiccated and Censored give it to no player at the start (the client's curse script), and the mobs get no curse effect, as retail. Built 2026-11-13; tests not run yet.",
+              "check": "In a mutated Frenzied or Fiendish expedition with a major curse every player gets the curse's major effect (Fiendish in a fire week: Blood Offering), Desiccated and Censored give it to no player at the start (the client's curse script), and the mobs get no curse effect, as retail. Built 2026-11-13; tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
@@ -6451,7 +6451,7 @@
               "proof": "tests"
             },
             {
-              "check": "Things that a creature's spell puts down in a mutated run, such as the cores of the corrupted naga, keep their plain health, as in two retail runs (2026-12-27, written, not built and not tested).",
+              "check": "Things that a creature's spell puts down in a mutated run, such as the cores of the corrupted naga, keep their plain health, as in two retail runs (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
@@ -6683,23 +6683,23 @@
               "proof": "none"
             },
             {
-              "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (2026-12-27, written, not built and not tested).",
+              "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (2026-12-27, written, not built and not tested). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss. A boss that dies after the last player, such as from poison, is won.",
+              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (built 2026-12-27, not played). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss. A boss that dies after the last player, such as from poison, is won.",
               "proof": "code"
             },
             {
-              "check": "No timed stage of an instance is won or lost while all its players are dead (2026-12-27, written, not built and not tested). This is our choice: no recording shows it.",
+              "check": "No timed stage of an instance is won or lost while all its players are dead (built 2026-12-27, not played). This is our choice: no recording shows it.",
               "proof": "code"
             },
             {
-              "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (2026-12-27, written, not built and not tested).",
+              "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (built 2026-12-27, not played).",
               "proof": "code"
             },
             {
-              "check": "Six fights know again who stands in them: two of Medusa, two of Isabella, a corruption portal and a siren of a stronghold (2026-12-27, written, not built and not tested). Their fight area has a shape with many corners, and a player inside did not count.",
+              "check": "Six fights know again who stands in them: two of Medusa, two of Isabella, a corruption portal and a siren of a stronghold (built 2026-12-27, not played). Their fight area has a shape with many corners, and a player inside did not count.",
               "proof": "code"
             }
           ]
@@ -6809,11 +6809,11 @@
               "proof": "tests"
             },
             {
-              "check": "Catacombs erosion as retail: each hit a run player takes fills its erosion meter by 2 less its equip load's absorb (light 2, medium 1.5, heavy 0.8; full at 40), the client's meter shows it, a full meter falls to 0 over 10 s and moves the erosion level one step up (with its 10 s heal and regen debuff and the client's notice), an erosion shrine empties the meter and moves the level down, and the erosion chest's potion takes 20 a second off the meter. The equip load part is new (2026-11-13, tests not run yet).",
+              "check": "Catacombs erosion as retail: each hit a run player takes fills its erosion meter by 2 less its equip load's absorb (light 2, medium 1.5, heavy 0.8; full at 40), the client's meter shows it, a full meter falls to 0 over 10 s and moves the erosion level one step up (with its 10 s heal and regen debuff and the client's notice), an erosion shrine empties the meter and moves the level down, and the erosion chest's potion takes 20 a second off the meter. The equip load part is new (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "Catacomb mob attacks add their own erosion as retail (3, 8 or 18 a hit, less the equip load's absorb). Built 2026-11-13, tests not run yet.",
+              "check": "Catacomb mob attacks add their own erosion as retail (3, 8 or 18 a hit, less the equip load's absorb). Built 2026-11-13, tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
@@ -6937,7 +6937,7 @@
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush structure events as retail: `commandpostbuilt` with the outpost, `commandpostupgraded` with the new tier, and `outpostattacked` (at most once each 20 s an outpost) when a foe hits an owned outpost's structure or starts to take it; gates, turrets and wards send no event (code and tests written, tests not run).",
+              "check": "Outpost Rush structure events as retail: `commandpostbuilt` with the outpost, `commandpostupgraded` with the new tier, and `outpostattacked` (at most once each 20 s an outpost) when a foe hits an owned outpost's structure or starts to take it; gates, turrets and wards send no event (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -6957,19 +6957,19 @@
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush outpost structures as retail: every structure spawner of the map's layout slice (gates, command post, turrets, protection ward, storage shed, armory, AI objective manager) spawns with the match at its retail place; the armory stands built and the others are foundations; the structures take the raid of the team that owns their outpost. Built 2026-11-13, tests not run yet.",
+              "check": "Outpost Rush outpost structures as retail: every structure spawner of the map's layout slice (gates, command post, turrets, protection ward, storage shed, armory, AI objective manager) spawns with the match at its retail place; the armory stands built and the others are foundations; the structures take the raid of the team that owns their outpost. Built 2026-11-13, tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush builds as retail: the owner team's `ApplyAllResources` takes the blueprint cost (wood, ore, rawhide) from the bag, the health rises at the blueprint's health over its build time, the built structure shows its tier in the outpost's structure status; an upgrade replaces the built tier with the next tier's foundation (the armory T2 and T3 and the island B gate T2 and T3, which no capture shows, take the templates of the captured slice whose parts they share); at 0 health a structure is a ruin with its tier kept and is built again with its cost. Built 2026-11-13, tests not run yet.",
+              "check": "Outpost Rush builds as retail: the owner team's `ApplyAllResources` takes the blueprint cost (wood, ore, rawhide) from the bag, the health rises at the blueprint's health over its build time, the built structure shows its tier in the outpost's structure status; an upgrade replaces the built tier with the next tier's foundation (the armory T2 and T3 and the island B gate T2 and T3, which no capture shows, take the templates of the captured slice whose parts they share); at 0 health a structure is a ruin with its tier kept and is built again with its cost. Built 2026-11-13, tests ran 2026-12-27.",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush armory as retail: `OpenArmory` (kind 78) is accepted for the team that owns the armory's outpost and refused for the other; its purchases are the shop's `OR_*` rows paid with azoth essence (code and tests written, tests not run).",
+              "check": "Outpost Rush armory as retail: `OpenArmory` (kind 78) is accepted for the team that owns the armory's outpost and refused for the other; its purchases are the shop's `OR_*` rows paid with azoth essence (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush turrets as retail: a built repeater, ballista or cannon is a turret of the team that owns its outpost; only that team uses it, its shots go to every player (2720 for a repeater; for a ballista the shooter's 327 and the other players' 2900), its spawner uses no ammo, a ballista reloads in its fire cooldown; a ruin lets its user go and disables it, a rebuild mends it, a new owner team takes it; its hits count as the shooter's `DamageWithSiegeWeapons` on the war board, in that row alone: `TotalDamageDealt` and the score count a hit once, from its target's row (our design; retail's rule is not in any capture); a repeater shot on a foe turret names it with no hit volume (code and tests written, tests not run).",
+              "check": "Outpost Rush turrets as retail: a built repeater, ballista or cannon is a turret of the team that owns its outpost; only that team uses it, its shots go to every player (2720 for a repeater; for a ballista the shooter's 327 and the other players' 2900), its spawner uses no ammo, a ballista reloads in its fire cooldown; a ruin lets its user go and disables it, a rebuild mends it, a new owner team takes it; its hits count as the shooter's `DamageWithSiegeWeapons` on the war board, in that row alone: `TotalDamageDealt` and the score count a hit once, from its target's row (our design; retail's rule is not in any capture); a repeater shot on a foe turret names it with no hit volume (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -6977,15 +6977,15 @@
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush storage sheds as retail: the team that owns the outpost opens its shed (kind 26, the interact counts the open players) and puts match items in and takes them out (2801, 2942); every viewer sees the one container of the shed, sent whole with each change; the depositor gets its bag change with an empty 7048 (code and tests written, tests not run).",
+              "check": "Outpost Rush storage sheds as retail: the team that owns the outpost opens its shed (kind 26, the interact counts the open players) and puts match items in and takes them out (2801, 2942); every viewer sees the one container of the shed, sent whole with each change; the depositor gets its bag change with an empty 7048 (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush burning oil vats (`or_turretfire`, `or_turretfire_trench`) as retail: a built vat is a tier 1 fire barrel dropper of the team that owns its outpost; a use by that team shows the user on the vat, names the user in its ownership and pours for 0.3 s, then the war's tier 1 fire barrel comes 2.79 m ahead of the vat with the spawner's 2900 and falls, its fire area opens where it lands, and the user is let go after about 1.5 s. A ruin stops the use and disables the vat until its rebuild; a new owner team takes it. Tests written, not run yet.",
+              "check": "Outpost Rush burning oil vats (`or_turretfire`, `or_turretfire_trench`) as retail: a built vat is a tier 1 fire barrel dropper of the team that owns its outpost; a use by that team shows the user on the vat, names the user in its ownership and pours for 0.3 s, then the war's tier 1 fire barrel comes 2.79 m ahead of the vat with the spawner's 2900 and falls, its fire area opens where it lands, and the user is let go after about 1.5 s. A ruin stops the use and disables the vat until its rebuild; a new owner team takes it. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush war board (839, 3530, 2968) as retail: two team lists, the full pair at a join, at a 3206 and every 150 s, the changes once a second, the own end-game stats at the end; score, kills, deaths, assists, creature kills, structure damage, deposits and capture point contests counted with the `ORWarboardStatDefinitions` weights (code and tests written, tests not run).",
+              "check": "Outpost Rush war board (839, 3530, 2968) as retail: two team lists, the full pair at a join, at a 3206 and every 150 s, the changes once a second, the own end-game stats at the end; score, kills, deaths, assists, creature kills, structure damage, deposits and capture point contests counted with the `ORWarboardStatDefinitions` weights (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -7049,7 +7049,7 @@
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush win tiers (our design, retail has no rule): a winner gets `_T1` below 2,000 board score, `_T2` from 2,000, `_T3` from 4,000 and `_T4` from 6,000; a loss or a tie gets `_LOSS_T1` (code and tests written, tests not run).",
+              "check": "Outpost Rush win tiers (our design, retail has no rule): a winner gets `_T1` below 2,000 board score, `_T2` from 2,000, `_T3` from 4,000 and `_T4` from 6,000; a loss or a tie gets `_LOSS_T1` (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -7061,15 +7061,15 @@
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush vat cooldown and company as retail: the use's interact change carries the 20 s cooldown of the vat's pour option, its later cards keep it, and a use while it runs is refused; the vat, its barrel and its area name the user's company with its name and crest also when the company holds no claim (read from the world database). Tests written, not run yet.",
+              "check": "Outpost Rush vat cooldown and company as retail: the use's interact change carries the 20 s cooldown of the vat's pour option, its later cards keep it, and a use while it runs is refused; the vat, its barrel and its area name the user's company with its name and crest also when the company holds no claim (read from the world database). Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush turret shots meet the built outpost structures: a shot of the structure's own team stops there and does it no harm (as retail: three repeater shots on their own team's vat), a shot of the other team hurts it as an outpost structure hit. Tests written, not run yet.",
+              "check": "Outpost Rush turret shots meet the built outpost structures: a shot of the structure's own team stops there and does it no harm (as retail: three repeater shots on their own team's vat), a shot of the other team hurts it as an outpost structure hit. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
-              "check": "Outpost Rush turret use names the user in the turret's ownership as retail: the user's company with its name and crest, the user and the user's faction; the release keeps them; a new owner team sends the raid alone to a used turret or vat and the zero company with the raid to the other structures. Tests written, not run yet.",
+              "check": "Outpost Rush turret use names the user in the turret's ownership as retail: the user's company with its name and crest, the user and the user's faction; the release keeps them; a new owner team sends the raid alone to a used turret or vat and the zero company with the raid to the other structures. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
@@ -7267,7 +7267,7 @@
               "proof": "none"
             },
             {
-              "check": "The 2720 result byte as retail: the index of the target's hit volume the shot met (read from the client's handler), `ff` for no target and for a structure; a hit on a player or a mob names its first hit volume, as the sim holds no hit volumes (code and tests written, tests not run).",
+              "check": "The 2720 result byte as retail: the index of the target's hit volume the shot met (read from the client's handler), `ff` for no target and for a structure; a hit on a player or a mob names its first hit volume, as the sim holds no hit volumes (tests ran 2026-12-27, not played).",
               "proof": "tests"
             },
             {
@@ -7375,19 +7375,19 @@
               "proof": "tests"
             },
             {
-              "check": "Dropper and horn cooldowns as retail: the use's interact change carries the cooldown of the used option (20 s for a fire barrel dropper, 90 s for a horn), the later cards keep it, and a use while it runs is refused. Tests written, not run yet.",
+              "check": "Dropper and horn cooldowns as retail: the use's interact change carries the cooldown of the used option (20 s for a fire barrel dropper, 90 s for a horn), the later cards keep it, and a use while it runs is refused. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
-              "check": "Turret shots meet the war's droppers, horns and supply generators of both sides: one of the other side takes the shot's health, one of the shooter's side stops the shot. A side company with no claim shows its name and crest on the fort's structures once the world database answers. Tests written, not run yet.",
+              "check": "Turret shots meet the war's droppers, horns and supply generators of both sides: one of the other side takes the shot's health, one of the shooter's side stops the shot. A side company with no claim shows its name and crest on the fort's structures once the world database answers. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
-              "check": "A war turret's use names the user as its owner (only the owner is sent, as retail); the turret keeps the user after the use, also when the side company's name comes later. Tests written, not run yet.",
+              "check": "A war turret's use names the user as its owner (only the owner is sent, as retail); the turret keeps the user after the use, also when the side company's name comes later. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
-              "check": "Turret shots stop at the war's capture points from the war's start, with no harm and no hit volume (as retail: two repeater shots on a capture point). Tests written, not run yet.",
+              "check": "Turret shots stop at the war's capture points from the war's start, with no harm and no hit volume (as retail: two repeater shots on a capture point). Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
@@ -7395,7 +7395,7 @@
               "proof": "none"
             },
             {
-              "check": "Fort structures at the war's start and result as retail: at the start every turret, fire barrel dropper and horn gets permission rule 4 and its side's raid id, and a supply generator (which names no company) its raid id; at the result they go back to rule 3 and raid 0. Cards sent while the war runs carry the war's values. Tests written, not run yet.",
+              "check": "Fort structures at the war's start and result as retail: at the start every turret, fire barrel dropper and horn gets permission rule 4 and its side's raid id, and a supply generator (which names no company) its raid id; at the result they go back to rule 3 and raid 0. Cards sent while the war runs carry the war's values. Tests ran 2026-12-27, not played.",
               "proof": "tests"
             },
             {
@@ -7789,9 +7789,10 @@
     }
   ],
   "nextSteps": [
-    "**Light bots: build and test the code of 2026-12-27 (written, not compiled, no proof yet).** The bot presses the give up key at death's door, asks to respawn only after the server tells the death, drinks only with free hands, leaves a quest that killed it three times, goes round a wall it hit three times, keeps to one station when two are equally far, stops when it hops at one place for 30 s, and logs out with a report on Ctrl-C. New in instances: the summoning circle, the portal and the key chest of the Catacombs, the creature call of Outpost Rush, and the talk with Perseus in the gorgon raid. A setting, off by default, lets a bot leave the tutorial at once.\n\nNext: build, run the tests, build the bot tables again, then play the beach, the first town and the tour on the test server.",
+    "**Play check of the big join of 2026-12-27 (tests ran, not played).** Programs and content tables are new and go together.\n\n- Mobs: they turn, walk and run in that order, hit only where the swing is, stay on bridges and on the ground, and go home or die when they can not get home.\n- Bosses: each one starts again after a wipe, calls its helpers one time, and its ground areas, beams and thrown shots hurt only where you see them.\n- Players: hold a hit without a jump back, dodge with a shield, step off ledges and small drops, swim in and out of water, drink and eat on a mount.\n- Dungeons and trials: gates, fog walls, kill pits and the downed state.",
+    "**Light bots: play check of the code of 2026-12-27 (tests ran 2026-12-27, not played).** The bot presses the give up key at death's door, asks to respawn only after the server tells the death, drinks only with free hands, leaves a quest that killed it three times, goes round a wall it hit three times, keeps to one station when two are equally far, stops when it hops at one place for 30 s, and logs out with a report on Ctrl-C. New in instances: the summoning circle, the portal and the key chest of the Catacombs, the creature call of Outpost Rush, and the talk with Perseus in the gorgon raid. A setting, off by default, lets a bot leave the tutorial at once.\n\nNext: play the beach, the first town and the tour on the test server.",
     "**PvP reward track: live check.** Join a faction, earn PvP experience up to each stage, take one reward of each kind, rank up at the full track, then log out and in and go to another sim: the rank, the points and the drawn and taken rewards stay.",
-    "**Play check of the mob fight fixes (2026-12-26, not played).** The content tables must be built again first.\n\n- Fight wolves, bison, an alligator and a dryad soldier: hits land when the swing touches you, no jump back, no slide in an idle pose, animals run away.\n- Walk behind a risen, a boar or a swamp fiend: it turns first, then it starts to walk, then it runs.\n- Use the Claw Shot in a group of mobs: only the one it hits is pulled. Use the mortar and the grenade: the blast hurts.\n- Use up the last potion of a quick slot: the slot is empty, and a new stack works.\n- Walk to a glyph chest: the lid is there and solid.",
+    "**Play check of the mob fight fixes (2026-12-26, not played).** The content tables are new since 2026-12-27.\n\n- Fight wolves, bison, an alligator and a dryad soldier: hits land when the swing touches you, no jump back, no slide in an idle pose, animals run away.\n- Walk behind a risen, a boar or a swamp fiend: it turns first, then it starts to walk, then it runs.\n- Use the Claw Shot in a group of mobs: only the one it hits is pulled. Use the mortar and the grenade: the blast hurts.\n- Use up the last potion of a quick slot: the slot is empty, and a new stack works.\n- Walk to a glyph chest: the lid is there and solid.",
     "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: press Q for the void blade, do light and heavy attacks, press Q again. The normal gauntlet attacks must come back at once. Do light chains with two other weapons too.\n- Solo dungeons: set `allowed = true` in `[solo_dungeons]`, start the servers and the game again. Go alone into one expedition, one raid and one season trial, and come out again. Then open a raid door, walk away without entering, and see that the raid of one ends.",
     "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
     "**Live check of the mobs that had lost their look (2026-12-24, tests only).** Build the content again, then start the servers. See the Ancient Guardian mage summon its skeletons, an elite undead pirate brute and a named undead shaman at a siren cage, and the briar tangles of the Cutlass Keys raid. Fight a boss: its marker, its helpers and its ice bridges should be as on retail. The new tables are proven by tests only, not by live play.\n\nThe light bots of this version are proven live in the tutorial only. Their other systems (quests, gear, trade, houses, dungeons, player fights, wars) are not proven live.",
@@ -8349,5 +8350,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-27",
-  "lastCommit": "f30c9951"
+  "lastCommit": "3de6a72d"
 }
