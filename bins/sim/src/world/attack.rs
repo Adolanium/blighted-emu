@@ -279,6 +279,15 @@ impl Vitals {
         matches!(self.life(), Life::Dead)
     }
 
+    /// whether a hit at `now_ms` does nothing to it: a dead player takes none, a downed one takes
+    /// none in the first `delay_ms` of the door, after it only one that does not spare the downed
+    pub(super) fn passes_hit(&self, spares_downed: bool, delay_ms: u64, now_ms: u64) -> bool {
+        self.is_dead()
+            || self
+                .deaths_door_since_ms
+                .is_some_and(|since| spares_downed || now_ms < since.saturating_add(delay_ms))
+    }
+
     /// Its death's door ends in death at `now_ms`, after `door_ms` there.
     pub(super) const fn close_deaths_door(&mut self, door_ms: u64, now_ms: u64) {
         self.deaths_door_since_ms = None;
@@ -625,6 +634,8 @@ pub(super) struct MobHitStyle {
     ranged: bool,
     /// A block stops it ([`AttackRow::blockable`]).
     pub(super) blockable: bool,
+    /// [`Blow::spares_downed`]
+    pub(super) spares_downed: bool,
     /// Its row's damage category: which armor takes it off.
     category: DamageCategory,
     /// Its row's power level: which hit reaction it starts ([`super::hit_reaction`]).
@@ -656,6 +667,8 @@ pub struct Blow {
     pub ranged: bool,
     /// A block stops it at all.
     pub blockable: bool,
+    /// it does nothing to a player at death's door ([`crate::mob_ai::Strike::spares_downed`])
+    pub spares_downed: bool,
     /// Its power level ([`MobHitStyle::power_level`]).
     pub power_level: u32,
     /// Its stun ([`MobHitStyle::hit_stun`]).
@@ -683,6 +696,7 @@ impl MobHitStyle {
         row: None,
         ranged: false,
         blockable: true,
+        spares_downed: false,
         category: DamageCategory::Physical,
         power_level: 0,
         hit_stun: 0,
@@ -743,6 +757,7 @@ impl MobHitStyle {
             stamina_raise: self.block_stamina_raise,
             ranged: self.ranged,
             blockable: self.blockable,
+            spares_downed: self.spares_downed,
             power_level: self.power_level,
             hit_stun: self.hit_stun,
             stagger: self.stagger,
@@ -1319,6 +1334,7 @@ impl SimWorld {
             ranged: false,
             beam: false,
             blockable: row.blockable,
+            spares_downed: false,
             category: row.category,
             power_level: mods.power_level.unwrap_or(row.power_level),
             hit_stun: row.hit_stun,
@@ -2930,6 +2946,7 @@ impl SimWorld {
                     .map_or(0, |blow| Hit::signed_milli_of(blow.stamina_raise)),
                 ranged: mob_blow.is_some_and(|blow| blow.ranged),
                 unblockable: mob_blow.is_some_and(|blow| !blow.blockable),
+                spares_downed: mob_blow.is_some_and(|blow| blow.spares_downed),
                 power_level: mob_blow.map_or(0, |blow| blow.power_level),
                 hit_stun: mob_blow.map_or(0, |blow| blow.hit_stun),
                 stagger_milli: Hit::milli_of(mob_blow.map_or(player_stagger, |blow| blow.stagger)),
@@ -3079,12 +3096,18 @@ impl SimWorld {
         }
         let entity = self.player_by_number(target)?;
         let player = self.world.get::<Player>(entity)?;
-        let dead = self.world.get::<Vitals>(entity).is_none_or(Vitals::is_dead);
-        if dead || player.frozen || self.takes_no_damage(entity) {
+        let vitals = self.world.get::<Vitals>(entity)?;
+        let style = style.unwrap_or(&MobHitStyle::PLAIN);
+        if vitals.passes_hit(
+            style.spares_downed,
+            self.content.deaths_door.delay_ms,
+            now_ms,
+        ) || player.frozen
+            || self.takes_no_damage(entity)
+        {
             return None;
         }
         let connection = player.connection.clone();
-        let style = style.unwrap_or(&MobHitStyle::PLAIN);
         let attacker_at = if style.beam {
             NO_PLACE
         } else {
@@ -3097,14 +3120,10 @@ impl SimWorld {
         let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
         let goes_down = self.goes_down(entity, attacker);
-        let door = &self.content.deaths_door;
-        let delay_ms = door.delay_ms;
         let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         let max_health = amount_of(vitals.health.max());
         let finishes = vitals.downed();
         let damage = match vitals.deaths_door_since_ms {
-            // A downed player takes no hit in the door's delay; after it a hit kills it.
-            Some(since) if now_ms < since.saturating_add(delay_ms) => return None,
             Some(since) => {
                 vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
                 Damage::Killed
@@ -3737,7 +3756,13 @@ impl SimWorld {
         defender: Option<Entity>,
     ) -> MobHitStyle {
         let data = &self.combat.data;
-        let plain = MobHitStyle::PLAIN;
+        let plain = MobHitStyle {
+            spares_downed: intent
+                .strike
+                .as_ref()
+                .is_none_or(|strike| strike.spares_downed),
+            ..MobHitStyle::PLAIN
+        };
         // The mob's empower buffs raise what a block takes (`StaminaDamageModifier`).
         // A multiple near 1.
         let empower = self.mob_effects.get(&intent.mob).map_or(1.0, |effects| {
@@ -3781,6 +3806,7 @@ impl SimWorld {
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
                 ranged: row.ranged,
                 blockable: row.blockable,
+                spares_downed: plain.spares_downed,
                 category: row.category,
                 power_level: row.power_level,
                 hit_stun: row.hit_stun,
@@ -3821,6 +3847,7 @@ impl SimWorld {
             row: Some(RowKey::of(&row.table, &row.damage_id)),
             ranged: row.ranged,
             blockable: row.blockable,
+            spares_downed: plain.spares_downed,
             category: row.category,
             power_level: row.power_level,
             hit_stun: row.hit_stun,
@@ -4146,6 +4173,9 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         let entity = self.player_by_number(target)?;
+        if self.passes_mob_hit(entity, blow.spares_downed, now_ms) {
+            return None;
+        }
         // the mob's sim does not know the player's level, but this one has the mob's ghost
         let blow = Blow {
             stamina: blow.stamina * self.level_block_scale(self.mob_level(attacker), entity),
@@ -4153,7 +4183,11 @@ impl SimWorld {
         };
         let (amount, guard) =
             self.defend(entity, (target, attacker), (amount, None), blow, now_ms)?;
-        let outcome = self.apply_hit(target, attacker, amount, 0, now_ms);
+        let style = MobHitStyle {
+            spares_downed: blow.spares_downed,
+            ..MobHitStyle::PLAIN
+        };
+        let outcome = self.apply_hit_with(target, attacker, amount, 0, now_ms, Some(&style));
         self.shake(entity, attacker, (blow, guard), outcome.as_ref(), now_ms);
         if outcome.is_some() {
             self.run_passives(
@@ -4490,6 +4524,15 @@ impl SimWorld {
         );
     }
 
+    /// whether a mob's hit does nothing to player `entity` for its life ([`Vitals::passes_hit`]):
+    /// it fires no passive and takes no block then
+    fn passes_mob_hit(&self, entity: Entity, spares_downed: bool, now_ms: u64) -> bool {
+        let delay_ms = self.content.deaths_door.delay_ms;
+        self.world
+            .get::<Vitals>(entity)
+            .is_some_and(|vitals| vitals.passes_hit(spares_downed, delay_ms, now_ms))
+    }
+
     /// Lands a mob's hit of `amount` in `style` on the player `target`: on a player of this sim
     /// it takes the block and dodge ([`SimWorld::defend`]) and its row's status effects; a hit
     /// on a player ghost goes to its sim.
@@ -4502,6 +4545,9 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         if let Some(entity) = self.player_by_number(target) {
+            if self.passes_mob_hit(entity, style.spares_downed, now_ms) {
+                return None;
+            }
             // the player's passives that a hit taken fires lower it, in one sum with the buff
             // that `amount` holds already. Observed (retail 3601): 90 hits fit only the sum
             // 1 + 0.25 - 0.2, 11 only the product
@@ -5068,6 +5114,7 @@ pub(super) mod tests {
             block_raise_milli: 0,
             ranged: false,
             unblockable: false,
+            spares_downed: false,
             power_level: 0,
             hit_stun: 0,
             stagger_milli: Hit::milli_of(stagger),
@@ -6113,6 +6160,7 @@ pub(super) mod tests {
                 slice_life_ms: None,
                 pulses: Vec::new(),
                 structures: false,
+                spares_downed: false,
                 rain: None,
                 touch: None,
                 thrown: None,
@@ -6941,6 +6989,7 @@ pub(super) mod tests {
             stamina_raise: 0.0,
             ranged,
             blockable: true,
+            spares_downed: false,
             power_level: 0,
             hit_stun: 0,
             stagger: 0.0,
@@ -7370,7 +7419,70 @@ pub(super) mod tests {
             hit: None,
             base_damage: None,
             beam_block: None,
+            spares_downed: true,
         }
+    }
+
+    /// puts player `number` at death's door since `since_ms`, with a delay of `delay_ms`
+    pub(in crate::world) fn put_at_door(
+        world: &mut SimWorld,
+        number: u64,
+        (since_ms, delay_ms): (u64, u64),
+    ) {
+        const DOOR_MS: u64 = 120_000;
+        Arc::make_mut(&mut world.content).deaths_door =
+            nw_content::deaths_door::DeathsDoorRules::new((DOOR_MS, delay_ms), &[], None);
+        let entity = world.player_by_number(number).expect("player");
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.health = Health::at(0, vitals.health.max());
+        vitals.deaths_door_since_ms = Some(since_ms);
+    }
+
+    /// retail: ordinary moves reached a downed player 72 times past the delay and ended none, his
+    /// attacker's finisher ended 27
+    #[test]
+    fn only_a_finisher_ends_a_downed_player() {
+        const DELAY_MS: u64 = 1_000;
+        let hits = |spares_downed: bool, after_ms: u64| {
+            let mut world = fight();
+            put_at_door(&mut world, 1, (NOW, DELAY_MS));
+            let swing = MobAttackIntent {
+                mob: mob(),
+                target: 1,
+                target_at: Position {
+                    x: MOB_X + 2.0,
+                    y: 10.0,
+                    z: 50.0,
+                },
+                mob_move: None,
+                strike: Some(crate::mob_ai::Strike {
+                    spares_downed,
+                    ..test_strike()
+                }),
+            };
+            world.mob_hits(vec![(swing, None)], NOW + after_ms)
+        };
+        assert!(hits(true, DELAY_MS).is_empty());
+        assert!(hits(false, DELAY_MS - 1).is_empty(), "in the delay");
+        assert_eq!(hits(false, DELAY_MS), [AttackOutcome::Killed { target: 1 }]);
+    }
+
+    /// a hit from another sim says whether it ends a downed player
+    #[test]
+    fn a_finisher_of_another_sim_ends_a_downed_player() {
+        let hit = |spares_downed: bool| {
+            let mut world = border();
+            put_at_door(&mut world, 1, (NOW, 0));
+            let blow = Blow {
+                spares_downed,
+                ..blow(0.0, false)
+            };
+            let sent = world.remote_hit(sim_b(), (1, mob()), (1, 0), RemoteBlow::Mob(blow));
+            assert_eq!(sent.hit.spares_downed, spares_downed);
+            world.remote_mob_hit(1, mob(), 1, blow, NOW)
+        };
+        assert_eq!(hit(true), None);
+        assert_eq!(hit(false), Some(AttackOutcome::Killed { target: 1 }));
     }
 
     #[test]

@@ -138,6 +138,16 @@ pub struct SlicePulses {
     takes_players: bool,
     /// the volume that ends it as a player steps in
     touch: Option<TouchVolume>,
+    /// what its volumes that leave a downed player be hit with
+    sparing: Vec<SparingRow>,
+}
+
+/// the hit of a volume that does not end a player at death's door
+#[derive(Debug, Clone, PartialEq)]
+struct SparingRow {
+    row: String,
+    /// it hits with the damage row of its spell
+    source_row: bool,
 }
 
 /// a volume of a slice that ends it as a player steps in
@@ -181,6 +191,16 @@ impl SlicePulses {
     /// its volumes in a cast of the spell `row`
     pub(crate) fn for_spell(&self, row: &SpellData) -> Vec<PulseVolume> {
         volumes_for(&self.volumes, row)
+    }
+
+    /// whether the hit of `own_row`, the damage row of its spell, leaves a downed player be.
+    ///
+    /// Observed (build 25810808): 65 spells have a volume with their own row and the flag; one
+    /// (`AI_Naga_AngryEarth_MassiveAOE`) has a second one without it, which hits the forts
+    pub(crate) fn spares_downed(&self, own_row: &str) -> bool {
+        self.sparing
+            .iter()
+            .any(|own| own.source_row || own.row.eq_ignore_ascii_case(own_row))
     }
 
     /// whether the damage row of its spell hits nobody by itself: its volumes hit one time, and
@@ -229,7 +249,27 @@ pub(crate) fn slice_pulses(root: &Element, assets: &TimelineAssets) -> SlicePuls
             matches!(hits, PulseTargets::Players | PulseTargets::Foes) && touches(entity).is_none()
         }),
         touch: script.entities.iter().find_map(touches),
+        sparing: script.entities.iter().flat_map(sparing_rows).collect(),
     }
+}
+
+/// what the volumes of `entity` that leave a downed player be hit with
+fn sparing_rows(entity: &ScriptEntity) -> impl Iterator<Item = SparingRow> + '_ {
+    let bursts = entity.bursts.iter().map(|burst| &burst.damage);
+    let pulse = entity.pulse.iter().map(|pulse| &pulse.damage);
+    let hits = bursts
+        .chain(pulse)
+        .map(|hit| (hit.spares_downed, &hit.row, hit.source_row));
+    let explosions = entity
+        .explosions
+        .iter()
+        .map(|hit| (hit.spares_downed, &hit.row, false));
+    hits.chain(explosions)
+        .filter(|(spares_downed, ..)| *spares_downed)
+        .map(|(_, row, source_row)| SparingRow {
+            row: row.clone(),
+            source_row,
+        })
 }
 
 /// what the detection volume of `entity` in `slice`, which plays as `played`, sets off as a player
@@ -449,6 +489,7 @@ impl<'a> Played<'a> {
             hits: PulseTargets::Players,
             needs_sight: false,
             unblockable: false,
+            spares_downed: damage.spares_downed,
             shape,
             path: self.path(id, local, (from_ms, until_ms)),
         }
@@ -946,6 +987,7 @@ mod tests {
             life_ms: None,
             takes_players,
             touch: None,
+            sparing: Vec::new(),
         };
         let rows = |own: Option<&str>| {
             let volumes = slice(false).for_spell(&row(own)).into_iter();
@@ -1019,6 +1061,24 @@ mod tests {
         let layer = element("element", &[], layer);
         let layers = Element::with_children(TIMELINE_LAYERS_NAME, vec![layer]);
         timeline_moves(&element("", &[], vec![layers]))
+    }
+
+    #[test]
+    fn a_spells_own_row_spares_the_downed_as_its_volume_does() {
+        let slice = |spares_downed: bool, source_row: bool| {
+            let mut entity = volume();
+            let pulse = entity.pulse.as_mut().expect("a pulse");
+            pulse.damage.spares_downed = spares_downed;
+            pulse.damage.source_row = source_row;
+            SlicePulses {
+                sparing: sparing_rows(&entity).collect(),
+                ..SlicePulses::default()
+            }
+        };
+        assert!(slice(true, false).spares_downed("row"));
+        assert!(!slice(true, false).spares_downed("Other"));
+        assert!(slice(true, true).spares_downed("Other"));
+        assert!(!slice(false, true).spares_downed("Row"));
     }
 
     #[test]

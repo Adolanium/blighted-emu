@@ -1688,7 +1688,12 @@ impl SimWorld {
                 let row = area.spell.damage_row.as_deref().filter(|_| !own_row_beats);
                 let hurt = match row.zip(table) {
                     Some((row, table)) => {
-                        let outcome = self.mob_spell_hit(area, number, (table, row), now_ms);
+                        let row = RowHit {
+                            spares_downed: area.spell.spares_downed,
+                            ..RowHit::of(table, row)
+                        };
+                        let place = (number, area.centre);
+                        let outcome = self.mob_row_hit(area.source, place, row, now_ms);
                         let hurt = matches!(outcome, Some(AttackOutcome::Hit { .. }));
                         self.spell_area_mob_hits.extend(outcome);
                         hurt
@@ -1729,18 +1734,6 @@ impl SimWorld {
                 self.mob_row_on_structure(area.source, place, RowHit::of(table, &row));
             }
         }
-    }
-
-    /// The hit of the damage row `(table, row)` of the mob area `area` on player `target`: a
-    /// hit of the mob that cast it, which the player's block and dodge take as any other.
-    fn mob_spell_hit(
-        &mut self,
-        area: &SpellArea,
-        target: u64,
-        (table, row): (&str, &str),
-        now_ms: u64,
-    ) -> Option<AttackOutcome> {
-        self.mob_area_hit(area.source, (target, area.centre), (table, row), now_ms)
     }
 
     /// The hits of the mobs' spell areas on players since the last call.
@@ -1839,6 +1832,7 @@ pub(super) mod tests {
             slice_life_ms: None,
             pulses: Vec::new(),
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -2213,6 +2207,7 @@ pub(super) mod tests {
             radius_m: VORTEX_RADIUS_M,
             damage_row: damage_row.to_owned(),
             on_impact: false,
+            spares_downed: false,
         };
         let vortex = SpellRow {
             radius_m: Some(VORTEX_RADIUS_M),

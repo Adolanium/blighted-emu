@@ -64,7 +64,7 @@ use nw_oodle::KrakenDecompressor;
 use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
-    PROJECTILE_COMPONENT_TYPE, asset as level_asset,
+    PROJECTILE_COMPONENT_TYPE, SPARES_DOWNED, asset as level_asset,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
@@ -2577,8 +2577,9 @@ pub(crate) fn projectile_component(root: &Element) -> Option<(u64, f32, Option<A
 }
 
 /// The area hit of the impact slice `root`: the first component whose `m_damageData` names a
-/// row, with the radius of its shape; `None` when no component of it hurts.
-fn impact_hit(root: &Element) -> Option<(String, String, f32)> {
+/// row, with the radius of its shape and whether it spares a downed player; `None` when no
+/// component of it hurts.
+fn impact_hit(root: &Element) -> Option<(String, String, f32, bool)> {
     let mut stack = vec![root];
     while let Some(next) = stack.pop() {
         let damage = child(next, DAMAGE_DATA);
@@ -2593,7 +2594,10 @@ fn impact_hit(root: &Element) -> Option<(String, String, f32)> {
             let radius_m = first(next, DAMAGE_SHAPE)
                 .and_then(|shape| first(shape, SHAPE_RADIUS))
                 .and_then(|radius| radius.as_f32().ok())?;
-            return Some((table, row, radius_m));
+            let spares_downed = damage
+                .and_then(|damage| child(damage, SPARES_DOWNED)?.as_bool().ok())
+                .unwrap_or_default();
+            return Some((table, row, radius_m, spares_downed));
         }
         stack.extend(next.children.iter().rev());
     }
@@ -2610,6 +2614,8 @@ pub(crate) struct ImpactParts {
     pub row: String,
     /// The `m_radius` of its damage shape, m.
     pub radius_m: f32,
+    /// [`SPARES_DOWNED`]
+    pub spares_downed: bool,
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.
@@ -2620,7 +2626,7 @@ pub(crate) struct ImpactParts {
 
 /// The parts of the impact slice `root`; `None` when it hurts no one.
 pub(crate) fn impact_parts(root: &Element) -> Option<ImpactParts> {
-    let (table, row, radius_m) = impact_hit(root)?;
+    let (table, row, radius_m, spares_downed) = impact_hit(root)?;
     let mut delayed_events: Vec<DelayedEvent> = components_of(root, &DELAYED_EVENT_TYPE)
         .into_iter()
         .filter_map(|event| {
@@ -2635,6 +2641,7 @@ pub(crate) fn impact_parts(root: &Element) -> Option<ImpactParts> {
         table,
         row,
         radius_m,
+        spares_downed,
         ownership_component: replicated(root, &OWNERSHIP),
         position_component: replicated(root, &NETWORK_POSITION_TYPE),
         delayed_events,
@@ -2653,6 +2660,7 @@ fn projectile_impact(
         table: decoder.intern(&parts.table),
         row: decoder.intern(&parts.row),
         radius_m: parts.radius_m,
+        spares_downed: parts.spares_downed,
         ownership_component: parts.ownership_component,
         position_component: parts.position_component,
         delayed_events: parts.delayed_events,

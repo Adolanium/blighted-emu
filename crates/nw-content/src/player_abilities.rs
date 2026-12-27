@@ -49,8 +49,9 @@ pub enum PlayerAbilitiesError {
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
-/// ([`SpellRow::pulses`]).
-const TABLE_VERSION: u32 = 6;
+/// ([`SpellRow::pulses`]). Form 7 says which volumes leave a downed player be
+/// ([`PulseVolume::spares_downed`]).
+const TABLE_VERSION: u32 = 7;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -131,6 +132,10 @@ pub struct SpellRow {
     /// the volume of its slice meets the structures of a fort too, by its collision filter
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structures: bool,
+    /// the hit of its own row does not end a player at death's door, by the volume of its slice
+    /// that has that row
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spares_downed: bool,
     /// what it throws while it stands
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rain: Option<Box<SpellRain>>,
@@ -324,6 +329,9 @@ pub struct PulseVolume {
     /// a block does not stop it, whatever its row says
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unblockable: bool,
+    /// it does not end a player at death's door (`m_doNotKillOnDeathsDoor`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spares_downed: bool,
     /// its shape
     pub shape: PulseShape,
     /// where it is
@@ -536,6 +544,9 @@ pub struct SpellBlast {
     /// slice stays for 3 s.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_impact: bool,
+    /// [`PulseVolume::spares_downed`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spares_downed: bool,
 }
 
 /// The spells whose slice turns a volume on for a moment that has no shape and no damage row: it
@@ -561,6 +572,7 @@ impl SpellBlast {
             radius_m: 0.0,
             damage_row: String::new(),
             on_impact: false,
+            spares_downed: false,
         }
     }
 
@@ -636,6 +648,7 @@ impl SpellRow {
             slice_life_ms: None,
             pulses,
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -668,6 +681,7 @@ impl SpellRow {
             slice_life_ms: life_ms,
             pulses,
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -951,6 +965,7 @@ mod tests {
                 radius_m: 5.0,
                 damage_row: "Explosion".to_owned(),
                 on_impact: false,
+                spares_downed: false,
             })
         );
         assert_eq!(bare.for_spell(&row("Dryad_Bomb")), None);
@@ -960,6 +975,7 @@ mod tests {
             radius_m: 4.0,
             damage_row: "GreatAxe_GravityWell_Vortex".to_owned(),
             on_impact: false,
+            spares_downed: false,
         };
         for id in ["AI_Explosion", "Dryad_Bomb"] {
             assert_eq!(own.clone().for_spell(&row(id)), Some(own.clone()));

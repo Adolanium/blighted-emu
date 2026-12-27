@@ -1568,6 +1568,14 @@ impl Around {
     }
 }
 
+/// Whether the move of node `node` ends a player at death's door (`CanKillDeathsDoor`).
+///
+/// Observed (build 25810808): 6 nodes of all trees: `DeathsDoorFinisher` (1,094 creatures), two
+/// `KillPlayer`, `OozeFling` and two `Acid Spit`
+fn ends_downed(ai: &MobAi, node: NodeId) -> bool {
+    matches!(&ai.data().node(node).kind, NodeKind::Cage(cage) if cage.can_kill_deaths_door)
+}
+
 /// The CAGE action a mob plays, as its replicated animation shows it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shown {
@@ -1714,6 +1722,13 @@ pub struct Strike {
     /// For a beam's hit: the stamina a block of it takes (`m_blockStaminaDamage`), in place of
     /// its weapon's.
     pub beam_block: Option<f32>,
+    /// it does nothing to a player at death's door: the move's node has no `CanKillDeathsDoor`,
+    /// the volume, shot or beam has `m_doNotKillOnDeathsDoor`.
+    ///
+    /// Observed (retail, 144 recordings): of 371 stays at death's door 27 ended by the attacker's
+    /// finisher and 13 by `AI_Boss_Victory_Wipe`; of 72 other swings that reached a still downed
+    /// player after the delay none hit, where 60 % of 833 hit a standing one
+    pub spares_downed: bool,
 }
 
 /// The swing of the action a mob plays.
@@ -1723,6 +1738,8 @@ struct OpenSwing {
     number: u32,
     /// Whether a move plays the action: it ends with the move.
     moving: bool,
+    /// [`Strike::spares_downed`]
+    spares_downed: bool,
 }
 
 /// The hit shape of a damage window, in the root space of its mob.
@@ -3574,6 +3591,7 @@ impl MindState {
                         hit,
                         base_damage: None,
                         beam_block: None,
+                        spares_downed: self.open_swing.is_none_or(|swing| swing.spares_downed),
                     };
                     thought
                         .hits
@@ -3803,6 +3821,7 @@ impl MindState {
         self.open_swing = Some(OpenSwing {
             number: swing,
             moving,
+            spares_downed: true,
         });
         for (index, window) in once_each(windows).filter(is_damage).enumerate() {
             let Some(row) = param_of(window, ai.names.damage_row) else {
@@ -6116,6 +6135,9 @@ impl TreeMind {
                     self.state.start_aim(ai.data(), slot, node);
                     self.state
                         .play(ai, tags, slot, task, action, done_at_ms, turn_rad, now_ms);
+                    if let Some(swing) = &mut self.state.open_swing {
+                        swing.spares_downed = !ends_downed(ai, node);
+                    }
                     if self.state.stun_slot == Some(slot) {
                         // The stun takes the body from the reaction.
                         self.state.reaction_until_ms = None;
@@ -7561,6 +7583,7 @@ pub mod test_support {
                 table: 0,
                 row: 0,
                 row_index: 0,
+                spares_downed: false,
                 impact: None,
             },
         }

@@ -606,6 +606,7 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
                     radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
                     damage_row: explosion.row.clone(),
                     on_impact: true,
+                    spares_downed: explosion.spares_downed,
                 })
             })
         });
@@ -634,6 +635,7 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
                         radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
                         damage_row: explosion.row.clone(),
                         on_impact: false,
+                        spares_downed: explosion.spares_downed,
                     })
                 })
                 .chain(from_s.filter(|_| of_its_spell).map(|from_s| {
@@ -2837,6 +2839,7 @@ mod tests {
             ahead_box: None,
             pulses: Vec::new(),
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -3166,6 +3169,7 @@ mod tests {
             radius_m,
             table: "DamageTable".to_owned(),
             row: row.to_owned(),
+            spares_downed: false,
         };
         let delayed = |delay_s: f32, entity: u64, event: TriggerEvent| ReplicatedComponent {
             kind: ReplicatedKind::DelayedEvent {
@@ -3272,6 +3276,7 @@ mod tests {
                         radius_m: Some(BOMB_RADIUS_M),
                         table: "DamageTable".to_owned(),
                         row: ROW.to_owned(),
+                        spares_downed: false,
                     }],
                     ..ScriptEntity::default()
                 },
@@ -3300,6 +3305,7 @@ mod tests {
                 radius_m: BOMB_RADIUS_M,
                 damage_row: ROW.to_owned(),
                 on_impact: true,
+                spares_downed: false,
             }]
         );
     }
@@ -3322,6 +3328,7 @@ mod tests {
             radius_m: BOMB_RADIUS_M,
             damage_row: BOMB_ROW.to_owned(),
             on_impact: false,
+            spares_downed: false,
         }
     }
 

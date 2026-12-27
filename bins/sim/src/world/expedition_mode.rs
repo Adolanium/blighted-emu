@@ -2160,6 +2160,7 @@ pub(super) mod tests {
                 slice_life_ms: None,
                 pulses: Vec::new(),
                 structures: false,
+                spares_downed: false,
                 rain: None,
                 touch: None,
                 thrown: None,

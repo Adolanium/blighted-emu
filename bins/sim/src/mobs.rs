@@ -6520,17 +6520,26 @@ mod retail_tests {
         );
         let player = player_at(SPAWN_X + 2.0);
         let (mut fragments, mut serial) = (Vec::new(), None);
+        let spares = |attacks: Vec<MobAttackIntent>| {
+            let strikes = attacks.into_iter().filter_map(|attack| attack.strike);
+            strikes
+                .map(|strike| strike.spares_downed)
+                .collect::<Vec<_>>()
+        };
         for now in (0..FALL_MS).step_by(TICK_MS as usize) {
-            mobs.tick(&[player], now, &Flat, 1);
+            let strikes = spares(mobs.tick(&[player], now, &Flat, 1));
+            assert!(!strikes.contains(&false), "an ordinary move at {now} ms");
             played(&mobs, mob_entity(0), &mut serial, &mut fragments);
         }
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "{fragments:?}");
         mobs.set_fallen(vec![PLAYER], Vec::new());
         fragments.clear();
+        let mut strikes = Vec::new();
         for now in (FALL_MS..FALL_MS + DOWN_MS).step_by(TICK_MS as usize) {
-            mobs.tick(&[player], now, &Flat, 1);
+            strikes.extend(spares(mobs.tick(&[player], now, &Flat, 1)));
             played(&mobs, mob_entity(0), &mut serial, &mut fragments);
         }
+        assert!(strikes.contains(&false), "its finisher ends him");
         assert!(
             fragments.windows(FINISH.len()).any(|run| run == FINISH),
             "{fragments:?}"

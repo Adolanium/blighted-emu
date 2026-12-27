@@ -214,6 +214,8 @@ pub(super) struct AreaImpact<'a> {
     pub row: &'a str,
     /// The radius of its damage shape, m.
     pub radius_m: f32,
+    /// [`Strike::spares_downed`]
+    pub spares_downed: bool,
 }
 
 /// The hit of a damage row that no clip of a mob names.
@@ -228,6 +230,8 @@ pub(super) struct RowHit<'a> {
     pub beam_block: Option<f32>,
     /// A block does not stop it, whatever its row says.
     pub unblockable: bool,
+    /// [`Strike::spares_downed`]
+    pub spares_downed: bool,
 }
 
 impl<'a> RowHit<'a> {
@@ -239,6 +243,7 @@ impl<'a> RowHit<'a> {
             base_damage: None,
             beam_block: None,
             unblockable: false,
+            spares_downed: false,
         }
     }
 
@@ -259,6 +264,7 @@ impl<'a> RowHit<'a> {
                 hit: None,
                 base_damage: self.base_damage,
                 beam_block: self.beam_block,
+                spares_downed: self.spares_downed,
             }),
         }
     }
@@ -655,6 +661,7 @@ impl SimWorld {
             table: &table,
             row: &row,
             radius_m: impact.radius_m,
+            spares_downed: impact.spares_downed,
         };
         let place = (shot.aim, Some(yaw_rotation(yaw)));
         self.land_area_impact(shot.mob, place, &area, spared, now_ms)
@@ -677,11 +684,13 @@ impl SimWorld {
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
             .filter(|number| Some(*number) != spared)
             .collect();
+        let row = RowHit {
+            spares_downed: impact.spares_downed,
+            ..RowHit::of(impact.table, impact.row)
+        };
         inside
             .into_iter()
-            .filter_map(|target| {
-                self.mob_area_hit(mob, (target, at), (impact.table, impact.row), now_ms)
-            })
+            .filter_map(|target| self.mob_row_hit(mob, (target, at), row, now_ms))
             .collect()
     }
 
@@ -702,18 +711,6 @@ impl SimWorld {
                 (impact_lasting_ms(impact), now_ms),
             );
         }
-    }
-
-    /// The hit of the damage row `(table, row)` of mob `mob` on player `target`, from an area
-    /// at `at`: a hit of the mob, which the player's block and dodge take as any other.
-    pub(super) fn mob_area_hit(
-        &mut self,
-        mob: u64,
-        target: (u64, Position),
-        row: (&str, &str),
-        now_ms: u64,
-    ) -> Option<AttackOutcome> {
-        self.mob_row_hit(mob, target, RowHit::of(row.0, row.1), now_ms)
     }
 
     /// the hit `row` of mob `mob` on mob `target`, from `at`: the slice
@@ -793,7 +790,8 @@ impl SimWorld {
             .collect()
     }
 
-    /// The hit `row` of mob `mob` on player `target`, who stands at `at`.
+    /// The hit `row` of mob `mob` on player `target`, who stands at `at`: the player's block and
+    /// dodge take it as any other hit of the mob.
     pub(super) fn mob_row_hit(
         &mut self,
         mob: u64,
@@ -920,6 +918,7 @@ pub(super) mod tests {
                 hit: None,
                 base_damage: None,
                 beam_block: None,
+                spares_downed: true,
             }),
         }
     }
@@ -1190,6 +1189,7 @@ pub(super) mod tests {
                 table: data.intern(TEST_MOB_TABLE),
                 row: data.intern(EXPLOSION_ROW),
                 radius_m: EXPLOSION_RADIUS_M,
+                spares_downed: false,
                 ownership_component: Some(1),
                 position_component: Some(2),
                 delayed_events: vec![DelayedEvent {

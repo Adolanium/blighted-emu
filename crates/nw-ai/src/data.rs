@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 21;
+const SCHEMA_VERSION: u32 = 22;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -734,6 +734,8 @@ pub struct LauncherShot {
     pub row: NameId,
     /// The row's place in the table.
     pub row_index: u16,
+    /// `m_doNotKillOnDeathsDoor`: its hit does not end a downed player
+    pub spares_downed: bool,
     /// What it spawns where it hits.
     pub impact: Option<LauncherImpact>,
 }
@@ -795,6 +797,8 @@ pub struct LauncherHit {
     pub until_s: f32,
     /// Its collision filter meets the structures of a fort too.
     pub structures: bool,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
 }
 
 /// A beam of a creature (`BeamAttackData`).
@@ -840,6 +844,8 @@ pub struct BeamHit {
     pub every_s: f32,
     /// `m_blockStaminaDamage`.
     pub block_stamina: f32,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
 }
 
 /// A procedural clip of a fragment entry (`CAGE-Damage`, `Homing`): when it runs (seconds after
@@ -1315,6 +1321,8 @@ pub struct ProjectileImpact {
     pub row: NameId,
     /// The `m_radius` of its damage shape, m.
     pub radius_m: f32,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.

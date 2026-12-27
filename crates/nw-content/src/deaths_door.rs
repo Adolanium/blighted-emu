@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Death's door (status effects note 2026-10-31, death's door study 2026-11-01): a player whose
 //! health a hit takes to 0 first goes down for `DeathsDoorTime` (`VitalsBaseData` row `Player`:
-//! 120 s), where a hit after `DeathsDoorDelay` (1 s) kills it, a revive brings it back, and the
-//! end of the time kills it. Game modes with `DisableDeathsDoor` (outpost rush, capture the flag,
-//! the 3v3 arena, battle royale) kill at once, and so does a killer `SkipDeathsDoor` levels
-//! above (`LevelDisparityData`: 10 and more).
+//! 120 s), where a hit after `DeathsDoorDelay` (1 s) kills it unless the hit spares the downed
+//! (a mob's ordinary moves, a volume or shot with `m_doNotKillOnDeathsDoor`), a revive brings it
+//! back, and the end of the time kills it. Game modes with `DisableDeathsDoor` (outpost rush,
+//! capture the flag, the 3v3 arena, battle royale) kill at once, and so does a killer
+//! `SkipDeathsDoor` levels above (`LevelDisparityData`: 10 and more).
 //!
 //! **Observed** (75 community ledgers): 107 of 281 own-player deaths went through it, in quests
 //! and catacombs, never in an outpost rush, a capture the flag, a 3v3 or an invasion; at its end
@@ -27,7 +28,7 @@ const MS_PER_S: f64 = 1_000.0;
 pub struct DeathsDoorRules {
     /// `DeathsDoorTime`, ms; 0: no death's door.
     pub time_ms: u64,
-    /// `DeathsDoorDelay`, ms: how long a downed player takes no hit.
+    /// `DeathsDoorDelay`, ms: how long a downed player takes no hit at all.
     pub delay_ms: u64,
     /// The game modes with `DisableDeathsDoor`, lowercase.
     disabled_modes: HashSet<String>,

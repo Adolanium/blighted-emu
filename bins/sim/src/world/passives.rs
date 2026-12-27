@@ -2527,6 +2527,7 @@ pub(super) mod tests {
     use crate::combat::test_support::{test_data_of, test_source};
     use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
     use crate::mobs::mob_entity;
+    use crate::world::mob_shot::RowHit;
     use crate::world::tests::{
         CELL_M, NOW as FIGHT_MS, connection, hold_block, join, table, test_spawn, tick,
         world_with_spawns,
@@ -2650,6 +2651,7 @@ pub(super) mod tests {
             slice_life_ms: None,
             pulses: Vec::new(),
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -2688,12 +2690,8 @@ pub(super) mod tests {
     /// A hit of the mob's test row lands on player 1.
     fn mob_hits(world: &mut SimWorld, now_ms: u64) {
         let at = world.mobs.get(mob_entity(0)).expect("mob").position;
-        world.mob_area_hit(
-            mob_entity(0),
-            (1, at),
-            (TEST_MOB_TABLE, TEST_MOB_ROW),
-            now_ms,
-        );
+        let row = RowHit::of(TEST_MOB_TABLE, TEST_MOB_ROW);
+        world.mob_row_hit(mob_entity(0), (1, at), row, now_ms);
     }
 
     /// Retail (18 poisonings): the hit of `AI_PoisonOnHit` poisons. Inferred: a blocked one does

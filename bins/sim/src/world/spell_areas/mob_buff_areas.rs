@@ -299,7 +299,11 @@ impl SimWorld {
                     continue;
                 }
                 area.blast_hits.push((index, number));
-                let outcome = self.mob_spell_hit(area, number, (&table, &blast.damage_row), now_ms);
+                let row = RowHit {
+                    spares_downed: blast.spares_downed,
+                    ..RowHit::of(&table, &blast.damage_row)
+                };
+                let outcome = self.mob_row_hit(area.source, (number, area.centre), row, now_ms);
                 self.spell_area_mob_hits.extend(outcome);
             }
         }
@@ -497,6 +501,7 @@ pub(super) mod tests {
             slice_life_ms: None,
             pulses: Vec::new(),
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -512,6 +517,7 @@ pub(super) mod tests {
                 radius_m: 5.0,
                 damage_row: TEST_MOB_ROW.to_owned(),
                 on_impact: false,
+                spares_downed: false,
             }],
             ..spell(id, Some(5.0), BLAST_LASTING_MS, &[])
         }

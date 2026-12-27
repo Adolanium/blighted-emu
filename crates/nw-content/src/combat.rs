@@ -3270,6 +3270,7 @@ mod tests {
             radius_m: 5.0,
             damage_row: "Explosion".to_owned(),
             on_impact: false,
+            spares_downed: false,
         };
         let pulse = PulseVolume {
             every_ms: Some(350),
@@ -3281,6 +3282,7 @@ mod tests {
             hits: PulseTargets::Players,
             needs_sight: false,
             unblockable: false,
+            spares_downed: false,
             shape: PulseShape::Prism {
                 corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
                 height_m: 3.25,

@@ -436,6 +436,7 @@ impl SimWorld {
         let row = RowHit {
             base_damage,
             unblockable: volume.unblockable,
+            spares_downed: volume.spares_downed,
             ..RowHit::of(table, &volume.damage_row)
         };
         let place = (target, area.centre);
@@ -554,6 +555,7 @@ mod tests {
             hits: PulseTargets::Players,
             needs_sight: false,
             unblockable: false,
+            spares_downed: false,
             shape: PulseShape::Prism {
                 corners: vec![[-0.25, 0.5], [0.25, 0.5], [1.25, 3.0], [-1.25, 3.0]],
                 height_m: 3.25,
@@ -772,6 +774,26 @@ mod tests {
         };
         assert_eq!(amount(PulseBase::Fixed(OWN)), OWN);
         assert_ne!(amount(PulseBase::Caster), OWN);
+    }
+
+    /// retail: a boss's `AI_Boss_Victory_Wipe` ended 13 downed players, its volume has no
+    /// `m_doNotKillOnDeathsDoor`
+    #[test]
+    fn a_volume_ends_a_downed_player_unless_it_spares_him() {
+        let hits = |spares_downed: bool| {
+            let volume = PulseVolume {
+                spares_downed,
+                ..round(4.0)
+            };
+            let mut world = boss(boss_spell(3_000, vec![volume]));
+            let near = mob_at(&world);
+            stand(&mut world, near);
+            crate::world::attack::tests::put_at_door(&mut world, 1, (NOW, 0));
+            world.tick_spell_areas(NOW);
+            world.take_spell_area_mob_hits()
+        };
+        assert!(hits(true).is_empty());
+        assert_eq!(hits(false), [AttackOutcome::Killed { target: 1 }]);
     }
 
     #[test]

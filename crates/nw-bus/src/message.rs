@@ -2140,6 +2140,9 @@ pub struct Hit {
     /// A mob's hit that no block stops (its row is `Unblockable` or not `CanBeBlocked`).
     #[serde(default)]
     pub unblockable: bool,
+    /// a mob's hit that does nothing to a player at death's door
+    #[serde(default)]
+    pub spares_downed: bool,
     /// A mob's hit on a player: its row's power level (the player's sim takes the level gap and
     /// plays the hit reaction); 0 for a player's hit.
     #[serde(default)]
@@ -3397,6 +3400,7 @@ mod tests {
             block_raise_milli: 0,
             ranged: false,
             unblockable: false,
+            spares_downed: false,
             power_level: 0,
             hit_stun: 0,
             stagger_milli: 0,
@@ -3414,6 +3418,7 @@ mod tests {
             block_raise_milli: -250,
             ranged: true,
             unblockable: true,
+            spares_downed: true,
             power_level: 2,
             hit_stun: 18,
             stagger_milli: 50_000,

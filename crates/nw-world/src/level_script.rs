@@ -194,6 +194,10 @@ const PULSE_VITALS_BASE: &str = "m_inheritVitalsBaseDamage";
 const PULSE_SOURCE_BASE: &str = "m_inheritSourceBaseDamage";
 /// The field of its damage that takes the row of its spell (Observed name).
 const PULSE_SOURCE_ROW: &str = "m_inheritSourceDamageTableRow";
+/// the field of an `OffenseDamageData` that leaves a downed player be (Observed name).
+/// Observed (build 25810808): set in 323 of the 706 of the spell slices, not in the ones that end
+/// a fight (`AI_Boss_Victory_Wipe`)
+pub const SPARES_DOWNED: &str = "m_doNotKillOnDeathsDoor";
 /// The field of a damage volume that lets a wall stop its hit (Observed name).
 const CHECK_OBSTRUCTIONS: &str = "m_checkObstructions";
 /// The field of a damage volume that lets a block stop its hit (Observed name).
@@ -1215,6 +1219,8 @@ pub struct Explosion {
     pub table: String,
     /// Its damage row ([`DAMAGE_ROW_NAME`]).
     pub row: String,
+    /// [`VolumeDamage::spares_downed`]
+    pub spares_downed: bool,
 }
 
 /// A damage volume with a beat ([`PULSE_VOLUME_TYPE`]).
@@ -1271,6 +1277,8 @@ pub struct VolumeDamage {
     /// (`m_inheritSourceDamageTableRow`): `AI_Evil_Knight_Flamekeeper_Lava_Flow` casts the slice of
     /// the ice spikes.
     pub source_row: bool,
+    /// it does not end a player at death's door (`m_doNotKillOnDeathsDoor`)
+    pub spares_downed: bool,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -2725,6 +2733,7 @@ fn volume_damage(damage: &Element) -> Result<Option<VolumeDamage>, LevelScriptEr
         vitals_base: is_set(damage, PULSE_VITALS_BASE)?,
         source_base: is_set(damage, PULSE_SOURCE_BASE)?,
         source_row: is_set(damage, PULSE_SOURCE_ROW)?,
+        spares_downed: is_set(damage, SPARES_DOWNED)?,
     }))
 }
 
@@ -2990,6 +2999,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     radius_m,
                     table: text(component, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
                     row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
+                    spares_downed: is_set(component, SPARES_DOWNED)?,
                 });
             }
             PULSE_VOLUME_TYPE => read.pulse = damage_pulse(component)?,
@@ -3550,6 +3560,7 @@ pub(crate) mod tests {
                     value(PULSE_BASE, &BASE_DAMAGE.to_be_bytes()),
                     value(PULSE_VITALS_BASE, &[1]),
                     value(PULSE_SOURCE_BASE, &[0]),
+                    value(SPARES_DOWNED, &[1]),
                 ],
             )
         };
@@ -3578,6 +3589,7 @@ pub(crate) mod tests {
                     vitals_base: true,
                     source_base: false,
                     source_row: false,
+                    spares_downed: true,
                 },
                 stops: HitStops::default(),
             })
@@ -3603,6 +3615,7 @@ pub(crate) mod tests {
                 radius_m: Some(PULL_RADIUS_M),
                 table: "DamageTable".to_owned(),
                 row: "GreatAxe_GravityWell_Vortex".to_owned(),
+                spares_downed: false,
             }],
             "only the explosion cast"
         );

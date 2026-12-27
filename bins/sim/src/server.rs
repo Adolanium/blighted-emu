@@ -1716,6 +1716,7 @@ impl Loop {
                     stamina_raise: hit.block_raise(),
                     ranged: hit.ranged,
                     blockable: !hit.unblockable,
+                    spares_downed: hit.spares_downed,
                     power_level: hit.power_level,
                     hit_stun: hit.hit_stun,
                     stagger: hit.stagger(),

@@ -200,6 +200,9 @@ impl<'a> AbilityRows<'a> {
             damage_row: spell.damage_row.clone().filter(|_| own_row_hits),
             slice_life_ms: volumes.and_then(SlicePulses::life_ms),
             structures: prefab.is_some_and(|prefab| sources.structure_slices.contains(&prefab)),
+            spares_downed: volumes
+                .zip(row.damage_table_row.as_deref())
+                .is_some_and(|(volumes, own_row)| volumes.spares_downed(own_row)),
             rain: rain_of(row, sources).map(Box::new),
             touch: volumes.and_then(|volumes| volumes.touch(row)).map(Box::new),
             thrown: self.thrown(row, sources, skipped).map(Box::new),
