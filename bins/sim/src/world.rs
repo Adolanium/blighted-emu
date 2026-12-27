@@ -1890,6 +1890,8 @@ pub struct SimWorld {
     script_batches: Vec<script_events::ScriptBatch>,
     /// The projectiles of ranged and magic attacks on their way to their mob.
     projectile_flights: Vec<projectile::ProjectileFlight>,
+    /// The weapon shots in the air ([`projectile::AirShot`]).
+    shots_in_air: Vec<projectile::AirShot>,
     /// The status effects of friendly ability projectiles on their way to their player.
     effect_flights: Vec<abilities::EffectFlight>,
     /// The spell areas of player abilities, open or still to open.
@@ -2184,6 +2186,7 @@ impl SimWorld {
             swing_hits: HashMap::new(),
             script_batches: Vec::new(),
             projectile_flights: Vec::new(),
+            shots_in_air: Vec::new(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
             thrown_spells: Vec::new(),

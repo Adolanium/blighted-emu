@@ -8,7 +8,7 @@
 //!
 //! **In the air.** A weapon's flying shot meets the first body that it touches on its way, with
 //! each creature where it is and as it stands at that moment ([`SimWorld::shot_flies`]). Retail
-//! does this: of 533 shots of the retail recordings at creatures that moved over 1 m/s, the impact
+//! does this: of 2,273 shots of the retail recordings at creatures that moved over 1 m/s, the impact
 //! lies 0.10 m (middle value) from the hit parts of the creature at its place 0.1 s before the hit,
 //! and 0.29 m from them at its place 0.1 s before the shot; of 240 with 0.3 s of flight or more,
 //! 0.11 m and 0.79 m. A hit scan and a spell's shot take their body when they are fired.
@@ -237,8 +237,6 @@ enum FlightEnd {
     },
     /// A solid of the level.
     Level(LevelStop),
-    /// A weapon's shot in the air: what it meets is found on its way.
-    Air(AirShot),
     /// A shot in the air met the body `target`.
     Struck {
         /// Its number.
@@ -250,9 +248,12 @@ enum FlightEnd {
     },
 }
 
-/// A shot in the air.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct AirShot {
+/// A weapon's shot in the air: what it meets is found on its way.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AirShot {
+    load: ShotLoad,
+    /// The flying spell of the shot and its caster: it opens its inner spells where the shot ends.
+    spell: Option<Box<(SpellRow, Caster)>>,
     shot: Shot,
     line: ShotLine,
     /// Where it ends when it meets no body: on a solid of the level or the terrain, or free.
@@ -265,7 +266,7 @@ struct AirShot {
 /// Where a shot in the air got at a tick.
 enum Flew {
     /// Still in the air.
-    On(ProjectileFlight),
+    On(AirShot),
     /// It met a body.
     Struck(ProjectileFlight),
     /// It met none: it lies on the level, or its flight ended in the air.
@@ -280,26 +281,30 @@ struct Struck {
     volume: Option<MetVolume>,
 }
 
-/// A projectile on its way to what it hits.
+/// What a projectile carries to what it hits.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ProjectileFlight {
+struct ShotLoad {
     attacker: ConnectionRef,
-    end: FlightEnd,
     /// [`ShotHit::damage_id`].
     damage_id: Option<String>,
-    /// When it gets there.
-    land_ms: u64,
     /// [`Shot::with_splash`].
     splash_m: f32,
     /// [`Shot::with_falloff`], with where its shooter stood
     fall: Option<(DamageFalloff, Position)>,
     /// [`ShotHit::effects`].
     effects: Option<(Vec<String>, u64)>,
-    /// The slot key of its projectile entity ([`super::shot_entity`]), when it has one.
+    /// The slot key of its projectile entity ([`super::shot_entity`]), when it has one. The entity
+    /// goes when its own time is up ([`SimWorld::tick_shot_entities`]).
     entity: Option<u64>,
-    /// The flying spell of a weapon's shot in the air and its caster: it opens its inner spells
-    /// where the shot ends.
-    spell: Option<Box<(SpellRow, Caster)>>,
+}
+
+/// A projectile on its way to what it hits.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ProjectileFlight {
+    load: ShotLoad,
+    end: FlightEnd,
+    /// When it gets there.
+    land_ms: u64,
 }
 
 /// A flight of `flight_s` seconds in whole milliseconds.
@@ -592,21 +597,55 @@ impl SimWorld {
         })
     }
 
+    /// Whether `shot` along `line` can meet the mob at `at` with body `body` between `from_m` and
+    /// `to_m` along the ground: its hit volumes, posed, reach that stretch, or its capsule does. A
+    /// mob with a hit box always can: the shot's line says where it stands.
+    fn near_stretch(
+        &self,
+        (mob, at, body): (u64, Position, Capsule),
+        shot: &Shot,
+        (from, aim): ShotLine,
+        (from_m, to_m): (f32, f32),
+    ) -> bool {
+        if self.hit_box_of(mob).is_some() {
+            return true;
+        }
+        let parts = self.mobs.hit_volumes(mob).zip(self.mobs.places(mob));
+        let (middle, reach_m) = match parts {
+            Some(((volumes, _, size), (root, _))) => {
+                (root, volumes_reach_m(volumes, size) * POSED_REACH_SHARE)
+            }
+            None => (at, body.radius_m),
+        };
+        let reach_m = reach_m + shot.radius_m;
+        let (east, north) = (-aim.yaw.sin(), aim.yaw.cos());
+        let (dx, dy) = (middle.x - from.x, middle.y - from.y);
+        let along_m = dx * east + dy * north;
+        (dx * north - dy * east).abs() <= reach_m
+            && along_m >= from_m - reach_m
+            && along_m <= to_m + reach_m
+    }
+
     /// The first body that `shot` of the player `shooter` along `line` meets between `from_m` and
-    /// `to_m` along the ground, with each mob as it is at `now_ms`: a mob with hit volumes by the
-    /// first of them that the shot's sphere touches, any other body by its capsule
+    /// `to_m` along the ground, with each mob of `mobs` as it is at `now_ms`: a mob with hit
+    /// volumes by the first of them that the shot's sphere touches, any other body by its capsule
     /// ([`first_on_line`]).
     fn first_struck(
         &mut self,
         shooter: Entity,
-        (shot, (from, aim)): (&Shot, ShotLine),
+        (shot, line): (&Shot, ShotLine),
         (from_m, to_m): (f32, f32),
+        mobs: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> Option<Struck> {
-        let mobs = self.mob_places_now();
-        let places = self.places_met_by(shooter, mobs);
+        let (from, aim) = line;
+        let near = mobs
+            .iter()
+            .copied()
+            .filter(|&mob| self.near_stretch(mob, shot, line, (from_m, to_m)))
+            .collect();
+        let places = self.places_met_by(shooter, near);
         let places = self.shot_places(&places, from, aim);
-        let (east, north) = (-aim.yaw.sin(), aim.yaw.cos());
         let muzzle = muzzle_of(from);
         let stretch = [from_m, to_m].map(|along_m| {
             let point = point_along(shot, muzzle, aim, along_m);
@@ -615,23 +654,12 @@ impl SimWorld {
         places
             .iter()
             .filter_map(|&(target, at, body)| {
-                let parts = self
-                    .mobs
-                    .hit_volumes(target)
-                    .filter(|_| self.hit_box_of(target).is_none())
-                    .zip(self.mobs.places(target));
-                if let Some(((volumes, _, size), (root, _))) = parts {
-                    let reach_m =
-                        volumes_reach_m(volumes, size) * POSED_REACH_SHARE + shot.radius_m;
-                    let (dx, dy) = (root.x - from.x, root.y - from.y);
-                    let along_m = dx * east + dy * north;
-                    let near = (dx * north - dy * east).abs() <= reach_m
-                        && along_m >= from_m - reach_m
-                        && along_m <= to_m + reach_m;
-                    if !near {
-                        return None;
-                    }
-                    let volumes = self.volumes_now(target, now_ms)?;
+                let posed = self
+                    .hit_box_of(target)
+                    .is_none()
+                    .then(|| self.volumes_now(target, now_ms))
+                    .flatten();
+                if let Some(volumes) = posed {
                     let (volume, share) = first_touched(&volumes, stretch, shot.radius_m)?;
                     return Some(Struck {
                         along_m: from_m + share * (to_m - from_m),
@@ -647,22 +675,22 @@ impl SimWorld {
                 (touch_m <= to_m && along_m + body.radius_m >= from_m).then(|| Struck {
                     along_m: touch_m,
                     target,
-                    on_head: meets_head(shot, (from, aim), target, &alone),
+                    on_head: meets_head(shot, line, target, &alone),
                     volume: None,
                 })
             })
             .min_by(|a, b| a.along_m.total_cmp(&b.along_m))
     }
 
-    /// Flies the shot `air` of `flight` on to where it is at `now_ms`, and opens the inner spells
-    /// of its spell where it ends. `None` when its shooter left.
+    /// Flies the shot `air` on to where it is at `now_ms`, among the mobs `mobs`, and opens the
+    /// inner spells of its spell where it ends. `None` when its shooter left.
     fn shot_flies(
         &mut self,
-        mut flight: ProjectileFlight,
-        air: AirShot,
+        mut air: AirShot,
+        mobs: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> Option<Flew> {
-        let shooter = self.by_connection.get(&flight.attacker).copied()?;
+        let shooter = self.by_connection.get(&air.load.attacker).copied()?;
         let projectile = air.shot.flight?;
         #[allow(
             clippy::cast_precision_loss,
@@ -678,48 +706,44 @@ impl SimWorld {
             .distance_at(flown_s.min(projectile.lifetime_s))
             .min(stop_m);
         let stretch = (air.flown_m, to_m);
-        let struck = self.first_struck(shooter, (&air.shot, air.line), stretch, now_ms);
-        let end = if let Some(struck) = struck {
-            flight.end = FlightEnd::Struck {
-                target: struck.target,
-                on_head: struck.on_head,
-                volume: struck.volume,
-            };
-            ShotEnd::Body {
+        let struck = self.first_struck(shooter, (&air.shot, air.line), stretch, mobs, now_ms);
+        let (end, met) = if let Some(struck) = struck {
+            let end = ShotEnd::Body {
                 target: struck.target,
                 flight_s: flight_time_to(&air.shot, struck.along_m),
-            }
+            };
+            (end, (struck.on_head, struck.volume))
         } else if to_m >= stop_m || flown_s >= range_s {
-            self.on_quest_object(&flight.attacker, air.stop)
+            (
+                self.on_quest_object(&air.load.attacker, air.stop),
+                (false, None),
+            )
         } else {
-            flight.end = FlightEnd::Air(AirShot {
-                flown_m: to_m,
-                ..air
-            });
-            return Some(Flew::On(flight));
+            air.flown_m = to_m;
+            return Some(Flew::On(air));
         };
-        if let Some(spell) = flight.spell.take() {
+        if let Some(spell) = air.spell.take() {
             let (spell, caster) = *spell;
             let (_, aim) = air.line;
             // from the shot: `end` holds how long it flew
             self.open_inner_spells(&caster, &spell, (&air.shot, aim), (end, None), air.fired_ms);
         }
-        Some(match (flight.end, end) {
-            (FlightEnd::Struck { .. }, _) => Flew::Struck(flight),
-            // a solid of a quest object that the player can hit
-            (_, ShotEnd::Body { target, .. }) => Flew::Struck(ProjectileFlight {
-                end: FlightEnd::Struck {
+        let flight = |end| ProjectileFlight {
+            load: air.load,
+            end,
+            land_ms: now_ms,
+        };
+        Some(match end {
+            ShotEnd::Body { target, .. } => {
+                let (on_head, volume) = met;
+                Flew::Struck(flight(FlightEnd::Struck {
                     target,
-                    on_head: false,
-                    volume: None,
-                },
-                ..flight
-            }),
-            (_, ShotEnd::Level { stop, .. }) => Flew::Missed(Some(ProjectileFlight {
-                end: FlightEnd::Level(stop),
-                ..flight
-            })),
-            (_, ShotEnd::Free) => Flew::Missed(None),
+                    on_head,
+                    volume,
+                }))
+            }
+            ShotEnd::Level { stop, .. } => Flew::Missed(Some(flight(FlightEnd::Level(stop)))),
+            ShotEnd::Free => Flew::Missed(None),
         })
     }
 
@@ -737,15 +761,16 @@ impl SimWorld {
         let stop = self.shot_stop(&shot, line, None, &[]);
         tracing::debug!(attacker = ?attacker, damage_id = ?hit.damage_id, aim = ?line.1, stop = ?stop, "player shot");
         let entity = self.shot_entity_of(attacker, &shot, &hit, line, now_ms);
-        let air = AirShot {
+        let load = self.load_of(attacker, (shot, hit), entity);
+        self.shots_in_air.push(AirShot {
+            load,
+            spell: spell.map(Box::new),
             shot,
             line,
             stop,
             fired_ms: now_ms,
             flown_m: 0.0,
-        };
-        self.push_flight(attacker, (shot, hit), (FlightEnd::Air(air), entity), 0.0, now_ms)
-            .spell = spell.map(Box::new);
+        });
     }
 
     /// The player of `attacker` at `position` fires the hit scan `shot` of the attack whose hit is
@@ -966,25 +991,38 @@ impl SimWorld {
         (end, entity): (FlightEnd, Option<u64>),
         flight_s: f32,
         now_ms: u64,
-    ) -> &mut ProjectileFlight {
+    ) {
+        let load = self.load_of(attacker, (shot, hit), entity);
+        self.projectile_flights.push(ProjectileFlight {
+            load,
+            end,
+            land_ms: now_ms.saturating_add(flight_ms(flight_s)),
+        });
+    }
+
+    /// What `shot` with the hit `hit` of the player of `attacker` carries, fired now; `entity` is
+    /// the slot key of its projectile entity.
+    fn load_of(
+        &self,
+        attacker: &ConnectionRef,
+        (shot, hit): (Shot, ShotHit<'_>),
+        entity: Option<u64>,
+    ) -> ShotLoad {
         let shooter = self
             .by_connection
             .get(attacker)
             .and_then(|shooter| self.world.get::<Body>(*shooter))
             .map(|body| body.motion.position());
-        self.projectile_flights.push_mut(ProjectileFlight {
+        ShotLoad {
             attacker: attacker.clone(),
-            end,
             entity,
             damage_id: hit.damage_id.map(str::to_owned),
-            land_ms: now_ms.saturating_add(flight_ms(flight_s)),
             splash_m: shot.splash_m,
             fall: shot.falloff.zip(shooter),
             effects: hit
                 .effects
                 .map(|(effects, source)| (effects.to_vec(), source)),
-            spell: None,
-        })
+        }
     }
 
     /// The line of `shot` that a player standing at `from` fires with `aim` (`bodies`: the mobs
@@ -1100,21 +1138,26 @@ impl SimWorld {
         &mut self,
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let mut due = Vec::new();
+        let (mut due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.projectile_flights)
+            .into_iter()
+            .partition(|flight| now_ms >= flight.land_ms);
+        self.projectile_flights = later;
         let mut results = Vec::new();
-        for flight in std::mem::take(&mut self.projectile_flights) {
-            match flight.end {
-                FlightEnd::Air(air) => match self.shot_flies(flight, air, now_ms) {
-                    Some(Flew::On(flight)) => self.projectile_flights.push(flight),
+        let in_air = std::mem::take(&mut self.shots_in_air);
+        if !in_air.is_empty() {
+            // One list for all shots of the tick: their hits land below, after every shot flew,
+            // so no mob of the list dies while they fly.
+            let mobs = self.mob_places_now();
+            for air in in_air {
+                match self.shot_flies(air, &mobs, now_ms) {
+                    Some(Flew::On(air)) => self.shots_in_air.push(air),
                     Some(Flew::Struck(flight)) => due.push(flight),
                     Some(Flew::Missed(flight)) => {
                         results.push(Ok(AttackOutcome::Missed));
                         due.extend(flight);
                     }
                     None => {}
-                },
-                _ if now_ms >= flight.land_ms => due.push(flight),
-                _ => self.projectile_flights.push(flight),
+                }
             }
         }
         for flight in due {
@@ -1130,7 +1173,7 @@ impl SimWorld {
                     met = self
                         .met_part((&shot, line), target, now_ms)
                         .unwrap_or((on_head, None));
-                    (Some(target), self.shot_hit_shown(flight.entity, target, met.1, now_ms))
+                    (Some(target), self.shot_hit_shown(flight.load.entity, target, met.1, now_ms))
                 }
                 FlightEnd::Struck {
                     target,
@@ -1138,36 +1181,35 @@ impl SimWorld {
                     volume,
                 } => {
                     met = (on_head, volume);
-                    (Some(target), self.shot_hit_shown(flight.entity, target, volume, now_ms))
+                    (Some(target), self.shot_hit_shown(flight.load.entity, target, volume, now_ms))
                 }
-                // [`SimWorld::shot_flies`] ends it before it is due
-                FlightEnd::Air(_) => (None, None),
                 FlightEnd::Level(stop) => {
-                    if let Some(entity) = flight.entity {
+                    if let Some(entity) = flight.load.entity {
                         self.shot_entity_on_level(entity, stop.entity, stop.at, now_ms);
                     }
                     (None, Some(stop.at))
                 }
             };
             let splashed =
-                centre.map_or_else(Vec::new, |centre| self.splashed(&flight, centre, first));
-            if flight.damage_id.as_deref() == Some("Musket_Trap_Toss")
+                centre.map_or_else(Vec::new, |centre| self.splashed(&flight.load, centre, first));
+            if flight.load.damage_id.as_deref() == Some("Musket_Trap_Toss")
                 && let Some(land_at) = centre
             {
-                self.place_musket_trap(&flight.attacker, land_at, now_ms);
+                self.place_musket_trap(&flight.load.attacker, land_at, now_ms);
             }
             // from the shooter's place at the shot to the target at the hit, through the air. of 58
             // far retail shots 42 to 43 fit that way, 32 the way over the ground
             let kept = flight
+                .load
                 .fall
                 .zip(centre)
                 .map_or(1.0, |((falloff, from), at)| falloff.kept(from.distance(at)));
             let first = first.into_iter().map(|target| (target, true));
             for (target, flown_to) in first.chain(splashed.into_iter().map(|other| (other, false)))
             {
-                let Some(damage_id) = &flight.damage_id else {
-                    if let Some((effects, source)) = &flight.effects {
-                        self.spell_effects_on_target(&flight.attacker, target, effects, *source);
+                let Some(damage_id) = &flight.load.damage_id else {
+                    if let Some((effects, source)) = &flight.load.effects {
+                        self.spell_effects_on_target(&flight.load.attacker, target, effects, *source);
                     }
                     continue;
                 };
@@ -1185,11 +1227,11 @@ impl SimWorld {
                     base_damage: None,
                 };
                 let result =
-                    self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);
+                    self.hit_paced(&flight.load.attacker, target, damage_id, None, pace, now_ms);
                 if let (Ok(AttackOutcome::Hit { target, .. }), Some((effects, source))) =
-                    (&result, &flight.effects)
+                    (&result, &flight.load.effects)
                 {
-                    self.spell_effects_on_target(&flight.attacker, *target, effects, *source);
+                    self.spell_effects_on_target(&flight.load.attacker, *target, effects, *source);
                 }
                 results.push(result);
             }
@@ -1220,16 +1262,16 @@ impl SimWorld {
     /// flew to (`flown_to`): mobs, and the PvP foes of its attacker.
     fn splashed(
         &mut self,
-        flight: &ProjectileFlight,
+        load: &ShotLoad,
         centre: Position,
         flown_to: Option<u64>,
     ) -> Vec<u64> {
-        if flight.splash_m <= 0.0 {
+        if load.splash_m <= 0.0 {
             return Vec::new();
         }
         let foes = self
             .by_connection
-            .get(&flight.attacker)
+            .get(&load.attacker)
             .copied()
             .map_or_else(Vec::new, |attacker| self.foe_places(attacker));
         let mobs = self
@@ -1240,7 +1282,7 @@ impl SimWorld {
             foes.into_iter()
                 .map(|(foe, at, _)| (foe, at.horizontal_distance(centre))),
         )
-        .filter(|(other, distance)| Some(*other) != flown_to && *distance <= flight.splash_m)
+        .filter(|(other, distance)| Some(*other) != flown_to && *distance <= load.splash_m)
         .map(|(other, _)| other)
         .collect()
     }
