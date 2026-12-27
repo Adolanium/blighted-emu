@@ -100,6 +100,7 @@ use self::beams::BeamBones;
 pub use self::beams::{BeamAim, BeamOrder};
 use self::walk_start::{WalkStart, WalkStep};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
+use crate::mob_leap::{LeapCurve, LeapRun};
 use crate::mobs::{
     CreatureBody, DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, WornBody, body_centre, to_world,
     turned_off,
@@ -325,6 +326,9 @@ const MICROS_PER_MS: u128 = 1_000;
 const DAMAGE_CLIP: &str = "CAGE-Damage";
 const DAMAGE_ROW_PARAM: &str = "DamageTableRow";
 const COLLISION_OFF_CLIP: &str = "DisableCollision";
+/// the clip of a leap to a place, and the param of how it goes there ([`crate::mob_leap`])
+const LEAP_CLIP: &str = "NavLinkTraversal";
+const LEAP_LERP_PARAM: &str = "LerpType";
 /// turns the collision with other characters off
 const ACTOR_COLLISION_PARAM: &str = "ModifyActorCollision";
 /// Puts the body that it names in the place of the mob's body, at its start. Observed: the client
@@ -495,6 +499,10 @@ struct Names {
     beam_name: Option<NameId>,
     homing_clip: Option<NameId>,
     collision_off_clip: Option<NameId>,
+    leap_clip: Option<NameId>,
+    leap_lerp: Option<NameId>,
+    /// the fact of the place a tree picked for a leap
+    leap_place: Option<KeyId>,
     actor_collision: Option<NameId>,
     body_clip: Option<NameId>,
     body_name: Option<NameId>,
@@ -644,6 +652,9 @@ impl MobAi {
             beam_name: name(BEAM_NAME),
             homing_clip: name(HOMING_CLIP),
             collision_off_clip: name(COLLISION_OFF_CLIP),
+            leap_clip: name(LEAP_CLIP),
+            leap_lerp: name(LEAP_LERP_PARAM),
+            leap_place: key(EngineKey::NavLinkEndPos.name()),
             actor_collision: name(ACTOR_COLLISION_PARAM),
             body_clip: name(BODY_CLIP),
             body_name: name(BODY_NAME_PARAM),
@@ -2257,6 +2268,8 @@ struct MindState {
     passed_ms: Option<(u64, u64)>,
     /// The root motion of the CAGE action it plays, when the action's animation moves it.
     root: Option<RootRun>,
+    /// its leap to the place its tree picked
+    leap: Option<LeapRun>,
     /// The way it walks around solids to its motion's goal ([`nw_sim_core::way_search`]).
     path: Option<PathPlan>,
     /// The closed cells of the walk map that it walks over now.
@@ -3447,7 +3460,13 @@ impl MindState {
         self.collision_off_ms.clear();
         self.homing.clear();
         self.root = None;
+        self.cancel_leap(now_ms);
         self.rest_beam_bones();
+    }
+
+    /// a leap that has not left the ground never does; one in the air still lands
+    fn cancel_leap(&mut self, now_ms: u64) {
+        self.leap = self.leap.filter(|leap| now_ms >= leap.takeoff_ms());
     }
 
     /// the move that a walk shows runs its triggers; one that goes on starts none anew
@@ -3519,6 +3538,23 @@ impl MindState {
         now_ms: u64,
         rooted: bool,
     ) {
+        // a rooted mob does not take off
+        if rooted {
+            self.cancel_leap(now_ms);
+        }
+        // in the air the leap carries the body, over every floor, solid and closed place
+        if let Some(leap) = self.leap
+            && let Some(place) = leap.place(now_ms)
+        {
+            self.homing.clear();
+            self.root = None;
+            (*at, self.yaw) = (place, leap.yaw());
+            self.turned = true;
+            if leap.landed(now_ms) {
+                self.leap = None;
+            }
+            return;
+        }
         // The start of a walk moves by its root ([`walk_start`]).
         if self.motion.is_some_and(|motion| motion.start.is_none()) {
             // The steps that the move takes pass by the root.
@@ -4209,6 +4245,41 @@ impl MindState {
                 .clone()?;
             Some(RootRun::new(motion, multiplier * self.scale, now_ms))
         });
+    }
+
+    /// `action` starts a leap from `from` to `to`, when the body's entry has a leap clip that
+    /// retail showed the path of ([`LeapCurve`])
+    fn start_leap(
+        &mut self,
+        ai: &MobAi,
+        tags: &[NameId],
+        action: u32,
+        (from, to): (Position, Position),
+        now_ms: u64,
+    ) {
+        let Some(cage) = ai.cage_action(action) else {
+            return;
+        };
+        let has_tag = |tag| tags.contains(&tag);
+        let clip = cage.variant(&has_tag).and_then(|entry| {
+            entry
+                .windows
+                .iter()
+                .find(|window| Some(window.kind) == ai.names.leap_clip)
+        });
+        let (Some(clip), Some(adb)) = (
+            clip,
+            ai.arch(self.archetype)
+                .and_then(|arch| arch.animation_database),
+        ) else {
+            return;
+        };
+        let lerp = param_of(clip, ai.names.leap_lerp).map_or("", |name| ai.name(name));
+        let Some(curve) = LeapCurve::of(ai.name(adb), ai.name(cage.fragment), lerp) else {
+            return;
+        };
+        self.leap = Some(LeapRun::new(curve, from, to, now_ms));
+        self.turn = None;
     }
 
     /// The changes of its body in the clips `windows` of an action that starts at `now_ms`
@@ -5187,6 +5258,7 @@ impl TreeMind {
                 passed_ms: None,
                 worn: WornBodies::default(),
                 root: None,
+                leap: None,
                 path: None,
                 crossing: None,
                 next_path_ms: 0,
@@ -7024,6 +7096,8 @@ impl TreeMind {
         }
         let state = &mut self.state;
         state.stop_moving();
+        // the dead do not take off
+        state.cancel_leap(now_ms);
         if !state.last_move {
             state.end_last_move(now_ms);
         }
@@ -7402,6 +7476,11 @@ impl TreeMind {
                     self.state.start_aim(ai.data(), slot, node);
                     self.state
                         .play(ai, tags, slot, task, action, done_at_ms, turn_rad, now_ms);
+                    let picked = ai.names.leap_place.and_then(|key| self.brain.fact(key));
+                    if let Some(Value::Vec3(spot)) = picked {
+                        self.state
+                            .start_leap(ai, tags, action, (at, position_of(spot)), now_ms);
+                    }
                     if let Some(swing) = &mut self.state.open_swing {
                         swing.spares_downed = !ends_downed(ai, node);
                     }
@@ -10302,6 +10381,51 @@ mod tests {
             (at.horizontal_distance(target) - TEST_STOP_M).abs() < 1e-3,
             "at the stop distance: {at:?}"
         );
+    }
+
+    #[test]
+    fn a_gorilla_pounce_carries_it_over_a_wall_to_the_picked_place() {
+        const TICK_MS: usize = 33;
+        const END_MS: u64 = 2_000;
+        let data = AiData::load(&nw_content::layout::repo_layout())
+            .expect("run `content-tool ai-data` first");
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::default());
+        let (archetype, action) = ai
+            .data()
+            .archetypes
+            .iter()
+            .zip(0u32..)
+            .find_map(|(arch, number)| {
+                let adb = ai.name(arch.animation_database?);
+                let grid = &ai.data().grids[arch.grid? as usize];
+                let (_, action) = grid.tasks.iter().find(|(_, action)| {
+                    ai.cage_action(*action)
+                        .is_some_and(|cage| ai.name(cage.fragment) == "Pounce")
+                })?;
+                adb.ends_with("/npc_gorilla_anims.adb")
+                    .then_some((number, *action))
+            })
+            .expect("a gorilla that pounces");
+        let spot = Position {
+            z: START.z + 4.0,
+            ..east(6.0)
+        };
+        let after = |rooted: bool| {
+            let mut mind = TreeMind::new(&ai, archetype, START, 0.0, 1, None).expect("a tree");
+            mind.state.start_leap(&ai, &[], action, (START, spot), 0);
+            let mut at = START;
+            for now in (0..=END_MS).step_by(TICK_MS) {
+                mind.state
+                    .home_in(&ai, &mut at, Some(spot), &[], &Wall, now, rooted);
+            }
+            at
+        };
+        let landed = after(false);
+        assert!(
+            landed.horizontal_distance(spot) < 1e-3 && (landed.z - spot.z).abs() < 1e-3,
+            "{landed:?}"
+        );
+        assert_eq!(after(true), START, "a rooted one does not take off");
     }
 
     /// live 2026-12-25 02:09:10: a hound's homing bite went from 2.93 to 0.12 m of the player's middle.

@@ -1934,7 +1934,7 @@ mod tests {
         use nw_content::combat::SpellPlace;
         use nw_content::generated::SpellData;
         use nw_content::player_abilities::SpellRow;
-        use nw_sim_core::{mob_hit, structure_armor_share};
+        use nw_sim_core::{mob_hit, mob_hit_armor_share};
 
         use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, test_data_of, test_source};
         use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
@@ -2001,7 +2001,7 @@ mod tests {
             }
             let left = world.structure_health(claim).expect("the claim");
             let lost = f64::from(CLAIM_HEALTH) * (1.0 - left);
-            let kept = 1.0 - structure_armor_share(CLAIM_ARMOR, GEAR_SCORE);
+            let kept = 1.0 - mob_hit_armor_share(CLAIM_ARMOR, GEAR_SCORE);
             (lost, f64::from(whole) * kept)
         };
         let (lost, wanted) = lost_to(true, NEAR);
