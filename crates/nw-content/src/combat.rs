@@ -228,6 +228,9 @@ impl CardVitals {
 const DOOR_MS_PER_S: f64 = 1_000.0;
 /// the longest death's door that a mob goes to, s. the longest that ends by its time is 30
 const LONGEST_DOOR_S: f64 = 60.0;
+/// the rows with a door of hours whose end comes: a player pulls the azoth out of Isabella as she
+/// lies there, and her last move kills her 18.25 s after its start (`Death_Interact_End`)
+const ENDED_DOORS: [&str; 1] = ["Isabella_DG_ShatterMtn_Phase2_00"];
 
 /// A mob type.
 #[derive(Debug, Clone, PartialEq)]
@@ -264,13 +267,14 @@ pub struct MobType {
     pub door_ms: u64,
 }
 
-/// a `DeathsDoorTime` of `seconds` in ms.
+/// a `DeathsDoorTime` of `seconds` of the row `vitals_id` in ms.
 ///
-/// the doors of hours are those of the two tigers of Ebonscale, the arms of a leviathan, Isabella and
-/// Yonas (9,999 and 99,999 s): only a signal of their fight ends one, and the sim does not send all of
-/// them. these die at health 0, or nobody could end the fight
-fn door_ms_of(seconds: Option<f64>) -> u64 {
-    let seconds = seconds.filter(|seconds| *seconds <= LONGEST_DOOR_S);
+/// only a signal of the fight ends a door of hours (9,999 and 99,999 s), and the sim does not send
+/// those of the two tigers of Ebonscale, the arms of a leviathan and Yonas. these die at health 0, or
+/// nobody could end the fight
+fn door_ms_of(vitals_id: &str, seconds: Option<f64>) -> u64 {
+    let ends = ENDED_DOORS.contains(&vitals_id);
+    let seconds = seconds.filter(|seconds| ends || *seconds <= LONGEST_DOOR_S);
     // whole seconds or parts of one: a u64 holds it
     seconds.map_or(0, |seconds| (seconds * DOOR_MS_PER_S) as u64)
 }
@@ -1548,7 +1552,7 @@ impl CombatSource {
                                 .difficulty_tier_override
                                 .and_then(|tier| u32::try_from(tier).ok()),
                             taken_by_type: taken_by_type(row, &damage_types),
-                            door_ms: door_ms_of(row.deaths_door_time),
+                            door_ms: door_ms_of(&row.vitals_id, row.deaths_door_time),
                         },
                     )
                 })
@@ -2940,11 +2944,15 @@ mod tests {
         }
     }
 
-    /// game data: 6 s of a skeleton, 9.2 s of Imhotep, 9,999 s of a tiger of Ebonscale
+    /// game data: 6 s of a skeleton, 9.2 s of Imhotep, 9,999 s of a tiger of Ebonscale and Isabella
     #[test]
-    fn a_door_of_hours_is_none() {
+    fn a_door_of_hours_is_none_but_that_of_isabella() {
+        const TIGER: &str = "Corrupted_Tiger_Named_DG_Ebonscale_00_01";
+        const ISABELLA: &str = "Isabella_DG_ShatterMtn_Phase2_00";
         let doors = [None, Some(6.0), Some(9.2), Some(9_999.0)];
-        assert_eq!(doors.map(door_ms_of), [0, 6_000, 9_200, 0]);
+        let of = |row: &str| doors.map(|seconds| door_ms_of(row, seconds));
+        assert_eq!(of(TIGER), [0, 6_000, 9_200, 0]);
+        assert_eq!(of(ISABELLA), [0, 6_000, 9_200, 9_999_000]);
     }
 
     #[test]

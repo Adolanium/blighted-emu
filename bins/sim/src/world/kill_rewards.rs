@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(state(&mut world, HELPER).0, SHARED);
     }
 
-    /// a tiger lies 9999 s: the hits that felled it must still credit when it ends
+    /// isabella lies until a player pulls: the hits that felled her must still credit when she ends
     #[test]
     fn a_long_door_keeps_the_credit_of_the_fall() {
         use crate::mobs::tests::{door_combat, reads_its_vitals_state};
