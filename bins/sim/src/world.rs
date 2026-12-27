@@ -20478,7 +20478,10 @@ pub(crate) mod tests {
             // Remote first states carry 7f 7f 7f, half a step below the anchor.
             vec![
                 (1, 0.0),
-                (GHOST_NUMBER, 10.0 + nw_messages::offset_metres(0x7f))
+                (
+                    GHOST_NUMBER,
+                    10.0 + nw_messages::offset_metres(0x7f, nw_messages::NORMAL_QUANTIZATION)
+                )
             ]
         );
         let later = tick(&mut world, NOW + GHOST_TTL_MS + 1).messages;

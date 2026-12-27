@@ -23,7 +23,7 @@ use nw_content::creature_animations::{
 };
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::{
-    AlcStamp, FRAG_TAGS_LEN, InputPosition, LayerEntry, MobAnimation, MobStep, OWN_SPEED,
+    AlcStamp, Anchor, FRAG_TAGS_LEN, InputPosition, LayerEntry, MobAnimation, MobStep, OWN_SPEED,
     ScopeEntry, StepPlace, StepScope,
 };
 pub(super) use nw_sim_core::yaw_toward;
@@ -972,8 +972,8 @@ pub(super) struct MobFrame {
     pub(super) animation: Option<MobAnimation>,
     /// Where it faces (yaw, radians), once it turned.
     pub(super) facing: Option<f32>,
-    /// The `pos10` its states' offsets start from (a card carries it with the offset).
-    pub(super) anchor: Option<InputPosition>,
+    /// The anchor its states' offsets start from (a card carries it with the offset).
+    pub(super) anchor: Option<Anchor>,
     /// The new state of this tick.
     pub(super) step: Option<MobStep>,
     /// Its alert started this tick: it stands for [`ALERT_MS`].
@@ -995,8 +995,8 @@ struct MobTimeline {
     last_state_ms: u64,
     /// The position of its newest state.
     position: Position,
-    /// The `pos10` its states' offsets start from ([`StepPlace`]).
-    anchor: Option<InputPosition>,
+    /// The anchor its states' offsets start from ([`StepPlace`]).
+    anchor: Option<Anchor>,
     last_moved_ms: Option<u64>,
     born_ms: u64,
     fragment: Fragment,
@@ -1058,7 +1058,8 @@ impl MobTimeline {
             id: CARD_STATE_ID,
             last_state_ms: now_ms,
             position,
-            anchor: InputPosition::from_metres(position.x, position.y, position.z),
+            anchor: InputPosition::from_metres(position.x, position.y, position.z)
+                .map(Anchor::normal),
             last_moved_ms: None,
             born_ms: now_ms,
             fragment: Fragment::Spawn,
@@ -1559,8 +1560,8 @@ impl MobTimeline {
             .flatten()
             .map(|at| {
                 let place = StepPlace::of(self.anchor, at);
-                if let StepPlace::Anchor(anchor) = place {
-                    self.anchor = Some(anchor);
+                if let StepPlace::Anchor(pos10) = place {
+                    self.anchor = Some(Anchor::normal(pos10));
                 }
                 place
             });

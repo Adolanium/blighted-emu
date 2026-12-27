@@ -146,8 +146,9 @@ const SLAYER_LAYERS_CHILD: usize = 47;
 /// The slayer layers a state with the layers carries ([`SLAYER_LAYERS_CHILD`]).
 pub const CARRIED_SLAYER_LAYERS: u8 = 4;
 /// Slot 0 child of the movement quantization of the client's interpolation (`quantization`, a
-/// big-endian `float`; client settings `javelin.alc-interpolation.normal-movement-quantization`
-/// `FUN_1400ec870` and `...encumbered-movement-quantization` `FUN_1400ec7d0`).
+/// big-endian `float`: the half range of `worldPosRel` in metres, [`Anchor::half_range`]; client
+/// settings `javelin.alc-interpolation.normal-movement-quantization` `FUN_1400ec870` and
+/// `...encumbered-movement-quantization` `FUN_1400ec7d0`).
 const QUANTIZATION_CHILD: usize = 53;
 /// The quantization of a character that is not encumbered: 2.0 in every first state but 82 of
 /// 13,069 own and 42,636 remote (Observed, 1,267 retail ledgers).
@@ -274,17 +275,21 @@ fn fighting_child(fighting: bool) -> (usize, Vec<u8>) {
 }
 /// A `worldPosRel` that puts the entity at its `pos10`.
 const AT_ANCHOR: [u8; POS3_LEN] = [0xff; POS3_LEN];
-/// The span of the `worldPosRel` steps of one axis, in metres: 255 steps over 4 m.
-const POS_REL_SPAN_M: f32 = 4.0;
-/// The `worldPosRel` steps of [`POS_REL_SPAN_M`].
-const POS_REL_SPAN_STEPS: f32 = 255.0;
-/// One `worldPosRel` step, in metres: 4/255 m (Observed fit, movement study 2026-09-20: at each
+/// The `worldPosRel` steps of one axis, over twice the half range.
+const POS_REL_STEPS: f32 = 255.0;
+/// One `worldPosRel` step of an entity that is not encumbered, in metres: 4/255 m
+/// (Observed fit, movement study 2026-09-20: at each
 /// new `pos10` after a steady walk, the old `pos10` plus the last offset plus one state's step
 /// lands on the new `pos10` with a step of median 0.015695 m over 889 anchor changes of the
 /// newchar capture and 0.01566 to 0.01572 m in each of the ten clean run and walk captures; with
 /// the 2.1/127 m read before, every offset overshot and each new `pos10` pulled the own player
 /// back by 0.08 to 0.14 m).
-pub const POS_REL_STEP_M: f32 = POS_REL_SPAN_M / POS_REL_SPAN_STEPS;
+pub const POS_REL_STEP_M: f32 = pos_rel_step_m(NORMAL_QUANTIZATION);
+
+/// One `worldPosRel` step at `half_range`, m.
+const fn pos_rel_step_m(half_range: f32) -> f32 {
+    half_range * (2.0 / POS_REL_STEPS)
+}
 /// `scopeData` with only the FullBody scope (bit 0).
 const FULL_BODY_SCOPE: u64 = 1;
 /// The playback speed of a scope entry that plays at its own speed ([`ScopeEntry::speed`]).
@@ -548,6 +553,34 @@ pub enum StepScope {
     Changed(MobAnimation),
 }
 
+/// What the offsets of an entity's states start from, as a client keeps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Anchor {
+    /// The last `pos10` it got.
+    pub pos10: InputPosition,
+    /// The half range of `worldPosRel`, m: the last [`QUANTIZATION_CHILD`] it got. The client reads
+    /// a whole state before it places it (`FUN_14485b680`, `FUN_142a2bc70`), so a new one counts
+    /// for the offset of its own state.
+    pub half_range: f32,
+}
+
+impl Anchor {
+    /// The anchor of an entity that is not encumbered: every mob, and most players.
+    pub const fn normal(pos10: InputPosition) -> Self {
+        Self {
+            pos10,
+            half_range: NORMAL_QUANTIZATION,
+        }
+    }
+
+    /// The place `offset` puts the entity at, m.
+    pub fn moved(self, offset: [u8; POS3_LEN]) -> [f32; POS3_LEN] {
+        let [dx, dy, dz] = relative_metres(offset, self.half_range);
+        let from = self.pos10;
+        [from.x + dx, from.y + dy, from.z() + dz]
+    }
+}
+
 /// Where a state puts an entity that moved: the client keeps the last `pos10` it got for the
 /// entity and puts it at that place plus the state's `worldPosRel` offset ("Absolute portion in
 /// delta compression"; own-player-position note). Retail moves a walking mob by offsets and sends
@@ -573,9 +606,9 @@ pub enum StepPlace {
 }
 
 impl StepPlace {
-    /// The place `at` for a client whose `pos10` for the entity is `anchor`: an offset when it is
-    /// within reach of the anchor on every axis, else a new anchor.
-    pub fn of(anchor: Option<InputPosition>, at: InputPosition) -> Self {
+    /// The place `at` for a client that has `anchor` for the entity: an offset when it is within
+    /// reach of the anchor on every axis, else a new anchor.
+    pub fn of(anchor: Option<Anchor>, at: InputPosition) -> Self {
         anchor
             .and_then(|anchor| offset_from(anchor, at))
             .map_or(Self::Anchor(at), Self::Offset)
@@ -604,8 +637,8 @@ impl StepPlace {
 /// on keeps the same anchor as the others; a new `pos10` at `at` when it is out of reach.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CardPlace {
-    /// The `pos10` of the entity's later states, when it has one.
-    pub anchor: Option<InputPosition>,
+    /// The anchor of the entity's later states, when it has one.
+    pub anchor: Option<Anchor>,
     /// Where it is.
     pub at: InputPosition,
 }
@@ -615,7 +648,7 @@ impl CardPlace {
     /// else `at` with no offset (the entity stands at its `pos10`).
     fn resolved(self) -> (InputPosition, Option<[u8; POS3_LEN]>) {
         self.anchor
-            .and_then(|anchor| Some((anchor, Some(offset_from(anchor, self.at)?))))
+            .and_then(|anchor| Some((anchor.pos10, Some(offset_from(anchor, self.at)?))))
             .unwrap_or((self.at, None))
     }
 
@@ -628,24 +661,24 @@ impl CardPlace {
     }
 }
 
-/// One axis of a non-sentinel ALC offset. Slot 0 child 53 gives the half
-/// range (2 metres). Only the *whole* ff ff ff vector is special.
-pub fn offset_metres(byte: u8) -> f32 {
-    POS_REL_STEP_M * f32::from(byte) - POS_REL_SPAN_M * 0.5
+/// One axis of a non-sentinel ALC offset at the half range `half_range`
+/// (slot 0 child 53). Only the *whole* ff ff ff vector is special.
+pub fn offset_metres(byte: u8, half_range: f32) -> f32 {
+    pos_rel_step_m(half_range) * f32::from(byte) - half_range
 }
 
 /// Client 25810808, 0x142a28350 -> 0x1417171d0. Decode before adding to
 /// pos10, keeping Z in metres until the next absolute position.
-pub fn relative_metres(offset: [u8; POS3_LEN]) -> [f32; POS3_LEN] {
+pub fn relative_metres(offset: [u8; POS3_LEN], half_range: f32) -> [f32; POS3_LEN] {
     if offset == AT_ANCHOR {
         [0.; POS3_LEN]
     } else {
-        offset.map(offset_metres)
+        offset.map(|byte| offset_metres(byte, half_range))
     }
 }
 
 /// The offset to a position already stored as a pos10.
-pub fn offset_from(anchor: InputPosition, at: InputPosition) -> Option<[u8; POS3_LEN]> {
+pub fn offset_from(anchor: Anchor, at: InputPosition) -> Option<[u8; POS3_LEN]> {
     offset_from_metres(anchor, [at.x, at.y, at.z()])
 }
 
@@ -653,21 +686,18 @@ pub fn offset_from(anchor: InputPosition, at: InputPosition) -> Option<[u8; POS3
 /// The server still has full precision XYZ here. Rounding Z to another
 /// pos10 before taking the difference introduces a second quantization.
 /// Nearest rounding is a server choice, only the decoder is known exactly.
-pub fn offset_from_metres(
-    anchor: InputPosition,
-    [x, y, z]: [f32; POS3_LEN],
-) -> Option<[u8; POS3_LEN]> {
-    const RANGE: f32 = POS_REL_SPAN_M * 0.5;
+pub fn offset_from_metres(anchor: Anchor, [x, y, z]: [f32; POS3_LEN]) -> Option<[u8; POS3_LEN]> {
+    let Anchor { pos10, half_range } = anchor;
     let step = |d: f32| {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "bounded to the 256 representation levels"
         )]
-        (d.abs() <= RANGE)
-            .then(|| ((d + RANGE) * (POS_REL_SPAN_STEPS / POS_REL_SPAN_M)).round() as u8)
+        (d.abs() <= half_range)
+            .then(|| ((d + half_range) * (POS_REL_STEPS / (2.0 * half_range))).round() as u8)
     };
-    let delta = [x - anchor.x, y - anchor.y, z - anchor.z()];
+    let delta = [x - pos10.x, y - pos10.y, z - pos10.z()];
     let offset = [step(delta[0])?, step(delta[1])?, step(delta[2])?];
     if offset == AT_ANCHOR {
         // The positive corner would be read as no displacement.
@@ -680,11 +710,13 @@ pub fn offset_from_metres(
             .map(|i| (v[i] - delta[i]).powi(2))
             .sum::<f32>()
     };
-    Some(if err([0.; POS3_LEN]) <= err(relative_metres(offset)) {
-        AT_ANCHOR
-    } else {
-        offset
-    })
+    Some(
+        if err([0.; POS3_LEN]) <= err(relative_metres(offset, half_range)) {
+            AT_ANCHOR
+        } else {
+            offset
+        },
+    )
 }
 
 /// One later state of a mob (sailor-movement note, section 5; mob-animation note, section 5).
@@ -1777,30 +1809,42 @@ impl AlcState {
         })
     }
 
-    /// The slot-0 `worldPosRel` offset of the body, when it sends one.
-    pub fn offset(&self) -> Option<[u8; POS3_LEN]> {
+    /// The bytes of the slot-0 child `wanted` of `N` bytes, when the body sends it.
+    fn slot0_child<const N: usize>(&self, wanted: usize) -> Option<[u8; N]> {
         let walked = walk(&mut Reader::new(&self.bytes)).ok()?;
         let (_, range) = walked
             .slot0_ranges
             .into_iter()
-            .find(|(child, _)| *child == POS_REL_CHILD)?;
+            .find(|(child, _)| *child == wanted)?;
         self.bytes.get(range)?.try_into().ok()
     }
 
-    /// Where the body puts its entity for a client whose `pos10` of the entity is `anchor`, as
-    /// the client does: the body's own `pos10`, else `anchor`, plus the body's offset. `None` when
-    /// the body sends no place, or only an offset and the client has no `pos10`.
-    pub fn place(&self, anchor: Option<InputPosition>) -> Option<InputPosition> {
-        let offset = self.offset();
-        let base = match (self.pos10, offset) {
-            (Some(pos10), _) => pos10,
-            (None, Some(_)) => anchor?,
-            (None, None) => return None,
+    /// The slot-0 `worldPosRel` offset of the body, when it sends one.
+    pub fn offset(&self) -> Option<[u8; POS3_LEN]> {
+        self.slot0_child(POS_REL_CHILD)
+    }
+
+    /// What a client that had `before` for the entity has after the body: the body's own `pos10`
+    /// and half range, each else the one before. `None` while it has no `pos10`.
+    pub fn anchor(&self, before: Option<Anchor>) -> Option<Anchor> {
+        let sent = self.slot0_child(QUANTIZATION_CHILD).map(f32::from_be_bytes);
+        Some(Anchor {
+            pos10: self.pos10.or(before.map(|before| before.pos10))?,
+            half_range: sent
+                .or(before.map(|before| before.half_range))
+                .unwrap_or(NORMAL_QUANTIZATION),
+        })
+    }
+
+    /// Where the body puts its entity for a client that had `before` for it, as the client does:
+    /// its [`Self::anchor`] plus the body's offset. `None` when the body sends no place, or only an
+    /// offset and the client has no `pos10`.
+    pub fn place(&self, before: Option<Anchor>) -> Option<InputPosition> {
+        let Some(offset) = self.offset() else {
+            return self.pos10;
         };
-        let Some([dx, dy, dz]) = offset.map(relative_metres) else {
-            return Some(base);
-        };
-        InputPosition::from_metres(base.x + dx, base.y + dy, base.z() + dz)
+        let [x, y, z] = self.anchor(before)?.moved(offset);
+        InputPosition::from_metres(x, y, z)
     }
 
     /// The state of an awake mob at rest at the origin with `stamina_segments` of its guard
@@ -4207,11 +4251,12 @@ mod tests {
     const SAILOR_RAW_Z: u16 = 11329;
     #[test]
     fn a_move_within_reach_is_an_offset_from_the_anchor() {
-        let anchor = InputPosition::from_metres(477.096_92, 847.669_86, 89.417_86).expect("anchor");
+        let pos10 = InputPosition::from_metres(477.096_92, 847.669_86, 89.417_86).expect("anchor");
+        let anchor = Anchor::normal(pos10);
         let at = |dx: f32, dy: f32| {
-            InputPosition::from_metres(anchor.x + dx, anchor.y + dy, anchor.z()).expect("at")
+            InputPosition::from_metres(pos10.x + dx, pos10.y + dy, pos10.z()).expect("at")
         };
-        assert_eq!(offset_from(anchor, anchor), Some(AT_ANCHOR), "no step");
+        assert_eq!(offset_from(anchor, pos10), Some(AT_ANCHOR), "no step");
         assert_eq!(offset_from(anchor, at(-2., 0.)).map(|o| o[0]), Some(0));
         assert_eq!(offset_from(anchor, at(2., 0.)).map(|o| o[0]), Some(255));
         assert_eq!(offset_from(anchor, at(1.99, 0.)).map(|o| o[0]), Some(254));
@@ -4237,23 +4282,86 @@ mod tests {
             at: at(0.5, -0.5),
         }
         .children();
-        assert_eq!(pos10, anchor);
+        assert_eq!(pos10, anchor.pos10);
         assert_eq!(children[0], near.children()[0]);
         assert_eq!(children[1].0, POS10_CHILD);
     }
 
     #[test]
     fn only_a_complete_ff_vector_is_at_the_anchor() {
-        assert_eq!(relative_metres([255; 3]), [0.; 3]);
-        assert_eq!(relative_metres([255, 0, 127]), [2., -2., -0.007843018]);
-        assert!((offset_metres(128) - 2. / 255.).abs() < 1e-6);
-        let anchor = InputPosition::from_metres(0., 0., 100.).unwrap();
-        assert_eq!(offset_from_metres(anchor, [2., 2., anchor.z() + 2.]), None);
-        assert_eq!(offset_from_metres(anchor, [f32::NAN, 0., 0.]), None);
-        for b in 0..=255 {
-            let xyz = [offset_metres(b), -2., anchor.z() + offset_metres(128)];
-            assert_eq!(offset_from_metres(anchor, xyz), Some([b, 0, 128]));
+        const NORMAL: f32 = NORMAL_QUANTIZATION;
+        assert_eq!(relative_metres([255; 3], NORMAL), [0.; 3]);
+        assert_eq!(
+            relative_metres([255, 0, 127], NORMAL),
+            [2., -2., -0.007843018]
+        );
+        assert!((offset_metres(128, NORMAL) - 2. / 255.).abs() < 1e-6);
+        let pos10 = InputPosition::from_metres(0., 0., 100.).unwrap();
+        for half_range in [NORMAL, ENCUMBERED_QUANTIZATION] {
+            let anchor = Anchor { pos10, half_range };
+            let corner = [half_range, half_range, pos10.z() + half_range];
+            assert_eq!(offset_from_metres(anchor, corner), None);
+            assert_eq!(offset_from_metres(anchor, [f32::NAN, 0., 0.]), None);
+            let beyond = [half_range * 1.01, 0., pos10.z()];
+            assert_eq!(offset_from_metres(anchor, beyond), None);
+            for b in 0..=255 {
+                let xyz = anchor.moved([b, 0, 128]);
+                assert_eq!(offset_from_metres(anchor, xyz), Some([b, 0, 128]));
+            }
         }
+    }
+
+    #[test]
+    fn a_half_range_counts_for_the_offset_of_its_own_state() {
+        let pos10 = InputPosition::from_metres(500., 800., 90.).expect("finite");
+        let state = |place, quantization| {
+            let extras = PlayerExtras {
+                quantization,
+                ..PlayerExtras::NONE
+            };
+            AlcState::own_step(
+                STAMP,
+                Some(place),
+                None,
+                false,
+                None,
+                OwnTurn::default(),
+                None,
+            )
+            .and_then(|step| step.with_extras(extras))
+            .expect("state")
+        };
+        let offset = [0, 128, 128];
+        let east = |anchor: Option<Anchor>, state: &AlcState| {
+            let at = state.place(anchor).expect("a place");
+            at.x - pos10.x
+        };
+        for (before, now) in [
+            (NORMAL_QUANTIZATION, ENCUMBERED_QUANTIZATION),
+            (ENCUMBERED_QUANTIZATION, NORMAL_QUANTIZATION),
+        ] {
+            let kept = Some(Anchor {
+                pos10,
+                half_range: before,
+            });
+            let plain = state(StepPlace::Offset(offset), None);
+            assert!((east(kept, &plain) + before).abs() < 1e-3);
+            assert_eq!(plain.anchor(kept), kept);
+            let changed = state(StepPlace::Offset(offset), Some(now));
+            assert!((east(kept, &changed) + now).abs() < 1e-3);
+            let after = changed.anchor(kept);
+            assert_eq!(
+                after,
+                Some(Anchor {
+                    pos10,
+                    half_range: now
+                })
+            );
+            assert!((east(after, &plain) + now).abs() < 1e-3);
+        }
+        let unknown = state(StepPlace::Anchor(pos10), None).anchor(None);
+        assert_eq!(unknown, Some(Anchor::normal(pos10)));
+        assert_eq!(state(StepPlace::Offset(offset), None).place(None), None);
     }
 
     #[test]
@@ -4270,12 +4378,12 @@ mod tests {
         // at 1100/65535 m, so a constant-height extrapolation misses by
         // 27.46 mm. Check these captured bytes and that residual explicitly.
         assert_eq!(STATE_59[2], STATE_60[2]);
-        let last_z = FIRST_ANCHOR[2] + offset_metres(STATE_60[2]);
+        let last_z = FIRST_ANCHOR[2] + offset_metres(STATE_60[2], NORMAL_QUANTIZATION);
         assert!((last_z - 342.65854).abs() < 0.0001);
         assert!((NEXT_ANCHOR[2] - last_z - 0.02746).abs() < 0.0001);
         for axis in 0..2 {
-            let last = offset_metres(STATE_60[axis]);
-            let step = last - offset_metres(STATE_59[axis]);
+            let last = offset_metres(STATE_60[axis], NORMAL_QUANTIZATION);
+            let step = last - offset_metres(STATE_59[axis], NORMAL_QUANTIZATION);
             let predicted = FIRST_ANCHOR[axis] + last + step;
             assert!(
                 (predicted - NEXT_ANCHOR[axis]).abs() < 0.025,

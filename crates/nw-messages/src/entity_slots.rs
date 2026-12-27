@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::alc::Anchor;
 use crate::bundle::{LOCAL_PLAYER_INTEREST, ReplicatedStateBundle};
 use crate::client_input::InputPosition;
 use crate::gde::GdeMetadataReplicatedState;
@@ -92,11 +93,11 @@ impl SlotRead {
     }
 }
 
-/// The entity of each slot and its last `pos10`, as one client keeps them.
+/// The entity of each slot and its last anchor, as one client keeps them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntitySlots {
     entities: BTreeMap<u16, u64>,
-    anchors: BTreeMap<u16, InputPosition>,
+    anchors: BTreeMap<u16, Anchor>,
 }
 
 impl EntitySlots {
@@ -124,17 +125,17 @@ impl EntitySlots {
         stopped
     }
 
-    /// Sets the position of `update` from its members in order, with the slot's last `pos10`
-    /// for a state that sends only an offset, and keeps the newest `pos10`.
+    /// Sets the position of `update` from its members in order, with the slot's last anchor for a
+    /// state that sends only an offset, and keeps the newest anchor.
     fn place(&mut self, update: &mut SlotUpdate) {
         for member in &update.members {
             let at = match &member.state {
                 MemberState::Alc(alc) => {
-                    let anchor = self.anchors.get(&update.interest).copied();
-                    if let Some(pos10) = alc.pos10 {
-                        self.anchors.insert(update.interest, pos10);
+                    let before = self.anchors.get(&update.interest).copied();
+                    if let Some(anchor) = alc.anchor(before) {
+                        self.anchors.insert(update.interest, anchor);
                     }
-                    alc.place(anchor).and_then(world_position)
+                    alc.place(before).and_then(world_position)
                 }
                 _ => position_of(member),
             };
@@ -348,10 +349,10 @@ mod tests {
     #[test]
     fn an_offset_alone_places_the_slot_from_its_last_pos10() {
         let mut slots = EntitySlots::default();
-        let anchor = InputPosition::from_metres(1.0, 0.0, 0.0).expect("finite");
+        let pos10 = InputPosition::from_metres(1.0, 0.0, 0.0).expect("finite");
         let east = 1.0 + STEPS_EAST * crate::alc::POS_REL_STEP_M;
         let moved = InputPosition::from_metres(east, 0.0, 0.0).expect("finite");
-        let offset = crate::alc::offset_from(anchor, moved).expect("in reach");
+        let offset = crate::alc::offset_from(Anchor::normal(pos10), moved).expect("in reach");
         let mut alone = read(
             Vec::new(),
             vec![group(LOCAL_PLAYER_INTEREST, vec![alc_offset(offset)])],
