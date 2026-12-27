@@ -2116,6 +2116,7 @@ impl SimWorld {
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
+        mobs.add_placed_marks(settings.level.folder);
         level_boards::add_to(&mut stations, &content.war_boards, &content.town_boards);
         // Only an instance sim names the levels of the game modes.
         let (instance_levels, war_levels) = if settings.instance_role {
@@ -3673,6 +3674,7 @@ impl SimWorld {
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
         self.add_tree_statuses(now_ms);
         self.cast_mob_spells(now_ms);
+        self.make_tree_things(now_ms);
         intents
     }
 

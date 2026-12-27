@@ -22,12 +22,14 @@
 //! Its damage row is a row of the creature's damage table, and it hits each
 //! player once, as a hit of the creature.
 //!
-//! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]).
+//! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]), and the things
+//! that a tree makes are areas of its mob ([`tree_things`]).
 
 mod mob_buff_areas;
 mod pulses;
 mod rain;
 mod thrown;
+mod tree_things;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -294,6 +296,8 @@ pub(super) struct SpellArea {
     pulsed: Option<(u64, Rigid)>,
     /// It goes as its mob dies ([`nw_content::combat::SpellPlace::ends_with_caster`]).
     ends_with_caster: bool,
+    /// the mob or object whose tree made it ([`tree_things`])
+    made_by: Option<u64>,
 }
 
 impl SpellArea {
@@ -408,6 +412,7 @@ impl SpellArea {
             inside: Vec::new(),
             pulsed: None,
             ends_with_caster: false,
+            made_by: None,
         }
     }
 
@@ -1244,7 +1249,9 @@ impl SimWorld {
             let caster = (area.caster.clone(), area.centre);
             self.add_spell_thing(caster, &spawned, (health, born));
         }
-        if !area.spell.attach_to_owner {
+        if let Some(by) = area.made_by {
+            self.tree_thing_joins(spawned.number, by, area, &slice);
+        } else if !area.spell.attach_to_owner {
             let place = (area.centre, area.yaw);
             self.add_spell_walker(spawned.number, &slice, place, now_ms);
         }

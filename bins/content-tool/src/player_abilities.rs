@@ -20,6 +20,7 @@ use nw_content::player_abilities::{
 };
 use nw_content::player_attacks::{AttackHit, Flight, stance_tags};
 use nw_content::spell_throws::SpellThrow;
+use nw_content::tree_things::tree_thing_rows;
 use nw_formats::input_profile::input_actions;
 use nw_formats::mannequin::{
     Action, ActionList, Condition, Fragment, GridList, TagChange, shared_condition,
@@ -99,6 +100,7 @@ impl<'a> AbilityRows<'a> {
                 .spell_data
                 .iter()
                 .flat_map(|table| &table.rows)
+                .chain(tree_thing_rows())
                 .map(|row| (row.spell_id.to_lowercase(), row))
                 .collect(),
         }

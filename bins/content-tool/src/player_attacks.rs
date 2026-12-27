@@ -37,6 +37,7 @@ use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, DamageFalloff, Flight, HitCase, HitReaction,
     MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
 };
+use nw_content::tree_things::tree_thing_rows;
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::blend_space::BlendSpace;
 use nw_formats::caf::Caf;
@@ -926,6 +927,7 @@ impl BundleRows {
             .spell_data
             .iter()
             .flat_map(|table| &table.rows)
+            .chain(tree_thing_rows())
             .flat_map(|row| {
                 let shot = rain_shot(row).map(|(_, prefab)| prefab.to_owned());
                 // the second spell of a mob's throw

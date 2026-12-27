@@ -17,6 +17,10 @@
 //! component and not for others), so they are left out, but for the affiliation of the spells of
 //! [`MEASURED_SPELL_SIDES`].
 //!
+//! The things that trees make ([`nw_content::tree_things`]) have a row too, with no spell state, and
+//! with the places of the area spawner that names no slice: what the tree of the thing makes comes
+//! out there.
+//!
 //! The players break a thing whose body takes a swing ([`swung_body`]) and whose death takes
 //! it away ([`slice_break`]). Observed (13 corruption cores of five recordings): at the death
 //! each timer of its death event starts, and the core goes 2.98 to 3.04 s later, the 3.0 s of
@@ -31,9 +35,10 @@ use nw_content::measured::prefabs::{MEASURED_SPELL_SIDES, MeasuredSide};
 use nw_content::player_abilities::rain_shot;
 use nw_content::service_table;
 use nw_content::spell_slices::{
-    SliceBody, SliceBreak, SliceHealthRow, SliceRun, SliceShot, SliceTimer, SliceWalk,
+    SliceBody, SliceBreak, SliceHealthRow, SliceMark, SliceRun, SliceShot, SliceTimer, SliceWalk,
     SpellSliceFile, SpellSliceRow,
 };
+use nw_content::tree_things::{is_tree_thing_slice, tree_thing_rows};
 use nw_formats::asset_catalog::{DYNAMIC_SLICE_EXTENSION, SLICES_FOLDER};
 use nw_formats::mannequin::{CageGrid, parse_tree};
 use nw_formats::mannequin_motion::{CHARACTER_RELATIVE_MOVEMENT, MotionSetting, motion_setting};
@@ -42,12 +47,13 @@ use nw_messages::{BundleMember, MemberState, MessageError, VITALS_TYPE_INDEX};
 use nw_world::camps::{DAMAGE_RECEIVER, POSITION, VITALS};
 use nw_world::level_script::{
     DAMAGEABLE_STRUCTURE_FILTER, GAME_RIGID_BODY_TYPE, PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
-    pak_path, slice_script,
+    ScriptEntity, SpawnerKind, pak_path, slice_script,
 };
 use nw_world::prefab_slices::{ALC, ALIGN_TO_TERRAIN, GATHERABLE_CONTROLLER};
 use nw_world::slice_components::{SlicePart, replicated_components};
 use nw_world::stations::{DELAYED_EVENT, OWNERSHIP};
 
+use crate::ai_data::launchers::metres;
 use crate::ai_data::{nw_tags, projectile_component};
 use crate::collision::PakIndex;
 use crate::creature_animations::{HIT_VOLUME_FILTER, slice_hit_volumes, slice_mannequin};
@@ -127,7 +133,10 @@ pub(crate) fn prefab_slice(hint: Option<&str>) -> Option<String> {
 
 /// The slice path of each spell of `tables` (module doc).
 fn slice_paths(tables: &Tables) -> BTreeMap<SpellKey, String> {
-    let rows = || tables.spell_data.iter().flat_map(|table| &table.rows);
+    let rows = || {
+        let sheets = tables.spell_data.iter().flat_map(|table| &table.rows);
+        sheets.chain(tree_thing_rows())
+    };
     let mut paths = BTreeMap::new();
     let mut without = BTreeSet::new();
     for row in rows() {
@@ -317,6 +326,37 @@ fn slice_break(root: &Element) -> Option<SliceBreak> {
     })
 }
 
+/// the places where the tree of the thing `root` spawns: those of its area spawner that names no
+/// slice, as the nine of `naga_corrupted_ventmanager`
+fn spawn_marks(root: &Element) -> Vec<SliceMark> {
+    let Ok(script) = slice_script(root) else {
+        return Vec::new();
+    };
+    let names_none = |entity: &&ScriptEntity| {
+        let area = entity
+            .rules
+            .is_some_and(|rules| rules.kind == SpawnerKind::Area);
+        area && entity
+            .spawner
+            .as_ref()
+            .is_some_and(|spawner| spawner.slice.is_none() && spawner.alias.is_none())
+    };
+    let places = script.entities.iter().filter(names_none);
+    places
+        .filter_map(|entity| entity.spawner.as_ref())
+        .flat_map(|spawner| &spawner.locations)
+        .map(|place| {
+            let share = script.entity(*place).and_then(|own| own.location_share);
+            let place = script.placement_of(*place);
+            SliceMark {
+                at: metres(place.translation),
+                yaw_rad: place.facing_rad(),
+                share: share.unwrap_or(1.0),
+            }
+        })
+        .collect()
+}
+
 /// The row of the slice `root` for spell 0, without its asset.
 fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSliceRow, MessageError> {
     let components = replicated_components(root);
@@ -373,6 +413,11 @@ fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSlice
         shot: projectile_component(root)
             .map(|(component, stuck_s, _)| SliceShot { component, stuck_s }),
         nw_tags: nw_tags(root),
+        marks: if is_tree_thing_slice(path) {
+            spawn_marks(root)
+        } else {
+            Vec::new()
+        },
         unfilled: vitals.into_iter().collect(),
     })
 }
@@ -514,10 +559,11 @@ pub fn build_spell_slices(
     let is_shot = |((spell, _), path): &(&(u32, Option<u32>), &String)| {
         thrown.contains(spell) && rows.get(*path).is_some_and(|row| row.shot.is_some())
     };
-    // a thing of a spell shows nothing without its spell's state; the shot of a rain has none
+    // a thing of a spell shows nothing without its spell's state; the shot of a rain and the thing
+    // of a tree have none
     let is_shown = |path: &String| {
         rows.get(path)
-            .is_some_and(|row| row.spell_component.is_some())
+            .is_some_and(|row| row.spell_component.is_some() || is_tree_thing_slice(path))
     };
     let shot_slices = distinct(paths.iter().filter(is_shot).map(|(_, path)| path));
     let without_spell = distinct(paths.values())
@@ -559,10 +605,11 @@ pub fn build_spell_slices(
 mod tests {
     use super::*;
     use nw_content::generated::SpellData;
+    use nw_content::tree_things::TREE_THINGS;
 
     use nw_messages::VitalsState;
 
-    use nw_world::level_script::DESTROY_GDE_TYPE;
+    use nw_world::level_script::{AREA_SPAWNER_TYPE, DESTROY_GDE_TYPE, POINT_LOCATION_TYPE};
 
     use crate::creature_animations::tests::{VOLUME_RADIUS_M, hit_volume};
     use crate::slice_events::tests::{DELAY_S, delay, triggers};
@@ -739,6 +786,80 @@ mod tests {
         assert_eq!(thing(volume("Spine1")), None, "a limb has no place here");
     }
 
+    /// as the nine places of `naga_corrupted_ventmanager`; a spawner that names its slice makes that
+    /// one alone
+    #[test]
+    fn what_a_things_tree_makes_comes_out_at_its_open_spawner() {
+        const TURN_RAD: f32 = 0.9416;
+        const SHARE: f32 = 0.001;
+        /// where the text of an asset starts, after its length
+        const HINT_LENGTH_AT: usize = 48;
+        const HINT: &str = "slices/vent.dynamicslice";
+        let id = |name: &str, id: u64| {
+            let own = element("id", &id.to_be_bytes(), Vec::new());
+            element(name, &[], vec![own])
+        };
+        let place = |at: [f32; 3], share: Option<f32>| {
+            let (sin, cos) = TURN_RAD.sin_cos();
+            let columns = [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0], at];
+            let cells: Vec<u8> = columns
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_be_bytes)
+                .collect();
+            let mut parts = vec![element(
+                "element",
+                &[],
+                vec![element("m_localTM", &cells, Vec::new())],
+            )];
+            parts.extend(share.map(|share| {
+                let share = element("m_probability", &share.to_be_bytes(), Vec::new());
+                Element {
+                    type_id: POINT_LOCATION_TYPE,
+                    ..element("element", &[], vec![share])
+                }
+            }));
+            parts
+        };
+        let spawner = |hint: Option<&str>, places: &[u64]| {
+            let places = places
+                .iter()
+                .map(|place| element("element", &[], vec![id("EntityId", *place)]))
+                .collect();
+            let asset = hint.map(|hint| {
+                let mut bytes = vec![7; 16];
+                bytes.resize(HINT_LENGTH_AT, 0);
+                bytes.extend((hint.len() as u64).to_be_bytes());
+                bytes.extend(hint.as_bytes());
+                element("m_sliceAsset", &bytes, Vec::new())
+            });
+            let mut fields = vec![
+                element("m_liveCount", &1_u32.to_be_bytes(), Vec::new()),
+                element("m_locations", &[], places),
+            ];
+            fields.extend(asset);
+            vec![Element {
+                type_id: AREA_SPAWNER_TYPE,
+                ..element("element", &[], fields)
+            }]
+        };
+        let (first, second) = ([1.341, -0.979, -0.143], [12.31, 14.73, 0.012]);
+        let root = slice_of(vec![
+            (1, true, spawner(None, &[3, 4])),
+            (2, true, spawner(Some(HINT), &[4])),
+            (3, true, place(first, None)),
+            (4, true, place(second, Some(SHARE))),
+        ]);
+        let marks = spawn_marks(&root);
+        let read: Vec<_> = marks.iter().map(|mark| (mark.at, mark.share)).collect();
+        assert_eq!(read, [(first, 1.0), (second, SHARE)]);
+        assert!(
+            marks
+                .iter()
+                .all(|mark| (mark.yaw_rad - TURN_RAD).abs() < 1e-5)
+        );
+    }
+
     #[test]
     fn a_spell_of_a_measured_side_sends_it() {
         let root = slice(
@@ -784,11 +905,17 @@ mod tests {
         };
         let id = lowercase_crc32;
         let slice = |name: &str| format!("slices/spells/{name}.dynamicslice");
-        let expected = BTreeMap::from([
+        let things = TREE_THINGS
+            .iter()
+            .map(|thing| ((id(thing.spell), None), thing.slice.to_owned()));
+        let expected: BTreeMap<SpellKey, String> = [
             ((id("Throw"), None), slice("throw")),
             ((id("Boom"), Some(id("Throw"))), slice("boom")),
             ((id("Boom"), Some(id("FarThrow"))), slice("farboom")),
-        ]);
+        ]
+        .into_iter()
+        .chain(things)
+        .collect();
         assert_eq!(slice_paths(&tables), expected);
     }
 }

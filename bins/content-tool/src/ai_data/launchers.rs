@@ -91,7 +91,7 @@ pub(super) fn own_spawns(root: &Element) -> Vec<OwnSpawn> {
 }
 
 #[allow(clippy::cast_possible_truncation, reason = "a place in a slice")]
-fn metres(place: [f64; 3]) -> [f32; 3] {
+pub(crate) fn metres(place: [f64; 3]) -> [f32; 3] {
     place.map(|along| along as f32)
 }
 

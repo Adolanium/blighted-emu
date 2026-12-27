@@ -112,6 +112,7 @@ pub mod titles;
 pub mod town_props;
 pub mod town_stations;
 pub mod tradeskill_xp;
+pub mod tree_things;
 pub mod ui_item_class;
 pub mod unique_tiers;
 pub mod variation_rows;

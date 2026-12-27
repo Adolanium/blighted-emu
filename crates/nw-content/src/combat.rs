@@ -25,6 +25,7 @@ use crate::player_items::{ComboRule, PlayerItems};
 use crate::player_slayer::PlayerSlayer;
 use crate::script_hits::ScriptHits;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
+use crate::tree_things::tree_thing_rows;
 
 /// Separates the status effects of an `AddStatusEffects` cell.
 const EFFECT_SEPARATOR: char = '+';
@@ -53,12 +54,14 @@ const PLAIN_OBJECT_ROWS: [&str; 7] = [
 /// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
 /// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
 /// `TertiarySpellID`; theirs left out). Client data: `VoidGauntlet_SiphonAura_AoE` casts
-/// `VoidGauntlet_SiphonAura_DoT` and `VoidGauntlet_SiphonAura_Heal` in its area.
+/// `VoidGauntlet_SiphonAura_DoT` and `VoidGauntlet_SiphonAura_Heal` in its area. The things that
+/// trees make are among them ([`tree_thing_rows`]).
 fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
-    let rows: HashMap<String, &SpellData> = tables
-        .spell_data
-        .iter()
-        .flat_map(|table| &table.rows)
+    let sheet = || {
+        let sheets = tables.spell_data.iter().flat_map(|table| &table.rows);
+        sheets.chain(tree_thing_rows())
+    };
+    let rows: HashMap<String, &SpellData> = sheet()
         .map(|row| (row.spell_id.to_lowercase(), row))
         .collect();
     let plain = |row: &SpellData| {
@@ -71,10 +74,7 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
         )
     };
     let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
-    tables
-        .spell_data
-        .iter()
-        .flat_map(|table| &table.rows)
+    sheet()
         .map(|row| MobSpell {
             row: SpellRow::of_data(
                 row,

@@ -99,8 +99,22 @@ pub struct SpellSliceRow {
     /// its networked tags, by which the trees of the mobs find it
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nw_tags: Vec<String>,
+    /// where the things that its tree makes come out
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<SliceMark>,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
+}
+
+/// a place of a slice where its tree spawns: a location of its `m_minionSpawnerEntity`
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SliceMark {
+    /// from the slice's place, m
+    pub at: [f32; 3],
+    /// its turn, radians
+    pub yaw_rad: f32,
+    /// its share among the free ones (`m_probability`)
+    pub share: f32,
 }
 
 /// a slice that is a projectile
@@ -216,6 +230,8 @@ pub struct SpellSlice {
     pub shot: Option<SliceShot>,
     /// its networked tags
     pub nw_tags: Vec<String>,
+    /// where the things that its tree makes come out
+    pub marks: Vec<SliceMark>,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -289,6 +305,7 @@ impl SpellSlices {
                         walk: row.walk,
                         shot: row.shot,
                         nw_tags: row.nw_tags.clone(),
+                        marks: row.marks.clone(),
                         unfilled: row.unfilled.clone(),
                     },
                 ))

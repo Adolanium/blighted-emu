@@ -45,6 +45,7 @@ use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
+use nw_content::tree_things::{TREE_THINGS, TreeThing};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::caf::Caf;
@@ -1966,6 +1967,7 @@ pub fn build_ai_data(
         .iter()
         .map(|row| row.slice.to_lowercase())
         .chain(LAUNCHER_SLICES.map(str::to_owned))
+        .chain(thinking_things().map(|thing| thing.slice.to_owned()))
         .collect();
     let slice_bytes = read_entries(source, &slice_paths.iter().cloned().collect())?;
     let mut slices: BTreeMap<String, SliceAi> = BTreeMap::new();
@@ -2400,6 +2402,14 @@ pub fn build_ai_data(
             archetypes[*archetype as usize].launcher = Some(launcher);
         }
     }
+    for thing in thinking_things() {
+        if let Some(archetype) = archetype_of_slice.get(thing.slice) {
+            creature_list.push(Creature {
+                asset: thing.asset,
+                archetype: *archetype,
+            });
+        }
+    }
     for row in creatures {
         if let Some(archetype) = archetype_of_slice.get(&row.slice.to_lowercase()) {
             creature_list.push(Creature {
@@ -2647,6 +2657,11 @@ fn projectile_impact(
         position_component: parts.position_component,
         delayed_events: parts.delayed_events,
     })
+}
+
+/// the things that trees make and that have a tree of their own
+fn thinking_things() -> impl Iterator<Item = &'static TreeThing> {
+    TREE_THINGS.iter().filter(|thing| thing.thinks)
 }
 
 /// The asset GUID of each of the dynamic slices `paths` in the asset catalog of `source`; a

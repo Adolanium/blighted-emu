@@ -10,10 +10,53 @@
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
-use nw_sim_core::{Ground, Position, Seen};
+use nw_content::tree_things::{PLACED_MARKS, tree_thing};
+use nw_sim_core::{Ground, Position, Seen, weighted};
 
-use super::{Mobs, PlayerGrid, seen_of};
-use crate::mob_ai::{MobAi, NearMob, RemoteFact, Surroundings, Thought, TreeMind};
+use super::{Mobs, PlayerGrid, position_of, ring, seen_of};
+use crate::mob_ai::{MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind};
+
+/// the entity numbers of [`PLACED_MARKS`]
+const PLACED_MARK_ENTITY_BASE: u64 = 1 << 48;
+/// what stands this near to a mark came out there, m
+const ON_MARK_M: f32 = 0.1;
+/// the rolls that a mark of share 1 takes, so that one of 0.001 takes one
+const SHARE_ROLLS: f32 = 1_000.0;
+
+/// a place where what its tree spawns comes out
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnMark {
+    pub at: Position,
+    /// radians
+    pub yaw_rad: f32,
+    /// its share among the free ones
+    pub share: f32,
+}
+
+/// a thing that a tree makes and that is no creature
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThingOrder {
+    /// the mob it comes from: `by`, or the mob that spawned the object `by`
+    pub mob: u64,
+    /// the mob or object whose tree makes it
+    pub by: u64,
+    /// the asset of its slice
+    pub asset: [u8; ASSET_ID_LEN],
+    pub at: Position,
+    /// radians
+    pub yaw_rad: f32,
+}
+
+/// `off` metres from `at` in the frame of a thing turned `yaw_rad`
+pub fn turned_off(at: Position, yaw_rad: f32, off: [f32; 3]) -> Position {
+    let (sin, cos) = yaw_rad.sin_cos();
+    let [x, y, z] = off;
+    Position {
+        x: at.x + x * cos - y * sin,
+        y: at.y + x * sin + y * cos,
+        z: at.z + z,
+    }
+}
 
 /// An object that a [`Mobs`] takes in.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,8 +71,10 @@ pub struct PlacedObject {
     pub yaw_rad: f32,
     /// The networked tags of its slice.
     pub tags: Vec<String>,
-    /// The mob whose slice spawned it.
+    /// The mob or object that spawned it.
     pub owner: Option<u64>,
+    /// where what its tree spawns comes out; empty: around it
+    pub marks: Vec<SpawnMark>,
 }
 
 /// An object as the trees see it.
@@ -39,6 +84,7 @@ pub(super) struct ObjectMind {
     yaw_rad: f32,
     tags: Vec<NameId>,
     owner: Option<u64>,
+    marks: Vec<SpawnMark>,
     /// `None`: a tagged place.
     pub(super) mind: Option<TreeMind>,
 }
@@ -46,27 +92,47 @@ pub(super) struct ObjectMind {
 /// What a tree did to others and to its own slice in one step.
 #[derive(Debug, Default)]
 pub(super) struct Sent {
+    pub(super) summons: Vec<Summon>,
     pub(super) triggers: Vec<SliceTriggerRef>,
     pub(super) remote_triggers: Vec<(u64, NameId)>,
     pub(super) remote_facts: Vec<RemoteFact>,
-    pub(super) orders: Vec<(u64, u32)>,
     pub(super) launches: Vec<Position>,
+    /// its orders to those it spawned
+    pub(super) calls: Vec<u32>,
 }
 
 impl Sent {
     /// What `thought` sends.
     pub(super) fn of(thought: &mut Thought) -> Self {
         Self {
+            summons: std::mem::take(&mut thought.summons),
             triggers: std::mem::take(&mut thought.triggers),
             remote_triggers: std::mem::take(&mut thought.remote_triggers),
             remote_facts: std::mem::take(&mut thought.remote_facts),
-            orders: std::mem::take(&mut thought.orders),
             launches: std::mem::take(&mut thought.launches),
+            calls: std::mem::take(&mut thought.calls),
         }
     }
 }
 
+impl SpawnMark {
+    /// the rolls that pick it
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a share of 0 to 1"
+    )]
+    fn rolls(&self) -> u32 {
+        ((self.share * SHARE_ROLLS).round() as u32).max(1)
+    }
+}
+
 impl ObjectMind {
+    /// where it stands
+    pub(super) const fn at(&self) -> Position {
+        self.at
+    }
+
     /// One step of its tree at `now_ms`, among the mobs `near` and the players `seen`. It stands
     /// where it is: its card has one place.
     fn step(
@@ -118,9 +184,21 @@ impl Mobs {
                 yaw_rad: object.yaw_rad,
                 tags,
                 owner: object.owner,
+                marks: object.marks.clone(),
                 mind,
             },
         );
+    }
+
+    /// the trees take in the places of the level `folder` that no slice of the client holds; they
+    /// stand for good
+    pub fn add_placed_marks(&mut self, folder: &str) {
+        for (entity, mark) in (PLACED_MARK_ENTITY_BASE..).zip(PLACED_MARKS) {
+            if mark.level == folder {
+                let [x, y, z] = mark.at;
+                self.add_tagged_thing(entity, (Position { x, y, z }, 0.0), &[mark.tag.to_owned()]);
+            }
+        }
     }
 
     /// the tags of `tags` that a tree names
@@ -147,6 +225,7 @@ impl Mobs {
                     yaw_rad,
                     tags,
                     owner: None,
+                    marks: Vec::new(),
                     mind: None,
                 },
             );
@@ -170,9 +249,17 @@ impl Mobs {
             .collect()
     }
 
+    /// the marks of object `entity`
+    #[cfg(test)]
+    pub fn marks_of(&self, entity: u64) -> &[SpawnMark] {
+        let object = self.objects.get(&entity);
+        object.map_or(&[][..], |object| object.marks.as_slice())
+    }
+
     /// Forgets the objects that no longer stand.
     pub fn keep_objects(&mut self, stands: impl Fn(u64) -> bool) {
-        self.objects.retain(|entity, _| stands(*entity));
+        self.objects
+            .retain(|entity, _| *entity >= PLACED_MARK_ENTITY_BASE || stands(*entity));
     }
 
     /// The objects that the slice of mob `owner` spawned.
@@ -210,16 +297,10 @@ impl Mobs {
             return Vec::new();
         };
         let yaw = mind.yaw();
-        let (sin, cos) = yaw.sin_cos();
         arch.own_launchers
             .iter()
             .map(|own| {
-                let [x, y, z] = own.at;
-                let place = Position {
-                    x: at.x + x * cos - y * sin,
-                    y: at.y + x * sin + y * cos,
-                    z: at.z + z,
-                };
+                let place = turned_off(at, yaw, own.at);
                 (self.ai.name(own.slice).to_owned(), place, yaw + own.yaw_rad)
             })
             .collect()
@@ -263,12 +344,27 @@ impl Mobs {
             }
         }
         for (entity, sent) in done {
-            self.reach_others(entity, sent);
+            self.reach_others(entity, sent, ground, now_ms);
         }
     }
 
-    /// What the tree of `from` sent goes to whom it is for.
-    pub(super) fn reach_others(&mut self, from: u64, sent: Sent) {
+    /// What the tree of `from` sent goes to whom it is for; what it spawned gets its orders.
+    pub(super) fn reach_others(
+        &mut self,
+        from: u64,
+        sent: Sent,
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) {
+        for summon in sent.summons {
+            // a thing stands at the very place of its mark
+            let summon = if tree_thing(&summon.asset).is_some() {
+                summon
+            } else {
+                summon.on_the_floor(ground)
+            };
+            self.summon(from, summon, now_ms);
+        }
         self.triggers
             .extend(sent.triggers.into_iter().map(|trigger| (from, trigger)));
         for (target, trigger) in sent.remote_triggers {
@@ -279,22 +375,79 @@ impl Mobs {
                 mind.set_remote_fact(&fact);
             }
         }
-        for (target, order) in sent.orders {
-            if let Some(mind) = self.mind_mut(target) {
-                mind.assign_order(order);
-            }
-        }
         self.launch_orders
             .extend(sent.launches.into_iter().map(|at| (from, at)));
+        for order in sent.calls {
+            self.call(from, order);
+        }
     }
 
-    /// The creatures and the objects that mob `owner` spawned get the order `order`, which a
-    /// clip of its move calls.
+    /// where each of what `owner` spawns with `summon` comes out, and its turn: on the marks of
+    /// `owner`, else on a ring around the place of the summon, or around `home`.
+    ///
+    /// Observed (recording 1029, 36 minions and the vents of three fights): each came out on a mark,
+    /// turned as the mark. A mark stays closed while what came out there lives (40 of 40 rounds),
+    /// wherever it went. With no mark left, one is shared (2 of 2).
+    pub(super) fn summon_places(
+        &mut self,
+        owner: u64,
+        summon: &Summon,
+        home: Position,
+    ) -> Vec<(Position, f32)> {
+        let marks = match self.objects.get(&owner) {
+            Some(object) if summon.at.is_none() => object.marks.clone(),
+            _ => Vec::new(),
+        };
+        if marks.is_empty() {
+            let at = summon.at.unwrap_or(home);
+            let places = ring(at.x, at.y, summon.count).into_iter();
+            return places
+                .map(|(x, y)| (Position { x, y, ..at }, 0.0))
+                .collect();
+        }
+        let taken = self.taken_places(owner);
+        let is_free = |mark: &SpawnMark| {
+            let mut taken = taken.iter();
+            !taken.any(|at| at.horizontal_distance(mark.at) <= ON_MARK_M)
+        };
+        let mut free: Vec<SpawnMark> = marks.iter().copied().filter(is_free).collect();
+        let mut places = Vec::new();
+        for _ in 0..summon.count {
+            let from = if free.is_empty() { &marks } else { &free };
+            let dice = &mut self.dice;
+            let Some(mark) = weighted(|total| dice.below(total), from, SpawnMark::rolls).copied()
+            else {
+                break;
+            };
+            free.retain(|other| other.at != mark.at);
+            places.push((mark.at, mark.yaw_rad));
+        }
+        places
+    }
+
+    /// where what `owner` spawned came out, of all that still stands
+    fn taken_places(&self, owner: u64) -> Vec<Position> {
+        let things = self.objects.values();
+        let things = things.filter(|thing| thing.owner == Some(owner));
+        let ordered = self.thing_orders.iter().filter(|thing| thing.by == owner);
+        let mobs = self
+            .summoned
+            .iter()
+            .filter(|(index, summoned)| summoned.owner == owner && self.is_alive(**index));
+        things
+            .map(|thing| thing.at)
+            .chain(ordered.map(|thing| thing.at))
+            .chain(mobs.map(|(_, summoned)| position_of(&summoned.spawn)))
+            .collect()
+    }
+
+    /// The creatures and the objects that `owner` spawned get the order `order`, which a clip of
+    /// its move calls or its tree gives.
     ///
     /// Observed: `FireOrder` stands 1.03 s into Isabella's `Attack_Call_Volley`, its CRC32 is the
     /// order that the tree of her cannons waits for, and retail (recording 857) showed their
     /// shots 1.08 s after the start of her move.
-    pub(super) fn call(&mut self, owner: u64, order: u32) {
+    fn call(&mut self, owner: u64, order: u32) {
         let summoned = self
             .summoned
             .iter()
@@ -327,13 +480,15 @@ impl Mobs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use nw_ai::build::Build;
     use nw_ai::data::{AiData, Creature, OwnLauncher};
     use nw_ai::keys::EngineKey;
-    use nw_ai::node::{Gates, NodeKind, ProjectileParams};
+    use nw_ai::node::{AssetRef, Gates, NodeId, NodeKind, ProjectileParams};
     use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
+    use nw_content::tree_things::TREE_THINGS;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::super::mob_entity;
@@ -342,7 +497,7 @@ mod tests {
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
     use crate::combat::tests::test_combat;
     use crate::mob_ai::test_support::test_launcher;
-    use crate::mob_ai::{AiRates, LookAssets};
+    use crate::mob_ai::{AiRates, LookAssets, SliceVitals};
 
     const CANNON: [u8; ASSET_ID_LEN] = [5; ASSET_ID_LEN];
     const ENTITY: u64 = 1 << 44;
@@ -359,9 +514,29 @@ mod tests {
         z: 0.0,
     };
 
-    /// A thing that shoots at [`TARGET`] once for each [`FIRE_ORDER`], as the cannons' tree.
-    fn cannon_data() -> AiData {
-        let mut build = Build::default();
+    /// `child` runs while the thing has order `order`
+    fn on_order(build: &mut Build, order: u32, child: NodeId) -> NodeId {
+        let ordered = Condition {
+            left: Param::of_key(build.key(EngineKey::AiOrder.name())),
+            op: CompareOp::Equal,
+            right: Param::literal(Value::Int(i64::from(order))),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        };
+        build.node(NodeKind::BlackboardCondition {
+            child: Some(child),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![ordered],
+                },
+                ..Gates::default()
+            }),
+        })
+    }
+
+    /// one shot at [`TARGET`] for each [`FIRE_ORDER`]
+    fn shooting(build: &mut Build) -> NodeId {
         let target = build.target();
         let shoot = build.node(NodeKind::SpawnProjectile(Box::new(ProjectileParams {
             target,
@@ -374,25 +549,20 @@ mod tests {
         })));
         let complete = build.node(NodeKind::CompleteOrder);
         let fire = build.sequence(&[shoot, complete]);
-        let ordered = Condition {
-            left: Param::of_key(build.key(EngineKey::AiOrder.name())),
-            op: CompareOp::Equal,
-            right: Param::literal(Value::Int(i64::from(FIRE_ORDER))),
-            auto_plan: false,
-            allow_dynamic_scaling: false,
-        };
-        let gate = build.node(NodeKind::BlackboardCondition {
-            child: Some(fire),
-            gates: Box::new(Gates {
-                entry: ConditionGroup {
-                    any: false,
-                    conditions: vec![ordered],
-                },
-                ..Gates::default()
-            }),
-        });
+        on_order(build, FIRE_ORDER, fire)
+    }
+
+    /// A thing that shoots at [`TARGET`] once for each [`FIRE_ORDER`], as the cannons' tree.
+    fn cannon_data() -> AiData {
+        let mut build = Build::default();
+        let fire = shooting(&mut build);
         let idle = build.idle("Idle");
-        let root = build.selector(&[gate, idle]);
+        let root = build.selector(&[fire, idle]);
+        cannon_of(build, root)
+    }
+
+    /// a [`CANNON`] with the tree `root`
+    fn cannon_of(build: Build, root: NodeId) -> AiData {
         let mut data = build.finish(root);
         data.archetypes[0].launcher = Some(test_launcher());
         data.creatures.push(Creature {
@@ -403,12 +573,16 @@ mod tests {
     }
 
     fn mobs_with(data: AiData, looks: LookAssets, yaw_rad: f32) -> Mobs {
+        mobs_of(MobAi::new(data, AiRates::default(), looks), yaw_rad)
+    }
+
+    fn mobs_of(ai: MobAi, yaw_rad: f32) -> Mobs {
         let boss = nw_world::records::VitalsSpawn {
             yaw_rad,
             ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
         };
         let mut mobs = Mobs::new(vec![boss].into(), &test_combat());
-        mobs.ai = Arc::new(MobAi::new(data, AiRates::default(), looks));
+        mobs.ai = Arc::new(ai);
         mobs.set_cells(every);
         mobs
     }
@@ -421,6 +595,7 @@ mod tests {
             yaw_rad: 0.0,
             tags: Vec::new(),
             owner,
+            marks: Vec::new(),
         }
     }
 
@@ -447,6 +622,180 @@ mod tests {
         mobs.call(mob_entity(0), FIRE_ORDER);
         assert_eq!(shots(&mut mobs, 3_000), [], "it is gone");
         assert!(mobs.objects_of(mob_entity(0)).is_empty());
+    }
+
+    /// `naga_corrupted_corruptionventbehavior`, the tree of an object that the naga spawned,
+    /// spawns `naga_corrupted_corruption_entity_minion`, and `pedestal_combatbehavior` gives its
+    /// order on to what it spawned
+    #[test]
+    fn an_object_spawns_mobs_and_gives_its_order_on() {
+        const PASS_ORDER: u32 = 633_481_182;
+        const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
+        const MANAGER: u64 = ENTITY + 1;
+        let mut build = Build::default();
+        let spawn = build.node(NodeKind::ExecuteSpawn {
+            slice: AssetRef {
+                guid: MINION,
+                hint: None,
+            },
+            alias: None,
+            count: Param::literal(Value::Int(1)),
+            position_key: None,
+            use_owner_rotation: true,
+        });
+        let assign = build.node(NodeKind::AssignOrder { order: FIRE_ORDER });
+        let complete = build.node(NodeKind::CompleteOrder);
+        let pass = build.sequence(&[spawn, assign, complete]);
+        let pass = on_order(&mut build, PASS_ORDER, pass);
+        let fire = shooting(&mut build);
+        let idle = build.idle("Idle");
+        let root = build.selector(&[pass, fire, idle]);
+        let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
+        let data = cannon_of(build, root);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
+        mobs.add_object(&PlacedObject {
+            entity: MANAGER,
+            ..cannon(Some(mob_entity(0)))
+        });
+        mobs.add_object(&cannon(Some(MANAGER)));
+        mobs.call(mob_entity(0), PASS_ORDER);
+        assert_eq!(shots(&mut mobs, 0), [(ENTITY, TARGET)], "by the manager");
+        let minions: Vec<_> = mobs
+            .live_entities()
+            .into_iter()
+            .filter(|mob| *mob != mob_entity(0))
+            .collect();
+        let [minion] = minions[..] else {
+            panic!("one minion: {minions:?}");
+        };
+        assert_eq!(mobs.asset(minion), Some(MINION));
+        assert_eq!(mobs.places(minion).map(|(_, spawn)| spawn), Some(PLACE));
+        assert_eq!(mobs.living_minions().get(&MANAGER), Some(&1));
+    }
+
+    /// the marks of the vent manager of Tempest's Heart from its place (`m_minionSpawnerEntity`),
+    /// the second with the share 1 and the others with 0.001. Retail (recording 1029): 36 of 36
+    /// minions came out on one, never on that of a vent of the same round; a mark stayed closed
+    /// while its minion lived; with none free, one was shared
+    #[test]
+    fn what_an_object_spawns_comes_out_on_its_free_marks() {
+        const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
+        const VENT: [u8; ASSET_ID_LEN] = [8; ASSET_ID_LEN];
+        const FIRST: usize = 1;
+        const TURN_RAD: f32 = 0.9416;
+        const VENTS: u32 = 6;
+        const OFFSETS: [[f32; 3]; 9] = [
+            [-10.94, -16.37, 0.0],
+            [1.341, -0.979, -0.143],
+            [12.31, 14.73, 0.012],
+            [-18.37, -2.69, -0.62],
+            [-15.23, 11.12, -1.006],
+            [-3.02, 18.22, -0.256],
+            [4.51, -20.46, 0.216],
+            [16.25, -11.86, -0.081],
+            [21.79, 2.27, 0.32],
+        ];
+        let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
+        let ai = MobAi::new(cannon_data(), AiRates::default(), LookAssets::new());
+        let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
+        let marks: Vec<SpawnMark> = (0..)
+            .zip(OFFSETS)
+            .map(|(index, off)| SpawnMark {
+                at: turned_off(PLACE, 0.0, off),
+                yaw_rad: TURN_RAD,
+                share: if index == FIRST { 1.0 } else { 0.001 },
+            })
+            .collect();
+        mobs.add_object(&PlacedObject {
+            marks: marks.clone(),
+            ..cannon(Some(mob_entity(0)))
+        });
+        let on_marks = |places: &[Position]| {
+            let hit = |mark: &&SpawnMark| places.contains(&mark.at);
+            marks.iter().filter(hit).count()
+        };
+        let spawn = |mobs: &mut Mobs, asset, count| {
+            let at = None;
+            mobs.summon(ENTITY, Summon { asset, count, at }, 0);
+        };
+        let ordered = |mobs: &mut Mobs| {
+            let orders = mobs.take_thing_orders();
+            assert!(
+                orders
+                    .iter()
+                    .all(|order| (order.mob, order.by) == (mob_entity(0), ENTITY))
+            );
+            assert!(orders.iter().all(|order| order.yaw_rad == TURN_RAD));
+            orders.iter().map(|order| order.at).collect::<Vec<_>>()
+        };
+
+        spawn(&mut mobs, VENT, VENTS);
+        spawn(&mut mobs, MINION, 1);
+        let vents = ordered(&mut mobs);
+        assert_eq!((vents.len(), on_marks(&vents)), (6, 6), "each on its own");
+        assert!(vents.contains(&marks[FIRST].at));
+        let minion = mobs.live_entities().into_iter();
+        let [minion] = minion
+            .filter(|mob| *mob != mob_entity(0))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one minion");
+        };
+        let (_, born) = mobs.places(minion).expect("its spawn");
+        assert_eq!(on_marks(&[born]), 1);
+        assert!(!vents.contains(&born), "not on a vent of its round");
+        let index = super::super::spawn_index(minion).expect("a mob");
+        let turn = mobs.spawn_of(index).map(|spawn| spawn.yaw_rad);
+        assert_eq!(turn, Some(TURN_RAD));
+
+        spawn(&mut mobs, VENT, 8);
+        spawn(&mut mobs, VENT, 1);
+        let vents = ordered(&mut mobs);
+        assert_eq!(on_marks(&vents[..8]), 8);
+        assert!(!vents[..8].contains(&born), "its minion lives");
+        assert_eq!(on_marks(&vents[8..]), 1, "a shared one");
+
+        let mob = mobs.get_mut(minion).expect("the minion");
+        mob.health.take(mob.health.max());
+        mobs.died(minion, 1);
+        spawn(&mut mobs, VENT, 9);
+        assert_eq!(on_marks(&ordered(&mut mobs)), 9, "its mark is free again");
+    }
+
+    /// the card of the manager stood at its mark in the three fights of recording 1029, and its
+    /// height is not that of our floor
+    #[test]
+    fn the_vent_manager_comes_out_at_the_place_of_its_mark() {
+        let [mark] = PLACED_MARKS;
+        let [x, y, z] = mark.at;
+        let place = Position { x, y, z };
+        let mut data = cannon_data();
+        data.intern(mark.tag);
+        let mut mobs = mobs_with(data, LookAssets::new(), 0.0);
+        mobs.add_placed_marks("nw_dungeon_windsward_00");
+        assert!(mobs.tagged(mark.tag).is_empty(), "another level");
+        mobs.add_placed_marks(mark.level);
+        mobs.keep_objects(|_| false);
+        assert_eq!(
+            mobs.tagged(mark.tag),
+            [(PLACED_MARK_ENTITY_BASE, place)],
+            "it stands for good"
+        );
+        let manager = Summon {
+            asset: TREE_THINGS[0].asset,
+            count: 1,
+            at: Some(place),
+        };
+        let sent = Sent {
+            summons: vec![manager],
+            ..Sent::default()
+        };
+        mobs.reach_others(mob_entity(0), sent, &Flat, 0);
+        let [order] = &mobs.take_thing_orders()[..] else {
+            panic!("one manager");
+        };
+        assert_eq!((order.by, order.at), (mob_entity(0), place));
     }
 
     #[test]
