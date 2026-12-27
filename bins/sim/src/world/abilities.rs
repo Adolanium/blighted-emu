@@ -1085,8 +1085,8 @@ impl SimWorld {
 
     /// Fires the `projectile` of `spell` from `caster` at `now_ms` along the line of a basic
     /// shot ([`SimWorld::shot_aim`]): toward its locked mob, else to the aim point of its input,
-    /// else to the point under its crosshair among the bodies the spell can meet. The first mob
-    /// on its line takes the damage row and the status effects when its targets take enemies;
+    /// else to the point under its crosshair among the bodies the spell can meet. A flying shot
+    /// at enemies goes in the air ([`SimWorld::send_in_air`]). The first mob on its line takes the damage row and the status effects when its targets take enemies;
     /// the first other player on it the status effects when they take friends; both splash over
     /// the spell's radius (Inferred: a flying spell's `Radius` is its impact's). Its secondary
     /// spell opens where it ends: on what it met first, else at its range or the end of its
@@ -1138,9 +1138,6 @@ impl SimWorld {
         };
         let caster = &caster.launched_from(from);
         let places = self.shot_places(&places, caster.from, aim);
-        let met_mob = reaches_enemies
-            .then(|| first_on_line(&shot, caster.from, aim, &places))
-            .flatten();
         // A friend behind a solid of the level is not met: the shot stops at the solid, as a shot
         // at a mob does (a heal on a locked group member through a wall heals no one).
         let met_friend = friends.as_deref().and_then(|friends| {
@@ -1151,17 +1148,28 @@ impl SimWorld {
                 )
             })
         });
+        let effects = (!spell.status_effects.is_empty())
+            .then_some((spell.status_effects.as_slice(), caster.number));
+        let hit = ShotHit {
+            source: Some(ShotSource::Spell(&spell.id)),
+            damage_id: enemy_row,
+            effects,
+        };
+        // A flying shot at enemies meets what stands on its way when it gets there, as a
+        // weapon's does: retail's ability shots lie on the creature at the hit, not where it
+        // stood at the shot (7,000 of them).
+        if shot.flies() && reaches_enemies && met_friend.is_none() {
+            let spell = Some((spell.clone(), caster.clone()));
+            let line = (caster.from, aim);
+            self.send_in_air(&caster.connection, (shot, hit), line, spell, now_ms);
+            return Vec::new();
+        }
+        let met_mob = reaches_enemies
+            .then(|| first_on_line(&shot, caster.from, aim, &places))
+            .flatten();
         let mut results = Vec::new();
-        let entity = self.shot_entity_of(
-            &caster.connection,
-            &shot,
-            &ShotHit {
-                source: Some(ShotSource::Spell(&spell.id)),
-                ..ShotHit::plain(spell.damage_row.as_deref().unwrap_or_default())
-            },
-            (caster.from, aim),
-            now_ms,
-        );
+        let entity =
+            self.shot_entity_of(&caster.connection, &shot, &hit, (caster.from, aim), now_ms);
         // Where the shot stops: the mob it met, a solid or the ground before it, or nowhere.
         // A spell on friends only flies to the same stop, where its secondary opens.
         let stop = self.shot_stop(&shot, (caster.from, aim), met_mob, &places);
@@ -1176,18 +1184,11 @@ impl SimWorld {
             friend = ?met_friend.map(|(friend, _)| friend),
             "ability spell fired"
         );
-        let effects = (!spell.status_effects.is_empty())
-            .then_some((spell.status_effects.as_slice(), caster.number));
         match end {
             Some(ShotEnd::Body {
                 target: mob,
                 flight_s,
             }) => {
-                let hit = ShotHit {
-                    source: None,
-                    damage_id: enemy_row,
-                    effects,
-                };
                 self.launch(
                     &caster.connection,
                     (shot, hit),
@@ -1198,11 +1199,6 @@ impl SimWorld {
                 );
             }
             Some(ShotEnd::Level { stop, flight_s }) => {
-                let hit = ShotHit {
-                    source: None,
-                    damage_id: enemy_row,
-                    effects,
-                };
                 self.launch_to_level(
                     &caster.connection,
                     (shot, hit),
