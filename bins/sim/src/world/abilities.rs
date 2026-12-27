@@ -1086,11 +1086,12 @@ impl SimWorld {
     /// Fires the `projectile` of `spell` from `caster` at `now_ms` along the line of a basic
     /// shot ([`SimWorld::shot_aim`]): toward its locked mob, else to the aim point of its input,
     /// else to the point under its crosshair among the bodies the spell can meet. A flying shot
-    /// at enemies goes in the air ([`SimWorld::send_in_air`]). The first mob on its line takes the damage row and the status effects when its targets take enemies;
-    /// the first other player on it the status effects when they take friends; both splash over
-    /// the spell's radius (Inferred: a flying spell's `Radius` is its impact's). Its secondary
-    /// spell opens where it ends: on what it met first, else at its range or the end of its
-    /// flight (Inferred: no ground under the line is known).
+    /// at enemies goes in the air ([`SimWorld::send_in_air`]). The first mob on its line takes
+    /// the damage row and the status effects when its targets take enemies; the first other
+    /// player on it the status effects when they take friends; both splash over the spell's
+    /// radius (Inferred: a flying spell's `Radius` is its impact's). Its secondary spell opens
+    /// where it ends: on what it met first, else at its range or the end of its flight
+    /// (Inferred: no ground under the line is known).
     pub(super) fn fire_ability_spell(
         &mut self,
         caster: &Caster,
