@@ -93,7 +93,7 @@ pub use self::beams::{BeamAim, BeamOrder};
 use self::walk_start::{WalkStart, WalkStep};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
 use crate::mobs::{
-    CreatureBody, DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, WornBody, body_centre, to_world,
+    CreatureBody, DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, WornBody, body_centre, to_world,
 };
 use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
 
@@ -7843,6 +7843,7 @@ mod tests {
         test_ai_data, test_launcher,
     };
     use super::*;
+    use crate::mobs::MobBody;
 
     const GROUND_Z: f32 = 10.0;
     const START: Position = Position {
