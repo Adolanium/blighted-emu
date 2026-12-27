@@ -122,6 +122,10 @@
             {
               "check": "A door that is open for one player only is open for that player's walk, not for mobs, melee line checks and shots.",
               "proof": "none"
+            },
+            {
+              "check": "Every column of a water map keeps the floor of its water, so a cave or a room under a lake is dry and a pool above a body does not make it swim (2026-12-26, tests). `just content` builds the water maps of 17 levels, dungeons and raids with them.",
+              "proof": "tests"
             }
           ]
         },
@@ -2067,6 +2071,10 @@
             {
               "check": "A player with no key held stands at once when an attack's clip stands, as the client does (2026-12-25, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "The own player's place goes out the way the client reads it: signed steps from its anchor, and the height at which the physics body stands (2026-12-26, tests; read in the client's decoder).",
+              "proof": "tests"
             }
           ]
         },
@@ -2303,6 +2311,10 @@
             {
               "check": "Some swim states not checked.",
               "proof": "none"
+            },
+            {
+              "check": "A player swims by the water at the place where a step ends, from a depth of 1.40 m as in the client (2026-12-26, tests). In 1.22 million samples of retail captures the new rule swims on dry ground in none; the rule before it did in 96.",
+              "proof": "tests"
             }
           ]
         },
@@ -4088,6 +4100,10 @@
             },
             {
               "check": "2,145 of 2,753 action numbers of the creatures are right (2026-12-25, tests), 783 before, and none got worse. Not known: the other 608.",
+              "proof": "tests"
+            },
+            {
+              "check": "Deep water stops only the kinds of mobs that cannot swim, by the navigation abilities of the game's own mob data: 1,082 of 1,103 mob kinds swim, and 21 (such as rabbits and turkeys) do not (2026-12-26, tests). Before, deep water stopped every mob.",
               "proof": "tests"
             }
           ]
@@ -8063,6 +8079,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-25",
-  "lastCommit": "8d42783b"
+  "updated": "2026-12-26",
+  "lastCommit": "d9991600"
 }
