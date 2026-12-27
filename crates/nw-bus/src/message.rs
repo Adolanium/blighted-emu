@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nw_formats::mannequin::AccuracyBonus;
+use nw_messages::items::PERK_SLOTS;
 use nw_messages::stat_multipliers::{PLAIN_STAT_MULTIPLIER, multiplied};
 use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
 use nw_sim_core::slayer_script::layers::Layer;
@@ -1650,9 +1651,10 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
 /// inventory (a `bool`), its teleport number (a `u8`), its stance accuracy (a float), its grit
 /// breaks (a `u8`), whether it is encumbered (a `bool`), its two invulnerability counts (a `u8`
-/// each), whether it is downed (a `bool`), how long its death's door lasted (a `u64`) and its
-/// account's Steam id (an optional `u64`).
+/// each), whether it is downed (a `bool`), how long its death's door lasted (a `u64`), its
+/// account's Steam id (an optional `u64`) and what a recap shows of it ([`KILLER_FACTS_BYTES`]).
 pub const MAX_GHOST_BYTES: usize = 211
+    + KILLER_FACTS_BYTES
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
     + nw_messages::UPPER_SLOTS * OPTION_F32_BYTES
@@ -1962,7 +1964,39 @@ pub struct PlayerGhost {
     /// How long its last death's door lasted, ms (its dead block's time).
     #[serde(default)]
     pub deaths_door_ms: u64,
+    /// What the death recap of a player it kills shows of it.
+    #[serde(default)]
+    pub killer: KillerFacts,
 }
+
+/// What a death recap shows of the player who killed, past its name and its look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillerFacts {
+    /// Its company.
+    pub company: Option<[u8; RAW_ID_LEN]>,
+    /// Its `PvP_XP` rank.
+    pub pvp_rank: u16,
+    /// The weapon in its hand.
+    pub weapon: Option<KillingWeapon>,
+}
+
+/// A weapon as a death recap shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillingWeapon {
+    /// CRC-32 of the lowercase item id.
+    pub item: u32,
+    /// Its gear score.
+    pub gear_score: u16,
+    /// CRC-32 of each lowercase perk id, 0 for an empty slot.
+    pub perks: [u32; PERK_SLOTS],
+}
+
+/// Most `postcard` bytes of a [`KillingWeapon`].
+const KILLING_WEAPON_BYTES: usize = U32_BYTES + U16_MAX_VARINT_BYTES + PERK_SLOTS * U32_BYTES;
+/// Most `postcard` bytes of a [`KillerFacts`]: the tag and the id of the company, the rank, the
+/// tag and the weapon.
+const KILLER_FACTS_BYTES: usize =
+    BOOL_BYTES + RAW_ID_LEN + U16_MAX_VARINT_BYTES + BOOL_BYTES + KILLING_WEAPON_BYTES;
 
 /// One entry of a player ghost's remote effect map: its key, its stacks and whether its potency
 /// is above 0.
@@ -3385,6 +3419,15 @@ mod tests {
                 shields_shown: u8::MAX,
                 downed: true,
                 deaths_door_ms: u64::MAX,
+                killer: KillerFacts {
+                    company: Some([u8::MAX; RAW_ID_LEN]),
+                    pvp_rank: u16::MAX,
+                    weapon: Some(KillingWeapon {
+                        item: u32::MAX,
+                        gear_score: u16::MAX,
+                        perks: [u32::MAX; PERK_SLOTS],
+                    }),
+                },
             }),
             ..ghost
         };

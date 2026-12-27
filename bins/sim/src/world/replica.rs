@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use nw_bus::{
     GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPresence,
     GhostPublicState, GhostPvpFlags, GhostRemoteEffect, GhostSlayer, GhostSlotChange,
-    GhostUpperSlots, ItemLookState, MAX_GHOST_REMOTE_EFFECTS, PlayerGhost,
+    GhostUpperSlots, ItemLookState, KillerFacts, MAX_GHOST_REMOTE_EFFECTS, PlayerGhost,
 };
 use nw_messages::appearance::{
     LOOK_UNCHANGED, PLAYER_APPEARANCE_COMPONENT, PlayerAppearanceState, next_change_flag,
@@ -181,8 +181,8 @@ pub(super) struct ReplicaSource {
 }
 
 impl ReplicaSource {
-    /// The ghost of this player for a sim next door.
-    pub(super) fn ghost(&self) -> PlayerGhost {
+    /// The ghost of this player, whom a recap shows with `killer`, for a sim next door.
+    pub(super) fn ghost(&self, killer: KillerFacts) -> PlayerGhost {
         let mut items = [None; GHOST_VISIBLE_ITEMS];
         for (shown, worn) in items.iter_mut().zip(&self.items) {
             *shown = u8::try_from(worn.slot).ok().map(|slot| GhostItem {
@@ -286,6 +286,7 @@ impl ReplicaSource {
             shields_shown: self.shields.shown,
             downed: self.downed,
             deaths_door_ms: self.deaths_door_ms,
+            killer,
         }
     }
 
@@ -1912,7 +1913,7 @@ pub(super) mod tests {
             ..source()
         };
         for source in [source(), aiming(), jumping, typing, running_back] {
-            let back = ReplicaSource::of_ghost(&source.ghost());
+            let back = ReplicaSource::of_ghost(&source.ghost(KillerFacts::default()));
             assert_eq!(back, source);
         }
     }
@@ -2774,7 +2775,7 @@ pub(super) mod tests {
             "a card mid-gather carries 1"
         );
         assert_eq!(
-            ReplicaSource::of_ghost(&gathering.ghost()).name_tag,
+            ReplicaSource::of_ghost(&gathering.ghost(KillerFacts::default())).name_tag,
             Some(NAME_TAG_GATHERING),
             "a sim next door sees it too"
         );
@@ -3065,7 +3066,7 @@ pub(super) mod tests {
             remote_effects: burn.clone(),
             ..source()
         };
-        let back = ReplicaSource::of_ghost(&shown.ghost());
+        let back = ReplicaSource::of_ghost(&shown.ghost(KillerFacts::default()));
         assert_eq!(back.territory, Some(2));
         assert_eq!(back.remote_effects, burn);
     }

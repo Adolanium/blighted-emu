@@ -863,9 +863,11 @@ impl BodyCodec for DeathRecapMsg {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::objectstream::lowercase_crc32;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::test_support::hex_bytes;
 
     #[test]
     fn a_heal_number_is_the_healer_capture() {
@@ -1187,6 +1189,57 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(sent, RETAIL);
+    }
+
+    /// Retail (a shared retail capture, with made-up names): a player with a company killed with a
+    /// musket, and one without a company with the ground of a fire staff.
+    #[test]
+    fn the_recap_of_a_player_s_kill_is_the_retail_body() {
+        const NAME: &str = "Test Player";
+        const CHARACTER: &str = "00000000-1111-2222-3333-444444444444";
+        const COMPANY: &str = "Test Company";
+        const HIT: &str = "0b5465737420506c617965722430303030303030302d313131312d323232322d333333\
+                           332d343434343434343434343434000000000042b0000047224f000c54657374204\
+                           36f6d70616e7900f73f34b4b53ef8f8fa3d9090913f80000000de3f6eeef03f6fef\
+                           f13f6dedef3f80000000080427020402001b010000000000000000c839f1f53f03\
+                           200000000100ffffffff00000033000005a5659202879145c92f32162a8e550864\
+                           49c54d5a00000000";
+        const GROUND: &str = "0b5465737420506c617965722430303030303030302d313131312d323232322d33333\
+                              3332d343434343434343434343434000000000042a2000047224f000000003f8000\
+                              003f8000003f8000003f80000000003f8000003f8000003f8000003f8000000008\
+                              05331209120000010000000000000000009edd4d8b031b0000000100ffffffff0000\
+                              0033000000000000d923dd06";
+        let read = |tail: &str| {
+            let mut header = Writer::new();
+            DeathRecapMsg::of(TARGET).header.write(&mut header);
+            let mut body = header.finish();
+            body.extend(hex_bytes(tail));
+            let recap = DeathRecapMsg::decode(&body).expect("decode");
+            assert_eq!(recap.encode().expect("encode"), body, "retail bytes");
+            assert_eq!(recap.killer_name, NAME.as_bytes());
+            assert_eq!(recap.killer_character, CHARACTER.as_bytes());
+            assert!(recap.by_player);
+            recap
+        };
+        let hit = read(HIT);
+        assert_eq!(hit.guild_name, COMPANY.as_bytes());
+        assert_ne!(hit.guild_crest, GuildCrest::NONE);
+        assert_eq!((hit.killer_pvp_rank, hit.killing_effect), (200, 0));
+        assert_eq!(hit.weapon.item_crc, lowercase_crc32("2hMusketPVPReplicaT5"));
+        assert_eq!((hit.weapon.gear_score, hit.weapon.perks.len()), (800, 5));
+        let ground = read(GROUND);
+        assert!(ground.guild_name.is_empty());
+        assert_eq!(ground.guild_crest, GuildCrest::NONE);
+        assert_eq!(ground.killer_pvp_rank, 0);
+        let staff = lowercase_crc32("2hFireStaff_MarauderRank6_3");
+        assert_eq!(
+            (ground.weapon.item_crc, ground.weapon.gear_score),
+            (staff, 795)
+        );
+        assert_eq!(
+            ground.killing_effect,
+            lowercase_crc32("Status_FireStaff_MeteorShower_Damage")
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use nw_bus::KillingWeapon;
 use nw_bus::{CarriedItem, ItemPlace};
 use nw_content::artifacts::ArtifactKind;
 use nw_content::carry_bonus::CarryBonuses;
@@ -232,26 +233,13 @@ struct Stack {
     bind_on_equip: bool,
 }
 
-/// The weapon a player killed with. Copied at the hit: the killer can change it before a downed
-/// player dies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KillingWeapon {
-    /// CRC-32 of the lowercase item id.
-    item: u32,
-    gear_score: u16,
-    /// CRC-32 of each lowercase perk id, 0 for an empty slot.
-    perks: [u32; PERK_SLOTS],
-}
-
-impl KillingWeapon {
-    /// It as the recap's descriptor: one item with its perks.
-    pub(super) fn descriptor(&self) -> ItemDescriptor {
-        let perks = self.perks.into_iter().filter(|perk| *perk != 0);
-        ItemDescriptor {
-            gear_score: self.gear_score,
-            perks: perks.collect(),
-            ..ItemDescriptor::of(self.item, 1)
-        }
+/// `weapon` as the recap's descriptor: one item with its perks.
+pub(super) fn killing_descriptor(weapon: &KillingWeapon) -> ItemDescriptor {
+    let perks = weapon.perks.into_iter().filter(|perk| *perk != 0);
+    ItemDescriptor {
+        gear_score: weapon.gear_score,
+        perks: perks.collect(),
+        ..ItemDescriptor::of(weapon.item, 1)
     }
 }
 
@@ -2077,7 +2065,7 @@ pub(crate) mod tests {
         stack.item.gear_score = SCORE;
         stack.perks = PERKS.map(str::to_owned).to_vec();
         let item = lowercase_crc32(&stack.item_id);
-        let shown = gear.killing_weapon().expect("a weapon").descriptor();
+        let shown = killing_descriptor(&gear.killing_weapon().expect("a weapon"));
         assert_eq!((shown.item_crc, shown.quantity), (item, 1));
         assert_eq!(u32::from(shown.gear_score), SCORE);
         assert_eq!(shown.perks, PERKS.map(lowercase_crc32));

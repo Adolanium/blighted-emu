@@ -1565,6 +1565,16 @@ struct Player {
 }
 
 impl Player {
+    /// What the death recap of a player it kills shows of it now.
+    fn killer_facts(&self, progression: &Progression) -> nw_bus::KillerFacts {
+        let pvp = progression.categorical(game_event_log::PVP_XP);
+        nw_bus::KillerFacts {
+            company: self.social.company(),
+            pvp_rank: pvp.map_or(0, |pvp| pvp.rank_of(self.masteries.experience(pvp)).0),
+            weapon: self.gear.as_ref().and_then(Gear::killing_weapon),
+        }
+    }
+
     /// Its experience, coins, achievement bits, loot limit counts and loot tracker entries.
     fn progression(&self) -> PlayerProgression {
         PlayerProgression {
@@ -1936,6 +1946,8 @@ pub struct SimWorld {
     arena_matches: arena_match::ArenaMatches,
     /// The company names and crests read from the world database ([`company_looks`]).
     company_looks: company_looks::CompanyLooks,
+    /// The players that left lately, for the recap of a player they still kill.
+    gone_killers: attack::GoneKillers,
     /// The matchmaking queue calls for the director since the last tick ([`queue`]).
     queue_calls: Vec<nw_bus::QueueCall>,
     /// The projectiles mobs fired, on their way to where they aimed.
@@ -2214,6 +2226,7 @@ impl SimWorld {
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
+            gone_killers: attack::GoneKillers::default(),
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
             mob_beams: mob_beams::MobBeams::default(),
@@ -3075,15 +3088,13 @@ impl SimWorld {
     }
 
     /// Removes a player because a server stops: that is no death, and a downed one has no wear and
-    /// gives no kill. Its body goes at once, so nobody can finish it. Its save holds no health, so
-    /// it comes back at the respawn screen.
+    /// gives no kill. Its body goes at once, so no hit, no effect and no ground can kill it after
+    /// its save. The save of a downed one holds no health, so it comes back at the respawn screen.
     pub fn leave_at_a_stop(&mut self, connection: &ConnectionRef) -> Option<Departure> {
         let entity = *self.by_connection.get(connection)?;
         let departure = self.leave_body(connection);
-        if self.world.get::<Vitals>(entity).is_some_and(Vitals::downed) {
-            self.left_connections.remove(connection);
-            self.despawn_player(entity);
-        }
+        self.left_connections.remove(connection);
+        self.despawn_player(entity);
         departure
     }
 
@@ -3181,6 +3192,7 @@ impl SimWorld {
 
     /// Takes the body of player `entity` out of this world, with its raw id.
     fn despawn_player(&mut self, entity: Entity) {
+        self.note_gone_killer(entity);
         if let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) {
             nw_messages::release_raw_id(self.raw_ids, number);
         }
@@ -3272,6 +3284,11 @@ impl SimWorld {
             .filter(|ghost| ghost.life() != Life::Alive)
             .map(|ghost| ghost.entity)
             .collect();
+        let companies = entities
+            .iter()
+            .filter_map(|ghost| ghost.player.as_ref()?.killer.company)
+            .map(Uuid::from_bytes);
+        self.ask_company_ids(companies);
         for ghost in &entities {
             if fallen.contains(&ghost.entity) && ghost.life() == Life::Alive {
                 self.mobs.forget(ghost.entity);
@@ -5949,8 +5966,8 @@ impl SimWorld {
                 if near.is_empty() {
                     continue;
                 }
-                let ghost =
-                    Self::replica_source(player, vitals, self.server_ms, &self.content).ghost();
+                let ghost = Self::replica_source(player, vitals, self.server_ms, &self.content)
+                    .ghost(player.killer_facts(&self.content.progression));
                 for sim in near {
                     lists.entry(sim.id.clone()).or_default().push(Ghost {
                         entity: player.number,
@@ -15022,7 +15039,7 @@ pub(crate) mod tests {
                     second_playing: None,
                     second_stopped: false,
                 }),
-                ..replica::tests::source().ghost()
+                ..replica::tests::source().ghost(nw_bus::KillerFacts::default())
             }),
         };
         world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);

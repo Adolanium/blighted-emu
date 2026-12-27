@@ -410,7 +410,7 @@ impl SimWorld {
 mod tests {
     use std::sync::Arc;
 
-    use nw_bus::{Ghost, HandoffOffer, Point};
+    use nw_bus::{Ghost, HandoffOffer, KillerFacts, KillingWeapon, Point};
     use nw_content::deaths_door::DeathsDoorRules;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::ServerMessage;
@@ -425,6 +425,7 @@ mod tests {
     use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
     use crate::world::HandoffEnd;
     use crate::world::attack::{PLAYER_KILL_EVENT, Vitals};
+    use crate::world::status_effects::VitalsTick;
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, connection, join,
         messages_to, named_killers, settings, slot, table, test_spawn, tick,
@@ -591,6 +592,31 @@ mod tests {
         }
     }
 
+    /// A server stop leaves no body, also of a player who lives: a hit of a player, a ground and an
+    /// effect of it kill nobody after the save.
+    #[test]
+    fn a_server_stop_leaves_no_body_to_kill() {
+        let (mut world, foe) = foe_down(MOB_X);
+        world.world.get_mut::<Vitals>(foe).expect("vitals").rise();
+        named_killers(&mut world, FOE);
+        world.leave_at_a_stop(&connection(FOE)).expect("left");
+        assert_eq!(world.apply_hit(FOE, PLAYER, LETHAL, 0, NOW), None);
+        let ground = world.area_hit(FOE, PLAYER, f64::from(LETHAL), None, NOW);
+        assert_eq!(ground, None);
+        let burn = VitalsTick {
+            effect: 0,
+            source: PLAYER,
+            health: -f64::from(LETHAL),
+            stamina: 0.0,
+            damage_type: None,
+            armor: None,
+            cast: None,
+        };
+        world.player_vitals_tick(foe, FOE, burn, NOW);
+        assert!(named_killers(&mut world, FOE).is_empty());
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);
+    }
+
     #[test]
     fn a_kill_counts_for_a_player_who_walked_into_the_next_sim() {
         let (mut giver, foe) = foe_down(BORDER_X + 50.0);
@@ -623,11 +649,23 @@ mod tests {
         assert_eq!(counted(&taker, PLAYER, FOE_TASK), 1);
     }
 
-    /// The death screen names a killer who never was on this sim, also when he is out of sight at
-    /// the death.
+    /// The death screen names a killer who never was on this sim, with its company, rank and
+    /// weapon, also when it is out of sight at the death.
     #[test]
     fn a_death_names_a_killer_of_the_next_sim() {
+        use crate::world::company_looks::tests::listing;
         const GHOST: u64 = 9;
+        const COMPANY: Uuid = Uuid::from_u128(0xc0_ffee);
+        const COMPANY_NAME: &str = "Test Company";
+        const FACTS: KillerFacts = KillerFacts {
+            company: Some(*COMPANY.as_bytes()),
+            pvp_rank: 7,
+            weapon: Some(KillingWeapon {
+                item: 0x9edd_4d8b,
+                gear_score: 795,
+                perks: [1, 2, 3, 0, 0],
+            }),
+        };
         let mut world = world_of("sim-a", &["sim-a", "sim-b"]);
         join(&mut world, FOE, BORDER_X - 2.0);
         let seen = Ghost {
@@ -638,10 +676,12 @@ mod tests {
                 z: 50.0,
             },
             mob: None,
-            player: Some(replica::tests::source().ghost()),
+            player: Some(replica::tests::source().ghost(FACTS)),
         };
         let next = slot("sim-b").id;
         world.set_ghosts(&next, vec![seen], NOW);
+        assert_eq!(world.take_company_reads(), [COMPANY]);
+        world.companies_read(&[listing(COMPANY, COMPANY_NAME)]);
         world.apply_hit(FOE, GHOST, LETHAL, 0, NOW);
         world.set_ghosts(&next, Vec::new(), NOW + 1);
         named_killers(&mut world, FOE);
@@ -658,6 +698,11 @@ mod tests {
         assert_eq!(recap.killer_name, replica::tests::NAME.as_bytes());
         assert_eq!(recap.killer_character, character.as_bytes());
         assert!(recap.by_player);
+        assert_eq!(recap.guild_name, COMPANY_NAME.as_bytes());
+        assert_eq!(recap.killer_pvp_rank, u32::from(FACTS.pvp_rank));
+        assert_eq!(recap.weapon.item_crc, 0x9edd_4d8b);
+        assert_eq!(recap.weapon.gear_score, 795);
+        assert_eq!(recap.weapon.perks, [1, 2, 3]);
     }
 
     /// A player who got up again has no killer: what kills it next does not count for the first.
