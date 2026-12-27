@@ -6,10 +6,10 @@
 //! shows the entity at its render clock between two states. Retail gives each mob its own
 //! timeline: the first state has number 2 and a time anchor (µs since 2000-01-01, the clock of
 //! `TimeSynchMsg`); every later state has the next number and its time after the anchor in ms.
-//! An idle mob sends one state per 333 ms, a moving mob one per tick, a dead mob one per 67 ms;
-//! the anchor moves on after about 60 s, so the 16-bit offset never wraps. For a creature in the
-//! creature animation table ([`animations_of`]), the states also name the fragment it plays and
-//! the time in it.
+//! An idle mob sends one state per 333 ms, a fighting mob that stands one per two ticks, a moving
+//! mob one per tick, a dead mob one per 67 ms; the anchor moves on after about 60 s, so the 16-bit
+//! offset never wraps. For a creature in the creature animation table ([`animations_of`]), the
+//! states also name the fragment it plays and the time in it.
 //!
 //! A mob that runs its behavior tree shows the CAGE action its tree plays (the grid action's
 //! fragment and action numbers in its creature's files) and its tree's Mannequin tags; its hit
@@ -52,6 +52,12 @@ const DRAW_STATES: u32 = 3;
 const DRAW_STATE_MS: u64 = 16;
 /// An idle mob sends a state once per this many ms (retail sailor 1 while held: 16584 to 29048).
 const IDLE_STATE_MS: u64 = 333;
+/// A fighting mob with nothing new sends a state on each second tick (retail, three creatures in
+/// their fights: 1,051 of 1,069 such gaps are two ticks, 66 ms). The client
+/// draws a mob as late as its longest gap (`FUN_144872440`, `FUN_144872840`), so with the idle
+/// period its attack lands while the player still sees it far away. The value is half way between
+/// one and two ticks: a tick that comes a little early or late still sends on the second.
+const FIGHT_STATE_MS: u64 = 50;
 /// A dead mob sends a state once per this many ms (retail sailor 1 after its death).
 const DEAD_STATE_MS: u64 = 67;
 /// The anchor moves on when a state is this many ms after it (retail: 60021 ms).
@@ -1416,6 +1422,8 @@ impl MobTimeline {
             DRAW_STATE_MS
         } else if pose.dead {
             DEAD_STATE_MS
+        } else if pose.fighting {
+            FIGHT_STATE_MS
         } else {
             IDLE_STATE_MS
         };
@@ -2436,6 +2444,31 @@ mod tests {
             idle.step.is_some() && !idle.drawing,
             "then the idle period, no draw"
         );
+    }
+
+    #[test]
+    fn a_fighting_mob_that_stands_sends_a_state_on_each_second_tick() {
+        const STEADY_TICKS: u64 = 60;
+        const CHECKED_TICKS: u64 = 20;
+        let mut track = MobTrack::default();
+        let fighting = pose(1.0, true);
+        track.advance(START, &fighting, None);
+        let sent: Vec<u64> = (1..=STEADY_TICKS)
+            .filter(|tick| {
+                let now = START + tick * TICK_MS;
+                track.advance(now, &fighting, None).step.is_some()
+            })
+            .collect();
+        let steady: Vec<u64> = sent
+            .iter()
+            .copied()
+            .filter(|tick| *tick > STEADY_TICKS - CHECKED_TICKS)
+            .collect();
+        assert!(
+            steady.windows(2).all(|pair| pair[1] - pair[0] == 2),
+            "one state per two ticks: {steady:?}"
+        );
+        assert_eq!(steady.len() as u64, CHECKED_TICKS / 2);
     }
 
     #[test]
