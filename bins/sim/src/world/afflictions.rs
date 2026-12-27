@@ -877,13 +877,17 @@ impl SimWorld {
                 let Some(tick) = rules.tick(run.effect) else {
                     return false;
                 };
+                if !effects.holds(run.effect) {
+                    return false;
+                }
                 let ends_ms = effects.ends_ms(run.effect);
                 loop {
-                    if !effects.holds(run.effect) || ends_ms.is_some_and(|end| run.next_ms > end) {
-                        return false;
-                    }
+                    // one more application can move the end past a beat to come
                     if run.next_ms > now_ms {
                         return true;
+                    }
+                    if ends_ms.is_some_and(|end| run.next_ms > end) {
+                        return false;
                     }
                     due.extend(tick.gains.iter().map(|gain| (run.next_ms, *gain)));
                     if tick.period_ms == 0 {
@@ -1415,8 +1419,9 @@ pub(super) mod tests {
         // The 0.75 s effect has no second tick.
         at(&mut world, start + HIT_FIRST_MS + HIT_PERIOD_MS);
         assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
+        let second = world.server_ms;
         world.erosion_hit_taken(entity);
-        at(&mut world, start + HIT_FIRST_MS + 2 * HIT_PERIOD_MS);
+        at(&mut world, second + HIT_FIRST_MS);
         let lists = take(&mut world, entity).expect("second gain");
         assert_eq!(lists.cold, None, "the cold item is shown already");
     }
@@ -1432,6 +1437,26 @@ pub(super) mod tests {
         assert_eq!(value(&world, entity, EROSION), 0.0);
         at(&mut world, start + HIT_FIRST_MS);
         assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
+    }
+
+    #[test]
+    fn hits_without_a_break_gain_at_each_beat() {
+        const HIT_EVERY_MS: u64 = 500;
+        const BEATS: u8 = 4;
+        let (mut world, entity) = world();
+        world.erosion_joined(entity);
+        let start = world.server_ms;
+        let end = start + u64::from(BEATS) * HIT_PERIOD_MS;
+        let mut now_ms = start;
+        while now_ms < end {
+            world.erosion_hit_taken(entity);
+            // the hits and the beats meet at these steps
+            for _ in 0..2 {
+                now_ms += HIT_EVERY_MS / 2;
+                at(&mut world, now_ms);
+            }
+        }
+        assert_eq!(value(&world, entity, EROSION), f32::from(BEATS) * HIT_GAIN);
     }
 
     #[test]
