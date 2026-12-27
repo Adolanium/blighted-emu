@@ -4676,7 +4676,17 @@ impl SimWorld {
                     });
                 }
                 if !reaches {
-                    if !open {
+                    // A swing that hit this target before is no attack that did not start.
+                    let struck = intent
+                        .strike
+                        .as_ref()
+                        .and_then(|strike| strike.hit.as_ref())
+                        .is_some_and(|hit| {
+                            self.swing_hits
+                                .get(&intent.mob)
+                                .is_some_and(|hits| hits.struck(hit.swing, intent.target))
+                        });
+                    if !open && !struck {
                         tracing::debug!(
                             mob = intent.mob,
                             attack = intent.strike.as_ref().map(|strike| strike.row.as_str()),

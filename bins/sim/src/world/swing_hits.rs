@@ -26,6 +26,11 @@ impl SwingHits {
         }
         !known
     }
+
+    /// Whether swing `swing` hit `target` already, under any damage key.
+    pub(super) fn struck(&self, swing: u32, target: u64) -> bool {
+        self.swing == swing && self.struck.iter().any(|(_, struck)| *struck == target)
+    }
 }
 
 #[cfg(test)]
@@ -50,5 +55,14 @@ mod tests {
         assert!(hits.first(&hit(1, "atk1"), OTHER_TARGET), "another target");
         assert!(hits.first(&hit(1, "atk2"), TARGET), "another key");
         assert!(hits.first(&hit(2, "atk1"), TARGET), "the next swing");
+    }
+
+    #[test]
+    fn a_swing_knows_whom_it_hit() {
+        let mut hits = SwingHits::default();
+        hits.first(&hit(1, "atk1"), TARGET);
+        assert!(hits.struck(1, TARGET));
+        assert!(!hits.struck(1, OTHER_TARGET), "another target");
+        assert!(!hits.struck(2, TARGET), "another swing");
     }
 }
