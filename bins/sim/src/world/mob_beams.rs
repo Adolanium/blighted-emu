@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The beams of the mobs: a boss's tree switches one on, its clients draw it, and it hurts who
-//! stands in it until the tree switches it off or the mob dies.
+//! stands in it until the tree switches it off, or the mob dies, is stunned or starts a leash
+//! reset.
 //!
 //! Observed (retail, 3,693 beam runs):
 //!
@@ -301,7 +302,7 @@ impl SimWorld {
             let Some(health) = self.mobs.health(*mob) else {
                 return false;
             };
-            if health == 0 {
+            if health == 0 || self.beam_is_lost(*mob) {
                 one.end_all(self.beam_clock_ns(now_ms));
             }
             for live in &mut one.live {
@@ -315,6 +316,20 @@ impl SimWorld {
         });
         self.mob_beams.0 = all;
         hits
+    }
+
+    /// A stun takes the attack of `mob` and a leash reset ends its fight: its tree may never
+    /// come to the node that switches the beam off.
+    fn beam_is_lost(&self, mob: u64) -> bool {
+        let stunned = self
+            .mob_effects
+            .get(&mob)
+            .is_some_and(|effects| !effects.control(&self.content.status_effects).may_fight());
+        stunned
+            || self
+                .mobs
+                .get(mob)
+                .is_some_and(|found| found.returning(self.mobs.ai()))
     }
 
     /// The tree of `mob` gave `order` at `now_ms`.
@@ -491,13 +506,15 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_ai::data::BeamHit;
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
     use nw_sim_core::Motion;
 
     use super::*;
     use crate::config::TICK_MS;
-    use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
+    use crate::mob_ai::test_support::{TEST_LEASH_M, TEST_MOB_ROW, TEST_MOB_TABLE};
     use crate::mobs::mob_entity;
-    use crate::world::tests::{NOW, join, table, test_spawn, world_with_spawns};
+    use crate::world::passives::tests::effect_row;
+    use crate::world::tests::{NOW, join, table, test_spawn, tick, world_with_spawns};
 
     const MOB_X: f32 = 1024.0;
     /// Player 1 stands this far east of the mob.
@@ -670,6 +687,46 @@ mod tests {
         assert!(!shown.any_on());
         assert_eq!(shown.beams[0].version, CARD_LIST_VERSION + 2);
         assert_eq!(shown.target, None);
+    }
+
+    #[test]
+    fn a_stun_takes_the_beam_off() {
+        const STUN: &str = "AI_Stun_2sec";
+        let mut world = pair();
+        let content = std::sync::Arc::make_mut(&mut world.content);
+        content.status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                base_duration_s: Some(2.0),
+                categories: Some("Debuff+Stun+CC".to_owned()),
+                ..effect_row(STUN)
+            }],
+            ..StatusEffectSource::default()
+        });
+        switch_on(&mut world, AT_TARGET);
+        let rules = world.content.status_effects.clone();
+        let server_ms = world.server_ms;
+        assert!(world.mob_effects.entry(mob()).or_default().add_by_id(
+            &rules,
+            STUN,
+            1.0,
+            mob(),
+            server_ms
+        ));
+        assert_eq!(hit_ticks(&mut world, 0..20, |_| None), [0_u64; 0]);
+        assert!(!world.beams_of(mob()).any_on());
+    }
+
+    #[test]
+    fn a_leash_reset_takes_the_beam_off() {
+        const PAST_M: f32 = 5.0;
+        let mut world = pair();
+        switch_on(&mut world, AT_TARGET);
+        world.mobs.get_mut(mob()).expect("mob").position.x += TEST_LEASH_M + PAST_M;
+        tick(&mut world, NOW + TICK_MS);
+        let found = world.mobs.get(mob()).expect("mob");
+        assert!(found.returning(world.mobs.ai()), "past its leash");
+        tick(&mut world, NOW + 2 * TICK_MS);
+        assert!(!world.beams_of(mob()).any_on());
     }
 
     /// Retail sends a change three times.
