@@ -12617,7 +12617,8 @@ mod tests {
         }
     }
 
-    /// A move that dies at its end (`Attack_PlagueBurst`) kills its mob too when a stagger cuts it.
+    /// A move that dies at its end (`Attack_PlagueBurst`) kills its mob too when a stagger cuts it,
+    /// a move of the tree and one of the body. Before, one of the body killed nobody.
     #[test]
     fn a_cut_move_that_dies_at_its_end_kills_its_mob() {
         const HIT_MS: u64 = 100;
@@ -12631,16 +12632,22 @@ mod tests {
         let action = data.grids[0].action(task).expect("its action");
         data.cage_actions[action as usize].death = Some(death);
         let ai = test_ai_with(data, &[]);
-        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let of = MoveOf::Tree {
             slot: Slot::default(),
             waited: false,
         };
-        mind.start_effects(&ai, (of, action), 0);
-        mind.follow_effects(&ai, HIT_MS, None);
-        assert_eq!(mind.take_death(), None, "it plays");
-        mind.react(&ai, START, HIT_MS, REACTION);
-        assert_eq!(mind.take_death(), Some(death));
+        for of_tree in [true, false] {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            if of_tree {
+                mind.start_effects(&ai, (of, action), 0);
+            } else {
+                mind.reaction(&ai, START, 0, action, Some(HitFacts::default()));
+            }
+            mind.follow_effects(&ai, HIT_MS, None);
+            assert_eq!(mind.take_death(), None, "it plays");
+            mind.react(&ai, START, HIT_MS, REACTION);
+            assert_eq!(mind.take_death(), Some(death), "of the tree: {of_tree}");
+        }
     }
 
     /// The moves `Nearby2` to `Nearby4` of a Palatine guard, trimmed: each asks for a number of

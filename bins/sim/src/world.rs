@@ -3062,8 +3062,17 @@ impl SimWorld {
         }
     }
 
-    /// Removes a player.
+    /// Removes a player whose own client left, or that was kicked: a downed one dies
+    /// ([`Self::leave_deaths_door_dead`]).
     pub fn leave(&mut self, connection: &ConnectionRef) -> Option<Departure> {
+        let entity = *self.by_connection.get(connection)?;
+        self.leave_deaths_door_dead(entity);
+        self.leave_at_a_stop(connection)
+    }
+
+    /// Removes a player because a server stops: that is no death, and a downed one has no wear and
+    /// gives no kill. Its save holds no health, so it comes back at the respawn screen.
+    pub fn leave_at_a_stop(&mut self, connection: &ConnectionRef) -> Option<Departure> {
         let entity = *self.by_connection.get(connection)?;
         if let Some(player) = self.world.get::<Player>(entity) {
             let at = player.tracked.position();
@@ -3076,7 +3085,6 @@ impl SimWorld {
                 "left"
             );
         }
-        self.leave_deaths_door_dead(entity);
         // A leave of a running arena match bars the queue: the saved departure holds it.
         self.arena_left_sim(entity);
         // An expedition keeps the player's place offline until it comes again.
@@ -3163,7 +3171,7 @@ impl SimWorld {
         self.world.despawn(entity);
     }
 
-    /// Removes every player of a gateway.
+    /// Removes every player of a gateway that stopped.
     pub fn leave_gateway(&mut self, gateway: &BusId) -> Vec<Departure> {
         let connections: Vec<ConnectionRef> = self
             .by_connection
@@ -6547,7 +6555,7 @@ impl SimWorld {
     fn leave_all(&mut self, connections: &[ConnectionRef]) -> Vec<Departure> {
         connections
             .iter()
-            .filter_map(|connection| self.leave(connection))
+            .filter_map(|connection| self.leave_at_a_stop(connection))
             .collect()
     }
 

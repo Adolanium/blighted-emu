@@ -554,6 +554,41 @@ mod tests {
         assert_eq!(counted(&world, PLAYER, FOE_TASK), 1, "once");
     }
 
+    /// A stop of the server (a maintenance close, a lost gateway) is no death of a downed player:
+    /// no kill and no death screen. It comes back at the respawn screen, and that is no kill too.
+    #[test]
+    fn a_server_stop_does_not_kill_a_downed_player() {
+        let gateway = connection(FOE).gateway;
+        for lost_gateway in [false, true] {
+            let (mut world, foe) = foe_down(MOB_X);
+            let mut player = world.world.get_mut::<Player>(foe).expect("player");
+            player.health_sent = Some(0);
+            named_killers(&mut world, FOE);
+            let left = if lost_gateway {
+                let mut left = world.leave_gateway(&gateway).into_iter();
+                left.find(|departure| departure.connection == connection(FOE))
+            } else {
+                world.leave_at_a_stop(&connection(FOE))
+            };
+            assert!(named_killers(&mut world, FOE).is_empty());
+            // Its body stays for a while, and the door runs out in that time.
+            world.tick_deaths_door(NOW + DOOR_MS);
+            let vitals = world.world.get::<Vitals>(foe).expect("its body");
+            assert!(vitals.downed(), "no death");
+            let mut back = admit_at(FOE, MOB_X, true);
+            back.progression = left.expect("left").progression.expect("saved");
+            world.admit(&back, NOW + 1, SERVER_TIME).expect("back");
+            let foe = world.player_by_number(FOE).expect("foe");
+            let vitals = *world.world.get::<Vitals>(foe).expect("vitals");
+            assert!(vitals.fallen() && !vitals.downed(), "the respawn screen");
+            tick(&mut world, NOW + DOOR_MS);
+            if !lost_gateway {
+                assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);
+            }
+            assert_eq!(counted(&world, FOE, FOE_TASK), 0);
+        }
+    }
+
     #[test]
     fn a_kill_counts_for_a_player_who_walked_into_the_next_sim() {
         let (mut giver, foe) = foe_down(BORDER_X + 50.0);

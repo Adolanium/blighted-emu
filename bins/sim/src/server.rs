@@ -1870,7 +1870,11 @@ impl Loop {
         if let Some(message) = removal.message() {
             self.send_messages(&connection, &[message]);
         }
-        if let Some(departure) = self.world.leave(&connection) {
+        let departure = match removal {
+            Removal::Kick | Removal::Afk => self.world.leave(&connection),
+            Removal::Maintenance => self.world.leave_at_a_stop(&connection),
+        };
+        if let Some(departure) = departure {
             self.save(&departure);
         }
         self.publish(
