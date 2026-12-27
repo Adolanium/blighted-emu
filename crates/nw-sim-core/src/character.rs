@@ -13,7 +13,7 @@
 //! - Up and down follow the floor under the body (the terrain and the level's structures:
 //!   [`crate::LevelGround`]). It runs off an edge and falls, and a floor too high to step onto is
 //!   an obstacle.
-//! - Water holds a swimmer at its depth ([`Ground::water_surface`]). No jump of a mount starts in
+//! - Water holds a swimmer at its depth ([`Ground::water_at_feet`]). No jump of a mount starts in
 //!   water as deep as the wade (`playeractions_traversal.actionlist`: `Not IfWaterDepth
 //!   GreaterThanOrEqual Shallow`).
 //! - The posture the script asks for gives the size of the capsule ([`CapsuleShape`]).
@@ -653,17 +653,6 @@ pub fn swim_height_at(
         }
     }
     Some(rest)
-}
-
-/// The height of a swimming body's feet at (`x`, `y`) of `ground`, with the sea at
-/// `sea_level_m`, when water is there (the local surface: a lake's, a river's, the sea's).
-pub fn swim_floor_at(
-    ground: &(impl Ground + ?Sized),
-    x: f32,
-    y: f32,
-    sea_level_m: f32,
-) -> Option<f32> {
-    ground.water_surface(x, y, sea_level_m).map(swim_floor)
 }
 
 /// Wraps an angle in radians into `(-PI, PI]`.
@@ -2018,7 +2007,7 @@ impl Character {
 
     /// Moves it by one input record of its script, by `step`, over the walls and floors of
     /// `ground` with the sea at `sea_level_m` (the water of `ground` where it knows its water:
-    /// [`Ground::water_surface`]). `input`'s jump says that the script plays a jump. Gives its
+    /// [`Ground::water_at_feet`]). `input`'s jump says that the script plays a jump. Gives its
     /// motion on the ground plane.
     ///
     /// The body stands where its capsule's round bottom rests on the floors of `ground`
