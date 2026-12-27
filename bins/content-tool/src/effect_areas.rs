@@ -286,6 +286,18 @@ fn standing_areas(
     Ok(areas_only(areas_of(read, &script, stands, keep, tally)))
 }
 
+/// The entities of level script slices whose areas are on as the slice loads and that the script
+/// alone may turn on: the lethal plates of the sand worm trial. Its script turns them off as the
+/// intro ends, 12 s after the start (`FUN_1461d49d0`), and on for the wrong use of a plate
+/// (`FUN_1461d55b0`). No recording has the first 12 s (968 shows its first player on a plate at
+/// 133 s, unhurt), so they wait for the wrong use: our choice.
+const ONLY_THE_SCRIPT_TURNS_ON: [&str; 4] = [
+    "AreaBuff01_NoAffiliation",
+    "AreaBuff02_NoAffiliation",
+    "AreaBuff03_NoAffiliation",
+    "AreaBuff04_NoAffiliation",
+];
+
 /// the areas of the level script slice `root`, placed at `place`, that `keep` keeps, each with the
 /// name of its entity
 fn script_areas(
@@ -303,7 +315,11 @@ fn script_areas(
     let names: Vec<String> = areas.iter().map(name_of).collect();
     let plays = standing_plays(&script, &areas)
         .into_iter()
-        .map(|play| Some(play.unwrap_or(AreaPlay::WAITS)))
+        .zip(&names)
+        .map(|(play, name)| {
+            let own = play.filter(|_| !ONLY_THE_SCRIPT_TURNS_ON.contains(&name.as_str()));
+            Some(own.unwrap_or(AreaPlay::WAITS))
+        })
         .collect();
     let kept = areas_of((areas, plays), &script, Stands::Placed(place), keep, tally);
     Ok(kept
@@ -1131,10 +1147,10 @@ mod tests {
     #[test]
     fn a_level_scripts_areas_are_kept_by_name_and_one_that_is_off_waits() {
         let keep = keep(&["ApplyCurseL4"]);
-        let named = |active: bool| {
+        let named_as = |name: &str, active: bool| {
             let mut slice = hazard(active);
             let entity = &mut slice.children[0].children[0].children[0].children[0];
-            entity.children.push(value("Name", b"Portal01"));
+            entity.children.push(value("Name", name.as_bytes()));
             let mut place = IDENTITY_AFFINE;
             place[0][3] = 1_000.0;
             let mut tally = Tally::default();
@@ -1142,6 +1158,7 @@ mod tests {
             assert_eq!(tally, Tally::default());
             areas
         };
+        let named = |active: bool| named_as("Portal01", active);
         let on = named(true);
         assert_eq!(on.len(), 1);
         assert_eq!(on[0].name, "Portal01");
@@ -1152,6 +1169,8 @@ mod tests {
                 .contains([1_000.0 + LOCAL_AT[0], LOCAL_AT[1], LOCAL_AT[2]])
         );
         assert_eq!(named(false)[0].area.plays, Some(AreaPlay::WAITS));
+        let plate = named_as(ONLY_THE_SCRIPT_TURNS_ON[0], true);
+        assert_eq!(plate[0].area.plays, Some(AreaPlay::WAITS));
     }
 
     /// the spawner's place takes the place of the root entity, scale and all

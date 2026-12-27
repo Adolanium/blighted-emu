@@ -18,7 +18,8 @@ use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
-use crate::collision::{Affine, Geometry, shape_contains};
+use crate::collision::{Affine, Geometry, invert, shape_contains, transform_point};
+use crate::effect_areas::mesh_contains;
 use crate::level_script::{
     BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnLuck, SpawnerRules,
 };
@@ -502,9 +503,15 @@ impl Detector {
         [self.place[0][3], self.place[1][3], self.place[2][3]]
     }
 
-    /// Whether the world point `point` is inside it.
+    /// Whether the world point `point` is inside it: a closed mesh (a polygon prism,
+    /// [`crate::effect_areas::prism_mesh`]) by [`mesh_contains`].
     pub fn contains(&self, point: [f32; 3]) -> bool {
-        shape_contains(&self.shape, &self.place, point)
+        match &self.shape {
+            Geometry::Mesh { points, triangles } => invert(&self.place).is_some_and(|inverse| {
+                mesh_contains(points, triangles, transform_point(&inverse, point))
+            }),
+            _ => shape_contains(&self.shape, &self.place, point),
+        }
     }
 }
 
@@ -1007,6 +1014,23 @@ mod tests {
     const MODE: &str = "DungeonAmrine";
     const BOSS_GATHERABLE: &str = "Boss_Start";
     const BOSS_MAP_TYPE: u16 = 8005;
+
+    /// the arena of the stronghold siren is a polygon that is not convex
+    #[test]
+    fn a_detector_of_a_prism_holds_what_is_inside_its_outline() {
+        let outline = [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [4.0, 2.0], [0.0, 8.0]];
+        let arena = Detector {
+            shape: crate::effect_areas::prism_mesh(&outline, 5.0).expect("a prism"),
+            place: [
+                [1.0, 0.0, 0.0, 100.0],
+                [0.0, 1.0, 0.0, 200.0],
+                [0.0, 0.0, 1.0, 50.0],
+            ],
+        };
+        assert!(arena.contains([101.0, 201.0, 51.0]));
+        assert!(!arena.contains([104.0, 206.0, 51.0]), "in the notch");
+        assert!(!arena.contains([101.0, 201.0, 56.0]), "over it");
+    }
 
     fn scripts() -> DungeonScripts {
         let encounter = Encounter {

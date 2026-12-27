@@ -250,8 +250,21 @@ struct LiveGate {
     health: Option<GateHealth>,
     /// The players may use it.
     usable: bool,
-    /// the open effect areas of its slice, by handle, and the state they know
-    areas: Option<(u64, u8)>,
+    /// how many times it came into the world
+    came: u32,
+    /// the open effect areas of its slice
+    areas: Option<GateAreas>,
+}
+
+/// the open effect areas of a gate's slice
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GateAreas {
+    /// their handle ([`SimWorld::open_slice_areas_at`])
+    handle: u64,
+    /// the state of the gate that they know
+    state: u8,
+    /// [`LiveGate::came`] of the gate that they are of
+    came: u32,
 }
 
 /// The gatherable state member of component `component`.
@@ -384,6 +397,7 @@ impl LiveGate {
             mob: None,
             health: None,
             usable: true,
+            came: 0,
             areas: None,
             def,
         }
@@ -464,6 +478,7 @@ impl LiveGate {
     /// state stopped at its end and the others at 0.
     fn spawn(&mut self, state: Option<u8>) -> Vec<BundleMember> {
         self.present = true;
+        self.came += 1;
         self.usable = true;
         self.due.clear();
         self.loops.clear();
@@ -922,6 +937,17 @@ impl ScriptAreas {
         }
         turns
     }
+
+    /// the areas that the script turned on: they go off when no script runs any more
+    fn let_go(&mut self) -> Vec<(usize, u64, bool)> {
+        let mut turns = Vec::new();
+        for (area, (_, last)) in self.switched.iter_mut().enumerate() {
+            if last.take() == Some(true) {
+                turns.push((area, 0, false));
+            }
+        }
+        turns
+    }
 }
 
 impl LevelGates {
@@ -1351,6 +1377,7 @@ impl LevelGates {
                         }
                         if live.def.creature.is_some() {
                             live.present = true;
+                            live.came += 1;
                             changes.push(GateChange::Creature { gate });
                             continue;
                         }
@@ -1556,33 +1583,54 @@ impl SimWorld {
         for live in &mut gates.gates {
             let stands = live.present && !live.broken();
             let state = live.state();
-            match live.areas {
-                None if stands => {
-                    let def = &live.def;
-                    let place = yaw_place(def.position, def.yaw_deg, def.scale.unwrap_or(1.0));
-                    let opened = self.open_slice_areas_at(&def.slice, &place);
-                    live.areas = opened.map(|handle| (handle, state));
-                }
-                Some((handle, _)) if !stands => {
-                    self.close_slice_areas(handle);
-                    live.areas = None;
-                }
-                Some((handle, known)) if known != state => {
-                    let turns: Vec<(usize, u64, bool)> = content
-                        .effect_areas
-                        .turns_of(&live.def.slice)
-                        .iter()
-                        .filter(|turn| (turn.from, turn.to) == (known, state))
-                        .map(|turn| (turn.area, turn.at_ms, turn.on))
-                        .collect();
-                    self.turn_slice_areas(handle, &turns);
-                    live.areas = Some((handle, state));
-                }
-                _ => {}
+            // one that went and came back in one tick is another one
+            if let Some(old) = live.areas.filter(|old| !stands || old.came != live.came) {
+                self.close_slice_areas(old.handle);
+                live.areas = None;
             }
+            if !stands {
+                continue;
+            }
+            let def = &live.def;
+            let turns = |from: u8| -> Vec<(usize, u64, bool)> {
+                let turns = content.effect_areas.turns_of(&def.slice).iter();
+                turns
+                    .filter(|turn| (turn.from, turn.to) == (from, state))
+                    .map(|turn| (turn.area, turn.at_ms, turn.on))
+                    .collect()
+            };
+            if let Some(open) = &mut live.areas {
+                if open.state != state {
+                    self.turn_slice_areas(open.handle, &turns(open.state));
+                    open.state = state;
+                }
+                continue;
+            }
+            let place = yaw_place(def.position, def.yaw_deg, def.scale.unwrap_or(1.0));
+            let Some(handle) = self.open_slice_areas_at(&def.slice, &place) else {
+                continue;
+            };
+            // a script can bring it in another state than its slice loads in: that change is over
+            let mut over = def
+                .parts
+                .first()
+                .map_or_else(Vec::new, |part| turns(part.first));
+            over.sort_by_key(|(_, at_ms, _)| *at_ms);
+            for (_, at_ms, _) in &mut over {
+                *at_ms = 0;
+            }
+            self.turn_slice_areas(handle, &over);
+            live.areas = Some(GateAreas {
+                handle,
+                state,
+                came: live.came,
+            });
         }
-        if let (Some(areas), GateRules::Scripts(run)) = (&mut gates.script_areas, &gates.rules) {
-            let turns = areas.follow(run.switches());
+        if let Some(areas) = &mut gates.script_areas {
+            let turns = match &gates.rules {
+                GateRules::Scripts(run) => areas.follow(run.switches()),
+                _ => areas.let_go(),
+            };
             self.turn_slice_areas(areas.handle, &turns);
         }
         self.dungeon_gates = Some(gates);
@@ -1658,7 +1706,7 @@ impl SimWorld {
             }
             let of_gates = gates.gates.iter().filter_map(|live| live.areas);
             let of_script = gates.script_areas.iter().map(|areas| areas.handle);
-            for handle in of_gates.map(|(handle, _)| handle).chain(of_script) {
+            for handle in of_gates.map(|open| open.handle).chain(of_script) {
                 self.close_slice_areas(handle);
             }
             if let Some(shown) = gates.solids.index() {
@@ -2858,7 +2906,7 @@ pub(in crate::world) mod tests {
     fn a_gates_ground_gives_its_effect_only_while_the_gate_stands() {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
+        use nw_world::effect_areas::{AreaRules, AreaTargets, AreaTurn, EffectArea};
 
         use crate::world::Motion;
         use crate::world::afflictions::tests::effect_row;
@@ -2927,6 +2975,24 @@ pub(in crate::world) mod tests {
         level.gates[0].scale = Some(HALF_SIZE);
         world.spawn_gates(&level, GateRules::Open, 0);
         assert_eq!(cold(&mut world), None, "half the size");
+        world.stop_gates();
+        // its opening ends the cold half a second later
+        let ends = AreaTurn {
+            from: HEALTHY_GATHERABLE,
+            to: DEPLETED_GATHERABLE,
+            area: 0,
+            at_ms: 500,
+            on: false,
+        };
+        let turns = &mut Arc::make_mut(&mut world.content).effect_areas.turns;
+        turns.insert(level.gates[0].slice.clone(), vec![ends]);
+        level.gates[0].scale = None;
+        world.spawn_gates(&level, GateRules::Open, 0);
+        assert_eq!(cold(&mut world), None, "it came open");
+        let gates = world.dungeon_gates.as_mut().expect("gates");
+        gates.gates[0].present = false;
+        gates.gates[0].spawn(Some(HEALTHY_GATHERABLE));
+        assert_eq!(cold(&mut world), Some(1), "another one, closed");
     }
 
     #[test]
@@ -2940,6 +3006,9 @@ pub(in crate::world) mod tests {
         let on = BTreeMap::from([(PORTAL, true)]);
         assert_eq!(areas.follow(&on), [(1, 0, true)]);
         assert!(areas.follow(&on).is_empty(), "once");
+        let mut failed = areas.clone();
+        assert_eq!(failed.let_go(), [(1, 0, false)], "the script is gone");
+        assert!(failed.let_go().is_empty());
         assert_eq!(
             areas.follow(&BTreeMap::from([(PORTAL, false)])),
             [(1, 0, false)]

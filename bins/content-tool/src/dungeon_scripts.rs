@@ -30,7 +30,7 @@ use nw_formats::pak::PakError;
 use nw_formats::rigid::{add, scale, sub};
 use nw_world::area_levels::{AreaLevels, AreaPostfixes};
 use nw_world::capitals::{capital_id, parse_capitals};
-use nw_world::collision::{Affine, Geometry};
+use nw_world::collision::{Affine, Geometry, transform_point};
 use nw_world::collision_index::shape_bounds;
 use nw_world::dungeon_scripts::{
     AliasMob, AreaChoice, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError,
@@ -1376,7 +1376,9 @@ pub(crate) fn area_volume(
 /// (218 of 228 held) and an own one (27 of 28) alike. Observed (retail, the entry times that
 /// the server sends of the tutorial's volumes, 5 recordings): the arena's wall, 1 m thin and
 /// turned by 16 degrees, took the player 3.1 to 4.3 m before its middle, its box 3.8 m; the
-/// balls of 10 m took the player 9.3 to 10.4 m from theirs.
+/// balls of 10 m took the player 9.3 to 10.4 m from theirs. An engine shape without a detection
+/// volume (the music, sound and mark triggers of the scripts and encounters) counts as it is: it
+/// has no such flag, and no recording tells.
 ///
 /// Observed (retail, the lightning field of the open world, whose volume has `m_ignoreHeight`): in
 /// 4 recordings the player got its effect 4.2 to 4.8 m under the foot of its prism, and held it
@@ -1408,53 +1410,75 @@ pub(crate) fn shape_of_area(
     let shape = named.or_else(own).or_else(|| engine_shape(entity))?;
     let ball = matches!(shape.shape, Geometry::Sphere { .. });
     let shape = if entity.detects_any_height {
-        Detector {
-            shape: at_any_height(shape.shape),
-            ..shape
-        }
+        at_any_height(&shape)
     } else {
         shape
     };
-    Some((shape, !entity.detects_exact_shape && !ball))
+    Some((
+        shape,
+        entity.detects && !entity.detects_exact_shape && !ball,
+    ))
 }
 
 /// so far over and under its place an area that ignores the height reaches, metres: the half height
 /// of the boxes that the slices themselves give such prisms
 const ANY_HEIGHT_M: f32 = 500.0;
 
-/// `shape`, which stands upright, with no end over or under it
-fn at_any_height(shape: Geometry) -> Geometry {
-    let column = |[x, y, _]: [f32; 3], radius| Geometry::Cylinder {
-        from: [x, y, -ANY_HEIGHT_M],
-        to: [x, y, ANY_HEIGHT_M],
-        radius,
+/// The area of `volume` that ignores the height: the ground plan of the volume as it stands,
+/// upright whatever way its entity leans. A lean would else push the far ends of a column over the
+/// ground beside it (9 m for each degree at 500 m).
+fn at_any_height(volume: &Detector) -> Detector {
+    let place = &volume.place;
+    let centre = transform_point(place, [0.0; 3]);
+    let column = |foot: [f32; 3], radius: f32| {
+        let [x, y, _] = sub(transform_point(place, foot), centre);
+        let across = sub(transform_point(place, [radius, 0.0, 0.0]), centre);
+        Geometry::Cylinder {
+            from: [x, y, -ANY_HEIGHT_M],
+            to: [x, y, ANY_HEIGHT_M],
+            radius: across
+                .into_iter()
+                .map(|side| side * side)
+                .sum::<f32>()
+                .sqrt(),
+        }
     };
-    match shape {
-        Geometry::Sphere { radius } => column([0.0; 3], radius),
+    let [x, y, z] = centre;
+    let upright = [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]];
+    let (shape, place) = match &volume.shape {
+        Geometry::Sphere { radius } => (column([0.0; 3], *radius), upright),
         Geometry::Capsule { from, radius, .. } | Geometry::Cylinder { from, radius, .. } => {
-            column(from, radius)
+            (column(*from, *radius), upright)
         }
         Geometry::Box {
-            half_extents: [x, y, _],
-        } => Geometry::Box {
-            half_extents: [x, y, ANY_HEIGHT_M],
-        },
-        // a prism: its foot is at 0
-        Geometry::Mesh {
-            mut points,
-            triangles,
+            half_extents: [half_x, half_y, _],
         } => {
-            for [_, _, z] in &mut points {
-                *z = if *z > 0.0 {
-                    ANY_HEIGHT_M
-                } else {
-                    -ANY_HEIGHT_M
-                };
-            }
-            Geometry::Mesh { points, triangles }
+            let [x_x, x_y, _] = sub(transform_point(place, [*half_x, 0.0, 0.0]), centre);
+            let [y_x, y_y, _] = sub(transform_point(place, [0.0, *half_y, 0.0]), centre);
+            let (sin, cos) = x_y.atan2(x_x).sin_cos();
+            let half_extents = [x_x.hypot(x_y), y_x.hypot(y_y), ANY_HEIGHT_M];
+            (
+                Geometry::Box { half_extents },
+                [[cos, -sin, 0.0, x], [sin, cos, 0.0, y], [0.0, 0.0, 1.0, z]],
+            )
         }
-        other => other,
-    }
+        // a prism: its foot is at 0
+        Geometry::Mesh { points, triangles } => {
+            let points = points.iter().map(|[x, y, z]| {
+                let [x, y, _] = sub(transform_point(place, [*x, *y, 0.0]), centre);
+                [x, y, ANY_HEIGHT_M.copysign(*z - f32::EPSILON)]
+            });
+            (
+                Geometry::Mesh {
+                    points: points.collect(),
+                    triangles: triangles.clone(),
+                },
+                upright,
+            )
+        }
+        _ => return volume.clone(),
+    };
+    Detector { shape, place }
 }
 
 /// The box around `volume` along the axes of its space.
@@ -3411,6 +3435,7 @@ mod tests {
                     id: PIT,
                     detection_shape: Some((own_shape.clone(), [0.0; 3])),
                     detection_shape_entity: shape_entity,
+                    detects: true,
                     detects_exact_shape: exact,
                     ..ScriptEntity::default()
                 },
@@ -3444,9 +3469,18 @@ mod tests {
         let exact = volume(&script(pole.clone(), Some(SHAPE), true));
         assert_eq!(exact.shape, pole);
         assert!(holds(&exact, 2.0) && !exact.contains([AT[0] + 2.0, AT[1] - 2.0, AT[2]]));
-        let boxed = volume(&script(pole, Some(SHAPE), false));
+        let boxed = volume(&script(pole.clone(), Some(SHAPE), false));
         assert!(boxed.contains([AT[0] + 2.0, AT[1] - 2.0, AT[2]]));
         assert!(holds(&boxed, half_box_m - 0.1) && !holds(&boxed, half_box_m + 0.1));
+        let music = SliceScript {
+            entities: vec![ScriptEntity {
+                id: SHAPE,
+                shape: Some(pole.clone()),
+                trigger_area: true,
+                ..ScriptEntity::default()
+            }],
+        };
+        assert_eq!(volume(&music).shape, pole, "it has no detection volume");
         let own = volume(&script(ball, None, true));
         assert!(own.contains([0.5, 0.0, 0.0]) && !holds(&own, 0.0));
     }
@@ -3485,17 +3519,54 @@ mod tests {
                 let (volume, _) =
                     shape_of_area(&script, &area, |_| nw_world::collision::IDENTITY_AFFINE)
                         .expect("a volume");
-                match &volume.shape {
-                    Geometry::Mesh { points, triangles } => {
-                        nw_world::effect_areas::mesh_contains(points, triangles, point)
-                    }
-                    _ => volume.contains(point),
-                }
+                volume.contains(point)
             };
             for height in [-FAR_M, FAR_M] {
                 assert!(holds(true, [2.0, 1.0, height]), "{shape:?}");
                 assert!(!holds(true, [2.0, SIDE_M + 1.0, height]), "{shape:?}");
                 assert!(!holds(false, [2.0, 1.0, height]), "{shape:?}");
+            }
+        }
+    }
+
+    /// a leaning area that ignores the height is no wider than its ground plan, with the box around
+    /// it too
+    #[test]
+    fn a_leaning_area_that_ignores_the_height_stays_over_its_ground() {
+        const SIDE_M: f32 = 4.0;
+        // half of a lean of 10 degrees about the x axis
+        const HALF_LEAN: f32 = std::f32::consts::PI / 36.0;
+        const AT: [f32; 3] = [100.0, 200.0, 50.0];
+        const FAR_M: f32 = 100.0;
+        let corners = [
+            [-SIDE_M, -SIDE_M],
+            [SIDE_M, -SIDE_M],
+            [SIDE_M, SIDE_M],
+            [-SIDE_M, SIDE_M],
+        ];
+        let shapes = [
+            prism_mesh(&corners, 1.0).expect("a prism"),
+            Geometry::Box {
+                half_extents: [SIDE_M; 3],
+            },
+            Geometry::Sphere { radius: SIDE_M },
+        ];
+        for shape in shapes {
+            let area = ScriptEntity {
+                shape: Some(shape.clone()),
+                detects: true,
+                detects_any_height: true,
+                ..ScriptEntity::default()
+            };
+            let lean = [HALF_LEAN.sin(), 0.0, 0.0, HALF_LEAN.cos()];
+            let volume = area_volume(&SliceScript::default(), &area, |_| {
+                nw_world::collision::place_of(lean, 1.0, AT)
+            })
+            .expect("a volume");
+            for height in [-FAR_M, 0.0, FAR_M] {
+                let holds = |side: f32| volume.contains([AT[0], AT[1] + side, AT[2] + height]);
+                assert!(holds(SIDE_M - 0.5) && holds(0.5 - SIDE_M), "{shape:?}");
+                assert!(!holds(SIDE_M + 2.0) && !holds(-SIDE_M - 2.0), "{shape:?}");
             }
         }
     }

@@ -48,7 +48,7 @@
 //!   scripts): `DungeonShatterMtn00` switches its 13 corrupted portals, which are off at the start.
 //!   `TrialBrimstoneSandworm` turns the four lethal plates off as its intro ends
 //!   (`FUN_1461d49d0`) and on for the wrong use of a plate (`FUN_1461d55b0`); retail players stood
-//!   on them for up to 200 s and lived.
+//!   on them for up to 200 s and lived. So they are off until the script turns them on.
 //! - A slice that a spawner spawns has its areas at the spawner's place with its scale, and its
 //!   root's own place does not count. **Observed** (retail): 78 starts of `ApplyCurseL1` and 21 of
 //!   `Env_FireBrazier_DoT` lie in areas that spawners of the levels' slices bring at the start; the
@@ -77,7 +77,7 @@ use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_
 use nw_formats::rigid::{Rigid, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::collision::{Affine, Geometry, compose, invert, transform_point};
+use crate::collision::{Affine, Geometry, compose};
 use crate::collision_index::{Bounds, shape_bounds};
 use crate::dungeon_scripts::Detector;
 use crate::level_script::{AREA_STATUS_EFFECT_TYPE, FIELD_DEPTH, SHAPE_HEIGHT_NAME, find};
@@ -225,20 +225,12 @@ pub struct EffectArea {
 
 impl EffectArea {
     /// Whether point `point` (in the volume's space, which is the world's for a boxed one) is
-    /// inside it: a boxed one by its box, a closed mesh (a polygon prism, [`prism_mesh`]) by
-    /// [`mesh_contains`], any other shape as a detector.
+    /// inside it: a boxed one by its box, any other as a detector.
     pub fn contains(&self, point: [f32; 3]) -> bool {
         if self.boxed {
             return self.bounds().holds(point);
         }
-        match &self.volume.shape {
-            Geometry::Mesh { points, triangles } => {
-                invert(&self.volume.place).is_some_and(|inverse| {
-                    mesh_contains(points, triangles, transform_point(&inverse, point))
-                })
-            }
-            _ => self.volume.contains(point),
-        }
+        self.volume.contains(point)
     }
 
     /// The box around its volume (in the volume's space): a point outside it is not inside.
