@@ -3412,6 +3412,14 @@
               "proof": "tests"
             },
             {
+              "check": "Only a mob's finisher, a boss's victory, or an area, shot or beam that the game data allows ends a downed player; ordinary moves do nothing to them (2026-12-26, code only, not built). Retail: ordinary moves reached a downed player 72 times and ended none.",
+              "proof": "code"
+            },
+            {
+              "check": "A mob keeps a dead player as its target over a server border too, and lets go when the player is gone, is moved away or lives again (2026-12-26, code only, not built).",
+              "proof": "code"
+            },
+            {
               "check": "Live check of death's door.",
               "proof": "none"
             },
