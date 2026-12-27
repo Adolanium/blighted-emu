@@ -11,7 +11,7 @@ use nw_content::carry_bonus::CarryBonuses;
 use nw_content::charms::ItemNames;
 use nw_content::chest_lockouts::EliteChests;
 use nw_content::crafting::{Recipes, StructureCosts};
-use nw_content::creature_animations::{CreatureAnimations, HitVolume};
+use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations};
 use nw_content::deaths_door::DeathsDoorRules;
 use nw_content::drop_rolls::DropRolls;
 use nw_content::dungeon_entrances::{EntranceDoor, entrance_rest};
@@ -781,6 +781,27 @@ pub struct MobLooks {
     object_rows: HashSet<u32>,
 }
 
+/// What `part` gives of each creature of `creatures` that has some, by its slice asset and by
+/// each of `vitals_ids` through the asset of its own look (`look_asset`).
+fn by_look<T: Clone>(
+    creatures: &CreatureAnimations,
+    part: impl Fn(&CreatureAnimation) -> &[T],
+    vitals_ids: &std::collections::BTreeSet<u32>,
+    look_asset: impl Fn(u32) -> Option<[u8; ASSET_ID_LEN]>,
+) -> crate::mobs::ByLook<Arc<[T]>> {
+    let of_asset: HashMap<[u8; ASSET_ID_LEN], Arc<[T]>> = creatures
+        .iter()
+        .filter(|(_, creature)| !part(creature).is_empty())
+        .map(|(asset, creature)| (*asset, part(creature).into()))
+        .collect();
+    crate::mobs::ByLook::new(
+        of_asset.iter().map(|(asset, own)| (*asset, own.clone())),
+        vitals_ids
+            .iter()
+            .filter_map(|id| Some((*id, of_asset.get(&look_asset(*id)?)?.clone()))),
+    )
+}
+
 impl MobLooks {
     /// The looks of `prefabs`. A state whose body does not decode is left out of its prefab;
     /// the second value counts them.
@@ -886,11 +907,6 @@ impl MobLooks {
             .map(|(vitals_id, _)| *vitals_id)
             .chain(self.spawned.keys().copied())
             .collect();
-        let volumes: HashMap<[u8; ASSET_ID_LEN], std::sync::Arc<[HitVolume]>> = creatures
-            .iter()
-            .filter(|(_, creature)| !creature.hit_volumes().is_empty())
-            .map(|(asset, creature)| (*asset, creature.hit_volumes().into()))
-            .collect();
         let look_asset = |vitals_id: u32| Some(self.look(vitals_id, None)?.asset.id);
         crate::mobs::MobBodies::new(
             creatures
@@ -900,12 +916,18 @@ impl MobLooks {
                 .iter()
                 .filter_map(|vitals_id| Some((*vitals_id, radius(&look_asset(*vitals_id)?)?))),
         )
-        .with_hit_volumes(
-            volumes.iter().map(|(asset, own)| (*asset, own.clone())),
-            vitals_ids.iter().filter_map(|vitals_id| {
-                Some((*vitals_id, volumes.get(&look_asset(*vitals_id)?)?.clone()))
-            }),
-        )
+        .with_hit_volumes(by_look(
+            creatures,
+            CreatureAnimation::hit_volumes,
+            &vitals_ids,
+            look_asset,
+        ))
+        .with_repulsors(by_look(
+            creatures,
+            CreatureAnimation::repulsors,
+            &vitals_ids,
+            look_asset,
+        ))
     }
 
     /// The look of vitals id `vitals_id` with slice asset `asset`; without an asset, or when the

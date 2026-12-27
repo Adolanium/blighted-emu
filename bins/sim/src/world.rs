@@ -18438,6 +18438,109 @@ pub(crate) mod tests {
         }
     }
 
+    /// Client trace of 2026-12-26, records 14596 to 14629: a player touched a goat of scale 1.3
+    /// 1.45 m from its place, where its ball ends; the server let it to 1.06 m and pulled it.
+    #[test]
+    fn a_player_running_at_a_goat_stops_at_its_ball() {
+        /// The goat's ball (`slices/characters/goat.dynamicslice`).
+        const AHEAD_MM: i32 = 150;
+        const UP_MM: i32 = 500;
+        const RADIUS_MM: u32 = 650;
+        const STOP_SLACK_M: f32 = 0.05;
+        let goat = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        // the goat faces the player or looks away
+        for (facing, at_m) in [(1, 0.8), (-1, 0.5)] {
+            let mut world = world_for_a_run(0.0);
+            let mob = crate::mobs::mob_entity(0);
+            let yaw = world.mobs.facing(mob).expect("a tree");
+            let [right, forward] = crate::mobs::to_world(-yaw, [1.0, 0.0]);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let ahead = [right, forward].map(|part| (part * AHEAD_MM as f32).round() as i32);
+            let ball = nw_content::creature_animations::Repulsor {
+                middle_mm: [ahead[0] * facing, ahead[1] * facing, UP_MM],
+                radius_mm: RADIUS_MM,
+            };
+            world
+                .mobs
+                .set_bodies(Arc::new(crate::mobs::MobBodies::default().with_repulsors(
+                    crate::mobs::ByLook::new([], [(goat, [ball][..].into())]),
+                )));
+            let scale = world.mobs.model_scale(mob);
+            // a hit on the goat still lands on the capsule it had
+            let struck_m = world.mobs.capsule(mob).radius_m;
+            assert_eq!(struck_m, crate::mobs::DEFAULT_MOB_CAPSULE.radius_m * scale);
+            let want_m = at_m * scale + nw_sim_core::character::PLAYER_RADIUS_M;
+            let (closest, _) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
+            assert!(
+                (closest - want_m).abs() < STOP_SLACK_M,
+                "facing {facing}: closest {closest} m, want {want_m} m"
+            );
+        }
+    }
+
+    #[test]
+    fn a_swing_lands_on_a_hit_volume_of_a_cow_beyond_its_capsule() {
+        use nw_content::creature_animations::{HitVolume, Repulsor};
+        use nw_content::player_attacks::ShapeKind;
+        use nw_formats::rigid::Rigid;
+
+        /// The cow's front ball and its head (`cow.dynamicslice`).
+        const BALL: Repulsor = Repulsor {
+            middle_mm: [0, 1_000, 750],
+            radius_mm: 750,
+        };
+        const HEAD_MM: [[i32; 3]; 2] = [[0, 918, 1_460], [0, 1_518, 1_460]];
+        const HEAD_UP_M: f32 = 1.46;
+        const HEAD_RADIUS_MM: u32 = 250;
+        const SWING_RADIUS_M: f32 = 0.3;
+        /// The head ends 1.768 m ahead.
+        const REACHED_M: f32 = 2.0;
+        const MISSED_M: f32 = 2.2;
+        let cow = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        let head = HitVolume {
+            name: "Head".to_owned(),
+            from_mm: HEAD_MM[0],
+            to_mm: HEAD_MM[1],
+            radius_mm: HEAD_RADIUS_MM,
+            headshot: true,
+            legshot: false,
+        };
+        let volumes = || crate::mobs::ByLook::new([], [(cow, [head.clone()][..].into())]);
+        let bodies = crate::mobs::MobBodies::default().with_hit_volumes(volumes());
+        let with_balls = crate::mobs::MobBodies::default()
+            .with_hit_volumes(volumes())
+            .with_repulsors(crate::mobs::ByLook::new([], [(cow, [BALL][..].into())]));
+        let mut world = world_for_a_run(0.0);
+        let mob = crate::mobs::mob_entity(0);
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let yaw = world.mobs.facing(mob).expect("a tree");
+        // a ball of a swing `ahead_m` before the cow at the height of its head
+        let swing = |ahead_m: f32| {
+            let middle = crate::mobs::body_centre(at, yaw, [0.0, ahead_m]);
+            let pose = Rigid::translation([middle.x, middle.y, at.z + HEAD_UP_M]);
+            hit_shape::SweptShape {
+                shape: ShapeKind::Sphere {
+                    radius_m: SWING_RADIUS_M,
+                },
+                from: pose,
+                to: pose,
+            }
+        };
+        let capsule = world.mobs.capsule(mob);
+        assert!(!swing(REACHED_M).touches(at, capsule), "past the capsule");
+        for (bodies, lands) in [(bodies, [false; 2]), (with_balls, [true, false])] {
+            world.mobs.set_bodies(Arc::new(bodies));
+            assert_eq!(
+                [REACHED_M, MISSED_M].map(|ahead_m| world.swing_meets_volume(
+                    mob,
+                    at,
+                    &swing(ahead_m)
+                )),
+                lands
+            );
+        }
+    }
+
     #[test]
     fn a_running_player_gets_its_place_in_every_own_state_and_a_still_one_none() {
         // Live 2026-09-18: with no own place while running, Thorpe's intro never started (no

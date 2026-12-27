@@ -514,6 +514,7 @@ impl SimWorld {
                         || shape.touches(*at, *body),
                         |hit_box| shape.touches_box(hit_box),
                     )
+                    || self.swing_meets_volume(*target, *at, shape)
             }) else {
                 continue;
             };

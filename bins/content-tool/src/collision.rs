@@ -1714,15 +1714,9 @@ fn without_scale(place: &Affine) -> Affine {
 
 /// The physics capsule of a `QueryShapeCapsule` (see [`query_shape`]).
 fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
-    const UP: [f32; AXES] = [0.0, 0.0, 1.0];
     const X: [f32; AXES] = [1.0, 0.0, 0.0];
     const Y: [f32; AXES] = [0.0, 1.0, 0.0];
-    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let axis = if length > 0.0 {
-        axis.map(|value| value / length)
-    } else {
-        UP
-    };
+    let axis = unit_axis(axis);
     let half = height * HALF;
     let lying = axis == X || axis == Y;
     let middle = if lying { radius } else { half + radius };
@@ -1730,6 +1724,18 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
         from: [-axis[0] * half, -axis[1] * half, middle - axis[2] * half],
         to: [axis[0] * half, axis[1] * half, middle + axis[2] * half],
         radius,
+    }
+}
+
+/// The `m_axis` of a capsule at length 1, up when it is zero, as the client takes it for a body
+/// (`FUN_1416987a0`) and for a hit volume (`FUN_14169e890`)
+pub(crate) fn unit_axis(axis: [f32; AXES]) -> [f32; AXES] {
+    const UP: [f32; AXES] = [0.0, 0.0, 1.0];
+    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if length > 0.0 {
+        axis.map(|value| value / length)
+    } else {
+        UP
     }
 }
 

@@ -56,8 +56,8 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SwingMoment, Wedge,
-    body_frame, nearest_volume, placed_volumes, swung, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, SwingMoment,
+    Wedge, body_frame, nearest_volume, placed_volumes, swung, turn,
 };
 use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, Fired, HitAim, HitMods, fired, space_between};
@@ -2584,8 +2584,8 @@ impl SimWorld {
             .collect()
     }
 
-    /// The capsules of the mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at`
-    /// on the ground plane, each around its body's middle ([`crate::mobs::Mobs::body_centre`]):
+    /// The bodies of the mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at` on the
+    /// ground plane, each around its middle ([`crate::mobs::Mobs::bodies_facing`]):
     /// the player's body does not walk, lunge or follow its camera through
     /// one ([`nw_sim_core::AmongCharacters`]). Observed: the client's capsule stops at a mob's
     /// (`AICharacterCollider_*` filters block the player's, `default.collisionfilters`), and in
@@ -2616,12 +2616,9 @@ impl SimWorld {
                     .or_else(|| alive.then(|| (now_ms, place, self.mobs.facing(mob))))?;
                 (shown_at.horizontal_distance(at) < CHARACTER_SEARCH_M
                     && !self.mobs.passed_bodies(mob, shown_ms))
-                .then(|| {
-                    self.mobs
-                        .capsule_facing(mob, yaw)
-                        .body_at(self.mobs.centre_facing(mob, shown_at, yaw))
-                })
+                .then(|| self.mobs.bodies_facing(mob, shown_at, yaw))
             })
+            .flatten()
             .collect()
     }
 
@@ -2681,8 +2678,29 @@ impl SimWorld {
         at: Position,
         gap: impl Fn(&PlacedVolume) -> f32,
     ) -> Option<MetVolume> {
-        let (volumes, facing, scale) = self.mobs.hit_volumes(mob)?;
-        nearest_volume(&placed_volumes(volumes, at, facing, scale), gap)
+        nearest_volume(&self.volumes_at(mob, at), gap)
+    }
+
+    /// The hit volumes of mob `mob` standing at `at`, in world space; none for a mob without.
+    fn volumes_at(&self, mob: u64, at: Position) -> Vec<PlacedVolume> {
+        self.mobs
+            .hit_volumes(mob)
+            .map(|(volumes, facing, scale)| placed_volumes(volumes, at, facing, scale))
+            .unwrap_or_default()
+    }
+
+    /// Whether the swing `shape` meets a hit volume of mob `mob` standing at `at`, for a mob whose
+    /// balls push a player off ([`crate::mobs::Mobs::has_repulsors`]): they hold the player
+    /// farther out than its capsule reaches (a cow's 2.2 m before it), so a swing at its head
+    /// missed. Observed: the client swings at the filter `PlayerMeleeAttackFilter`
+    /// (`FUN_14482b130`, `FUN_144860cd0`), which meets hit volumes and no character's capsule
+    /// (`default.collisionfilters`).
+    pub(super) fn swing_meets_volume(&self, mob: u64, at: Position, shape: &SweptShape) -> bool {
+        self.mobs.has_repulsors(mob)
+            && self
+                .volumes_at(mob, at)
+                .iter()
+                .any(|volume| shape.gap_to(volume) <= 0.0)
     }
 
     /// Fires `shot` of `swing` from `position` along its aim ([`SimWorld::shot_aim`]) at

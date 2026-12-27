@@ -1236,6 +1236,7 @@ pub(crate) mod tests {
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,
+            repulsors: Vec::new(),
             hit_volumes: Vec::new(),
             skin_gatherable: None,
             spawned_vitals: Vec::new(),

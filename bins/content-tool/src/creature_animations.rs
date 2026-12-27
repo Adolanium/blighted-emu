@@ -14,7 +14,7 @@ use std::path::Path;
 
 use nw_ai::data::FragmentLength;
 use nw_content::Tables;
-use nw_content::creature_animations::{CreatureRow, ReactionPace, tag_row};
+use nw_content::creature_animations::{CreatureRow, ReactionPace, Repulsor, tag_row};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
 use nw_content::player_attacks;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, SLICE_SUB_ID, paths_of};
@@ -28,6 +28,7 @@ use nw_formats::skeleton::Skeleton;
 
 use crate::ai_data::{ClipLengths, base_clip_names, fragment_length};
 use crate::collision::types::{QUERY_SHAPE_CAPSULE, QUERY_SHAPE_SPHERE};
+use crate::collision::unit_axis;
 use crate::creature_reactions::ReactionTables;
 use crate::error::ToolError;
 use crate::source::GameSource;
@@ -83,6 +84,12 @@ const SHAPE_OFFSET_FIELD: &str = "m_shapeOffset";
 const COLLIDER_CONFIGS_FIELD: &str = "m_characterColliderConfigs";
 /// The prefix of the body collider filters (`AICharacterCollider_Lost`, ...).
 const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
+/// The balls of a `CharacterComponent` that push a player off, and the fields of each: its middle
+/// from the entity's place (x right, y forward, z up), its radius and the bone it is on.
+const REPULSORS_FIELD: &str = "m_repulsors";
+const REPULSOR_OFFSET_FIELD: &str = "RelativeOffset";
+const REPULSOR_RADIUS_FIELD: &str = "Radius";
+const REPULSOR_BONE_FIELD: &str = "AttachedToBoneName";
 /// Millimetres per metre.
 const MM_PER_M: f32 = 1_000.0;
 /// The filter of a creature's hit volume components (Observed: `m_strFilter` `HitVolume` on the
@@ -362,6 +369,8 @@ pub struct SliceMannequin {
     pub collider_offset_mm: Option<[i32; 2]>,
     /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The balls that push a player off its body ([`repulsors`]).
+    pub repulsors: Vec<Repulsor>,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
     pub skin_gatherable: Option<String>,
     /// Its character definition (lowercase pak path, [`shown_character`]).
@@ -455,6 +464,7 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         collider_radius_mm: collider_radius_mm(&all),
         collider_offset_mm: collider_offset_mm(&all),
         collider_line_mm: collider_line_mm(&all),
+        repulsors: repulsors(&all),
         skin_gatherable: skin_gatherable(&all),
         character: shown_character(&all),
         hit_volumes: slice_hit_volumes(&all, HIT_VOLUME_FILTER),
@@ -550,7 +560,8 @@ pub(crate) fn placed_volume(
 ) -> Option<nw_content::creature_animations::HitVolume> {
     let joint = &skeleton.joints[skeleton.joint(&volume.bone)?].bind_model;
     let middle = joint.apply(volume.offset);
-    let half = scale(rotate(joint.rotation, volume.axis), volume.core_m * HALF);
+    let axis = unit_axis(volume.axis);
+    let half = scale(rotate(joint.rotation, axis), volume.core_m * HALF);
     // A radius of a few metres.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let radius_mm = (volume.radius_m * MM_PER_M).round().max(0.0) as u32;
@@ -657,10 +668,10 @@ fn body_capsule<'a>(all: &[&'a Element]) -> Option<&'a Element> {
         .find(|shape| shape.type_id == QUERY_SHAPE_CAPSULE)
 }
 
-/// The field `name` of the capsule `capsule`.
-fn capsule_field<'a>(capsule: &'a Element, name: &str) -> Option<&'a Element> {
+/// The field `name` of the element `element`.
+fn child_named<'a>(element: &'a Element, name: &str) -> Option<&'a Element> {
     let crc = lowercase_crc32(name);
-    capsule
+    element
         .children
         .iter()
         .find(|field| field.name_crc == Some(crc))
@@ -679,7 +690,7 @@ fn whole_mm(metres: f32) -> i32 {
 /// Ancient Guardian, 1.5 m for a large Angry Earth; the filters block the player's,
 /// `default.collisionfilters`).
 fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
-    let radius = capsule_field(body_capsule(all)?, RADIUS_FIELD)?
+    let radius = child_named(body_capsule(all)?, RADIUS_FIELD)?
         .as_f32()
         .ok()?;
     u32::try_from(whole_mm(radius).max(0)).ok()
@@ -698,15 +709,38 @@ fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
 /// ([`nw_sim_core::character::PLAYER_CAPSULE_LINE_M`]).
 fn collider_line_mm(all: &[&Element]) -> Option<[i32; 2]> {
     let capsule = body_capsule(all)?;
-    let height = capsule_field(capsule, HEIGHT_FIELD)?.as_f32().ok()?;
-    let axis = capsule_field(capsule, AXIS_FIELD)?.as_vec3().ok()?;
-    let length = axis.iter().map(|part| part * part).sum::<f32>().sqrt();
-    if length <= f32::EPSILON {
-        return None;
-    }
-    let half = height / 2.0 / length;
+    let height = child_named(capsule, HEIGHT_FIELD)?.as_f32().ok()?;
+    let axis = unit_axis(child_named(capsule, AXIS_FIELD)?.as_vec3().ok()?);
+    let half = height * HALF;
     let mm = [whole_mm(axis[0] * half), whole_mm(axis[1] * half)];
     (mm != [0, 0]).then_some(mm)
+}
+
+/// The balls that push a player off the body among the slice elements `all` (`m_repulsors` of the
+/// `CharacterComponent`), without those on a bone. Observed: the client makes one sphere of each
+/// (`FUN_1416ad030`, `FUN_14169fe60`: `Radius` times a factor), 65 of the build's 1,292 creature
+/// slices have some, and in a client trace of 2026-12-26 a player touched a goat of scale 1.3 at
+/// 1.45 m: (0.15 + 0.65) m of its ball times 1.3, and the player's 0.41 m.
+fn repulsors(all: &[&Element]) -> Vec<Repulsor> {
+    let on_a_bone = |ball: &Element| {
+        child_named(ball, REPULSOR_BONE_FIELD)
+            .and_then(string_of)
+            .is_some_and(|bone| !bone.is_empty())
+    };
+    all.iter()
+        .find_map(|element| child_named(element, REPULSORS_FIELD))
+        .into_iter()
+        .flat_map(|balls| &balls.children)
+        .filter(|ball| !on_a_bone(ball))
+        .filter_map(|ball| {
+            let middle = child_named(ball, REPULSOR_OFFSET_FIELD)?.as_vec3().ok()?;
+            let radius = child_named(ball, REPULSOR_RADIUS_FIELD)?.as_f32().ok()?;
+            Some(Repulsor {
+                middle_mm: middle.map(whole_mm),
+                radius_mm: u32::try_from(whole_mm(radius)).ok()?,
+            })
+        })
+        .collect()
 }
 
 /// The body collider component among the slice elements `all`: the one whose filter is an
@@ -1340,6 +1374,7 @@ pub fn build_rows(
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,
+            repulsors: mannequin.repulsors.clone(),
             hit_volumes: mannequin
                 .character
                 .as_ref()
@@ -1414,6 +1449,43 @@ mod tests {
             "not the template's boar"
         );
         assert_eq!(shown_character(&[&template]), None, "no asset reference");
+    }
+
+    #[test]
+    fn a_repulsor_at_the_root_is_read_and_one_on_a_bone_is_not() {
+        let ball = |bone: &str, offset: Vec3, radius: f32| {
+            Element::with_children(
+                0,
+                vec![
+                    vec3_value(REPULSOR_OFFSET_FIELD, offset),
+                    Element::with_value(
+                        lowercase_crc32(REPULSOR_RADIUS_FIELD),
+                        radius.to_be_bytes().to_vec(),
+                    ),
+                    text(REPULSOR_BONE_FIELD, bone),
+                ],
+            )
+        };
+        // the goat's ball, and one of the fox's
+        let component = Element::with_children(
+            0,
+            vec![Element::with_children(
+                lowercase_crc32(REPULSORS_FIELD),
+                vec![
+                    ball("", [0.0, 0.15, 0.5], 0.65),
+                    ball("bind_spine_jnt", [0.0; 3], 0.4),
+                ],
+            )],
+        );
+        assert_eq!(
+            repulsors(&[&component]),
+            [Repulsor {
+                middle_mm: [0, 150, 500],
+                radius_mm: 650,
+            }]
+        );
+        let body = collider(CHARACTER_COLLIDER_FILTER, 0.5, 0.0);
+        assert_eq!(repulsors(&[&body]), [], "a body without one");
     }
 
     /// A body collider with a collider config takes the config's shape and offset, not its own
@@ -1610,6 +1682,7 @@ mod tests {
     const VOLUME_RADIUS_M: f32 = 0.2;
     const TORSO_CORE_M: f32 = 0.5;
     const Y_AXIS: Vec3 = [0.0, 1.0, 0.0];
+    const LONG_AXIS: f32 = 10.0;
     const LIMB_OFFSET: Vec3 = [0.1, 0.0, 0.0];
 
     #[test]
@@ -1711,6 +1784,23 @@ mod tests {
                 legshot: false,
             }),
             "the joint turns the offset and the axis a quarter turn to the left"
+        );
+        let with_axis = |axis| {
+            let volume = SliceHitVolume {
+                axis,
+                ..volume.clone()
+            };
+            placed_volume(&volume, &skeleton).map(|placed| (placed.from_mm, placed.to_mm))
+        };
+        assert_eq!(
+            with_axis(Y_AXIS.map(|part| part * LONG_AXIS)),
+            with_axis(Y_AXIS),
+            "a wolf's axis is 10 long, its body is not"
+        );
+        assert_eq!(
+            with_axis([0.0; 3]),
+            Some(([0, 100, 750], [0, 100, 1_250])),
+            "no axis is up"
         );
         let lost = SliceHitVolume {
             bone: "tail".to_owned(),
