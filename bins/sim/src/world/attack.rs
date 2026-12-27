@@ -4583,7 +4583,7 @@ impl SimWorld {
         }
         let (owner, ghost) = self.ghost(target)?;
         let owner = owner.clone();
-        ghost.mob.is_none().then(|| {
+        (ghost.mob.is_none() && ghost.life() != Life::Dead).then(|| {
             AttackOutcome::Remote(self.remote_hit(
                 owner,
                 (target, mob),
@@ -10227,6 +10227,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_mob_lets_a_dead_player_go_who_never_comes_back() {
+        const FAR_M: f32 = CELL_M / 4.0;
+        let died_ms = NOW + TICK_MS;
+        let fallen = || {
+            let mut world = fight();
+            world
+                .attack(&connection(1), mob(), LIGHT, NOW)
+                .expect("hit");
+            tick(&mut world, died_ms);
+            world.apply_hit(1, mob(), LETHAL, 0, died_ms);
+            tick(&mut world, died_ms + TICK_MS);
+            assert_eq!(world.mobs.target(mob()), Some(1), "there is nobody else");
+            world
+        };
+
+        let mut moved = fallen();
+        let entity = moved.player_by_number(1).expect("player");
+        let far = Position {
+            x: MOB_X + FAR_M,
+            y: 10.0,
+            z: 50.0,
+        };
+        moved.place_player(entity, far, None, Placement::Stand, died_ms + TICK_MS);
+        tick(&mut moved, died_ms + 2 * TICK_MS);
+        assert_eq!(moved.mobs.target(mob()), None, "moved away");
+
+        let mut left = fallen();
+        left.leave(&connection(1));
+        for step in 0..3 {
+            let now_ms = died_ms + 2 * TICK_MS + crate::world::LINGER_MS + step * TICK_MS;
+            tick(&mut left, now_ms);
+        }
+        assert!(left.player_by_number(1).is_none());
+        assert_eq!(left.mobs.target(mob()), None, "its client is gone");
+    }
+
+    #[test]
     fn a_death_is_saved_at_once() {
         let mut world = fight();
         world.apply_hit(1, mob(), LETHAL, 0, NOW);
@@ -10513,18 +10550,58 @@ pub(super) mod tests {
         assert_eq!(health_of(&mut world, 1).current(), offer.health);
     }
 
+    /// a dead player stays a ghost, so the mob next door keeps it as a mob here does. it gets no
+    /// hit, and the mob lets go once it is gone or lives again
     #[test]
-    fn a_dead_player_is_no_ghost() {
-        let mut world = world_with_spawns(Vec::new());
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        join(&mut world, 1, BORDER_X - 50.0);
-        assert_eq!(tick(&mut world, NOW).ghosts[0].1.len(), 1);
-        world.apply_hit(1, mob(), LETHAL, 0, NOW);
-        let ghosts = tick(&mut world, NOW + TICK_MS).ghosts;
-        assert!(
-            ghosts.iter().all(|(_, entities)| entities.is_empty()),
-            "{ghosts:?}"
-        );
+    fn a_mob_next_door_keeps_a_dead_ghost_until_it_is_gone_or_lives_again() {
+        /// Many ticks of a mob.
+        const STEPS: u64 = 60;
+        let mut here = world_with_spawns(Vec::new());
+        here.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut here, 1, BORDER_X - 1.0);
+        let ghosts_at = |world: &mut SimWorld, now_ms| tick(world, now_ms).ghosts[0].1.clone();
+        let alive = ghosts_at(&mut here, NOW);
+        here.apply_hit(1, mob(), LETHAL, 0, NOW);
+        let dead = ghosts_at(&mut here, NOW + TICK_MS);
+        let life = |ghosts: &[Ghost]| ghosts[0].player.as_ref().map(|player| player.health > 0);
+        assert_eq!((life(&alive), life(&dead)), (Some(true), Some(false)));
+
+        let next_door = || {
+            let mut world = world_with_spawns(vec![test_spawn(BORDER_X - 3.0)]);
+            world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+            world
+        };
+        let owner = sim_b();
+        let step = |world: &mut SimWorld, ghosts: &[Ghost], from: u64| {
+            let mut hits = 0;
+            for now_ms in (from..).step_by(TICK_MS as usize).take(STEPS as usize) {
+                world.set_ghosts(&owner, ghosts.to_vec(), now_ms);
+                hits += tick(world, now_ms).mob_hits.len();
+            }
+            hits
+        };
+        let after = |steps: u64| NOW + steps * STEPS * TICK_MS;
+        let fallen = || {
+            let mut world = next_door();
+            assert!(step(&mut world, &alive, after(0)) > 0, "it fights");
+            assert_eq!(step(&mut world, &dead, after(1)), 0, "no hit on the dead");
+            assert_eq!(world.mobs.target(mob()), Some(1), "nobody else is there");
+            world
+        };
+        let mut world = fallen();
+        step(&mut world, &[], after(2));
+        assert_eq!(world.mobs.target(mob()), None, "gone");
+
+        let mut world = fallen();
+        let far = Ghost {
+            position: Point {
+                x: BORDER_X - 60.0,
+                ..alive[0].position
+            },
+            ..alive[0].clone()
+        };
+        step(&mut world, &[far], after(2));
+        assert_eq!(world.mobs.target(mob()), None, "alive again, far away");
     }
 
     #[test]

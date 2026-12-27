@@ -1691,6 +1691,17 @@ struct ReceivedGhost {
     player: Option<PlayerGhost>,
 }
 
+impl ReceivedGhost {
+    /// the life of the player
+    fn life(&self) -> Life {
+        match &self.player {
+            Some(player) if player.downed => Life::DeathsDoor,
+            Some(player) if player.health == 0 => Life::Dead,
+            _ => Life::Alive,
+        }
+    }
+}
+
 /// The players of one sim.
 pub struct SimWorld {
     world: World,
@@ -3217,7 +3228,7 @@ impl SimWorld {
         if *from == self.me.id {
             return;
         }
-        let entities = entities
+        let entities: Vec<ReceivedGhost> = entities
             .into_iter()
             .filter(|ghost| ghost.position.is_finite())
             .map(|ghost| ReceivedGhost {
@@ -3227,6 +3238,20 @@ impl SimWorld {
                 player: ghost.player,
             })
             .collect();
+        // a player who lives again starts anew with the mobs, as one of this sim does
+        let fallen: HashSet<u64> = self
+            .ghosts
+            .get(from)
+            .into_iter()
+            .flat_map(|ghosts| &ghosts.entities)
+            .filter(|ghost| ghost.life() != Life::Alive)
+            .map(|ghost| ghost.entity)
+            .collect();
+        for ghost in &entities {
+            if fallen.contains(&ghost.entity) && ghost.life() == Life::Alive {
+                self.mobs.forget(ghost.entity);
+            }
+        }
         self.ghosts.insert(
             from.clone(),
             ReceivedGhosts {
@@ -3627,7 +3652,7 @@ impl SimWorld {
     }
 
     /// The players a mob may meet, of this sim and of the ghosts near it: a downed one too, as a
-    /// mob's hit finishes it (retail `NH-MSQ-5.1`), but no dead one.
+    /// mob's finisher ends it, but no dead one.
     fn players_seen(&mut self) -> Vec<Seen> {
         let players = self.players_and_lives().into_iter();
         players
@@ -3655,12 +3680,7 @@ impl SimWorld {
                 position: ghost.position,
                 facing: player.and_then(|player| player.facing),
             };
-            let life = match player {
-                Some(player) if player.downed => Life::DeathsDoor,
-                Some(player) if player.health == 0 => Life::Dead,
-                _ => Life::Alive,
-            };
-            (seen, life)
+            (seen, ghost.life())
         });
         own.chain(next_door).collect()
     }
@@ -5895,12 +5915,8 @@ impl SimWorld {
         if let Some(cells) = &self.cells {
             let radius = self.settings.interest_radius_m;
             let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-            // A dead player is no ghost: the mobs of other sims forget it too. They keep a downed
-            // one as a target, as the mobs here do.
-            for (player, body, vitals) in query
-                .iter(&self.world)
-                .filter(|(_, _, vitals)| !vitals.is_dead())
-            {
+            // a dead player too: the mobs of other sims keep it as the mobs here do
+            for (player, body, vitals) in query.iter(&self.world) {
                 let position = body.motion.position();
                 let near = cells.sims_near(position, radius);
                 if near.is_empty() {
