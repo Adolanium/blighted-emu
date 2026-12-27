@@ -3639,12 +3639,12 @@ mod tests {
         };
         let anchor = InputPosition::from_metres(480.0, 210.0, 22.0).expect("finite");
         let at = InputPosition::from_metres(
-            anchor.x + offset_metres(RETAIL_OFFSET[0]),
-            anchor.y + offset_metres(RETAIL_OFFSET[1]),
-            anchor.z() + offset_metres(RETAIL_OFFSET[2]),
+            anchor.x + offset_metres(RETAIL_OFFSET[0], NORMAL_QUANTIZATION),
+            anchor.y + offset_metres(RETAIL_OFFSET[1], NORMAL_QUANTIZATION),
+            anchor.z() + offset_metres(RETAIL_OFFSET[2], NORMAL_QUANTIZATION),
         )
         .expect("finite");
-        let place = StepPlace::of(Some(anchor), at);
+        let place = StepPlace::of(Some(Anchor::normal(anchor)), at);
         assert_eq!(place, StepPlace::Offset(RETAIL_OFFSET));
         let state = AlcState::own_step(
             stamp,
@@ -3672,7 +3672,7 @@ mod tests {
         let far = InputPosition::from_metres(anchor.x + 3.0, anchor.y, anchor.z()).expect("finite");
         let moved = AlcState::own_step(
             stamp,
-            Some(StepPlace::of(Some(anchor), far)),
+            Some(StepPlace::of(Some(Anchor::normal(anchor)), far)),
             None,
             false,
             None,
