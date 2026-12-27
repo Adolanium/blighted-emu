@@ -57,7 +57,9 @@ use nw_world::stations::{DELAYED_EVENT, OWNERSHIP};
 use crate::ai_data::launchers::metres;
 use crate::ai_data::{nw_tags, projectile_component};
 use crate::collision::PakIndex;
-use crate::creature_animations::{HIT_VOLUME_FILTER, slice_hit_volumes, slice_mannequin};
+use crate::creature_animations::{
+    HIT_VOLUME_FILTER, SliceShape, slice_hit_volumes, slice_mannequin,
+};
 use crate::creature_reactions::{ACTION_ELEMENT, DEFAULT_ELEMENT};
 use crate::encounter_slices::{RowVitals, object_vitals};
 use crate::error::ToolError;
@@ -236,8 +238,12 @@ fn upright(up_m: f32, core_m: f32, radius_m: f32) -> SliceBody {
 fn met_body(part: &SlicePart<'_>) -> Option<(SliceBody, Option<&'static str>)> {
     if part.class != GAME_RIGID_BODY_TYPE {
         let volumes = slice_hit_volumes(&[part.element], HIT_VOLUME_FILTER);
-        let volume = volumes.iter().find(|volume| volume.bone.is_empty())?;
-        let body = upright(volume.offset[2], volume.core_m, volume.radius_m);
+        let body = volumes.iter().find_map(|volume| match volume.shape {
+            SliceShape::Round {
+                core_m, radius_m, ..
+            } if volume.bone.is_empty() => Some(upright(volume.offset[2], core_m, radius_m)),
+            _ => None,
+        })?;
         return Some((body, None));
     }
     let (filter, body) = rigid_body(part)?;

@@ -795,18 +795,22 @@ pub struct MobLooks {
     object_rows: HashSet<u32>,
 }
 
+/// `part` when it holds something.
+fn some_of<T: Clone>(part: &[T]) -> Option<Arc<[T]>> {
+    (!part.is_empty()).then(|| part.into())
+}
+
 /// What `part` gives of each creature of `creatures` that has some, by its slice asset and by
 /// each of `vitals_ids` through the asset of its own look (`look_asset`).
 fn by_look<T: Clone>(
     creatures: &CreatureAnimations,
-    part: impl Fn(&CreatureAnimation) -> &[T],
+    part: impl Fn(&CreatureAnimation) -> Option<T>,
     vitals_ids: &std::collections::BTreeSet<u32>,
     look_asset: impl Fn(u32) -> Option<[u8; ASSET_ID_LEN]>,
-) -> crate::mobs::ByLook<Arc<[T]>> {
-    let of_asset: HashMap<[u8; ASSET_ID_LEN], Arc<[T]>> = creatures
+) -> crate::mobs::ByLook<T> {
+    let of_asset: HashMap<[u8; ASSET_ID_LEN], T> = creatures
         .iter()
-        .filter(|(_, creature)| !part(creature).is_empty())
-        .map(|(asset, creature)| (*asset, part(creature).into()))
+        .filter_map(|(asset, creature)| Some((*asset, part(creature)?)))
         .collect();
     crate::mobs::ByLook::new(
         of_asset.iter().map(|(asset, own)| (*asset, own.clone())),
@@ -958,13 +962,19 @@ impl MobLooks {
         )
         .with_hit_volumes(by_look(
             creatures,
-            CreatureAnimation::hit_volumes,
+            |creature| some_of(creature.hit_volumes()),
             &vitals_ids,
             look_asset,
         ))
         .with_repulsors(by_look(
             creatures,
-            CreatureAnimation::repulsors,
+            |creature| some_of(creature.repulsors()),
+            &vitals_ids,
+            look_asset,
+        ))
+        .with_poses(by_look(
+            creatures,
+            |creature| creature.pose().cloned(),
             &vitals_ids,
             look_asset,
         ))

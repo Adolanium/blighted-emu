@@ -10,11 +10,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nw_formats::mannequin::{ReactionRow, TAG_STATE_LEN, TagBits, TagDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{CREATURE_ANIMATIONS, ContentLayout, write_atomic};
+use crate::creature_poses::{CreaturePose, CreaturePosesError, PoseTable};
+use crate::layout::{CREATURE_ANIMATIONS, CREATURE_POSES, ContentLayout, write_atomic};
 use crate::mob_prefabs::ASSET_ID_LEN;
 
 /// Millimetres per metre.
@@ -32,15 +34,18 @@ pub enum CreatureAnimationsError {
         source: std::io::Error,
     },
     /// The file is not the table's JSON.
-    #[error("creature animation table: {0}")]
+    #[error("creature animation table: {0} (make it again: content-tool creature-animations)")]
     Json(#[from] serde_json::Error),
     /// An asset is not 16 bytes of hex.
     #[error("creature animation table: bad asset hex {0}")]
     Asset(String),
+    /// The pose table of its hit volumes does not load.
+    #[error(transparent)]
+    Poses(#[from] CreaturePosesError),
 }
 
 /// One tag's bits: byte, shift, value.
-type TagRow = [u8; 3];
+pub type TagRow = [u8; 3];
 
 /// The pace of one reaction fragment option that has a `HitStun` procedural clip
 /// ([`CreatureRow::reaction_paces`]).
@@ -190,8 +195,24 @@ fn metres(mm: [i32; 2]) -> [f32; 2] {
     mm.map(|mm| mm as f32 / MM_PER_M)
 }
 
-/// One hit volume of a creature ([`CreatureRow::hit_volumes`]): a capsule (a sphere when its
-/// ends are one point) in the creature's root space, x right, y forward, z up, mm.
+/// What a hit volume is around its core segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeForm {
+    /// Its radius all round: a capsule, a sphere when its ends are one point.
+    #[default]
+    Round,
+    /// Its radius across the segment, flat at both ends.
+    Cylinder,
+    /// A box with its middle at the segment, which is one point.
+    Box {
+        /// The three edges from its middle to its faces, in the root space, mm.
+        half_axes_mm: [[i32; 3]; 3],
+    },
+}
+
+/// One hit volume of a creature ([`CreatureRow::hit_volumes`]), in the creature's root space,
+/// x right, y forward, z up, mm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HitVolume {
     /// Its name (`m_volumeName`): a hit on it names the lowercase CRC-32 of the name.
@@ -200,8 +221,10 @@ pub struct HitVolume {
     pub from_mm: [i32; 3],
     /// The other end.
     pub to_mm: [i32; 3],
-    /// Its radius.
+    /// Its radius; 0 for a box.
     pub radius_mm: u32,
+    /// Its form. A table without it has lost parts, so it does not load.
+    pub form: VolumeForm,
     /// A hit on it is a head shot (`m_isHeadshot`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headshot: bool,
@@ -213,9 +236,7 @@ pub struct HitVolume {
 impl HitVolume {
     /// The ends of its core segment, m, at model scale `scale`.
     pub fn segment_m(&self, scale: f32) -> [[f32; 3]; 2] {
-        // A point a few metres from the root in millimetres is exact in an f32.
-        #[allow(clippy::cast_precision_loss)]
-        [self.from_mm, self.to_mm].map(|end| end.map(|mm| mm as f32 / MM_PER_M * scale))
+        [self.from_mm, self.to_mm].map(|end| point_m(end, scale))
     }
 
     /// Its radius, m, at model scale `scale`.
@@ -225,6 +246,13 @@ impl HitVolume {
         let metres = self.radius_mm as f32 / MM_PER_M;
         metres * scale
     }
+}
+
+/// `mm` in metres at model scale `scale`.
+pub fn point_m(mm: [i32; 3], scale: f32) -> [f32; 3] {
+    // A point a few metres from the root in millimetres is exact in an f32.
+    #[allow(clippy::cast_precision_loss)]
+    mm.map(|mm| mm as f32 / MM_PER_M * scale)
 }
 
 /// One row of the file.
@@ -355,6 +383,7 @@ pub struct CreatureAnimation {
     named_bodies: Vec<NamedBody>,
     repulsors: Vec<Repulsor>,
     hit_volumes: Vec<HitVolume>,
+    pose: Option<Arc<CreaturePose>>,
     skin_gatherable: Option<String>,
 }
 
@@ -412,6 +441,12 @@ impl CreatureAnimation {
     /// Its hit volumes ([`CreatureRow::hit_volumes`]).
     pub fn hit_volumes(&self) -> &[HitVolume] {
         &self.hit_volumes
+    }
+
+    /// Where its hit volumes go in its clips ([`crate::creature_poses`]); `None` for a creature
+    /// without hit volumes or one whose table was not read from a file.
+    pub fn pose(&self) -> Option<&Arc<CreaturePose>> {
+        self.pose.as_ref()
     }
 
     /// The number of fragment `name` (its index + 1 in the controller definitions).
@@ -512,12 +547,52 @@ impl CreatureAnimations {
     ///
     /// # Errors
     ///
-    /// Returns [`CreatureAnimationsError`] when the file is missing or bad.
+    /// Returns [`CreatureAnimationsError`] when the file or the pose table of its hit volumes
+    /// is missing or bad.
     pub fn load(layout: &ContentLayout) -> Result<Self, CreatureAnimationsError> {
         let path = layout.file(CREATURE_ANIMATIONS);
         let text = std::fs::read_to_string(&path)
             .map_err(|source| CreatureAnimationsError::Io { path, source })?;
-        Self::parse(&text)
+        let mut table = Self::parse(&text)?;
+        if table
+            .by_asset
+            .values()
+            .any(|creature| !creature.hit_volumes.is_empty())
+        {
+            table.pose(PoseTable::load(&layout.file(CREATURE_POSES))?)?;
+        }
+        Ok(table)
+    }
+
+    /// Gives each creature its poses of `poses`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CreaturePosesError::Format`] when `poses` is of another run of the tool: it
+    /// lacks a creature with hit volumes or has another count of them.
+    fn pose(&mut self, poses: PoseTable) -> Result<(), CreaturePosesError> {
+        let volumes_of: HashMap<String, usize> = poses
+            .index
+            .creatures
+            .iter()
+            .map(|creature| (creature.asset.clone(), creature.joints.len()))
+            .collect();
+        for (asset, pose) in CreaturePose::of_table(poses) {
+            let creature = hex::decode(&asset)
+                .ok()
+                .and_then(|bytes| <[u8; ASSET_ID_LEN]>::try_from(bytes).ok())
+                .and_then(|asset| self.by_asset.get_mut(&asset));
+            if let Some(creature) = creature
+                && volumes_of.get(&asset) == Some(&creature.hit_volumes.len())
+            {
+                creature.pose = Some(Arc::new(pose));
+            }
+        }
+        let all_posed = self
+            .by_asset
+            .values()
+            .all(|creature| creature.hit_volumes.is_empty() || creature.pose.is_some());
+        all_posed.then_some(()).ok_or(CreaturePosesError::Format)
     }
 
     /// The table in `text`.
@@ -575,6 +650,7 @@ impl CreatureAnimations {
                         named_bodies: row.named_bodies,
                         repulsors: row.repulsors,
                         hit_volumes: row.hit_volumes,
+                        pose: None,
                         skin_gatherable: row.skin_gatherable,
                     },
                 ))

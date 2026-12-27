@@ -125,6 +125,22 @@ impl MobTimelines {
         &mut self.0.entry(mob).or_default().track
     }
 
+    /// What mob `mob` shows at `now_ms` (server ms): the fragment number, entry byte and tag
+    /// state, and how long it has played, s; `None` for a mob that sent no state.
+    pub(super) fn shown_entry(
+        &self,
+        mob: u64,
+        now_ms: u64,
+    ) -> Option<(u16, u8, [u8; FRAG_TAGS_LEN], f32)> {
+        self.0.get(&mob)?.track.shown_entry(now_ms)
+    }
+
+    /// Mob `mob` shows fragment `fragment` from `now_ms` on.
+    #[cfg(test)]
+    pub(super) fn plays(&mut self, mob: u64, fragment: u16, now_ms: u64) {
+        self.track(mob).plays(fragment, now_ms);
+    }
+
     /// Mob `mob` swings at its target.
     pub(super) fn attacked(&mut self, mob: u64) {
         self.track(mob).attacked();

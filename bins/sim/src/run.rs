@@ -16,7 +16,7 @@ use nw_content::ContentBundle;
 use nw_content::client_build::load_client_build;
 use nw_content::combat::{CombatData, CombatDataError};
 use nw_content::container::ContainerError;
-use nw_content::creature_animations::CreatureAnimations;
+use nw_content::creature_animations::{CreatureAnimations, CreatureAnimationsError};
 use nw_content::datatable_overrides::{self, DatatableOverrideError};
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
@@ -148,6 +148,9 @@ pub enum RunError {
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
+    /// The poses of the mobs' hit parts cannot be read: without them no mob has a hit part.
+    #[error(transparent)]
+    CreaturePoses(CreatureAnimationsError),
     /// A table of the player script runner cannot be read: the sim runs every player's input
     /// through the runner, so it does not start without them.
     #[error("player script runner table: {0}")]
@@ -353,16 +356,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             .with_player_abilities(player_abilities)
             .with_player_slayer(player_slayer),
     );
-    let creature_animations = match CreatureAnimations::load(&layout) {
-        Ok(table) => {
-            tracing::info!(creatures = table.len(), "creature animation table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no creature animation table: mobs move without animations");
-            CreatureAnimations::default()
-        }
-    };
+    let creature_animations = creature_table(&layout)?;
     let (mob_looks, look_assets, slice_vitals, standing) = match MobPrefabs::load(&layout) {
         Ok(prefabs) => {
             let (looks, skipped) = MobLooks::of(&prefabs);
@@ -1504,11 +1498,70 @@ fn metrics_page(listen: SocketAddr) -> Result<MetricsPage, RunError> {
     Ok(page)
 }
 
+/// The creature animation table of `layout`; an empty one when it has none.
+///
+/// # Errors
+///
+/// Returns [`RunError::CreaturePoses`] when the pose table of its hit parts is missing or old.
+fn creature_table(layout: &ContentLayout) -> Result<CreatureAnimations, RunError> {
+    match CreatureAnimations::load(layout) {
+        Ok(table) => {
+            tracing::info!(creatures = table.len(), "creature animation table");
+            Ok(table)
+        }
+        Err(error @ CreatureAnimationsError::Poses(_)) => Err(RunError::CreaturePoses(error)),
+        Err(error) => {
+            tracing::warn!(%error, "no creature animation table: mobs move without animations");
+            Ok(CreatureAnimations::default())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nw_world::dungeon_scripts::{Target, TargetMob};
 
     use super::*;
+
+    #[test]
+    fn the_sim_does_not_start_without_the_poses_of_the_hit_parts() {
+        use nw_content::creature_animations::{CreatureRow, HitVolume, VolumeForm};
+        use nw_content::layout::{CREATURE_ANIMATIONS, CREATURE_POSES};
+
+        /// a table of the format before this one
+        const OLD_POSES: &[u8] = b"NWPOSE02";
+        let folder = std::env::temp_dir().join(format!("sim-poses-{}", uuid::Uuid::new_v4()));
+        let layout = ContentLayout::new(&folder, "1");
+        assert_eq!(creature_table(&layout).expect("no table").len(), 0);
+        let row = CreatureRow {
+            asset: "db96d765b50459d98c9e04adaa9c9485".to_owned(),
+            hit_volumes: vec![HitVolume {
+                name: "Head".to_owned(),
+                from_mm: [0; 3],
+                to_mm: [0; 3],
+                radius_mm: 1,
+                form: VolumeForm::Round,
+                headshot: true,
+                legshot: false,
+            }],
+            ..CreatureRow::default()
+        };
+        let table = layout.file(CREATURE_ANIMATIONS);
+        std::fs::create_dir_all(table.parent().expect("a folder")).expect("folder");
+        std::fs::write(table, serde_json::to_string(&[row]).expect("rows")).expect("table");
+        for poses in [None, Some(OLD_POSES)] {
+            if let Some(poses) = poses {
+                std::fs::write(layout.file(CREATURE_POSES), poses).expect("poses");
+            }
+            let error = creature_table(&layout).err().expect("the sim does not start");
+            assert!(matches!(error, RunError::CreaturePoses(_)), "{error:?}");
+            assert!(
+                error.to_string().contains("content-tool creature-animations"),
+                "{error}"
+            );
+        }
+        std::fs::remove_dir_all(folder).expect("the test folder");
+    }
 
     /// Retail `12a_msq_24_defeatgawain` (see [`script_encounter_places`]): the open map leaves
     /// out the `QuestGawain` trial's Lost Monarchs at its altar and keeps the Lost Knights that

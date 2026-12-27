@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use nw_content::creature_animations::VolumeForm;
 use nw_content::layout::{ContentLayout, HIT_VOLUMES};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;
@@ -90,7 +91,9 @@ fn volumes_of(entities: &SliceEntities, skeleton: &Skeleton) -> Vec<HitVolume> {
     entities
         .components()
         .filter_map(|(entity, component)| {
-            let volume = placed_volume(&hit_volume_in(component)?, skeleton)?;
+            let volume = placed_volume(&hit_volume_in(component)?, skeleton);
+            // the bot's ray knows round shapes only
+            (volume.form == VolumeForm::Round).then_some(())?;
             Some(HitVolume {
                 child: top ^ entity,
                 component: entities.id_of(component)?,

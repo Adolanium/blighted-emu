@@ -21,6 +21,7 @@ pub mod combat;
 pub mod container;
 pub mod crafting;
 pub mod creature_animations;
+pub mod creature_poses;
 pub mod datatable_overrides;
 pub mod deaths_door;
 pub mod drop_rolls;

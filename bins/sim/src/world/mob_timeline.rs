@@ -1048,6 +1048,16 @@ struct MobTimeline {
     started: bool,
     /// States sent since its spawn, up to [`DRAW_STATES`] + 1.
     states: u32,
+    /// The entry it shows.
+    playing: Option<PlayedEntry>,
+}
+
+/// An entry that a mob shows, and its tag state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlayedEntry {
+    fragment: u16,
+    tail: u8,
+    tags: [u8; FRAG_TAGS_LEN],
 }
 
 impl MobTimeline {
@@ -1088,7 +1098,46 @@ impl MobTimeline {
             tree_tags: None,
             started: false,
             states: 0,
+            playing: None,
         }
+    }
+
+    /// The entry of the fragment it plays; the idle for a fragment the creature has not.
+    fn entry_now(&self, animations: &Animations) -> FragmentEntry {
+        self.fall_clip()
+            .map(|(clip, _)| clip)
+            .or_else(|| animations.entry(self.fragment))
+            .unwrap_or(animations.idle)
+    }
+
+    /// The tag state it shows now.
+    fn tags_now(&self, animations: &Animations) -> [u8; FRAG_TAGS_LEN] {
+        match (self.tree_tags, self.alert, self.phase_two) {
+            (Some(tags), _, _) => tags,
+            (None, false, _) => animations.calm_tags,
+            (None, true, true) => animations.phase_two_tags.unwrap_or(animations.alert_tags),
+            (None, true, false) => animations.alert_tags,
+        }
+    }
+
+    /// Keeps the entry it shows now.
+    fn keep_entry(&mut self, animations: &Animations) {
+        let entry = self.entry_now(animations);
+        self.playing = Some(PlayedEntry {
+            fragment: entry.fragment,
+            tail: entry.tail,
+            tags: self.tags_now(animations),
+        });
+    }
+
+    /// The fragment number, entry byte and tag state it shows at `now_ms` (server ms), and how
+    /// long it has played then, s; `None` before its first state.
+    fn shown_entry(&self, now_ms: u64) -> Option<(u16, u8, [u8; FRAG_TAGS_LEN], f32)> {
+        let playing = self.playing?;
+        // an entry is seconds long
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = self.ticks_at(now_ms) as f32 / TICKS_PER_SECOND as f32;
+        Some((playing.fragment, playing.tail, playing.tags, seconds))
     }
 
     fn stamp(&self, now_ms: u64) -> AlcStamp {
@@ -1141,11 +1190,7 @@ impl MobTimeline {
         facing_gap: Option<f32>,
     ) -> MobAnimation {
         // The timeline only takes fragments the creature has; the idle is the fallback.
-        let entry = self
-            .fall_clip()
-            .map(|(clip, _)| clip)
-            .or_else(|| animations.entry(self.fragment))
-            .unwrap_or(animations.idle);
+        let entry = self.entry_now(animations);
         let look_pose = match (animations.look_pose, self.look_pose_start) {
             (Some((scope_bit, layer)), Some((start_id, _))) => Some(LayerEntry {
                 scope_bit,
@@ -1175,12 +1220,7 @@ impl MobTimeline {
                 .filter(|switch| now_ms >= switch.at_ms)
                 .map_or(entry, |switch| entry.at_speed(switch.speed)),
             ticks: self.shown_ticks(now_ms, Some(animations)),
-            tags: match (self.tree_tags, self.alert, self.phase_two) {
-                (Some(tags), _, _) => tags,
-                (None, false, _) => animations.calm_tags,
-                (None, true, true) => animations.phase_two_tags.unwrap_or(animations.alert_tags),
-                (None, true, false) => animations.alert_tags,
-            },
+            tags: self.tags_now(animations),
         }
     }
 
@@ -1677,7 +1717,36 @@ impl MobTrack {
                 ReactionPush::of(&hit, reels.push_share(&hit), (now_ms, now_ms + length_ms))
             });
         }
-        timeline.advance(now_ms, pose, animations)
+        let frame = timeline.advance(now_ms, pose, animations);
+        if let Some(animations) = animations {
+            timeline.keep_entry(animations);
+        }
+        frame
+    }
+
+    /// Shows fragment `fragment` from `now_ms` on.
+    #[cfg(test)]
+    pub(super) fn plays(&mut self, fragment: u16, now_ms: u64) {
+        let mut timeline = MobTimeline::new(
+            now_ms,
+            Position {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            None,
+        );
+        timeline.playing = Some(PlayedEntry {
+            fragment,
+            tail: 0,
+            tags: [0; FRAG_TAGS_LEN],
+        });
+        self.timeline = Some(timeline);
+    }
+
+    /// [`MobTimeline::shown_entry`] of its timeline.
+    pub(super) fn shown_entry(&self, now_ms: u64) -> Option<(u16, u8, [u8; FRAG_TAGS_LEN], f32)> {
+        self.timeline?.shown_entry(now_ms)
     }
 
     /// When its newest state went out (server ms); its card when it sent none yet.
@@ -1772,6 +1841,20 @@ mod tests {
             Some(StepScope::Changed(animation)) => Some(animation),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_mob_shows_the_entry_it_plays_and_how_long() {
+        const FRAGMENT: u16 = 7;
+        const AT_MS: u64 = 5_000;
+        const LATER_MS: u64 = 2_000;
+        let mut track = MobTrack::default();
+        assert_eq!(track.shown_entry(AT_MS), None, "no state yet");
+        track.plays(FRAGMENT, AT_MS);
+        assert_eq!(
+            track.shown_entry(AT_MS + LATER_MS),
+            Some((FRAGMENT, 0, [0; FRAG_TAGS_LEN], 2.0))
+        );
     }
 
     /// The installed creature animation table.

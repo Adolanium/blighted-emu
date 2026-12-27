@@ -311,6 +311,10 @@ const DIMENSIONS_ELEMENT: &str = "Dimensions";
 const PARAM_ELEMENT: &str = "Param";
 const PARAM_NAME_ATTRIBUTE: &str = "Name";
 const EXAMPLE_PARAM_ATTRIBUTE: &str = "SetPara0";
+/// An example's place in dimension `n` is `SetPara` and `n`.
+const EXAMPLE_PARAM_PREFIX: &str = "SetPara";
+/// The blend parameter of the speed over the ground.
+const SPEED_PARAM: &str = "MoveSpeed";
 /// The blend parameter of a turn: the signed angle the mob turns by, radians
 /// (`SetDesiredFacingBlendParam` sets it).
 const FACING_PARAM: &str = "DesiredFacing";
@@ -1387,7 +1391,7 @@ fn caf_seconds(bytes: &[u8]) -> Option<f64> {
 }
 
 /// The clip names a blend space or combined blend space plays (lower-case base names).
-fn blend_members(text: &str) -> Result<Vec<String>, MannequinError> {
+pub(crate) fn blend_members(text: &str) -> Result<Vec<String>, MannequinError> {
     let root = parse_tree(text)?;
     let mut members = Vec::new();
     for element in [EXAMPLE_ELEMENT, BLEND_SPACE_ELEMENT] {
@@ -1401,6 +1405,49 @@ fn blend_members(text: &str) -> Result<Vec<String>, MannequinError> {
         );
     }
     Ok(members)
+}
+
+/// The clips a blend space plays for a mob that goes straight ahead: its examples with every
+/// blend value but the speed at 0, all of them when none is; a combined blend space gives its
+/// first space (lower-case base names).
+pub(crate) fn straight_members(text: &str) -> Result<Vec<String>, MannequinError> {
+    let root = parse_tree(text)?;
+    let name_of = |node: &&XmlNode| node.attribute(CLIP_NAME_ATTRIBUTE).map(base_name);
+    let mut spaces = Vec::new();
+    root.descendants(BLEND_SPACE_ELEMENT, &mut spaces);
+    if let Some(first) = spaces.iter().find_map(name_of) {
+        return Ok(vec![first]);
+    }
+    let mut dimensions = Vec::new();
+    root.descendants(DIMENSIONS_ELEMENT, &mut dimensions);
+    let mut params = Vec::new();
+    for dimension in dimensions {
+        dimension.descendants(PARAM_ELEMENT, &mut params);
+    }
+    let mut examples = Vec::new();
+    root.descendants(EXAMPLE_ELEMENT, &mut examples);
+    let straight = |example: &&&XmlNode| {
+        params.iter().enumerate().all(|(index, param)| {
+            let is_speed = param
+                .attribute_any_case(PARAM_NAME_ATTRIBUTE)
+                .is_some_and(|name| name.eq_ignore_ascii_case(SPEED_PARAM));
+            is_speed
+                || example
+                    .attribute(&format!("{EXAMPLE_PARAM_PREFIX}{index}"))
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .is_none_or(|value| value == 0.0)
+        })
+    };
+    let ahead: Vec<String> = examples
+        .iter()
+        .filter(straight)
+        .filter_map(name_of)
+        .collect();
+    Ok(if ahead.is_empty() {
+        examples.iter().filter_map(name_of).collect()
+    } else {
+        ahead
+    })
 }
 
 /// The `DesiredFacing` of each example of a blend space, in file order; `None` when
@@ -1428,7 +1475,7 @@ fn facing_params(text: &str) -> Option<Vec<f64>> {
 }
 
 /// The lower-case file name of a path without its folder and extension.
-fn base_name(path: &str) -> String {
+pub(crate) fn base_name(path: &str) -> String {
     let file = path
         .rsplit(['/', '\\'])
         .next()
@@ -1469,9 +1516,11 @@ fn clip_files(game_dir: &Path) -> Result<HashMap<String, Vec<String>>, ToolError
 /// ([`root_path_on`], [`root_motion`]). Observed (build 25810808, the 155 `.chr` files of the
 /// paks that read, probe `mobroots` of the tools repo's capdecode crate): every skeleton's first
 /// joint is its root (`Xform` in 134, `XFORM` in 8, `xform` in 5, an `xform_..._jnt` in 7,
-/// `vinesMulti_rootJoint` in 1), with no parent and a bind pose at the origin, and its controller
-/// id is the CRC-32 of its name as written. So the root track of a clip is the track
-/// of one of these root ids, and any skeleton of that root gives the same root path.
+/// `vinesMulti_rootJoint` in 1), with no parent, and its controller id is the CRC-32 of its name
+/// as written. So the root track of a clip is the track of one of these root ids, and any skeleton
+/// of that root gives the same root path. The bind pose of the root is at the origin in all but
+/// three of the 108 skeletons of the creatures with hit parts: the armored dragon, the chameleon
+/// and the sulfur dragon hold theirs 0.65 m behind it ([`Skeleton::bind_from_root`]).
 pub(crate) struct RootClips {
     /// The clips by base name; a name that two files share is left out.
     clips: HashMap<String, Caf>,
@@ -1593,7 +1642,7 @@ fn append_path(path: &mut RootPath, (step_s, next): (f64, RootPath), start_s: f6
 }
 
 /// Layer `layer` of `fragment` alone, with its chained clips timed by `lengths`.
-fn timed_layer(fragment: &Fragment, layer: usize, lengths: &ClipLengths) -> Fragment {
+pub(crate) fn timed_layer(fragment: &Fragment, layer: usize, lengths: &ClipLengths) -> Fragment {
     let mut alone = Fragment {
         anim_layers: fragment
             .anim_layers
@@ -1606,6 +1655,75 @@ fn timed_layer(fragment: &Fragment, layer: usize, lengths: &ClipLengths) -> Frag
     };
     alone.time_chained_clips(&|name| lengths.get(&name.to_lowercase()).ok());
     alone
+}
+
+/// The bytes of one animation file, or why it was not read.
+pub(crate) type ClipBytes = Result<Vec<u8>, String>;
+
+/// The animation files that the clips `names` (base names) play, by base name: each clip's own,
+/// and those of the clips their blend spaces play.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the paks cannot be read.
+pub(crate) fn read_clip_files(
+    source: &GameSource,
+    game_dir: &Path,
+    names: &BTreeSet<String>,
+) -> Result<HashMap<String, ClipBytes>, ToolError> {
+    let files = clip_files(game_dir)?;
+    let mut raw: HashMap<String, ClipBytes> = HashMap::new();
+    let mut pending: BTreeSet<String> = names.clone();
+    while !pending.is_empty() {
+        let mut wanted = HashSet::new();
+        for name in &pending {
+            match files.get(name).map(Vec::as_slice) {
+                Some([path]) => {
+                    wanted.insert(path.clone());
+                }
+                Some(paths) => {
+                    raw.insert(
+                        name.clone(),
+                        Err(format!("{} files have this name", paths.len())),
+                    );
+                }
+                None => {
+                    raw.insert(
+                        name.clone(),
+                        Err("no animation file has this name".to_owned()),
+                    );
+                }
+            }
+        }
+        let read = read_entries(source, &wanted)?;
+        let mut next = BTreeSet::new();
+        for (path, bytes) in read {
+            let name = base_name(&path);
+            if !path.ends_with(CAF_EXTENSION) {
+                match text_of(Some(&bytes)).map(blend_members) {
+                    Some(Ok(members)) => next.extend(
+                        members
+                            .into_iter()
+                            .filter(|member| !raw.contains_key(member)),
+                    ),
+                    Some(Err(error)) => {
+                        raw.insert(name, Err(error.to_string()));
+                        continue;
+                    }
+                    None => {
+                        raw.insert(name, Err("blend space is not UTF-8".to_owned()));
+                        continue;
+                    }
+                }
+            }
+            raw.insert(name, Ok(bytes));
+        }
+        pending = next
+            .into_iter()
+            .filter(|name| !raw.contains_key(name))
+            .collect();
+    }
+    Ok(raw)
 }
 
 /// The example clips of a blend space on `DesiredFacing`: the facing (radians) and the length
@@ -1633,70 +1751,18 @@ impl ClipLengths {
     }
 
     /// Lists the animation files of the install and reads the clips `names` play, and the clips
-    /// their blend spaces play.
+    /// their blend spaces play ([`read_clip_files`]).
     pub(crate) fn read(
         source: &GameSource,
         game_dir: &Path,
         names: &BTreeSet<String>,
     ) -> Result<Self, ToolError> {
-        let files = clip_files(game_dir)?;
-        let mut raw: HashMap<String, Result<Vec<u8>, String>> = HashMap::new();
-        let mut pending: BTreeSet<String> = names.clone();
-        while !pending.is_empty() {
-            let mut wanted = HashSet::new();
-            for name in &pending {
-                match files.get(name).map(Vec::as_slice) {
-                    Some([path]) => {
-                        wanted.insert(path.clone());
-                    }
-                    Some(paths) => {
-                        raw.insert(
-                            name.clone(),
-                            Err(format!("{} files have this name", paths.len())),
-                        );
-                    }
-                    None => {
-                        raw.insert(
-                            name.clone(),
-                            Err("no animation file has this name".to_owned()),
-                        );
-                    }
-                }
-            }
-            let read = read_entries(source, &wanted)?;
-            let mut next = BTreeSet::new();
-            for (path, bytes) in read {
-                let name = base_name(&path);
-                if !path.ends_with(CAF_EXTENSION) {
-                    match text_of(Some(&bytes)).map(blend_members) {
-                        Some(Ok(members)) => next.extend(
-                            members
-                                .into_iter()
-                                .filter(|member| !raw.contains_key(member)),
-                        ),
-                        Some(Err(error)) => {
-                            raw.insert(name, Err(error.to_string()));
-                            continue;
-                        }
-                        None => {
-                            raw.insert(name, Err("blend space is not UTF-8".to_owned()));
-                            continue;
-                        }
-                    }
-                }
-                raw.insert(name, Ok(bytes));
-            }
-            pending = next
-                .into_iter()
-                .filter(|name| !raw.contains_key(name))
-                .collect();
-        }
-        Ok(Self::resolved(&raw))
+        Ok(Self::resolved(&read_clip_files(source, game_dir, names)?))
     }
 
     /// The lengths of the animation files `raw`, by base name: the bytes of each, or why it
     /// was not read.
-    fn resolved(raw: &HashMap<String, Result<Vec<u8>, String>>) -> Self {
+    pub(crate) fn resolved(raw: &HashMap<String, ClipBytes>) -> Self {
         let mut lengths = HashMap::new();
         let mut facing = HashMap::new();
         for name in raw.keys() {
@@ -3641,6 +3707,23 @@ pub(crate) mod tests {
     /// 46 frames at 1/30 s: `boar_gore.caf` (build 25810808).
     const GORE_FRAMES: i32 = 46;
     const SECONDS_PER_FRAME: f32 = 1.0 / 30.0;
+
+    #[test]
+    fn a_mob_that_goes_ahead_plays_the_clips_without_a_turn() {
+        const SPACE: &str = r#"<ParaGroup><Dimensions><Param Name="DesiredFacing"/>
+            <Param Name="MoveSpeed"/></Dimensions><ExampleList>
+            <Example SetPara0="1.575" SetPara1="1" AName="boar_turn_l"/>
+            <Example SetPara0="0" SetPara1="1" AName="boar_walk"/>
+            <Example SetPara0="0" SetPara1="5" AName="boar_run"/>
+            </ExampleList></ParaGroup>"#;
+        const COMBINED: &str = r#"<CombinedBlendSpace><BlendSpace AName="a/boar_move.bspace"/>
+            <BlendSpace AName="a/boar_strafe.bspace"/></CombinedBlendSpace>"#;
+        assert_eq!(
+            straight_members(SPACE).expect("space"),
+            ["boar_walk", "boar_run"]
+        );
+        assert_eq!(straight_members(COMBINED).expect("space"), ["boar_move"]);
+    }
     const GORE_SPEED: f64 = 0.85;
     const CAF_HEADER_LEN: usize = 16;
     const MOTION_PARAMS_LEN: usize = 24;

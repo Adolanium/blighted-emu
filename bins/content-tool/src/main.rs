@@ -97,9 +97,9 @@ use nw_content::creature_animations::write_rows;
 use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
-    CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
-    DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
-    ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, HIT_VOLUMES,
+    CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, CREATURE_POSES,
+    ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS,
+    EFFECT_AREAS, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, HIT_VOLUMES,
     INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
     LEVEL_SCRIPTS, LOOT_LOCKS, LOOT_LOCKS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS,
     OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS,
@@ -1192,11 +1192,24 @@ fn run_step(
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
             let dir = context.install.dir()?;
             let slices = (&prefabs, &spells);
-            let (rows, report) = build_rows(&GameSource::open(dir)?, dir, slices, &tables)?;
+            let (rows, poses, report) = build_rows(&GameSource::open(dir)?, dir, slices, &tables)?;
             write_rows(&out, &rows)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
+            poses
+                .write(&layout.file(CREATURE_POSES))
+                .map_err(nw_content::creature_animations::CreatureAnimationsError::from)
+                .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
             print_creature_animations(&report, &out);
-            vec![FileRef::build(CREATURE_ANIMATIONS)]
+            println!(
+                "  poses: {} creatures, {} clips, {} values",
+                poses.index.creatures.len(),
+                poses.index.tracks.len(),
+                poses.values.len()
+            );
+            vec![
+                FileRef::build(CREATURE_ANIMATIONS),
+                FileRef::build(CREATURE_POSES),
+            ]
         }
         Step::CatacombTiles => {
             let tables = ContentBundle::load(layout)?.tables;

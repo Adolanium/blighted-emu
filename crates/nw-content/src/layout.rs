@@ -402,6 +402,8 @@ content_files! {
     SPAWNER_BUCKETS: BuildFile = "spawner-buckets", Mobs, "spawner-buckets.json", Scope::Build, Install;
     /// The creature animations.
     CREATURE_ANIMATIONS: BuildFile = "creature-animations", Mobs, "creature-animations.json", Scope::Build, Derived;
+    /// The poses of the joints that carry the hit volumes of the creatures.
+    CREATURE_POSES: BuildFile = "creature-poses", Mobs, "creature-poses.bin", Scope::Build, Derived;
     /// The behavior trees and the AI of every creature slice.
     AI_DATA: BuildFile = "ai-data", Mobs, "ai-data.bin", Scope::Build, Derived;
     /// The encounters and loot containers of every instance level.
@@ -967,7 +969,10 @@ pub const STEPS: [StepSpec; 53] = [
         Step::CreatureAnimations,
         "creature-animations",
         StepLevels::None,
-        &[StepFile::Build(CREATURE_ANIMATIONS)],
+        &[
+            StepFile::Build(CREATURE_ANIMATIONS),
+            StepFile::Build(CREATURE_POSES),
+        ],
         &[
             StepFile::Build(MOB_PREFABS),
             StepFile::Build(SPELL_SLICES),

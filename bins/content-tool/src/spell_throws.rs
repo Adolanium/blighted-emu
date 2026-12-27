@@ -202,6 +202,7 @@ mod tests {
         index: 63,
         range_m: 100.0,
         radius_m: 0.1,
+        drop_after_m: 0.0,
         hit_scan: false,
         launch: None,
         falloff: None,

@@ -146,6 +146,16 @@ impl Skeleton {
             .position(|joint| joint.name.eq_ignore_ascii_case(name))
     }
 
+    /// The bind pose of joint `index` relative to the root joint: the frame a creature stands in,
+    /// whose place is its root's. Observed: of the creatures with a root not bound at the origin,
+    /// retail shots lie nearer to the parts placed so in the clip they play (middle value 0.22 m
+    /// against 0.50 m on the sulfur dragon, 0.06 m against 0.17 m on the chameleon, 0.08 m against
+    /// 0.23 m on the armored dragon).
+    pub fn bind_from_root(&self, index: usize) -> Rigid {
+        let root = self.joints.first().map_or(Rigid::IDENTITY, |root| root.bind_model);
+        root.inverse().then_local(&self.joints[index].bind_model)
+    }
+
     /// Every joint's model-space pose at `frame` of `clip`: a joint's track where it has one, else
     /// its bind pose, relative to its parent.
     pub fn pose(&self, clip: &Caf, frame: f32) -> Vec<Rigid> {

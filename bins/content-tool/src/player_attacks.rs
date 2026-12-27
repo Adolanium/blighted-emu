@@ -173,6 +173,8 @@ const KEY_FIELD: &str = "value1";
 const VALUE_FIELD: &str = "value2";
 const MAX_RANGE_FIELD: &str = "m_maxrange";
 const RADIUS_FIELD: &str = "m_projectileradius";
+/// The distance a shot flies before its gravity starts.
+const DROP_AFTER_FIELD: &str = "m_projectileacceldelaydist";
 const HIT_SCAN_FIELD: &str = "m_ishitscan";
 pub(crate) const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
 pub(crate) const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
@@ -375,6 +377,8 @@ pub struct RangedShot {
     pub range_m: f32,
     /// Its radius (`m_projectileRadius`), m.
     pub radius_m: f32,
+    /// How far it flies before gravity starts (`m_projectileAccelDelayDist`), m.
+    pub drop_after_m: f32,
     /// It is a hit scan (`m_isHitScan`).
     pub hit_scan: bool,
     /// Where it leaves the shooter, for an attack of [`RETAIL_LAUNCHES`] that fires from the
@@ -468,6 +472,7 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     index: entry.index,
                     range_m: range,
                     radius_m: radius,
+                    drop_after_m: float(DROP_AFTER_FIELD).unwrap_or(0.0),
                     hit_scan,
                     launch,
                     falloff,
@@ -1305,6 +1310,7 @@ pub(crate) fn fragment_attack(
             fire_ms,
             range_m: shot.range_m,
             radius_m: shot.radius_m,
+            drop_after_m: shot.drop_after_m,
             flight: Flight {
                 launch: shot.launch,
                 ..flight
@@ -2579,6 +2585,7 @@ mod tests {
             index,
             range_m: RANGE_M,
             radius_m: 0.0,
+            drop_after_m: 0.0,
             hit_scan: true,
             launch: None,
             falloff: None,
@@ -2713,6 +2720,7 @@ mod tests {
                 index,
                 range_m,
                 radius_m: 0.0,
+                drop_after_m: 0.0,
                 hit_scan: false,
                 launch: None,
                 falloff: None,
@@ -2758,6 +2766,7 @@ mod tests {
                     fire_ms,
                     range_m,
                     radius_m: 0.0,
+                    drop_after_m: 0.0,
                     flight: FLIGHT,
                     falloff: None,
                 },
@@ -2923,6 +2932,7 @@ mod tests {
                     index: SHOT,
                     range_m: RANGE_M,
                     radius_m: RADIUS_M,
+                    drop_after_m: 0.0,
                     hit_scan: false,
                     launch: None,
                     falloff: None,
@@ -3079,7 +3089,8 @@ mod tests {
     /// build 25810808: `Bow/Basic` 30, 80, 1 and `Musket/Basic` 40, 200, 1. only the bow's fall is
     /// proven on retail
     #[test]
-    fn only_a_bow_s_shot_gets_the_damage_fall_of_the_database() {
+    fn a_shot_gets_its_drop_distance_and_only_a_bow_s_the_damage_fall() {
+        const DROP_AFTER_M: f32 = 35.0;
         let crc = lowercase_crc32;
         let float =
             |field: &str, value: f32| Element::with_value(crc(field), value.to_be_bytes().to_vec());
@@ -3097,6 +3108,7 @@ mod tests {
                             float(FALLOFF_START_FIELD, start),
                             float(FALLOFF_LENGTH_FIELD, length),
                             float(FALLOFF_MOST_FIELD, most),
+                            float(DROP_AFTER_FIELD, DROP_AFTER_M),
                         ],
                     ),
                 ],
@@ -3135,6 +3147,7 @@ mod tests {
         );
         assert_eq!(falloff("Musket"), None);
         assert_eq!(falloff("Blunderbuss"), None);
+        assert!(shots.values().all(|shot| shot.drop_after_m == DROP_AFTER_M));
     }
 
     #[test]
@@ -3237,6 +3250,7 @@ mod tests {
                 index: 0,
                 range_m: 100.0,
                 radius_m: 0.15,
+                drop_after_m: 0.0,
                 hit_scan: false,
                 launch: None,
                 falloff: Some(DamageFalloff {

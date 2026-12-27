@@ -234,6 +234,8 @@ pub enum AttackHit {
         range_m: f32,
         /// `m_projectileRadius`.
         radius_m: f32,
+        /// `m_projectileAccelDelayDist`: gravity starts once it flew so far.
+        drop_after_m: f32,
         /// How it flies.
         flight: Flight,
         /// how it loses damage over distance; `None`: it does not
@@ -886,6 +888,7 @@ mod tests {
     fn a_projectile_without_a_damage_fall_reads_as_none() {
         let hit: AttackHit = serde_json::from_value(serde_json::json!({
             "kind": "Projectile", "fire_ms": 400, "range_m": 100.0, "radius_m": 0.15,
+            "drop_after_m": 0.0,
             "flight": ARROW,
         }))
         .expect("the old form");
@@ -895,6 +898,7 @@ mod tests {
                 fire_ms: 400,
                 range_m: 100.0,
                 radius_m: 0.15,
+                drop_after_m: 0.0,
                 flight: ARROW,
                 falloff: None,
             }

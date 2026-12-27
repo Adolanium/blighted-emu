@@ -1609,6 +1609,16 @@ impl AnimDatabase {
             }));
     }
 
+    /// The entries of fragment `name` without fragment tags, for any tag state, in file order.
+    pub fn entries<'a, 'n>(
+        &'a self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a Fragment> + use<'a, 'n> {
+        self.fragments
+            .iter()
+            .filter(move |fragment| fragment.is_named(name) && fragment.frag_tags.is_empty())
+    }
+
     /// The entry of fragment `name` that Mannequin plays for the tag state `tags`: the first of
     /// its [`AnimDatabase::options`]; `None` when no entry fits.
     pub fn best(&self, name: &str, tags: &[&str]) -> Option<&Fragment> {
@@ -1621,13 +1631,8 @@ impl AnimDatabase {
     pub fn options(&self, name: &str, tags: &[&str]) -> Vec<&Fragment> {
         let has = |tag: &String| tags.iter().any(|wanted| wanted.eq_ignore_ascii_case(tag));
         let fitting: Vec<&Fragment> = self
-            .fragments
-            .iter()
-            .filter(|fragment| {
-                fragment.is_named(name)
-                    && fragment.frag_tags.is_empty()
-                    && fragment.tags.iter().all(has)
-            })
+            .entries(name)
+            .filter(|fragment| fragment.tags.iter().all(has))
             .collect();
         let most = fitting.iter().map(|fragment| fragment.tags.len()).max();
         fitting

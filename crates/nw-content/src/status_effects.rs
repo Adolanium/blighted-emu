@@ -1387,99 +1387,52 @@ impl StatusEffectRules {
 }
 
 /// the limits of a `ValueLimits` cell, as sums; a 0 is no limit (`FUN_1467f13a0` passes over it)
-
 fn value_limits(
-
     cell: &str,
-
     damage_types: &HashMap<String, (u8, DamageCategory)>,
-
 ) -> Vec<(LimitedValue, f64)> {
-
     let damage_type = |name: &str| damage_types.get(&name.to_lowercase()).map(|(tag, _)| *tag);
-
     cell.split(LIMIT_SEPARATOR)
-
         .filter_map(|entry| {
-
             let (column, limit) = entry.split_once(LIMIT_VALUE_SEPARATOR)?;
-
             let value = LimitedValue::of(column.trim(), damage_type)?;
-
             let limit: f64 = limit.trim().parse().ok()?;
-
             (limit != 0.0).then_some(match value {
-
                 LimitedValue::Damage(_) => (value, limit - PLAIN_DAMAGE),
-
                 _ => (value, limit),
-
             })
-
         })
-
         .collect()
-
 }
-
-
 
 /// When the first change of an effect with a change each `tick_s` comes, s: at once, or with
-
 /// `DelayInitialTick` set (`delay`) after one `TickRate`, whatever its number. The client reads the
-
 /// column as a yes or no (`FUN_1444b5570`). Observed (retail, 30 whirls of the fire champion): the
-
 /// balls of `AI_Evil_Knight_Fire_Champion_Spin_F`, `_R`, `_B` and `_L` (0.3 to 0.9 s long, a
-
 /// `TickRate` of 0.2 to 0.8, all with a 1 here) come 0.2 s apart
-
 pub fn first_tick_s(delay: Option<f64>, tick_s: Option<f64>) -> Option<f64> {
-
     tick_s.filter(|_| delay.is_some_and(|delay| delay != 0.0))
-
 }
-
-
 
 /// `BaseDuration` is 0 or not set.
-
 fn is_instant(row: &EffectSourceRow) -> bool {
-
     row.base_duration_s
-
         .is_none_or(|seconds| seconds.abs() < f64::EPSILON)
-
 }
 
-
-
 /// a `TickRate` or `DurationMax` that is not set
-
 const UNSET_S: f64 = 0.0;
 
-
-
 /// an instant share of one hit pays once when its `DurationMax` holds one change only. a row
-
 /// with room for more, or with no `DurationMax`, goes on as long as it is held
-
 fn one_payment_s(row: &EffectSourceRow) -> Option<f64> {
-
     let set = |seconds: Option<f64>| seconds.filter(|seconds| *seconds > UNSET_S);
-
     let first = first_tick_s(row.delay_s, row.tick_s).unwrap_or(UNSET_S);
-
     let one_change = set(row.duration_max_s)
-
         .zip(set(row.tick_s))
-
         .is_some_and(|(max, tick)| first + tick > max);
-
     let share = row.hit_share.is_some_and(|share| share != 0.0);
-
     (is_instant(row) && share && one_change).then_some(first)
-
 }
 
 /// The rule of `row`, the effect of CRC-32 `crc` and wire key `key`.
