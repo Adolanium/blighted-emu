@@ -454,10 +454,8 @@ fn skip(wire: Wire, reader: &mut Reader<'_>) -> Result<(), MessageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transform_links::TRANSFORM_LINK_TYPE_INDEX as TRANSFORM_LINK;
     use crate::wire::Writer;
-
-    /// `MB::TransformLinkComponentReplicatedState` (5980): one child, `m_childGDEVector`.
-    const TRANSFORM_LINK: u64 = 5980;
 
     #[test]
     fn the_table_is_sorted_by_class_and_every_slot_fits_a_slot_byte() {
