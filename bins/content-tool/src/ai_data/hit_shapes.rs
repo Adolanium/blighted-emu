@@ -14,23 +14,27 @@ use std::sync::Arc;
 
 use nw_ai::data::FragmentLength;
 use nw_content::player_attacks::ShapePath;
+use nw_formats::caf::Caf;
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{AnimClip, AnimDatabase, Fragment, ProcClip};
-use nw_formats::rigid::Rigid;
+use nw_formats::rigid::{Rigid, Vec3};
 use nw_formats::skeleton::Skeleton;
 
 use super::{ClipLengths, RootClips};
 use crate::creature_animations::{WeaponLook, characters, read_entries};
 use crate::error::ToolError;
 use crate::melee_shapes::{
-    Caster, ClipContext, EQUIP_TYPES, PlayedClip, WeaponBody, equip_attachments, shape_of,
-    shape_path,
+    Caster, ClipContext, EQUIP_TYPES, PlayedClip, WeaponBody, equip_attachments, joint_clip,
+    shape_of, shape_path,
 };
 use crate::player_attacks::DAMAGE_CLIP;
 use crate::source::GameSource;
 
 /// Poses closer than this in each number are one pose.
 const SAME_POSE: f32 = 1e-4;
+
+/// the size of the sphere that stands for a point: its middle is all that is read
+const POINT_M: f32 = 0.01;
 
 /// What a creature's hit shapes hang on: its character definition, the attachment its weapon
 /// sits on and the weapon's character definitions.
@@ -111,13 +115,50 @@ pub(super) struct HitBody<'a> {
 impl HitBody<'_> {
     /// Where the shape of `clip` starts in the bind pose, in the creature's root space.
     pub(super) fn at_rest(&self, clip: &ProcClip) -> Option<Rigid> {
-        let moment = (clip, clip.start_s);
-        shape_path(self.caster, None, &[], None, moment, ClipContext::Character)
-            .ok()??
-            .poses
-            .first()
-            .copied()
+        self.starts(clip, &[])
     }
+
+    /// where the attachment `name` of the character is as the body starts to play `played`, in the
+    /// creature's root space, metres
+    pub(super) fn attachment_at(&self, name: &str, played: PlayedClip<'_>) -> Option<Vec3> {
+        let hook = self.caster.definition.bone_attachment(name)?;
+        let offset = hook.relative.translation;
+        let clip = joint_clip(hook.bone.as_deref()?, offset, [0.0; 3], POINT_M);
+        Some(self.starts(&clip, &[played])?.translation)
+    }
+
+    /// Where the shape of `clip` starts while the body plays `body`, in the creature's root space.
+    fn starts(&self, clip: &ProcClip, body: &[PlayedClip<'_>]) -> Option<Rigid> {
+        let moment = (clip, clip.start_s);
+        shape_path(
+            self.caster,
+            None,
+            body,
+            None,
+            moment,
+            ClipContext::Character,
+        )
+        .ok()??
+        .poses
+        .first()
+        .copied()
+    }
+}
+
+/// the first clip of the fragment `name` of `database`, with its file
+pub(super) fn fragment_start<'a>(
+    database: &AnimDatabase,
+    name: &str,
+    lengths: &ClipLengths,
+    roots: &'a RootClips,
+) -> Option<(AnimClip, &'a Caf)> {
+    let mut fragments = database.fragments.iter();
+    let fragment = fragments.find(|fragment| fragment.name == name)?;
+    let clip = RootClips::main_layer(fragment, lengths)?
+        .into_iter()
+        .next()?;
+    let file = roots.clips.get(&clip.name.to_lowercase())?;
+    Some((clip, file))
 }
 
 /// The names of the fragments that hold a damage clip in one of `databases`.

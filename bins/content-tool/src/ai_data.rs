@@ -34,8 +34,9 @@ use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
     Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EntityTrigger,
     FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
-    OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
-    RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    OutOfReach, OwnLink, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice,
+    RangedAttack, RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef,
+    Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -86,11 +87,19 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
-use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments};
+use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
     LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
+    tagged_slices,
 };
 use self::targeting::targeting_profiles;
+
+/// the fragment that a creature plays while things hang on its joints (`tendril_leviathan_base`
+/// plays it from the start of the fight to its end).
+///
+/// Observed (404): the lines of sight of the 16 hits on the eyes of both arms pass 0.4 m from the
+/// eyes of its first pose, 0.8 m at the most; they pass 13 m from those of the bind pose.
+const HANGING_FRAGMENT: &str = "Tethered_Idle";
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
 pub const DEFAULT_SERVER_PAK: &str = "local-data/server-pak/Server.pak";
@@ -424,7 +433,7 @@ struct SliceAi {
     large_status_effects_fx: bool,
     /// The beams of its beam component, in its order.
     beams: Vec<SliceBeam>,
-    /// What its own area spawners spawn as it comes.
+    /// What its own spawners and its transform link bring as it comes.
     own_spawns: Vec<OwnSpawn>,
 }
 
@@ -2114,6 +2123,14 @@ pub fn build_ai_data(
                 .filter_map(|slice| adbs.get(slice.animation_database.as_ref()?))
                 .flat_map(|database| &database.fragments),
         )
+        .chain(
+            slices
+                .values()
+                .filter(|slice| slice.own_spawns.iter().any(|spawn| spawn.hook.is_some()))
+                .filter_map(|slice| adbs.get(slice.animation_database.as_ref()?))
+                .flat_map(|database| &database.fragments)
+                .filter(|fragment| fragment.name == HANGING_FRAGMENT),
+        )
         .flat_map(|fragment| fragment.anim_layers.iter().flatten())
         .map(|clip| clip.name.to_lowercase())
         .collect();
@@ -2132,7 +2149,7 @@ pub fn build_ai_data(
     let mut grids: Vec<Grid> = Vec::new();
     let mut grid_index: HashMap<GridKey, u32> = HashMap::new();
     let mut archetypes: Vec<Archetype> = Vec::new();
-    let mut spawns_of: Vec<Vec<OwnSpawn>> = Vec::new();
+    let mut spawns_of: Vec<Vec<(OwnSpawn, Option<OwnLink>)>> = Vec::new();
     let mut archetype_of_slice: HashMap<String, u32> = HashMap::new();
     for (path, slice) in &slices {
         let weapon_adb = weapon_adbs.get(path);
@@ -2303,7 +2320,31 @@ pub fn build_ai_data(
             u32::try_from(archetypes.len()).unwrap_or(u32::MAX),
         );
         archetypes.push(archetype);
-        spawns_of.push(slice.own_spawns.clone());
+        let body = hit_bodies.body(&body_key);
+        let hangs = database(&adbs, slice.animation_database.as_deref())
+            .and_then(|(_, adb)| fragment_start(adb, HANGING_FRAGMENT, &lengths, &roots));
+        let mut spawns = Vec::new();
+        for spawn in &slice.own_spawns {
+            let link = spawn.hook.as_ref().map(|hook| {
+                let (clip, file) = hangs.as_ref()?;
+                let at = body
+                    .as_ref()?
+                    .attachment_at(&hook.attachment, (clip, *file))?;
+                Some(OwnLink {
+                    index: hook.index,
+                    body: at,
+                })
+            });
+            match link {
+                None => spawns.push((spawn.clone(), None)),
+                Some(Some(link)) => spawns.push((spawn.clone(), Some(link))),
+                Some(None) => {
+                    let reason = format!("no {HANGING_FRAGMENT}: nothing hangs on it");
+                    report.skipped.insert(format!("{path}: links"), reason);
+                }
+            }
+        }
+        spawns_of.push(spawns);
     }
     let shots = ranged_shots(source, &mut decoder, &builder.actions, &mut report)?;
     let names = ShotNames {
@@ -2312,8 +2353,10 @@ pub fn build_ai_data(
         streams: &shots.streams,
     };
     let launchers = launchers(source, &names, &filters, &mut decoder, &mut report)?;
+    let all_spawns = spawns_of.iter().flatten().map(|(spawn, _)| spawn);
+    let tagged = tagged_slices(source, all_spawns, &mut report)?;
     for (archetype, spawns) in archetypes.iter_mut().zip(&spawns_of) {
-        archetype.own_launchers = own_launchers(spawns, &launchers, &mut decoder);
+        archetype.own_launchers = own_launchers(spawns, &launchers, &tagged, &mut decoder);
     }
     let damage_table_rows = table_rows(&mut decoder, tables.into_values());
     for archetype in &mut archetypes {

@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 18;
+const SCHEMA_VERSION: u32 = 19;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,11 +204,14 @@ pub struct Archetype {
     pub beams: Vec<Beam>,
     /// What `SpawnProjectile` fires, for a slice with a `ProjectileSpawnerComponent`.
     pub launcher: Option<Launcher>,
-    /// The launchers that the slice's own area spawners set up as the creature comes.
+    /// The launchers, and the things with a networked tag, that the slice sets up as the creature
+    /// comes.
     pub own_launchers: Vec<OwnLauncher>,
 }
 
-/// A launcher that a creature's own area spawner sets up at one of its places.
+/// A launcher that a creature's own area spawner sets up at one of its places, or a thing with a
+/// networked tag that a spawner or a link of the creature's slice makes: the fire naga's vents, the
+/// eyes on the leviathan's arms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnLauncher {
     /// Its slice (lower-case pak path).
@@ -217,6 +220,21 @@ pub struct OwnLauncher {
     pub at: [f32; 3],
     /// Its facing there, radians.
     pub yaw_rad: f32,
+    /// its size in that of the creature (`m_spawnsInheritParentScale`); `None` for one with a size
+    /// of its own
+    pub scale: Option<f32>,
+    /// how it hangs on the creature; `None` for one that stands
+    pub link: Option<OwnLink>,
+}
+
+/// How a thing hangs on a joint of the creature that brought it (`TransformLinkComponent`). its own
+/// place is that of the creature.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OwnLink {
+    /// its place among the links of the creature
+    pub index: u32,
+    /// where its body is in the space of the creature, metres
+    pub body: [f32; 3],
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs
