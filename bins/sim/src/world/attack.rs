@@ -7056,6 +7056,39 @@ pub(super) mod tests {
         player.script.hit.as_ref().expect("the hit").breakout
     }
 
+    /// A hit that grit holds starts no reaction: its count is over 2 records later, where a flinch
+    /// that plays goes on to its own end in record 16.
+    #[test]
+    fn a_hit_that_grit_holds_keeps_no_count() {
+        const HELD: u64 = 4;
+        const FLINCH_END: u64 = 16;
+        const LATER: u64 = 2;
+        const LEVEL: u32 = 2;
+        // the count after the `hits` with grit on, which come after the ones `before` it
+        let count = |before: &[(u64, Blow, Option<Guard>)], hits: &[_]| {
+            let mut world = reacting_fight();
+            if !before.is_empty() {
+                count_after(&mut world, before);
+            }
+            let entity = world.player_by_number(1).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.grit = true;
+            count_after(&mut world, hits)
+        };
+        for held in [counted(0, 0), counted(LEVEL, 15)] {
+            for guard in [None, Some(Guard::Held)] {
+                let hits = [(0, held, guard), (LATER, held, guard)];
+                assert_eq!(count(&[], &hits), 1.0);
+            }
+            let next = |record| {
+                let flinch = [(0, counted(0, 0), None)];
+                count(&flinch, &[(HELD, held, None), (record, held, None)])
+            };
+            assert_eq!(next(FLINCH_END), 3.0, "the flinch keeps the count");
+            assert_eq!(next(FLINCH_END + LATER), 1.0, "the flinch is over");
+        }
+    }
+
     /// The records after a hit in which retail has its count at 0 again: a flinch 16 (4,963 of
     /// 6,541), a held block 19, a stagger its `HitStun`, a knockdown the record after its marker at
     /// 50. A hit in the record of the end still adds to the count, one 2 records later does not.

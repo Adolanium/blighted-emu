@@ -156,6 +156,9 @@ impl Grit {
 /// hits) as with a stagger (824), and the count is 0 again in the record in which the reaction ends.
 /// A hit in that same record still adds to it (22 of 28): the client drops the count at the end of
 /// its update. 2 records later a new hit starts at its own cell (24 of 30).
+/// A hit that grit holds starts no reaction: with none on, nothing keeps the count and it is 0 in the
+/// next record (29 of 42 that did not kill, 5 more in their own); one that plays goes on and keeps
+/// it (a flinch with 3 records or more to go ended at once in 2 of 70).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct ReactionCount {
     count: f32,
@@ -401,6 +404,12 @@ impl SimWorld {
         let action = hit.action(blow.power_level);
         let breakout = vitals.reaction_count.at(now_ms) + blow.breakout;
         vitals.reaction_count.count = breakout;
+        if hit.grit_holds {
+            // no reaction starts: the script hears the hit in the next record and drops the count
+            vitals
+                .reaction_count
+                .lasts_until(now_ms + u64::from(INPUT_RECORD_MS));
+        }
         // The row of the reaction table: the first whose power level and tests hold, each test
         // with the runner's answer ([`HitAnswers`]).
         let row = {
@@ -498,9 +507,11 @@ impl SimWorld {
         };
         let melee_unblocked = !blow.ranged && guard.is_none();
         let Some(action) = action else {
-            // `UpperBodyReaction`: it plays its whole fragment
+            // `UpperBodyReaction`: it plays its whole fragment, and none when grit holds
             let end_after_ms = entry.length_ms;
-            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+            if !hit.grit_holds
+                && let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
+            {
                 vitals.reaction_count.lasts_until(now_ms + end_after_ms);
             }
             tracing::debug!(
