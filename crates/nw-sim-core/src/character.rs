@@ -5654,6 +5654,10 @@ mod tests {
             self.ask(|g| g.water_surface(x, y, sea_level_m))
         }
 
+        fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+            self.ask(|g| g.water_at_feet(at, sea_level_m))
+        }
+
         fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
             self.ask(|g| g.water_flags(x, y))
         }

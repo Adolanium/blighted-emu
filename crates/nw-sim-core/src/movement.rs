@@ -1131,6 +1131,65 @@ mod tests {
     }
 
     #[test]
+    fn every_wrapper_keeps_the_floor_of_the_water() {
+        use std::sync::Arc;
+
+        use nw_world::collision_index::CollisionIndex;
+
+        use crate::round_bottom::RoundBottom;
+        use crate::walk_map::{Body, OffMap, SizedGround, WalkMapGround};
+        use crate::{AmongCharacters, LevelGround};
+
+        const LAKE_M: f32 = GROUND_HEIGHT + 3.0;
+        const BODY: Body = Body {
+            radius_m: 0.5,
+            height_m: 1.8,
+            step_m: 0.3,
+            max_slope_deg: 50.0,
+        };
+        /// a lake over a cave
+        struct LakeOverCave;
+        impl Ground for LakeOverCave {
+            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                Flat.height_at(x, y)
+            }
+
+            fn water_surface(&self, _: f32, _: f32, _: f32) -> Option<f32> {
+                Some(LAKE_M)
+            }
+
+            fn water_at_feet(&self, at: Position, _: f32) -> Option<f32> {
+                (at.z >= GROUND_HEIGHT).then_some(LAKE_M)
+            }
+        }
+        fn check(name: &str, ground: &(impl Ground + ?Sized)) {
+            let water = |z| ground.water_at_feet(at(10.0, z), 0.0);
+            assert_eq!(water(GROUND_HEIGHT), Some(LAKE_M), "{name}: in the lake");
+            assert_eq!(water(GROUND_HEIGHT - BELOW), None, "{name}: in the cave");
+        }
+        let lake = &LakeOverCave;
+        check("a reference", &lake);
+        check("Arc", &Arc::new(LakeOverCave));
+        let no_solids = Arc::new(CollisionIndex::default());
+        check("LevelGround", &LevelGround::new(lake, no_solids));
+        for enabled in [false, true] {
+            check("WalkMapGround", &WalkMapGround::new(lake, BODY, enabled));
+        }
+        check("OffMap", &OffMap(lake));
+        check("SizedGround", &SizedGround::new(lake, BODY.radius_m));
+        check(
+            "RoundBottom",
+            &RoundBottom::new(lake, BODY.radius_m, BODY.step_m),
+        );
+        let among = AmongCharacters {
+            ground: lake,
+            characters: &[],
+            player_height_m: BODY.height_m,
+        };
+        check("AmongCharacters", &among);
+    }
+
+    #[test]
     fn an_arrival_in_a_solid_stands_beside_it() {
         use nw_world::collision::{Body, Geometry, IDENTITY_AFFINE, LevelCollision};
         use nw_world::collision_index::CollisionIndex;
