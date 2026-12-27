@@ -786,8 +786,8 @@ pub struct Way {
     walls: Vec<[f32; 2]>,
     /// The places closed from the start on the ways to the next goal.
     carried: Vec<[f32; 2]>,
-    /// The places where the bot died.
-    deaths: Vec<[f32; 2]>,
+    /// The places where the bot died, each with its level.
+    deaths: Vec<(String, [f32; 2])>,
     /// When the bot used the door or tried the climb ahead last, ms.
     used_ms: Option<u64>,
     /// When the bot stepped up last, ms.
@@ -857,9 +857,9 @@ impl Way {
         self.carried = closed;
     }
 
-    /// The bot died at `place`: its ways keep off it from now on, where they can.
-    pub fn died_at(&mut self, place: [f32; 2]) {
-        self.deaths.push(place);
+    /// The bot died at `place` in `level`: its ways there keep off it from now on, where they can.
+    pub fn died_at(&mut self, level: &str, place: [f32; 2]) {
+        self.deaths.push((level.to_owned(), place));
         self.goal = None;
     }
 
@@ -1003,6 +1003,15 @@ impl Way {
             .sum()
     }
 
+    /// The places where the bot died in the level of its way.
+    fn deaths_here(&self) -> Vec<[f32; 2]> {
+        self.deaths
+            .iter()
+            .filter(|(level, _)| *level == self.ground.level)
+            .map(|(_, place)| *place)
+            .collect()
+    }
+
     fn ask(&mut self, feet: [f32; 3], goal: Goal) {
         self.goal = Some(goal);
         self.points.clear();
@@ -1012,7 +1021,7 @@ impl Way {
             feet,
             goal,
             [self.closed.as_slice(), &self.walls].concat(),
-            self.deaths.clone(),
+            self.deaths_here(),
         ));
     }
 
@@ -1547,6 +1556,18 @@ mod tests {
             }
         }
         panic!("the bot stands at {feet:?}");
+    }
+
+    #[test]
+    fn a_death_counts_only_in_its_own_level() {
+        const PLACE: [f32; 2] = [64.0, 64.0];
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &land(&[]));
+        way.died_at("a", PLACE);
+        way.ground.level = "b".to_owned();
+        assert!(way.deaths_here().is_empty());
+        way.ground.level = "a".to_owned();
+        assert_eq!(way.deaths_here(), [PLACE]);
     }
 
     #[test]

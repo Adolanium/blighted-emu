@@ -575,6 +575,7 @@ impl Quester {
         };
         self.guide = Arc::clone(guide);
         self.errands.enter_level(Arc::clone(guide));
+        self.wall_cannon = WallCannon::default();
         self.stage = Stage::Start;
         self.start_over();
         if self.pick.is_some() {

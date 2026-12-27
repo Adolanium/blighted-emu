@@ -1131,6 +1131,12 @@ struct Revival {
 }
 
 impl Revival {
+    /// Whether `deaths` tells a death that [`Self::due`] did not read yet: a health of zero alone
+    /// comes before death's door too.
+    const fn is_new_death(&self, deaths: u32) -> bool {
+        deaths != self.deaths
+    }
+
     /// Reads the own life at `now_ms`; returns whether the bot asks to respawn now. A bot that
     /// asked and lives again counts one respawn. The wait starts again when the server tells a
     /// death (`deaths` changes): the health was gone before it, at death's door (live 2026-12-26
@@ -1347,9 +1353,13 @@ impl Brain {
         let gives_up = self
             .deaths_door
             .due(downed, downed && help_near(body.world()), now_ms);
-        if died && self.revival.dead_since_ms.is_none() {
-            if let (Some(way), Some(place)) = (self.way.as_mut(), body.world().own_place()) {
-                way.died_at([place.x, place.y]);
+        if died && self.revival.is_new_death(body.world().own_deaths()) {
+            if let (Some(way), Some(level), Some(place)) = (
+                self.way.as_mut(),
+                body.world().level_folder(),
+                body.world().own_place(),
+            ) {
+                way.died_at(level, [place.x, place.y]);
             }
             // A run and its boss have their own rules.
             if self.run.is_none()
@@ -2516,8 +2526,11 @@ mod tests {
         const DOOR_MS: u64 = 1_300;
         const DIED_MS: u64 = FELL_MS + DOOR_MS;
         let mut revival = Revival::default();
+        assert!(!revival.is_new_death(0));
         assert!(!revival.due(true, 0, FELL_MS), "its health is gone");
+        assert!(revival.is_new_death(1));
         assert!(!revival.due(true, 1, DIED_MS), "the dead block came");
+        assert!(!revival.is_new_death(1), "one death counts once");
         assert!(!revival.due(true, 1, FELL_MS + RESPAWN_PAUSE_MS));
         assert!(revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS));
     }
