@@ -346,7 +346,7 @@ impl<T: Ground> Ground for LevelGround<T> {
 
     /// A mob's ground only ([`Self::with_marks`]): the knee (a step above the feet) inside a
     /// solid, a mark under the feet, or the feet deeper under the water map's surface than a
-    /// swimming body's.
+    /// swimming body's. Under the floor of the water column a mob is dry, as a player is.
     fn no_stand(&self, feet: Position) -> bool {
         let Some(marks) = &self.marks else {
             return self.terrain.no_stand(feet);
@@ -358,7 +358,7 @@ impl<T: Ground> Ground for LevelGround<T> {
             || self
                 .water
                 .as_ref()
-                .and_then(|water| water.surface_at(feet.x, feet.y))
+                .and_then(|water| water.surface_at_height(feet.x, feet.y, feet.z))
                 .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
             || self.terrain.no_stand(feet)
     }
@@ -665,6 +665,36 @@ mod tests {
             crate::Footing::of(&shown, boundary, SEA_M).water,
             crate::footing::WaterDepth::Shallow
         );
+    }
+
+    // retail spiders and rats live at 180 m under a column from 215.9 to 216.9 m
+    #[test]
+    fn a_mob_stands_under_the_floor_of_the_water_and_not_in_it() {
+        use nw_world::water::{WaterNode, WaterRegion};
+        const REGION_M: f32 = 4.0;
+        const LAKE_M: f32 = 216.9;
+        const BED_M: f32 = LAKE_M - 5.0;
+        const CAVE_M: f32 = 180.3;
+        const LAKE: u32 = 0x07;
+        let lake = WaterNode {
+            height: LAKE_M,
+            floor_height: BED_M,
+            flags: LAKE,
+        };
+        let water = Arc::new(WaterMap {
+            level: "newworld_vitaeeterna".to_owned(),
+            region_size_m: REGION_M,
+            regions: vec![WaterRegion::from_nodes(0, 0, vec![lake]).expect("one leaf")],
+        });
+        let mob = ship()
+            .with_water(water)
+            .with_marks(Arc::new(NavMarkIndex::default()));
+        let closed = |z| mob.no_stand(Position { x: 1.0, y: 1.0, z });
+        assert!(!closed(CAVE_M), "in the cave");
+        assert!(!closed(BED_M.next_down()), "just under the bed");
+        assert!(closed(BED_M), "on the bed");
+        assert!(closed(LAKE_M - SWIM_DEPTH_M - TOLERANCE), "deep");
+        assert!(!closed(LAKE_M - SWIM_DEPTH_M + TOLERANCE), "wading");
     }
 
     /// Live 2026-12-12 (sim records 21023 to 21040, client trace): strafing at a table's edge
