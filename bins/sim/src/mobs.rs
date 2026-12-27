@@ -2699,6 +2699,21 @@ impl Mobs {
             .map(|spawn| spawn.vitals_id)
     }
 
+    /// The ids of the effects that the slice of mob `entity` starts with.
+    pub fn start_effects(&self, entity: u64) -> Vec<&str> {
+        let mob = spawn_index(entity).and_then(|index| self.live.get(&index));
+        let Some(Mind::Tree(mind)) = mob.map(|mob| &mob.mind) else {
+            return Vec::new();
+        };
+        let names = &self.ai.data().names;
+        let arch = self.ai.arch(mind.archetype());
+        arch.map_or_else(Vec::new, |arch| {
+            let ids = arch.initial_effects.iter();
+            ids.filter_map(|id| names.get(*id as usize).map(String::as_str))
+                .collect()
+        })
+    }
+
     /// The spawn category of mob `entity` (CRC-32 of the lowercase id its spawner names,
     /// `Barbary_Lion_16BS12`); `None` for a spawn with none.
     pub fn category_of(&self, entity: u64) -> Option<u32> {

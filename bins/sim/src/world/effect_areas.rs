@@ -59,6 +59,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::MobGhost;
+use nw_content::status_effects::StatusEffectRule;
 use nw_formats::objectstream::{UUID_SIZE, lowercase_crc32};
 use nw_formats::rigid::Rigid;
 use nw_sim_core::Position;
@@ -799,10 +800,19 @@ impl SimWorld {
         for mob in &mobs.entered {
             self.clear_spell_effects_on_mob(*mob, removes);
         }
+        let content = Arc::clone(&self.content);
+        let rules = &content.status_effects;
+        let (paid, held): (Vec<String>, Vec<String>) =
+            effects.iter().cloned().partition(|effect| {
+                rules
+                    .by_id(effect)
+                    .is_some_and(StatusEffectRule::pays_at_once)
+            });
         for mob in mobs.entered.iter().chain(&mobs.again) {
-            let held = self.run_instant_effects_on_mob(*mob, effects, by);
             let hit_amount = hit.unwrap_or_default();
             self.spell_effects_on_mob(*mob, &held, (giver.source, hit_amount), false);
+            self.spell_effects_on_mob(*mob, &paid, (by, hit_amount), false);
+            self.pay_at_once(*mob, self.last_now_ms);
         }
         let lost = mobs.lost.iter().filter(|(_, given)| *given > 0);
         // at death's door it keeps them: the volume of the other tiger closes as that one dies
@@ -1507,5 +1517,61 @@ mod tests {
             given += now.iter().flatten().count();
         }
         assert!(given > 0, "the players met areas");
+    }
+
+    /// retail (404): the first dead eye took 34 % of the 34,094 of the arm of the leviathan,
+    /// at once and one time
+    #[test]
+    fn an_area_and_the_step_pay_an_instant_effect_one_time() {
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{NOW, join, test_spawn, world_with_spawns};
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const EYE: &str = "AI_CorruptedLeviathan_EyeballDamage_Tentacle";
+        // small, so two applications of potency 2 leave the mob alive
+        const SHARE: f64 = -0.1;
+        const POTENCY: f64 = 2.0;
+        const NUMBER: u64 = 41;
+        const MOB_X: f32 = 3.0;
+        const STEP_MS: u64 = 100;
+        let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
+        join(&mut world, NUMBER, 0.0);
+        std::sync::Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: EYE.to_owned(),
+                    base_duration_s: Some(0.0),
+                    health_share: Some(SHARE),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let mob = mob_entity(0);
+        let health = |world: &SimWorld| world.mobs.get(mob).expect("mob").health;
+        let max = health(&world).max();
+        let lost = |world: &SimWorld| f64::from(max - health(world).current());
+        let share_of_max = |times: f64| (f64::from(max) * -SHARE * times).round();
+        let done = AreaStep {
+            entered: vec![mob],
+            again: Vec::new(),
+            lost: Vec::new(),
+        };
+        let giver = Giver::Caster {
+            source: NUMBER,
+            hit_amount: 0.0,
+        };
+        world.give_bodies((&[EYE.to_owned()], &[]), giver, &done);
+        world.tick_mob_effects(NOW);
+        assert_eq!(lost(&world), share_of_max(1.0));
+        let content = std::sync::Arc::clone(&world.content);
+        assert!(world.mob_effects.entry(mob).or_default().add_by_id(
+            &content.status_effects,
+            EYE,
+            POTENCY,
+            NUMBER,
+            NOW,
+        ));
+        world.tick_mob_effects(NOW + STEP_MS);
+        world.tick_mob_effects(NOW + 2 * STEP_MS);
+        assert_eq!(lost(&world), share_of_max(1.0) + share_of_max(POTENCY));
     }
 }

@@ -776,8 +776,8 @@ impl SimWorld {
             }
             Order::Heal(mob) => self.reset_health(mob, WHOLE),
             Order::Give(mob, effects) => {
-                let held = self.run_instant_effects_on_mob(mob, &owned(effects), mob);
-                self.spell_effects_on_mob(mob, &held, (mob, 0.0), false);
+                self.spell_effects_on_mob(mob, &owned(effects), (mob, 0.0), false);
+                self.pay_at_once(mob, self.last_now_ms);
             }
             Order::Take(mob, effects) => self.clear_spell_effects_on_mob(mob, &owned(effects)),
             Order::Drop(mob) => {

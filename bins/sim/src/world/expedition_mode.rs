@@ -1756,14 +1756,28 @@ impl SimWorld {
             .map(|(number, at)| (number, at, reach_m(at, chain.from)))
             .filter(|(_, _, distance)| *distance <= radius_m)
             .min_by(|one, other| one.2.total_cmp(&other.2));
+        let Some((number, at, _)) = next.filter(|_| chain.jumps_left > 0) else {
+            if let Some(curse) = self
+                .expedition_mut()
+                .and_then(|expedition| expedition.curse.as_mut())
+            {
+                curse.chain = None;
+            }
+            return;
+        };
+        // no proof that a boss loses half its health: `Mut_<Cat>_Curse3_Minor` is `TargetTypes`
+        // `All` with `HealthModifierPercent` -0.5, boss vitals rows have no `ChainSpellImmune`
+        // and ignore `BossDebuff` at most, and no retail recording holds a desiccated run.
+        // our choice: a boss takes the jump and no effect
+        let boss = self
+            .mobs
+            .vitals_of(number)
+            .and_then(|vitals| self.content.kill_rewards.creature_type(vitals))
+            .is_some_and(crate::mob_ai::is_boss_type);
         let Some(curse) = self
             .expedition_mut()
             .and_then(|expedition| expedition.curse.as_mut())
         else {
-            return;
-        };
-        let Some((number, at, _)) = next.filter(|_| chain.jumps_left > 0) else {
-            curse.chain = None;
             return;
         };
         let mut chain = chain;
@@ -1775,6 +1789,7 @@ impl SimWorld {
             .explosion
             .effects
             .iter()
+            .filter(|_| !boss)
             .map(|status_id| {
                 (
                     number,
@@ -1908,6 +1923,7 @@ pub(super) mod tests {
     use nw_bus::{InstanceOpened, InstanceStay, StoredPoint};
     use nw_content::afflictions::AfflictionRules;
     use nw_content::instances::{InstanceCatalog, InstanceMode};
+    use nw_content::kill_rewards::{KillRewards, MobRow};
     use nw_content::status_effects::StatusEffectRules;
     use nw_messages::GlobalAffliction;
     use nw_messages::{LevelSpec, MemberState};
@@ -1937,6 +1953,7 @@ pub(super) mod tests {
     const MORTAR_FIRED: &str = "Blunderbuss_MortarShotFired";
     const EXHAUST_BUFF: &str = "Mut_Curse4_Major_Buff";
     const EXHAUST: &str = "Mut_Curse4_Major_Exhaust";
+    const CURSE3_DAMAGE: &str = "Mut_Fir_Curse3_Minor_Damage";
     /// `AfflictionCurse2`: `IntID` 11, `Max` 45, `AfflictedDrainTime` 8 s, `DrainDelay` 9,999 s.
     const CURSE_ID: u8 = 11;
     /// The status of a dead participant (Observed: Starstone 178.243 s, Ennead 179.702 s).
@@ -1991,6 +2008,7 @@ pub(super) mod tests {
             effect_row(EXHAUST, 3.0),
             effect_row(MORTAR_FIRED, 5.0),
             effect_row(WEARY, 8.0),
+            curse3_damage(),
         ];
         let ability = |value: serde_json::Value| -> nw_content::generated::AbilityData {
             serde_json::from_value(value).expect("ability row")
@@ -2037,6 +2055,13 @@ pub(super) mod tests {
         }
     }
 
+    /// `Mut_Fir_Curse3_Minor_Damage`: half of the maximum health at once
+    fn curse3_damage() -> nw_content::generated::StatusEffectData {
+        let mut row = effect_row(CURSE3_DAMAGE, 0.0);
+        row.health_modifier_percent = Some(-0.5);
+        row
+    }
+
     fn table<T>(rows: Vec<T>) -> Vec<nw_content::table::Table<T>> {
         vec![nw_content::table::Table {
             source_path: String::new(),
@@ -2062,7 +2087,7 @@ pub(super) mod tests {
 
     /// An instance sim that opened Starstone, with the Weary spell row.
     fn opened() -> SimWorld {
-        opened_with(starstone(), content())
+        opened_with(starstone(), content(), Vec::new())
     }
 
     /// A mutable expedition of [`nw_content::mutations::test_catalog`], Fiendish in its last
@@ -2076,6 +2101,11 @@ pub(super) mod tests {
     /// An instance sim that opened Barnacles and Black Powder with the retail mutation catalog cut
     /// for the tests ([`nw_content::mutations::test_catalog::catalog`]), for a mutated run.
     pub(in crate::world) fn opened_mutated() -> SimWorld {
+        opened_mutated_with(Vec::new())
+    }
+
+    /// [`opened_mutated`] with the level's vitals spawns `spawns`.
+    fn opened_mutated_with(spawns: Vec<nw_content::combat::VitalsSpawn>) -> SimWorld {
         let mut mode = crate::world::instances::tests::mode(
             CUTLASS_KEYS,
             "NW_Dungeon_CutlassKeys_00",
@@ -2088,7 +2118,7 @@ pub(super) mod tests {
             mutations: nw_content::mutations::test_catalog::catalog(),
             ..content()
         };
-        opened_with(mode, content)
+        opened_with(mode, content, spawns)
     }
 
     /// Player `number` arrives in the run of [`opened_mutated`] at mutation difficulty
@@ -2114,7 +2144,11 @@ pub(super) mod tests {
 
     /// An instance sim of the instance role on `mode`'s level that opened `mode` with `content`
     /// and the Weary spell row.
-    fn opened_with(mode: InstanceMode, content: PlayerContent) -> SimWorld {
+    fn opened_with(
+        mode: InstanceMode,
+        content: PlayerContent,
+        spawns: Vec<nw_content::combat::VitalsSpawn>,
+    ) -> SimWorld {
         let mut settings = settings(4, 4);
         settings.instance_role = true;
         settings.level = LevelSpec::instance(
@@ -2164,6 +2198,7 @@ pub(super) mod tests {
             place: nw_content::combat::SpellPlace::default(),
         });
         let mut combat = crate::combat::tests::test_combat();
+        combat.spawns = spawns.into();
         combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
                 source,
@@ -3248,6 +3283,83 @@ pub(super) mod tests {
         world.server_ms += 250;
         world.tick_expedition_mode();
         assert!(world.take_mutation_effects().is_empty(), "no target left");
+    }
+
+    /// the mob's health before and after a marked player's explosion next to it, the mob's
+    /// vitals row of `CreatureType` `creature_type`
+    fn explosion_next_to(creature_type: &str) -> (u32, u32) {
+        let at = {
+            let mut world = opened_mutated();
+            let player = arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
+            world
+                .world
+                .get::<Body>(player)
+                .expect("body")
+                .motion
+                .position()
+        };
+        let mut world = opened_mutated_with(vec![nw_content::combat::VitalsSpawn {
+            vitals_id: lowercase_crc32(crate::combat::test_support::TEST_MOB),
+            level: 1,
+            position: [at.x, at.y, at.z],
+            ..nw_content::combat::VitalsSpawn::default()
+        }]);
+        std::sync::Arc::make_mut(&mut world.content).kill_rewards = KillRewards::build(
+            [MobRow {
+                vitals_id: crate::combat::test_support::TEST_MOB,
+                creature_type: Some(creature_type),
+                no_exp_no_coin: None,
+                kill_event_override: None,
+            }],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+        );
+        arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
+        world.mobs.set_cells(|_| true);
+        let mob = crate::mobs::mob_entity(0);
+        if let Some(expedition) = world.expedition_mut() {
+            expedition.curse = None;
+        }
+        world.start_run_curse(CurseMeter {
+            fill: Some(CurseFill::MarkLowestHealth {
+                mark: WEARY.to_owned(),
+                weaken: None,
+                explosion: Some(CurseExplosion {
+                    cast: BLOOD_OFFERING.to_owned(),
+                    effects: vec![CURSE3_DAMAGE.to_owned()],
+                    radius_m: 4.0,
+                    jumps: 4,
+                    delay_ms: 250,
+                }),
+            }),
+            rise_needs_combat: false,
+            rise_escalates: false,
+            ..fiendish()
+        });
+        world.run_curse_gain(
+            AfflictionGain {
+                kind: lowercase_crc32(CURSE2),
+                amount: CURSE_MAX,
+            },
+            world.server_ms,
+        );
+        let before = world.mobs.get(mob).expect("mob").health.current();
+        world.server_ms += 8_000;
+        world.tick_expedition_mode();
+        world.tick_status_effects(world.server_ms);
+        (before, world.mobs.get(mob).expect("mob").health.current())
+    }
+
+    #[test]
+    fn a_marked_players_explosion_takes_no_health_from_a_boss() {
+        let (before, after) = explosion_next_to("Elite");
+        assert_eq!(after, before / 2);
+        let (before, after) = explosion_next_to("DungeonBoss");
+        assert_eq!(after, before);
     }
 
     /// The script puts a player in the boss fight (flag 13) and takes it out: its participant
