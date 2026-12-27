@@ -1172,7 +1172,7 @@ mod tests {
         check("Arc", &Arc::new(LakeOverCave));
         let no_solids = Arc::new(CollisionIndex::default());
         let standing = Arc::<StandingSolids>::default();
-        standing.stand(Some(Arc::clone(&no_solids)));
+        standing.stand(Arc::clone(&no_solids));
         for solids in [Arc::default(), standing] {
             check("StandingGround", &StandingGround::new(lake, solids));
         }

@@ -1556,19 +1556,18 @@ impl SimWorld {
 
     /// The gates of the instance that ended go, and their solids with them.
     pub(super) fn stop_gates(&mut self) {
-        if let Some(mut gates) = self.dungeon_gates.take() {
+        if let Some(gates) = self.dungeon_gates.take() {
             for mob in gates.gates.iter().filter_map(|live| live.mob) {
                 self.mobs.remove_gm(mob);
             }
             for number in gates.numbers() {
                 self.stations.remove_camp(number);
             }
-            let shown = gates.solids.index().cloned();
-            if let Some(area) = gates.solids.show(&self.content.slice_solids, Vec::new()) {
-                self.mob_solids.stand(None);
-                self.mob_solids_turned(area);
-            }
-            if let Some(shown) = &shown {
+            if let Some(shown) = gates.solids.index() {
+                self.mob_solids.take_away(shown);
+                if let Some(area) = shown.area() {
+                    self.mob_solids_turned(&area);
+                }
                 let mut query = self.world.query::<&mut Player>();
                 for mut player in query.iter_mut(&mut self.world) {
                     if player
@@ -1594,10 +1593,15 @@ impl SimWorld {
             return;
         };
         let bodies = gates.standing_bodies(&self.content.slice_solids);
+        let before = gates.solids.index().cloned();
         let turned = gates.solids.show(&self.content.slice_solids, bodies);
         let shown = gates.solids.index();
         if turned.is_some() {
-            self.mob_solids.stand(shown.cloned());
+            match (shown, &before) {
+                (Some(shown), _) => self.mob_solids.stand(Arc::clone(shown)),
+                (None, Some(before)) => self.mob_solids.take_away(before),
+                (None, None) => {}
+            }
         }
         let mut newly_shown = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player)>();
@@ -1612,7 +1616,7 @@ impl SimWorld {
             }
         }
         if let Some(area) = turned {
-            self.mob_solids_turned(area);
+            self.mob_solids_turned(&area);
         }
         // A gate that closes on a player does not hold it ([`SimWorld::free_player`]).
         let now_ms = self.last_now_ms;

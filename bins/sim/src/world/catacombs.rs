@@ -1106,9 +1106,9 @@ impl SimWorld {
             return;
         };
         let (bodies, area) = (index.body_count(), index.area());
-        self.mob_solids.stand(Some(index));
+        self.mob_solids.stand(index);
         if let Some(area) = area {
-            self.mob_solids_turned(area);
+            self.mob_solids_turned(&area);
         }
         tracing::info!(bodies, "catacombs tile solids laid");
     }
@@ -1118,9 +1118,11 @@ impl SimWorld {
         for number in run.take_placed() {
             self.stations.remove_camp(number);
         }
-        if let Some(area) = run.solids.as_ref().and_then(|solids| solids.index().area()) {
-            self.mob_solids.stand(None);
-            self.mob_solids_turned(area);
+        if let Some(index) = run.solids.as_ref().map(RunSolids::index) {
+            self.mob_solids.take_away(index);
+            if let Some(area) = index.area() {
+                self.mob_solids_turned(&area);
+            }
         }
         for object in run
             .pool

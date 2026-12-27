@@ -84,6 +84,7 @@ use nw_sim_core::way_search::{
 };
 use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
+use nw_world::collision_index::Bounds;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
@@ -2374,6 +2375,12 @@ fn near_floor(ground: &dyn Ground, at: Position) -> Position {
     }
 }
 
+/// Whether feet at `at` are in the solids of `area` or on them.
+pub(crate) fn stood_on(at: Position, area: &Bounds) -> bool {
+    area.ground_distance([at.x, at.y]) <= 0.0
+        && (area.min()[2]..=area.max()[2] + FLOOR_STEP_M).contains(&at.z)
+}
+
 impl MindState {
     /// Puts its home and the points of its route on the floor where a mob may stand
     /// ([`placed`]), once. The trees' distance checks count the height of a
@@ -2402,6 +2409,15 @@ impl MindState {
                 });
             }
         }
+    }
+
+    /// Whether its home or a point of its route stands in `area`.
+    fn lives_in(&self, area: &Bounds) -> bool {
+        stood_on(self.spawn, area)
+            || self
+                .route
+                .as_ref()
+                .is_some_and(|walk| walk.route.points.iter().any(|point| stood_on(*point, area)))
     }
 
     /// The vision of the archetype: ambient without a target, combat with one (the slice's
@@ -5541,9 +5557,24 @@ impl TreeMind {
         self.state.stealth_senses = senses;
     }
 
-    /// A solid of the level turned: the next step looks at the whole leg of its way again, and no
-    /// answer or wait from before the turn holds.
-    pub fn look_at_way_again(&mut self) {
+    /// Whether solids that turned in `area` may change a way of the mob at `at`, its home or its
+    /// route. No search looks past [`SEARCH_RADIUS_M`] of its start, and the straight look at its
+    /// target ends there.
+    pub fn is_near_turn(&self, at: Position, area: &Bounds) -> bool {
+        let state = &self.state;
+        let reach_m = SEARCH_RADIUS_M + state.kind_body.radius_m;
+        let way_from = state.path.as_ref().map(|way| way.from);
+        let target_at = state.reach.map(|check| check.to);
+        [Some(at), way_from, target_at]
+            .into_iter()
+            .flatten()
+            .any(|place| area.ground_distance([place.x, place.y]) <= reach_m)
+            || state.lives_in(area)
+    }
+
+    /// Solids in `area` near it turned: the next step looks at the whole leg of its way again, no
+    /// answer or wait from before the turn holds, and a home or route point there is fitted again.
+    pub fn look_at_way_again(&mut self, area: &Bounds) {
         let state = &mut self.state;
         if let Some(way) = &mut state.path {
             way.look_again();
@@ -5551,12 +5582,24 @@ impl TreeMind {
         if let Some(check) = &mut state.reach {
             check.recheck_m = 0.0;
         }
-        let asked = state.pending_path.take().is_some();
-        let missed = state.missed_goal.take().is_some();
-        if asked || missed {
-            state.path_misses = 0;
-            state.next_path_ms = 0;
-        }
+        state.pending_path = None;
+        state.missed_goal = None;
+        state.no_way_to = None;
+        state.off_map = false;
+        state.path_misses = 0;
+        // The reach that is asked for again waits for its search alone: a wipe's time out of reach
+        // stands still for no longer.
+        state.reach_asked_last = false;
+        state.next_path_ms = 0;
+        state.fitted &= !state.lives_in(area);
+    }
+
+    /// It was put on another floor: its way and its trail do not go on from there.
+    pub fn leave_way(&mut self) {
+        self.state.path = None;
+        self.state.trail.clear();
+        self.state.crossing = None;
+        self.state.stall = None;
     }
 
     /// The players near it that are stealthed now.
@@ -8027,10 +8070,11 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn a_boss_reaches_a_player_on_a_placed_ramp() {
-        use nw_sim_core::walk_map::WalkMapGround;
-        use nw_sim_core::{StandingGround, StandingSolids};
+    /// A ramp that climbs east from the bank over the [`Ditch`], and a player on it.
+    fn ramp_and_player() -> (
+        std::sync::Arc<nw_world::collision_index::CollisionIndex>,
+        Position,
+    ) {
         const SLOPE_DEG: f32 = 15.0;
         const HALF_LONG_M: f32 = 6.0;
         const HALF_WIDE_M: f32 = 3.0;
@@ -8045,7 +8089,6 @@ mod tests {
                 GROUND_Z + along_m * sin + up_m * cos,
             ]
         };
-        // the top of the ramp climbs east from the bank over the ditch
         let [x, z] = from_foot(HALF_LONG_M, -HALF_THICK_M);
         let ramp = placed_box(
             [HALF_LONG_M, HALF_WIDE_M, HALF_THICK_M],
@@ -8055,14 +8098,27 @@ mod tests {
                 [sin, 0.0, cos, z],
             ],
         );
-        let solids = std::sync::Arc::<StandingSolids>::default();
-        let ground = WalkMapGround::new(
-            StandingGround::new(Ditch, std::sync::Arc::clone(&solids)),
-            MOB_BODY,
-            true,
-        );
         let [x, z] = from_foot(PLAYER_M / cos, 0.0);
-        let player = Position { x, z, ..START };
+        (ramp, Position { x, z, ..START })
+    }
+
+    /// The mobs' ground over the [`Ditch`] with its walk map, and what stands on it.
+    fn ditch_ground() -> (
+        nw_sim_core::walk_map::WalkMapGround<nw_sim_core::StandingGround<Ditch>>,
+        std::sync::Arc<nw_sim_core::StandingSolids>,
+    ) {
+        let solids = std::sync::Arc::<nw_sim_core::StandingSolids>::default();
+        let ground = nw_sim_core::StandingGround::new(Ditch, std::sync::Arc::clone(&solids));
+        (
+            nw_sim_core::walk_map::WalkMapGround::new(ground, MOB_BODY, true),
+            solids,
+        )
+    }
+
+    #[test]
+    fn a_boss_reaches_a_player_on_a_placed_ramp() {
+        let (ramp, player) = ramp_and_player();
+        let (ground, solids) = ditch_ground();
         let mut mind = mind_with(OutOfReach::Wipe);
         let reach = |mind: &mut TreeMind| {
             mind.state
@@ -8071,47 +8127,129 @@ mod tests {
         assert_ne!(reach(&mut mind), Reach::Yes, "over the ditch");
 
         let area = ramp.area().expect("the ramp");
-        solids.stand(Some(ramp));
+        solids.stand(std::sync::Arc::clone(&ramp));
         let (min, max) = (area.min(), area.max());
         ground.solids_changed([min[0], min[1]], [max[0], max[1]]);
         // neither moves: the turn alone ends the old answer
-        mind.look_at_way_again();
+        mind.look_at_way_again(&area);
         assert_eq!(reach(&mut mind), Reach::Yes, "on the ramp");
 
-        solids.stand(None);
+        solids.take_away(&ramp);
         ground.solids_changed([min[0], min[1]], [max[0], max[1]]);
-        mind.look_at_way_again();
+        mind.look_at_way_again(&area);
         assert_ne!(reach(&mut mind), Reach::Yes, "the ramp is gone");
     }
 
     #[test]
-    fn a_closed_gate_does_not_change_what_a_mob_sees() {
+    fn a_search_from_before_a_turn_gives_no_answer_after_it() {
+        let (ramp, player) = ramp_and_player();
+        let (ground, solids) = ditch_ground();
+        let ground = std::sync::Arc::new(ground);
+        let shared: std::sync::Arc<dyn Ground + Send + Sync> = ground.clone();
+        let pool = PathPool::new(shared, 1, PATH_ASK_LIFE).expect("a pool");
+        let around = Surroundings {
+            paths: Some(&pool),
+            ..alone_with(0, &[], &*ground)
+        };
+        let ai = test_ai(&[]);
+        let mut mind = mind_with(OutOfReach::Wipe);
+        assert_ne!(
+            mind.state.reach_of(&around, START, player, None),
+            Reach::Yes
+        );
+        assert!(mind.state.pending_path.is_some(), "it asked");
+        let before = first_answer(&pool);
+
+        let area = ramp.area().expect("the ramp");
+        solids.stand(ramp);
+        let (min, max) = (area.min(), area.max());
+        ground.solids_changed([min[0], min[1]], [max[0], max[1]]);
+        mind.look_at_way_again(&area);
+        mind.path_answered(&ai, &*ground, before);
+        assert_eq!(
+            mind.state.reach_of(&around, START, player, None),
+            Reach::Yes
+        );
+    }
+
+    #[test]
+    fn a_turn_ends_what_the_mobs_near_it_know_of_their_ways() {
+        const WAIT_MS: u64 = 30_000;
+        const HALF_M: f32 = 1.0;
+        let gate_at = |away_m: f32| {
+            let at = east(away_m);
+            Bounds::around([
+                [at.x - HALF_M, at.y - HALF_M, at.z],
+                [at.x + HALF_M, at.y + HALF_M, at.z + HALF_M],
+            ])
+        };
+        let mut mind = mind_with(OutOfReach::Wipe);
+        let home = east(-10.0);
+        mind.state.missed_goal = Some(home);
+        mind.state.no_way_to = Some(home);
+        mind.state.off_map = true;
+        mind.state.path_misses = 2;
+        mind.state.next_path_ms = WAIT_MS;
+        let near = gate_at(SEARCH_RADIUS_M);
+        assert!(!mind.is_near_turn(START, &gate_at(SEARCH_RADIUS_M + 5.0 * HALF_M)));
+        assert!(mind.is_near_turn(START, &near));
+        mind.look_at_way_again(&near);
+        let state = &mind.state;
+        assert_eq!((state.missed_goal, state.no_way_to), (None, None));
+        assert!(!state.off_map, "it searches over the map again");
+        assert_eq!((state.path_misses, state.next_path_ms), (0, 0));
+    }
+
+    #[test]
+    fn a_home_on_a_bridge_that_goes_is_fitted_to_the_floor_under_it() {
+        const DECK_M: f32 = 4.0;
+        let mut mind = mind_with(OutOfReach::Wipe);
+        let ground = FlatGround(GROUND_Z);
+        mind.state.spawn.z = GROUND_Z + DECK_M;
+        mind.state.fitted = true;
+        let deck_at = |x: f32| {
+            Bounds::around([
+                [x - 1.0, START.y - 1.0, GROUND_Z + DECK_M - 0.5],
+                [x + 1.0, START.y + 1.0, GROUND_Z + DECK_M],
+            ])
+        };
+        mind.look_at_way_again(&deck_at(START.x + 10.0));
+        assert!(mind.state.fitted, "another bridge");
+        mind.look_at_way_again(&deck_at(START.x));
+        mind.state.fit_to_map(&ground);
+        assert!((mind.state.spawn.z - GROUND_Z).abs() < f32::EPSILON);
+    }
+
+    /// Its tree asks for free sky before it calls things down or flies up.
+    #[test]
+    fn a_deck_over_a_mob_closes_its_sky_and_a_gate_before_it_does_not() {
         use nw_sim_core::{StandingGround, StandingSolids};
+        const HALF: [f32; 3] = [0.5, 3.0, 1.0];
+        const DECK_M: f32 = 4.0;
         const GATE_M: f32 = 2.0;
-        const HALF_M: f32 = 3.0;
-        const PLAYER_M: f32 = 6.0;
+        const SKY_M: f32 = 8.0;
         let ai = test_ai(&[]);
         let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
-        let mut place = nw_world::collision::IDENTITY_AFFINE;
-        place[0][3] = START.x + GATE_M;
-        place[1][3] = START.y;
-        place[2][3] = GROUND_Z + HALF_M;
-        let gate = placed_box([0.5, HALF_M, HALF_M], place);
         let solids = std::sync::Arc::<StandingSolids>::default();
         let ground = StandingGround::new(FlatGround(GROUND_Z), std::sync::Arc::clone(&solids));
-        let player = east(PLAYER_M);
-        let look = || {
+        let is_open = || {
             let mut view = mind.state.view(&ai, START, 0, false);
             view.ground = Some(&ground);
-            (
-                view.line_of_sight(point_of(START), point_of(player)),
-                floor_line(&ground, START, player, None).is_some(),
-            )
+            view.open_above(point_of(START), SKY_M)
         };
-        let (sees, walks) = look();
-        assert!(walks, "no gate");
-        solids.stand(Some(gate));
-        assert_eq!(look(), (sees, false), "the gate stops its walk alone");
+        let box_at = |east_m: f32, up_m: f32| {
+            let mut place = nw_world::collision::IDENTITY_AFFINE;
+            place[0][3] = START.x + east_m;
+            place[1][3] = START.y;
+            place[2][3] = GROUND_Z + up_m;
+            placed_box(HALF, place)
+        };
+        assert!(is_open(), "nothing stands");
+        solids.stand(box_at(GATE_M, HALF[2]));
+        assert!(is_open(), "a gate before it");
+        assert!(floor_line(&ground, START, east(2.0 * GATE_M), None).is_none());
+        solids.stand(box_at(0.0, DECK_M));
+        assert!(!is_open(), "a deck over it");
     }
 
     const EVERY_KIND: [OutOfReach; 3] =

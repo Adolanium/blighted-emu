@@ -45,6 +45,7 @@ use nw_sim_core::{
     step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
+use nw_world::collision_index::Bounds;
 use nw_world::records::SpawnerRespawn;
 pub use nw_world::records::VitalsSpawn;
 use nw_world::refresh_zones::RefreshZone;
@@ -54,7 +55,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
     BeamOrder, COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE,
-    Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
+    Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind, placed, stood_on,
 };
 use crate::objectives::KillTypes;
 use crate::random_encounters::throw_succeeds;
@@ -70,7 +71,9 @@ mod companions;
 mod handover;
 mod live;
 mod objects;
-use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
+use nw_sim_core::way_search::{
+    MAX_STEP_DOWN_M, PathPool, floor_line, height_after_move, stand_after_move,
+};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
 const KNOCKBACK_STEP_M: f32 = 0.5;
@@ -253,7 +256,7 @@ impl Mob {
     /// ([`Mob::grounded`], [`crate::mob_ai::placed`]).
     fn land(&mut self, ground: &dyn Ground) {
         if !self.grounded {
-            self.position = crate::mob_ai::placed(ground, self.position);
+            self.position = placed(ground, self.position);
             self.grounded = true;
         }
     }
@@ -2977,13 +2980,64 @@ impl Mobs {
             .extend(found.into_iter().map(|trigger| (target, trigger)));
     }
 
-    /// A solid of the level turned (a gate, a wall, a door): each mob looks at the whole leg of its
-    /// way again.
-    pub fn look_at_ways_again(&mut self) {
-        for mind in self.live.minds_mut() {
-            if let Mind::Tree(mind) = mind {
-                mind.look_at_way_again();
+    /// Solids in `area` of `ground` turned (a gate, a bridge, a wall, a door): the mobs whose ways
+    /// they may change look again ([`TreeMind::look_at_way_again`]), and none stays in the air
+    /// where its floor went ([`Self::land_again`]). Every other mob keeps what it knows.
+    pub fn solids_turned(&mut self, ground: &dyn Ground, area: &Bounds) {
+        let near: Vec<u32> = self
+            .live
+            .iter()
+            .filter(|(_, mob)| {
+                mob.grounded
+                    && mob.tree().map_or_else(
+                        || stood_on(mob.position, area),
+                        |mind| mind.is_near_turn(mob.position, area),
+                    )
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        for index in near {
+            if let Some(Mob {
+                mind: Mind::Tree(mind),
+                ..
+            }) = self.live.get_mut(&index)
+            {
+                mind.look_at_way_again(area);
             }
+            self.land_again(index, ground, area);
+        }
+    }
+
+    /// Mob `index` stands on the floor when the solid of `area` under it went. A body falls at most
+    /// [`MAX_STEP_DOWN_M`] on its way: under a deeper drop there is no way back, so a mob out of a
+    /// fight stands at its home again, as after its reset, and so does one with no floor at all
+    /// under it. Our choice: no recording is known in which a retail mob lost its floor.
+    fn land_again(&mut self, index: u32, ground: &dyn Ground, area: &Bounds) {
+        let home = self.spawn_of(index).map(position_of);
+        let Some(mob) = self.live.get_mut(&index) else {
+            return;
+        };
+        let feet = mob.position;
+        if !stood_on(feet, area) {
+            return;
+        }
+        let floor = ground.floor_at(feet.x, feet.y, feet.z);
+        if floor.is_some_and(|floor| floor >= feet.z) {
+            return;
+        }
+        let is_deep = floor.is_none_or(|floor| feet.z - floor > MAX_STEP_DOWN_M);
+        let goes_home =
+            is_deep && mob.dead_since_ms.is_none() && (floor.is_none() || mob.target().is_none());
+        mob.position = match home.filter(|_| goes_home) {
+            Some(home) => placed(ground, home),
+            None if is_deep => placed(ground, feet),
+            None => Position {
+                z: height_after_move(ground, feet),
+                ..feet
+            },
+        };
+        if let Mind::Tree(mind) = &mut mob.mind {
+            mind.leave_way();
         }
     }
 
@@ -5917,6 +5971,74 @@ mod tests {
             mobs.hurt(entity, PLAYER, near.position, 1, now_ms + TICK_MS),
             "a player's hit lands again"
         );
+    }
+
+    /// Flat ground with a pit from [`Pit::FROM_X`] on, `deep_m` deep (`None`: no floor).
+    struct Pit {
+        deep_m: Option<f32>,
+    }
+    impl Pit {
+        const FROM_X: f32 = SPAWN_X + 10.0;
+    }
+    impl Ground for Pit {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            if x < Self::FROM_X {
+                Some(HEIGHT)
+            } else {
+                self.deep_m.map(|deep_m| HEIGHT - deep_m)
+            }
+        }
+    }
+
+    /// Where a mob on a bridge over a [`Pit`] of `deep_m` stands after the bridge went.
+    fn after_its_bridge_went(deep_m: Option<f32>, fights: bool) -> Position {
+        const LONG_M: f32 = 20.0;
+        const HALF_WIDE_M: f32 = 2.0;
+        const THICK_M: f32 = 0.5;
+        let bridge = Bounds::around([
+            [Pit::FROM_X, ROW_Y - HALF_WIDE_M, HEIGHT - THICK_M],
+            [Pit::FROM_X + LONG_M, ROW_Y + HALF_WIDE_M, HEIGHT],
+        ]);
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        if fights {
+            run(&mut mobs, &[player_at(SPAWN_X + 1.0)], 0, ms(1.0));
+        }
+        let mob = mobs.get_mut(mob_entity(0)).expect("mob");
+        assert_eq!(mob.target().is_some(), fights);
+        mob.grounded = true;
+        mob.position.x = Pit::FROM_X + LONG_M / 2.0;
+        mobs.solids_turned(&Pit { deep_m }, &bridge);
+        at(&mobs, 0)
+    }
+
+    #[test]
+    fn a_mob_whose_bridge_goes_does_not_stay_in_the_air() {
+        const DEEP_M: f32 = 20.0;
+        const STEP_M: f32 = 2.0;
+        let on_floor = |place: Position, deep_m: f32| {
+            place.x > Pit::FROM_X && (place.z - (HEIGHT - deep_m)).abs() < NEAR_ZERO_M
+        };
+        let home = |place: Position| {
+            (place.x - SPAWN_X).abs() < NEAR_ZERO_M && (place.z - HEIGHT).abs() < NEAR_ZERO_M
+        };
+        assert!(on_floor(after_its_bridge_went(Some(STEP_M), false), STEP_M));
+        assert!(on_floor(after_its_bridge_went(Some(DEEP_M), true), DEEP_M));
+        assert!(home(after_its_bridge_went(Some(DEEP_M), false)));
+        assert!(home(after_its_bridge_went(None, true)), "no floor at all");
+    }
+
+    #[test]
+    fn a_turn_far_away_changes_no_mob() {
+        const AWAY_M: f32 = 200.0;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        run(&mut mobs, &[player_at(SPAWN_X + 5.0)], 0, 10 * TICK_MS);
+        let known = |mobs: &Mobs| format!("{:?}", mobs.get(mob_entity(0)).expect("mob"));
+        let before = known(&mobs);
+        let far = [SPAWN_X + AWAY_M, ROW_Y, HEIGHT];
+        mobs.solids_turned(&Flat, &Bounds::around([far]));
+        assert_eq!(known(&mobs), before);
     }
 
     /// Game VM 2026-11-28: 287 mobs away from their spawns stayed awake with no player online.

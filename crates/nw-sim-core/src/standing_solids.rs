@@ -25,11 +25,23 @@ pub struct StandingSolids {
 }
 
 impl StandingSolids {
-    /// Stands `index` in place of what stood; `None` takes all away.
-    pub fn stand(&self, index: Option<Arc<CollisionIndex>>) {
+    /// Stands `index` in place of what stood.
+    pub fn stand(&self, index: Arc<CollisionIndex>) {
         if let Ok(mut held) = self.index.write() {
-            self.any.store(index.is_some(), Ordering::Release);
-            *held = index;
+            self.any.store(true, Ordering::Release);
+            *held = Some(index);
+        }
+    }
+
+    /// Takes `index` away. What stands in its place by now stays: the gates of an ended instance
+    /// go a tick after it, when the tiles of the next run can stand already.
+    pub fn take_away(&self, index: &Arc<CollisionIndex>) {
+        if let Ok(mut held) = self.index.write()
+            && held
+                .take_if(|standing| Arc::ptr_eq(standing, index))
+                .is_some()
+        {
+            self.any.store(false, Ordering::Release);
         }
     }
 
@@ -237,15 +249,14 @@ mod tests {
         (WalkMapGround::new(ground, MOB_BODY, true), solids)
     }
 
-    /// Stands `index` and clears the map cells near `near`, as the sim does.
-    fn turn(
-        map: &impl Ground,
-        solids: &StandingSolids,
-        index: Option<Arc<CollisionIndex>>,
-        near: &CollisionIndex,
-    ) {
-        let area = near.area().expect("solids");
-        solids.stand(index);
+    /// Stands `index` or takes it away, and clears the map cells near it, as the sim does.
+    fn turn(map: &impl Ground, solids: &StandingSolids, stands: bool, index: &Arc<CollisionIndex>) {
+        let area = index.area().expect("solids");
+        if stands {
+            solids.stand(Arc::clone(index));
+        } else {
+            solids.take_away(index);
+        }
         let (min, max) = (area.min(), area.max());
         map.solids_changed([min[0], min[1]], [max[0], max[1]]);
     }
@@ -270,7 +281,7 @@ mod tests {
         assert!(map.closed_by_walk_map(bank), "a ledge without the bridge");
 
         let deck = bridge();
-        turn(&map, &solids, Some(Arc::clone(&deck)), &deck);
+        turn(&map, &solids, true, &deck);
         assert!(!map.closed_by_walk_map(bank), "the bridge goes on from it");
         let end = floor_line(&map, from, to, MAX_SLOPE_DEG).expect("over the bridge");
         assert!((end.z - FLOOR_Z).abs() < TOLERANCE_M, "{end:?}");
@@ -281,8 +292,24 @@ mod tests {
             .expect("the deck");
         assert!((deck_z - FLOOR_Z).abs() < TOLERANCE_M, "{deck_z}");
 
-        turn(&map, &solids, None, &deck);
+        turn(&map, &solids, false, &deck);
         assert!(!has_way(&map, from, to), "the bridge is gone");
+    }
+
+    #[test]
+    fn the_gates_of_an_ended_run_take_no_tiles_of_the_next_one() {
+        let (map, solids) = mobs_ground(Ditch);
+        let (old_gate, tiles) = (gate(), bridge());
+        solids.stand(Arc::clone(&old_gate));
+        solids.stand(Arc::clone(&tiles));
+        solids.take_away(&old_gate);
+        let floor = || map.floor_at(DITCH_WIDE_M / 2.0, 0.0, FLOOR_Z);
+        assert!(
+            floor().is_some_and(|z| (z - FLOOR_Z).abs() < TOLERANCE_M),
+            "the tiles stay"
+        );
+        solids.take_away(&tiles);
+        assert_eq!(floor(), Some(FLOOR_Z - DITCH_M));
     }
 
     #[test]
@@ -290,7 +317,7 @@ mod tests {
         let (map, solids) = mobs_ground(Room);
         let (from, to) = (at(-3.0, 0.0), at(3.0, 0.0));
         let closed = gate();
-        turn(&map, &solids, Some(Arc::clone(&closed)), &closed);
+        turn(&map, &solids, true, &closed);
         assert!(floor_line(&map, from, to, MAX_SLOPE_DEG).is_none());
         assert!(!has_way(&map, from, to), "no way round it either");
         assert!(map.no_stand(at(0.0, 0.0)), "the inside of the gate");
@@ -298,7 +325,7 @@ mod tests {
         let beside = at(-GATE_HALF[0] - MOB_BODY.radius_m / 2.0, 0.0);
         assert!(map.closed_by_walk_map(beside));
 
-        turn(&map, &solids, None, &closed);
+        turn(&map, &solids, false, &closed);
         assert!(!map.closed_by_walk_map(beside), "the kept cell went");
         assert!(floor_line(&map, from, to, MAX_SLOPE_DEG).is_some());
         assert!(has_way(&map, from, to));
@@ -308,7 +335,7 @@ mod tests {
     fn a_mob_in_a_closing_gate_walks_out() {
         let (map, solids) = mobs_ground(Room);
         let closed = gate();
-        turn(&map, &solids, Some(Arc::clone(&closed)), &closed);
+        turn(&map, &solids, true, &closed);
         let inside = at(0.1, 0.0);
         assert!(map.no_stand(inside));
         for out in [at(-3.0, 0.0), at(3.0, 0.0)] {
@@ -324,7 +351,7 @@ mod tests {
         const WIDE_M: f32 = 1.0;
         let (map, solids) = mobs_ground(Room);
         let closed = gate();
-        turn(&map, &solids, Some(Arc::clone(&closed)), &closed);
+        turn(&map, &solids, true, &closed);
         let near = at(-GATE_HALF[0] - WIDE_M * 0.75, 0.0);
         assert!(!map.closed_by_walk_map(near), "the plain body fits");
         assert!(map.closed_by_walk_map_sized(near, WIDE_M));
