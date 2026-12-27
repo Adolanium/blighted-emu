@@ -14,7 +14,7 @@
 //! other sim's cells as ghosts for that sim.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bevy_ecs::change_detection::Mut;
@@ -65,6 +65,7 @@ use nw_sim_core::{
     StatedGround, TrackedBody, at_tutorial_exit,
 };
 use nw_world::collision_index::{CollisionIndex, EntityStates};
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -1892,6 +1893,8 @@ pub struct SimWorld {
     projectile_flights: Vec<projectile::ProjectileFlight>,
     /// The weapon shots in the air ([`projectile::AirShot`]).
     shots_in_air: Vec<projectile::AirShot>,
+    /// The pose of each mob a shot or a swing has read in the tick of the time.
+    pose_moves: Mutex<(u64, FxHashMap<u64, Vec<nw_formats::rigid::Rigid>>)>,
     /// The status effects of friendly ability projectiles on their way to their player.
     effect_flights: Vec<abilities::EffectFlight>,
     /// The spell areas of player abilities, open or still to open.
@@ -2187,6 +2190,7 @@ impl SimWorld {
             script_batches: Vec::new(),
             projectile_flights: Vec::new(),
             shots_in_air: Vec::new(),
+            pose_moves: Mutex::default(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
             thrown_spells: Vec::new(),
@@ -18678,7 +18682,9 @@ pub(crate) mod tests {
 
         const HEAD_UP_M: f32 = 1.46;
         const HEAD_MM: [i32; 3] = [0, 1_200, 1_460];
+        const HEAD_AHEAD_M: f32 = 1.2;
         const HEAD_RADIUS_MM: u32 = 250;
+        const SWING_RADIUS_M: f32 = 0.1;
         const LIFT_M: f32 = 2.0;
         const AWAY_M: f32 = 10.0;
         const IDLE: u16 = 1;
@@ -18728,10 +18734,7 @@ pub(crate) mod tests {
         };
         let (_, pose) = CreaturePose::of_table(lifted).next().expect("a creature");
         let bodies = crate::mobs::MobBodies::default()
-            .with_hit_volumes(crate::mobs::ByLook::new(
-                [],
-                [(cow, [head][..].into())],
-            ))
+            .with_hit_volumes(crate::mobs::ByLook::new([], [(cow, [head][..].into())]))
             .with_poses(crate::mobs::ByLook::new([], [(cow, Arc::new(pose))]));
         let mut world = world_for_a_run(0.0);
         world.mobs.set_bodies(Arc::new(bodies));
@@ -18740,7 +18743,7 @@ pub(crate) mod tests {
         let yaw = world.mobs.facing(mob).expect("a tree");
         // a level shot from before the mob, at `up_m` over its feet
         let shot = projectile::Shot::hit_scan(2.0 * AWAY_M);
-        let meets_head = |world: &SimWorld, up_m: f32| {
+        let meets_head = |world: &SimWorld, up_m: f32, now_ms: u64| {
             let ahead = crate::mobs::body_centre(at, yaw, [0.0, AWAY_M]);
             let from = Position {
                 z: at.z + up_m - hit_shape::PLAYER_CAPSULE.height_m / 2.0,
@@ -18751,14 +18754,36 @@ pub(crate) mod tests {
                 pitch: 0.0,
             };
             world
-                .met_part((&shot, (from, aim)), mob, 0)
+                .met_part((&shot, (from, aim)), mob, now_ms)
                 .expect("hit parts")
                 .0
         };
         let heights = [HEAD_UP_M, HEAD_UP_M + LIFT_M];
-        assert_eq!(heights.map(|up_m| meets_head(&world, up_m)), [true, false]);
+        // a ball of a swing at the height `up_m` over the head at rest
+        let swing_meets = |world: &SimWorld, up_m: f32| {
+            let middle = crate::mobs::body_centre(at, yaw, [0.0, HEAD_AHEAD_M]);
+            let ball = Rigid::translation([middle.x, middle.y, at.z + up_m]);
+            let shape = hit_shape::SweptShape {
+                shape: nw_content::player_attacks::ShapeKind::Sphere {
+                    radius_m: SWING_RADIUS_M,
+                },
+                from: ball,
+                to: ball,
+            };
+            world.swing_meets_volume(mob, world.mobs.body_centre(mob, at), &shape)
+        };
+        assert_eq!(
+            heights.map(|up_m| meets_head(&world, up_m, 0)),
+            [true, false]
+        );
+        assert_eq!(heights.map(|up_m| swing_meets(&world, up_m)), [true, false]);
         world.mob_timelines.plays(mob, IDLE, 0);
-        assert_eq!(heights.map(|up_m| meets_head(&world, up_m)), [false, true]);
+        world.last_now_ms = 1;
+        assert_eq!(
+            heights.map(|up_m| meets_head(&world, up_m, 1)),
+            [false, true]
+        );
+        assert_eq!(heights.map(|up_m| swing_meets(&world, up_m)), [false, true]);
     }
 
     #[test]

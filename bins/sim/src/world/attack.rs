@@ -57,7 +57,7 @@ use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, SwingMoment,
-    Wedge, body_frame, nearest_volume, placed_volumes, swung, turn, volumes_reach_m,
+    Wedge, body_frame, nearest_volume, swung, turn,
 };
 use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, Fired, HitAim, HitMods, fired, space_between};
@@ -2798,21 +2798,22 @@ impl SimWorld {
         nearest_volume(&self.volumes_at(mob, centre), gap)
     }
 
-    /// The hit volumes of mob `mob` with the middle of its body at `centre`, in world space; none
-    /// for a mob without. They stand around the creature's root, not around its capsule: a
+    /// The hit volumes of mob `mob` with the middle of its body at `centre`, posed as it is now,
+    /// in world space; none for a mob without. They stand around the creature's root, not around
+    /// its capsule: a
     /// mammoth's capsule is 2.5 m before its root.
     fn volumes_at(&self, mob: u64, centre: Position) -> Vec<PlacedVolume> {
         let root = self.mobs.root_of_centre(mob, centre);
-        self.mobs
-            .hit_volumes(mob)
-            .map(|(volumes, facing, scale)| placed_volumes(volumes, root, facing, scale))
+        self.volumes_posed(mob, root, self.last_now_ms)
             .unwrap_or_default()
     }
 
     /// whether the swing `shape` meets a hit volume of mob `mob` with the middle of its body at
     /// `centre`. the client swings at the filter `PlayerMeleeAttackFilter` (`FUN_14482b130`, `FUN_144860cd0`): it meets hit
     /// volumes and no character's capsule. the capsule still counts too: in 23,462 retail hits the
-    /// volumes alone miss 4.0 %, the capsule alone 2.5 %, either 1.5 %
+    /// volumes alone miss 4.0 %, the capsule alone 2.5 %, either 1.5 %. retail swings meet the
+    /// posed parts: on 1,129 hits it names a head, the posed parts say head on 25 %, the parts at
+    /// rest on 12 % of 1,099
     pub(super) fn swing_meets_volume(
         &self,
         mob: u64,
@@ -2822,12 +2823,14 @@ impl SimWorld {
         let root = self.mobs.root_of_centre(mob, centre);
         self.mobs
             .hit_volumes(mob)
-            .filter(|(volumes, _, size)| !shape.is_beyond(root, volumes_reach_m(volumes, *size)))
-            .is_some_and(|(volumes, facing, size)| {
-                placed_volumes(volumes, root, facing, size)
-                    .iter()
-                    .any(|volume| shape.gap_to(volume) <= 0.0)
+            .filter(|(volumes, _, size)| {
+                !shape.is_beyond(root, Self::posed_reach_m(volumes, *size))
             })
+            .is_some()
+            && self
+                .volumes_at(mob, centre)
+                .iter()
+                .any(|volume| shape.gap_to(volume) <= 0.0)
     }
 
     /// The hit volume of body `number` nearest the point `at`; `None` for a player and for a mob
@@ -2878,7 +2881,13 @@ impl SimWorld {
         };
         if shot.flies() {
             let spell = spell.map(|(spell, caster)| (spell.clone(), caster));
-            self.send_in_air(&swing.attacker, (shot, hit), (position, line), spell, now_ms);
+            self.send_in_air(
+                &swing.attacker,
+                (shot, hit),
+                (position, line),
+                spell,
+                now_ms,
+            );
             return Vec::new();
         }
         let (outcomes, end) = self.cast(

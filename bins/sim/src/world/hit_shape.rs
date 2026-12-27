@@ -120,17 +120,7 @@ pub(super) struct PlacedVolume {
 }
 
 /// The hit volumes `volumes` (root space) of a body at `at` facing `facing` at model scale
-/// `scale`, in world space.
-pub(super) fn placed_volumes(
-    volumes: &[HitVolume],
-    at: Position,
-    facing: f32,
-    scale: f32,
-) -> Vec<PlacedVolume> {
-    posed_volumes(volumes, &[], at, facing, scale)
-}
-
-/// [`placed_volumes`] with each volume moved from its bind pose by its move of `moves`
+/// `size`, in world space, each moved from its bind pose by its move of `moves`
 /// ([`nw_content::creature_poses::CreaturePose::moves`]); a volume without one stays.
 pub(super) fn posed_volumes(
     volumes: &[HitVolume],
@@ -755,7 +745,7 @@ mod tests {
             })
         };
         let body = at(0.0, 2.0);
-        let placed = placed_volumes(&volumes, body, 0.0, 1.0);
+        let placed = posed_volumes(&volumes, &[], body, 0.0, 1.0);
         let across = |dy: f32, z: f32| {
             [
                 [body.x - 1.0, body.y + dy, body.z + z],
@@ -772,13 +762,13 @@ mod tests {
             met("snout", false),
             "ahead of the head"
         );
-        let tall = placed_volumes(&volumes, body, 0.0, 2.0);
+        let tall = posed_volumes(&volumes, &[], body, 0.0, 2.0);
         assert_eq!(
             line(&tall, 0.0, 3.6),
             met("head", true),
             "at twice the scale"
         );
-        let west = placed_volumes(&volumes, body, FRAC_PI_2, 1.0);
+        let west = posed_volumes(&volumes, &[], body, FRAC_PI_2, 1.0);
         assert_eq!(
             nearest_volume(&west, |volume| {
                 volume.gap_to_segment([
@@ -863,8 +853,9 @@ mod tests {
             part("Box", [0; 3], 0, VolumeForm::Box { half_axes_mm }),
             part("Can", [0, 0, 2 * HALF_MM], RADIUS_MM, VolumeForm::Cylinder),
         ];
-        let [boxed, can] = <[PlacedVolume; 2]>::try_from(placed_volumes(&parts, ORIGIN, 0.0, 1.0))
-            .expect("two volumes");
+        let [boxed, can] =
+            <[PlacedVolume; 2]>::try_from(posed_volumes(&parts, &[], ORIGIN, 0.0, 1.0))
+                .expect("two volumes");
         let gap = |volume: &PlacedVolume, [x, y, z]: Vec3| {
             let point = [ORIGIN.x + x, ORIGIN.y + y, ORIGIN.z + z];
             volume.gap_to_segment([point, point])
@@ -917,7 +908,7 @@ mod tests {
             part("Head", [0, 1_000, 4_000], [300, 7_500, 900], 600),
         ];
         for (volumes, size) in [(&cow[..], 1.3), (&boss[..], 1.6)] {
-            let placed = placed_volumes(volumes, ORIGIN, FACING_RAD, size);
+            let placed = posed_volumes(volumes, &[], ORIGIN, FACING_RAD, size);
             let reach_m = volumes_reach_m(volumes, size);
             let far = placed.last().expect("a part");
             let [east, north] = [far.ends[1][0] - ORIGIN.x, far.ends[1][1] - ORIGIN.y];

@@ -42,11 +42,15 @@
 //! with the camera's look 0.03 to 0.14 m beside the boar), and the old rule met 2,245 of 2,876 of
 //! those retail hits, the new one 2,568.
 
+use std::sync::PoisonError;
+
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
+use nw_content::creature_animations::HitVolume;
 use nw_content::player_abilities::SpellRow;
 use nw_content::player_attacks::{DamageFalloff, Flight, ShotLaunch};
 use nw_content::shot_entities::ShotSource;
+use nw_formats::rigid::Rigid;
 use nw_sim_core::{Ground, Position};
 
 use super::abilities::Caster;
@@ -68,7 +72,7 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
 /// How far a pose can take a hit part from its creature's place, as a multiple of the reach of its
-/// parts at rest (Inferred). It only picks the creatures whose pose a shot in the air reads.
+/// parts at rest (Inferred). It only picks the creatures whose pose a shot or a swing reads.
 const POSED_REACH_SHARE: f32 = 2.0;
 /// The top share of the height of a body without hit volumes that is its head (Inferred: a 1.8 m body's head is about
 /// 0.27 m).
@@ -547,19 +551,56 @@ impl SimWorld {
     /// The hit volumes of mob `target` where it stands and as it is posed at `now_ms`; `None` for
     /// a body without hit volumes.
     fn volumes_now(&self, target: u64, now_ms: u64) -> Option<Vec<PlacedVolume>> {
-        let (volumes, facing, size) = self.mobs.hit_volumes(target)?;
         let place = self.mobs.places(target)?.0;
-        let server_ms = server_time_of(now_ms, (self.server_ms_at, self.server_ms));
-        let moves = self
-            .mobs
-            .pose(target)
-            .zip(self.mob_timelines.shown_entry(target, server_ms))
-            .map(|(pose, (fragment, tail, tags, time_s))| {
-                let speed_mps = self.mob_trails.speed_mps(target, now_ms);
-                pose.moves((fragment, tail, &tags), time_s, speed_mps)
+        self.volumes_posed(target, place, now_ms)
+    }
+
+    /// The hit volumes of mob `mob` with its root at `root`, posed as at `now_ms`; `None` for a
+    /// body without hit volumes. Shots and swings both meet these.
+    pub(super) fn volumes_posed(
+        &self,
+        mob: u64,
+        root: Position,
+        now_ms: u64,
+    ) -> Option<Vec<PlacedVolume>> {
+        let (volumes, facing, size) = self.mobs.hit_volumes(mob)?;
+        let moves = self.pose_moves(mob, now_ms);
+        Some(posed_volumes(volumes, &moves, root, facing, size))
+    }
+
+    /// The move of each hit volume of mob `mob` from its bind pose at `now_ms`, read once a tick;
+    /// none for a mob without poses.
+    fn pose_moves(&self, mob: u64, now_ms: u64) -> Vec<Rigid> {
+        // a map that only holds what it can read again: no panic leaves it wrong
+        let mut cache = self
+            .pose_moves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (read_ms, poses) = &mut *cache;
+        if *read_ms != now_ms {
+            *read_ms = now_ms;
+            poses.clear();
+        }
+        poses
+            .entry(mob)
+            .or_insert_with(|| {
+                let server_ms = server_time_of(now_ms, (self.server_ms_at, self.server_ms));
+                self.mobs
+                    .pose(mob)
+                    .zip(self.mob_timelines.shown_entry(mob, server_ms))
+                    .map(|(pose, (fragment, tail, tags, time_s))| {
+                        let speed_mps = self.mob_trails.speed_mps(mob, now_ms);
+                        pose.moves((fragment, tail, &tags), time_s, speed_mps)
+                    })
+                    .unwrap_or_default()
             })
-            .unwrap_or_default();
-        Some(posed_volumes(volumes, &moves, place, facing, size))
+            .clone()
+    }
+
+    /// How far from its place the parts `volumes` of a creature at model scale `size` can be in
+    /// some pose.
+    pub(super) fn posed_reach_m(volumes: &[HitVolume], size: f32) -> f32 {
+        volumes_reach_m(volumes, size) * POSED_REACH_SHARE
     }
 
     /// Whether `shot` along `line` meets mob `target` on a head when it lands at `now_ms`, and the
@@ -612,9 +653,7 @@ impl SimWorld {
         }
         let parts = self.mobs.hit_volumes(mob).zip(self.mobs.places(mob));
         let (middle, reach_m) = match parts {
-            Some(((volumes, _, size), (root, _))) => {
-                (root, volumes_reach_m(volumes, size) * POSED_REACH_SHARE)
-            }
+            Some(((volumes, _, size), (root, _))) => (root, Self::posed_reach_m(volumes, size)),
             None => (at, body.radius_m),
         };
         let reach_m = reach_m + shot.radius_m;
@@ -1173,7 +1212,10 @@ impl SimWorld {
                     met = self
                         .met_part((&shot, line), target, now_ms)
                         .unwrap_or((on_head, None));
-                    (Some(target), self.shot_hit_shown(flight.load.entity, target, met.1, now_ms))
+                    (
+                        Some(target),
+                        self.shot_hit_shown(flight.load.entity, target, met.1, now_ms),
+                    )
                 }
                 FlightEnd::Struck {
                     target,
@@ -1181,7 +1223,10 @@ impl SimWorld {
                     volume,
                 } => {
                     met = (on_head, volume);
-                    (Some(target), self.shot_hit_shown(flight.load.entity, target, volume, now_ms))
+                    (
+                        Some(target),
+                        self.shot_hit_shown(flight.load.entity, target, volume, now_ms),
+                    )
                 }
                 FlightEnd::Level(stop) => {
                     if let Some(entity) = flight.load.entity {
@@ -1190,8 +1235,9 @@ impl SimWorld {
                     (None, Some(stop.at))
                 }
             };
-            let splashed =
-                centre.map_or_else(Vec::new, |centre| self.splashed(&flight.load, centre, first));
+            let splashed = centre.map_or_else(Vec::new, |centre| {
+                self.splashed(&flight.load, centre, first)
+            });
             if flight.load.damage_id.as_deref() == Some("Musket_Trap_Toss")
                 && let Some(land_at) = centre
             {
@@ -1209,7 +1255,12 @@ impl SimWorld {
             {
                 let Some(damage_id) = &flight.load.damage_id else {
                     if let Some((effects, source)) = &flight.load.effects {
-                        self.spell_effects_on_target(&flight.load.attacker, target, effects, *source);
+                        self.spell_effects_on_target(
+                            &flight.load.attacker,
+                            target,
+                            effects,
+                            *source,
+                        );
                     }
                     continue;
                 };
@@ -1260,12 +1311,7 @@ impl SimWorld {
 
     /// The living targets within the splash of `flight` around `centre`, besides the target it
     /// flew to (`flown_to`): mobs, and the PvP foes of its attacker.
-    fn splashed(
-        &mut self,
-        load: &ShotLoad,
-        centre: Position,
-        flown_to: Option<u64>,
-    ) -> Vec<u64> {
+    fn splashed(&mut self, load: &ShotLoad, centre: Position, flown_to: Option<u64>) -> Vec<u64> {
         if load.splash_m <= 0.0 {
             return Vec::new();
         }
