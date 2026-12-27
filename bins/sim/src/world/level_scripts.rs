@@ -7,7 +7,7 @@
 //! task that waits (its state), the flags and the effects of the players, the clock of a scored
 //! run and the run's end go to the game mode entity ([`super::expedition_mode`]).
 //!
-//! The scripts also ask for things the sim has code of its own for: the encounters' stages
+//! The scripts also ask for things the sim has code of its own for: the start of a fight's stages
 //! ([`super::dungeon_script`]), the respawn points, the music. The runner does nothing for those
 //! entries.
 
@@ -141,6 +141,107 @@ fn script_state_body(state: u32) -> Vec<u8> {
 /// water's projectile is an `AIBossSpell`, and `FUN_140fa1be0` and `FUN_140f9fce0` wait until the
 /// mushrooms are gone).
 pub(super) const NEED_THROWN_ITEMS: [&str; 1] = ["RaidCutlassKeys00"];
+
+/// A fight of a level that goes without its script ([`NEED_THROWN_ITEMS`]), lost as the script
+/// says.
+#[derive(Debug)]
+struct AreaFight {
+    encounter: &'static str,
+    /// a living player in it starts the fight
+    start: &'static str,
+    /// the last body that leaves it loses the fight
+    area: &'static str,
+    /// a fight lost this soon after its start is no team wipe; none is with `None`
+    counts_after_ms: Option<u64>,
+    /// the encounter starts over this long after the fight is lost
+    reset_after_ms: u64,
+}
+
+/// The boss fights of the Cutlass Keys raid (Observed: `FUN_140f9aa80` with the timers of
+/// `FUN_140f9a070`, `FUN_140f9c1f0`, `FUN_140f9fce0`, `FUN_140f9eb20`).
+const AREA_FIGHTS: [AreaFight; 4] = [
+    AreaFight {
+        encounter: "EncounterCh01Boss",
+        start: "AreaCh01BossStart",
+        area: "AreaCh01Boss",
+        counts_after_ms: Some(5_000),
+        reset_after_ms: 2_000,
+    },
+    AreaFight {
+        encounter: "EncounterCh02Typhon",
+        start: "AreaCh02BossStartCombat",
+        area: "AreaCh02BossTeamwipe",
+        counts_after_ms: Some(5_000),
+        reset_after_ms: 0,
+    },
+    AreaFight {
+        encounter: "EncounterCh03Infection",
+        start: "AreaCh03InfectionStart",
+        area: "AreaCh03Infection",
+        counts_after_ms: None,
+        reset_after_ms: 0,
+    },
+    AreaFight {
+        encounter: "EncounterCh03Boss",
+        start: "AreaCh03BossStart",
+        area: "AreaCh03Boss",
+        counts_after_ms: Some(3_000),
+        reset_after_ms: 0,
+    },
+];
+
+/// Where one of [`AREA_FIGHTS`] is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FightStep {
+    /// nobody started it
+    #[default]
+    Waits,
+    /// it goes on since then
+    Runs(u64),
+    /// it is lost, and its encounter starts over at that time
+    Lost(u64),
+}
+
+/// The state of [`AREA_FIGHTS`] in a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AreaFights([FightStep; AREA_FIGHTS.len()]);
+
+impl AreaFights {
+    /// The fights to `now_ms` in the level as `sight` shows it: what their script would do.
+    pub(super) fn step(&mut self, sight: &LevelSight, now_ms: u64) -> Vec<(usize, LevelAction)> {
+        let mut actions = Vec::new();
+        for (fight, step) in AREA_FIGHTS.iter().zip(&mut self.0) {
+            let encounter = lowercase_crc32(fight.encounter);
+            if sight.common.encounters.get(&encounter) == Some(&ENCOUNTER_COMPLETED) {
+                *step = FightStep::Waits;
+                continue;
+            }
+            match *step {
+                FightStep::Waits if sight.living_in(fight.start) => {
+                    *step = FightStep::Runs(now_ms);
+                }
+                FightStep::Runs(since) if !sight.entered(lowercase_crc32(fight.area)) => {
+                    let lasted_ms = now_ms.saturating_sub(since);
+                    if fight.counts_after_ms.is_some_and(|ms| lasted_ms >= ms) {
+                        actions.push((MAIN_SCRIPT, LevelAction::FightLost));
+                    }
+                    *step = FightStep::Lost(now_ms.saturating_add(fight.reset_after_ms));
+                }
+                _ => {}
+            }
+            if let FightStep::Lost(at) = *step
+                && now_ms >= at
+            {
+                actions.push((MAIN_SCRIPT, LevelAction::ResetEncounter(encounter)));
+                *step = FightStep::Waits;
+            }
+        }
+        actions
+    }
+}
+
+/// The place of a level's main script among its scripts.
+const MAIN_SCRIPT: usize = 0;
 
 /// The replicated state of component `component`, a script in state `state`.
 pub(super) fn script_member(component: u64, state: u32) -> BundleMember {
@@ -403,6 +504,20 @@ impl LevelSight {
             .any(|area| area.name == name && !area.off && !area.inside.is_empty())
     }
 
+    /// A living player, not at death's door, stands in volume `name` of the level, which is on.
+    fn living_in(&self, name: &str) -> bool {
+        let name = lowercase_crc32(name);
+        let lives = |participant: &u32| {
+            let held = self.common.participants.get(*participant as usize);
+            held.is_some_and(|held| {
+                let has = |status| held.statuses.contains(&status);
+                has(Status::Active) && !has(Status::Dead) && !has(Status::DeathsDoor)
+            })
+        };
+        let mut areas = self.areas.iter();
+        areas.any(|area| area.name == name && !area.off && area.inside.iter().any(lives))
+    }
+
     /// What script `script` sees.
     fn view_of(&self, script: usize) -> LevelView {
         let areas = || self.areas.iter().filter(move |area| area.script == script);
@@ -430,31 +545,38 @@ pub(super) struct EncounterWatch {
     stages: Vec<Vec<u32>>,
     /// The encounters whose first mob the script heard of.
     spawned: Vec<bool>,
+    /// the encounters that stood in the level
+    stood: Vec<bool>,
 }
 
 impl EncounterWatch {
     /// What changed in `run` since the last call. An encounter's boss counts as spawned with
     /// the encounter's first mob (Inferred: the scripts ask it only of the encounters named
-    /// after their boss).
+    /// after their boss). One is destroyed when the script takes it away, not when it starts over
+    /// (Observed: `FUN_141168260` despawns the first boss of the Monarch's Bluffs raid at a wipe,
+    /// and `FUN_1411639c0` spawns it again when it is destroyed; every other script resets the
+    /// encounter and spawns none).
     pub(super) fn events(&mut self, run: &DungeonRun) -> Vec<LevelEvent> {
         let encounters = &run.script().encounters;
         self.managers.resize(encounters.len(), STATUS_NOT_STARTED);
         self.stages.resize(encounters.len(), Vec::new());
         self.spawned.resize(encounters.len(), false);
+        self.stood.resize(encounters.len(), false);
         let mut events = Vec::new();
         for (index, encounter) in encounters.iter().enumerate() {
+            let name = lowercase_crc32(&encounter.name);
+            let stands = run.stands(index);
+            if std::mem::replace(&mut self.stood[index], stands) && !stands {
+                events.push(LevelEvent::Destroyed(name));
+            }
             let Some((manager, stages)) = run.client_status(index) else {
                 continue;
             };
-            let name = lowercase_crc32(&encounter.name);
             let spawned = !run.living_mobs_of(index).is_empty();
             if spawned && !self.spawned[index] {
                 events.push(LevelEvent::BossSpawned(name));
             }
             self.spawned[index] = manager == STATUS_IN_PROGRESS && (spawned || self.spawned[index]);
-            if self.managers[index] == STATUS_IN_PROGRESS && manager == STATUS_NOT_STARTED {
-                events.push(LevelEvent::Destroyed(name));
-            }
             let known = &self.stages[index];
             let waves = encounter.user_waves();
             for (stage, status) in stages.iter().enumerate() {
@@ -1279,6 +1401,122 @@ mod local_tests {
             ended.collect()
         });
         assert!(faults.is_empty(), "{faults:?}");
+    }
+
+    /// The script of a solo trial with the game's own code: a dead body holds the fight, and the
+    /// last body that leaves the area loses it once. A walk through the start area later starts
+    /// the next one.
+    #[test]
+    fn a_level_script_calls_a_fight_lost_when_the_last_body_leaves() {
+        const TRIAL: &str = "QuestCaerDun";
+        const START: &str = "AreaBossStart";
+        const FAR: [f32; 3] = [0.0; 3];
+        let (_, gates, dungeons) = tables();
+        let level = gates.of_mode(TRIAL).expect(TRIAL);
+        let script = dungeons.game_mode(TRIAL).expect(TRIAL);
+        let boss = &script.encounters[0];
+        let name = lowercase_crc32(&boss.name);
+        let mut walk = Walk::new(level).expect(TRIAL);
+        walk.step(&[]);
+        walk.play((level, script), slice_stem(&boss.slice), |walk| {
+            walk.waiting.contains(&name)
+        });
+        let mut areas = script.trigger_areas.iter();
+        let start = areas.find(|area| area.name == START).expect(START);
+        let start = start.volume.place.map(|row| row[PLACE]);
+        let lost = [LevelAction::ResetEncounter(name), LevelAction::FightLost];
+        let heard = |walk: &Walk| {
+            let done = walk.done.iter().map(|(_, action)| *action);
+            done.filter(|action| lost.contains(action))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            walk.done.clear();
+            walk.go(script, start);
+            let statuses =
+                |walk: &mut Walk| std::mem::take(&mut walk.sight.common.participants[0].statuses);
+            let alive = statuses(&mut walk);
+            walk.sight.common.participants[0].statuses =
+                alive.iter().copied().chain([Status::Dead]).collect();
+            walk.go(script, start);
+            assert_eq!(heard(&walk), [], "his body holds the fight");
+            walk.sight.common.participants[0].statuses = alive;
+            walk.go(script, FAR);
+            walk.go(script, FAR);
+            assert_eq!(heard(&walk), lost, "lost once");
+        }
+    }
+
+    /// The fights of the Cutlass Keys raid, which goes without its script.
+    #[test]
+    fn the_area_fights_are_lost_as_the_script_says() {
+        const RAID: &str = "RaidCutlassKeys00";
+        let (_, _, dungeons) = tables();
+        let script = dungeons.game_mode(RAID).expect(RAID);
+        for fight in &AREA_FIGHTS {
+            for name in [fight.start, fight.area] {
+                let mut areas = script.trigger_areas.iter();
+                assert!(areas.any(|area| area.name == name && !area.off), "{name}");
+            }
+            let mut encounters = script.encounters.iter();
+            assert!(
+                encounters.any(|own| own.name == fight.encounter),
+                "{fight:?}"
+            );
+        }
+        let [first, _, infection, _] = &AREA_FIGHTS;
+        let sight = |fight: &AreaFight, inside: bool, status: Status| LevelSight {
+            common: LevelView {
+                participants: vec![Participant {
+                    character: 1,
+                    statuses: [Status::Active, status].into(),
+                    effects: BTreeSet::new(),
+                }],
+                ..LevelView::default()
+            },
+            areas: [fight.start, fight.area]
+                .map(|name| SeenArea {
+                    script: MAIN_SCRIPT,
+                    name: lowercase_crc32(name),
+                    off: false,
+                    inside: inside.then_some(0).into_iter().collect(),
+                })
+                .into(),
+            first_states: Vec::new(),
+        };
+        let own = |action| (MAIN_SCRIPT, action);
+        let reset = |fight: &AreaFight| {
+            own(LevelAction::ResetEncounter(lowercase_crc32(
+                fight.encounter,
+            )))
+        };
+        let counts_ms = first.counts_after_ms.expect("it counts");
+        let mut fights = AreaFights::default();
+        let mut at =
+            |fight, inside, status, now_ms| fights.step(&sight(fight, inside, status), now_ms);
+        assert_eq!(at(first, true, Status::Dead, 0), [], "a body starts none");
+        assert_eq!(at(first, false, Status::Connected, 1), []);
+        assert_eq!(at(first, true, Status::Connected, 2), []);
+        assert_eq!(at(first, true, Status::Dead, 2 + counts_ms), []);
+        assert_eq!(
+            at(first, false, Status::Connected, 2 + counts_ms),
+            [own(LevelAction::FightLost)]
+        );
+        let over_ms = 2 + counts_ms + first.reset_after_ms;
+        assert_eq!(at(first, false, Status::Connected, over_ms - 1), []);
+        assert_eq!(
+            at(first, false, Status::Connected, over_ms),
+            [reset(first)],
+            "its reset comes later"
+        );
+        assert_eq!(at(first, false, Status::Connected, over_ms + 1), []);
+        assert_eq!(at(first, true, Status::Connected, over_ms + 2), []);
+        let soon = at(first, false, Status::Connected, over_ms + 3);
+        assert_eq!(soon, [], "too soon to count");
+        let mut fights = AreaFights::default();
+        fights.step(&sight(infection, true, Status::Connected), 0);
+        let lost = fights.step(&sight(infection, false, Status::Connected), counts_ms);
+        assert_eq!(lost, [reset(infection)], "it never counts");
     }
 
     /// The main script of the Monarch's Bluffs raid goes to its last state: the relics that four

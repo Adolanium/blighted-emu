@@ -70,11 +70,11 @@
 //!   (run 40, 2400.009 s after the start). **Inferred**: a named kill is a kill of a mob of the
 //!   creature type `DungeonBoss` or `DungeonMiniBoss` (the client's score data names them; no
 //!   capture holds the named list's ids).
-//! - A team wipe is a lost fight: it counts when the fight's encounter starts again
-//!   ([`super::dungeon_script::ScriptOutcome::TeamWipe`]). Observed (11 recordings, 41 counts): 37 come as the
-//!   last dead player lives again, two 1.3 s after the last death (recording 990 at 2,292.5 and
-//!   2,714.4 s); all dead at one time out of a boss fight counts none (990 at 1,261 s). Unknown:
-//!   three at a fall (972 at 1,339.2 s, 995 at 1,522.5 s, 1029 at 8,570.3 s).
+//! - A team wipe is a fight that the level's script calls lost ([`LevelAction::FightLost`]): when
+//!   the last body, living or dead, leaves the area it counts. Observed (11 recordings, 41 counts):
+//!   the area became empty within 0.1 s of the count wherever it was in view; all dead at one time
+//!   out of a boss fight counts none (990 at 1,261 s). Inferred: each call counts one (990 rose by
+//!   two at 1,999.2 s).
 //! - `gatherablesCollected` (`8f3d2f0e`, its lower-case CRC) counts the resource nodes any
 //!   player of the run gathered, in normal and mutated runs, and each adds the expedition's
 //!   points ([`nw_content::measured::ExpeditionRun::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
@@ -1164,7 +1164,7 @@ impl SimWorld {
 
     /// A lost fight counts as a team wipe; the first one costs the multiplier its wipe bonus
     /// (module text).
-    pub(super) fn score_team_wipe(&mut self) {
+    fn score_team_wipe(&mut self) {
         self.score_run(TEAM_WIPE_POINTS, |score| {
             if score.team_wipes == 0 {
                 score.multiplier = score.multiplier.saturating_sub(1);
@@ -1174,7 +1174,7 @@ impl SimWorld {
     }
 
     /// What the level's scripts did to the run and its players, by `roster`, in one step: the
-    /// players' flags and effects, and the end of the run.
+    /// players' flags and effects, the lost fights, and the end of the run.
     pub(super) fn act_on_run(&mut self, actions: &[(usize, LevelAction)], roster: &Roster) {
         for (_, action) in actions {
             match *action {
@@ -1197,6 +1197,7 @@ impl SimWorld {
                         self.script_effect(number, effect, on, seconds);
                     }
                 }
+                LevelAction::FightLost => self.score_team_wipe(),
                 LevelAction::Won => {
                     if let Some(expedition) = self.expedition_mut() {
                         expedition.won = true;
@@ -2919,7 +2920,7 @@ pub(super) mod tests {
             set_dead(world, first, false);
             set_dead(world, second, false);
             world.tick_expedition_mode();
-            world.score_team_wipe();
+            act(world, &[LevelAction::FightLost]);
         };
         wipe(&mut world);
         assert_eq!(value_of(&world, TEAM_WIPES), 1);

@@ -84,7 +84,7 @@ use super::effect_areas::yaw_place;
 use super::encounter_roots::object_hits::OBJECT_BODY;
 use super::encounter_roots::{card, place_member};
 use super::gathering::GATHER_REACH_M;
-use super::level_scripts::{NEED_THROWN_ITEMS, Roster, ScriptEvent, ScriptRun};
+use super::level_scripts::{AreaFights, NEED_THROWN_ITEMS, Roster, ScriptEvent, ScriptRun};
 use super::{INTERACTION_ACCEPTED, Player, SimWorld, gather_answer};
 use crate::asset_solids::{ShownSolids, SliceSolids};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -913,6 +913,8 @@ pub(super) struct LevelGates {
     solids: ShownSolids,
     /// the open effect areas of the level script's own slice
     script_areas: Option<ScriptAreas>,
+    /// the fights of a level that goes without its script
+    fights: Option<AreaFights>,
 }
 
 /// the open effect areas of a level script's own slice
@@ -986,6 +988,7 @@ impl LevelGates {
                 .collect(),
             solids: ShownSolids::default(),
             script_areas: None,
+            fights: None,
         };
         let spawns = match &made.rules {
             GateRules::Scripts(_) => Vec::new(),
@@ -1532,6 +1535,15 @@ impl SimWorld {
             .and_then(|scripts| ScriptRun::new(scripts, level, salt));
         let rules = scripts.map_or(GateRules::Open, |run| GateRules::Scripts(Box::new(run)));
         self.spawn_gates(level, rules, salt);
+        if let Some(gates) = self.dungeon_gates.as_mut().filter(|_| waits) {
+            gates.fights = Some(AreaFights::default());
+        }
+    }
+
+    /// Whether the level goes without its script, and its fights are lost as the script says.
+    pub(super) fn has_area_fights(&self) -> bool {
+        let gates = self.dungeon_gates.as_ref();
+        gates.is_some_and(|gates| gates.fights.is_some())
     }
 
     /// Whether a script of the game drives the level.
@@ -1812,6 +1824,12 @@ impl SimWorld {
                     gates.open_all(now_ms)
                 }
             });
+        }
+        if let Some(fights) = &mut gates.fights {
+            let sight = self.level_sight(run, &people, &[]);
+            let actions = fights.step(&sight, now_ms);
+            self.act_on_run(&actions, &roster);
+            run.follow_script(&actions, false);
         }
         gates.roster = roster;
         self.dungeon_gates = Some(gates);
