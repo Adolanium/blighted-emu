@@ -66,6 +66,8 @@ pub(super) mod body_state {
     pub(in crate::world) const IDLE: u64 = 0x1f;
     /// `JumpV2`, `Jump_Standing` and `Jump_Strafe` (`13=0e`).
     pub(in crate::world) const JUMP: u64 = 0x0e;
+    /// The swim (`13=06`, `FUN_142405410`).
+    pub(in crate::world) const SWIM: u64 = 0x06;
     /// `Dodge_Roll`, its load kinds and `Dodge_Stunlock` (`13=07`).
     pub(in crate::world) const DODGE: u64 = 0x07;
     /// The `Ability_*` fragments (`13=08`).
@@ -212,6 +214,11 @@ const fn upper_at_rest(play: &Layer) -> bool {
 /// The wire state of the runner's layer state `state`; the cleared slot for none.
 fn wire_state(state: Option<u32>) -> u64 {
     state.map_or(CLEARED_SLOT, |state| u64::from(state) + CLIENT_STATE_OFFSET)
+}
+
+/// Whether the script's body layer `body` is in the swim.
+pub(super) fn swims(body: &Layer) -> bool {
+    wire_state(body.state) == body_state::SWIM
 }
 
 /// The wire sequence of the runner's layer sequence `sequence`; the cleared slot for none (the
@@ -1331,6 +1338,7 @@ mod tests {
             "the spawn's rest"
         );
         let swim = [play(0, SWIM, Some(SWIM_SEQUENCE), 2)];
+        assert!(swims(&swim[0]) && !swims(&stand));
         let cleared = tick(&mut track, &swim, FIRST + 2)
             .slots
             .expect("the cleared slot");
