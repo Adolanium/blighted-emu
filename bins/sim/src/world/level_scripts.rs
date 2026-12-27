@@ -1411,6 +1411,9 @@ mod local_tests {
         const TRIAL: &str = "QuestCaerDun";
         const START: &str = "AreaBossStart";
         const FAR: [f32; 3] = [0.0; 3];
+        /// two gems open the way to it (Observed: `FUN_1407b8a90`, `FUN_1407b8be0`, then the fight
+        /// `FUN_1407b97e0`); the boss stands there from the start
+        const FIGHT_STATE: u32 = 3;
         let (_, gates, dungeons) = tables();
         let level = gates.of_mode(TRIAL).expect(TRIAL);
         let script = dungeons.game_mode(TRIAL).expect(TRIAL);
@@ -1419,8 +1422,9 @@ mod local_tests {
         let mut walk = Walk::new(level).expect(TRIAL);
         walk.step(&[]);
         walk.play((level, script), slice_stem(&boss.slice), |walk| {
-            walk.waiting.contains(&name)
+            walk.state(0) == FIGHT_STATE
         });
+        assert_eq!(walk.state(0), FIGHT_STATE);
         let mut areas = script.trigger_areas.iter();
         let start = areas.find(|area| area.name == START).expect(START);
         let start = start.volume.place.map(|row| row[PLACE]);
