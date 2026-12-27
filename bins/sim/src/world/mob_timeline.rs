@@ -1047,6 +1047,17 @@ struct MobTimeline {
     started: bool,
     /// States sent since its spawn, up to [`DRAW_STATES`] + 1.
     states: u32,
+    /// The entry it shows, and the one before it: a client shows a mob a little late.
+    playing: Option<PlayedEntry>,
+    before: Option<PlayedEntry>,
+}
+
+/// An entry that a mob showed from `start_ms` (server ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlayedEntry {
+    fragment: u16,
+    tail: u8,
+    start_ms: u64,
 }
 
 impl MobTimeline {
@@ -1087,7 +1098,46 @@ impl MobTimeline {
             tree_tags: None,
             started: false,
             states: 0,
+            playing: None,
+            before: None,
         }
+    }
+
+    /// The entry of the fragment it plays; the idle for a fragment the creature has not.
+    fn entry_now(&self, animations: &Animations) -> FragmentEntry {
+        self.fall_clip()
+            .map(|(clip, _)| clip)
+            .or_else(|| animations.entry(self.fragment))
+            .unwrap_or(animations.idle)
+    }
+
+    /// Keeps the entry it shows now.
+    fn keep_entry(&mut self, animations: &Animations) {
+        let entry = self.entry_now(animations);
+        let now = PlayedEntry {
+            fragment: entry.fragment,
+            tail: entry.tail,
+            start_ms: self.entry_start_ms,
+        };
+        if self.playing != Some(now) {
+            self.before = self.playing.replace(now);
+        }
+    }
+
+    /// The fragment number and entry byte it showed at `at_ms` (server ms), and how long it had
+    /// played then, s; `None` before its first state.
+    fn shown_entry(&self, at_ms: u64) -> Option<(u16, u8, f32)> {
+        let playing = self.playing?;
+        if let Some(before) = self.before.filter(|_| at_ms < playing.start_ms) {
+            // an entry is seconds long
+            #[allow(clippy::cast_precision_loss)]
+            let seconds = at_ms.saturating_sub(before.start_ms) as f32 / MS_PER_SECOND_F32;
+            return Some((before.fragment, before.tail, seconds));
+        }
+        // as above
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = self.ticks_at(at_ms) as f32 / TICKS_PER_SECOND as f32;
+        Some((playing.fragment, playing.tail, seconds))
     }
 
     fn stamp(&self, now_ms: u64) -> AlcStamp {
@@ -1140,11 +1190,7 @@ impl MobTimeline {
         facing_gap: Option<f32>,
     ) -> MobAnimation {
         // The timeline only takes fragments the creature has; the idle is the fallback.
-        let entry = self
-            .fall_clip()
-            .map(|(clip, _)| clip)
-            .or_else(|| animations.entry(self.fragment))
-            .unwrap_or(animations.idle);
+        let entry = self.entry_now(animations);
         let look_pose = match (animations.look_pose, self.look_pose_start) {
             (Some((scope_bit, layer)), Some((start_id, _))) => Some(LayerEntry {
                 scope_bit,
@@ -1676,7 +1722,16 @@ impl MobTrack {
                 ReactionPush::of(&hit, reels.push_share(&hit), (now_ms, now_ms + length_ms))
             });
         }
-        timeline.advance(now_ms, pose, animations)
+        let frame = timeline.advance(now_ms, pose, animations);
+        if let Some(animations) = animations {
+            timeline.keep_entry(animations);
+        }
+        frame
+    }
+
+    /// [`MobTimeline::shown_entry`] of its timeline.
+    pub(super) fn shown_entry(&self, at_ms: u64) -> Option<(u16, u8, f32)> {
+        self.timeline?.shown_entry(at_ms)
     }
 
     /// When its newest state went out (server ms); its card when it sent none yet.

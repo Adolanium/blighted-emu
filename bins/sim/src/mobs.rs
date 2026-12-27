@@ -37,6 +37,7 @@ use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::{HitVolume, Repulsor};
+use nw_content::creature_poses::CreaturePose;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
@@ -532,6 +533,7 @@ pub struct MobBodies {
     bodies: ByLook<CreatureBody>,
     volumes: ByLook<Arc<[HitVolume]>>,
     repulsors: ByLook<Arc<[Repulsor]>>,
+    poses: ByLook<Arc<CreaturePose>>,
 }
 
 /// What a mob has by the slice asset it shows, else by its vitals id.
@@ -598,6 +600,13 @@ impl MobBodies {
     #[must_use]
     pub fn with_repulsors(self, repulsors: ByLook<Arc<[Repulsor]>>) -> Self {
         Self { repulsors, ..self }
+    }
+
+    /// These bodies with the poses `poses` of their hit volumes
+    /// ([`nw_content::creature_poses`]).
+    #[must_use]
+    pub fn with_poses(self, poses: ByLook<Arc<CreaturePose>>) -> Self {
+        Self { poses, ..self }
     }
 
     /// The hit volumes of a mob of vitals id `vitals_id` that shows slice asset `asset`, in the
@@ -2213,6 +2222,14 @@ impl Mobs {
             return None;
         }
         Some((volumes, self.facing(entity)?, self.model_scale(entity)))
+    }
+
+    /// Where the hit volumes of mob `entity` go in its clips; `None` without poses.
+    pub fn pose(&self, entity: u64) -> Option<&CreaturePose> {
+        self.bodies
+            .poses
+            .get(self.vitals_of(entity), self.asset(entity))
+            .map(Arc::as_ref)
     }
 
     /// The middle of the body of mob `entity` at `place` on the ground plane: its creature's

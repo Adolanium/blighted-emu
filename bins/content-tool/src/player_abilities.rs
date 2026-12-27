@@ -307,6 +307,7 @@ fn spell_projectile(
     Some(SpellProjectile {
         range_m: shot.range_m,
         radius_m: shot.radius_m,
+        drop_after_m: shot.drop_after_m,
         flight,
         falloff: shot.falloff,
     })
@@ -981,6 +982,7 @@ mod tests {
                         index: SIEGE_SHOT,
                         range_m: RANGE_M,
                         radius_m: RADIUS_M,
+                        drop_after_m: 0.0,
                         hit_scan: false,
                         launch: None,
                         falloff: Some(FALLOFF),
@@ -992,6 +994,7 @@ mod tests {
                         index: BEAM_SHOT,
                         range_m: RANGE_M,
                         radius_m: 0.0,
+                        drop_after_m: 0.0,
                         hit_scan: true,
                         launch: None,
                         falloff: None,
@@ -1216,6 +1219,7 @@ mod tests {
             Some(SpellProjectile {
                 range_m: RANGE_M,
                 radius_m: RADIUS_M,
+                drop_after_m: 0.0,
                 flight: Some(FLIGHT),
                 falloff: Some(FALLOFF),
             }),

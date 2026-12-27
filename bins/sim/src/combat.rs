@@ -718,6 +718,7 @@ pub(crate) mod tests {
             radius_m,
             flight,
             falloff,
+            ..
         } = attack("Bow,LongBow", AttackKind::Light).hit
         else {
             panic!("an arrow");

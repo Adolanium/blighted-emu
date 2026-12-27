@@ -239,6 +239,26 @@ impl MobTrails {
             .map(|stood| stood.at)
     }
 
+    /// How fast mob `mob` went over the ground in the [`LOOK_BACK_MS`] up to `at_ms`, m/s; 0
+    /// without two places.
+    pub(super) fn speed_mps(&self, mob: u64, at_ms: u64) -> f32 {
+        let Some(trail) = self.trails.get(&mob) else {
+            return 0.0;
+        };
+        let at = |ms| trail.around(ms).map(|(before, _)| before);
+        let Some((from, to)) = at(at_ms.saturating_sub(LOOK_BACK_MS)).zip(at(at_ms)) else {
+            return 0.0;
+        };
+        // under a trail's length
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = to.at_ms.saturating_sub(from.at_ms) as f32 / 1_000.0;
+        if seconds > 0.0 {
+            from.at.horizontal_distance(to.at) / seconds
+        } else {
+            0.0
+        }
+    }
+
     /// When, where and how turned the client of a player of round trip `round_trip` showed mob `mob`
     /// as it made the input that runs at `now_ms`, between the two places next to that time as the
     /// client does; its first place when it is younger. The newest state it had then left the server

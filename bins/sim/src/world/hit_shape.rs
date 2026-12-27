@@ -68,6 +68,9 @@ pub(crate) fn body_frame(at: Position, facing: f32) -> Rigid {
 
 /// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, its place in
 /// the creature's list, which a shot names, and its head shot and leg shot flags ([`HitVolume`]).
+/// Halvings that find where a sphere first touches a volume: a way of 8 m over 2^12 is 2 mm.
+const TOUCH_HALVINGS: u32 = 12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MetVolume {
     pub(super) name_crc: u32,
@@ -124,18 +127,39 @@ pub(super) fn placed_volumes(
     facing: f32,
     scale: f32,
 ) -> Vec<PlacedVolume> {
+    posed_volumes(volumes, &[], at, facing, scale)
+}
+
+/// [`placed_volumes`] with each volume moved from its bind pose by its move of `moves`
+/// ([`nw_content::creature_poses::CreaturePose::moves`]); a volume without one stays.
+pub(super) fn posed_volumes(
+    volumes: &[HitVolume],
+    moves: &[Rigid],
+    at: Position,
+    facing: f32,
+    size: f32,
+) -> Vec<PlacedVolume> {
     let frame = body_frame(at, facing);
     (0..)
         .zip(volumes)
-        .map(|(index, volume)| PlacedVolume {
-            met: MetVolume {
-                name_crc: lowercase_crc32(&volume.name),
-                index,
-                headshot: volume.headshot,
-                legshot: volume.legshot,
-            },
-            ends: volume.segment_m(scale).map(|end| frame.apply(end)),
-            form: PlacedForm::of(volume, scale, frame.rotation),
+        .enumerate()
+        .map(|(place, (index, volume))| {
+            let frame = moves.get(place).map_or(frame, |moved| {
+                frame.then_local(&Rigid {
+                    rotation: moved.rotation,
+                    translation: moved.translation.map(|metres| metres * size),
+                })
+            });
+            PlacedVolume {
+                met: MetVolume {
+                    name_crc: lowercase_crc32(&volume.name),
+                    index,
+                    headshot: volume.headshot,
+                    legshot: volume.legshot,
+                },
+                ends: volume.segment_m(size).map(|end| frame.apply(end)),
+                form: PlacedForm::of(volume, size, frame.rotation),
+            }
         })
         .collect()
 }
@@ -197,6 +221,35 @@ impl PlacedVolume {
         }
     }
 
+    /// how far from `place` it reaches, m
+    pub(super) fn reach_m(&self, place: Position) -> f32 {
+        let from = [place.x, place.y, place.z];
+        let farthest = self.ends.map(|end| length(sub(end, from)));
+        farthest[0].max(farthest[1]) + self.form.reach_m()
+    }
+
+    /// The share of the way `ends` at which a sphere of `radius_m` on it first touches the
+    /// volume; `None` when it never does.
+    fn first_touch(&self, ends: [Vec3; 2], radius_m: f32) -> Option<f32> {
+        let [from, to] = ends;
+        let touches = |share: f32| {
+            self.gap_to_segment([from, add(from, scale(sub(to, from), share))]) <= radius_m
+        };
+        if !touches(1.0) {
+            return None;
+        }
+        let (mut before, mut after) = (0.0, 1.0);
+        for _ in 0..TOUCH_HALVINGS {
+            let middle = (before + after) / 2.0;
+            if touches(middle) {
+                after = middle;
+            } else {
+                before = middle;
+            }
+        }
+        Some(after)
+    }
+
     /// How far its surface is from the segment `ends`; below 0 when they meet, by its radius.
     pub(super) fn gap_to_segment(&self, ends: [Vec3; 2]) -> f32 {
         gjk_distance(|direction| {
@@ -206,6 +259,20 @@ impl PlacedVolume {
             )
         }) - self.round_m()
     }
+}
+
+/// The hit volume of `volumes` that a sphere of `radius_m` on the way `ends` touches first (the
+/// first of equals); `None` when it touches none.
+pub(super) fn first_touched(
+    volumes: &[PlacedVolume],
+    ends: [Vec3; 2],
+    radius_m: f32,
+) -> Option<MetVolume> {
+    volumes
+        .iter()
+        .filter_map(|volume| Some((volume.met, volume.first_touch(ends, radius_m)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(met, _)| met)
 }
 
 /// The hit volume of `volumes` nearest by `gap` (the first of equals); `None` without volumes.
@@ -732,6 +799,49 @@ mod tests {
             met("torso", false)
         );
         assert_eq!(nearest_volume(&[], |volume| swing.gap_to(volume)), None);
+    }
+
+    #[test]
+    fn a_shot_takes_the_first_part_its_sphere_touches_on_the_pose() {
+        const BALL_M: f32 = 0.2;
+        const LOW_M: i32 = 900;
+        const RISE_M: f32 = 0.8;
+        let ball = |name: &str, ahead_mm, headshot| HitVolume {
+            name: name.to_owned(),
+            from_mm: [0, ahead_mm, LOW_M],
+            to_mm: [0, ahead_mm, LOW_M],
+            radius_mm: 200,
+            form: VolumeForm::Round,
+            headshot,
+            legshot: false,
+        };
+        // the head is before the back, and the slice lists the back first
+        let parts = [ball("Back", 0, false), ball("Head", 800, true)];
+        // from the front, a shot at their height
+        let ends =
+            [at(0.0, 5.0), at(0.0, -5.0)].map(|end| [end.x, end.y, end.z + LOW_M as f32 / 1_000.0]);
+        let first = |moves: &[Rigid], radius_m, ends| {
+            first_touched(
+                &posed_volumes(&parts, moves, ORIGIN, NORTH, 1.0),
+                ends,
+                radius_m,
+            )
+            .map(|met| (met.index, met.headshot))
+        };
+        assert_eq!(first(&[], 0.0, ends), Some((1, true)), "the nearer one");
+        let up = Rigid::translation([0.0, 0.0, RISE_M]);
+        assert_eq!(
+            first(&[Rigid::IDENTITY, up], 0.0, ends),
+            Some((0, false)),
+            "the pose lifts the head off the line"
+        );
+        let over = ends.map(|[x, y, z]| [x, y, z + BALL_M + 0.1]);
+        assert_eq!(first(&[], 0.0, over), None, "a ray passes over");
+        assert_eq!(
+            first(&[], 0.15, over),
+            Some((1, true)),
+            "the sphere of the arrow does not"
+        );
     }
 
     #[test]

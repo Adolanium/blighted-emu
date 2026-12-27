@@ -427,6 +427,7 @@ mod tests {
             index,
             range_m: 0.0,
             radius_m: 0.0,
+            drop_after_m: 0.0,
             hit_scan: false,
             launch: None,
             falloff: None,

@@ -37,17 +37,19 @@
 //! with the camera's look 0.03 to 0.14 m beside the boar), and the old rule met 2,245 of 2,876 of
 //! those retail hits, the new one 2,568.
 
+use std::time::Duration;
+
 use nw_bus::ConnectionRef;
 use nw_content::player_attacks::{DamageFalloff, Flight, ShotLaunch};
 use nw_content::shot_entities::ShotSource;
 use nw_sim_core::{Ground, Position};
 
 use super::attack::{Aim, Pace};
-use super::hit_shape::{MetVolume, PLAYER_CAPSULE};
+use super::hit_shape::{MetVolume, PLAYER_CAPSULE, first_touched, nearest_volume, posed_volumes};
 use super::mob_timeline::yaw_toward;
 use super::status_effects::SpellGiver;
 use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
-use super::{Body, SimWorld};
+use super::{Body, Player, SimWorld, server_time_of};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::{Capsule, spawn_index};
 
@@ -57,8 +59,7 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
 /// The top share of the height of a body without hit volumes that is its head (Inferred: a 1.8 m body's head is about
-/// 0.27 m; the retail head volumes hang on the skeleton's head joint, which the server does not
-/// animate).
+/// 0.27 m).
 const HEAD_SHARE: f32 = 0.15;
 /// Halvings of the walk's last step that find where a look enters the terrain: 0.5 m over 2^8
 /// is 2 mm (retail's rain opened 0.01 m from the look's meeting with the floor).
@@ -77,6 +78,8 @@ pub(super) struct Shot {
     splash_m: f32,
     /// how it loses damage over distance ([`Shot::with_falloff`])
     falloff: Option<DamageFalloff>,
+    /// `m_projectileAccelDelayDist`: gravity starts once it flew so far
+    drop_after_m: f32,
 }
 
 impl Shot {
@@ -89,7 +92,26 @@ impl Shot {
             flight: Some(flight),
             splash_m: 0.0,
             falloff: None,
+            drop_after_m: 0.0,
         }
+    }
+
+    /// the shot, with no drop for its first `drop_after_m` metres
+    pub(super) const fn with_drop_after(self, drop_after_m: f32) -> Self {
+        Self {
+            drop_after_m,
+            ..self
+        }
+    }
+
+    /// how far it fell after `time_s`
+    fn drop_at(&self, time_s: f32) -> f32 {
+        self.flight.map_or(0.0, |flight| {
+            let level_s = flight
+                .time_to(self.drop_after_m)
+                .unwrap_or(flight.lifetime_s);
+            flight.drop_at((time_s - level_s).max(0.0))
+        })
     }
 
     /// Where it leaves its shooter ([`Flight::launch`]); `None`: the middle of the body.
@@ -105,6 +127,7 @@ impl Shot {
             flight: None,
             splash_m: 0.0,
             falloff: None,
+            drop_after_m: 0.0,
         }
     }
 
@@ -143,10 +166,6 @@ pub(super) struct ShotHit<'a> {
     /// The status effects it puts on a mob it hurts, with the number of the player they come
     /// from (an ability spell's `StatusEffects`).
     pub(super) effects: Option<(&'a [String], u64)>,
-    /// It meets the head of the mob it flies to ([`SimWorld::met_part`]).
-    pub(super) headshot: bool,
-    /// The hit volume of the mob it flies to that its line meets.
-    pub(super) volume: Option<MetVolume>,
 }
 
 impl<'a> ShotHit<'a> {
@@ -156,8 +175,6 @@ impl<'a> ShotHit<'a> {
             source: None,
             damage_id: Some(damage_id),
             effects: None,
-            headshot: false,
-            volume: None,
         }
     }
 }
@@ -188,8 +205,16 @@ pub(super) enum ShotEnd {
 /// What a projectile flies to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FlightEnd {
-    /// The mob or PvP foe of this number.
-    Body(u64),
+    /// A mob or a PvP foe.
+    Body {
+        /// Its number.
+        target: u64,
+        /// The shot, and where it left and along what line.
+        shot: Shot,
+        line: (Position, AimLine),
+        /// It passes the top of the body: the head of one without hit volumes.
+        on_head: bool,
+    },
     /// A solid of the level.
     Level(LevelStop),
 }
@@ -209,10 +234,6 @@ pub(super) struct ProjectileFlight {
     fall: Option<(DamageFalloff, Position)>,
     /// [`ShotHit::effects`].
     effects: Option<(Vec<String>, u64)>,
-    /// [`ShotHit::headshot`].
-    headshot: bool,
-    /// [`ShotHit::volume`].
-    volume: Option<MetVolume>,
     /// The slot key of its projectile entity ([`super::shot_entity`]), when it has one.
     entity: Option<u64>,
 }
@@ -293,7 +314,7 @@ fn line_at(
     let (time_s, drop_m) = match &shot.flight {
         Some(flight) => {
             let time_s = flight.time_to(along)?;
-            (time_s, flight.drop_at(time_s))
+            (time_s, shot.drop_at(time_s))
         }
         None => (0.0, 0.0),
     };
@@ -306,7 +327,7 @@ fn line_at(
 fn point_along(shot: &Shot, muzzle: Position, aim: AimLine, along_m: f32) -> Position {
     let (east, north) = (-aim.yaw.sin(), aim.yaw.cos());
     let drop_m = shot.flight.as_ref().map_or(0.0, |flight| {
-        flight.drop_at(flight.time_to(along_m).unwrap_or(flight.lifetime_s))
+        shot.drop_at(flight.time_to(along_m).unwrap_or(flight.lifetime_s))
     });
     Position {
         x: muzzle.x + east * along_m,
@@ -446,46 +467,59 @@ fn meets_head(
 }
 
 impl SimWorld {
-    /// The hit volume of mob `target` of `bodies` that the line of `shot` from `from` along
-    /// `aim` meets ([`SimWorld::met_volume`]): the volume nearest the part of the line across
-    /// the mob's body, which leaves the middle of the shooter's body as [`meets_head`]'s does;
-    /// `None` for a mob without hit volumes or off the line.
-    fn line_volume(
-        &self,
-        shot: &Shot,
-        (from, aim): (Position, AimLine),
-        target: u64,
-        bodies: &[(u64, Position, Capsule)],
-    ) -> Option<MetVolume> {
-        let (_, at, body) = bodies.iter().find(|(mob, _, _)| *mob == target)?;
-        let (along, _, _, _) = line_at(shot, from, aim, *at)?;
-        let muzzle = Position {
-            z: from.z + PLAYER_CAPSULE.height_m * HALF,
-            ..from
-        };
-        let ends = [along - body.radius_m, along + body.radius_m].map(|along_m| {
-            let point = point_along(shot, muzzle, aim, along_m.max(0.0));
-            [point.x, point.y, point.z]
-        });
-        self.met_volume(target, *at, |volume| volume.gap_to_segment(ends))
-    }
-
-    /// Whether `shot` from `line` meets `target` of `bodies` on the head, and the hit volume it
-    /// meets. The volume says whether it is a head: 4,562 of 4,563 retail head shots on creatures
-    /// were on a volume whose slice says `m_isHeadshot`.
+    /// Whether `shot` along `line` meets mob `target` on a head when it lands at `now_ms`, and the
+    /// hit volume it meets: the first that its sphere (`m_projectileRadius`, a ray at 0) touches
+    /// on the pose and at the place that the client of `attacker` shows the mob then
+    /// ([`super::mob_trail::MobTrails::shown`]); when it touches none, no head and the nearest
+    /// one. The volume says whether it is a head: 4,562 of 4,563 retail head shots on creatures
+    /// were on a volume whose slice says `m_isHeadshot`. `None` for a target without hit volumes.
     pub(super) fn met_part(
         &self,
-        shot: &Shot,
-        line: (Position, AimLine),
+        attacker: &ConnectionRef,
+        (shot, (from, aim)): (&Shot, (Position, AimLine)),
         target: u64,
-        bodies: &[(u64, Position, Capsule)],
-    ) -> (bool, Option<MetVolume>) {
-        let volume = self.line_volume(shot, line, target, bodies);
-        let headshot = volume.map_or_else(
-            || meets_head(shot, line, target, bodies),
-            |volume| volume.headshot,
-        );
-        (headshot, volume)
+        now_ms: u64,
+    ) -> Option<(bool, Option<MetVolume>)> {
+        let (volumes, facing, size) = self.mobs.hit_volumes(target)?;
+        let round_trip = self
+            .by_connection
+            .get(attacker)
+            .and_then(|shooter| self.world.get::<Player>(*shooter))
+            .map_or(Duration::ZERO, |player| player.script.round_trip.held());
+        let (shown_ms, place, yaw) = self
+            .mob_trails
+            .shown(target, now_ms, round_trip)
+            .or_else(|| Some((now_ms, self.mobs.places(target)?.0, None)))?;
+        let server_ms = server_time_of(shown_ms, (self.server_ms_at, self.server_ms));
+        let moves = self
+            .mobs
+            .pose(target)
+            .zip(self.mob_timelines.shown_entry(target, server_ms))
+            .map(|(pose, (fragment, tail, time_s))| {
+                let speed_mps = self.mob_trails.speed_mps(target, shown_ms);
+                pose.moves(fragment, tail, time_s, speed_mps)
+            })
+            .unwrap_or_default();
+        let volumes = posed_volumes(volumes, &moves, place, yaw.unwrap_or(facing), size);
+        // the part of the way that can reach a volume
+        let (east, north) = (-aim.yaw.sin(), aim.yaw.cos());
+        let along_m = (place.x - from.x) * east + (place.y - from.y) * north;
+        let reach_m = volumes
+            .iter()
+            .map(|volume| volume.reach_m(place))
+            .fold(0.0, f32::max)
+            + shot.radius_m;
+        let ends = [along_m - reach_m, along_m + reach_m].map(|along_m| {
+            let point = point_along(shot, muzzle_of(from), aim, along_m.max(0.0));
+            [point.x, point.y, point.z]
+        });
+        Some(match first_touched(&volumes, ends, shot.radius_m) {
+            Some(volume) => (volume.headshot, Some(volume)),
+            None => (
+                false,
+                nearest_volume(&volumes, |volume| volume.gap_to_segment(ends)),
+            ),
+        })
     }
 
     /// The player of `attacker` at `position` fires `shot` of the attack whose hit is `hit` at
@@ -510,18 +544,11 @@ impl SimWorld {
         let entity = self.shot_entity_of(attacker, &shot, &hit, (position, aim), now_ms);
         match end {
             ShotEnd::Body { target, flight_s } => {
-                let (headshot, volume) = self.met_part(&shot, (position, aim), target, places);
                 self.launch(
                     attacker,
-                    (
-                        shot,
-                        ShotHit {
-                            headshot,
-                            volume,
-                            ..hit
-                        },
-                    ),
+                    (shot, hit),
                     (target, entity),
+                    ((position, aim), places),
                     flight_s,
                     now_ms,
                 );
@@ -671,16 +698,17 @@ impl SimWorld {
         attacker: &ConnectionRef,
         (shot, hit): (Shot, ShotHit<'_>),
         (target, entity): (u64, Option<u64>),
+        (line, places): ((Position, AimLine), &[(u64, Position, Capsule)]),
         flight_s: f32,
         now_ms: u64,
     ) {
-        self.push_flight(
-            attacker,
-            (shot, hit),
-            (FlightEnd::Body(target), entity),
-            flight_s,
-            now_ms,
-        );
+        let end = FlightEnd::Body {
+            target,
+            shot,
+            line,
+            on_head: meets_head(&shot, line, target, places),
+        };
+        self.push_flight(attacker, (shot, hit), (end, entity), flight_s, now_ms);
     }
 
     /// Sends `shot` of `attacker` with the hit `hit` to the solid of the level at `stop`, which
@@ -730,8 +758,6 @@ impl SimWorld {
             effects: hit
                 .effects
                 .map(|(effects, source)| (effects.to_vec(), source)),
-            headshot: hit.headshot,
-            volume: hit.volume,
         });
     }
 
@@ -854,16 +880,26 @@ impl SimWorld {
         self.projectile_flights = later;
         let mut results = Vec::new();
         for flight in due {
+            // the head and the volume it meets are decided now, when it gets there
+            let mut met = (false, None);
             let (first, centre) = match flight.end {
-                FlightEnd::Body(target) => {
+                FlightEnd::Body {
+                    target,
+                    shot,
+                    line,
+                    on_head,
+                } => {
                     let at = self.target_at(target);
+                    met = self
+                        .met_part(&flight.attacker, (&shot, line), target, now_ms)
+                        .unwrap_or((on_head, None));
                     // The projectile entity shows the hit where its target is now.
                     if let Some((entity, at)) = flight.entity.zip(at) {
                         let impact = Position {
                             z: at.z + PLAYER_CAPSULE.height_m * HALF,
                             ..at
                         };
-                        self.shot_entity_hit(entity, (target, flight.volume), impact, now_ms);
+                        self.shot_entity_hit(entity, (target, met.1), impact, now_ms);
                     }
                     (Some(target), at)
                 }
@@ -901,9 +937,9 @@ impl SimWorld {
                     // the server fired the shot, so its hit is no attack of its own. retail hit
                     // one creature again within 400 ms in 62,104 of 153,174 pairs of hits
                     paced: false,
-                    headshot: flown_to && flight.headshot,
+                    headshot: flown_to && met.0,
                     input: true,
-                    volume: flight.volume.filter(|_| flown_to),
+                    volume: met.1.filter(|_| flown_to),
                     pull_to: None,
                     // Unknown whether a splash loses damage over distance: it keeps all
                     distance_scale: if flown_to { f64::from(kept) } else { 1.0 },
@@ -1120,10 +1156,16 @@ pub(super) mod tests {
                 z: place.z + height_mm as f32 / 1_000.0 - PLAYER_CAPSULE.height_m * HALF,
                 ..place
             };
-            let (headshot, met) = world.met_part(&BOLT, (from, NORTH), mob, &[(mob, place, BODY)]);
-            (headshot, met.map(|volume| volume.index))
+            world
+                .met_part(
+                    &super::super::tests::connection(1),
+                    (&BOLT, (from, NORTH)),
+                    mob,
+                    0,
+                )
+                .map(|(headshot, met)| (headshot, met.map(|volume| volume.index)))
         };
-        assert_eq!(shot_at(&world, HEAD_MM), (false, None), "no volumes known");
+        assert_eq!(shot_at(&world, HEAD_MM), None, "no volumes known");
         world.mobs.set_bodies(Arc::new(
             crate::mobs::MobBodies::default().with_hit_volumes(crate::mobs::ByLook::new(
                 [],
@@ -1133,10 +1175,10 @@ pub(super) mod tests {
                 )],
             )),
         ));
-        assert_eq!(shot_at(&world, HEAD_MM), (true, Some(1)));
+        assert_eq!(shot_at(&world, HEAD_MM), Some((true, Some(1))));
         assert_eq!(
             shot_at(&world, BACK_MM),
-            (false, Some(0)),
+            Some((false, Some(0))),
             "its top is its back"
         );
     }

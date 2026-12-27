@@ -2747,10 +2747,13 @@ impl SimWorld {
                 radius_m,
                 flight,
                 falloff,
+                drop_after_m,
                 ..
             } => self.fire(
                 swing,
-                Shot::projectile(range_m, radius_m, flight).with_falloff(falloff),
+                Shot::projectile(range_m, radius_m, flight)
+                    .with_falloff(falloff)
+                    .with_drop_after(drop_after_m),
                 position,
                 &places,
                 now_ms,
@@ -8995,6 +8998,20 @@ pub(super) mod tests {
             &connection(1),
             (shot, ShotHit::plain(LIGHT)),
             (target, None),
+            (
+                (
+                    Position {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    super::projectile::AimLine {
+                        yaw: 0.0,
+                        pitch: 0.0,
+                    },
+                ),
+                &[],
+            ),
             0.0,
             NOW,
         );
