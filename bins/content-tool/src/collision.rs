@@ -3121,11 +3121,18 @@ fn variation_tables(index: &PakIndex) -> Result<VariationTables, CollisionError>
 
 /// `body` as variant `row` of `variation` shows it: `None` when the variant has it hidden (no
 /// static collision); its mesh, collision asset, scale and translation as the variant's columns
-/// set them (`VariationDataComponent` bindings; an empty value keeps the slice's). A body of the
+/// set them (`VariationDataComponent` bindings; an empty value keeps the slice's, but an empty
+/// `Change Mesh` value leaves it no mesh). A body of the
 /// depleted state keeps it: it stands while its row is depleted ([`deferred_state`]). Observed
 /// (`slices/gatherables/master_tree.dynamicslice`): the tree's `Depleted` entity holds a mesh
 /// and a rigid body, and its `Change Mesh` binding takes the row's `DepletedMesh` (the stump);
 /// the `Depleted` mesh of `master_stones` has no rigid body.
+///
+/// Observed (client, `FUN_1442d6ed0`, `Change Mesh`): an empty value sets a null mesh. The slices'
+/// own mesh loads by itself only with `Load Mesh On Activate` (`FUN_140bb0160`), off on all 23
+/// static meshes with a `Change Mesh` binding in the unpacked slices (2026-12-27). So the foot
+/// of `master_alchemy` (`BaseMesh`, column `DepletedMesh`) stands under a magic plant, not at a
+/// herb; retail players stand inside it there.
 fn varied(
     body: &SolidEntity,
     variation: &Variation,
@@ -3156,6 +3163,16 @@ fn varied(
         return None;
     }
     let mut varied = body.clone();
+    let has_mesh_shape = matches!(
+        body.source,
+        None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
+    );
+    // the mesh of the slice never loads for an empty mesh cell
+    if has_mesh_shape
+        && bindings().any(|binding| binding.action == CHANGE_MESH && value_of(binding).is_none())
+    {
+        varied.source = None;
+    }
     for binding in bindings() {
         let Some(value) = value_of(binding) else {
             continue;
@@ -3163,10 +3180,7 @@ fn varied(
         let action = binding.action.as_str();
         match action {
             CHANGE_MESH => {
-                if matches!(
-                    varied.source,
-                    None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
-                ) {
+                if has_mesh_shape {
                     varied.source = Some(ShapeSource::MeshPath(pak_path(value)));
                 }
             }
@@ -4923,12 +4937,40 @@ mod tests {
                 "objects/trees/oak/oak_stump_a.cgf".to_owned()
             ))
         );
-        let empty = HashMap::new();
-        assert_eq!(
-            varied(start, &variation, &empty).and_then(|body| body.source),
-            Some(ShapeSource::Mesh(([7; GUID_LEN], 0))),
-            "an empty column keeps the slice's mesh"
-        );
+    }
+
+    #[test]
+    fn an_empty_mesh_cell_leaves_no_mesh() {
+        let solids = slice_solids(&gatherable(), &Names::new(), &player_filters("Tree"));
+        let variation = solids.variation.clone().expect("variation component");
+        let start = &solids.bodies[0];
+        // a foot like the one of `master_alchemy`: it stands from the start, its mesh is in the
+        // column of the depleted state
+        let foot = SolidEntity {
+            state: None,
+            ..solids.bodies[1].clone()
+        };
+        let row = |depleted: &str| -> HashMap<String, String> {
+            [
+                ("StartMesh".to_owned(), r"Objects\Herb_A.cgf".to_owned()),
+                ("DepletedMesh".to_owned(), depleted.to_owned()),
+            ]
+            .into()
+        };
+        let source = |body: &SolidEntity, row: &HashMap<String, String>| {
+            varied(body, &variation, row).expect("not hidden").source
+        };
+        let mesh = |path: &str| Some(ShapeSource::MeshPath(path.to_owned()));
+        let (herb, magic_plant) = (row(""), row(r"Objects\Foot_A.cgf"));
+        assert_eq!(source(start, &herb), mesh("objects/herb_a.cgf"));
+        assert_eq!(source(&foot, &herb), None, "an empty cell");
+        assert_eq!(source(&foot, &HashMap::new()), None, "no such column");
+        assert_eq!(source(&foot, &magic_plant), mesh("objects/foot_a.cgf"));
+        let own_asset = SolidEntity {
+            source: Some(ShapeSource::Rnr(([1; GUID_LEN], 100))),
+            ..foot.clone()
+        };
+        assert_eq!(source(&own_asset, &herb), own_asset.source, "no mesh shape");
     }
 
     #[test]
