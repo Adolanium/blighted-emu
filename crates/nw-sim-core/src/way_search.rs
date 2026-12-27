@@ -276,18 +276,21 @@ fn floor_step(
     if z - last.z > MAX_STEP_RISE_M {
         return None;
     }
-    // A wall at knee height stops the line, as it stops a pushed body (mob ground height
-    // note: 13 of 14,548 live mob moves went into a solid, one 4 times next to a crate).
+    (!walled(ground, last, stand)).then_some(stand)
+}
+
+/// Whether a wall stands at knee height between the feet places `from` and `to`. It stops a mob's
+/// line, as it stops a pushed body (mob ground height note: 13 of 14,548 live mob moves went into
+/// a solid, one 4 times next to a crate).
+pub fn walled(ground: &dyn Ground, from: Position, to: Position) -> bool {
     let knee = |at: Position| Position {
         z: at.z + STEP_UP_M,
         ..at
     };
-    let (from, to) = (knee(last), knee(stand));
+    let (from, to) = (knee(from), knee(to));
     // A body inside a closed solid meets that solid's faces from behind on its way out: only a
     // face it enters from outside is a wall for it.
-    let walled =
-        ground.blocked(from, to) && !(ground.inside_solid(from) && ground.wall(from, to).is_none());
-    (!walled).then_some(stand)
+    ground.blocked(from, to) && !(ground.inside_solid(from) && ground.wall(from, to).is_none())
 }
 
 /// The floor at the ground point `(x, y)` for a step of a body at `last`: the highest that the

@@ -75,11 +75,9 @@ use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_REACH_M, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
-    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
+    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move, walled,
 };
-use nw_sim_core::{
-    CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
-};
+use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
@@ -1615,14 +1613,16 @@ impl HeldEffects {
     }
 }
 
-/// Those a mob's tree can act on in one step, and the mob's own entity.
-#[derive(Debug, Clone, Copy)]
+/// Those a mob's tree can act on in one step, the mob's own entity and the ground under them.
+#[derive(Clone, Copy)]
 struct Others<'a> {
     entity: u64,
     /// The living players near it ([`Surroundings::seen`]).
     seen: &'a [Seen],
     /// The living mobs ([`Surroundings::mobs`]).
     mobs: &'a [NearMob],
+    /// The level's ground; `None` in a step of the engine's own actions.
+    ground: Option<&'a (dyn Ground + Sync)>,
 }
 
 impl Others<'_> {
@@ -1631,6 +1631,7 @@ impl Others<'_> {
         entity: 0,
         seen: &[],
         mobs: &[],
+        ground: None,
     };
 }
 
@@ -2576,23 +2577,20 @@ impl MindState {
         if flees || self.passes_bodies(now_ms) {
             return to;
         }
-        let own = CharacterBody {
-            x: from.x,
-            y: from.y,
-            feet_m: from.z,
-            radius_m: self.body.radius_m * self.scale,
-            height_m: DEFAULT_MOB_CAPSULE.height_m,
-            half_line_m: to_world(yaw, self.body.half_line_m.map(|metres| metres * self.scale)),
-        };
-        let player_height_m = CapsuleShape::Default.height_m();
         let reached = players
             .iter()
             .map(|player| player.position)
-            .filter(|place| own.spans(place.z, place.z + player_height_m));
+            .filter(|place| self.reaches_in_height(from, *place));
         target
             .into_iter()
             .chain(reached)
             .fold(to, |end, body| self.short_of(from, end, body, yaw))
+    }
+
+    /// Whether its capsule at `at` reaches the height of a player's body at `place`.
+    fn reaches_in_height(&self, at: Position, place: Position) -> bool {
+        place.z <= at.z + DEFAULT_MOB_CAPSULE.height_m
+            && place.z + CapsuleShape::Default.height_m() >= at.z
     }
 
     fn motion_goal(&self) -> Option<Position> {
@@ -3537,16 +3535,22 @@ impl MindState {
     /// distances from it at which the run picks its place, or of where the two bodies meet
     /// ([`Self::short_of`]). A boss as wide as the ice golem meets the player over 2 m away, farther
     /// than its run picks its place: it began its run again in every tick.
+    ///
+    /// Not at a target on a ledge over it or behind a wall: that run may have a way to walk.
     fn stands_at_target(
         &self,
         ai: &MobAi,
         at: Position,
         around: Option<Around>,
         arrival_m: f32,
+        ground: &dyn Ground,
     ) -> bool {
         let Some(target_at) = self.target_at else {
             return false;
         };
+        if !self.reaches_in_height(at, target_at) || walled(ground, at, target_at) {
+            return false;
+        }
         let (nearest_m, farthest_m) = around
             .and_then(|around| around.params(ai, self.archetype))
             .map_or((0.0, 0.0), |params| pick_range(params, &NoBoard));
@@ -4845,6 +4849,7 @@ impl TreeMind {
             entity: around.entity,
             seen: around.seen,
             mobs: around.mobs,
+            ground: Some(around.ground),
         };
         self.state.drop_old_picks(now_ms);
         let acted_on = self.state.acted_on(ai, *at, now_ms, others);
@@ -5143,12 +5148,15 @@ impl TreeMind {
                     // 133 were followed by a run of under 0.35 s and an attack.
                     if matches!(destination, Destination::Target)
                         && !flees
-                        && self.state.stands_at_target(
-                            ai,
-                            at,
-                            config_index.map(Around::Config),
-                            steering.arrival_m,
-                        )
+                        && others.ground.is_some_and(|ground| {
+                            self.state.stands_at_target(
+                                ai,
+                                at,
+                                config_index.map(Around::Config),
+                                steering.arrival_m,
+                                ground,
+                            )
+                        })
                     {
                         self.state.stop_moving();
                         self.brain.report_motion(slot, MotionOutcome::Arrived);
@@ -8428,6 +8436,7 @@ mod tests {
             entity: OWN,
             seen: &[],
             mobs: &tagged,
+            ground: None,
         };
         // The planner asks inside the node's scope.
         let acts = |view: &View<'_>, node: NodeId| {
@@ -8629,6 +8638,7 @@ mod tests {
             entity: 6,
             seen: &[],
             mobs: &tagged,
+            ground: None,
         };
         assert_eq!(view.entities_with_tag("BurstReady"), 1);
         view.scope_targets(Some(tracker));
@@ -9876,6 +9886,96 @@ mod tests {
         let met_m = WIDE_M + PLAYER_RADIUS_M;
         assert!(!runs(met_m + ARRIVAL_M / 2.0, WIDE_M));
         assert!(runs(met_m + ARRIVAL_M * 2.0, WIDE_M));
+    }
+
+    /// A tree that only runs to its target, to a place 1 to 1.5 m behind it.
+    fn runs_behind_its_target() -> MobAi {
+        use super::test_support::{TEST_SIGHT_M, exact_pick};
+        const BEHIND_DEG: f32 = 180.0;
+        let metres = |value: f32| Param::literal(Value::Float(value));
+        let mut build = nw_ai::build::Build::default();
+        let run = build.navigation("Move_Combat_CAGE_Task", Some(RUN_CONFIG));
+        let mut data = build.finish(run);
+        let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+        let arch = &mut data.archetypes[0];
+        arch.nav_configs.push(NavConfig {
+            select_position: Some(SelectPositionParams {
+                origin: PositionType::Target,
+                range_min: metres(1.0),
+                range_max: metres(1.5),
+                start_angle: metres(BEHIND_DEG),
+                stop_angle: metres(BEHIND_DEG),
+                ..exact_pick()
+            }),
+            ..nw_ai::build::run_config(kind)
+        });
+        arch.ambient_vision = Some(nw_ai::data::Vision {
+            angle_deg: 360.0,
+            distance_m: TEST_SIGHT_M,
+        });
+        MobAi::new(data, AiRates::default(), LookAssets::new())
+    }
+
+    /// A player on a ledge over the mob is near on the map only: the run to it goes on.
+    #[test]
+    fn a_run_to_a_player_on_a_ledge_over_the_mob_is_not_done_at_once() {
+        const LEDGE_M: [f32; 2] = [2.5, 5.0];
+        let ai = runs_behind_its_target();
+        let runs = |rise_m: f32| {
+            let seen = [Seen {
+                entity: 7,
+                position: Position {
+                    z: GROUND_Z + rise_m,
+                    ..east(1.0)
+                },
+                facing: None,
+            }];
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &FlatGround(GROUND_Z)));
+            mind.state.motion.is_some()
+        };
+        assert!(!runs(0.0), "on its own floor");
+        for rise_m in LEDGE_M {
+            assert!(runs(rise_m), "{rise_m} m over it");
+        }
+    }
+
+    /// A player right behind a thin wall is near on the map only: the mob walks round the wall.
+    #[test]
+    fn a_mob_walks_round_a_thin_wall_to_a_player_right_behind_it() {
+        /// Flat ground with a wall 0.3 to 0.4 m east of [`START`], 1.5 m to each side.
+        struct ThinWall;
+        const WALL_M: [f32; 2] = [0.3, 0.4];
+        const HALF_WIDTH_M: f32 = 1.5;
+        impl Ground for ThinWall {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn blocked(&self, from: Position, to: Position) -> bool {
+                let near = from.x.min(to.x) - START.x;
+                let far = from.x.max(to.x) - START.x;
+                let beside = |at: Position| (at.y - START.y).abs() <= HALF_WIDTH_M;
+                far >= WALL_M[0] && near <= WALL_M[1] && beside(from) && beside(to)
+            }
+        }
+        const STEP_MS: usize = 33;
+        const UNTIL_MS: u64 = 20_000;
+        let ai = runs_behind_its_target();
+        let player = east(1.4);
+        let seen = [Seen {
+            entity: 7,
+            position: player,
+            facing: None,
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let round = (0..UNTIL_MS).step_by(STEP_MS).any(|now_ms| {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ThinWall));
+            !walled(&ThinWall, at, player)
+        });
+        assert!(round, "it stands at {at:?}");
     }
 
     /// A run to a point that the node picks around the target goes where the target goes
