@@ -3341,8 +3341,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fragment_length(&from_start, &known),
-            Ok(FragmentLength::Seconds(2.0)),
-            "0.5 s, then 0.75 s of the clip at half speed"
+            Ok(FragmentLength::Seconds(2.25)),
+            "0.5 s, then the 2 s of the slow clip less 0.25 s"
         );
         let outro = entry(
             r#"<Blend ExitTime="0"/><Animation name="loop" flags="Loop"/><Blend ExitTime="0.5"/><Animation name=""/><Blend ExitTime="1"/><Animation name=""/>"#,

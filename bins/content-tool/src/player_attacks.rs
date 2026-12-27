@@ -2205,7 +2205,7 @@ mod tests {
   <Blend ExitTime="0.2"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="CanAttack_Heavy"/><NewAction value="Attack_Start_Charge_C2"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Attack_Primary>
  <Attack_Primary_Strike2><Fragment Tags="1H_Melee+Sword"><AnimLayer>
-  <Blend ExitTime="0" StartTime="0.5" Duration="0.2"/><Animation name="swing" speed="2"/>
+  <Blend ExitTime="0" StartTime="0.25" Duration="0.2"/><Animation name="swing" speed="2"/>
  </AnimLayer><ProcLayer>
   <Blend ExitTime="0.1"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="CanAttack_Heavy"/><NewAction value="Attack_Start_Charge"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Attack_Primary_Strike2>
@@ -2482,7 +2482,7 @@ mod tests {
         assert_eq!(second.action, "Attack_Start_Charge_C2");
         let light_2 = second.light.as_ref().expect("second light");
         assert_eq!(light_2.action, "Attack_Primary_C2");
-        // (1 s - 0.5 s) / 2.
+        // 1 s / 2 - 0.25 s
         assert_eq!(light_2.length_ms, 250);
         assert_eq!(light_2.can_transition_ms, None, "no CanTransition marker");
         let AttackHit::Melee { shapes } = &light_2.hit else {
