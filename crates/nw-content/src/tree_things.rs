@@ -66,6 +66,10 @@ pub fn is_tree_thing_slice(path: &str) -> bool {
 /// The vent gives `AI_Naga_Corrupted_Active_Vent` to each AI within 50 m while it stands (its
 /// `Apply_StatusEffect_To_Naga`), and its damage volume is in its slice. The manager has no time of
 /// its own.
+///
+/// # Panics
+///
+/// When a row above does not fit [`SpellData`]: the rows are part of the program.
 pub fn tree_thing_rows() -> &'static [SpellData] {
     static ROWS: LazyLock<Vec<SpellData>> = LazyLock::new(|| {
         let [manager, vent, point] = TREE_THINGS;
@@ -97,7 +101,7 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
                 "duration": 6_000,
             },
         ]);
-        serde_json::from_value(rows).unwrap_or_default()
+        serde_json::from_value(rows).expect("the rows of the tree things fit SpellData")
     });
     &ROWS
 }
