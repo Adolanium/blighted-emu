@@ -89,6 +89,7 @@ pub mod war_forts;
 pub mod water;
 pub mod way_map;
 mod way_pads;
+mod wipes;
 pub mod world;
 
 #[cfg(all(test, feature = "local-data"))]

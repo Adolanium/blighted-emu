@@ -34,6 +34,9 @@ use nw_ai::node::{
 use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
+use crate::player_attacks::CAST_CLIP;
+use crate::wipes::{Wipes, windows_of};
+
 /// Janszoon's missing tree.
 pub const JANSZOON_TREE: &str =
     "sharedassets/ai/behaviortrees/damned/damned_firstmate_2h_anchor_basebehavior.behaviortree";
@@ -434,15 +437,14 @@ const NAV_WALK_TO_TARGET: &str = "WalkToTarget";
 const NAV_STRAFE: &str = "Strafe";
 
 /// Proc window kinds in a CAGE fragment variant that classify an attack action.
-const WINDOW_DAMAGE: &str = "CAGE-Damage";
-const WINDOW_RANGED: &str = "CAGE-RangedAttack";
-const WINDOW_SPELL: &str = "CAGE-CastSpell";
+pub(crate) const WINDOW_DAMAGE: &str = "CAGE-Damage";
+pub(crate) const WINDOW_RANGED: &str = "CAGE-RangedAttack";
 const WINDOW_HOMING: &str = "Homing";
 const PARAM_MAX_MOVE_DISTANCE: &str = "MaxMoveDistance";
 const PARAM_MOVE_TO_DISTANCE: &str = "MoveToDistance";
 const PARAM_SHAPE_RADIUS: &str = "MeleeAttackShapeRadius";
 /// The param of a `CAGE-Damage` clip that names its row in the creature's damage table.
-const PARAM_DAMAGE_ROW: &str = "DamageTableRow";
+pub(crate) const PARAM_DAMAGE_ROW: &str = "DamageTableRow";
 
 /// Action-list path fragment for shared non-attack baseai lists.
 const BASEAI_LIST_MARKER: &str = "baseai_";
@@ -451,7 +453,10 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 /// combat picks). A `_loop_` task is the held middle of an action that its start task leads
 /// into and its end task leaves: picked alone it never ends (bots, 2026-11-27: an Inquisitor
 /// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
-const NON_ATTACK_TASK_MARKERS: [&str; 23] = [
+///
+/// an `EncounterEvent` task is an order of the encounter (`EncounterEvent_Sacrifice`,
+/// `EncounterEvent_AssignChampion`), and `Victory` comes when all players are dead
+const NON_ATTACK_TASK_MARKERS: [&str; 25] = [
     "reaction_",
     "breakout",
     "death",
@@ -475,6 +480,8 @@ const NON_ATTACK_TASK_MARKERS: [&str; 23] = [
     "_end_",
     "_loop_",
     "_success_",
+    "encounterevent",
+    "victory",
 ];
 
 /// Whether the grid task of lowercase name `task` is no attack a tree picks by itself
@@ -546,7 +553,7 @@ pub fn fill_missing_trees(
     archetypes: &mut [Archetype],
     grids: &[Grid],
     actions: &[CageAction],
-    damage_tables: &[DamageTableRows],
+    (damage_tables, wipes): (&[DamageTableRows], &Wipes),
 ) -> Result<usize, DecodeError> {
     let rows_of_table: HashMap<NameId, HashSet<String>> = damage_tables
         .iter()
@@ -592,9 +599,13 @@ pub fn fill_missing_trees(
         let table_rows = archetype
             .damage_table_id
             .and_then(|table| rows_of_table.get(&table));
-        if let Some(tree_index) =
-            build_grid_tree(decoder, archetype, (grid, table_rows), actions, &first_path)?
-        {
+        if let Some(tree_index) = build_grid_tree(
+            decoder,
+            archetype,
+            (grid, table_rows),
+            (actions, wipes),
+            &first_path,
+        )? {
             archetype.trees[0].tree = Some(tree_index);
             filled += 1;
         }
@@ -650,9 +661,10 @@ fn discover_grid_attacks(
     decoder: &TreeDecoder,
     archetype: &Archetype,
     (grid, table_rows): (&Grid, Option<&HashSet<String>>),
-    actions: &[CageAction],
+    (actions, wipes): (&[CageAction], &Wipes),
 ) -> GridAttacks {
     let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
+    let table = archetype.damage_table_id.map(|table| decoder.name(table));
     let mut melee = Vec::new();
     let mut ranged_or_spell = Vec::new();
     let mut max_reach: f32 = 0.0;
@@ -669,15 +681,12 @@ fn discover_grid_attacks(
         if no_standalone_attack(&task_lower) {
             continue;
         }
-        let Some(variant) = action.variant(&has_tag) else {
+        let Some(all_windows) = windows_of(action, &has_tag) else {
             continue;
         };
-        let weapon_variant = action.weapon_variant(&has_tag);
-        let all_windows: Vec<&ProcWindow> = variant
-            .windows
-            .iter()
-            .chain(weapon_variant.iter().flat_map(|wv| wv.windows.iter()))
-            .collect();
+        if wipes.any_in(|id| decoder.name(id), &all_windows, table) {
+            continue;
+        }
         if table_rows.is_some_and(|rows| strikes_outside_table(decoder, &all_windows, rows)) {
             continue;
         }
@@ -689,7 +698,7 @@ fn discover_grid_attacks(
         for window in all_windows {
             match decoder.name(window.kind) {
                 WINDOW_RANGED => has_ranged = true,
-                WINDOW_SPELL => has_spell = true,
+                CAST_CLIP => has_spell = true,
                 WINDOW_DAMAGE => {
                     has_damage = true;
                     for &(key, value) in &window.params {
@@ -765,10 +774,10 @@ fn build_grid_tree(
     decoder: &mut TreeDecoder,
     archetype: &Archetype,
     (grid, table_rows): (&Grid, Option<&HashSet<String>>),
-    actions: &[CageAction],
+    (actions, wipes): (&[CageAction], &Wipes),
     missing_path: &str,
 ) -> Result<Option<u32>, DecodeError> {
-    let attacks = discover_grid_attacks(decoder, archetype, (grid, table_rows), actions);
+    let attacks = discover_grid_attacks(decoder, archetype, (grid, table_rows), (actions, wipes));
     if attacks.melee.is_empty() && attacks.ranged_or_spell.is_empty() {
         return Ok(None);
     }
@@ -1521,7 +1530,13 @@ mod unit_tests {
             .map(str::to_owned)
             .into();
 
-        let attacks = discover_grid_attacks(&decoder, &archetype, (&grid, Some(&rows)), &actions);
+        let wipes = Wipes::default();
+        let attacks = discover_grid_attacks(
+            &decoder,
+            &archetype,
+            (&grid, Some(&rows)),
+            (&actions, &wipes),
+        );
         let mut melee = attacks.melee.clone();
         melee.sort_unstable();
         let mut kept = vec![swipe_task, heavy_task];
@@ -1532,7 +1547,8 @@ mod unit_tests {
             [shot_task],
             "a shot's row is left alone"
         );
-        let unknown_table = discover_grid_attacks(&decoder, &archetype, (&grid, None), &actions);
+        let unknown_table =
+            discover_grid_attacks(&decoder, &archetype, (&grid, None), (&actions, &wipes));
         assert_eq!(
             unknown_table.melee.len(),
             3,
@@ -1645,8 +1661,14 @@ mod unit_tests {
             ),
         ];
 
-        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions, &[])
-            .expect("fill missing trees");
+        let filled = fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &grids,
+            &actions,
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
         assert_eq!(filled, 2);
         assert!(
             archetypes[0].trees[0].tree.is_none(),
@@ -1694,8 +1716,14 @@ mod unit_tests {
             None,
             &["Lost_Monarch"],
         )];
-        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &[], &[], &[])
-            .expect("fill missing trees");
+        let filled = fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &[],
+            &[],
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
         assert_eq!(filled, 1);
         assert_eq!(
             archetypes[0].trees[0].tree,
@@ -1705,18 +1733,21 @@ mod unit_tests {
 }
 
 #[cfg(all(test, feature = "local-data"))]
-mod tests {
-    use std::path::Path;
+pub(crate) mod tests {
+    use std::path::{Path, PathBuf};
 
     use nw_ai::decode::server_pak_entries;
     use nw_oodle::KrakenDecompressor;
 
     use super::*;
-    use crate::ai_data::DEFAULT_SERVER_PAK;
+    use crate::ai_data::{DEFAULT_SERVER_PAK, SERVER_PAK_ENV};
 
-    fn entries() -> Vec<(String, Vec<u8>)> {
+    /// the trees of the game
+    pub(crate) fn entries() -> Vec<(String, Vec<u8>)> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        server_pak_entries(&repo.join(DEFAULT_SERVER_PAK), &KrakenDecompressor).expect("Server.pak")
+        let pak = std::env::var_os(SERVER_PAK_ENV)
+            .map_or_else(|| repo.join(DEFAULT_SERVER_PAK), PathBuf::from);
+        server_pak_entries(&pak, &KrakenDecompressor).expect("Server.pak")
     }
 
     #[test]
@@ -1725,6 +1756,8 @@ mod tests {
         assert!(no_standalone_attack("inqcleric_ignite_end_cage_task"));
         assert!(!no_standalone_attack("inqcleric_ignite_start_cage_task"));
         assert!(!no_standalone_attack("inqcleric_overhead_cage_task"));
+        assert!(no_standalone_attack("encounterevent_sacrifice_cage_task"));
+        assert!(no_standalone_attack("victory_cage_task"));
     }
 
     #[test]

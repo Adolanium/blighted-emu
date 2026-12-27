@@ -1242,7 +1242,7 @@ fn run_step(
                 dir,
                 context.server_pak,
                 &creatures,
-                &tables,
+                (&tables, &PlayerAbilities::load(layout)?),
             )?;
             let path = data.save(layout)?;
             let reloaded = nw_ai::AiData::load(layout)?;

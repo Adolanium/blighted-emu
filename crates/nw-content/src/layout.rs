@@ -1070,7 +1070,11 @@ pub const STEPS: [StepSpec; 53] = [
         command: "ai-data",
         levels: StepLevels::None,
         outputs: &[StepFile::Build(AI_DATA)],
-        inputs: &[StepFile::Build(CREATURE_ANIMATIONS)],
+        inputs: &[
+            StepFile::Build(CREATURE_ANIMATIONS),
+            StepFile::Build(PLAYER_ABILITIES),
+            StepFile::Build(BUNDLE),
+        ],
         needs_game_dir: true,
         needs_server_pak: true,
     },
