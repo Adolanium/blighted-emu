@@ -813,6 +813,24 @@ impl EncounterRoots {
     }
 
     /// whether root `number` shows and has tags
+    /// The encounter and goal id of each shown root with a goal: the id is the facet entity of
+    /// the root's card, which retail lists in the `objectivePoiEntityIds` of a player in the
+    /// event's ring (capture 20261202-153729-574).
+    pub(super) fn goal_ids(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.roots
+            .iter()
+            .filter(|root| root.shown && root.objective.is_some())
+            .filter_map(|root| {
+                let id = root.members.iter().find_map(|member| match &member.state {
+                    MemberState::GdeMetadata(card) => {
+                        card.gde_ref.as_ref().map(nw_messages::facet_of_raw_id)
+                    }
+                    _ => None,
+                })?;
+                Some((root.encounter, id))
+            })
+    }
+
     pub(super) fn is_tree_place(&self, number: u64) -> bool {
         self.shown(number).is_some_and(|root| !root.tags.is_empty())
     }

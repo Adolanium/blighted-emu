@@ -4658,6 +4658,7 @@ impl SimWorld {
             }
         }
         self.show_encounters(&mut run, &owned, now_ms);
+        self.show_event_goals(&run, now_ms);
         self.end_arena_fights(&mut run, now_ms);
         self.show_key_arenas(&run, now_ms);
         self.world_events = Some(run);
@@ -4738,6 +4739,33 @@ impl SimWorld {
             self.stage_sends(index, entity, event, now_ms);
         }
         self.encounter_roots.tick(now_ms);
+    }
+
+    /// Lists in each player's journal the events of `run` whose ring they stand in: the client
+    /// shows the goal of a listed event.
+    fn show_event_goals(&mut self, run: &DungeonRun, now_ms: u64) {
+        let rings: Vec<(Position, f32, u64)> = self
+            .encounter_roots
+            .goal_ids()
+            .filter_map(|(index, id)| {
+                let encounter = run.script.encounters.get(index)?;
+                Some((volume_middle(encounter), volume_radius_m(encounter), id))
+            })
+            .collect();
+        let mut players = self.world.query::<(&mut Player, &Body)>();
+        for (mut player, body) in players.iter_mut(&mut self.world) {
+            let at = body.motion.position();
+            let inside: Vec<u64> = rings
+                .iter()
+                .filter(|(middle, radius_m, _)| at.horizontal_distance(*middle) <= *radius_m)
+                .map(|(.., id)| *id)
+                .collect();
+            if let Some(quest) = player.quest.as_mut() {
+                quest.sense_pois(&inside, now_ms);
+            } else if !inside.is_empty() {
+                Self::journal_of(&mut player).sense_pois(&inside, now_ms);
+            }
+        }
     }
 
     /// Each player within `radius_m` of `at`, and each player of `took_part`, gets the
