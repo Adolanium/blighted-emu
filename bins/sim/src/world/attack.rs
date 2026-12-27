@@ -2683,7 +2683,8 @@ impl SimWorld {
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
     /// swings along the client's view swept the air behind the mob. Each body stands where the
     /// client of the player, of round trip `round_trip`, shows the mob at `now_ms`
-    /// ([`super::mob_trail::MobTrails::shown`]); a mob in a clip without collision has none.
+    /// ([`super::mob_trail::MobTrails::shown`]), in the body it had then; a mob in a clip without
+    /// collision has none.
     pub(super) fn character_bodies_near(
         &mut self,
         at: Position,
@@ -2706,7 +2707,7 @@ impl SimWorld {
                     .or_else(|| alive.then(|| (now_ms, place, self.mobs.facing(mob))))?;
                 (shown_at.horizontal_distance(at) < CHARACTER_SEARCH_M
                     && !self.mobs.passed_bodies(mob, shown_ms))
-                .then(|| self.mobs.bodies_facing(mob, shown_at, yaw))
+                .then(|| self.mobs.bodies_facing(mob, shown_at, yaw, shown_ms))
             })
             .flatten()
             .collect()

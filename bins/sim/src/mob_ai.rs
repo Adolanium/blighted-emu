@@ -92,7 +92,9 @@ use self::beams::BeamBones;
 pub use self::beams::{BeamAim, BeamOrder};
 use self::walk_start::{WalkStart, WalkStep};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mobs::{DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, body_centre, to_world};
+use crate::mobs::{
+    CreatureBody, DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, WornBody, body_centre, to_world,
+};
 use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
@@ -280,6 +282,12 @@ const DAMAGE_ROW_PARAM: &str = "DamageTableRow";
 const COLLISION_OFF_CLIP: &str = "DisableCollision";
 /// turns the collision with other characters off
 const ACTOR_COLLISION_PARAM: &str = "ModifyActorCollision";
+/// Puts the body that it names in the place of the mob's body, at its start. Observed: the client
+/// changes the body where the clip starts (`FUN_142551580`), and its end changes nothing back
+/// (`FUN_142551620`): the body stays past the end of the action, whole or cut off, until the next
+/// such clip. With `ChangeOnEnter` false the change is at the clip's end; no clip of the build is.
+const BODY_CLIP: &str = "ChangeCharacterCollider";
+const BODY_NAME_PARAM: &str = "ConfigId";
 /// The `CAGE-Damage` parameter that names a clip's hit: the clips of one key are one hit.
 const DAMAGE_KEY_PARAM: &str = "DamageKey";
 /// the clip hits the mob that plays it, and nobody else. retail: 250 fiends lost their last health
@@ -428,6 +436,8 @@ struct Names {
     homing_clip: Option<NameId>,
     collision_off_clip: Option<NameId>,
     actor_collision: Option<NameId>,
+    body_clip: Option<NameId>,
+    body_name: Option<NameId>,
     damage_row: Option<NameId>,
     damage_key: Option<NameId>,
     damage_self: Option<NameId>,
@@ -557,6 +567,8 @@ impl MobAi {
             homing_clip: name(HOMING_CLIP),
             collision_off_clip: name(COLLISION_OFF_CLIP),
             actor_collision: name(ACTOR_COLLISION_PARAM),
+            body_clip: name(BODY_CLIP),
+            body_name: name(BODY_NAME_PARAM),
             damage_row: name(DAMAGE_ROW_PARAM),
             damage_key: name(DAMAGE_KEY_PARAM),
             damage_self: name(DAMAGE_SELF_PARAM),
@@ -1417,6 +1429,38 @@ pub(crate) fn ahead(from: Position, yaw: f32, distance: f32) -> Position {
     }
 }
 
+/// Which body of its creature a mob wears ([`BODY_CLIP`]): its own from its spawn.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct WornBodies {
+    /// The changes to come in the action it plays, in time order, ms.
+    due: VecDeque<(u64, WornBody)>,
+    now: WornBody,
+    /// Since when, ms.
+    since_ms: u64,
+    before: WornBody,
+}
+
+impl WornBodies {
+    /// What it wore at `at_ms`, now or a moment ago.
+    fn at(&self, at_ms: u64) -> WornBody {
+        if at_ms < self.since_ms {
+            self.before
+        } else {
+            self.now
+        }
+    }
+
+    /// Its changes up to `now_ms` are made.
+    fn settle(&mut self, now_ms: u64) {
+        while let Some((at_ms, worn)) = self.due.pop_front_if(|(at_ms, _)| *at_ms <= now_ms) {
+            if worn != self.now {
+                self.before = std::mem::replace(&mut self.now, worn);
+                self.since_ms = at_ms;
+            }
+        }
+    }
+}
+
 /// A walk over closed cells of the walk map to the open place `beyond` them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Crossing {
@@ -1964,8 +2008,10 @@ struct MindState {
     stall: Option<(Position, u64)>,
     /// The size of its model against the slice's own ([`TreeMind::set_scale`]).
     scale: f32,
-    /// Its creature's body at the slice's size ([`TreeMind::set_body`]).
-    body: MobBody,
+    /// Its creature's bodies at the slice's size ([`TreeMind::set_body`]).
+    body: CreatureBody,
+    /// Which of them counts.
+    worn: WornBodies,
     /// Where and when it last placed each player near enough to hear ([`Self::hears`]).
     heard: Vec<(u64, Position, u64)>,
     reach: Option<ReachCheck>,
@@ -2936,9 +2982,14 @@ impl MindState {
         self.status_changes.push((effect, on));
     }
 
-    /// The attack it plays ends: its damage windows, its homing clips and its root motion with
-    /// it.
-    fn end_attack(&mut self) {
+    /// The attack it plays ends at `now_ms`: its damage windows, its homing clips, its root motion
+    /// and the changes of its body that are still to come with it. The body it wears stays, and a
+    /// move that the engine plays goes on (a stun does not end a stagger) and keeps its changes.
+    fn end_attack(&mut self, now_ms: u64) {
+        self.worn.settle(now_ms);
+        if self.engine_move.is_none() {
+            self.worn.due.clear();
+        }
         self.windows.clear();
         self.open_swing = None;
         self.collision_off_ms.clear();
@@ -3050,13 +3101,14 @@ impl MindState {
     /// charge 0.04 m from the player, went on 5 m past it and gored from 0.21 and 0.34 m.
     fn short_of(&self, from: Position, to: Position, target: Position, yaw: f32) -> Position {
         let scale = self.scale;
-        let middle_to_place = self.body.offset_m.map(|metres| -metres * scale);
+        let body = self.body.worn(self.worn.now);
+        let middle_to_place = body.offset_m.map(|metres| -metres * scale);
         short_of_target(
             from,
             to,
             body_centre(target, yaw, middle_to_place),
-            to_world(yaw, self.body.half_line_m.map(|metres| metres * scale)),
-            self.body.radius_m * scale + PLAYER_RADIUS_M,
+            to_world(yaw, body.half_line_m.map(|metres| metres * scale)),
+            body.radius_m * scale + PLAYER_RADIUS_M,
         )
     }
 
@@ -3531,7 +3583,7 @@ impl MindState {
         now_ms: u64,
     ) {
         self.show(ai, slot, task, now_ms);
-        self.end_attack();
+        self.end_attack(now_ms);
         self.turn = None;
         let Some(cage) = ai.cage_action(action) else {
             return;
@@ -3566,6 +3618,33 @@ impl MindState {
                 .clone()?;
             Some(RootRun::new(motion, multiplier * self.scale, now_ms))
         });
+    }
+
+    /// The changes of its body in the clips `windows` of an action that starts at `now_ms`
+    /// ([`BODY_CLIP`]).
+    fn open_body_changes<'w>(
+        &mut self,
+        ai: &MobAi,
+        windows: impl Iterator<Item = &'w ProcWindow>,
+        now_ms: u64,
+    ) {
+        self.worn.settle(now_ms);
+        let mut due: Vec<(u64, WornBody)> = windows
+            .filter(|window| Some(window.kind) == ai.names.body_clip)
+            .filter_map(|window| {
+                let name = param_of(window, ai.names.body_name)?;
+                // Seconds of a fragment.
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "seconds of a fragment"
+                )]
+                let at_ms = now_ms + (window.start_s * MS_PER_S).round() as u64;
+                Some((at_ms, self.body.called(ai.name(name))?))
+            })
+            .collect();
+        due.sort_by_key(|(at_ms, _)| *at_ms);
+        self.worn.due = due.into();
     }
 
     /// The damage windows, ranged clips and homing clips of `cage`, which starts at `now_ms`
@@ -3674,6 +3753,7 @@ impl MindState {
                 (at_ms(window.start_s), ends_ms)
             })
             .collect();
+        self.open_body_changes(ai, body.iter().chain(weapon), now_ms);
         self.swings = self.swings.wrapping_add(1);
         let swing = self.swings;
         self.open_swing = Some(OpenSwing {
@@ -4375,6 +4455,7 @@ impl TreeMind {
                 beam_bones: BeamBones::default(),
                 collision_off_ms: Vec::new(),
                 passed_ms: None,
+                worn: WornBodies::default(),
                 root: None,
                 path: None,
                 crossing: None,
@@ -4403,7 +4484,7 @@ impl TreeMind {
                 off_map: false,
                 stall: None,
                 scale: PLAIN_SCALE,
-                body: DEFAULT_MOB_BODY,
+                body: DEFAULT_MOB_BODY.into(),
                 heard: Vec::new(),
                 reach: None,
                 // The slice's `m_initialStatusEffects` (`AI_Enable_Stagger`); the cards do
@@ -4499,10 +4580,22 @@ impl TreeMind {
         self.state.scale
     }
 
-    /// Its creature's body at the slice's size: its moves and root motions stop where its body
-    /// meets its target's ([`MindState::short_of`]).
-    pub fn set_body(&mut self, body: MobBody) {
-        self.state.body = body;
+    /// Its creature's bodies at the slice's size: its moves and root motions stop where the one it
+    /// wears meets its target's ([`MindState::short_of`]).
+    pub fn set_body(&mut self, body: impl Into<CreatureBody>) {
+        self.state.body = body.into();
+    }
+
+    /// Which body of its creature it wore at `at_ms`, now or a moment ago.
+    pub fn worn_body(&self, at_ms: u64) -> WornBody {
+        self.state.worn.at(at_ms)
+    }
+
+    /// It wears `worn` from `at_ms` on.
+    #[cfg(test)]
+    pub fn wear(&mut self, worn: WornBody, at_ms: u64) {
+        self.state.worn.due = [(at_ms, worn)].into();
+        self.state.worn.settle(at_ms);
     }
 
     /// It can block with guard `guard` (its mob type's): its stamina starts at the guard's
@@ -4560,18 +4653,22 @@ impl TreeMind {
         self.entry_length_ms(&ai.data().cage_actions.get(action as usize)?.variants)
     }
 
+    /// The entry of `variants` the mob plays with its tags now.
+    fn entry<'v>(&self, variants: &'v [FragmentVariant]) -> Option<&'v FragmentVariant> {
+        let tags = self.brain.tags();
+        CageAction::variant_of(variants, &|tag: NameId| tags.contains(&tag))
+    }
+
     /// The length of the entry of `variants` the mob plays with its tags now; `None` when it
     /// loops or is Unknown.
     fn entry_length_ms(&self, variants: &[FragmentVariant]) -> Option<u64> {
-        let tags = self.brain.tags();
-        let has_tag = |tag: NameId| tags.contains(&tag);
         // A reaction of a few seconds.
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "a reaction of a few seconds"
         )]
-        CageAction::variant_of(variants, &has_tag)
+        self.entry(variants)
             .and_then(|variant| variant.length.seconds_at(NO_FACING_RAD))
             .map(|seconds| (seconds * MS_PER_SECOND_F32).round() as u64)
     }
@@ -4682,6 +4779,9 @@ impl TreeMind {
         let Some(length_ms) = self.entry_length_ms(variants) else {
             return false;
         };
+        let windows = self
+            .entry(variants)
+            .map_or(&[][..], |entry| &entry.windows[..]);
         let free = self.with_cage(ai, now_ms, held, |mob| {
             names
                 .enable_stagger
@@ -4711,7 +4811,9 @@ impl TreeMind {
             fragment,
         ));
         self.state.stop_moving();
-        self.state.end_attack();
+        self.state.end_attack(now_ms);
+        // a mammoth sinks to the ground in it, 1.5 s to 5.1 s
+        self.state.open_body_changes(ai, windows.iter(), now_ms);
         true
     }
 
@@ -4727,7 +4829,7 @@ impl TreeMind {
         self.state.reaction_until_ms = Some(now_ms + length_ms);
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.state.stop_moving();
-        self.state.end_attack();
+        self.state.end_attack(now_ms);
     }
 
     /// The tags, markers and status effects its CAGE conditions read at `now_ms`, with the
@@ -5030,7 +5132,7 @@ impl TreeMind {
             cage.fragment,
         ));
         self.state.stop_moving();
-        self.state.end_attack();
+        self.state.end_attack(now_ms);
         self.state.turn = None;
         self.state
             .open_body(ai, self.brain.tags(), cage, now_ms, Some(ends_ms));
@@ -5542,7 +5644,7 @@ impl TreeMind {
             self.reaction(ai, at, now_ms, action, Some(hit));
         }
         self.state.stop_moving();
-        self.state.end_attack();
+        self.state.end_attack(now_ms);
     }
 
     /// The engine's reaction action `action` (the grid's `Reaction`, or a broken guard's)
@@ -5602,9 +5704,9 @@ impl TreeMind {
         }
         let state = &mut self.state;
         state.stop_moving();
-        state.end_attack();
-        state.shown = None;
         state.engine_move = None;
+        state.end_attack(now_ms);
+        state.shown = None;
         state.own_move = None;
         state.effect_run = None;
         state.engine_runs.clear();
@@ -5616,13 +5718,18 @@ impl TreeMind {
         state.aim = None;
     }
 
-    /// Whether the mind has work at `now_ms`: its tick, a damage window or the end of a
-    /// reaction is due (between its ticks a mob neither perceives nor moves: the retail state
+    /// Whether the mind has work at `now_ms`: its tick, a damage window, a change of its body or
+    /// the end of a reaction is due (between its ticks a mob neither perceives nor moves: the retail state
     /// rate, trace finding c).
     pub fn due(&self, now_ms: u64) -> bool {
         let state = &self.state;
         now_ms >= state.next_tick_ms
             || state.windows.iter().any(|window| now_ms >= window.at_ms)
+            || state
+                .worn
+                .due
+                .front()
+                .is_some_and(|(at_ms, _)| now_ms >= *at_ms)
             || state.reaction_until_ms.is_some_and(|until| now_ms >= until)
     }
 
@@ -5648,6 +5755,7 @@ impl TreeMind {
         };
         let now_ms = around.now_ms;
         let mut thought = Thought::default();
+        self.state.worn.settle(now_ms);
         self.state.health_share = around.health_share;
         self.state.fit_to_map(around.ground);
         if self
@@ -5676,7 +5784,7 @@ impl TreeMind {
             // that hit. Inferred: with no reaction (its grit took the hit) the tree waits.
             self.stun_reaction(ai, *at, now_ms);
             self.state.stop_moving();
-            self.state.end_attack();
+            self.state.end_attack(now_ms);
             if self.state.reaction_action.is_none() && !self.plays_stun() {
                 return thought;
             }
@@ -5967,7 +6075,7 @@ impl TreeMind {
                 Command::EndTask { slot } => {
                     self.state.end_aim(slot);
                     if self.state.task_slot == Some(slot) {
-                        self.state.end_attack();
+                        self.state.end_attack(now_ms);
                         self.state.turn = None;
                     }
                 }
@@ -8338,6 +8446,96 @@ mod tests {
         }
     }
 
+    /// a bear stands up 0.667 s into `Trans_Quad_To_Bi` and stays up when that action is over. an
+    /// action cut off before its clip changes nothing, and `Default` puts the bear down again
+    #[test]
+    fn a_body_clip_holds_past_its_action_until_the_next_one() {
+        const UP_S: f32 = 0.667;
+        const UP_MS: u64 = 667;
+        const PLAY_MS: u64 = 10_000;
+        const LATER_MS: u64 = 20_000;
+        const DOWN_MS: u64 = 30_000;
+        const PLAYER_M: f32 = 6.0;
+        const FOUR_LEGS: MobBody = MobBody {
+            radius_m: 1.0,
+            offset_m: [0.0, 0.55],
+            half_line_m: [0.0, 1.35],
+        };
+        const TWO_LEGS: MobBody = MobBody {
+            radius_m: 0.9,
+            offset_m: [0.0, 0.0],
+            half_line_m: crate::mobs::UPRIGHT,
+        };
+        let bear = CreatureBody {
+            own: FOUR_LEGS,
+            named: vec![("Biped".to_owned(), TWO_LEGS)],
+        };
+        let mut data = test_ai_data();
+        let (kind, named) = (data.intern(BODY_CLIP), data.intern(BODY_NAME_PARAM));
+        let [up, down, unknown] = ["Biped", "Default", "Staggered"].map(|name| ProcWindow {
+            kind,
+            start_s: UP_S,
+            end_s: None,
+            params: vec![(named, data.intern(name))],
+            shapes: Vec::new(),
+        });
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack task");
+        let action = data.grids[0].action(task).expect("its action");
+        data.cage_actions[action as usize].variants[0]
+            .windows
+            .push(up);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let stands_up = ai.cage_action(action).expect("the attack");
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.set_body(bear.clone());
+        let worn = |mind: &TreeMind, at_ms| bear.worn(mind.worn_body(at_ms));
+        assert_eq!(worn(&mind, 0), FOUR_LEGS, "its own from its spawn");
+
+        mind.state.open_windows(&ai, &[], stands_up, 0, None, false);
+        mind.state.end_attack(UP_MS - 1);
+        mind.state.worn.settle(PLAY_MS);
+        assert_eq!(worn(&mind, PLAY_MS), FOUR_LEGS, "cut off before the clip");
+
+        mind.state
+            .open_windows(&ai, &[], stands_up, PLAY_MS, None, false);
+        mind.state.worn.settle(PLAY_MS + UP_MS - 1);
+        assert_eq!(worn(&mind, PLAY_MS + UP_MS - 1), FOUR_LEGS);
+        mind.state.end_attack(PLAY_MS + UP_MS);
+        assert_eq!(worn(&mind, LATER_MS), TWO_LEGS, "past the end");
+        assert_eq!(worn(&mind, PLAY_MS), FOUR_LEGS, "as a client shows it late");
+
+        mind.state
+            .open_body_changes(&ai, std::iter::once(&unknown), LATER_MS);
+        mind.state.worn.settle(DOWN_MS);
+        assert_eq!(worn(&mind, DOWN_MS), TWO_LEGS, "it has no such body");
+
+        let ahead = |metres| Position {
+            y: START.y + metres,
+            ..START
+        };
+        let stop_m = |mind: &TreeMind| {
+            let end = mind
+                .state
+                .short_of(START, ahead(PLAYER_M), ahead(PLAYER_M), 0.0);
+            end.horizontal_distance(ahead(PLAYER_M))
+        };
+        let upright_m = stop_m(&mind);
+        assert!(
+            (upright_m - TWO_LEGS.radius_m - PLAYER_RADIUS_M).abs() < 1e-3,
+            "{upright_m}"
+        );
+        mind.state
+            .open_body_changes(&ai, std::iter::once(&down), DOWN_MS);
+        mind.state.worn.settle(DOWN_MS + UP_MS);
+        assert_eq!(worn(&mind, DOWN_MS + UP_MS), FOUR_LEGS);
+        let nose_m = FOUR_LEGS.offset_m[1] + FOUR_LEGS.half_line_m[1] + FOUR_LEGS.radius_m;
+        let lying_m = stop_m(&mind);
+        assert!(
+            (lying_m - nose_m - PLAYER_RADIUS_M).abs() < 1e-3,
+            "{lying_m}"
+        );
+    }
+
     /// a `DisableCollision` clip lets the mob through the player's body while it runs, as retail's
     /// scarab charge (14 of 18 end in the player)
     #[test]
@@ -8385,7 +8583,7 @@ mod tests {
         for (at_ms, off) in [(400, false), (500, true), (900, true), (1_000, false)] {
             assert_eq!(mind.passed_bodies(at_ms), off, "shown later, at {at_ms}");
         }
-        mind.state.end_attack();
+        mind.state.end_attack(700);
         assert!(!mind.state.passes_bodies(700), "the action ended");
         let mut end_of_walk = |kind| {
             mind.state.motion = Some(Motion {
@@ -11222,6 +11420,91 @@ mod tests {
         );
         assert!((first_loss(false, STAG) - large).abs() < 1e-3, "a beast");
         assert!((first_loss(true, STAG) - large).abs() < 1e-3, "both: once");
+    }
+
+    /// a mammoth lies behind its place from 1.5 s to 5.1 s of its stagger
+    #[test]
+    fn a_stagger_changes_the_body_by_its_clips() {
+        use super::test_support::{test_ai_with, test_stagger_ai_data};
+        const DOWN_S: f32 = 1.5;
+        const UP_S: f32 = 5.1;
+        const LATER_MS: u64 = 20_000;
+        const MOST_HITS: u64 = 20;
+        /// A great sword heavy: 60 x 1.85.
+        const HEAVY_STAGGER: f32 = 111.0;
+        const GUARD: MobGuard = MobGuard {
+            stamina_max: 250.0,
+            stamina_initial: 250.0,
+            regen_per_s: 0.0,
+            mitigation: 0.0,
+            beast: false,
+        };
+        let mut data = test_stagger_ai_data();
+        let (kind, named) = (data.intern(BODY_CLIP), data.intern(BODY_NAME_PARAM));
+        let clips = [(DOWN_S, "Staggered"), (UP_S, "Default")].map(|(start_s, name)| ProcWindow {
+            kind,
+            start_s,
+            end_s: None,
+            params: vec![(named, data.intern(name))],
+            shapes: Vec::new(),
+        });
+        let stagger = data.name_id(STAGGER_ACTION).expect("stagger name");
+        data.cage_actions
+            .iter_mut()
+            .find(|cage| cage.action == stagger)
+            .expect("stagger action")
+            .variants[0]
+            .windows
+            .extend(clips.clone());
+        let ai = test_ai_with(data, &[]);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.set_guard(GUARD);
+        mind.set_body(CreatureBody {
+            own: DEFAULT_MOB_BODY,
+            named: vec![("Staggered".to_owned(), DEFAULT_MOB_BODY)],
+        });
+        let ground = FlatGround(GROUND_Z);
+        let mut at = START;
+        mind.step(
+            &ai,
+            &mut at,
+            &Surroundings {
+                now_ms: 0,
+                seen: &[],
+                ground: &ground,
+                health_share: 1.0,
+                entity: 1,
+                mobs: &[],
+                held: None,
+                paths: None,
+            },
+        );
+        let staggered_ms = (1..=MOST_HITS)
+            .find(|now_ms| {
+                mind.grit_hit(&ai, (at, None), *now_ms, HEAVY_STAGGER, None)
+                    == Some(GritHit::Staggered)
+            })
+            .expect("a stagger");
+        for (after_ms, worn) in [
+            (0, None),
+            (1_499, None),
+            (1_500, Some(0)),
+            (5_099, Some(0)),
+            (5_100, None),
+        ] {
+            let now_ms = staggered_ms + after_ms;
+            // as a stun in the middle of it does
+            mind.state.end_attack(now_ms);
+            assert_eq!(mind.worn_body(now_ms), worn, "{after_ms} ms into it");
+        }
+        mind.state.open_body_changes(&ai, clips.iter(), LATER_MS);
+        mind.state.next_tick_ms = u64::MAX;
+        mind.state.reaction_until_ms = None;
+        assert!(!mind.due(LATER_MS + 1_499));
+        assert!(mind.due(LATER_MS + 1_500), "the change comes on its time");
+        mind.died(&ai, START, LATER_MS + 1_000);
+        mind.state.worn.settle(LATER_MS + 1_500);
+        assert_eq!(mind.worn_body(LATER_MS + 1_500), None, "it died before");
     }
 
     /// A staggered mob plays the stagger its `ChangeActionFragment` picks by the side it was
