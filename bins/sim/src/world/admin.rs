@@ -336,7 +336,8 @@ impl SimWorld {
     }
 
     /// Takes all of the player's health as a hit of itself, so its client sees the death. A kill
-    /// is the GM's will over god mode: it ends god mode (the log line says so), which stays off.
+    /// is the GM's will over god mode: it ends god mode (the log line says so), which stays off, and
+    /// the shield of a cutscene.
     fn kill_player(&mut self, entity: u64, now_ms: u64) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
@@ -354,6 +355,7 @@ impl SimWorld {
             self.world.entity_mut(target).remove::<GodMode>();
             tracing::info!(player = entity, "GM kill: god mode is off");
         }
+        self.end_cutscene_shield(target);
         match self.apply_hit(entity, entity, health, 0, now_ms) {
             Some(_) => AdminReply::Done,
             None => AdminReply::Failed {
@@ -1011,6 +1013,22 @@ mod tests {
             .expect("player");
         assert!(!player.dead);
         assert_eq!((player.x, player.y), (TARGET.x, TARGET.y));
+    }
+
+    #[test]
+    fn a_kill_goes_through_the_shields_of_a_cutscene_and_a_dodge() {
+        let mut world = admitted();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.cutscene_shielded = true;
+            player.action_shields = nw_messages::Shields::one(true);
+        }
+        assert_eq!(
+            world.admin(&command(AdminAction::Kill { entity: PLAYER }), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(health(&mut world), 0);
     }
 
     #[test]

@@ -15,7 +15,7 @@
 use bevy_ecs::entity::Entity;
 use nw_messages::{DamageDealtMsg, OnDamageMsg, ServerMessage};
 
-use super::attack::Vitals;
+use super::attack::{MobHitStyle, Vitals};
 use super::{Player, SimWorld, send_now};
 
 /// The drop at which the fit's damage starts, metres.
@@ -105,11 +105,9 @@ impl SimWorld {
     /// ([`SimWorld::takes_no_damage`]); one in a shielding cutscene does when the row [`FALL_ROW`]
     /// ignores shields, as retail's has it.
     fn fall_hurts(&mut self, entity: Entity, number: u64, share: f64, now_ms: u64) {
-        let ignores_shields = self
-            .combat
-            .data
-            .attack(FALL_ROW)
-            .is_some_and(|row| row.ignores_shields);
+        let row = self.combat.data.attack(FALL_ROW);
+        let ignores_shields = row.is_some_and(|row| row.ignores_shields);
+        let style = row.map(MobHitStyle::of_area);
         if self.takes_no_damage(entity, ignores_shields) {
             return;
         }
@@ -138,7 +136,7 @@ impl SimWorld {
                 .world
                 .get::<Vitals>(entity)
                 .map_or(0, |vitals| vitals.health.current());
-            self.apply_hit(number, number, lethal, 0, now_ms);
+            self.apply_hit_with(number, number, lethal, 0, now_ms, style.as_ref());
             return;
         };
         // Health of a few thousand: f32 holds it.
@@ -220,6 +218,43 @@ mod tests {
         world.world.entity_mut(entity).remove::<GodMode>();
         world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
         assert!(health(&world) < full, "without it the fall hurts");
+    }
+
+    /// the player row `Fall` has `IgnoreInvulnerable`, for a small fall and for a deadly one
+    #[test]
+    fn a_deadly_fall_goes_through_the_shields_of_a_cutscene_and_a_dodge() {
+        use std::sync::Arc;
+
+        use nw_content::combat::AttackRow;
+
+        use crate::combat::test_support::{test_data_of, test_source};
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        const LEFT: u32 = 1;
+        let mut source = test_source();
+        let fall = AttackRow {
+            damage_id: FALL_ROW.to_owned(),
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        };
+        source.attacks.push(fall);
+        let mut world = world_with_spawns(Vec::new());
+        world.combat.data = Arc::new(test_data_of(source));
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.cutscene_shielded = true;
+            player.action_shields = nw_messages::Shields::one(true);
+        }
+        {
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let max = vitals.health.max();
+            vitals.health.take(max - LEFT);
+        }
+        world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
+        let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+        assert_eq!(vitals.health.current(), 0);
     }
 
     #[test]

@@ -1215,8 +1215,8 @@ mod tests {
     }
 
     /// retail: 12 of 12 pit hits of the whole max health killed at once, never by death's door;
-    /// the recap names no killer and ends with the effect. by the row, a cutscene's shield does
-    /// not stop it
+    /// the recap names no killer and ends with the effect. by the row, neither a cutscene's shield
+    /// nor a dodge stops it
     #[test]
     fn a_pit_kills_a_player_at_once() {
         use nw_messages::ServerMessage;
@@ -1231,6 +1231,7 @@ mod tests {
             let (mut world, entity) = world_in_area(PIT, &columns);
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             player.cutscene_shielded = true;
+            player.action_shields = nw_messages::Shields::one(true);
             world.tick_effect_areas();
             world.tick_status_effects(NOW);
             let vitals = world.world.get::<Vitals>(entity).expect("vitals");
