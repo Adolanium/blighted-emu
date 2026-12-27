@@ -1039,6 +1039,9 @@ mod local_data_tests {
                     );
                 }
                 asked.push(in_part);
+                // each part in the next sim: the time of the fall goes along
+                let packed = template().pack(&runner).unwrap();
+                runner = template().unpack(PLAYER_ENTITY, &packed).unwrap();
             }
             asked
         };
