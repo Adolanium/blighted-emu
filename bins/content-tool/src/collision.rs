@@ -635,21 +635,6 @@ struct SolidEntity {
     nav_obstacle: Option<NavObstacleOrigin>,
 }
 
-impl SolidEntity {
-    /// It takes its shape from a mesh.
-    fn has_mesh_shape(&self) -> bool {
-        matches!(
-            self.source,
-            None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
-        )
-    }
-
-    /// It is a mesh of its slice before the harvest.
-    fn is_standing_mesh(&self) -> bool {
-        self.state != Some(SliceState::Depleted) && self.has_mesh_shape()
-    }
-}
-
 /// What one slice holds that the collision needs.
 #[derive(Debug, Clone, Default)]
 struct SliceSolids {
@@ -723,19 +708,8 @@ struct VariationBinding {
     column: String,
 }
 
-impl VariationBinding {
-    /// The value that variant `row` gives; `None` for an empty one.
-    fn value_in<'a>(&self, row: &'a HashMap<String, String>) -> Option<&'a str> {
-        row.get(&self.column)
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-    }
-}
-
 /// Every variation table by id: each variant by id, its values by column.
 type VariationTables = HashMap<String, HashMap<String, HashMap<String, String>>>;
-/// The slice data of a level's regions, by region folder.
-type RegionMetas = HashMap<String, HashMap<SliceVariant, Arc<SliceMeta>>>;
 
 /// One entity of a slice as read.
 #[derive(Debug, Default)]
@@ -2162,8 +2136,6 @@ struct Pending {
     /// The region's slice data of a distribution row's slice and variant: its meshes when no
     /// variation table holds the variant.
     meta: Option<Arc<SliceMeta>>,
-    /// The region's slice data says that the variant has no collision.
-    without_collision: bool,
     /// The GDE id of the level entity it is: a capital's, or a slice's that a spawner places as
     /// the level loads ([`BodyEntity`]); `None` for a chunk, a distribution row and a slice
     /// placed later.
@@ -2377,13 +2349,12 @@ fn level_collision(
     layout: &ContentLayout,
 ) -> Result<(LevelCollision, BodyOrigins, CollisionReport), CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
-    let metas = region_metas(index, level)?;
-    let mut placements = level_placements(index, level, &metas)?;
+    let mut placements = level_placements(index, level)?;
     let mut report = CollisionReport {
         level: level.to_owned(),
         ..CollisionReport::default()
     };
-    let rows = distribution_placements(index, level, &catalog, layout, &metas, &mut report)?;
+    let rows = distribution_placements(index, level, &catalog, layout, &mut report)?;
     placements.extend(rows);
     let server_placed = server_placed_slices(level, layout)?;
     placements.extend(at_own_origins(&server_placed));
@@ -2526,7 +2497,6 @@ fn at_own_origins(slices: &[AssetKey]) -> impl Iterator<Item = Pending> + '_ {
         deferred: Some(deferred),
         variant: None,
         meta: None,
-        without_collision: false,
         entity: None,
         kind: PlacementKind::Generated,
         distribution_row: None,
@@ -2811,11 +2781,10 @@ pub struct LevelVolumes {
 pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes, CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
     let names = Names::new();
-    let mut pending: Vec<(AssetKey, Affine, usize, Option<u64>)> =
-        level_placements(index, level, &RegionMetas::new())?
-            .into_iter()
-            .map(|placed| (placed.slice, placed.place, 0, placed.entity))
-            .collect();
+    let mut pending: Vec<(AssetKey, Affine, usize, Option<u64>)> = level_placements(index, level)?
+        .into_iter()
+        .map(|placed| (placed.slice, placed.place, 0, placed.entity))
+        .collect();
     let mut read_by_slice: HashMap<AssetKey, SliceVolumes> = HashMap::new();
     let mut found = LevelVolumes::default();
     while !pending.is_empty() {
@@ -2955,10 +2924,19 @@ fn collide(
                 if !meta.has_collision {
                     report.slice_data_without_collision += 1;
                 }
-                let slot = solids.bodies.iter().find(|body| body.is_standing_mesh());
-                for body in solids.bodies.iter().filter(|body| {
-                    body.state != Some(SliceState::Depleted) && !body.is_standing_mesh()
-                }) {
+                let mesh_slot = |body: &&SolidEntity| {
+                    body.state != Some(SliceState::Depleted)
+                        && matches!(
+                            body.source,
+                            None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
+                        )
+                };
+                let slot = solids.bodies.iter().find(mesh_slot);
+                for body in solids
+                    .bodies
+                    .iter()
+                    .filter(|body| body.state != Some(SliceState::Depleted) && !mesh_slot(body))
+                {
                     if let Some(source) = &body.source {
                         placed_solids.push(PlacedSolid {
                             place: compose(&pending.place, &body.place),
@@ -3002,9 +2980,7 @@ fn collide(
             }
             for body in &solids.bodies {
                 let body = match (row, &solids.variation) {
-                    (Some(Some(row)), Some(variation)) => {
-                        varied(body, variation, row, pending.without_collision)
-                    }
+                    (Some(Some(row)), Some(variation)) => varied(body, variation, row),
                     _ => Some(body.clone()),
                 };
                 let Some(body) = body else {
@@ -3055,7 +3031,6 @@ fn collide(
                     deferred,
                     variant: None,
                     meta: None,
-                    without_collision: false,
                     entity,
                     kind: PlacementKind::Spawned { by: placement },
                     distribution_row: None,
@@ -3168,41 +3143,38 @@ fn variation_tables(index: &PakIndex) -> Result<VariationTables, CollisionError>
 
 /// `body` as variant `row` of `variation` shows it: `None` when the variant has it hidden (no
 /// static collision); its mesh, collision asset, scale and translation as the variant's columns
-/// set them (`VariationDataComponent` bindings; an empty value keeps the slice's). A body of the
+/// set them (`VariationDataComponent` bindings; an empty value keeps the slice's, but an empty
+/// `Change Mesh` value leaves it no mesh). A body of the
 /// depleted state keeps it: it stands while its row is depleted ([`deferred_state`]). Observed
 /// (`slices/gatherables/master_tree.dynamicslice`): the tree's `Depleted` entity holds a mesh
 /// and a rigid body, and its `Change Mesh` binding takes the row's `DepletedMesh` (the stump);
 /// the `Depleted` mesh of `master_stones` has no rigid body.
 ///
-/// A variant that sets a mesh and is `without_collision` ([`Pending::without_collision`]) has no
-/// solid mesh before the harvest, also not one that no column names. Observed (retail captures):
-/// players stood inside the foot mesh that `master_alchemy` has for every herb.
+/// Observed (client, `FUN_1442d6ed0`, `Change Mesh`): an empty value sets a null mesh. The slices'
+/// own mesh loads by itself only with `Load Mesh On Activate`, which these entities have off
+/// (`FUN_140bb0160`). So the foot of `master_alchemy` (`BaseMesh`, column `DepletedMesh`) stands
+/// under a magic plant, not at a herb; retail players stand inside it there.
 fn varied(
     body: &SolidEntity,
     variation: &Variation,
     row: &HashMap<String, String>,
-    without_collision: bool,
 ) -> Option<SolidEntity> {
-    let sets_a_mesh = || {
-        variation
-            .bindings
-            .iter()
-            .any(|binding| binding.action == CHANGE_MESH && binding.value_in(row).is_some())
-    };
-    if without_collision && body.is_standing_mesh() && sets_a_mesh() {
-        return None;
-    }
     let bindings = || {
         variation
             .bindings
             .iter()
             .filter(|binding| Some(binding.entity) == body.entity)
     };
+    let value_of = |binding: &VariationBinding| {
+        row.get(&binding.column)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    };
     // A body with the static-collision flag has collision only when its variant sets it.
     let hidden = bindings()
         .filter(|binding| binding.action == SET_STATIC_COLLISION)
         .any(|flag| {
-            !flag.value_in(row).is_some_and(|value| {
+            !value_of(flag).is_some_and(|value| {
                 TRUE_VALUES
                     .iter()
                     .any(|truth| value.eq_ignore_ascii_case(truth))
@@ -3212,14 +3184,24 @@ fn varied(
         return None;
     }
     let mut varied = body.clone();
+    let has_mesh_shape = matches!(
+        body.source,
+        None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
+    );
+    // the mesh of the slice never loads for an empty mesh cell
+    if has_mesh_shape
+        && bindings().any(|binding| binding.action == CHANGE_MESH && value_of(binding).is_none())
+    {
+        varied.source = None;
+    }
     for binding in bindings() {
-        let Some(value) = binding.value_in(row) else {
+        let Some(value) = value_of(binding) else {
             continue;
         };
         let action = binding.action.as_str();
         match action {
             CHANGE_MESH => {
-                if varied.has_mesh_shape() {
+                if has_mesh_shape {
                     varied.source = Some(ShapeSource::MeshPath(pak_path(value)));
                 }
             }
@@ -3256,67 +3238,15 @@ pub(crate) fn level_slice_places(
     index: &PakIndex,
     level: &str,
 ) -> Result<Vec<(AssetKey, Affine)>, CollisionError> {
-    Ok(level_placements(index, level, &RegionMetas::new())?
+    Ok(level_placements(index, level)?
         .into_iter()
         .map(|placed| (placed.slice, placed.place))
         .collect())
 }
 
-/// The folder of the regions of `level`.
-fn regions_folder(level: &str) -> String {
-    format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}{REGIONS_DIR}")
-}
-
-/// The region folder of the pak entry `path` under the regions folder `folder`.
-fn region_of<'a>(folder: &str, path: &'a str) -> Option<&'a str> {
-    path.strip_prefix(folder)?.split(PATH_SEPARATOR).next()
-}
-
-/// The slice data of each region of `level` that has it.
-fn region_metas(index: &PakIndex, level: &str) -> Result<RegionMetas, CollisionError> {
-    let folder = regions_folder(level);
-    let files =
-        index.paths(|path| path.starts_with(&folder) && path.ends_with(REGION_SLICE_DATA_FILE));
-    let mut metas = RegionMetas::new();
-    for (path, read) in index.read_each(&files, |path, bytes| {
-        parse_slice_meta(&bytes).map_err(|source| CollisionError::SliceMeta {
-            path: path.to_owned(),
-            source,
-        })
-    }) {
-        if let Some(region) = region_of(&folder, &path) {
-            let of_region = read??
-                .into_iter()
-                .map(|(variant, meta)| (variant, Arc::new(meta)))
-                .collect();
-            metas.insert(region.to_owned(), of_region);
-        }
-    }
-    Ok(metas)
-}
-
-/// The slice data that `metas` holds of variant `variant` of `slice` in `region`; `None` without
-/// a variant.
-fn variant_meta<'a>(
-    metas: &'a RegionMetas,
-    region: &str,
-    slice: &str,
-    variant: &str,
-) -> Option<&'a Arc<SliceMeta>> {
-    if variant.is_empty() {
-        return None;
-    }
-    metas.get(region)?.get(&SliceVariant::of(slice, variant))
-}
-
-/// The slice placements of a level: its capitals, with the collision flags of `metas`, and its
-/// chunks.
-fn level_placements(
-    index: &PakIndex,
-    level: &str,
-    metas: &RegionMetas,
-) -> Result<Vec<Pending>, CollisionError> {
-    let folder = regions_folder(level);
+/// The slice placements of a level: its capitals and its chunks.
+fn level_placements(index: &PakIndex, level: &str) -> Result<Vec<Pending>, CollisionError> {
+    let folder = format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}{REGIONS_DIR}");
     let files = index.paths(|path| {
         path.starts_with(&folder)
             && (path.ends_with(CAPITALS_EXTENSION) || path.ends_with(CHUNKS_EXTENSION))
@@ -3332,13 +3262,12 @@ fn level_placements(
         .cloned()
         .collect();
     let mut pending = Vec::new();
-    for (path, read) in index.read_each(&capital_files, |path, bytes| {
+    for (_, read) in index.read_each(&capital_files, |path, bytes| {
         parse_capitals(&bytes).map_err(|source| CollisionError::Json {
             path: path.to_owned(),
             source,
         })
     }) {
-        let region = region_of(&folder, &path).unwrap_or_default();
         for capital in read?? {
             if capital.slice_name == PLOT_SLICE {
                 continue;
@@ -3349,21 +3278,13 @@ fn level_placements(
                     capital.scale.unwrap_or(1.0),
                     capital.position,
                 );
-                let variant = capital.variant_name.as_deref();
-                let meta = variant_meta(
-                    metas,
-                    region,
-                    &capital.slice_name,
-                    variant.unwrap_or_default(),
-                );
                 pending.push(Pending {
                     slice,
                     place,
                     depth: 0,
                     deferred: None,
-                    variant: variant.map(Arc::from),
+                    variant: capital.variant_name.as_deref().map(Arc::from),
                     meta: None,
-                    without_collision: meta.is_some_and(|meta| !meta.has_collision),
                     entity: capital_id(&capital.id),
                     kind: PlacementKind::Capital,
                     distribution_row: None,
@@ -3386,7 +3307,6 @@ fn level_placements(
                 deferred: None,
                 variant: None,
                 meta: None,
-                without_collision: false,
                 entity: None,
                 kind: PlacementKind::Chunk,
                 distribution_row: None,
@@ -3399,8 +3319,7 @@ fn level_placements(
 /// The placements of the trees and stones of `level`'s regions (their `region.distribution`
 /// files): each row's slice (by its path among the catalog's slices) and variant, on the terrain
 /// of the level's world file or on its water (the world and water files of `layout`, which the
-/// `world` and `water` builds write first; a level without a water file has only its terrain),
-/// with the slice data `metas` of its variant.
+/// `world` and `water` builds write first; a level without a water file has only its terrain).
 ///
 /// # Errors
 ///
@@ -3411,10 +3330,9 @@ fn distribution_placements(
     level: &str,
     catalog: &[u8],
     layout: &ContentLayout,
-    metas: &RegionMetas,
     report: &mut CollisionReport,
 ) -> Result<Vec<Pending>, CollisionError> {
-    let folder = regions_folder(level);
+    let folder = format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}{REGIONS_DIR}");
     let files = index.paths(|path| path.starts_with(&folder) && path.ends_with(DISTRIBUTION_FILE));
     let mut files_with_rows = Vec::new();
     for (path, read) in index.read_each(&files, |path, bytes| {
@@ -3434,19 +3352,44 @@ fn distribution_placements(
     let world = WorldFile::load(layout, level)?;
     let water = WaterMap::load(layout, level).ok();
     let slices = slice_assets_in(catalog, "")?;
+    let region_of = |path: &str| {
+        path.strip_prefix(&folder)
+            .and_then(|rest| rest.split(PATH_SEPARATOR).next())
+            .map(str::to_owned)
+    };
+    let meta_files =
+        index.paths(|path| path.starts_with(&folder) && path.ends_with(REGION_SLICE_DATA_FILE));
+    let mut metas_by_region = HashMap::new();
+    for (path, read) in index.read_each(&meta_files, |path, bytes| {
+        parse_slice_meta(&bytes).map_err(|source| CollisionError::SliceMeta {
+            path: path.to_owned(),
+            source,
+        })
+    }) {
+        if let Some(region) = region_of(&path) {
+            metas_by_region.insert(region, read??);
+        }
+    }
     let mut pending = Vec::new();
     for (path, file) in files_with_rows {
-        let Some(region) = region_of(&folder, &path) else {
+        let Some(region) = region_of(&path) else {
             continue;
         };
-        let (Some(origin), Some(cell)) = (region_origin(region), region_cell(region)) else {
+        let (Some(origin), Some(cell)) = (region_origin(&region), region_cell(&region)) else {
             continue;
         };
-        let row_metas: Vec<Option<Arc<SliceMeta>>> = file
+        let metas: Vec<Option<Arc<SliceMeta>>> = file
             .slices
             .iter()
             .zip(&file.variants)
-            .map(|(slice, variant)| variant_meta(metas, region, slice, variant).cloned())
+            .map(|(slice, variant)| {
+                metas_by_region
+                    .get(&region)
+                    .and_then(|metas| metas.get(&SliceVariant::of(slice, variant)))
+                    .filter(|_| !variant.is_empty())
+                    .cloned()
+                    .map(Arc::new)
+            })
             .collect();
         let keys: Vec<Option<AssetKey>> = file
             .slices
@@ -3477,10 +3420,7 @@ fn distribution_placements(
                 depth: 0,
                 deferred: None,
                 variant: variants[slice_index].clone(),
-                meta: row_metas[slice_index].clone(),
-                without_collision: row_metas[slice_index]
-                    .as_ref()
-                    .is_some_and(|meta| !meta.has_collision),
+                meta: metas[slice_index].clone(),
                 entity: None,
                 kind: PlacementKind::Distribution,
                 distribution_row: Some(DistributionRow {
@@ -4516,7 +4456,6 @@ mod tests {
             deferred: None,
             variant: None,
             meta: None,
-            without_collision: false,
             entity,
             kind: PlacementKind::Distribution,
             distribution_row,
@@ -5004,14 +4943,14 @@ mod tests {
             ),
         ]
         .into();
-        let shown = varied(start, &variation, &row, false).expect("the start mesh is shown");
+        let shown = varied(start, &variation, &row).expect("the start mesh is shown");
         assert_eq!(
             shown.source,
             Some(ShapeSource::MeshPath(
                 "objects/trees/oak/oak_a.cgf".to_owned()
             ))
         );
-        let stump = varied(stump, &variation, &row, false).expect("the stump is shown");
+        let stump = varied(stump, &variation, &row).expect("the stump is shown");
         assert_eq!(stump.state, Some(SliceState::Depleted));
         assert_eq!(
             stump.source,
@@ -5019,64 +4958,40 @@ mod tests {
                 "objects/trees/oak/oak_stump_a.cgf".to_owned()
             ))
         );
-        let empty = HashMap::new();
-        assert_eq!(
-            varied(start, &variation, &empty, false).and_then(|body| body.source),
-            Some(ShapeSource::Mesh(([7; GUID_LEN], 0))),
-            "an empty column keeps the slice's mesh"
-        );
     }
 
     #[test]
-    fn a_variant_without_collision_has_no_solid_mesh_until_the_harvest() {
-        const FOOT: u64 = 6;
+    fn an_empty_mesh_cell_leaves_no_mesh() {
         let solids = slice_solids(&gatherable(), &Names::new(), &player_filters("Tree"));
         let variation = solids.variation.clone().expect("variation component");
         let start = &solids.bodies[0];
-        let stump = &solids.bodies[1];
-        // a foot mesh of the slice that no column names
+        // a foot like the one of `master_alchemy`: it stands from the start, its mesh is in the
+        // column of the depleted state
         let foot = SolidEntity {
-            entity: Some(FOOT),
             state: None,
-            ..start.clone()
+            ..solids.bodies[1].clone()
         };
-        let box_shape = SolidEntity {
+        let row = |depleted: &str| -> HashMap<String, String> {
+            [
+                ("StartMesh".to_owned(), r"Objects\Herb_A.cgf".to_owned()),
+                ("DepletedMesh".to_owned(), depleted.to_owned()),
+            ]
+            .into()
+        };
+        let source = |body: &SolidEntity, row: &HashMap<String, String>| {
+            varied(body, &variation, row).expect("not hidden").source
+        };
+        let mesh = |path: &str| Some(ShapeSource::MeshPath(path.to_owned()));
+        let (herb, magic_plant) = (row(""), row(r"Objects\Foot_A.cgf"));
+        assert_eq!(source(start, &herb), mesh("objects/herb_a.cgf"));
+        assert_eq!(source(&foot, &herb), None, "an empty cell");
+        assert_eq!(source(&foot, &HashMap::new()), None, "no such column");
+        assert_eq!(source(&foot, &magic_plant), mesh("objects/foot_a.cgf"));
+        let own_asset = SolidEntity {
             source: Some(ShapeSource::Rnr(([1; GUID_LEN], 100))),
             ..foot.clone()
         };
-        let herb: HashMap<String, String> =
-            [("StartMesh".to_owned(), r"Objects\Herb_A.cgf".to_owned())].into();
-        let stands = |body: &SolidEntity, row: &HashMap<String, String>, without_collision| {
-            varied(body, &variation, row, without_collision).is_some()
-        };
-        for body in [start, &foot] {
-            assert!(!stands(body, &herb, true), "{:?}", body.entity);
-            assert!(stands(body, &herb, false), "{:?}", body.entity);
-        }
-        assert!(stands(stump, &herb, true), "the stump of the harvest");
-        assert!(stands(&box_shape, &herb, true), "no mesh");
-        assert!(
-            stands(&foot, &HashMap::new(), true),
-            "a variant that sets no mesh"
-        );
-    }
-
-    #[test]
-    fn slice_data_counts_for_a_named_variant_only() {
-        const REGION: &str = "r_+01_+02";
-        const SLICE: &str = "gatherables/master_alchemy";
-        let meta = Arc::new(SliceMeta::default());
-        let of_region = ["Herb_A", ""]
-            .map(|variant| (SliceVariant::of(SLICE, variant), Arc::clone(&meta)))
-            .into();
-        let metas: RegionMetas = [(REGION.to_owned(), of_region)].into();
-        let capital = r"Slices\Gatherables\Master_Alchemy.dynamicslice";
-        assert_eq!(variant_meta(&metas, REGION, capital, "herb_a"), Some(&meta));
-        assert_eq!(variant_meta(&metas, REGION, SLICE, ""), None, "no variant");
-        assert_eq!(variant_meta(&metas, "r_+00_+00", SLICE, "herb_a"), None);
-        let folder = regions_folder("a_level");
-        let path = format!("{folder}{REGION}/capitals/towns.capitals.json");
-        assert_eq!(region_of(&folder, &path), Some(REGION));
+        assert_eq!(source(&own_asset, &herb), own_asset.source, "no mesh shape");
     }
 
     #[test]
@@ -5122,9 +5037,9 @@ mod tests {
             ]
             .into()
         };
-        assert_eq!(varied(&body, &variation, &row(""), false), None);
-        assert_eq!(varied(&body, &variation, &row("0"), false), None);
-        let shown = varied(&body, &variation, &row("1"), false).expect("static collision");
+        assert_eq!(varied(&body, &variation, &row("")), None);
+        assert_eq!(varied(&body, &variation, &row("0")), None);
+        let shown = varied(&body, &variation, &row("1")).expect("static collision");
         assert_eq!(
             shown.source,
             Some(ShapeSource::MeshPath("objects/base/sphere.cgf".to_owned()))
