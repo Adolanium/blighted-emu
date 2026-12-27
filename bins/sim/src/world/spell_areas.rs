@@ -1356,7 +1356,7 @@ impl SimWorld {
                         number,
                         trap.damage_row,
                         None,
-                        Pace::area(),
+                        Pace::area(trap.at),
                         now_ms,
                     ));
                 }
@@ -1764,7 +1764,7 @@ impl SimWorld {
                     target,
                     &blast.damage_row,
                     None,
-                    Pace::area().toward(area.centre),
+                    Pace::area(area.centre).toward(area.centre),
                     now_ms,
                 ));
             }
@@ -1800,8 +1800,14 @@ impl SimWorld {
                     area.hit.push(*mob);
                     let hurt = match own_row.as_deref() {
                         Some(row) => {
-                            let result =
-                                self.hit_paced(connection, *mob, row, None, Pace::area(), now_ms);
+                            let result = self.hit_paced(
+                                connection,
+                                *mob,
+                                row,
+                                None,
+                                Pace::area(area.centre),
+                                now_ms,
+                            );
                             let hurt = matches!(result, Ok(AttackOutcome::Hit { .. }));
                             results.push(result);
                             hurt
@@ -1835,7 +1841,7 @@ impl SimWorld {
                             object,
                             &row,
                             None,
-                            Pace::area(),
+                            Pace::area(area.centre),
                             now_ms,
                         ));
                     }
@@ -1913,8 +1919,14 @@ impl SimWorld {
                 area.hit.push(*number);
                 let hurt = match own_row.as_deref() {
                     Some(row) => {
-                        let result =
-                            self.hit_paced(connection, *number, row, None, Pace::area(), now_ms);
+                        let result = self.hit_paced(
+                            connection,
+                            *number,
+                            row,
+                            None,
+                            Pace::area(area.centre),
+                            now_ms,
+                        );
                         let hurt = matches!(result, Ok(AttackOutcome::Hit { .. }));
                         results.push(result);
                         hurt

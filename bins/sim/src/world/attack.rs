@@ -1014,6 +1014,8 @@ struct Strike<'a> {
     headshot: bool,
     /// The hit volume it met ([`Pace::volume`]).
     volume: Option<MetVolume>,
+    /// Where a hit that met no volume comes from ([`Pace::struck_from`]).
+    struck_from: Option<Position>,
     /// It counts in the damage rate check ([`Pace::input`]).
     rated: bool,
     /// its own base damage ([`Pace::base_damage`])
@@ -1050,11 +1052,15 @@ pub(super) struct Pace {
     /// attack's rate (VM 2026-12-10 12:45:54.770, `above_rate` at the Slam).
     pub(super) input: bool,
     /// The hit volume of the target its shape or line met ([`SimWorld::met_volume`]); `None`
-    /// for a target without volumes and for an area hit, which names the torso. Observed: the
-    /// retail hits on the damned name the lowercase CRC-32 of the volume names of their slice
-    /// (`Torso` 1,935 hits, `Head` 910, `Leg_L_Thigh` 476, `Leg_L_Shin` 347, ... in the 2071
-    /// ledgers), and a melee hit names `Head` without the head shot flag.
+    /// for a target without volumes, a pellet and an area hit. Observed: the retail hits on the
+    /// damned name the lowercase CRC-32 of the volume names of their slice (`Torso` 1,935 hits,
+    /// `Head` 910, `Leg_L_Thigh` 476, `Leg_L_Shin` 347, ... in the 2071 ledgers), and a melee
+    /// hit names `Head` without the head shot flag.
     pub(super) volume: Option<MetVolume>,
+    /// The centre of the spell area or trap that hits; `None`: the hit comes from the attacker.
+    /// A hit with no [`Pace::volume`] names the volume of its target nearest this point
+    /// ([`SimWorld::named_hit`]).
+    pub(super) struck_from: Option<Position>,
     /// Where a pull of the hit's row takes a mob: the centre of the spell area that hit it
     /// ([`nw_content::player_abilities::SpellBlast`]); `None`: toward the attacker.
     pub(super) pull_to: Option<Position>,
@@ -1075,6 +1081,7 @@ impl Pace {
             headshot: false,
             input: true,
             volume: None,
+            struck_from: None,
             pull_to: None,
             distance_scale: PLAIN_DAMAGE_FACTOR,
             base_damage: None,
@@ -1086,14 +1093,15 @@ impl Pace {
         Self { volume, ..self }
     }
 
-    /// A hit of the server's own area (an ability's spell area, a placed trap): no attack
-    /// interval, no head shot, no count in the damage rate check.
-    pub(super) const fn area() -> Self {
+    /// A hit of the server's own area (an ability's spell area, a placed trap) with its
+    /// centre at `centre`: no attack interval, no head shot, no count in the damage rate check.
+    pub(super) const fn area(centre: Position) -> Self {
         Self {
             paced: false,
             headshot: false,
             input: false,
             volume: None,
+            struck_from: Some(centre),
             pull_to: None,
             distance_scale: PLAIN_DAMAGE_FACTOR,
             base_damage: None,
@@ -1654,6 +1662,7 @@ impl SimWorld {
                 row: &row,
                 headshot: pace.headshot,
                 volume: pace.volume,
+                struck_from: pace.struck_from,
                 rated: pace.input,
                 base_damage: pace.base_damage,
                 pull_to: pace.pull_to,
@@ -1796,6 +1805,7 @@ impl SimWorld {
             row,
             headshot,
             volume,
+            struck_from,
             rated,
             base_damage,
             pull_to,
@@ -1854,10 +1864,9 @@ impl SimWorld {
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.combat.hit(now_ms, false);
             }
-            self.send_reliable(
-                attacker.clone(),
-                &ServerMessage::DamageDealt(DamageDealtMsg::absorbed(number, target)),
-            );
+            let absorbed = DamageDealtMsg::absorbed(number, target);
+            let absorbed = self.named_hit(absorbed, (entity, target), (volume, struck_from));
+            self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(absorbed));
             self.show_immune(number, target);
             return Ok(AttackOutcome::Hit { target, amount: 0 });
         }
@@ -2032,12 +2041,39 @@ impl SimWorld {
             message
         };
         // A head shot names the volume it met only when that volume is a head shot one.
-        let message = match volume {
-            Some(volume) if !aim.headshot || volume.headshot => message.on_volume(volume.name_crc),
-            _ => message,
+        let message = if aim.headshot && !volume.is_some_and(|volume| volume.headshot) {
+            message
+        } else {
+            self.named_hit(message, (entity, target), (volume, struck_from))
         };
         self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(message));
         Ok(outcome)
+    }
+
+    /// `message` of a hit of player `entity` on `target`, on the hit volume it met. A hit that
+    /// met none (an area hit, a pellet) names the volume of the target nearest the point it
+    /// comes from, `struck_from` or else where the player stands: the client draws the damage
+    /// number of a mob at the volume the hit names, so the torso of a beast without one shows
+    /// none (VM 2026-12-27 20:24:51 and 20:24:53, client trace pid 20087: hammer Q and R on a
+    /// jungle lion named the torso, no number; retail area hits on beasts name their volumes,
+    /// capture `fc9392be8a1b1b73`). Which of them retail names is Unknown; the nearest is ours.
+    fn named_hit(
+        &self,
+        message: DamageDealtMsg,
+        (entity, target): (Entity, u64),
+        (volume, struck_from): (Option<MetVolume>, Option<Position>),
+    ) -> DamageDealtMsg {
+        let volume = volume.or_else(|| {
+            let from = struck_from.or_else(|| {
+                let body = self.world.get::<Body>(entity)?;
+                Some(body.motion.position())
+            })?;
+            self.volume_at(target, from)
+        });
+        match volume {
+            Some(volume) => message.on_volume(volume.name_crc),
+            None => message,
+        }
     }
 
     /// A hit of the taunt row `taunt` of player `entity` (`number`), whose taunts are active, on mob
@@ -2345,6 +2381,7 @@ impl SimWorld {
                         row,
                         headshot: false,
                         volume: None,
+                        struck_from: None,
                         rated: true,
                         base_damage: None,
                         pull_to: None,
@@ -8820,6 +8857,57 @@ pub(super) mod tests {
             crate::combat::test_support::test_scripts(),
         );
         world
+    }
+
+    /// An area hit on a creature names one of its hit volumes, the one nearest the area's
+    /// centre: a torso hit on a beast without one showed no damage number (VM 2026-12-27).
+    #[test]
+    fn an_area_hit_names_a_part_of_the_mob() {
+        use nw_content::creature_animations::{HitVolume, VolumeForm};
+        use nw_formats::objectstream::lowercase_crc32;
+
+        const BACK_MM: i32 = 900;
+        const HEAD_MM: i32 = 1_700;
+        let ball = |name: &str, height_mm: i32| HitVolume {
+            name: name.to_owned(),
+            from_mm: [0, 0, height_mm],
+            to_mm: [0, 0, height_mm],
+            radius_mm: 200,
+            form: VolumeForm::Round,
+            headshot: false,
+            legshot: false,
+        };
+        let mob = mob_entity(0);
+        let mut world = fight();
+        world.mobs.set_bodies(Arc::new(
+            crate::mobs::MobBodies::default().with_hit_volumes(crate::mobs::ByLook::new(
+                [],
+                [(
+                    lowercase_crc32(crate::combat::test_support::TEST_MOB),
+                    Arc::from([ball("Back", BACK_MM), ball("Head", HEAD_MM)]),
+                )],
+            )),
+        ));
+        let stands = world.mobs.get(mob).expect("mob").position;
+        #[allow(clippy::cast_precision_loss, reason = "a few metres")]
+        let centre = Position {
+            z: stands.z + HEAD_MM as f32 / 1_000.0,
+            ..stands
+        };
+        let row = crate::combat::test_support::test_source().attacks[0]
+            .damage_id
+            .clone();
+        world.take_messages();
+        let hit = world.hit_paced(&connection(1), mob, &row, None, Pace::area(centre), NOW);
+        assert!(matches!(hit, Ok(AttackOutcome::Hit { .. })), "{hit:?}");
+        let named: Vec<u32> = messages_to(&world.take_messages(), 1)
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::DamageDealt(dealt) => Some(dealt.u32_d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [lowercase_crc32("Head")]);
     }
 
     /// Reap's pull row (`GreatAxe_JudgementsReach_Pull`, `ImpactDistanceY` -2; build 25810808)

@@ -439,14 +439,18 @@ impl SimWorld {
         };
         let own_table = match &area.caster {
             AreaCaster::Player { connection, .. } => {
-                return Some(self.hit_paced(
-                    connection,
-                    target,
-                    &volume.damage_row,
-                    None,
-                    Pace::area().toward(area.centre).with_base(base_damage),
-                    now_ms,
-                ));
+                return Some(
+                    self.hit_paced(
+                        connection,
+                        target,
+                        &volume.damage_row,
+                        None,
+                        Pace::area(area.centre)
+                            .toward(area.centre)
+                            .with_base(base_damage),
+                        now_ms,
+                    ),
+                );
             }
             AreaCaster::Mob { table } => table.as_deref(),
             AreaCaster::GameMode => None,

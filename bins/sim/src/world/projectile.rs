@@ -1319,6 +1319,8 @@ impl SimWorld {
                     headshot: flown_to && met.0,
                     input: true,
                     volume: met.1.filter(|_| flown_to),
+                    // a splash comes from where the shot lands
+                    struck_from: centre,
                     pull_to: None,
                     // Unknown whether a splash loses damage over distance: it keeps all
                     distance_scale: if flown_to { f64::from(kept) } else { 1.0 },
