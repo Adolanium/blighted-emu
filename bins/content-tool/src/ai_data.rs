@@ -1374,9 +1374,11 @@ fn clip_files(game_dir: &Path) -> Result<HashMap<String, Vec<String>>, ToolError
 /// ([`root_path_on`], [`root_motion`]). Observed (build 25810808, the 155 `.chr` files of the
 /// paks that read, probe `mobroots` of the tools repo's capdecode crate): every skeleton's first
 /// joint is its root (`Xform` in 134, `XFORM` in 8, `xform` in 5, an `xform_..._jnt` in 7,
-/// `vinesMulti_rootJoint` in 1), with no parent and a bind pose at the origin, and its controller
-/// id is the CRC-32 of its name as written. So the root track of a clip is the track
-/// of one of these root ids, and any skeleton of that root gives the same root path.
+/// `vinesMulti_rootJoint` in 1), with no parent, and its controller id is the CRC-32 of its name
+/// as written. So the root track of a clip is the track of one of these root ids, and any skeleton
+/// of that root gives the same root path. The bind pose of the root is at the origin in all but
+/// three of the 108 skeletons of the creatures with hit parts: the armored dragon, the chameleon
+/// and the sulfur dragon hold theirs 0.65 m behind it ([`Skeleton::bind_from_root`]).
 pub(crate) struct RootClips {
     /// The clips by base name; a name that two files share is left out.
     clips: HashMap<String, Caf>,
