@@ -7399,7 +7399,6 @@ pub(super) mod tests {
         );
     }
 
-    /// retail: 248 of 250 fiends died of the hit of their own self destruct
     /// retail (`Tempests_Heart-5f447d152b6eab98`, unix ms 1792088082662): Isabella takes hits again
     /// 31 ms before her own hit kills her
     #[test]
@@ -7419,6 +7418,7 @@ pub(super) mod tests {
         assert!(mob_health(&mut world).current() < full.current());
     }
 
+    /// retail: 248 of 250 fiends died of the hit of their own self destruct
     #[test]
     fn a_mob_dies_of_its_own_hit_and_the_player_takes_none() {
         const MAX_HITS: usize = 10_000;
