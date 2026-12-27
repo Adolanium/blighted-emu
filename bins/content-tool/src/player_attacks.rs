@@ -173,6 +173,10 @@ const MAX_RANGE_FIELD: &str = "m_maxrange";
 const RADIUS_FIELD: &str = "m_projectileradius";
 /// The distance a shot flies before its gravity starts.
 const DROP_AFTER_FIELD: &str = "m_projectileacceldelaydist";
+const COLLIDE_FILTER_FIELD: &str = "m_collidewithfilterstr";
+/// The collision filters of a projectile that no creature's hit volumes stop. Observed: retail
+/// shots with them name each body they pass in their piercing hits and end on none.
+const PASSING_FILTERS: [&str; 2] = ["PhysicsParticles_StaticsAndDynamics", "TerrainCast"];
 const HIT_SCAN_FIELD: &str = "m_ishitscan";
 pub(crate) const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
 pub(crate) const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
@@ -375,6 +379,8 @@ pub struct RangedShot {
     pub radius_m: f32,
     /// How far it flies before gravity starts (`m_projectileAccelDelayDist`), m.
     pub drop_after_m: f32,
+    /// It goes on through the bodies it touches ([`PASSING_FILTERS`]).
+    pub passes_bodies: bool,
     /// It is a hit scan (`m_isHitScan`).
     pub hit_scan: bool,
     /// Where it leaves the shooter, for an attack of [`RETAIL_LAUNCHES`] that fires from the
@@ -469,6 +475,11 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     range_m: range,
                     radius_m: radius,
                     drop_after_m: float(DROP_AFTER_FIELD).unwrap_or(0.0),
+                    passes_bodies: entry
+                        .data
+                        .child(crc(COLLIDE_FILTER_FIELD))
+                        .and_then(|value| value.as_string().ok())
+                        .is_some_and(|filter| PASSING_FILTERS.contains(&filter)),
                     hit_scan,
                     launch,
                     falloff,
@@ -1297,6 +1308,7 @@ pub(crate) fn fragment_attack(
             range_m: shot.range_m,
             radius_m: shot.radius_m,
             drop_after_m: shot.drop_after_m,
+            passes_bodies: shot.passes_bodies,
             flight: Flight {
                 launch: shot.launch,
                 ..flight
@@ -2563,6 +2575,7 @@ mod tests {
             range_m: RANGE_M,
             radius_m: 0.0,
             drop_after_m: 0.0,
+            passes_bodies: false,
             hit_scan: true,
             launch: None,
             falloff: None,
@@ -2697,6 +2710,7 @@ mod tests {
                 range_m,
                 radius_m: 0.0,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 hit_scan: false,
                 launch: None,
                 falloff: None,
@@ -2742,6 +2756,7 @@ mod tests {
                 range_m,
                 radius_m: 0.0,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 flight: FLIGHT,
                 falloff: None,
             },
@@ -2803,6 +2818,7 @@ mod tests {
                     range_m: RANGE_M,
                     radius_m: RADIUS_M,
                     drop_after_m: 0.0,
+                    passes_bodies: false,
                     hit_scan: false,
                     launch: None,
                     falloff: None,
@@ -3115,6 +3131,7 @@ mod tests {
                 range_m: 100.0,
                 radius_m: 0.15,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 hit_scan: false,
                 launch: None,
                 falloff: Some(DamageFalloff {

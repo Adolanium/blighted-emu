@@ -215,6 +215,10 @@ pub enum AttackHit {
         radius_m: f32,
         /// `m_projectileAccelDelayDist`: gravity starts once it flew so far.
         drop_after_m: f32,
+        /// It goes on through the bodies it touches: its `m_collideWithFilterStr` ends it on
+        /// none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passes_bodies: bool,
         /// How it flies.
         flight: Flight,
         /// how it loses damage over distance; `None`: it does not
@@ -831,6 +835,7 @@ mod tests {
                 range_m: 100.0,
                 radius_m: 0.15,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 flight: ARROW,
                 falloff: None,
             }

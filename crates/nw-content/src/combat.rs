@@ -3298,6 +3298,7 @@ mod tests {
             range_m: 100.0,
             radius_m: 0.3,
             drop_after_m: 0.0,
+            passes_bodies: false,
             flight: Some(crate::player_attacks::Flight {
                 base_speed_mps: 20.0,
                 extra_speed_mps: 0.0,

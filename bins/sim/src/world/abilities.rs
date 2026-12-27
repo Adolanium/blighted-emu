@@ -1105,6 +1105,7 @@ impl SimWorld {
             .map_or(Shot::hit_scan(projectile.range_m), |flight| {
                 Shot::projectile(projectile.range_m, projectile.radius_m, flight)
                     .with_drop_after(projectile.drop_after_m)
+                    .with_passing(projectile.passes_bodies)
             })
             .with_splash(splash_m)
             .with_falloff(projectile.falloff);
@@ -2284,6 +2285,7 @@ mod tests {
                 range_m: BOLT_RANGE_M,
                 radius_m: BOLT_RADIUS_M,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 flight: Some(Flight {
                     base_speed_mps: BOLT_SPEED_MPS,
                     extra_speed_mps: 0.0,
@@ -2386,6 +2388,7 @@ mod tests {
                 range_m: ORB_RANGE_M,
                 radius_m: ORB_RADIUS_M,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 flight: Some(Flight {
                     base_speed_mps: ORB_SPEED_MPS,
                     extra_speed_mps: ORB_EXTRA_SPEED_MPS,

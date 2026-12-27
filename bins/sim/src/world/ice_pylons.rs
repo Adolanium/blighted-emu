@@ -656,6 +656,7 @@ impl SimWorld {
             range_m: SHOT_RANGE_M,
             radius_m: SHOT_RADIUS_M,
             drop_after_m: 0.0,
+            passes_bodies: false,
             flight: Some(SHOT_FLIGHT),
             falloff: None,
         };

@@ -766,6 +766,9 @@ pub struct SpellProjectile {
     pub radius_m: f32,
     /// `m_projectileAccelDelayDist`: gravity starts once it flew so far.
     pub drop_after_m: f32,
+    /// It goes on through the bodies it touches: its `m_collideWithFilterStr` ends it on none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passes_bodies: bool,
     /// How it flies; `None` for a hit scan (`m_isHitScan`).
     pub flight: Option<Flight>,
     /// how it loses damage over distance; `None`: it does not
@@ -1057,6 +1060,7 @@ mod tests {
                 range_m: 20.0,
                 radius_m: 0.5,
                 drop_after_m: 0.0,
+                passes_bodies: false,
                 flight: None,
                 falloff: None,
             }),
