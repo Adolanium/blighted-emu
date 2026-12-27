@@ -462,21 +462,32 @@ mod tests {
         assert!((perk.max_mana - 0.25).abs() < 1e-9, "a worn perk's potency");
     }
 
+    fn row(mut cells: serde_json::Value) -> AbilityData {
+        cells["ability_id"] = "row".into();
+        serde_json::from_value(cells).expect("ability row")
+    }
+
     #[test]
     fn a_cooldown_cut_at_an_event_is_no_lasting_share() {
-        assert!((lasting_cooldown(Some(-0.03), None, false) + 0.03).abs() < 1e-9);
-        assert!((lasting_cooldown(Some(-0.03), Some(" "), false) + 0.03).abs() < 1e-9);
-        assert_eq!(
-            lasting_cooldown(Some(-0.05), Some("AbilitySpecific"), false),
-            0.0
-        );
-        assert_eq!(lasting_cooldown(Some(-0.07), Some("All"), false), 0.0);
-        assert_eq!(lasting_cooldown(None, None, false), 0.0);
+        let share = |cells| lasting_cooldown(&row(cells));
+        let held = serde_json::json!({ "cooldown_timer": -0.03 });
+        assert!((share(held) + 0.03).abs() < 1e-9);
+        let at_hit = serde_json::json!({
+            "cooldown_timer": -0.05, "cdr_immediately_options": "AbilitySpecific", "on_hit": true
+        });
+        assert_eq!(share(at_hit), 0.0);
+        // the gear perk: the option and no event stands while held
+        let gear = serde_json::json!({
+            "cooldown_timer": -0.07, "cdr_immediately_options": "All"
+        });
+        assert!((share(gear) + 0.07).abs() < 1e-9);
+        assert_eq!(share(serde_json::json!({})), 0.0);
     }
 
     #[test]
     fn a_potion_perk_leaves_the_ability_cooldowns() {
-        assert_eq!(lasting_cooldown(Some(0.25), None, true), 0.0);
+        let potion = serde_json::json!({ "cooldown_timer": 0.25, "on_used_consumable": true });
+        assert_eq!(lasting_cooldown(&row(potion)), 0.0);
     }
 
     /// The real rows: Focus 25 cuts every cooldown by 3 %; Focus 350 and the Slam's first
