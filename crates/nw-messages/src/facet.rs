@@ -559,10 +559,11 @@ pub enum ClientFacetMsg {
         /// Whether the inventory is open.
         looking: bool,
     },
-    /// 3897: the client gives up: the downed player holds the interact key at death's door.
-    /// One flag after the header (Inferred from the client: its debug command
+    /// 3897: the client asks to die. The give up key at death's door does not send it: that key
+    /// goes out in the input record (Observed: the give up presses of 144 recordings, none with
+    /// this message). One flag after the header (Inferred from the client: its debug command
     /// `nw_requestSuicide`, `FUN_141018f30`, sends one bool, 1 for an argument above 0; its
-    /// death action `FUN_14290a630` sends its `SkipDeathsDoor` value). No retail capture has it.
+    /// death action `FUN_14290a630` sends its `SkipDeathsDoor` value).
     RequestSuicide {
         /// The header (the player's `VitalsComponent`).
         header: FacetHeader,
