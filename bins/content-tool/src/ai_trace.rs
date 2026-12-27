@@ -1235,6 +1235,7 @@ pub(crate) mod tests {
             reactions: None,
             falls: Vec::new(),
             grit_windows: BTreeMap::new(),
+            passes_players: false,
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,

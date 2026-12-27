@@ -1961,7 +1961,7 @@ fn slice_root(bytes: &[u8]) -> Result<Element, String> {
 }
 
 /// The collision filters of the paks of `source`.
-fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataError> {
+pub(crate) fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataError> {
     let entry = HashSet::from([COLLISION_FILTERS_ENTRY.to_owned()]);
     let failed = |reason: String| AiDataError::CollisionFilters(reason);
     let bytes = read_entries(source, &entry)

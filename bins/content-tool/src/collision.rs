@@ -1841,14 +1841,18 @@ impl CollisionFilters {
         if !self.filters.contains_key(mover) {
             return Err(CollisionError::NoFilter(mover.to_owned()));
         }
-        let collides = self.collides(mover);
         Ok(self
             .filters
             .keys()
             .chain(self.categories.get(FLOOR_CATEGORY))
-            .filter(|name| !self.categories(name).is_disjoint(&collides))
+            .filter(|name| self.blocks(name, mover))
             .cloned()
             .collect())
+    }
+
+    /// whether filter `name` blocks the filter `mover` ([`Self::blocking`])
+    pub(crate) fn blocks(&self, name: &str, mover: &str) -> bool {
+        !self.categories(name).is_disjoint(&self.collides(mover))
     }
 }
 
@@ -5505,6 +5509,8 @@ mod tests {
         let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["Static", "Structure", "Terrain"]);
+        assert!(filters.blocks("Structure", "Player"));
+        assert!(!filters.blocks("Empty", "Player"));
     }
 
     #[test]

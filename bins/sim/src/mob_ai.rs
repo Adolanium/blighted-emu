@@ -3024,9 +3024,11 @@ impl MindState {
 
     /// whether its collision with characters is off at `now_ms`
     fn passes_bodies(&self, now_ms: u64) -> bool {
-        self.collision_off_ms
-            .iter()
-            .any(|(from, to)| (*from..*to).contains(&now_ms))
+        self.body.passes_players
+            || self
+                .collision_off_ms
+                .iter()
+                .any(|(from, to)| (*from..*to).contains(&now_ms))
     }
 
     /// keeps when its collision with characters was off, for the clients show it later
@@ -8743,6 +8745,7 @@ mod tests {
         let bear = CreatureBody {
             own: FOUR_LEGS,
             named: vec![("Biped".to_owned(), TWO_LEGS)],
+            passes_players: false,
         };
         let mut data = test_ai_data();
         let (kind, named) = (data.intern(BODY_CLIP), data.intern(BODY_NAME_PARAM));
@@ -11957,6 +11960,7 @@ mod tests {
         mind.set_body(CreatureBody {
             own: DEFAULT_MOB_BODY,
             named: vec![("Staggered".to_owned(), DEFAULT_MOB_BODY)],
+            passes_players: false,
         });
         let ground = FlatGround(GROUND_Z);
         let mut at = START;

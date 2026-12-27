@@ -269,9 +269,13 @@ pub struct CreatureRow {
     /// without such a clip is left out, and so is each of a creature whose grit is its stamina.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
-    /// The radius of its body's capsule, mm: the query shape of its slice's component whose
-    /// filter is an `AICharacterCollider` one (a filter that blocks the player's,
-    /// `default.collisionfilters`); `None` when its slice has none, or the table is older.
+    /// the collision filter of its body does not block a player's (`default.collisionfilters`): a
+    /// player walks through it, as through a tornado. `false` in an older table
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passes_players: bool,
+    /// The radius of its body's capsule, mm: the query shape of its slice's component with a list
+    /// of configs (`m_characterColliderConfigs`); `None` when its slice has none, or the table is
+    /// older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_radius_mm: Option<u32>,
     /// The ground-plane offset of that capsule from the creature's place, mm (right, forward):
@@ -343,6 +347,7 @@ pub struct CreatureAnimation {
     reactions: Option<CreatureReactions>,
     falls: Vec<ReactionRow>,
     grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
+    passes_players: bool,
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
@@ -363,6 +368,11 @@ impl CreatureAnimation {
     /// The gatherable its skinnable corpse is ([`CreatureRow::skin_gatherable`]).
     pub fn skin_gatherable(&self) -> Option<&str> {
         self.skin_gatherable.as_deref()
+    }
+
+    /// whether a player walks through its body ([`CreatureRow::passes_players`])
+    pub fn passes_players(&self) -> bool {
+        self.passes_players
     }
 
     /// The radius of its body's capsule, m ([`CreatureRow::collider_radius_mm`]).
@@ -557,6 +567,7 @@ impl CreatureAnimations {
                         reactions: row.reactions,
                         falls: row.falls,
                         grit_windows: row.grit_windows,
+                        passes_players: row.passes_players,
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
@@ -701,6 +712,7 @@ mod tests {
                 "Attack_Gore".to_owned(),
                 vec![Some([0, 1_000]), None],
             )]),
+            passes_players: false,
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),

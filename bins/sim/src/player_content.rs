@@ -908,6 +908,13 @@ impl MobLooks {
     pub fn bodies(&self, creatures: &CreatureAnimations) -> crate::mobs::MobBodies {
         let body = |asset: &[u8; ASSET_ID_LEN]| {
             let creature = creatures.get(asset)?;
+            if creature.passes_players() {
+                // its slice's radius stops nobody. hits stay on the default one
+                return Some(crate::mobs::CreatureBody {
+                    passes_players: true,
+                    ..crate::mobs::DEFAULT_MOB_BODY.into()
+                });
+            }
             Some(crate::mobs::CreatureBody {
                 own: crate::mobs::MobBody {
                     radius_m: creature.collider_radius_m()?,
@@ -928,6 +935,7 @@ impl MobLooks {
                         (named.name.clone(), body)
                     })
                     .collect(),
+                passes_players: false,
             })
         };
         let vitals_ids: std::collections::BTreeSet<u32> = self

@@ -457,6 +457,9 @@ pub struct CreatureBody {
     pub own: MobBody,
     /// Those that a clip names.
     pub named: Vec<(String, MobBody)>,
+    /// a player walks through it
+    /// ([`nw_content::creature_animations::CreatureRow::passes_players`])
+    pub passes_players: bool,
 }
 
 /// Which body of a creature counts: the place of a named one, or its own.
@@ -471,6 +474,7 @@ impl From<MobBody> for CreatureBody {
         Self {
             own,
             named: Vec::new(),
+            passes_players: false,
         }
     }
 }
@@ -497,6 +501,7 @@ impl CreatureBody {
 static DEFAULT_CREATURE_BODY: CreatureBody = CreatureBody {
     own: DEFAULT_MOB_BODY,
     named: Vec::new(),
+    passes_players: false,
 };
 
 /// The vector `local` (right, forward) of a creature facing `yaw`, on the ground plane (east,
@@ -622,7 +627,7 @@ impl MobBodies {
 
     /// The balls that push a player off a mob of vitals id `vitals_id` that shows slice asset
     /// `asset`, and whether its capsule stops a player too: a creature with balls and no capsule
-    /// of its own has the balls only (a goat).
+    /// in the creature table has the balls only
     fn repulsors(
         &self,
         vitals_id: Option<u32>,
@@ -3635,10 +3640,15 @@ impl Mobs {
         self.tree(entity).map(TreeMind::yaw)
     }
 
-    /// whether the collision of mob `entity` with characters was off at `at_ms`, a moment ago
+    /// whether the collision of mob `entity` with characters was off at `at_ms`, a moment ago, or
+    /// is never on ([`CreatureBody::passes_players`])
     pub fn passed_bodies(&self, entity: u64, at_ms: u64) -> bool {
         self.tree(entity)
             .is_some_and(|mind| mind.passed_bodies(at_ms))
+            || self
+                .bodies
+                .of(self.vitals_of(entity), self.asset(entity))
+                .passes_players
     }
 
     /// Mob `entity` can block with guard `guard` (a test's mob of a type without one).
@@ -7764,6 +7774,7 @@ mod retail_tests {
                 ("Staggered".to_owned(), STAGGERED),
                 ("PounceAttack".to_owned(), POUNCE),
             ],
+            passes_players: false,
         };
         mobs.set_bodies(Arc::new(MobBodies::new(
             [],

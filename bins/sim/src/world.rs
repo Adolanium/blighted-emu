@@ -18501,6 +18501,22 @@ pub(crate) mod tests {
         assert!(gap > -OVERLAP_SLACK_M, "closest {closest} m, gap {gap} m");
     }
 
+    /// a tornado's filter does not block the player's
+    #[test]
+    fn a_player_runs_through_a_creature_that_players_pass() {
+        const THROUGH_M: f32 = 0.2;
+        let mut world = world_for_a_run(0.0);
+        let id = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        let tornado = crate::mobs::CreatureBody {
+            passes_players: true,
+            ..crate::mobs::DEFAULT_MOB_BODY.into()
+        };
+        let bodies = crate::mobs::MobBodies::new([], [(id, tornado)]);
+        world.mobs.set_bodies(Arc::new(bodies));
+        let (closest, _) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
+        assert!(closest < THROUGH_M, "closest {closest} m");
+    }
+
     /// A creature whose capsule lies along its body stops the player along its whole middle
     /// line, on the keys and on the pad: head on at the end of its line, from the side at its
     /// radius. Live 2026-12-12 03:09:33.6: the client stopped a player's mount 1.91 m from the

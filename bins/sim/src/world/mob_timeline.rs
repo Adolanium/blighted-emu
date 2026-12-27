@@ -1849,6 +1849,7 @@ mod tests {
             grit_windows: std::collections::BTreeMap::new(),
             reactions: None,
             falls: Vec::new(),
+            passes_players: false,
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,
