@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The objects of the encounters that take part in the trees of the mobs ([`crate::mobs`]): the
-//! core of Yonas and its marks, and the cannons that Isabella's slice sets up as she comes.
+//! core of Yonas and its marks, and the cannons that Isabella's slice sets up as she comes. The
+//! tagged things of spells are places for the trees too, until they break or go: the small withered
+//! of a brute run to its `Spew` and eat.
 //!
 //! Observed (recordings 857, 957 and 964): three cannons stand from the start of Isabella's
 //! fight to its end.
@@ -54,6 +56,11 @@ impl SimWorld {
     /// The trees forget the objects that went.
     pub(super) fn forget_gone_objects(&mut self) {
         let objects = &self.encounter_objects;
-        self.mobs.keep_objects(|entity| objects.stands(entity));
+        let (shown, things) = (&self.spell_entities, &self.spell_things);
+        self.mobs.keep_objects(|entity| {
+            objects.stands(entity)
+                || shown.iter().any(|(number, _)| *number == entity)
+                    && !things.iter().any(|thing| thing.is_broken(entity))
+        });
     }
 }

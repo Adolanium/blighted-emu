@@ -882,6 +882,9 @@ impl SimWorld {
             if let Some((at, yaw)) = area.entity.and_then(|number| self.spell_walker_at(number)) {
                 (area.centre, area.yaw) = (at, yaw);
             }
+            if let Some(number) = area.entity {
+                self.mobs.move_object(number, area.centre);
+            }
             if !area.ended {
                 results.extend(self.area_pass(&mut area, now_ms));
             }
@@ -1321,6 +1324,8 @@ impl SimWorld {
             }
         });
         self.spell_entities.push((number, until_ms));
+        self.mobs
+            .add_tagged_thing(number, (area.centre, area.yaw), &slice.nw_tags);
         let evicted = self.track_ability_instance(&area.caster, &slice.asset, (number, raw_id));
         Some(SpawnedEntity {
             number,

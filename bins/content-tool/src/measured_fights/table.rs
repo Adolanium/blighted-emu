@@ -12,6 +12,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/catacombs/dryadsiren_boss/catacombs_dryadsirenboss_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Spin_Intro_CAGE_Task"], 0.25, 1.2, 17.9),
             attack(&["Attack_Stab_Kick_CAGE_Task"], 0.23, 0.7, 6.2),
@@ -38,6 +39,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/dynasty_empress/soultrialversion/empress_solo_base_behavior.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Corruption_Blast_CAGE_Task"], 0.18, 0.5, 5.4),
             attack(&["Attack_Corruption_Wave_CAGE_Task"], 0.18, 0.5, 5.2),
@@ -66,6 +68,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/grunt/bloodbeast_basebehavior.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Bite_CAGE_Task"], 0.29, 1.5, 7.0),
             attack(&["Attack_Lunge_CAGE_Task"], 0.26, 3.1, 11.2),
@@ -93,6 +96,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmother_base_behavior.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Slash_Right_CAGE_Task"], 0.32, 2.6, 9.7),
             attack(&["Attack_Slash_Left_CAGE_Task"], 0.29, 2.9, 8.3),
@@ -117,6 +121,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/inquisitor/paramtrees/inquisitor_cleric_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["InqCleric_Holy_Pillar_CAGE_Task"], 0.89, 1.1, 22.5),
             attack(&["InqCleric_Overhead_CAGE_Task"], 0.21, 0.5, 4.5),
@@ -131,6 +136,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/inquisitor/paramtrees/inquisitor_flamekeeper_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["InqFlamekeeper_FlameBlast_CAGE_Task"], 0.52, 1.4, 6.4),
             attack(&["Attack_Swipe_L_CAGE_Task"], 0.41, 1.0, 4.2),
@@ -157,6 +163,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/inquisitor/paramtrees/inquisitor_markswoman_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(
                 &["InqMarkswoman_Crossbow_Normal_CAGE_Task"],
@@ -178,6 +185,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/inquisitor/paramtrees/inquisitor_warden_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["InqWarden_Sweep_L_CAGE_Task"], 0.38, 1.0, 6.2),
             attack(&["InqWarden_Sweep_R_CAGE_Task"], 0.34, 1.0, 6.5),
@@ -203,6 +211,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/isle_of_night/ld/feralghoul_raid_base.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Swipe_R_CAGE_Task"], 0.44, 0.9, 3.5),
             attack(&["Attack_Swipe_L_CAGE_Task"], 0.33, 0.5, 3.6),
@@ -236,6 +245,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/palatineguards/lost_palatineguard_attacklist.behaviortree",
         tag: Some("PalatineGuard_Archer"),
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Piercing_Shot_CAGE_Task"], 0.34, 1.0, 33.1),
             attack(&["Attack_Archer_Shot_CAGE_Task"], 0.35, 1.2, 32.1),
@@ -253,6 +263,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/palatineguards/lost_palatineguard_attacklist.behaviortree",
         tag: Some("PalatineGuard_Halberd"),
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Upperslash_CAGE_Task"], 0.22, 1.8, 7.6),
             attack(&["Attack_Thrust_Combo_Starter_CAGE_Task"], 0.25, 1.6, 5.1),
@@ -277,6 +288,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/palatineguards/lost_palatineguard_attacklist.behaviortree",
         tag: Some("PalatineGuard_Shield"),
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Overhead_Swipe_CAGE_Task"], 0.30, 1.5, 8.1),
             attack(&["Attack_Shield_Bash_CAGE_Task"], 0.32, 1.5, 7.5),
@@ -303,6 +315,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/palatineguards/lost_palatineguard_attacklist.behaviortree",
         tag: Some("PalatineGuard_Swordsman"),
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Whirling_Slash_CAGE_Task"], 0.29, 1.3, 7.0),
             attack(&["Attack_Slash_CAGE_Task"], 0.27, 1.3, 7.1),
@@ -330,6 +343,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_DiseasedFeedingFrenzy_CAGE_Task"], 0.43, 1.3, 4.1),
             attack(&["Attack_SlashLeft_CAGE_Task"], 0.20, 0.7, 5.1),
@@ -347,6 +361,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/spider/spider_melee_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Bite_CAGE_Task"], 0.83, 1.4, 5.6),
             attack(&["Attack_LeapingBite_CAGE_Task"], 0.37, 1.8, 11.0),
@@ -360,6 +375,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/spider/spider_ranged_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_WebShot_CAGE_Task"], 0.77, 1.5, 20.5),
             attack(&["Attack_Bite_CAGE_Task"], 0.68, 1.3, 3.4),
@@ -373,6 +389,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/trials/dracula/trial_quest_dracula_boss_alecksi_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(
                 &[
@@ -409,6 +426,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/upyr/morgaine/morgaine_variable_base.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(
                 &["Morgaine_Attack_Swipe_LR_Projectile_Combo_CAGE_Task"],
@@ -451,6 +469,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/upyr/upyr_baroness_variable_base.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Baroness_Attack_Scream_CAGE_Task"], 0.25, 0.9, 25.2),
             attack(&["Baroness_Spell_Confusion_CAGE_Task"], 0.24, 1.1, 23.3),
@@ -501,6 +520,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/upyr/upyr_consort_variable_base.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(
                 &["Consort_Spell_Projectile_Cast_CAGE_Task"],
@@ -535,6 +555,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/upyr/upyr_guardian_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(
                 &[
@@ -577,6 +598,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/upyr/upyr_thrall_grunt/upyr_thrall_grunt_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Slash_L_CAGE_Task"], 0.31, 1.3, 5.9),
             attack(&["Attack_Slash_R_CAGE_Task"], 0.18, 1.1, 7.2),
@@ -595,6 +617,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/werebeast/paramtrees/wereraven_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Feather_Shot_R_CAGE_Task"], 0.49, 4.3, 24.0),
             attack(&["Attack_Feather_Shot_L_CAGE_Task"], 0.39, 2.7, 22.7),
@@ -615,6 +638,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/werebeast/werebear/werebear_melee_base_overrides.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Uppercut_CAGE_Task"], 0.32, 1.5, 5.0),
             attack(&["Attack_Swipe_R_CAGE_Task"], 0.17, 1.1, 8.5),
@@ -632,6 +656,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/werebeast/werewolf_lord_2nd_base.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Deceptive_Strike_CAGE_Task"], 0.35, 1.3, 11.7),
             attack(&["Attack_Impaling_Shards_CAGE_Task"], 0.13, 0.8, 9.0),
@@ -653,6 +678,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/werebeast/werewolf_lord_base.behaviortree",
         tag: None,
+        rounds: &[],
         attacks: &[
             attack(&["Attack_Deceptive_Strike_CAGE_Task"], 0.31, 0.5, 16.3),
             attack(&["Attack_Bite_CAGE_Task"], 0.24, 0.8, 6.9),

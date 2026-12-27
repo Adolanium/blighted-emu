@@ -125,6 +125,10 @@ const CLOSE_TARGET_M: f32 = IMMEDIATE_VICINITY_M;
 /// 0.6 s before was, as often as one farther out. The age that sorts the choices best is 0.3 s, in
 /// each half of the recordings, and for the player who recorded as for the others (findings
 /// `2026-12-26-mob-trees-against-the-client.md`, section 17). Unknown: how retail does it.
+///
+/// its runs go to that place too. observed (the way of the mob against the line to a player who
+/// moves sideways, 9,134 places in retail runs): 0.26 s old, in each half of the recordings; our
+/// own runs, which went to the place of now, measure 0.00 s
 const SEEN_LATE_MS: u64 = 300;
 /// Longest time one AI step may move a mob, so a stalled tick never makes it jump (our
 /// engineering limit).
@@ -1446,9 +1450,9 @@ struct Motion {
 enum MotionKind {
     /// To a point.
     To(Position),
-    /// To the target: to a point that `around` picks around it (`goal`: the point, and where
-    /// the target was then), picked again when the target moved more than `repath_m` from where
-    /// it was (`m_targetRepathDistance`).
+    /// To the target: to a point that `around` picks around the place the mob knows of it (`goal`:
+    /// the point, and that place then), picked again when that place moved more than `repath_m`
+    /// (`m_targetRepathDistance`).
     Follow {
         goal: Option<(Position, Position)>,
         repath_m: f32,
@@ -1935,6 +1939,8 @@ struct MindState {
     trail: Vec<Position>,
     target: Option<u64>,
     target_at: Option<Position>,
+    /// the place of its target that it knows now ([`SEEN_LATE_MS`])
+    target_known_at: Option<Position>,
     /// Where its target stood when, back to the place it knows now ([`SEEN_LATE_MS`]).
     target_places: VecDeque<(u64, Position)>,
     threat: Threat,
@@ -3251,6 +3257,7 @@ impl MindState {
         let target = self.target.and_then(near).map(|player| {
             let position = self.manual.unwrap_or(player.position);
             let known = self.known_place(around.now_ms, position);
+            self.target_known_at = Some(known);
             let distance_m = known.horizontal_distance(at);
             let gap = yaw_gap(self.yaw, yaw_toward(at, known));
             let reach = if position.horizontal_distance(at) <= CLOSE_TARGET_M {
@@ -3270,6 +3277,7 @@ impl MindState {
         });
         self.target_at = target.map(|target| target.position);
         if target.is_none() {
+            self.target_known_at = None;
             self.reachable_ms = None;
             self.unsure_ms = None;
         }
@@ -4181,7 +4189,8 @@ impl MindState {
     }
 
     /// Picks the point that `kind`, a move of the mob at `at`, goes to around its target at
-    /// `target_at`: a move to the target again when the target has moved on, a flight once.
+    /// `target_at`: a move to the target again when the target has moved on, a flight once. A move
+    /// to the mob's own target goes to the place it knows ([`SEEN_LATE_MS`]).
     fn pick_goal(
         &mut self,
         ai: &MobAi,
@@ -4193,20 +4202,24 @@ impl MindState {
         let Some(target_at) = target_at else {
             return;
         };
+        let known_at = self
+            .target_known_at
+            .filter(|_| self.target_at == Some(target_at))
+            .unwrap_or(target_at);
         match kind {
             MotionKind::Follow {
                 goal,
                 repath_m,
                 around,
             } if goal.is_none_or(|(_, picked_at)| {
-                picked_at.horizontal_distance(target_at) > *repath_m
+                picked_at.horizontal_distance(known_at) > *repath_m
             }) =>
             {
                 let picked = around
                     .and_then(|around| around.params(ai, self.archetype))
-                    .and_then(|params| self.pick_around(ai, at, target_at, params, ground))
-                    .unwrap_or(target_at);
-                *goal = Some((picked, target_at));
+                    .and_then(|params| self.pick_around(ai, at, known_at, params, ground))
+                    .unwrap_or(known_at);
+                *goal = Some((picked, known_at));
             }
             MotionKind::Flight { goal, around } if goal.is_none() => {
                 *goal = around
@@ -4220,7 +4233,8 @@ impl MindState {
     /// Whether the mob at `at` stands where a run to its target ends: within `arrival_m` of the
     /// distances from it at which the run picks its place, or of where the two bodies meet
     /// ([`Self::short_of`]). A boss as wide as the ice golem meets the player over 2 m away, farther
-    /// than its run picks its place: it began its run again in every tick.
+    /// than its run picks its place: it began its run again in every tick. The target's place is
+    /// the one the run would go to ([`SEEN_LATE_MS`]).
     ///
     /// Not at a target on a ledge over it or behind a wall: that run may have a way to walk.
     fn stands_at_target(
@@ -4231,7 +4245,7 @@ impl MindState {
         arrival_m: f32,
         ground: &dyn Ground,
     ) -> bool {
-        let Some(target_at) = self.target_at else {
+        let Some(target_at) = self.target_known_at else {
             return false;
         };
         if !self.reaches_in_height(at, target_at) || walled(ground, at, target_at) {
@@ -4373,6 +4387,7 @@ impl TreeMind {
                 trail: Vec::new(),
                 target: None,
                 target_at: None,
+                target_known_at: None,
                 target_places: VecDeque::new(),
                 threat: Threat::default(),
                 shared: false,
@@ -12250,7 +12265,8 @@ mod tests {
     }
 
     /// A run to a point that the node picks around the target goes where the target goes
-    /// (live 2026-11-23: a skeleton ran to the player's place of 3 s before and hit the air).
+    /// (live 2026-11-23: a skeleton ran to the player's place of 3 s before and hit the air), as
+    /// late as the mob sees it.
     #[test]
     fn a_run_to_a_point_around_the_target_follows_the_target() {
         use super::test_support::TEST_SIGHT_M;
@@ -12304,6 +12320,10 @@ mod tests {
             ..first
         };
         mind.step(&ai, &mut at, &alone_with(STEP_MS, &player(moved), &ground));
+        let goal = mind.state.motion_goal().expect("it still runs");
+        assert!(goal.horizontal_distance(first) < NODE_ARRIVAL_M, "{goal:?}");
+        let seen_ms = STEP_MS + SEEN_LATE_MS;
+        mind.step(&ai, &mut at, &alone_with(seen_ms, &player(moved), &ground));
         let goal = mind.state.motion_goal().expect("it still runs");
         assert!(
             goal.horizontal_distance(moved) < NODE_ARRIVAL_M,

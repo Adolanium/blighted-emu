@@ -28,13 +28,15 @@ use nw_ai::classes::{Class, class_of};
 use nw_ai::data::{Archetype, CageAction, DamageTableRows, Grid, ProcWindow};
 use nw_ai::decode::{DecodeError, TreeDecoder};
 use nw_ai::node::{
-    ActionTarget, CageParams, CooldownOverride, CooldownSpec, Gates, Motion, NavRayCast,
+    ActionTarget, CageParams, CooldownOverride, CooldownSpec, FactOp, Gates, Motion, NavRayCast,
     NavigationParams, Node, NodeId, NodeKind, SelectionMethod, StrafeParams, TargetLimits,
 };
 use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
-use crate::measured_fights::{MeasuredAttack, MeasuredFight, measured_fight};
+use crate::measured_fights::{
+    FightPhase, MeasuredFight, MeasuredRound, measured_fight, timed_rounds,
+};
 use crate::player_attacks::CAST_CLIP;
 use crate::wipes::{Wipes, windows_of};
 
@@ -493,8 +495,9 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 /// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
 ///
 /// The last five are orders of an encounter, or the kill at the end of a longer move (Typhon's
-/// hungry howl, factor 99.99). Observed: in 175 recorded fights of 16 of the kinds
-/// that have them, one creature played one (`Attack_RelicRecall_Fail_NoVoice`, once).
+/// hungry howl, factor 99.99). Observed in the whole recordings: they come at a time of their own,
+/// never as a pick. `Lost_Thorpe` recalls his relic each 38 to 67 s (43 plays, middle 47 s;
+/// [`timed_rounds`] has it), the howl ends five times, a victory follows the death of the target.
 /// `Attack_Sacrifice_Wipe` and `Victory_Wipe` have the factor 999 against every player near,
 /// `Spell_Consume` hits the caster's own side.
 const NON_ATTACK_TASK_MARKERS: [&str; 29] = [
@@ -541,6 +544,8 @@ fn no_standalone_attack(task: &str) -> bool {
 const BB_FULL_BODY_REACTION: &str = "Full_Body_Reaction";
 const BB_HAS_TARGET: &str = "Has_Target";
 const BB_TARGET_DIST: &str = "Target_Dist";
+/// A fact of our own trees: the times of the first moves run ([`first_round_times`]).
+const BB_FIGHT_STARTED: &str = "Fight_Started";
 /// A whole share, in percent.
 const PERCENT: f32 = 100.0;
 const BB_TARGET_VISIBLE: &str = "Target_Visible";
@@ -642,7 +647,7 @@ pub fn fill_missing_trees(
             measured_fight(&first_path, |tag| default_tags.contains(&tag)).filter(|fight| {
                 grid.is_some_and(|grid| {
                     fight.attacks.iter().any(|attack| {
-                        playable_tasks(decoder, archetype, (grid, actions), attack).is_some()
+                        playable_tasks(decoder, archetype, (grid, actions), attack.tasks).is_some()
                     })
                 })
             });
@@ -862,11 +867,10 @@ fn playable_tasks(
     decoder: &TreeDecoder,
     archetype: &Archetype,
     (grid, actions): (&Grid, &[CageAction]),
-    attack: &MeasuredAttack,
+    tasks: &[&str],
 ) -> Option<Vec<NameId>> {
     let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
-    attack
-        .tasks
+    tasks
         .iter()
         .map(|wanted| {
             let (task, action) = grid
@@ -906,11 +910,12 @@ fn attack_parts(decoder: &TreeDecoder, grid: &Grid, task: NameId) -> Vec<NameId>
 }
 
 /// The node that plays the `tasks` of one attack in order, with its `utility`, and the count of
-/// its nodes: in the middle part the creature runs on to its target, or stands for `stands_s`.
+/// its nodes: in the middle part the creature runs on to its target, or stands for a time of
+/// `stands_s`.
 fn attack_in_parts(
     decoder: &mut TreeDecoder,
     tasks: &[NameId],
-    (utility, stands_s): (f32, Option<f32>),
+    (utility, stands_s): (f32, Option<(f32, f32)>),
     (run_nav, empty): (Option<NameId>, NameId),
 ) -> Result<(NodeId, u32), DecodeError> {
     let mut nodes = 1;
@@ -934,11 +939,11 @@ fn attack_in_parts(
         };
         let mut node = decoder.intern_node(step(kind))?;
         nodes += 1;
-        if let Some(seconds) = stands_s.filter(|_| middle) {
+        if let Some((least_s, most_s)) = stands_s.filter(|_| middle) {
             node = decoder.intern_node(step(NodeKind::Timer {
                 child: Some(node),
-                min: Param::literal(Value::Float(seconds)),
-                max: Param::literal(Value::Float(seconds)),
+                min: Param::literal(Value::Float(least_s)),
+                max: Param::literal(Value::Float(most_s)),
                 succeed_on_timeout: true,
             }))?;
             nodes += 1;
@@ -976,6 +981,210 @@ fn stand_in_attack(
     Ok((leaf, 1))
 }
 
+/// The conditions of a measured move: its target's distance, and the phase of the fight.
+fn move_conditions(
+    decoder: &mut TreeDecoder,
+    range_m: Option<(f32, f32)>,
+    phase: Option<FightPhase>,
+) -> Vec<Condition> {
+    let dist_key = decoder.key(BB_TARGET_DIST);
+    let mut conditions = Vec::new();
+    if let Some((least_m, most_m)) = range_m {
+        conditions.push(cond_float(dist_key, CompareOp::GreaterThanOrEqual, least_m));
+        conditions.push(cond_float(dist_key, CompareOp::LessThanOrEqual, most_m));
+    }
+    if let Some(phase) = phase {
+        let ended = Value::Int(i64::from(phase.ended));
+        conditions.push(Condition {
+            // no fact yet: no phase ended
+            left: Param {
+                key: Some(decoder.key(phase.key)),
+                value: Some(Value::Int(0)),
+            },
+            op: CompareOp::Equal,
+            right: Param::literal(ended),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        });
+    }
+    conditions
+}
+
+/// `child` behind a cooldown of its own `name` and time, which a failed child does not start, with
+/// its `utility`.
+fn behind_cooldown(
+    decoder: &mut TreeDecoder,
+    child: NodeId,
+    (name, utility): (&str, f32),
+    (least_s, most_s): (f32, f32),
+) -> Result<NodeId, DecodeError> {
+    let name = decoder.intern(name);
+    decoder.intern_node(Node {
+        name,
+        utility,
+        interruptable: false,
+        kind: NodeKind::Cooldown {
+            child: Some(child),
+            cooldown: CooldownSpec {
+                name,
+                min: Param::literal(Value::Float(least_s)),
+                max: Param::literal(Value::Float(most_s)),
+                override_rule: CooldownOverride::Always,
+            },
+            omit_on_failure: true,
+        },
+    })
+}
+
+/// The name of the time between the moves of round `number`.
+fn round_time(number: usize) -> String {
+    format!("Round{number}")
+}
+
+/// `child` where the fact [`BB_FIGHT_STARTED`] is `started`.
+fn where_the_fight(
+    decoder: &mut TreeDecoder,
+    started: bool,
+    child: NodeId,
+) -> Result<NodeId, DecodeError> {
+    let key = decoder.key(BB_FIGHT_STARTED);
+    let name = decoder.intern("FightStartedGate");
+    decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::BlackboardCondition {
+            child: Some(child),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![cond_bool(key, started)],
+                },
+                continuation: ConditionGroup::default(),
+                interrupt: ConditionGroup::default(),
+            }),
+        },
+    })
+}
+
+/// The step at the start of a fight that starts the time to the first move of each of `rounds`,
+/// the step out of a fight that makes it ready for the next one, and the count of the nodes of
+/// both; `None` when each round starts at once.
+fn first_round_times(
+    decoder: &mut TreeDecoder,
+    rounds: &[MeasuredRound],
+) -> Result<Option<(NodeId, NodeId, u32)>, DecodeError> {
+    let mut steps = Vec::new();
+    for (number, round) in rounds.iter().enumerate() {
+        let Some((least_s, most_s)) = round.first_s else {
+            continue;
+        };
+        let name = decoder.intern(&round_time(number));
+        steps.push(decoder.intern_node(Node {
+            name,
+            utility: 0.0,
+            interruptable: false,
+            kind: NodeKind::SetCooldown(CooldownSpec {
+                name,
+                min: Param::literal(Value::Float(least_s)),
+                max: Param::literal(Value::Float(most_s)),
+                override_rule: CooldownOverride::Always,
+            }),
+        })?);
+    }
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let key = decoder.key(BB_FIGHT_STARTED);
+    let fact_name = decoder.intern(BB_FIGHT_STARTED);
+    let set_started = |decoder: &mut TreeDecoder, started: bool| {
+        decoder.intern_node(Node {
+            name: fact_name,
+            utility: 0.0,
+            interruptable: false,
+            kind: NodeKind::SetFact {
+                key,
+                op: FactOp::Assign,
+                value: Param::literal(Value::Bool(started)),
+            },
+        })
+    };
+    steps.push(set_started(decoder, true)?);
+    // both gates, the order of the steps and the step out of the fight
+    let nodes = u32::try_from(steps.len()).unwrap_or(u32::MAX) + 4;
+    let steps = decoder.intern_children(steps)?;
+    let name = decoder.intern("FightStart");
+    let start = decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::Sequencer(steps),
+    })?;
+    let start = where_the_fight(decoder, false, start)?;
+    let over = set_started(decoder, false)?;
+    let over = where_the_fight(decoder, true, over)?;
+    Ok(Some((start, over, nodes)))
+}
+
+/// Round `number` of a measured fight, and the count of its nodes: behind the time between its
+/// moves, the first move whose own time is over, in its phase and range.
+fn measured_round(
+    decoder: &mut TreeDecoder,
+    archetype: &Archetype,
+    (grid, actions): (&Grid, &[CageAction]),
+    (number, round): (usize, &MeasuredRound),
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<(NodeId, u32), DecodeError> {
+    let mut moves = Vec::with_capacity(round.moves.len());
+    let mut expanded = 0;
+    for (index, wanted) in round.moves.iter().enumerate() {
+        let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), wanted.tasks) else {
+            continue;
+        };
+        let (sequence, nodes) = attack_in_parts(
+            decoder,
+            &tasks,
+            (DEFAULT_UTILITY, wanted.stands_s),
+            (run_nav, empty),
+        )?;
+        let conditions = move_conditions(decoder, wanted.range_m, wanted.phase);
+        let gate_name = decoder.intern("RoundMoveGate");
+        let mut node = decoder.intern_node(Node {
+            name: gate_name,
+            utility: 0.0,
+            interruptable: false,
+            kind: NodeKind::BlackboardCondition {
+                child: Some(sequence),
+                gates: Box::new(Gates {
+                    entry: ConditionGroup {
+                        any: false,
+                        conditions,
+                    },
+                    continuation: ConditionGroup::default(),
+                    interrupt: ConditionGroup::default(),
+                }),
+            },
+        })?;
+        expanded += 1 + nodes;
+        if let Some(again_s) = wanted.again_s {
+            let name = format!("Round{number}Move{index}");
+            node = behind_cooldown(decoder, node, (&name, 0.0), again_s)?;
+            expanded += 1;
+        }
+        moves.push(node);
+    }
+    let children = decoder.intern_children(moves)?;
+    let name = decoder.intern("RoundMoves");
+    let first = decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::Selector(children),
+    })?;
+    let round = behind_cooldown(decoder, first, (&round_time(number), 0.0), round.again_s)?;
+    Ok((round, expanded + 2))
+}
+
 /// The picker of the attacks of a measured fight, and the count of its nodes: behind the pause
 /// between attacks, one of the attacks of this distance by its share. The share of
 /// attacks that the next one follows at once has a way of its own, which leaves no pause.
@@ -986,11 +1195,10 @@ fn measured_attacks(
     fight: &MeasuredFight,
     (run_nav, empty): (Option<NameId>, NameId),
 ) -> Result<(NodeId, u32), DecodeError> {
-    let dist_key = decoder.key(BB_TARGET_DIST);
     let mut picks = Vec::with_capacity(fight.attacks.len());
     let mut expanded = 0;
     for attack in fight.attacks {
-        let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), attack) else {
+        let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), attack.tasks) else {
             continue;
         };
         let (sequence, nodes) = attack_in_parts(
@@ -1000,13 +1208,9 @@ fn measured_attacks(
             (run_nav, empty),
         )?;
         expanded += 1 + nodes;
-        let (least_m, most_m) = attack.range_m;
-        let conditions = vec![
-            cond_float(dist_key, CompareOp::GreaterThanOrEqual, least_m),
-            cond_float(dist_key, CompareOp::LessThanOrEqual, most_m),
-        ];
+        let conditions = move_conditions(decoder, Some(attack.range_m), attack.phase);
         let gate_name = decoder.intern("AttackRange");
-        picks.push(decoder.intern_node(Node {
+        let mut pick = decoder.intern_node(Node {
             name: gate_name,
             utility: attack.weight,
             interruptable: false,
@@ -1021,7 +1225,13 @@ fn measured_attacks(
                     interrupt: ConditionGroup::default(),
                 }),
             },
-        })?);
+        })?;
+        if let Some(time) = attack.time {
+            let name = format!("Own{}", time.name);
+            pick = behind_cooldown(decoder, pick, (&name, attack.weight), time.again_s)?;
+            expanded += 1;
+        }
+        picks.push(pick);
     }
     let children = decoder.intern_children(picks)?;
     let pick_name = decoder.intern("MeasuredAttackSel");
@@ -1038,25 +1248,13 @@ fn measured_attacks(
         },
     })?;
     expanded += 1;
-    let pause_name = decoder.intern("AttackCooldown");
+    if fight.chained >= 1.0 {
+        return Ok((pick, expanded));
+    }
     // A node's utility is the larger of its own and its child's: in percent it is over each
     // attack's share.
-    let mut paused = |share: f32, (least_s, most_s): (f32, f32)| {
-        decoder.intern_node(Node {
-            name: pause_name,
-            utility: share * PERCENT,
-            interruptable: false,
-            kind: NodeKind::Cooldown {
-                child: Some(pick),
-                cooldown: CooldownSpec {
-                    name: pause_name,
-                    min: Param::literal(Value::Float(least_s)),
-                    max: Param::literal(Value::Float(most_s)),
-                    override_rule: CooldownOverride::Always,
-                },
-                omit_on_failure: true,
-            },
-        })
+    let mut paused = |share: f32, pause_s| {
+        behind_cooldown(decoder, pick, ("AttackCooldown", share * PERCENT), pause_s)
     };
     let with_pause = paused(1.0 - fight.chained, fight.pause_s)?;
     if fight.chained <= 0.0 {
@@ -1140,6 +1338,24 @@ fn build_grid_tree(
         expanded += 2;
     }
 
+    let rounds = fight.map_or_else(|| timed_rounds(missing_path), |fight| fight.rounds);
+    let mut fight_over = None;
+    if let Some((start, over, nodes)) = first_round_times(decoder, rounds)? {
+        combat_children.push(start);
+        fight_over = Some(over);
+        expanded += nodes;
+    }
+    for round in rounds.iter().enumerate() {
+        let (round, nodes) = measured_round(
+            decoder,
+            archetype,
+            (grid, actions),
+            round,
+            (chase_nav, empty),
+        )?;
+        combat_children.push(round);
+        expanded += nodes;
+    }
     if let Some(fight) = fight {
         let (picker, nodes) = measured_attacks(
             decoder,
@@ -1415,6 +1631,7 @@ fn build_grid_tree(
         expanded += 1;
     }
     standard_children.push(has_target);
+    standard_children.extend(fight_over);
     if mobile {
         if let Some(node) = subtree_node(decoder, BASEAI_DAMAGE_OUTSIDE_AOI)? {
             standard_children.push(node);
@@ -1679,6 +1896,7 @@ mod unit_tests {
     use nw_ai::node::{Node, NodeKind};
 
     use super::*;
+    use crate::measured_fights::{AttackTime, MeasuredAttack, RoundMove};
 
     fn empty_archetype(
         decoder: &mut TreeDecoder,
@@ -2073,18 +2291,23 @@ mod unit_tests {
         const FIGHT: MeasuredFight = MeasuredFight {
             tree: "warden",
             tag: None,
+            rounds: &[],
             attacks: &[
                 MeasuredAttack {
                     tasks: &CHARGE,
                     weight: 0.4,
                     range_m: (7.0, 29.0),
-                    stands_s: Some(5.0),
+                    stands_s: Some((5.0, 5.0)),
+                    phase: None,
+                    time: None,
                 },
                 MeasuredAttack {
                     tasks: &["Attack_Of_Another_CAGE_Task"],
                     weight: 0.6,
                     range_m: (1.0, 5.0),
                     stands_s: None,
+                    phase: None,
+                    time: None,
                 },
             ],
             chained: 0.0,
@@ -2119,8 +2342,11 @@ mod unit_tests {
             panic!("two attacks");
         };
         let grid = (&grid, actions.as_slice());
-        assert!(playable_tasks(&decoder, &archetype, grid, charge).is_some());
-        assert_eq!(playable_tasks(&decoder, &archetype, grid, other), None);
+        assert!(playable_tasks(&decoder, &archetype, grid, charge.tasks).is_some());
+        assert_eq!(
+            playable_tasks(&decoder, &archetype, grid, other.tasks),
+            None
+        );
         let (_, nodes) = measured_attacks(&mut decoder, &archetype, grid, &FIGHT, (None, empty))
             .expect("the picker");
         assert_eq!(
@@ -2142,6 +2368,271 @@ mod unit_tests {
             "its start leads to its middle and its end"
         );
         assert_eq!(attack_parts(&decoder, grid, middle), [middle]);
+    }
+
+    /// The raid boss `Lost_Twin_Jesters`: no pause after an attack, only the time of each one.
+    #[test]
+    fn an_attack_with_its_own_time_waits_for_it_alone() {
+        const SWIPE_AGAIN_S: (f32, f32) = (4.0, 6.0);
+        const SWIPES: AttackTime = AttackTime {
+            name: "Swipe",
+            again_s: SWIPE_AGAIN_S,
+        };
+        const LEFT: MeasuredAttack = MeasuredAttack {
+            tasks: &["Swipe_L_CAGE_Task"],
+            weight: 0.4,
+            range_m: (0.0, 3.0),
+            stands_s: None,
+            phase: None,
+            time: Some(SWIPES),
+        };
+        const FIGHT: MeasuredFight = MeasuredFight {
+            tree: "warden",
+            tag: None,
+            rounds: &[],
+            attacks: &[
+                LEFT,
+                MeasuredAttack {
+                    tasks: &["Swipe_R_CAGE_Task"],
+                    ..LEFT
+                },
+                MeasuredAttack {
+                    tasks: &["Stomp_CAGE_Task"],
+                    time: Some(AttackTime {
+                        name: "Stomp",
+                        again_s: (10.0, 12.0),
+                    }),
+                    ..LEFT
+                },
+            ],
+            chained: 1.0,
+            pause_s: (0.0, 0.0),
+            run_m: (3.0, 1.6),
+            strafe_m: None,
+        };
+        let mut decoder = TreeDecoder::default();
+        let actions = vec![make_action(
+            &mut decoder,
+            "warden/warden.actionlist",
+            "Swipe",
+            WINDOW_DAMAGE,
+            &[],
+        )];
+        let mut tasks: Vec<_> = FIGHT
+            .attacks
+            .iter()
+            .map(|attack| (decoder.intern(attack.tasks[0]), 0))
+            .collect();
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("warden/warden.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "warden", "warden", Some(0), &[]);
+        let empty = decoder.intern("");
+        let (picker, nodes) = measured_attacks(
+            &mut decoder,
+            &archetype,
+            (&grid, actions.as_slice()),
+            &FIGHT,
+            (None, empty),
+        )
+        .expect("the picker");
+        assert_eq!(
+            nodes,
+            1 + 3 * 4,
+            "the pick, then the time, range, order and step of each attack"
+        );
+        let trees = decoder.finish();
+        let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let NodeKind::UtilitySelector { children, .. } = kind(picker) else {
+            panic!("no pause before the pick: {:?}", kind(picker));
+        };
+        let first = usize::try_from(children.first).expect("a child list");
+        let count = usize::try_from(children.count).expect("a count");
+        let times: Vec<_> = trees.child_ids[first..first + count]
+            .iter()
+            .map(|id| match kind(*id) {
+                NodeKind::Cooldown { cooldown, .. } => cooldown,
+                other => panic!("a time of its own, not {other:?}"),
+            })
+            .collect();
+        let [left, right, stomp] = times.as_slice() else {
+            panic!("three attacks");
+        };
+        assert_eq!(left.name, right.name, "both swipes share a time");
+        assert_ne!(left.name, stomp.name);
+        assert_eq!(left.min, Param::literal(Value::Float(SWIPE_AGAIN_S.0)));
+        assert_eq!(left.max, Param::literal(Value::Float(SWIPE_AGAIN_S.1)));
+    }
+
+    /// The raid boss `Hercyne_Echidna`: her big moves come in turn, each behind a time of its own,
+    /// and half her health changes them.
+    #[test]
+    fn a_round_plays_the_first_move_whose_time_and_phase_are_right() {
+        const UNDER_HALF: FightPhase = FightPhase {
+            key: "Warden_Phase_2",
+            ended: true,
+        };
+        const ROUND_AGAIN_S: (f32, f32) = (15.0, 16.0);
+        const SLAM_AGAIN_S: (f32, f32) = (30.0, 40.0);
+        const ROUND: MeasuredRound = MeasuredRound {
+            again_s: ROUND_AGAIN_S,
+            first_s: None,
+            moves: &[
+                RoundMove {
+                    tasks: &["Roar_CAGE_Task", "Slam_CAGE_Task"],
+                    phase: Some(UNDER_HALF),
+                    range_m: None,
+                    again_s: Some(SLAM_AGAIN_S),
+                    stands_s: None,
+                },
+                RoundMove {
+                    tasks: &["Move_Of_Another_CAGE_Task"],
+                    phase: None,
+                    range_m: None,
+                    again_s: None,
+                    stands_s: None,
+                },
+                RoundMove {
+                    tasks: &["Roar_CAGE_Task"],
+                    phase: None,
+                    range_m: Some((2.0, 9.0)),
+                    again_s: None,
+                    stands_s: None,
+                },
+            ],
+        };
+        let mut decoder = TreeDecoder::default();
+        let actions = vec![make_action(
+            &mut decoder,
+            "warden/warden.actionlist",
+            "Roar",
+            WINDOW_DAMAGE,
+            &[],
+        )];
+        let [roar, slam] = ["Roar_CAGE_Task", "Slam_CAGE_Task"].map(|task| decoder.intern(task));
+        let mut tasks = vec![(roar, 0), (slam, 0)];
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("warden/warden.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "warden", "warden", Some(0), &[]);
+        let empty = decoder.intern("");
+        let (round, nodes) = measured_round(
+            &mut decoder,
+            &archetype,
+            (&grid, actions.as_slice()),
+            (0, &ROUND),
+            (None, empty),
+        )
+        .expect("the round");
+        assert_eq!(
+            nodes, 10,
+            "the round, its choice, the slam's time, gate, order and two steps, the roar's gate, \
+             order and step, less the move of another"
+        );
+
+        let phase = decoder.key(UNDER_HALF.key);
+        let trees = decoder.finish();
+        let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let cooldown = |id| match kind(id) {
+            NodeKind::Cooldown {
+                child, cooldown, ..
+            } => (child.expect("child"), cooldown),
+            other => panic!("a cooldown, not {other:?}"),
+        };
+        let conditions = |id| match kind(id) {
+            NodeKind::BlackboardCondition { gates, .. } => &gates.entry.conditions,
+            other => panic!("a gate, not {other:?}"),
+        };
+        let seconds = |(least_s, most_s): (f32, f32)| {
+            [least_s, most_s].map(|time_s| Param::literal(Value::Float(time_s)))
+        };
+        let (choice, between) = cooldown(round);
+        assert_eq!([between.min, between.max], seconds(ROUND_AGAIN_S));
+        let NodeKind::Selector(children) = kind(choice) else {
+            panic!("the first move that can start");
+        };
+        assert_eq!(children.count, 2);
+        let first = usize::try_from(children.first).expect("a child list");
+        let (slam, own) = cooldown(trees.child_ids[first]);
+        assert_eq!([own.min, own.max], seconds(SLAM_AGAIN_S));
+        assert_ne!(own.name, between.name, "each time runs by itself");
+        let [only] = conditions(slam).as_slice() else {
+            panic!("its phase alone");
+        };
+        assert_eq!(only.left.key, Some(phase));
+        assert_eq!(
+            (only.left.value, only.right),
+            (Some(Value::Int(0)), Param::literal(Value::Int(1))),
+            "with no phase data no phase ended"
+        );
+        assert_eq!(conditions(trees.child_ids[first + 1]).len(), 2, "its range");
+    }
+
+    /// The raid boss `Lost_Thorpe`: his first recall comes about 9 s into the fight, not with its
+    /// start, and so in each next fight.
+    #[test]
+    fn the_first_move_of_a_round_waits_from_the_start_of_the_fight() {
+        const FIRST_S: (f32, f32) = (8.0, 10.0);
+        const AT_ONCE: MeasuredRound = MeasuredRound {
+            again_s: (15.0, 16.0),
+            first_s: None,
+            moves: &[],
+        };
+        const LATER: MeasuredRound = MeasuredRound {
+            first_s: Some(FIRST_S),
+            ..AT_ONCE
+        };
+        let mut decoder = TreeDecoder::default();
+        let none = first_round_times(&mut decoder, &[AT_ONCE]).expect("the steps");
+        assert_eq!(none, None, "its first move comes at once");
+        let (start, over, nodes) = first_round_times(&mut decoder, &[AT_ONCE, LATER])
+            .expect("the steps")
+            .expect("a round that waits");
+        assert_eq!(
+            nodes, 6,
+            "the start's gate, order, time and fact, the other gate and its fact"
+        );
+        let started = decoder.key(BB_FIGHT_STARTED);
+        let its_time = decoder.intern(&round_time(1));
+        let trees = decoder.finish();
+        let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let gated = |id, is_started: bool| match kind(id) {
+            NodeKind::BlackboardCondition { child, gates } => {
+                assert_eq!(gates.entry.conditions, [cond_bool(started, is_started)]);
+                kind(child.expect("a child"))
+            }
+            other => panic!("a gate, not {other:?}"),
+        };
+        let fact = |is_started| NodeKind::SetFact {
+            key: started,
+            op: FactOp::Assign,
+            value: Param::literal(Value::Bool(is_started)),
+        };
+        let NodeKind::Sequencer(steps) = gated(start, false) else {
+            panic!("its steps");
+        };
+        assert_eq!(steps.count, 2);
+        let first = usize::try_from(steps.first).expect("a child list");
+        let NodeKind::SetCooldown(time) = kind(trees.child_ids[first]) else {
+            panic!("the time of the round that waits");
+        };
+        assert_eq!(time.name, its_time, "the time that holds the round");
+        assert_eq!(
+            [time.min, time.max],
+            [FIRST_S.0, FIRST_S.1].map(|time_s| Param::literal(Value::Float(time_s)))
+        );
+        assert_eq!(*kind(trees.child_ids[first + 1]), fact(true));
+        assert_eq!(*gated(over, true), fact(false), "ready for the next fight");
     }
 
     #[test]

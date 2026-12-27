@@ -96,6 +96,9 @@ pub struct SpellSliceRow {
     /// the projectile it is, when a mob throws it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<SliceShot>,
+    /// its networked tags, by which the trees of the mobs find it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nw_tags: Vec<String>,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -211,6 +214,8 @@ pub struct SpellSlice {
     pub walk: Option<SliceWalk>,
     /// the projectile it is
     pub shot: Option<SliceShot>,
+    /// its networked tags
+    pub nw_tags: Vec<String>,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -283,6 +288,7 @@ impl SpellSlices {
                         health,
                         walk: row.walk,
                         shot: row.shot,
+                        nw_tags: row.nw_tags.clone(),
                         unfilled: row.unfilled.clone(),
                     },
                 ))
@@ -332,7 +338,7 @@ mod tests {
          "members": ["0483310103000000", "05833101033c0000"], "unfilled": []},
         {"spell": 12, "parent": 21, "asset": "100102030405060708090a0b0c0d0e0f",
          "spell_component": 4, "ownership_component": null, "position_component": 2,
-         "members": [], "unfilled": ["1:15"]},
+         "members": [], "nw_tags": ["Spew"], "unfilled": ["1:15"]},
         {"spell": 12, "parent": 22, "asset": "200102030405060708090a0b0c0d0e0f",
          "spell_component": 4, "ownership_component": null, "position_component": 2,
          "members": [], "unfilled": []}
@@ -353,6 +359,9 @@ mod tests {
         );
         assert_eq!(slice.asset[..2], [0x00, 0x01]);
         assert_eq!(slice.members.len(), 2);
+        assert!(slice.nw_tags.is_empty());
+        let tagged = table.of(Some(HATCHET), BLAST).expect("slice");
+        assert_eq!(tagged.nw_tags, ["Spew"]);
         assert_eq!(table.of(Some(HATCHET), CIRCLE), Some(slice), "its own row");
         assert_eq!(table.of(None, 1), None);
     }
