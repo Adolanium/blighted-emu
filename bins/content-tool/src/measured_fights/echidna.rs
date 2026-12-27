@@ -20,8 +20,12 @@
 //!
 //! In no recording, so left out: `Attack_PillarChase`, `Attack_PillarWall`, `Attack_BodySlam`,
 //! `Attack_ClawBodyCombo`, `Attack_Dragon_Claw_Swipe_L_Phase2`. No encounter, spell or slice we
-//! have orders them. Unknown: why the first pillar of three of the four pulls ends with
-//! `Attack_PillarMeteor`.
+//! have orders them.
+//!
+//! The pillar: 17 times `Attack_PillarMeteor`, one tick long each time. `Attack_PillarTarget` follows
+//! it in the next tick in 12 of them, never before it. In 5 it does not come: the first pillar of
+//! three of the four pulls (the next big move is a pillar again, 3 of 3) and the last pillar of two
+//! pulls. Unknown: why. So ours always goes on to the target.
 
 use super::{FightPhase, MeasuredFight, MeasuredRound, RoundMove, attack};
 
