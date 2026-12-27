@@ -109,6 +109,16 @@ impl Health {
         }
     }
 
+    /// this health of a mob whose max is now `max`: a mob below its max keeps its share
+    #[must_use]
+    pub fn rescaled(self, max: u32) -> Self {
+        if self.current >= self.max {
+            return Self::full(max);
+        }
+        let share = f64::from(self.current) / f64::from(self.max);
+        Self::at(to_whole((f64::from(max) * share).floor()), max)
+    }
+
     /// Takes `amount` of health.
     pub fn take(&mut self, amount: u32) -> Damage {
         if self.current == 0 {
@@ -182,8 +192,20 @@ pub fn player_max_health(base: u32, level: u32, constitution_health: u32) -> u32
 /// sailor (337.5, 1.05, 1.0: 353, where the plain product gives 354), the level-3 boar (412.5,
 /// 1.75, 0.6: 432) and the named level-4 sailor (466.55, 1.3, 2.5: 605 x 2.5 = 1512).
 pub fn mob_max_health(base_max_health: f64, health_mod: f64, category_mod: f64) -> u32 {
+    mob_start_health(base_max_health, health_mod, category_mod, 1.0)
+}
+
+/// the health a mob comes out with: its max health with the share `start_share` of its row
+/// (`HealthInitial`) taken before the creature type. Observed: the egg of the hive's broodmother,
+/// 59,860 of 119,725 in 3 fights, and the web trap of the spiders, 94 of 947
+pub fn mob_start_health(
+    base_max_health: f64,
+    health_mod: f64,
+    category_mod: f64,
+    start_share: f64,
+) -> u32 {
     let typed = (base_max_health.floor() * health_mod).floor();
-    to_whole((typed * category_mod).floor())
+    to_whole(((typed * start_share).floor() * category_mod).floor())
 }
 
 /// The first vitals state `state` of a creature with its live block `data` and the cells `row`
@@ -630,6 +652,21 @@ mod tests {
         assert_eq!(mob_max_health(LEVEL_2, 0.75, 2.0), 562);
         assert_eq!(mob_max_health(LEVEL_3, 0.75, 2.0), 618);
         assert_eq!(mob_max_health(LEVEL_4, 1.3, 2.5), 1512);
+    }
+
+    /// retail: the egg (1018 at 1782934675727, level 75, `Raid10-`), the web trap (1012 at
+    /// 1782065857010, level 65, `Solo-`)
+    #[test]
+    fn some_mobs_come_out_below_their_max() {
+        const LEVEL_65: f64 = 15_798.9463;
+        const LEVEL_75: f64 = 21_737.3516;
+        assert_eq!(mob_max_health(LEVEL_75, 1.53, 3.6), 119_725);
+        assert_eq!(mob_start_health(LEVEL_75, 1.53, 3.6, 0.5), 59_860);
+        assert_eq!(mob_max_health(LEVEL_65, 0.1, 0.6), 947);
+        assert_eq!(mob_start_health(LEVEL_65, 0.1, 0.6, 0.1), 94);
+        let egg = Health::at(50, 100).rescaled(300);
+        assert_eq!((egg.current(), egg.max()), (150, 300));
+        assert_eq!(Health::full(100).rescaled(333), Health::full(333));
     }
 
     /// The retail fight of 2026-11-30 (level 5 `BaseDamage` 230.888…; `DamageMod` and

@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use nw_content::mutations::MutationCatalog;
-use nw_sim_core::Health;
 
 use super::SimWorld;
 use super::mutations::scaled;
@@ -50,7 +49,7 @@ impl SimWorld {
             return;
         };
         let max = scaled(mob.health.max(), buffs.health_factor);
-        mob.health = Health::full(max);
+        mob.health = mob.health.rescaled(max);
         self.keep_mutated(entity, max);
         let held = self.mob_effects.entry(entity).or_default();
         for effect in buffs.effects {

@@ -32,7 +32,6 @@ use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
     ActivateResponse, BundleGroup, MessageError, MutationSchedulerState, MutationSetEntry,
 };
-use nw_sim_core::Health;
 
 use super::gear::ItemReason;
 use super::quest_objects::grant;
@@ -290,7 +289,7 @@ impl SimWorld {
             .mob_mutation(&context, creature, &mut |below| dice.below(below));
         let scaled_max = scaled(max, change.health_factor);
         if let Some(mob) = self.mobs.get_mut(entity) {
-            mob.health = Health::full(scaled_max);
+            mob.health = mob.health.rescaled(scaled_max);
             mob.attack.damage_mod *= change.damage_factor;
         }
         if let Some(mutation) = self

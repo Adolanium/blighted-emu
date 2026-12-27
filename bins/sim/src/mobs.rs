@@ -43,7 +43,7 @@ use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
-    step_toward, weighted,
+    mob_start_health, step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::records::SpawnerRespawn;
@@ -1709,6 +1709,20 @@ impl Mobs {
         ))
     }
 
+    /// the health that a mob of vitals id `vitals_id` at level `level` comes out with, or `None`
+    /// without its rows
+    fn first_health_of(&self, vitals_id: u32, level: u32) -> Option<Health> {
+        let max = self.full_health_of(vitals_id, level)?;
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
+        let start = mob_start_health(
+            level.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+            self.data.start_share(vitals_id),
+        );
+        Some(Health::at(start, max))
+    }
+
     /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
     /// that hits: an explosive barrel), or `None` without its rows.
     pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
@@ -1776,7 +1790,7 @@ impl Mobs {
             });
         Some(Mob {
             position: at,
-            health: Health::full(self.full_health_of(spawn.vitals_id, spawn.level)?),
+            health: self.first_health_of(spawn.vitals_id, spawn.level)?,
             attack: self.attack_of(spawn.vitals_id, spawn.level)?,
             mind,
             dead_since_ms: None,

@@ -1369,6 +1369,8 @@ pub struct CombatSource {
     pub variants: Vec<(String, String)>,
     /// `VitalsLevelVariantData`: (id, `Level`).
     pub own_levels: Vec<(String, u32)>,
+    /// the `VitalsBaseData` rows that come out below their max health: (id, `HealthInitial`)
+    pub start_shares: Vec<(String, f64)>,
     /// `VitalsLevelData` by level.
     pub levels: Vec<(u32, LevelRow)>,
     /// `WeaponItemDefinitions` by id.
@@ -1509,6 +1511,12 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.vitals_id.clone(), u32::try_from(row.level?).ok()?)))
+                .collect(),
+            // a cell of a creature is a share of its max health, one of a player's or a siege
+            // weapon's a number
+            start_shares: base_rows()
+                .filter_map(|row| Some((row.vitals_id.clone(), row.health_initial.parse().ok()?)))
+                .filter(|(_, share): &(String, f64)| *share > 0.0 && *share < 1.0)
                 .collect(),
             levels: tables
                 .vitals_level_data
@@ -1881,6 +1889,8 @@ pub struct CombatData {
     mob_types: HashMap<u32, MobType>,
     /// the level of each vitals row that has one
     own_levels: HashMap<u32, u32>,
+    /// the share of its max health that a mob of a vitals row comes out with, when not all
+    start_shares: HashMap<u32, f64>,
     levels: HashMap<u32, LevelRow>,
     weapon: WeaponRow,
     /// The row of the bare hands ([`UNARMED_WEAPON_ID`]); `None` when the tables lack it.
@@ -2171,8 +2181,15 @@ impl CombatData {
                 .entry(lowercase_crc32(&id))
                 .or_insert(MobType::PLAIN);
         }
+        let base_shares = source.start_shares.into_iter();
+        let mut start_shares: HashMap<u32, f64> = base_shares
+            .map(|(id, share)| (lowercase_crc32(&id), share))
+            .collect();
         for (id, base_id) in source.variants {
             let (id, base_id) = (lowercase_crc32(&id), lowercase_crc32(&base_id));
+            if let Some(share) = start_shares.get(&base_id).copied() {
+                start_shares.insert(id, share);
+            }
             match base.get(&base_id) {
                 // the base row a variant names counts before a base row of the variant's own id
                 // (retail health of Wereraven_20211 and Werewolf_20211)
@@ -2193,6 +2210,7 @@ impl CombatData {
                 .into_iter()
                 .map(|(id, level)| (lowercase_crc32(&id), level))
                 .collect(),
+            start_shares,
             levels: source.levels.into_iter().collect(),
             weapon,
             unarmed,
@@ -2261,6 +2279,12 @@ impl CombatData {
     /// the level the row of a vitals id crc32 gives
     pub fn own_level(&self, vitals_crc: u32) -> Option<u32> {
         self.own_levels.get(&vitals_crc).copied()
+    }
+
+    /// the share of its max health that a mob of a vitals id crc32 comes out with
+    pub fn start_share(&self, vitals_crc: u32) -> f64 {
+        let share = self.start_shares.get(&vitals_crc).copied();
+        share.unwrap_or(1.0)
     }
 
     /// The weapon row of item `item_id` (its `ItemStatsRef`); `None` for an item that is no
@@ -3415,12 +3439,23 @@ mod tests {
         assert_eq!(data.equip_ability_of_item(SWORD_ITEM), None);
     }
 
+    /// as `Hercyne_Broodmother_HercyneEgg`, whose level row has the id of its base row
+    #[test]
+    fn a_variant_starts_with_the_share_of_its_base_row() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        for (id, share) in [("Boar_20", 0.5), ("Boar_20_Elite", 0.5), ("Grunt", 1.0)] {
+            let start = data.start_share(lowercase_crc32(id));
+            assert!((start - share).abs() < f64::EPSILON, "{id}: {start}");
+        }
+    }
+
     fn source() -> CombatSource {
         CombatSource {
             base_types: vec![("Boar_20".to_owned(), boar())],
             plain_types: vec!["Grunt".to_owned(), "Boar_20".to_owned()],
             variants: vec![("Boar_20_Elite".to_owned(), "Boar_20".to_owned())],
             own_levels: vec![("Boar_20_Elite".to_owned(), LEVEL)],
+            start_shares: vec![("Boar_20".to_owned(), 0.5)],
             levels: vec![(
                 LEVEL,
                 LevelRow {
