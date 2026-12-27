@@ -1674,7 +1674,8 @@ impl SimWorld {
         let vitals_share = view
             .vitals
             .and_then(|vitals| self.combat.data.mob_type(vitals))
-            .map_or(1.0, |kind| kind.taken_share(tag));
+            .map_or(1.0, |kind| kind.taken_share(tag))
+            * self.start_guard_share(target, tag);
         let row_key = RowKey::of(&row.table, &row.damage_id);
         let aim = HitAim {
             headshot: headshot && row.headshot,
