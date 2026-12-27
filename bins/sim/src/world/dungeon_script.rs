@@ -606,6 +606,8 @@ struct EncounterRun {
     fight: Fight,
     /// It was reset after a fighter's death in this tick.
     lost: bool,
+    /// Its time stands still: its players are dead ([`time_waits`]).
+    waits: bool,
     /// Its end went out as an outcome.
     reported: bool,
     /// Open world: since when no player is near.
@@ -2058,9 +2060,15 @@ fn tick_encounter(
     });
     note_deaths(run, host, now_ms);
     nested_due(run, host);
-    // A slice spawn's own timer runs on after its stage and its encounter ended.
-    let waits = run.status == EncounterStatus::Running && !run.open_world && all_dead(view);
-    timed_due(run, host, now_ms, waits);
+    run.engaged = {
+        let radius = encounter
+            .detection_radius_m
+            .unwrap_or(DEFAULT_VOLUME_RADIUS_M);
+        let mut living = view.living.iter();
+        living.any(|player| detects(encounter, *player, radius))
+    };
+    run.waits = time_waits(run, view);
+    timed_due(run, host, now_ms);
     hazard_areas_due(run, host, now_ms);
     gather_clocks_due(encounter, run, host, now_ms);
     deactivators_due(encounter, run, host, now_ms);
@@ -2075,13 +2083,6 @@ fn tick_encounter(
             trigger.fired_ms = Some(now_ms);
         }
     }
-    let radius = encounter
-        .detection_radius_m
-        .unwrap_or(DEFAULT_VOLUME_RADIUS_M);
-    run.engaged = view
-        .living
-        .iter()
-        .any(|player| detects(encounter, *player, radius));
     let reset_asked = !encounter.reset_event.is_empty()
         && run
             .events
@@ -2116,10 +2117,7 @@ fn tick_encounter(
         run.lost = lost;
         return;
     }
-    if waits {
-        stand_beside_the_dead(encounter, run, host, now_ms);
-        return;
-    }
+    run.waits = time_waits(run, view);
     run_tops(encounter, run, host, now_ms);
 }
 
@@ -2139,6 +2137,8 @@ struct Fight {
     dead: Vec<u64>,
     /// Every player was dead at one time since then.
     all_fell: bool,
+    /// Its last foe died after that ([`run_tops`]).
+    won: bool,
 }
 
 impl Fight {
@@ -2177,37 +2177,37 @@ impl Fight {
             // he ran out of the volume and still fights: the choice waits
             return false;
         }
-        let lost = !fights_on && (self.all_fell || self.lost_a_fighter());
+        let lost = !fights_on && !self.won && (self.all_fell || self.lost_a_fighter());
         self.fell.clear();
         self.all_fell = false;
+        self.won = false;
         lost
     }
 }
 
-/// What `encounter` of an instance does while every player is dead: no stage ends, by a win or by
-/// its time, and no wave comes. Only one that a reset event reset at the death puts its first
-/// stage up again ([`wipe_resets`]).
+/// Whether the time of an instance's running encounter stands still: every player is dead, or was
+/// and none is back in its volume. Then no stage ends by its time, none starts and no wave comes;
+/// a stage whose own objective is met still ends (a boss that dies after the last player is won).
+/// Only an encounter that a reset event reset at the death puts its first stage up again, with the
+/// delayed spawns of that stage ([`stands_anew`], [`wipe_resets`]).
 ///
 /// This is our choice: no recording has all players dead past the time of such a stage (the
 /// longest one, recording 1022: 24 s dead in a trial, where the boss and its adds went on and no
 /// stage ended). Without it `EncounterDock1` of `DungeonEbonscale00` (three waves of 55 s, a
-/// success at the time limit) would be won by the dead.
-fn stand_beside_the_dead(
-    encounter: &Encounter,
-    run: &mut EncounterRun,
-    host: &mut impl ScriptHost,
-    now_ms: u64,
-) {
-    if encounter.reset_event.is_empty() {
-        return;
-    }
-    let Some(&first) = encounter.top_stages.first().filter(|_| run.top == 0) else {
-        return;
-    };
-    if run.stages[first].status == StageStatus::Pending {
-        start_stage(encounter, run, host, first, now_ms);
-    }
-    spawn_due(encounter, run, host, first, now_ms);
+/// success at the time limit) would be won by the dead. The time that the client shows runs on
+/// (it has the start of the stage); the reset takes the objective away and the next start sends a
+/// new one.
+fn time_waits(run: &EncounterRun, view: &ScriptView) -> bool {
+    run.status == EncounterStatus::Running
+        && !run.open_world
+        && (all_dead(view) || run.fight.all_fell && !run.engaged)
+}
+
+/// Whether `stage` is the first one of an encounter that stands again beside the dead.
+fn stands_anew(encounter: &Encounter, run: &EncounterRun, stage: usize) -> bool {
+    run.top == 0
+        && !encounter.reset_event.is_empty()
+        && encounter.top_stages.first() == Some(&stage)
 }
 
 /// Whether a wipe resets `encounter` at `now_ms`. A player at death's door is not dead: no wipe.
@@ -2260,9 +2260,9 @@ fn wipe_resets(
 
 /// Spawns the mobs of the slice spawns' delayed events that are due ([`TimedDue`]), and removes
 /// every mob whose slice spawn ended ([`EncounterMob::ends_ms`]): it goes without a death of
-/// its own and counts as destroyed. No mob comes while the encounter `waits`
-/// ([`stand_beside_the_dead`]).
-fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64, waits: bool) {
+/// its own and counts as destroyed. No mob comes while the encounter waits ([`time_waits`]).
+fn timed_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
+    let waits = run.waits;
     let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut run.timed)
         .into_iter()
         .partition(|timed| timed.due_ms <= now_ms && !waits);
@@ -2359,7 +2359,39 @@ fn spawn_hazard(
         }));
 }
 
-/// Runs the top stages in order; a failed one resets the encounter.
+/// How many stages and objectives of `run` are done.
+fn steps_done(run: &EncounterRun) -> usize {
+    let done = |stage: &StageRun| {
+        let own = stage.done.iter().filter(|done| **done).count();
+        own + usize::from(stage.status == StageStatus::Done)
+    };
+    run.stages.iter().map(done).sum()
+}
+
+/// Whether nothing of `encounter` is left to kill: none of its mobs stands, or no objective that
+/// is still open asks for a kill.
+fn no_foe_left(encounter: &Encounter, run: &EncounterRun) -> bool {
+    let asks_a_kill = |kind: &ObjectiveSpec| {
+        matches!(
+            kind,
+            ObjectiveSpec::SliceDestroyed { .. }
+                | ObjectiveSpec::BossPhase { .. }
+                | ObjectiveSpec::InvasionWave
+        )
+    };
+    run.mobs.iter().all(|mob| mob.died_ms.is_some())
+        || !encounter.stages.iter().zip(&run.stages).any(|(def, own)| {
+            own.status != StageStatus::Done
+                && def.objectives.iter().enumerate().any(|(index, objective)| {
+                    !objective.failure
+                        && asks_a_kill(&objective.kind)
+                        && !own.done.get(index).copied().unwrap_or_default()
+                })
+        })
+}
+
+/// Runs the top stages in order; a failed one resets the encounter. One whose last
+/// foe dies after its players is not lost at their return.
 fn run_tops(
     encounter: &Encounter,
     run: &mut EncounterRun,
@@ -2368,9 +2400,15 @@ fn run_tops(
 ) {
     while let Some(&stage) = encounter.top_stages.get(run.top) {
         if run.stages[stage].status == StageStatus::Pending {
+            if run.waits && !stands_anew(encounter, run, stage) {
+                return;
+            }
             start_stage(encounter, run, host, stage, now_ms);
         }
-        match step_stage(encounter, run, host, stage, now_ms) {
+        let done_before = steps_done(run);
+        let status = step_stage(encounter, run, host, stage, now_ms);
+        run.fight.won |= run.waits && steps_done(run) > done_before && no_foe_left(encounter, run);
+        match status {
             StageStatus::Done => run.top += 1,
             StageStatus::Failed => {
                 reset(run, host);
@@ -2675,7 +2713,9 @@ fn step_stage(
     if run.stages[stage].status != StageStatus::Running {
         return run.stages[stage].status;
     }
-    spawn_due(encounter, run, host, stage, now_ms);
+    if !run.waits || stands_anew(encounter, run, stage) {
+        spawn_due(encounter, run, host, stage, now_ms);
+    }
     if area_stage_end(encounter, stage).is_some() {
         if !run.stages[stage].area_reached {
             return StageStatus::Running;
@@ -2686,6 +2726,9 @@ fn step_stage(
     // Its children, in order; a child that waits for its parent runs beside the next ones.
     while let Some(&child) = def.children.get(run.stages[stage].child) {
         if run.stages[child].status == StageStatus::Pending {
+            if run.waits {
+                break;
+            }
             start_stage(encounter, run, host, child, now_ms);
         }
         if waits_for_parent(encounter, child) {
@@ -2714,7 +2757,8 @@ fn step_stage(
         }
         let started = run.stages[stage].started_ms;
         let limit_ms = u64::from(objective.time_limit_s).saturating_mul(MS_PER_S);
-        let timed_out = objective.time_limit_s > 0 && now_ms.saturating_sub(started) >= limit_ms;
+        let timed_out =
+            objective.time_limit_s > 0 && !run.waits && now_ms.saturating_sub(started) >= limit_ms;
         let met = objective_met(encounter, run, &*host, stage, &objective.kind, started);
         // A failure objective that runs out unmet is survived, never failed.
         let timed_out_unmet =
@@ -7019,6 +7063,69 @@ mod tests {
         assert_eq!(host.spawned.len(), 2, "the first wave again");
         assert_eq!(run.encounters[0].top, 0);
         assert_eq!(host.removed, [1], "one time");
+    }
+
+    /// The boss dies of its poison a second after the last player: the fight is won, and it stays
+    /// won when a player is back. The stage after it starts then.
+    #[test]
+    fn a_boss_that_dies_after_the_last_player_is_won() {
+        let kill = Stage {
+            name: "Boss".to_owned(),
+            spawns: vec![Spawn {
+                target: BOSS,
+                count: 1,
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: Some(BOSS),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let reward = Stage {
+            name: "Reward".to_owned(),
+            objectives: vec![objective(
+                ObjectiveSpec::EncounterEvent {
+                    event: "Reward_Taken".to_owned(),
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            stages: vec![kill, reward],
+            top_stages: vec![0, 1],
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        let boss = host.spawned[0].0.clone();
+        run.tick(&mut host, &view(&[]), &[], T0 + 2);
+        host.kill(&boss);
+        run.tick(&mut host, &view(&[]), &[], T0 + 2 + MS_PER_S);
+        assert_eq!(
+            stage_status(&run, 0),
+            StageStatus::Done,
+            "won by the poison"
+        );
+        run.tick(&mut host, &view(&[]), &[], T0 + 3 + MS_PER_S);
+        assert_eq!(
+            stage_status(&run, 1),
+            StageStatus::Pending,
+            "nothing starts"
+        );
+        assert_eq!(host.spawned.len(), 1);
+        let outcomes = run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4 + MS_PER_S);
+        assert!(!outcomes.contains(&ScriptOutcome::TeamWipe));
+        assert!(host.removed.is_empty(), "no reset at the revive");
+        assert_eq!(stage_status(&run, 1), StageStatus::Running);
     }
 
     #[test]
