@@ -137,12 +137,14 @@ pub enum CombatEffectMsg {
         /// The shot.
         effects: HitScanEffects,
     },
-    /// 1924: show the Immune text; the `u64` is the attacker (a facet entity in retail).
+    /// 1924: show the attacker that its target took no hit. retail: the header is the one of its
+    /// 2071 (71 of 71 recordings), 164 of 739 came with a hit of its swing on another target, 7 in
+    /// a dodge of its own
     DisplayImmuneText {
-        /// The header.
+        /// the damage receiver of the attacker
         header: FacetHeader,
-        /// The attacker.
-        attacker: u64,
+        /// the immune target (a facet entity)
+        target: u64,
     },
     /// 2900: the server spawned a projectile.
     ProjectileServerSpawn {
@@ -357,8 +359,8 @@ impl CombatEffectMsg {
         self.header().write(&mut writer);
         match self {
             Self::HitScanEffects { effects, .. } => effects.write(&mut writer),
-            Self::DisplayImmuneText { attacker, .. } => {
-                writer.u64(*attacker);
+            Self::DisplayImmuneText { target, .. } => {
+                writer.u64(*target);
             }
             Self::ProjectileServerSpawn { .. }
             | Self::AutoSpellCast { .. }

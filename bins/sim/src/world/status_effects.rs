@@ -2469,15 +2469,8 @@ impl SimWorld {
         // Health values of a few thousand.
         let dealt = (tick.health.abs() * landing.map_or(1.0, |lands| lands.dealt)).round() as u32;
         let amount = (f64::from(dealt) * landing.map_or(1.0, |lands| lands.through)).round() as u32;
-        let effect = {
-            let rule = self.content.status_effects.get(tick.effect);
-            TickEffect {
-                crc: tick.effect,
-                skips_deaths_door: rule.is_some_and(|rule| rule.skips_deaths_door),
-                ignores_shields: rule.is_some_and(|rule| rule.ignores_shields),
-            }
-        };
-        let damage_proof = self.takes_no_damage(entity, effect.ignores_shields);
+        let effect = self.tick_effect(tick.effect);
+        let damage_proof = self.is_shielded(entity, effect.ignores_shields);
         let floor = self.health_floor(entity);
         // The max health after a damage that does not kill; `None` for a kill.
         let survived = {
@@ -2494,7 +2487,7 @@ impl SimWorld {
                 self.healed_passives((tick.source, number), (healed, tick.cast), now_ms);
                 return;
             }
-            // A player in god mode or in a shielding cutscene takes no damage over time.
+            // A player in god mode, in a dodge or in a shielding cutscene takes no damage over time.
             if damage_proof {
                 return;
             }
@@ -2563,6 +2556,16 @@ impl SimWorld {
         }
     }
 
+    /// what the damage over time of effect `crc` (CRC-32 of its lowercase id) goes through
+    fn tick_effect(&self, crc: u32) -> TickEffect {
+        let rule = self.content.status_effects.get(crc);
+        TickEffect {
+            crc,
+            skips_deaths_door: rule.is_some_and(|rule| rule.skips_deaths_door),
+            ignores_shields: rule.is_some_and(|rule| rule.ignores_shields),
+        }
+    }
+
     /// Applies the change `tick` of an effect of mob `mob` at `now_ms`.
     pub(super) fn mob_vitals_tick(&mut self, mob: u64, tick: VitalsTick, now_ms: u64) {
         // Health values of a few thousand.
@@ -2576,13 +2579,16 @@ impl SimWorld {
             }
             return;
         }
+        let effect = self.tick_effect(tick.effect);
         // an effect of a mob, its own too (`TerminateAI`, `GruntFrenzy`), gives no threat
         if self.mobs.get(tick.source).is_some() {
             let amount = self.floored_hit(mob, tick.source, amount);
+            let amount = (amount, effect.ignores_shields);
             self.mob_takes_from_mob(tick.source, mob, amount, now_ms);
             return;
         }
-        let outcome = self.apply_hit(mob, tick.source, amount, 0, now_ms);
+        let style = MobHitStyle::of_tick(None, effect);
+        let outcome = self.apply_hit_with(mob, tick.source, amount, 0, now_ms, Some(&style));
         let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
         let Some(connection) = self
             .player_by_number(tick.source)
@@ -2898,6 +2904,53 @@ mod tests {
         let vitals = world.world.get::<Vitals>(entity).expect("vitals");
         assert!(vitals.downed(), "still down");
         assert!(world.take_messages().is_empty());
+    }
+
+    /// retail 3601: a poison without `IgnoreInvulnerable` misses the tick in a dodge (126 chains), a
+    /// broodmother's with it does not
+    #[test]
+    fn a_dodge_stops_only_the_damage_over_time_that_does_not_ignore_shields() {
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        const POISON: &str = "Test_Poison";
+        const GUNK: &str = "Test_Gunk";
+        let mut world = world_with_spawns(Vec::new());
+        let gunk = EffectSourceRow {
+            ignores_shields: true,
+            ..row(GUNK)
+        };
+        let content = std::sync::Arc::make_mut(&mut world.content);
+        content.status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![row(POISON), gunk],
+            ..StatusEffectSource::default()
+        });
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .action_shields = nw_messages::Shields::one(true);
+        let mut lost = |effect: &str| {
+            let health = |world: &SimWorld| {
+                let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+                vitals.health.current()
+            };
+            let before = health(&world);
+            let tick = VitalsTick {
+                effect: lowercase_crc32(effect),
+                source: 7,
+                health: -50.0,
+                stamina: 0.0,
+                damage_type: None,
+                armor: None,
+                cast: None,
+            };
+            world.player_vitals_tick(entity, PLAYER, tick, NOW);
+            before - health(&world)
+        };
+        assert_eq!(lost(POISON), 0);
+        assert_eq!(lost(GUNK), 50);
     }
 
     /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test

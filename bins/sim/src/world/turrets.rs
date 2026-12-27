@@ -1242,6 +1242,12 @@ impl SimWorld {
         amount: u32,
         now_ms: u64,
     ) -> Option<Result<AttackOutcome, AttackRefusal>> {
+        if self
+            .player_by_number(number)
+            .is_some_and(|player| self.shield_takes_hit(player, (number, shooter), None, now_ms))
+        {
+            return None;
+        }
         let outcome = self.apply_hit(number, shooter, amount, 0, now_ms)?;
         self.count_siege_hit(&outcome, shooter, amount);
         Some(Ok(outcome))

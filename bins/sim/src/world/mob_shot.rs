@@ -750,7 +750,8 @@ impl SimWorld {
     }
 
     /// `amount` of the damage row `(table, row)` of mob `mob` off the health of mob `target`, and
-    /// the effects of the row on it; nothing of it lands on an immune one
+    /// the effects of the row on it; nothing of it lands on an immune one, but of a row with
+    /// [`nw_content::combat::AttackRow::ignores_shields`]
     fn mob_hurts_mob(
         &mut self,
         mob: u64,
@@ -759,7 +760,12 @@ impl SimWorld {
         amount: u32,
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        let outcome = self.mob_takes_from_mob(mob, target, amount, now_ms)?;
+        let ignores_shields = self
+            .combat
+            .data
+            .mob_attack(table, row)
+            .is_some_and(|row| row.ignores_shields);
+        let outcome = self.mob_takes_from_mob(mob, target, (amount, ignores_shields), now_ms)?;
         if matches!(outcome, AttackOutcome::Hit { .. }) {
             let row = RowKey::of(table, row);
             self.run_mob_hit_by_mob((target, mob), (row, amount), now_ms);
@@ -769,15 +775,16 @@ impl SimWorld {
     }
 
     /// `amount` of mob `mob`, which can be the target itself, off the health of mob `target`:
-    /// no threat, and the kill is the player's that last hurt it
+    /// no threat, and the kill is the player's that last hurt it. an immune one takes only damage
+    /// that `ignores_shields`
     pub(super) fn mob_takes_from_mob(
         &mut self,
         mob: u64,
         target: u64,
-        amount: u32,
+        (amount, ignores_shields): (u32, bool),
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        if self.mobs.invulnerable(target).is_some() {
+        if !ignores_shields && self.mobs.invulnerable(target).is_some() {
             return None;
         }
         let state = self.mobs.get_mut(target)?;
@@ -1198,6 +1205,7 @@ pub(super) mod tests {
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,
+            ignores_shields: false,
             impact: nw_content::combat::ImpactRow::default(),
         }
     }

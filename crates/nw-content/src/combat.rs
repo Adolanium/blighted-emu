@@ -7,7 +7,7 @@
 //! row names the base type it varies. A type's mods are its own times the category mods of its
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
@@ -922,6 +922,9 @@ pub struct AttackRow {
     pub stun_breakout: f64,
     /// `ForceAttackToHit`: its hit is forced.
     pub forced: bool,
+    /// `IgnoreInvulnerable` (727 rows): its hit lands on a target that takes no hits. retail: 14
+    /// of 58,638 direct hits came in a dodge, each of a creature with such rows
+    pub ignores_shields: bool,
     /// How its hit moves its target ([`ImpactRow`]).
     pub impact: ImpactRow,
     /// `ThreatMultiplier`: multiplies the threat of its hit; 1 for an empty cell.
@@ -1823,6 +1826,7 @@ impl CombatSource {
                     creature: CreatureHit::of_row(row),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
+                    ignores_shields: row.ignore_invulnerable == Some(true),
                     impact: ImpactRow::of_row(index, row),
                     threat_multiplier: row.threat_multiplier.unwrap_or(PLAIN_MOD),
                     taunt: TauntRow::of(row),
@@ -1962,6 +1966,8 @@ pub struct CombatData {
     table_attacks: HashMap<(String, String), AttackRow>,
     /// The heart rune charge of every attack row, by its row key (a hit names its row so).
     rune_charges: HashMap<RowKey, RuneChargeRow>,
+    /// the attack rows with [`AttackRow::ignores_shields`]
+    ignores_shields: HashSet<RowKey>,
     /// The impact of every attack row, by its row key.
     impacts: HashMap<RowKey, ImpactRow>,
     /// The ability each item grants while worn (its stats row's `EquipAbility`), by lower-case
@@ -2056,6 +2062,12 @@ impl CombatData {
             .attacks
             .iter()
             .map(|row| (RowKey::of(&row.table, &row.damage_id), row.rune_charge))
+            .collect();
+        let ignores_shields = source
+            .attacks
+            .iter()
+            .filter(|row| row.ignores_shields)
+            .map(|row| RowKey::of(&row.table, &row.damage_id))
             .collect();
         let impacts = source
             .attacks
@@ -2261,6 +2273,7 @@ impl CombatData {
             item_pvp_damage,
             table_attacks,
             rune_charges,
+            ignores_shields,
             impacts,
             item_equip_abilities,
             spell_names: source
@@ -2493,6 +2506,11 @@ impl CombatData {
     /// The heart rune charge of the attack row of key `row` (all 0 for a row it does not know).
     pub fn rune_charge(&self, row: RowKey) -> RuneChargeRow {
         self.rune_charges.get(&row).copied().unwrap_or_default()
+    }
+
+    /// whether a hit of the attack row of key `row` lands on a target that takes no hits
+    pub fn ignores_shields(&self, row: RowKey) -> bool {
+        self.ignores_shields.contains(&row)
     }
 
     /// The impact of the attack row of key `row`; `None` for a row it does not know.
@@ -3587,6 +3605,7 @@ mod tests {
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
                     forced: false,
+                    ignores_shields: false,
                     impact: ImpactRow::default(),
                 })
                 .to_vec(),
@@ -3753,6 +3772,21 @@ mod tests {
             CombatData::build(source, &rows()),
             Err(CombatDataError::DuplicateAttackRow { .. })
         ));
+    }
+
+    /// build 25810808: `Boss_Breath` and 726 other rows have `IgnoreInvulnerable`
+    #[test]
+    fn a_row_says_that_its_hit_ignores_shields() {
+        const BREATH: &str = "Boss_Breath";
+        let mut source = source();
+        source.attacks.push(AttackRow {
+            damage_id: BREATH.to_owned(),
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        });
+        let data = CombatData::build(source, &rows()).expect("data");
+        assert!(data.ignores_shields(RowKey::of(PLAYER_TABLE, BREATH)));
+        assert!(!data.ignores_shields(RowKey::of(PLAYER_TABLE, LIGHT)));
     }
 
     #[test]

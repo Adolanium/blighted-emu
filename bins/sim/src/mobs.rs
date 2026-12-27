@@ -3621,9 +3621,14 @@ impl Mobs {
     /// Whether a hit on mob `index` counts: none does on a dead one, on one that takes no hits now
     /// ([`Mobs::set_invulnerable`]) or on one in a leash reset.
     fn takes_hits(&self, index: u32) -> bool {
+        self.stands_to_hits(index) && !self.invulnerable.contains_key(&index)
+    }
+
+    /// whether mob `index` lives and is not in a leash reset
+    fn stands_to_hits(&self, index: u32) -> bool {
         self.live.get(&index).is_some_and(|mob| {
             mob.dead_since_ms.is_none() && !mob.health.is_dead() && !mob.returning(&self.ai)
-        }) && !self.invulnerable.contains_key(&index)
+        })
     }
 
     /// `attacker` at `from` hit mob `entity` with `threat` at `now_ms`: whether the hit counts
@@ -3636,10 +3641,24 @@ impl Mobs {
         threat: u64,
         now_ms: u64,
     ) -> bool {
+        self.invulnerable(entity).is_none()
+            && self.hurt_through_shield(entity, attacker, from, threat, now_ms)
+    }
+
+    /// [`Mobs::hurt`] by a hit that lands on a mob that takes no hits now too
+    /// ([`nw_content::combat::AttackRow::ignores_shields`])
+    pub fn hurt_through_shield(
+        &mut self,
+        entity: u64,
+        attacker: u64,
+        from: Position,
+        threat: u64,
+        now_ms: u64,
+    ) -> bool {
         let Some(index) = spawn_index(entity) else {
             return false;
         };
-        if !self.takes_hits(index) {
+        if !self.stands_to_hits(index) {
             return false;
         }
         let ai = Arc::clone(&self.ai);

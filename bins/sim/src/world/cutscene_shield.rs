@@ -64,6 +64,19 @@ impl SimWorld {
                     .get::<Player>(entity)
                     .is_some_and(|player| player.cutscene_shielded)
     }
+
+    /// whether player `entity` takes nothing of damage that comes now: [`SimWorld::takes_no_damage`],
+    /// or an invulnerable clip of its actions (a dodge), but for damage that `ignores_shields`.
+    /// retail 3601: the burns and poisons of effects with `IgnoreInvulnerable` hurt in a dodge, no
+    /// other did (a fire naga's 0 of 265 near one; 126 chains of ticks miss only the one in it)
+    pub(super) fn is_shielded(&self, entity: Entity, ignores_shields: bool) -> bool {
+        self.takes_no_damage(entity, ignores_shields)
+            || !ignores_shields
+                && self
+                    .world
+                    .get::<Player>(entity)
+                    .is_some_and(|player| player.shields().any())
+    }
 }
 
 #[cfg(test)]

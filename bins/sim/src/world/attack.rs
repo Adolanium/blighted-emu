@@ -44,7 +44,7 @@ use nw_messages::paperdoll::slot;
 use nw_messages::{
     AdjustFxScriptsMsg, CombatEffectMsg, DamageDealtMsg, DamageItem, DeathRecapMsg, FacetHeader,
     HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, PlayerLook, ServerMessage,
-    SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
+    Shields, SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
 };
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
@@ -75,7 +75,7 @@ use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWor
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
 use crate::mobs::{
-    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, MoveHit, spawn_index,
+    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, Mobs, MoveHit, spawn_index,
 };
 use crate::objectives::Event;
 use crate::player_content::PlayerContent;
@@ -723,7 +723,7 @@ pub(super) struct TickEffect {
     ///
     /// [`StatusEffectRule::skips_deaths_door`]: nw_content::status_effects::StatusEffectRule::skips_deaths_door
     pub(super) skips_deaths_door: bool,
-    /// it hurts a player in a cutscene too ([`StatusEffectRule::ignores_shields`])
+    /// it hurts one that takes no damage else ([`StatusEffectRule::ignores_shields`])
     ///
     /// [`StatusEffectRule::ignores_shields`]: nw_content::status_effects::StatusEffectRule::ignores_shields
     pub(super) ignores_shields: bool,
@@ -814,6 +814,7 @@ impl MobHitStyle {
             tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
             affixes: hit_affixes(row.affix),
             damage_scale: row.coefficient,
+            row: Some(RowKey::of(&row.table, &row.damage_id)),
             blockable: row.blockable,
             category: row.category,
             ..Self::PLAIN
@@ -849,7 +850,7 @@ impl MobHitStyle {
     }
 
     /// The damage over time of type `tag` that armor of `category` takes off.
-    const fn of_tick(tag: u8, category: DamageCategory) -> Self {
+    const fn of_typed_tick(tag: u8, category: DamageCategory) -> Self {
         Self {
             tag,
             category,
@@ -1843,13 +1844,7 @@ impl SimWorld {
                 attacker.clone(),
                 &ServerMessage::DamageDealt(DamageDealtMsg::absorbed(number, target)),
             );
-            self.send_reliable(
-                attacker.clone(),
-                &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
-                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, target),
-                    attacker: facet_entity(number),
-                }),
-            );
+            self.show_immune(number, target);
             return Ok(AttackOutcome::Hit { target, amount: 0 });
         }
         let rolled_crit = attack.rolls_crit(&mut self.dice);
@@ -1928,9 +1923,14 @@ impl SimWorld {
             * mods.threat_scale())
         .round() as u64;
         let outcome = match &view.owner {
-            None => self
-                .apply_hit(target, number, hit.amount, threat, now_ms)
-                .ok_or_else(|| self.refused_hit(target))?,
+            None => {
+                let style = MobHitStyle {
+                    row: Some(row_key),
+                    ..MobHitStyle::PLAIN
+                };
+                self.apply_hit_with(target, number, hit.amount, threat, now_ms, Some(&style))
+                    .ok_or_else(|| self.refused_hit(target, number))?
+            }
             Some(owner) => AttackOutcome::Remote(self.remote_hit(
                 owner.clone(),
                 (target, number),
@@ -2991,13 +2991,66 @@ impl SimWorld {
     }
 
     /// Why mob `target` here took no hit ([`SimWorld::apply_hit`] gave none): it takes no hits
-    /// now ([`crate::mobs::Mobs::set_invulnerable`]), else it is dead.
-    fn refused_hit(&self, target: u64) -> AttackRefusal {
-        if self.mobs.invulnerable(target).is_some() {
-            AttackRefusal::Invulnerable
-        } else {
-            AttackRefusal::TargetDead
+    /// now ([`crate::mobs::Mobs::set_invulnerable`]), which player `attacker` sees when it is to
+    /// show, else it is dead.
+    fn refused_hit(&mut self, target: u64, attacker: u64) -> AttackRefusal {
+        let Some(immune) = self.mobs.invulnerable(target) else {
+            return AttackRefusal::TargetDead;
+        };
+        if immune.display_immune {
+            self.show_immune(attacker, target);
         }
+        AttackRefusal::Invulnerable
+    }
+
+    /// player `attacker` of this sim sees that `target` took no hit of it; a mob sees nothing
+    fn show_immune(&mut self, attacker: u64, target: u64) {
+        let Some(connection) = self
+            .player_by_number(attacker)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map(|player| player.connection.clone())
+        else {
+            return;
+        };
+        self.send_reliable(
+            connection,
+            &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
+                header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, attacker),
+                target: facet_entity(target),
+            }),
+        );
+    }
+
+    /// whether the hit of row `row` of `attacker` misses player `target` (`entity`), which takes no
+    /// hits now: a clip of its running fragments (the dodge rolls, Rapier Evasion, Entombed,
+    /// death's door and the rise from it) or a cutscene ([`Player::shields`]). a row with
+    /// [`AttackRow::ignores_shields`] lands. one with `ShowImmuneOnHit` (the dodges, Evasion, the
+    /// rise) shows it to the attacker ([`SimWorld::show_immune`])
+    pub(super) fn shield_takes_hit(
+        &mut self,
+        entity: Entity,
+        (target, attacker): (u64, u64),
+        row: Option<RowKey>,
+        now_ms: u64,
+    ) -> bool {
+        let shields = self
+            .world
+            .get::<Player>(entity)
+            .map_or(Shields::NONE, Player::shields);
+        if !shields.any() || row.is_some_and(|row| self.combat.data.ignores_shields(row)) {
+            return false;
+        }
+        tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
+        if shields.shown > 0 {
+            self.show_immune(attacker, target);
+        }
+        self.run_passives(
+            (entity, attacker),
+            &[Trigger::HitTakenWhileInvulnerable],
+            (row, 0),
+            now_ms,
+        );
+        true
     }
 
     /// What an attack sees of the mob `target`: here, or a ghost of its owner.
@@ -3109,7 +3162,11 @@ impl SimWorld {
         style: Option<&MobHitStyle>,
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        let kept: f64 = if self.player_by_number(target).is_some() {
+        let kept: f64 = if let Some(entity) = self.player_by_number(target) {
+            let row = style.and_then(|style| style.row);
+            if self.shield_takes_hit(entity, (target, source), row, now_ms) {
+                return None;
+            }
             let armor = self.worn_armor_shares(target, source);
             style
                 .unwrap_or(&MobHitStyle::PLAIN)
@@ -3170,10 +3227,13 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         if spawn_index(target).is_some() {
             let [x, y, z] = self.attacker_position(attacker);
-            if !self
-                .mobs
-                .hurt(target, attacker, Position { x, y, z }, threat, now_ms)
-            {
+            let from = Position { x, y, z };
+            let hurt = if style.is_some_and(|style| self.ignores_shields(style)) {
+                Mobs::hurt_through_shield
+            } else {
+                Mobs::hurt
+            };
+            if !hurt(&mut self.mobs, target, attacker, from, threat, now_ms) {
                 return None;
             }
             // A scripted boss's rules, then the mob's health floor ([`super::health_floors`]).
@@ -3213,10 +3273,7 @@ impl SimWorld {
             self.content.deaths_door.delay_ms,
             now_ms,
         ) || player.frozen
-            || self.takes_no_damage(
-                entity,
-                style.effect.is_some_and(|tick| tick.ignores_shields),
-            )
+            || self.takes_no_damage(entity, self.ignores_shields(style))
         {
             return None;
         }
@@ -3305,6 +3362,16 @@ impl SimWorld {
         let effect = style.effect.map(|effect| effect.crc);
         self.player_died((entity, target), (killer, effect), connection);
         Some(AttackOutcome::Killed { target })
+    }
+
+    /// whether the hit or the tick of `style` lands on one that takes no damage else
+    fn ignores_shields(&self, style: &MobHitStyle) -> bool {
+        match style.effect {
+            Some(tick) => tick.ignores_shields,
+            None => style
+                .row
+                .is_some_and(|row| self.combat.data.ignores_shields(row)),
+        }
     }
 
     /// Who `attacker` is as the killer of player `target`: a mob, a player (of this sim, seen from
@@ -3883,7 +3950,7 @@ impl SimWorld {
         let tag = tick
             .damage_type
             .filter(|_| spawn_index(tick.source).is_some())?;
-        let style = MobHitStyle::of_tick(tag, tick.armor.unwrap_or(DamageCategory::True));
+        let style = MobHitStyle::of_typed_tick(tag, tick.armor.unwrap_or(DamageCategory::True));
         let worn = self.worn_armor_shares(number, tick.source);
         let armor = self.rent_armor_shares(Some(entity), worn);
         let (through, parts) = self.landed_parts(entity, number, tick.source, &style);
@@ -4100,6 +4167,7 @@ impl SimWorld {
                 breakout: row.stun_breakout as f32,
                 forced: row.forced,
                 beam: strike.beam_block.is_some(),
+                effect: None,
             };
         }
         let mob = intent.mob;
@@ -4292,36 +4360,7 @@ impl SimWorld {
         if !vitals.spawned {
             return None;
         }
-        // The `Invulnerability` clips of its running fragments: the dodge rolls, Rapier
-        // Evasion, Entombed, death's door and the rise from it ([`Player::action_shields`]).
-        // A clip with `ShowImmuneOnHit` (the dodges, Evasion, the rise) shows the player its
-        // Immune text, naming the attacker (Observed, 1,267 retail ledgers: 1924 on the own
-        // damage receiver with another player at 16 in 382 calls, a mob in 306; never on
-        // another player's).
-        let shields = self
-            .world
-            .get::<Player>(entity)
-            .map(|player| (player.action_shields, player.connection.clone()));
-        if let Some((shields, connection)) = shields.filter(|(shields, _)| shields.any()) {
-            tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
-            if shields.shown > 0 {
-                self.send_reliable(
-                    connection,
-                    &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
-                        header: FacetHeader::of(
-                            nw_messages::facet::component::DAMAGE_RECEIVER,
-                            target,
-                        ),
-                        attacker: facet_entity(attacker),
-                    }),
-                );
-            }
-            self.run_passives(
-                (entity, attacker),
-                &[Trigger::HitTakenWhileInvulnerable],
-                (row, 0),
-                now_ms,
-            );
+        if self.shield_takes_hit(entity, (target, attacker), row, now_ms) {
             return None;
         }
         let tutorial = self.is_tutorial();
@@ -4467,8 +4506,9 @@ impl SimWorld {
             ..blow
         };
         let (amount, guard) =
-            self.defend(entity, (target, attacker), (amount, None), blow, now_ms)?;
+            self.defend(entity, (target, attacker), (amount, blow.row), blow, now_ms)?;
         let style = MobHitStyle {
+            row: blow.row,
             spares_downed: blow.spares_downed,
             ..MobHitStyle::PLAIN
         };
@@ -5680,8 +5720,8 @@ pub(super) mod tests {
             vec![
                 ServerMessage::DamageDealt(DamageDealtMsg::absorbed(1, mob)),
                 ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
-                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, mob,),
-                    attacker: nw_messages::facet_entity(1),
+                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, 1),
+                    target: nw_messages::facet_entity(mob),
                 }),
             ]
         );
@@ -6602,37 +6642,143 @@ pub(super) mod tests {
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
     }
 
-    /// Retail (1,267 ledgers): 1924 on the own damage receiver naming the attacker, 382 times
-    /// for a player's hit and 306 for a mob's, never on another player's. A hit in a clip that
-    /// shows it (`ShowImmuneOnHit`: the dodge) sends the immune player its Immune text and
-    /// the attacker nothing; a clip without it (death's door) sends none. Ours sent none.
+    /// the invulnerable clip of a running action of player `number`
+    fn shield_player(world: &mut SimWorld, number: u64, shields: Shields) {
+        let entity = world.player_by_number(number).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.action_shields = shields;
+    }
+
+    /// the immune text that player `attacker` gets for `target`
+    fn immune_text(attacker: u64, target: u64) -> ServerMessage {
+        ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
+            header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, attacker),
+            target: nw_messages::facet_entity(target),
+        })
+    }
+
+    /// retail (739 of 1924): the text goes to the attacker, under the header of its 2071, and names
+    /// the player that dodged. a clip without `ShowImmuneOnHit` (death's door) shows none
     #[test]
-    fn a_hit_in_a_shown_invulnerable_clip_shows_the_player_its_immune_text() {
-        let immune_texts = |shields: nw_messages::Shields| {
+    fn a_hit_in_a_dodge_shows_the_attacker_its_immune_text() {
+        const DODGER: u64 = 2;
+        let texts = |shields: Shields| {
             let mut world = fight();
-            let entity = world.player_by_number(1).expect("player");
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .action_shields = shields;
+            join(&mut world, DODGER, MOB_X + 3.0);
+            flag(&mut world, 1);
+            flag(&mut world, DODGER);
+            shield_player(&mut world, DODGER, shields);
             world.take_messages();
             assert_eq!(
-                world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
-                None
+                world.attack(&connection(1), DODGER, LIGHT, NOW),
+                Ok(AttackOutcome::Missed)
             );
-            messages_to(&world.take_messages(), 1)
+            let sent = world.take_messages();
+            [1, DODGER].map(|number| messages_to(&sent, number))
         };
         assert_eq!(
-            immune_texts(nw_messages::Shields::one(true)),
-            [ServerMessage::CombatEffect(
-                CombatEffectMsg::DisplayImmuneText {
-                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, 1),
-                    attacker: nw_messages::facet_entity(mob()),
-                }
-            )]
+            texts(Shields::one(true)),
+            [vec![immune_text(1, DODGER)], Vec::new()]
         );
-        assert!(immune_texts(nw_messages::Shields::one(false)).is_empty());
+        assert_eq!(texts(Shields::one(false)), [Vec::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn a_mob_s_hit_in_a_dodge_shows_no_text() {
+        let mut world = fight();
+        shield_player(&mut world, 1, Shields::one(true));
+        world.take_messages();
+        let entity = world.player_by_number(1).expect("player");
+        assert_eq!(
+            world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
+            None
+        );
+        assert!(world.take_messages().is_empty());
+    }
+
+    /// [`fight`] with [`BREATH_ROW`] of the test mob's table, which ignores shields
+    fn breath_fight() -> SimWorld {
+        let mut source = crate::combat::test_support::test_source();
+        source.attacks.push(AttackRow {
+            damage_id: BREATH_ROW.to_owned(),
+            table: test_strike().table,
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        });
+        let mut world = fight();
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        );
+        world
+    }
+
+    /// a row with `IgnoreInvulnerable`
+    const BREATH_ROW: &str = "Test_Breath";
+
+    /// retail (3601): of 58,638 direct hits 14 came in a dodge, of a broodmother, a seraph, a torso
+    /// boss and others whose rows have `IgnoreInvulnerable`
+    #[test]
+    fn a_hit_that_ignores_shields_lands_in_a_dodge() {
+        let mut world = breath_fight();
+        shield_player(&mut world, 1, Shields::one(true));
+        let entity = world.player_by_number(1).expect("player");
+        let table = test_strike().table;
+        let mut lands = |row: &str| {
+            let row = Some(RowKey::of(&table, row));
+            world.defend(entity, (1, mob()), (SWORD_HIT, row), blow(0.0, false), NOW)
+        };
+        assert_eq!(lands(&test_strike().row), None);
+        assert_eq!(lands(BREATH_ROW), Some((SWORD_HIT, None)));
+    }
+
+    /// Isabella's `Kill_Self` has `IgnoreInvulnerable`
+    #[test]
+    fn a_hit_that_ignores_shields_lands_on_an_immune_mob() {
+        let mut world = breath_fight();
+        let full = mob_health(&mut world);
+        let immune = crate::mobs::Invulnerable {
+            display_immune: true,
+        };
+        world.mobs.set_invulnerable(mob(), Some(immune));
+        let table = test_strike().table;
+        assert!(
+            world
+                .mob_self_hit(mob(), (&table, BREATH_ROW), NOW)
+                .is_some()
+        );
+        assert!(mob_health(&mut world).current() < full.current());
+    }
+
+    /// retail: 297 of the 739 texts name a mob, each without a 2071
+    #[test]
+    fn a_hit_on_an_immune_mob_shows_the_text_when_the_mob_is_to_show_it() {
+        let mut world = fight();
+        let immune = crate::mobs::Invulnerable {
+            display_immune: true,
+        };
+        world.mobs.set_invulnerable(mob(), Some(immune));
+        world.take_messages();
+        let refused = world.attack(&connection(1), mob(), LIGHT, NOW);
+        assert_eq!(refused, Err(AttackRefusal::Invulnerable));
+        assert_eq!(
+            messages_to(&world.take_messages(), 1),
+            [immune_text(1, mob())]
+        );
+    }
+
+    #[test]
+    fn a_siege_area_misses_a_player_in_a_dodge() {
+        const HEALTH: f64 = 100.0;
+        let mut world = fight();
+        let style = MobHitStyle::of_area(&crate::combat::test_support::test_source().attacks[0]);
+        shield_player(&mut world, 1, Shields::one(true));
+        let mut hit = |world: &mut SimWorld| world.area_hit(1, mob(), HEALTH, Some(&style), NOW);
+        assert_eq!(hit(&mut world), None);
+        shield_player(&mut world, 1, Shields::NONE);
+        assert!(hit(&mut world).is_some());
     }
 
     /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
@@ -8394,6 +8540,7 @@ pub(super) mod tests {
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,
+                ignores_shields: false,
                 impact: nw_content::combat::ImpactRow::default(),
             });
         }

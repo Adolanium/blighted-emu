@@ -412,6 +412,7 @@ pub mod test_support {
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,
+            ignores_shields: false,
             impact: ImpactRow::default(),
         }
     }

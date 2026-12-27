@@ -58,6 +58,9 @@ impl FallTrack {
     }
 }
 
+/// the row of a player's fall in the player damage table
+const FALL_ROW: &str = "Fall";
+
 /// The share of the max health a drop of `drop_m` takes.
 pub(super) fn fall_share(drop_m: f32) -> f64 {
     if drop_m < FALL_MIN_DROP_M {
@@ -98,10 +101,16 @@ impl SimWorld {
 
     /// Player `number` (`entity`) landed a fall that takes `share` of its max health at
     /// `now_ms`: the fall 3601, a rider's dismount, the fall 2071; a fall that takes the last
-    /// health is a hit that runs the death. A player in god mode or in a shielding cutscene
-    /// takes no fall ([`SimWorld::takes_no_damage`]).
+    /// health is a hit that runs the death. A player in god mode takes no fall
+    /// ([`SimWorld::takes_no_damage`]); one in a shielding cutscene does when the row [`FALL_ROW`]
+    /// ignores shields, as retail's has it.
     fn fall_hurts(&mut self, entity: Entity, number: u64, share: f64, now_ms: u64) {
-        if self.takes_no_damage(entity, false) {
+        let ignores_shields = self
+            .combat
+            .data
+            .attack(FALL_ROW)
+            .is_some_and(|row| row.ignores_shields);
+        if self.takes_no_damage(entity, ignores_shields) {
             return;
         }
         let Some(connection) = self
