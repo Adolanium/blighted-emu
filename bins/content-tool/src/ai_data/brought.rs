@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! what the moves and the shots of the creatures bring out and that is no creature
-//! ([`nw_content::tree_things::BROUGHT_THINGS`]).
+//! what the moves and the shots of the creatures bring out: things
+//! ([`nw_content::tree_things::BROUGHT_THINGS`]) and the creatures of an area spawner clip.
 //!
 //! a `SpawnSlice` clip names the slice and the number of one of the places of the creature's own
 //! area spawner, which names no slice. a shot turns a spawner of its slice on where it lands
@@ -10,13 +10,17 @@
 //! - 968: the acid of the sandworm stood on her places 3 to 8, the master of her targets on 2.
 //! - 889: the three weak points of the ice boss stood on his places 0 to 2, at his size of 0.8.
 //! - 548: an unstable tissue of Fulgoris came as her shot landed (1790426828048).
+//! - 893, 901, 897: each call of a damned priest brought the 2 hounds of its clip's `SpawnCount`,
+//!   the arena dryad beast its 5 fiends on 5 places, Fulgoris 3 fiends on its one place.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use nw_ai::data::{AiData, BroughtPlace, BroughtThings, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM};
+use nw_ai::data::{
+    AiData, BroughtPlace, BroughtThings, SPAWN_SLICE_AREA, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM,
+};
 use nw_ai::value::NameId;
 use nw_content::spell_slices::SliceMark;
-use nw_content::tree_things::is_brought_thing;
+use nw_content::tree_things::{SPAWNED_BY_CODE, is_brought_thing};
 use nw_formats::mannequin::pak_path;
 use nw_formats::objectstream::Element;
 use nw_world::level_script::slice_script;
@@ -24,6 +28,7 @@ use nw_world::slice_triggers::TriggerEvent;
 
 use super::{AiDataReport, read_entries, slice_assets, slice_root};
 use crate::error::ToolError;
+use crate::minions::PARAM_ON;
 use crate::source::GameSource;
 use crate::spell_slices::spawn_marks;
 
@@ -39,23 +44,44 @@ pub(super) fn landing_thing(root: &Element) -> Option<[u8; 16]> {
     })
 }
 
-/// the things that the clips of `data` name, by the text of the clip, with their pak path
-fn named_things(data: &AiData) -> BTreeMap<NameId, String> {
+/// whether a clip with `params` is one of the area spawner of its creature
+fn of_area_spawner(data: &AiData, params: &[(NameId, NameId)]) -> bool {
+    params
+        .iter()
+        .any(|(name, value)| data.name(*name) == SPAWN_SLICE_AREA && data.name(*value) == PARAM_ON)
+}
+
+/// the pak paths of the slices of the creatures of `data`
+fn creature_slices(data: &AiData) -> HashSet<String> {
+    data.archetypes
+        .iter()
+        .map(|creature| pak_path(data.name(creature.slice)))
+        .collect()
+}
+
+/// the things and creatures that the clips of `data` name, by the text of the clip, with their pak
+/// path; `creatures` are the slices of the creatures
+fn named_things(data: &AiData, creatures: &HashSet<String>) -> BTreeMap<NameId, String> {
     let (Some(clip), Some(param)) = (
         data.name_id(SPAWN_SLICE_CLIP),
         data.name_id(SPAWN_SLICE_PARAM),
     ) else {
         return BTreeMap::new();
     };
+    let brought = |path: &str, area: bool| {
+        is_brought_thing(path)
+            || area && creatures.contains(path) && !SPAWNED_BY_CODE.contains(&path)
+    };
     data.cage_actions
         .iter()
         .flat_map(|action| action.variants.iter().chain(&action.weapon_variants))
         .flat_map(|variant| &variant.windows)
         .filter(|window| window.kind == clip)
-        .flat_map(|window| &window.params)
-        .filter(|(name, _)| *name == param)
-        .map(|(_, slice)| (*slice, pak_path(data.name(*slice))))
-        .filter(|(_, path)| is_brought_thing(path))
+        .filter_map(|window| {
+            let (_, slice) = window.params.iter().find(|(name, _)| *name == param)?;
+            let path = pak_path(data.name(*slice));
+            brought(&path, of_area_spawner(data, &window.params)).then_some((*slice, path))
+        })
         .collect()
 }
 
@@ -65,7 +91,7 @@ pub(super) fn brought_things(
     data: &AiData,
     report: &mut AiDataReport,
 ) -> Result<Vec<BroughtThings>, ToolError> {
-    let things = named_things(data);
+    let things = named_things(data, &creature_slices(data));
     let paths: BTreeSet<String> = things.values().cloned().collect();
     let assets = slice_assets(source, &paths, report)?;
     let slices_of = |grid: u32| -> Vec<(NameId, [u8; 16])> {
@@ -198,6 +224,31 @@ mod tests {
         build.action("Attack_EmpowerSpell_Intro", length, Vec::new(), windows);
         let path = "slices/characters/spellslices/ice_torso_boss_weakpoint.dynamicslice";
         let things = BTreeMap::from([(own, path.to_owned())]);
-        assert_eq!(named_things(&build.data), things);
+        assert_eq!(named_things(&build.data, &HashSet::new()), things);
+    }
+
+    /// `PRIEST_Summon_Hounds` names its hound with `UseAreaSpawner`; our own code brings the
+    /// beetle of `Swarmancer_CommandMinion`
+    #[test]
+    fn a_clip_of_an_area_spawner_names_a_creature() {
+        const HOUND: &str = "slices/characters/priest_lesser_damned_hound.dynamicslice";
+        const BEETLE: &str = "slices/characters/withered_beetle_minion.dynamicslice";
+        let mut build = Build::default();
+        let (clip, param) = (build.name(SPAWN_SLICE_CLIP), build.name(SPAWN_SLICE_PARAM));
+        let (area, on) = (build.name(SPAWN_SLICE_AREA), build.name(PARAM_ON));
+        let (hound, beetle) = (build.name(HOUND), build.name(BEETLE));
+        let window = |slice| ProcWindow {
+            kind: clip,
+            start_s: 0.0,
+            end_s: None,
+            params: vec![(param, slice), (area, on)],
+            shapes: Vec::new(),
+        };
+        let windows = vec![window(hound), window(beetle)];
+        let length = FragmentLength::Seconds(1.0);
+        build.action("PRIEST_Summon_Hounds", length, Vec::new(), windows);
+        let creatures = HashSet::from([HOUND.to_owned(), BEETLE.to_owned()]);
+        let named = BTreeMap::from([(hound, HOUND.to_owned())]);
+        assert_eq!(named_things(&build.data, &creatures), named);
     }
 }

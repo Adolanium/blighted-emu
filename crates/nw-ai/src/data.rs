@@ -308,11 +308,14 @@ pub const NAMED_CLIP: &str = "CAGE-Named";
 pub const NAMED_CLIP_NAME: &str = "Name";
 
 /// the clip that spawns a slice, and its params: the slice, the number of its place in the area
-/// spawner of the creature, and that only the clients spawn it
+/// spawner of the creature, that only the clients spawn it, that the area spawner brings it, and
+/// how many come
 pub const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
 pub const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
 pub const SPAWN_SLICE_PLACE: &str = "SpawnLocationOverrideIndex";
 pub const SPAWN_SLICE_ON_CLIENTS: &str = "SpawnOnClientsOnly";
+pub const SPAWN_SLICE_AREA: &str = "UseAreaSpawner";
+pub const SPAWN_SLICE_COUNT: &str = "SpawnCount";
 
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1367,8 +1370,8 @@ pub struct ProjectileEntity {
     pub lands: Option<[u8; 16]>,
 }
 
-/// what the [`SPAWN_SLICE_CLIP`] clips of a creature bring and that is no creature
-/// ([`nw_content::tree_things::BROUGHT_THINGS`])
+/// what the [`SPAWN_SLICE_CLIP`] clips of a creature bring: the things of
+/// [`nw_content::tree_things::BROUGHT_THINGS`] and the creatures of its area spawner
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BroughtThings {
     /// its place in [`AiData::archetypes`]
