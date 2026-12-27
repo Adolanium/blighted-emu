@@ -39,7 +39,10 @@ use nw_messages::music::{NO_PERFORMANCE, PerformanceStage};
 use nw_messages::objective_interactor::MissionParams;
 use nw_messages::objectives::{ObjectiveRecord, TaskEntry};
 use nw_messages::paperdoll::{ItemVisual, SlotBits, slot};
-use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, charge_in};
+use nw_messages::player_components::{
+    CHARGE_COMPONENT, CHARGE_TYPE_INDEX, INCAPACITATED_COMPONENT, INCAPACITATED_TYPE_INDEX,
+    charge_in, incapacitated_in,
+};
 use nw_messages::position::Rotation;
 use nw_messages::quick_course_state::{
     QUICK_COURSE_STATE_COMPONENT, QUICK_COURSE_STATE_TYPE_INDEX, QuickCourseState,
@@ -478,8 +481,13 @@ pub struct World {
     board_owed: bool,
     /// What the own vitals said last: dead or alive.
     own_dead: Option<bool>,
-    /// Whether the bot lies at death's door.
+    /// Whether the own vitals said last that the bot lies at death's door.
     own_downed: bool,
+    /// Whether the own incapacitated state is on.
+    own_incapacitated: bool,
+    /// Whether the last life block of the own vitals was the dead one, and how many came.
+    own_dead_block: bool,
+    own_deaths: u32,
     own_states: OwnStateReader,
     /// The own player's last state, by the kept-value rule.
     own_state: Option<KeptState>,
@@ -891,7 +899,7 @@ impl World {
                 if let Some(dead) = vitals_dead(update) {
                     self.own_dead = Some(dead);
                 }
-                self.own_downed = vitals_downed(update).unwrap_or(self.own_downed);
+                self.read_own_end(update);
                 self.read_own_invites(update);
                 self.read_own_goals(update);
                 self.read_own_build(update);
@@ -947,6 +955,23 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Reads whether the bot lies at death's door and whether it died. Two states say the first
+    /// (retail `12a_msq_20_collectcrown`: the incapacitated state goes with the death's door
+    /// block): one of them is enough. Only the dead block says the second.
+    fn read_own_end(&mut self, update: &SlotUpdate) {
+        self.own_downed = vitals_downed(update).unwrap_or(self.own_downed);
+        if let Some(on) = recorded(update, INCAPACITATED_COMPONENT, INCAPACITATED_TYPE_INDEX)
+            .filter_map(incapacitated_in)
+            .last()
+        {
+            self.own_incapacitated = on;
+        }
+        if let Some(dead) = vitals_blocks(update).map(VitalsData::is_dead).last() {
+            self.own_deaths += u32::from(dead && !self.own_dead_block);
+            self.own_dead_block = dead;
+        }
     }
 
     /// Keeps the own objectives, their task states and their POIs (a full list replaces them;
@@ -1258,6 +1283,34 @@ impl World {
                 ..KeptState::default()
             }),
             ..Self::default()
+        }
+    }
+
+    /// This world with the own body in the state `state` ([`crate::body_state`]).
+    #[cfg(test)]
+    pub(crate) fn in_body_state(self, state: u64) -> Self {
+        Self {
+            own_state: Some(crate::body_state::kept(state)),
+            ..self
+        }
+    }
+
+    /// This world with the bot at death's door.
+    #[cfg(test)]
+    pub(crate) fn at_deaths_door(self) -> Self {
+        Self {
+            own_downed: true,
+            ..self
+        }
+    }
+
+    /// This world with the share `share` of the own health left.
+    #[cfg(test)]
+    pub(crate) fn in_health(self, share: f32) -> Self {
+        Self {
+            own_health: Some(share),
+            own_health_max: Some(1.0),
+            ..self
         }
     }
 
@@ -2700,9 +2753,15 @@ impl World {
     }
 
     /// Whether the bot lies at death's door: another player can raise it, and it cannot ask to
-    /// respawn yet.
+    /// respawn yet. A dead body does not, whatever the incapacitated state says.
     pub const fn own_downed(&self) -> bool {
-        self.own_downed
+        (self.own_downed || self.own_incapacitated) && !self.own_dead_block
+    }
+
+    /// How many deaths of the own character the server told: each one starts with a dead block,
+    /// after death's door too.
+    pub const fn own_deaths(&self) -> u32 {
+        self.own_deaths
     }
 
     /// The entities in view, by entity number.
@@ -2799,16 +2858,18 @@ pub fn is_mob_card(update: &SlotUpdate) -> bool {
 /// Whether the vitals of `update` say that its player lies at death's door; `None` when they do
 /// not say.
 fn vitals_downed(update: &SlotUpdate) -> Option<bool> {
+    vitals_blocks(update)
+        .map(VitalsData::is_at_deaths_door)
+        .last()
+}
+
+/// The life blocks of the vitals of `update`, in order.
+fn vitals_blocks(update: &SlotUpdate) -> impl Iterator<Item = &VitalsData> {
     update
         .members
         .iter()
-        .find_map(|member| match &member.state {
-            MemberState::Vitals(vitals) => vitals
-                .slot_0
-                .as_ref()?
-                .vitals_data
-                .as_ref()
-                .map(VitalsData::is_at_deaths_door),
+        .filter_map(|member| match &member.state {
+            MemberState::Vitals(vitals) => vitals.slot_0.as_ref()?.vitals_data.as_ref(),
             _ => None,
         })
 }
@@ -2857,6 +2918,7 @@ pub(crate) mod tests {
     use nw_messages::social::CharacterRef;
     use nw_messages::social::states::GroupInviteData;
     use nw_messages::territory_upkeep::{ACCESS_OF_A_MEMBER, TERRITORY_FACET_READY_TYPE_INDEX};
+    use nw_messages::vitals::VitalsState;
     use nw_messages::{BodyCodec, BundleMember, FullList, ReplicatedList};
     use nw_reflect::{Envelope, TypeId};
 
@@ -2912,6 +2974,42 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_fall_a_death_and_a_new_life_are_told_apart() {
+        const SPAWNED_MS: u64 = 842_881_859_891;
+        const DOOR_MS: u64 = 1_300;
+        let vitals = |health, life| MemberState::Vitals(VitalsState::player_life(health, life));
+        let incapacitated = |on: bool| {
+            let mut update = own_update(vec![MemberState::Recorded {
+                class: INCAPACITATED_TYPE_INDEX,
+                body: vec![1, 1, u8::from(on)],
+            }]);
+            update.members[0].component = INCAPACITATED_COMPONENT;
+            update
+        };
+        let life = |world: &World| (world.own_downed(), world.own_deaths());
+        let mut world = World::default();
+        let door = own_update(vec![vitals(
+            0,
+            VitalsData::player_at_deaths_door(SPAWNED_MS),
+        )]);
+        world.read_own_end(&door);
+        assert_eq!(life(&world), (true, 0));
+        let dead = VitalsData::player_dead_after_door(SPAWNED_MS, DOOR_MS);
+        world.read_own_end(&own_update(vec![vitals(0, dead)]));
+        assert_eq!(life(&world), (false, 1));
+        world.read_own_end(&own_update(vec![vitals(0, dead)]));
+        assert_eq!(life(&world), (false, 1), "the same death told twice");
+        world.read_own_end(&own_update(vec![vitals(9, VitalsData::player_alive(1))]));
+        world.read_own_end(&incapacitated(true));
+        assert_eq!(life(&world), (true, 1), "the incapacitated state alone");
+        world.read_own_end(&own_update(vec![vitals(0, dead)]));
+        assert_eq!(life(&world), (false, 2), "dead with the state still on");
+        world.read_own_end(&incapacitated(false));
+        world.read_own_end(&own_update(vec![vitals(9, VitalsData::player_alive(1))]));
+        assert_eq!(life(&world), (false, 2));
     }
 
     #[test]

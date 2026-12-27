@@ -31,6 +31,7 @@ use crate::camera::{aim_at, yaw_toward};
 use crate::catacombs::Delve;
 use crate::chests::ChestRun;
 use crate::climb::Climb;
+use crate::deaths_door::{DeathsDoor, GIVE_UP_RECIPE, help_near};
 use crate::detour::Detour;
 use crate::dress::{Dress, bag_place};
 use crate::duet::Duet;
@@ -51,12 +52,12 @@ use crate::spectator::Spectator;
 use crate::spread::{SPREAD_SHOT_RECIPE, Shell, ShotPlan};
 use crate::travel::{Travel, Traveller};
 use crate::war::War;
-use crate::wardrobe::Wardrobe;
+use crate::wardrobe::{Drink, Wardrobe};
 use crate::ways::{Goal, Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 317] = [
+pub const ACTIONS: [&str; 318] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -165,6 +166,7 @@ pub const ACTIONS: [&str; 317] = [
     "furniture_use",
     "gather_tool",
     "give_resources",
+    GIVE_UP_RECIPE,
     "governor_desk",
     "group_kick",
     "group_leave",
@@ -884,6 +886,7 @@ pub struct Brain {
     then: Option<Then>,
     arrived: bool,
     revival: Revival,
+    deaths_door: DeathsDoor,
     fight: Fight,
     /// The hit volumes of the creatures: with none the bot fires no blunderbuss.
     hit_volumes: Option<Arc<HitVolumes>>,
@@ -1115,19 +1118,28 @@ pub fn built_recipe<'a>(
     })
 }
 
-/// When a dead bot asks to live again: [`RESPAWN_PAUSE_MS`] after the death it sees, then again
-/// every [`RESPAWN_PAUSE_MS`] while it stays dead.
+/// When a dead bot asks to live again: [`RESPAWN_PAUSE_MS`] after the last death it sees, then
+/// again every [`RESPAWN_PAUSE_MS`] while it stays dead.
 #[derive(Debug, Default)]
 struct Revival {
     dead_since_ms: Option<u64>,
+    /// How many deaths the server told by then ([`World::own_deaths`]).
+    deaths: u32,
     asked_ms: Option<u64>,
     respawns: u32,
 }
 
 impl Revival {
     /// Reads the own life at `now_ms`; returns whether the bot asks to respawn now. A bot that
-    /// asked and lives again counts one respawn.
-    fn due(&mut self, dead: bool, now_ms: u64) -> bool {
+    /// asked and lives again counts one respawn. The wait starts again when the server tells a
+    /// death (`deaths` changes): the health was gone before it, at death's door (live 2026-12-26
+    /// 02:51:56 to 02:51:59 UTC: 3.2 s after the fall and 1.9 s after the death the ask came too
+    /// soon).
+    fn due(&mut self, dead: bool, deaths: u32, now_ms: u64) -> bool {
+        if std::mem::replace(&mut self.deaths, deaths) != deaths && dead {
+            self.dead_since_ms = Some(now_ms);
+            self.asked_ms = None;
+        }
         if !dead {
             if self.dead_since_ms.take().is_some() && self.asked_ms.take().is_some() {
                 self.respawns += 1;
@@ -1271,7 +1283,11 @@ impl Brain {
         self.chase = Chase::default();
         self.sidestep = Sidestep::default();
         self.detour = Detour::default();
-        self.revival = Revival::default();
+        self.revival = Revival {
+            respawns: self.revival.respawns,
+            ..Revival::default()
+        };
+        self.deaths_door = DeathsDoor::default();
     }
 
     /// Why each connection ended before the bot logged in again, in order.
@@ -1325,14 +1341,23 @@ impl Brain {
             spectator.dies();
         }
         // At death's door there is no respawn to ask for: the bot is raised, or it dies there.
-        let died = dead && !body.world().own_downed();
-        if died
-            && self.revival.dead_since_ms.is_none()
-            && let (Some(way), Some(place)) = (self.way.as_mut(), body.world().own_place())
-        {
-            way.died_at([place.x, place.y]);
+        let downed = dead && body.world().own_downed();
+        let died = dead && !downed;
+        let gives_up = self
+            .deaths_door
+            .due(downed, downed && help_near(body.world()), now_ms);
+        if died && self.revival.dead_since_ms.is_none() {
+            if let (Some(way), Some(place)) = (self.way.as_mut(), body.world().own_place()) {
+                way.died_at([place.x, place.y]);
+            }
+            // A run and its boss have their own rules.
+            if self.run.is_none()
+                && let Some(quester) = self.quester.as_mut()
+            {
+                quester.died(now_ms);
+            }
         }
-        let respawn_due = self.revival.due(died, now_ms);
+        let respawn_due = self.revival.due(died, body.world().own_deaths(), now_ms);
         if dead {
             stop(body);
         }
@@ -1345,6 +1370,12 @@ impl Brain {
             partner_character: partner.character.clone(),
         };
         if dead {
+            if gives_up {
+                let recipe = find(recipes, GIVE_UP_RECIPE)?;
+                body.play(recipe, sends, &known, None, &Choices::default())?;
+                self.played.push(recipe.name.clone());
+                self.deaths_door.pressed(now_ms);
+            }
             if respawn_due {
                 let recipe = built_recipe(recipes, RESPAWN, body.device())
                     .ok_or_else(|| no_recipe_for_device(RESPAWN))?;
@@ -1393,11 +1424,15 @@ impl Brain {
                 }
             }
         }
-        if self
+        let drink = self
             .wardrobe
             .as_mut()
-            .is_some_and(|wardrobe| wardrobe.drinks(body.world(), now_ms))
-        {
+            .map_or(Drink::No, |wardrobe| wardrobe.drink(body.world(), now_ms));
+        if drink == Drink::Hold {
+            stop(body);
+            return Ok(());
+        }
+        if drink == Drink::Now {
             let recipe = built_recipe(recipes, USE_CONSUMABLE, body.device())
                 .ok_or_else(|| no_recipe_for_device(USE_CONSUMABLE))?;
             body.play(recipe, sends, &known, None, &Choices::default())?;
@@ -2451,34 +2486,46 @@ mod tests {
     fn a_dead_bot_asks_after_the_pause_and_again_while_it_stays_dead() {
         const DIED_MS: u64 = 10_000;
         let mut revival = Revival::default();
-        assert!(!revival.due(false, 0), "a living bot never asks");
-        assert!(!revival.due(true, DIED_MS), "not at the death");
-        assert!(!revival.due(true, DIED_MS + RESPAWN_PAUSE_MS - 1));
-        assert!(revival.due(true, DIED_MS + RESPAWN_PAUSE_MS));
+        assert!(!revival.due(false, 0, 0), "a living bot never asks");
+        assert!(!revival.due(true, 1, DIED_MS), "not at the death");
+        assert!(!revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS - 1));
+        assert!(revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS));
         revival.asked(DIED_MS + RESPAWN_PAUSE_MS);
         assert!(
-            !revival.due(true, DIED_MS + RESPAWN_PAUSE_MS + 1),
+            !revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS + 1),
             "one ask per pause"
         );
         assert!(
-            revival.due(true, DIED_MS + 2 * RESPAWN_PAUSE_MS),
+            revival.due(true, 1, DIED_MS + 2 * RESPAWN_PAUSE_MS),
             "still dead: ask again"
         );
         assert_eq!(revival.respawns, 0);
-        assert!(!revival.due(false, DIED_MS + 2 * RESPAWN_PAUSE_MS + 1));
+        assert!(!revival.due(false, 1, DIED_MS + 2 * RESPAWN_PAUSE_MS + 1));
         assert_eq!(revival.respawns, 1, "asked and lives again");
         assert!(
-            !revival.due(true, DIED_MS * 3),
+            !revival.due(true, 2, DIED_MS * 3),
             "a second death waits again"
         );
-        assert!(revival.due(true, DIED_MS * 3 + RESPAWN_PAUSE_MS));
+        assert!(revival.due(true, 2, DIED_MS * 3 + RESPAWN_PAUSE_MS));
+    }
+
+    #[test]
+    fn the_wait_of_a_dead_bot_starts_at_the_death_and_not_at_deaths_door() {
+        const FELL_MS: u64 = 10_000;
+        const DOOR_MS: u64 = 1_300;
+        const DIED_MS: u64 = FELL_MS + DOOR_MS;
+        let mut revival = Revival::default();
+        assert!(!revival.due(true, 0, FELL_MS), "its health is gone");
+        assert!(!revival.due(true, 1, DIED_MS), "the dead block came");
+        assert!(!revival.due(true, 1, FELL_MS + RESPAWN_PAUSE_MS));
+        assert!(revival.due(true, 1, DIED_MS + RESPAWN_PAUSE_MS));
     }
 
     #[test]
     fn a_bot_that_lives_again_without_asking_counts_no_respawn() {
         let mut revival = Revival::default();
-        assert!(!revival.due(true, 0));
-        assert!(!revival.due(false, 1));
+        assert!(!revival.due(true, 1, 0));
+        assert!(!revival.due(false, 1, 1));
         assert_eq!(revival.respawns, 0);
     }
 }

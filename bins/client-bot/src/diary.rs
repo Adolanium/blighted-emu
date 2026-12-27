@@ -4,8 +4,13 @@
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::brain::distance;
+
 /// The lines a diary keeps; the oldest go first.
 const DIARY_LINES: usize = 1_000;
+/// A walk whose goal moved less than this is still the same walk, m (the goal of a walk out of an
+/// area moves with the bot: one line for each step of the bot, live 2026-12-25 18:34:50 UTC).
+const SAME_WALK_M: f32 = 10.0;
 /// Milliseconds in a day, an hour, a minute and a second.
 const MS_PER_DAY: u64 = 86_400_000;
 const MS_PER_HOUR: u64 = 3_600_000;
@@ -18,11 +23,14 @@ pub struct Diary {
     lines: VecDeque<String>,
     /// The last decision, without its time and place.
     last: String,
+    /// The walk of the last decision: whose it is, and where it goes, east and north, m.
+    walk: Option<(String, [f32; 2])>,
 }
 
 impl Diary {
     /// Notes `what`, decided at `here` (east and north, m); the same one again adds no line.
     pub fn note(&mut self, here: [f32; 2], what: String) {
+        self.walk = None;
         if what == self.last {
             return;
         }
@@ -41,6 +49,19 @@ impl Diary {
             here[1]
         ));
         self.last = what;
+    }
+
+    /// Notes the walk `what` of `whose` to `to`; a goal that moves with the bot adds no line until
+    /// it moved [`SAME_WALK_M`].
+    pub fn note_walk(&mut self, here: [f32; 2], what: String, whose: String, to: [f32; 2]) {
+        let same = self
+            .walk
+            .as_ref()
+            .is_some_and(|(known, at)| *known == whose && distance(*at, to) <= SAME_WALK_M);
+        if !same {
+            self.note(here, what);
+            self.walk = Some((whose, to));
+        }
     }
 
     /// The lines, oldest first.
@@ -68,6 +89,24 @@ mod tests {
     #[test]
     fn a_time_reads_as_in_the_server_log() {
         assert_eq!(time_of_day(MS_PER_DAY + 69_329_961), "19:15:29.961");
+    }
+
+    #[test]
+    fn a_walk_whose_goal_moves_with_the_bot_is_one_line() {
+        const HERE: [f32; 2] = [1.0, 2.0];
+        let mut diary = Diary::default();
+        let mut walks = |whose: &str, east: f32| {
+            let what = format!("{whose}: walk to {east}");
+            diary.note_walk(HERE, what, whose.to_owned(), [east, 0.0]);
+            diary.lines().count()
+        };
+        assert_eq!(walks("a", 0.0), 1);
+        assert_eq!(walks("a", SAME_WALK_M), 1);
+        assert_eq!(walks("a", SAME_WALK_M + 1.0), 2);
+        assert_eq!(walks("b", SAME_WALK_M + 1.0), 3, "another quest");
+        diary.note(HERE, "b: Stand".to_owned());
+        diary.note_walk(HERE, "b: walk".to_owned(), "b".to_owned(), HERE);
+        assert_eq!(diary.lines().count(), 5, "it stood in between");
     }
 
     #[test]

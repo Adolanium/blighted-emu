@@ -96,6 +96,10 @@ const COURSE_START_M: f32 = 40.0;
 const COURSE_START_WAIT_MS: u64 = 30_000;
 /// A task with no progress for this long stops the objective, ms.
 pub const TASK_STALL_MS: u64 = 600_000;
+/// A bot that picks its own quests puts one aside when it died this often on it with no progress
+/// (our choice; live 2026-12-26 02:51 to 03:20 UTC: 33 deaths on the way to one quest, each after
+/// the walk back to the same camp).
+const MOST_DEATHS: u32 = 3;
 /// A kill task's bot fights the enemies within this distance of the task's place, m.
 pub const KILL_AREA_M: f32 = 40.0;
 /// The wait at a kill place with no kill before the bot tries the next place, ms (Inferred: a
@@ -133,7 +137,7 @@ const HAND_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"];
 /// offered new ones in a later hour, and the missions of one round take most of it).
 const BOARD_AGAIN_MS: u64 = 3_600_000;
 /// The recipe of an emote.
-const EMOTE_RECIPE: &str = "emote";
+pub const EMOTE_RECIPE: &str = "emote";
 /// The emote of a task that asks for any: the wave, which every character has for free
 /// (`Emote_Wave` of the emote table).
 const ANY_EMOTE: &str = "Emote_Wave";
@@ -293,6 +297,8 @@ pub struct Quester {
     rounds: Rounds,
     /// The tasks of the objective in hand (CRC-32) that made no progress for [`TASK_STALL_MS`].
     stalled: Vec<u32>,
+    /// How often the bot died on the objective in hand since its last progress.
+    deaths: u32,
     /// The task (CRC-32) whose one act the bot did last, and until when it waits for the task to
     /// count before it does it again, ms.
     acted: Option<(u32, u64)>,
@@ -335,6 +341,7 @@ impl Quester {
             approach: None,
             rounds: Rounds::default(),
             stalled: Vec::new(),
+            deaths: 0,
             acted: None,
             asked: None,
             board_from_ms: 0,
@@ -563,7 +570,23 @@ impl Quester {
         self.progress = None;
         self.rounds = Rounds::default();
         self.stalled.clear();
+        self.deaths = 0;
         self.stand = None;
+    }
+
+    /// The bot died at `now_ms`. The quest in hand is too hard for now when that happens too often:
+    /// a bot that picks its own quests goes on with another one.
+    pub fn died(&mut self, now_ms: u64) {
+        if self.stage == Stage::Start || self.pick.is_none() {
+            return;
+        }
+        self.deaths += 1;
+        if self.deaths >= MOST_DEATHS
+            && let Some(id) = self.list.front().cloned()
+        {
+            let why = format!("the bot died {MOST_DEATHS} times and made no progress");
+            self.finish(&id, &why, now_ms);
+        }
     }
 
     /// This quester that goes on with quests it picks itself ([`Pick`]) once its list is played.
@@ -740,12 +763,18 @@ impl Quester {
         };
         let whose = self.task.as_ref().or(self.list.front());
         let whose = whose.map_or("no quest", String::as_str);
-        let mut what = format!("{whose}: {}", next.brief());
-        for refused in &self.refused {
-            what.push_str("; not ");
-            what.push_str(refused);
+        let refused: String = self
+            .refused
+            .iter()
+            .flat_map(|refused| ["; not ", refused])
+            .collect();
+        let what = format!("{whose}: {}{refused}", next.brief());
+        if let QuestNext::Walk { to, .. } = &next {
+            let whose = format!("{whose}{refused}");
+            self.diary.note_walk(here, what, whose, to.place);
+        } else {
+            self.diary.note(here, what);
         }
-        self.diary.note(here, what);
         next
     }
 
@@ -1528,6 +1557,7 @@ impl Quester {
                 if held.is_some_and(|(held_crc, _, _)| held_crc == crc) {
                     self.rounds.progress();
                     self.errands.counted(now_ms);
+                    self.deaths = 0;
                 } else {
                     self.rounds = Rounds::default();
                 }
@@ -2750,6 +2780,29 @@ mod tests {
             quester.open_artifacts(&world),
             BTreeSet::from([BLADE_INDEX])
         );
+    }
+
+    #[test]
+    fn a_bot_on_its_own_leaves_a_quest_that_kills_it_again_and_again() {
+        let world = active(TaskWireState::Active);
+        let mut quester = Quester::new(guide(), Vec::new(), 3).on_its_own();
+        quester.died(0);
+        assert!(quester.lines().is_empty(), "no quest is in hand yet");
+        quester.step(&world, KILL_PLACE, 0);
+        for _ in 1..MOST_DEATHS {
+            quester.died(1);
+        }
+        assert!(quester.lines().is_empty());
+        quester.died(2);
+        assert_eq!(quester.lines().len(), 1);
+        assert!(quester.lines()[0].starts_with(QUEST));
+
+        let mut listed = Quester::new(guide(), vec![QUEST.to_owned()], 3);
+        listed.step(&world, KILL_PLACE, 0);
+        for _ in 0..=MOST_DEATHS {
+            listed.died(1);
+        }
+        assert!(listed.in_hand().is_some(), "its list names this quest");
     }
 
     #[test]

@@ -72,16 +72,19 @@ use nw_messages::war_signup::{
     SET_ROSTER_RESPONSE_RECEIVED_TYPE_INDEX, SIGNUP_COUNT_RECEIVED_TYPE_INDEX, WarPlayer,
 };
 
+use crate::body_state;
 use crate::brain::{
     CATACOMB_QUEUE, DISMOUNT, EXPEDITION_LEAVE, EXPEDITION_QUEUE, RESPAWN, SUMMON, USE_CONSUMABLE,
     distance,
 };
+use crate::deaths_door::GIVE_UP_RECIPE;
 use crate::duet::{DUEL_MODE, FRIEND_ACCEPT};
 use crate::errand::GATHER_TOOL_RECIPE;
 use crate::fish::POLE_RECIPE;
 use crate::growth::Progress;
 use crate::holdings::Sign;
 use crate::loot::LOOT_RECIPE;
+use crate::quest::EMOTE_RECIPE;
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
 use crate::rescue::REVIVE_RECIPE;
 use crate::sends::Fill;
@@ -153,6 +156,10 @@ enum Expect {
     Near([f32; 2]),
     /// The bot lives.
     Alive,
+    /// The bot does not lie at death's door any more.
+    OffDeathsDoor,
+    /// The own body is in this state ([`crate::body_state`]).
+    Body(u64),
     /// The player of this facet entity, who was down, lives.
     Raised(u64),
     /// This point of this pool holds a point.
@@ -382,6 +389,8 @@ impl Expect {
                 .own_place()
                 .is_some_and(|here| distance([here.x, here.y], *place) <= ARRIVAL_M),
             Self::Alive => world.own_dead() == Some(false),
+            Self::OffDeathsDoor => !world.own_downed(),
+            Self::Body(state) => world.own_state().and_then(body_state::of) == Some(*state),
             Self::Raised(player) => world.lives(*player),
             Self::Point { pool, point } => world.owns_point(*pool, *point),
             Self::AttributesLeft(points) => world.unspent_attributes() == Some(*points),
@@ -592,6 +601,8 @@ impl fmt::Display for Expect {
             Self::TasksMoved(_) => write!(out, "a task of the journal moves on"),
             Self::Near([x, y]) => write!(out, "the bot stands near {x:.0}, {y:.0}"),
             Self::Alive => write!(out, "the bot lives"),
+            Self::OffDeathsDoor => write!(out, "the bot is not at death's door any more"),
+            Self::Body(state) => write!(out, "the own body is in state {state}"),
             Self::Raised(player) => write!(out, "player {player:016x} lives again"),
             Self::Point { pool, point } => write!(out, "pool {pool} holds point {point}"),
             Self::AttributesLeft(points) => write!(out, "{points} attribute points are left"),
@@ -1554,6 +1565,9 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         SUMMON => vec![Expect::Mounted(true)],
         DISMOUNT | "mount_dismiss" => vec![Expect::Mounted(false)],
         RESPAWN => vec![Expect::Alive],
+        // CAP-0136, 0.09 s: the dead block comes.
+        GIVE_UP_RECIPE => vec![Expect::OffDeathsDoor],
+        EMOTE_RECIPE => vec![Expect::Body(body_state::EMOTE)],
         USE_CONSUMABLE => world
             .worn(POTION_SLOT)
             .map(|potion| Expect::WornFewer {
@@ -1887,6 +1901,16 @@ mod tests {
         let lines = judge.lines();
         assert_eq!(lines[0], "talk: pass 1 fail 1 unknown 0");
         assert!(lines[1].ends_with("talk: not seen: objective 11 is in the journal"));
+    }
+
+    #[test]
+    fn an_emote_shows_at_the_own_body_and_a_given_up_stay_ends() {
+        let emote = Expect::Body(body_state::EMOTE);
+        assert!(!emote.met(&World::default()));
+        assert!(!emote.met(&World::default().in_body_state(body_state::IDLE)));
+        assert!(emote.met(&World::default().in_body_state(body_state::EMOTE)));
+        assert!(Expect::OffDeathsDoor.met(&World::default()));
+        assert!(!Expect::OffDeathsDoor.met(&World::default().at_deaths_door()));
     }
 
     #[test]
