@@ -2753,7 +2753,7 @@ impl FirstTurn {
 pub const SPAWN_MOVEMENT: (u64, u64) = (31, 1081);
 
 use SpawnValue::{
-    Anchor, Byte, DataBits, DataBitsHigh, FirstFacing, FirstLook, FirstPosture,
+    Anchor as SpawnAnchor, Byte, DataBits, DataBitsHigh, FirstFacing, FirstLook, FirstPosture,
     FirstSlayerSequence, FirstSlayerState, Float, IdHigh, IdLow, Position as SpawnPosition,
     PositionOffset, Prefixed, Raw, StartedBefore, TimeHigh, TimeLow, Word,
 };
@@ -2939,7 +2939,7 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (35, Float(0.0)),
     (STANCE_ACCURACY_CHILD, Word(SPAWN_STANCE_ACCURACY_BITS)),
     (37, Word(0)),
-    (TIME_ANCHOR_CHILD, Anchor),
+    (TIME_ANCHOR_CHILD, SpawnAnchor),
     (DATA_BITS_CHILD, DataBits),
     (DATA_BITS_HIGH_CHILD, DataBitsHigh),
     (POSTURE_CHILD, FirstPosture),
@@ -2995,7 +2995,7 @@ fn write_children(
             PositionOffset => {
                 writer.bytes(&place.offset);
             }
-            Anchor => {
+            SpawnAnchor => {
                 writer.u64(stamp.anchor_us);
             }
             IdLow => {
