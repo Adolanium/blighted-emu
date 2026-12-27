@@ -1112,7 +1112,7 @@ fn measured_attacks(
         expanded += 1 + nodes;
         let conditions = move_conditions(decoder, Some(attack.range_m), attack.phase);
         let gate_name = decoder.intern("AttackRange");
-        picks.push(decoder.intern_node(Node {
+        let mut pick = decoder.intern_node(Node {
             name: gate_name,
             utility: attack.weight,
             interruptable: false,
@@ -1127,7 +1127,13 @@ fn measured_attacks(
                     interrupt: ConditionGroup::default(),
                 }),
             },
-        })?);
+        })?;
+        if let Some(time) = attack.time {
+            let name = format!("Own{}", time.name);
+            pick = behind_cooldown(decoder, pick, (&name, attack.weight), time.again_s)?;
+            expanded += 1;
+        }
+        picks.push(pick);
     }
     let children = decoder.intern_children(picks)?;
     let pick_name = decoder.intern("MeasuredAttackSel");
@@ -1144,6 +1150,9 @@ fn measured_attacks(
         },
     })?;
     expanded += 1;
+    if fight.chained >= 1.0 {
+        return Ok((pick, expanded));
+    }
     // A node's utility is the larger of its own and its child's: in percent it is over each
     // attack's share.
     let mut paused = |share: f32, pause_s| {
@@ -1781,7 +1790,7 @@ mod unit_tests {
     use nw_ai::node::{Node, NodeKind};
 
     use super::*;
-    use crate::measured_fights::{MeasuredAttack, RoundMove};
+    use crate::measured_fights::{AttackTime, MeasuredAttack, RoundMove};
 
     fn empty_archetype(
         decoder: &mut TreeDecoder,
@@ -2184,6 +2193,7 @@ mod unit_tests {
                     range_m: (7.0, 29.0),
                     stands_s: Some(5.0),
                     phase: None,
+                    time: None,
                 },
                 MeasuredAttack {
                     tasks: &["Attack_Of_Another_CAGE_Task"],
@@ -2191,6 +2201,7 @@ mod unit_tests {
                     range_m: (1.0, 5.0),
                     stands_s: None,
                     phase: None,
+                    time: None,
                 },
             ],
             chained: 0.0,
@@ -2251,6 +2262,105 @@ mod unit_tests {
             "its start leads to its middle and its end"
         );
         assert_eq!(attack_parts(&decoder, grid, middle), [middle]);
+    }
+
+    /// The raid boss `Lost_Twin_Jesters`: no pause after an attack, only the time of each one.
+    #[test]
+    fn an_attack_with_its_own_time_waits_for_it_alone() {
+        const SWIPE_AGAIN_S: (f32, f32) = (4.0, 6.0);
+        const SWIPES: AttackTime = AttackTime {
+            name: "Swipe",
+            again_s: SWIPE_AGAIN_S,
+        };
+        const LEFT: MeasuredAttack = MeasuredAttack {
+            tasks: &["Swipe_L_CAGE_Task"],
+            weight: 0.4,
+            range_m: (0.0, 3.0),
+            stands_s: None,
+            phase: None,
+            time: Some(SWIPES),
+        };
+        const FIGHT: MeasuredFight = MeasuredFight {
+            tree: "warden",
+            tag: None,
+            rounds: &[],
+            attacks: &[
+                LEFT,
+                MeasuredAttack {
+                    tasks: &["Swipe_R_CAGE_Task"],
+                    ..LEFT
+                },
+                MeasuredAttack {
+                    tasks: &["Stomp_CAGE_Task"],
+                    time: Some(AttackTime {
+                        name: "Stomp",
+                        again_s: (10.0, 12.0),
+                    }),
+                    ..LEFT
+                },
+            ],
+            chained: 1.0,
+            pause_s: (0.0, 0.0),
+            run_m: (3.0, 1.6),
+            strafe_m: None,
+        };
+        let mut decoder = TreeDecoder::default();
+        let actions = vec![make_action(
+            &mut decoder,
+            "warden/warden.actionlist",
+            "Swipe",
+            WINDOW_DAMAGE,
+            &[],
+        )];
+        let mut tasks: Vec<_> = FIGHT
+            .attacks
+            .iter()
+            .map(|attack| (decoder.intern(attack.tasks[0]), 0))
+            .collect();
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("warden/warden.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "warden", "warden", Some(0), &[]);
+        let empty = decoder.intern("");
+        let (picker, nodes) = measured_attacks(
+            &mut decoder,
+            &archetype,
+            (&grid, actions.as_slice()),
+            &FIGHT,
+            (None, empty),
+        )
+        .expect("the picker");
+        assert_eq!(
+            nodes,
+            1 + 3 * 4,
+            "the pick, then the time, range, order and step of each attack"
+        );
+        let trees = decoder.finish();
+        let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let NodeKind::UtilitySelector { children, .. } = kind(picker) else {
+            panic!("no pause before the pick: {:?}", kind(picker));
+        };
+        let first = usize::try_from(children.first).expect("a child list");
+        let count = usize::try_from(children.count).expect("a count");
+        let times: Vec<_> = trees.child_ids[first..first + count]
+            .iter()
+            .map(|id| match kind(*id) {
+                NodeKind::Cooldown { cooldown, .. } => cooldown,
+                other => panic!("a time of its own, not {other:?}"),
+            })
+            .collect();
+        let [left, right, stomp] = times.as_slice() else {
+            panic!("three attacks");
+        };
+        assert_eq!(left.name, right.name, "both swipes share a time");
+        assert_ne!(left.name, stomp.name);
+        assert_eq!(left.min, Param::literal(Value::Float(SWIPE_AGAIN_S.0)));
+        assert_eq!(left.max, Param::literal(Value::Float(SWIPE_AGAIN_S.1)));
     }
 
     /// The raid boss `Hercyne_Echidna`: her big moves come in turn, each behind a time of its own,

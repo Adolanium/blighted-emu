@@ -8,10 +8,12 @@
 //! by their share there.
 //!
 //! A creature that plays some moves in a fixed order has them in its [`MeasuredFight::rounds`]
-//! ([`echidna`]).
+//! ([`echidna`]). One whose attacks wait each for a time of its own has it at them
+//! ([`twin_jesters`]).
 
 mod echidna;
 mod table;
+mod twin_jesters;
 
 /// The part of a boss's fight in which it plays a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,15 @@ pub struct MeasuredRound {
     pub moves: &'static [RoundMove],
 }
 
+/// The time from the end of an attack to its next play.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttackTime {
+    /// Attacks of one fight with the same name share the time.
+    pub name: &'static str,
+    /// The least and the most of it.
+    pub again_s: (f32, f32),
+}
+
 /// One attack a creature picks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasuredAttack {
@@ -59,9 +70,19 @@ pub struct MeasuredAttack {
     pub stands_s: Option<f32>,
     /// The phase it is played in; `None`: in each.
     pub phase: Option<FightPhase>,
+    /// Its own time; `None`: only the pause of the fight.
+    pub time: Option<AttackTime>,
 }
 
 impl MeasuredAttack {
+    const fn again(mut self, name: &'static str, least_s: f32, most_s: f32) -> Self {
+        self.time = Some(AttackTime {
+            name,
+            again_s: (least_s, most_s),
+        });
+        self
+    }
+
     const fn in_phase(mut self, phase: FightPhase) -> Self {
         self.phase = Some(phase);
         self
@@ -85,6 +106,7 @@ const fn attack(
         range_m: (least_m, most_m),
         stands_s: None,
         phase: None,
+        time: None,
     }
 }
 
@@ -99,7 +121,8 @@ pub struct MeasuredFight {
     pub rounds: &'static [MeasuredRound],
     /// The attacks it picks.
     pub attacks: &'static [MeasuredAttack],
-    /// The share of attacks that the next one follows at once.
+    /// The share of attacks that the next one follows at once; 1: only the own times of the
+    /// attacks hold one back.
     pub chained: f32,
     /// The least and the most pause from the end of any other attack to the next one, with no run
     /// between.
@@ -117,7 +140,7 @@ pub fn measured_fight(
 ) -> Option<&'static MeasuredFight> {
     table::MEASURED_FIGHTS
         .iter()
-        .chain([&echidna::FIGHT])
+        .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
         .find(|fight| fight.tree == tree && fight.tag.is_none_or(&has_tag))
 }
 
@@ -180,13 +203,58 @@ mod tests {
         }
     }
 
+    /// Bug, 2026-12-26: one pause after each attack held all of them back. In retail 34 of 80
+    /// attacks follow the last one at once, in our plays 14 of 246.
+    #[test]
+    fn each_attack_of_the_twin_jesters_waits_for_its_own_time() {
+        const THEIR_TREE: &str =
+            "sharedassets/ai/behaviortrees/twin_jesters/twin_jesters_basebehaviour.behaviortree";
+        let fight = measured_fight(THEIR_TREE, |_| false).expect("their fight");
+        assert_eq!(fight.chained, 1.0, "no pause of all attacks");
+        let attack = |task: &str| {
+            fight
+                .attacks
+                .iter()
+                .find(|x| x.tasks == [task])
+                .unwrap_or_else(|| panic!("{task}"))
+        };
+        let heavy = attack("HorizontalSwipeHeavy_CAGE_Task");
+        let offset = attack("HorizontalSwipeOffset_CAGE_Task");
+        let variant = attack("HorizontalSwipeOffset_Variant_CAGE_Task");
+        let dance = attack("TwinDance_Back_Finale_CAGE_Task");
+        assert_eq!(offset.time, variant.time, "both swipes share one time");
+        assert_ne!(offset.time, heavy.time);
+        assert!(
+            dance.weight <= 0.1 * heavy.weight && dance.weight < offset.weight,
+            "the dance comes when both swipes wait (33 of 33)"
+        );
+        assert!(
+            fight
+                .attacks
+                .iter()
+                .all(|x| !x.tasks.contains(&"Teleport_Start_CAGE_Task")),
+            "a teleport comes only with a change of phase"
+        );
+    }
+
     #[test]
     fn every_fight_can_be_played() {
-        for fight in table::MEASURED_FIGHTS.iter().chain([&echidna::FIGHT]) {
+        for fight in table::MEASURED_FIGHTS
+            .iter()
+            .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
+        {
             let (from_m, until_m) = fight.run_m;
             assert!(from_m > until_m, "{}: {:?}", fight.tree, fight.run_m);
-            assert!(fight.pause_s.0 < fight.pause_s.1, "{}", fight.tree);
-            assert!((0.0..1.0).contains(&fight.chained), "{}", fight.tree);
+            assert!((0.0..=1.0).contains(&fight.chained), "{}", fight.tree);
+            if fight.chained < 1.0 {
+                assert!(fight.pause_s.0 < fight.pause_s.1, "{}", fight.tree);
+            } else {
+                assert!(
+                    fight.attacks.iter().all(|x| x.time.is_some()),
+                    "{}: nothing holds this attack back",
+                    fight.tree
+                );
+            }
             if let Some((least_m, most_m)) = fight.strafe_m {
                 assert!(least_m < most_m && most_m < from_m, "{}", fight.tree);
             }
@@ -204,6 +272,9 @@ mod tests {
                 assert!(!attack.tasks.is_empty(), "{}", fight.tree);
                 assert!(attack.weight > 0.0, "{:?}", attack.tasks);
                 assert!(attack.range_m.0 < attack.range_m.1, "{:?}", attack.tasks);
+                if let Some(time) = attack.time {
+                    assert!(time.again_s.0 < time.again_s.1, "{:?}", attack.tasks);
+                }
             }
         }
     }
