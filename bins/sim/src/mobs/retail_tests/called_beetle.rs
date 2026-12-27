@@ -7,6 +7,8 @@ const BEETLE_ID: &str = "Withered_Beetle_Minion";
 const BEETLE: &str = "c852c32c09f9558b83abedb241b1fcd7";
 const CALL: &str = "Swarmancer_CommandMinion";
 const CHARGE: &str = "Attack_Scarab_Charge";
+/// `CharacterScale` of the swarmancer's vitals row
+const SWARMANCER_SCALE: f32 = 1.3;
 
 /// The one beetle of a swarmancer's first call.
 #[derive(Debug, Default)]
@@ -33,12 +35,17 @@ fn a_swarmancer_calls_a_beetle_that_charges_and_goes() {
     const HITTABLE_MS: std::ops::RangeInclusive<u64> = 580..=650;
     const CHARGES_MS: std::ops::RangeInclusive<u64> = 600..=790;
     const LIVES_MS: std::ops::RangeInclusive<u64> = 3_300..=3_460;
-    let mut mobs = retail_mobs(
+    let mut mobs = typed_retail_mobs(
         vec![spawn_at(SPAWN_X, SWARMANCER_ID, TEST_LEVEL)],
         &[
             (SWARMANCER_ID, asset(SWARMANCER)),
             (BEETLE_ID, asset(BEETLE)),
         ],
+        Arc::default(),
+        &MobType {
+            scale: SWARMANCER_SCALE,
+            ..MobType::PLAIN
+        },
     );
     let swarmancer = mob_entity(0);
     let (mut seen, mut played_all) = (None, Vec::new());
