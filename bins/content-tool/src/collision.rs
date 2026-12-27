@@ -1724,15 +1724,9 @@ fn without_scale(place: &Affine) -> Affine {
 
 /// The physics capsule of a `QueryShapeCapsule` (see [`query_shape`]).
 fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
-    const UP: [f32; AXES] = [0.0, 0.0, 1.0];
     const X: [f32; AXES] = [1.0, 0.0, 0.0];
     const Y: [f32; AXES] = [0.0, 1.0, 0.0];
-    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let axis = if length > 0.0 {
-        axis.map(|value| value / length)
-    } else {
-        UP
-    };
+    let axis = unit_axis(axis);
     let half = height * HALF;
     let lying = axis == X || axis == Y;
     let middle = if lying { radius } else { half + radius };
@@ -1747,6 +1741,17 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
 /// rock slabs. Retail players stood on them at 120 places where the level had no floor of theirs
 /// and at 0 places on the floor more than 1 m lower (2026-12-26).
 const FLOOR_CATEGORY: &str = "Terrain";
+/// The `m_axis` of a capsule at length 1, up when it is zero, as the client takes it for a body
+/// (`FUN_1416987a0`) and for a hit volume (`FUN_14169e890`)
+pub(crate) fn unit_axis(axis: [f32; AXES]) -> [f32; AXES] {
+    const UP: [f32; AXES] = [0.0, 0.0, 1.0];
+    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if length > 0.0 {
+        axis.map(|value| value / length)
+    } else {
+        UP
+    }
+}
 
 /// The collision filters of [`COLLISION_FILTERS_ENTRY`]. Per filter it holds its name, its
 /// description, its base filters, the categories it is in and the categories it collides with

@@ -36,7 +36,7 @@ use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
-use nw_content::creature_animations::HitVolume;
+use nw_content::creature_animations::{HitVolume, Repulsor};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
@@ -474,10 +474,42 @@ pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
 /// for the big ones.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
-    by_asset: FxHashMap<[u8; ASSET_ID_LEN], MobBody>,
-    by_vitals: FxHashMap<u32, MobBody>,
-    volumes_by_asset: FxHashMap<[u8; ASSET_ID_LEN], Arc<[HitVolume]>>,
-    volumes_by_vitals: FxHashMap<u32, Arc<[HitVolume]>>,
+    bodies: ByLook<MobBody>,
+    volumes: ByLook<Arc<[HitVolume]>>,
+    repulsors: ByLook<Arc<[Repulsor]>>,
+}
+
+/// What a mob has by the slice asset it shows, else by its vitals id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ByLook<T> {
+    by_asset: FxHashMap<[u8; ASSET_ID_LEN], T>,
+    by_vitals: FxHashMap<u32, T>,
+}
+
+impl<T> Default for ByLook<T> {
+    fn default() -> Self {
+        Self::new([], [])
+    }
+}
+
+impl<T> ByLook<T> {
+    /// Those of the creatures `by_asset` and of the vitals ids `by_vitals`.
+    pub fn new(
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], T)>,
+        by_vitals: impl IntoIterator<Item = (u32, T)>,
+    ) -> Self {
+        Self {
+            by_asset: by_asset.into_iter().collect(),
+            by_vitals: by_vitals.into_iter().collect(),
+        }
+    }
+
+    /// That of a mob of vitals id `vitals_id` that shows slice asset `asset`.
+    fn get(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&T> {
+        asset
+            .and_then(|asset| self.by_asset.get(&asset))
+            .or_else(|| self.by_vitals.get(&vitals_id?))
+    }
 }
 
 impl MobBodies {
@@ -487,25 +519,23 @@ impl MobBodies {
         by_vitals: impl IntoIterator<Item = (u32, MobBody)>,
     ) -> Self {
         Self {
-            by_asset: by_asset.into_iter().collect(),
-            by_vitals: by_vitals.into_iter().collect(),
+            bodies: ByLook::new(by_asset, by_vitals),
             ..Self::default()
         }
     }
 
-    /// These bodies with the hit volumes of the creatures `by_asset` and of the vitals ids
-    /// `by_vitals` ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
+    /// These bodies with the hit volumes `volumes`
+    /// ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
     #[must_use]
-    pub fn with_hit_volumes(
-        self,
-        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], Arc<[HitVolume]>)>,
-        by_vitals: impl IntoIterator<Item = (u32, Arc<[HitVolume]>)>,
-    ) -> Self {
-        Self {
-            volumes_by_asset: by_asset.into_iter().collect(),
-            volumes_by_vitals: by_vitals.into_iter().collect(),
-            ..self
-        }
+    pub fn with_hit_volumes(self, volumes: ByLook<Arc<[HitVolume]>>) -> Self {
+        Self { volumes, ..self }
+    }
+
+    /// These bodies with the balls `repulsors` that push a player off
+    /// ([`nw_content::creature_animations::CreatureRow::repulsors`]).
+    #[must_use]
+    pub fn with_repulsors(self, repulsors: ByLook<Arc<[Repulsor]>>) -> Self {
+        Self { repulsors, ..self }
     }
 
     /// The hit volumes of a mob of vitals id `vitals_id` that shows slice asset `asset`, in the
@@ -515,20 +545,34 @@ impl MobBodies {
         vitals_id: Option<u32>,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> &[HitVolume] {
-        asset
-            .and_then(|asset| self.volumes_by_asset.get(&asset))
-            .or_else(|| self.volumes_by_vitals.get(&vitals_id?))
+        self.volumes
+            .get(vitals_id, asset)
             .map_or(&[], |volumes| volumes)
     }
 
     /// The body of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
     /// creature's, else [`DEFAULT_MOB_CAPSULE`]'s radius at its place.
     fn body(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> MobBody {
-        asset
-            .and_then(|asset| self.by_asset.get(&asset))
-            .or_else(|| self.by_vitals.get(&vitals_id?))
+        self.bodies
+            .get(vitals_id, asset)
             .copied()
             .unwrap_or(DEFAULT_MOB_BODY)
+    }
+
+    /// The balls that push a player off a mob of vitals id `vitals_id` that shows slice asset
+    /// `asset`, and whether its capsule stops a player too: a creature with balls and no capsule
+    /// of its own has the balls only (a goat).
+    fn repulsors(
+        &self,
+        vitals_id: Option<u32>,
+        asset: Option<[u8; ASSET_ID_LEN]>,
+    ) -> (&[Repulsor], bool) {
+        let balls = self
+            .repulsors
+            .get(vitals_id, asset)
+            .map_or(&[][..], |balls| balls);
+        let with_capsule = balls.is_empty() || self.bodies.get(vitals_id, asset).is_some();
+        (balls, with_capsule)
     }
 }
 
@@ -2084,6 +2128,51 @@ impl Mobs {
             .offset_m
             .map(|metres| metres * scale);
         body_centre(place, yaw, offset_m)
+    }
+
+    /// Whether mob `entity` has balls that push a player off ([`MobBodies::repulsors`]).
+    pub fn has_repulsors(&self, entity: u64) -> bool {
+        let (balls, _) = self
+            .bodies
+            .repulsors(self.vitals_of(entity), self.asset(entity));
+        !balls.is_empty()
+    }
+
+    /// The bodies of mob `entity` at `place` facing `yaw` that a player meets: its capsule and the
+    /// balls that push a player off ([`MobBodies::repulsors`]). A ball is as wide at each of its
+    /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob
+    /// of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
+    pub fn bodies_facing(
+        &self,
+        entity: u64,
+        place: Position,
+        yaw: Option<f32>,
+    ) -> impl Iterator<Item = CharacterBody> + '_ {
+        let (balls, with_capsule) = self
+            .bodies
+            .repulsors(self.vitals_of(entity), self.asset(entity));
+        let capsule = with_capsule.then(|| {
+            self.capsule_facing(entity, yaw)
+                .body_at(self.centre_facing(entity, place, yaw))
+        });
+        let scale = if balls.is_empty() {
+            PLAIN_SCALE
+        } else {
+            self.model_scale(entity)
+        };
+        capsule.into_iter().chain(balls.iter().map(move |ball| {
+            let [right, forward, up] = ball.middle_m(scale);
+            let radius_m = ball.radius_m(scale);
+            let middle = yaw.map_or(place, |yaw| body_centre(place, yaw, [right, forward]));
+            CharacterBody {
+                x: middle.x,
+                y: middle.y,
+                feet_m: place.z + up - radius_m,
+                radius_m,
+                height_m: 2.0 * radius_m,
+                half_line_m: UPRIGHT,
+            }
+        }))
     }
 
     /// How the swing of mob `entity` reaches, when its pace says.

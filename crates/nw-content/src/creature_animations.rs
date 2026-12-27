@@ -104,6 +104,33 @@ impl CreatureReactions {
     }
 }
 
+/// One repulsor of a creature ([`CreatureRow::repulsors`]): a ball in its root space that pushes
+/// a player off, mm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repulsor {
+    /// Its middle: right, forward, up.
+    pub middle_mm: [i32; 3],
+    /// Its radius.
+    pub radius_mm: u32,
+}
+
+impl Repulsor {
+    /// Its middle (right, forward, up), m, at model scale `scale`.
+    pub fn middle_m(&self, scale: f32) -> [f32; 3] {
+        // A point a few metres from the root in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        self.middle_mm.map(|mm| mm as f32 / MM_PER_M * scale)
+    }
+
+    /// Its radius, m, at model scale `scale`.
+    pub fn radius_m(&self, scale: f32) -> f32 {
+        // A radius of a few metres in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        let radius_mm = self.radius_mm as f32;
+        radius_mm / MM_PER_M * scale
+    }
+}
+
 /// One hit volume of a creature ([`CreatureRow::hit_volumes`]): a capsule (a sphere when its
 /// ends are one point) in the creature's root space, x right, y forward, z up, mm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +223,11 @@ pub struct CreatureRow {
     /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The balls of its body that push a player off (`m_repulsors` of its slice's
+    /// `CharacterComponent`), at its root. One on a bone is left out: where the bone is in each
+    /// pose is not in the table. Empty in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repulsors: Vec<Repulsor>,
     /// Its hit volumes: the `HitVolume` components of its slice, each on its bone of the
     /// creature's skeleton in the bind pose (**Inferred**: retail places them on the animated
     /// bones; the bind pose is the pose the build reads). Empty in an older table.
@@ -246,6 +278,7 @@ pub struct CreatureAnimation {
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
+    repulsors: Vec<Repulsor>,
     hit_volumes: Vec<HitVolume>,
     skin_gatherable: Option<String>,
 }
@@ -287,6 +320,11 @@ impl CreatureAnimation {
         self.collider_line_mm
             .unwrap_or_default()
             .map(|mm| mm as f32 / MM_PER_M)
+    }
+
+    /// The balls that push a player off it ([`CreatureRow::repulsors`]).
+    pub fn repulsors(&self) -> &[Repulsor] {
+        &self.repulsors
     }
 
     /// Its hit volumes ([`CreatureRow::hit_volumes`]).
@@ -450,6 +488,7 @@ impl CreatureAnimations {
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
+                        repulsors: row.repulsors,
                         hit_volumes: row.hit_volumes,
                         skin_gatherable: row.skin_gatherable,
                     },
@@ -545,6 +584,10 @@ mod tests {
     const BOAR_BODY_OFFSET_MM: [i32; 2] = [0, 200];
     /// A body capsule laid along the creature, half its middle line 0.45 m (the earth wolf's).
     const BOAR_BODY_LINE_MM: [i32; 2] = [0, 450];
+    const BOAR_REPULSOR: Repulsor = Repulsor {
+        middle_mm: [0, 150, 500],
+        radius_mm: 650,
+    };
 
     fn boar_row() -> CreatureRow {
         CreatureRow {
@@ -576,6 +619,7 @@ mod tests {
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
+            repulsors: vec![BOAR_REPULSOR],
             hit_volumes: Vec::new(),
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
@@ -614,6 +658,9 @@ mod tests {
         assert_eq!(boar.collider_radius_m(), Some(0.5));
         assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
         assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
+        assert_eq!(boar.repulsors(), [BOAR_REPULSOR]);
+        assert_eq!(BOAR_REPULSOR.middle_m(2.0), [0.0, 0.3, 1.0]);
+        assert_eq!(BOAR_REPULSOR.radius_m(2.0), 1.3);
         assert_eq!(boar.reaction_pace("r_R2_F", 0x20), Some(BOAR_R2_PACE));
         assert_eq!(boar.reaction_pace("Alert", 0), None, "no stun clip");
         assert_eq!(boar.grit_window("Attack_Gore", 2), Some([0, 1_000]));
@@ -635,6 +682,7 @@ mod tests {
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
         assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
         assert_eq!(row.collider_half_line_m(), [0.0, 0.0], "nor a lying line");
+        assert_eq!(row.repulsors(), [], "nor a repulsor");
     }
 
     #[test]
