@@ -3680,7 +3680,6 @@ dependencies = [
  "postcard",
  "proptest",
  "rustc-hash 2.1.3",
- "safe_arch",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

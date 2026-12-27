@@ -5,7 +5,6 @@
 use std::cmp::Ordering;
 
 use nw_content::player_script::{Condition, FlagKind, TextId};
-use safe_arch::{get_f32_from_m128_s, reciprocal_m128_s, reciprocal_sqrt_m128_s, set_m128_s};
 use serde::{Deserialize, Serialize};
 
 use super::MachineError;
@@ -20,6 +19,11 @@ const BITS_PER_BYTE: u32 = 8;
 const FLOAT_LANES: usize = 4;
 const FLOAT_BYTES: u32 = 4;
 const SIGN_BIT_32: u32 = 31;
+/// The low mantissa bits of a value that the rough root and the rough reciprocal do not read.
+const ROOT_CELL_BITS: u32 = 13;
+const RECIPROCAL_CELL_BITS: u32 = 12;
+/// The mantissa bits of an `f64` after the 13 digits of a rough answer.
+const ROUGH_DROPPED_BITS: u32 = 40;
 
 /// Where an address points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1851,16 +1855,48 @@ fn packed(first: u128, second: u128, operation: impl Fn(f32, f32) -> f32) -> u12
     }))
 }
 
-/// 1 / sqrt(`value`) as the client's program gets it: `rsqrtss` and `rsqrtps` answer from a table
-/// of the processor, up to 1.5 / 4096 off, and the script compares angles that are nearer than that
+/// 1 / sqrt(`value`) as `rsqrtss` and `rsqrtps` of an Intel processor give it, up to 1.5 / 4096
+/// off: the script compares angles that are nearer than that. An AMD processor gives other values,
+/// so the server computes them. Observed (Core i7-14700K, all 2^32 values, 0 differ)
 pub(super) fn rough_reciprocal_square_root(value: f32) -> f32 {
-    get_f32_from_m128_s(reciprocal_sqrt_m128_s(set_m128_s(value)))
+    if value < 0.0 && value.is_normal() || value == f32::NEG_INFINITY {
+        return -f32::NAN;
+    }
+    rough(value, ROOT_CELL_BITS, |middle| 1.0 / middle.sqrt())
 }
 
-/// 1 / `value` as the client's program gets it (`rcpps`), as rough as
+/// 1 / `value` as `rcpps` of an Intel processor gives it, as rough as
 /// [`rough_reciprocal_square_root`]
 fn rough_reciprocal(value: f32) -> f32 {
-    get_f32_from_m128_s(reciprocal_m128_s(set_m128_s(value)))
+    rough(value, RECIPROCAL_CELL_BITS, |middle| 1.0 / middle)
+}
+
+/// `answer` at the middle of the cell of `value`, rounded to 13 binary digits.
+fn rough(value: f32, cell_bits: u32, answer: impl Fn(f64) -> f64) -> f32 {
+    if value.is_nan() {
+        return value + value;
+    }
+    if !value.is_normal() {
+        // a subnormal value counts as 0
+        return if value.is_infinite() {
+            0.0_f32
+        } else {
+            f32::INFINITY
+        }
+        .copysign(value);
+    }
+    let cell = value.to_bits() >> cell_bits << cell_bits;
+    let middle = f32::from_bits(cell | 1 << (cell_bits - 1));
+    let half = 1 << (ROUGH_DROPPED_BITS - 1);
+    let bits = (answer(f64::from(middle)).to_bits() + half) >> ROUGH_DROPPED_BITS;
+    // Exact: 13 digits.
+    #[allow(clippy::cast_possible_truncation)]
+    let rounded = f64::from_bits(bits << ROUGH_DROPPED_BITS) as f32;
+    if rounded.is_normal() {
+        rounded
+    } else {
+        0.0_f32.copysign(value)
+    }
 }
 
 #[cfg(test)]
@@ -2302,19 +2338,57 @@ mod tests {
         );
     }
 
-    /// the client's root and reciprocal are the processor's rough ones: near the exact one, and
-    /// not it. the angle test of a sprint's turn (`FUN_14489a7f0`) goes by their last bits at its
-    /// limit, where a steady diagonal sprint is (client trace of 2026-12-24, record 3506)
+    /// the client's root and reciprocal are the rough ones of an Intel processor, on any machine.
+    /// the angle test of a sprint's turn (`FUN_14489a7f0`) goes by their last bits at its limit,
+    /// where a steady diagonal sprint is (client trace of 2026-12-24, record 3506). The bits are
+    /// written down from a Core i7-14700K; a Ryzen 7 5800X gives 0.99987793 for 1
     #[test]
-    fn the_rough_answers_are_the_processor_s() {
-        const MOST_ERROR: f32 = 1.5 / 4096.0;
-        const SPEED_SQUARED: f32 = 30.25;
-        let root = rough_reciprocal_square_root(SPEED_SQUARED) * SPEED_SQUARED.sqrt();
-        let whole = rough_reciprocal(3.0) * 3.0;
-        for rough in [root, whole] {
-            assert!((rough - 1.0).abs() <= MOST_ERROR, "{rough}");
-            assert!((rough - 1.0).abs() > f32::EPSILON, "{rough} is exact");
+    fn the_rough_answers_are_those_of_an_intel_processor() {
+        const ANSWERS: [(f32, u32, u32); 13] = [
+            (0.25, 0x3fff_f000, 0x407f_f000),
+            (0.5, 0x3fb4_f800, 0x3fff_f000),
+            (0.999_999_94, 0x3f80_0800, 0x3f80_0800),
+            (1.0, 0x3f7f_f000, 0x3f7f_f000),
+            (2.0, 0x3f34_f800, 0x3eff_f000),
+            (3.0, 0x3f13_c800, 0x3eaa_a000),
+            (30.25, 0x3e3a_2800, 0x3d07_6000),
+            (1234.5, 0x3ce9_2800, 0x3a54_5000),
+            (0.0, 0x7f80_0000, 0x7f80_0000),
+            (f32::INFINITY, 0, 0),
+            (f32::MAX, 0x1f80_0800, 0),
+            (-1.0, 0xffc0_0000, 0xbf7f_f000),
+            (f32::NEG_INFINITY, 0xffc0_0000, 0x8000_0000),
+        ];
+        for (value, root, whole) in ANSWERS {
+            let bits = rough_reciprocal_square_root(value).to_bits();
+            assert_eq!(bits, root, "root of {value}: {bits:#x}");
+            let bits = rough_reciprocal(value).to_bits();
+            assert_eq!(bits, whole, "reciprocal of {value}: {bits:#x}");
         }
+    }
+
+    /// every cell of the processor's two tables, as one FNV-1a sum of its answers
+    #[test]
+    fn the_rough_answers_hold_in_every_cell() {
+        const CELLS: u32 = 2_048;
+        const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x100_0000_01b3;
+        const HALF: u32 = 0x3f00_0000;
+        const ONE: u32 = 0x3f80_0000;
+        let sum = |answers: &dyn Fn(u32) -> f32| {
+            (0..CELLS).fold(FNV_START, |sum, cell| {
+                (sum ^ u64::from(answers(cell).to_bits())).wrapping_mul(FNV_PRIME)
+            })
+        };
+        let roots = sum(&|cell| {
+            rough_reciprocal_square_root(f32::from_bits(HALF + (cell << ROOT_CELL_BITS)))
+        });
+        let wholes =
+            sum(&|cell| rough_reciprocal(f32::from_bits(ONE + (cell << RECIPROCAL_CELL_BITS))));
+        assert_eq!(
+            (roots, wholes),
+            (0xc7f6_bc10_4544_bb25, 0xa1ac_b785_734e_1325)
+        );
     }
 
     #[test]
