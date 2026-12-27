@@ -53,6 +53,7 @@ use super::script_facts::{
     script_state,
 };
 use super::script_travel::Making;
+use super::slayer::swims;
 use super::spell_place::ToldSpellPlace;
 use super::status_effects::OwnRecord;
 use super::{MAX_INPUT_FRAME_S, Player, SimWorld, duel, unix_ns};
@@ -1256,6 +1257,7 @@ pub(super) fn run_body(
     let run = match ran {
         Some(run) => run,
         None => {
+            player.tracked.set_script_swims(false);
             input.intent = input.intent.without_moves();
             let still = ScriptedStep {
                 move_m: [0.0; 2],
@@ -1308,6 +1310,9 @@ pub(super) fn run_body(
     } = run.motion.body_step(run.clip_step, run.body_s);
     input.dt_s = run.body_s;
     player.tracked.set_fall(fall_mps);
+    player
+        .tracked
+        .set_script_swims(body.as_ref().is_some_and(swims));
     let own_at = [from.x, from.y, from.z];
     let homing_aim = facts.record.homing_target().map(|target| HomingAim {
         at: [target.at.x, target.at.y, target.at.z()],

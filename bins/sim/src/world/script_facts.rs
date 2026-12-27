@@ -460,7 +460,8 @@ pub(super) fn script_body(
         more_data_bits: 0,
         extra_network_data: 0,
         water_depth: Footing::of(ground, feet, sea_level_m).water.wire(),
-        ground_distance_m: if tracked.is_grounded() {
+        // the swim tests take a bed near the feet for a shore (`FUN_1421ad840`, `FUN_1421ad980`)
+        ground_distance_m: if tracked.is_grounded() && !tracked.is_swimming() {
             0.0
         } else {
             ground
@@ -489,7 +490,9 @@ mod tests {
     use nw_content::combat::CombatSource;
     use nw_content::generated::Tables;
     use nw_content::table::Table;
+    use nw_sim_core::character::{ScriptedStep, swim_floor};
     use nw_sim_core::traversal::Ledge;
+    use nw_sim_core::{CharacterInput, Intent};
 
     use super::*;
 
@@ -780,5 +783,43 @@ mod tests {
         assert_eq!(body.water_height_m, Some(SEA_M));
         assert_eq!((body.state_number, body.time_anchor_us), (7, 9));
         assert_eq!(body.data_bits, DATA_BITS_ACTIVE, "it stands on its floor");
+    }
+
+    /// the script of a swimmer gets the bed's distance, not the 0 of a body on its floor
+    #[test]
+    fn a_swimmer_is_as_far_from_the_ground_as_the_bed_is() {
+        const SEA_M: f32 = 8.0;
+        const TOLERANCE: f32 = 1e-3;
+        struct Bed;
+        impl Ground for Bed {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+        }
+        let rest_m = swim_floor(SEA_M);
+        let mut tracked = TrackedBody::new(Position {
+            x: 0.0,
+            y: 0.0,
+            z: rest_m,
+        });
+        let record = CharacterInput {
+            intent: Intent::default(),
+            yaw: 0.0,
+            dt_s: 1.0 / 30.0,
+        };
+        let still = ScriptedStep {
+            move_m: [0.0; 2],
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 0.0,
+        };
+        tracked.record_scripted(record, still, &Bed, SEA_M);
+        assert!(tracked.is_swimming());
+        let clock = BodyClock {
+            number: 1,
+            time_us: 0,
+        };
+        let body = script_body(&tracked, (&Bed, SEA_M), clock, LastStep::default());
+        assert!((body.ground_distance_m - rest_m).abs() < TOLERANCE);
     }
 }
