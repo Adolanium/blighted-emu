@@ -561,6 +561,33 @@ pub struct Stance {
     pub reactions: Vec<HitReaction>,
 }
 
+impl Stance {
+    /// Its own basic attacks and its combo steps'.
+    pub fn own_attacks(&self) -> impl Iterator<Item = &BasicAttack> {
+        let own = [
+            &self.light,
+            &self.heavy,
+            &self.charged,
+            &self.aimed,
+            &self.aimed_charged,
+        ];
+        let combo = self
+            .combo
+            .iter()
+            .flat_map(|step| [&step.light, &step.heavy, &step.charged]);
+        own.into_iter().chain(combo).flatten()
+    }
+
+    /// Every basic attack of it: its own and its variants' stances'.
+    pub fn attacks(&self) -> Vec<&BasicAttack> {
+        let variants = self
+            .variants
+            .iter()
+            .flat_map(|variant| variant.stance.attacks());
+        self.own_attacks().chain(variants).collect()
+    }
+}
+
 /// One row of the player reaction table with a stance's entry of its fragment: the engine's
 /// `SetReactionFragment` plays the fragment of the first row whose power level and tests hold for
 /// the hit ([`Stance::reaction`]).
@@ -1261,31 +1288,6 @@ mod tests {
         serde_json::from_str(&text).expect("stances")
     }
 
-    /// Every basic attack of `stance`: its own, its combo steps' and its variants' stances'.
-    fn all_attacks(stance: &Stance) -> Vec<&BasicAttack> {
-        let own = [
-            &stance.light,
-            &stance.heavy,
-            &stance.charged,
-            &stance.aimed,
-            &stance.aimed_charged,
-        ];
-        let steps = stance
-            .combo
-            .iter()
-            .flat_map(|step| [&step.light, &step.heavy, &step.charged]);
-        own.into_iter()
-            .chain(steps)
-            .flatten()
-            .chain(
-                stance
-                    .variants
-                    .iter()
-                    .flat_map(|variant| all_attacks(&variant.stance)),
-            )
-            .collect()
-    }
-
     #[test]
     #[ignore = "needs the build 25810808 content in NW_CONTENT_DIR"]
     fn every_built_attack_lasts_and_a_clip_an_empty_clip_ends_plays_to_its_end() {
@@ -1307,7 +1309,7 @@ mod tests {
         const MORTAR_AIMED_MS: u64 = 1_611;
         let stances = built_stances();
         for stance in &stances {
-            for attack in all_attacks(stance) {
+            for attack in stance.attacks() {
                 assert!(
                     attack.length_ms > 0,
                     "{} {}: {attack:?}",

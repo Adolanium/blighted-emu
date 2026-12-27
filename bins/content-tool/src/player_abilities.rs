@@ -8,7 +8,9 @@
 //! item classes ([`stances_of`]). It gives the hit (as a basic attack's,
 //! [`crate::player_attacks`]) and the cast spells of each entry of each fragment its actions play
 //! that the weapon's tag states can pick ([`possible_tags`]), the `SpellData` row of each cast of
-//! an action, and the `Cooldowns_Player` times its actions and fragment entries name.
+//! an action, and the `Cooldowns_Player` times its actions and fragment entries name. The
+//! striking fragments that neither a list nor a stance has give their hits too
+//! ([`unlisted_hits`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,7 +20,7 @@ use nw_content::player_abilities::{
     FragmentAccuracy, FragmentHit, PlayerAbilities, SpellProjectile, SpellRain, SpellRow,
     WeaponCooldowns, rain_shot,
 };
-use nw_content::player_attacks::{AttackHit, Flight, stance_tags};
+use nw_content::player_attacks::{AttackHit, Flight, Stance, stance_tags};
 use nw_content::spell_throws::SpellThrow;
 use nw_content::tree_things::tree_thing_rows;
 use nw_formats::input_profile::input_actions;
@@ -29,7 +31,8 @@ use nw_formats::mannequin::{
 
 use crate::melee_shapes::WeaponBody;
 use crate::player_attacks::{
-    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, WeaponStance, fragment_attack, weapon_body,
+    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, DAMAGE_CLIP, WeaponStance, build_stances,
+    fragment_attack, weapon_body,
 };
 use crate::spell_throws::throw_of;
 use crate::spell_volumes::SlicePulses;
@@ -357,6 +360,96 @@ impl ListStance<'_> {
             .iter()
             .all(|tag| entry.iter().any(|own| own.eq_ignore_ascii_case(tag)))
     }
+}
+
+/// The stances of the `MannequinTag` cells `cells` that the weapon rows of `rows` have.
+fn list_stances<'a>(
+    sources: &'a AnimationSources,
+    rows: &'a BundleRows,
+    cells: impl IntoIterator<Item = &'a String>,
+) -> Vec<ListStance<'a>> {
+    cells
+        .into_iter()
+        .filter_map(|cell| {
+            let weapon = rows.weapons.get(cell)?;
+            Some(ListStance {
+                cell,
+                weapon,
+                body: weapon_body(&sources.bodies, weapon),
+            })
+        })
+        .collect()
+}
+
+/// The stance of `stances` whose cell tags the entry of tags `entry` holds, of those the one of
+/// the most tags; the cell of no tag, which every entry holds, names no stance of the entry.
+fn named_stance<'s, 'a>(
+    stances: &'s [ListStance<'a>],
+    entry: &[&str],
+) -> Option<&'s ListStance<'a>> {
+    stances
+        .iter()
+        .filter(|stance| !stance_tags(stance.cell).is_empty() && stance.held_by(entry))
+        .max_by_key(|stance| stance_tags(stance.cell).len())
+}
+
+/// The melee hits of the player database fragments that strike and whose names (lower case) are
+/// not in `taken`: the Slayer script plays them, and no action list or stance gives their shapes
+/// (the dagger's abilities, which no list names; the heart runes, whose list has no weapon). An
+/// entry whose tags name no weapon stance has no weapon: its shapes hang on the body.
+fn unlisted_hits(
+    (sources, rows, data): (&AnimationSources, &BundleRows, &AbilityRows<'_>),
+    taken: &BTreeSet<String>,
+    possible: &[String],
+    skipped: &mut Vec<(String, String)>,
+) -> Vec<FragmentHit> {
+    let names: BTreeMap<String, &str> = sources
+        .player
+        .iter()
+        .flat_map(|adb| &adb.fragments)
+        .filter(|entry| entry.clips_of(DAMAGE_CLIP).next().is_some())
+        .map(|entry| (entry.name.to_lowercase(), entry.name.as_str()))
+        .filter(|(name, _)| !taken.contains(name))
+        .collect();
+    let stances = list_stances(sources, rows, rows.weapons.keys());
+    let no_weapon = WeaponStance::default();
+    let bare = ListStance {
+        cell: "",
+        weapon: &no_weapon,
+        body: Ok(None),
+    };
+    let spell_notes = RefCell::new(Vec::new());
+    let spell_of = data.spell_of(sources, &spell_notes);
+    let mut hits = Vec::new();
+    for fragment in names.into_values() {
+        for entry_tags in entry_tags_of(sources, fragment, possible) {
+            let entry: Vec<&str> = entry_tags.iter().map(String::as_str).collect();
+            let stance = named_stance(&stances, &entry).unwrap_or(&bare);
+            let built = fragment_attack(
+                sources,
+                (rows, &spell_of),
+                stance.weapon,
+                stance.body.as_ref(),
+                &entry,
+                // no action list names it
+                "",
+                fragment,
+            );
+            match built {
+                Ok(attack) if matches!(&attack.hit, AttackHit::Melee { shapes } if !shapes.is_empty()) =>
+                {
+                    hits.push(FragmentHit {
+                        tags: entry_tags.clone(),
+                        attack,
+                    });
+                }
+                Ok(_) => {}
+                Err(why) => skipped.push((format!("{fragment} hit"), why)),
+            }
+        }
+    }
+    skipped.extend(spell_notes.take());
+    hits
 }
 
 /// Where the `CAGE-TransitionInstant` clips of `fragments` lead: the fragments that the running
@@ -724,17 +817,7 @@ fn list_parts(
     } else {
         listed
     };
-    let stances: Vec<ListStance<'_>> = cells
-        .into_iter()
-        .filter_map(|cell| {
-            let weapon = rows.weapons.get(cell)?;
-            Some(ListStance {
-                cell,
-                weapon,
-                body: weapon_body(&sources.bodies, weapon),
-            })
-        })
-        .collect();
+    let stances = list_stances(sources, rows, cells);
     let mut parts = ListParts::default();
     let mut cooldowns: Vec<String> = actions.iter().flat_map(action_cooldowns).collect();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -774,10 +857,7 @@ fn list_parts(
             };
             seen.insert(fragment_name.to_lowercase());
             if of_every_stance && own.hit.is_none() {
-                own.hit = stances
-                    .iter()
-                    .filter(|stance| !stance_tags(stance.cell).is_empty() && stance.held_by(&entry))
-                    .max_by_key(|stance| stance_tags(stance.cell).len())
+                own.hit = named_stance(&stances, &entry)
                     .and_then(|stance| parts_with(std::slice::from_ref(stance), &mut Vec::new()))
                     .and_then(|stanced| stanced.hit)
                     .filter(|hit| !matches!(hit.attack.hit, AttackHit::Melee { .. }));
@@ -906,6 +986,19 @@ pub fn build_abilities(
         }
         lists.push(action_list);
     }
+    let (stances, _) = build_stances(sources, rows, tables);
+    let taken: BTreeSet<String> = stances
+        .iter()
+        .flat_map(Stance::attacks)
+        .chain(table.hits.iter().map(|hit| &hit.attack))
+        .map(|attack| attack.fragment.to_lowercase())
+        .collect();
+    table.hits.extend(unlisted_hits(
+        (sources, rows, &data),
+        &taken,
+        &any_weapon,
+        &mut skipped,
+    ));
     table.spells = data.every_spell(sources, &mut skipped);
     table.accuracy = accuracy_of(&lists, &mut skipped);
     skipped.sort();
@@ -1017,6 +1110,55 @@ mod tests {
             "spell_prefab_path": prefab,
         }))
         .expect("row")
+    }
+
+    /// Grasping Vines, cut (`player.adb`, build 25810808): a heart rune's damage clip, which no
+    /// weapon's list reads, hits on the body. A fragment that already has a hit gets no other.
+    #[test]
+    fn a_striking_fragment_without_a_hit_gets_one_from_its_body() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const VINES: &str = "Ability_Rune_GraspingVines";
+        const TAKEN: &str = "Attack_Primary";
+        const ROW: &str = "Rune_GraspingVines";
+        let strike = |name: &str| {
+            format!(
+                r#"<{name}><Fragment Tags=""><AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0"/><Animation name="swing"/></AnimLayer><ProcLayer>
+  <Blend ExitTime="0.33333334"/><Procedural type="CAGE-Damage"><ProceduralParams><DamageTableRow value="{ROW}"/><OffsetX value="0"/><OffsetY value="0"/><OffsetZ value="0.75"/><MeleeAttackShapeCastType value="MeleeAttackShapeCastTypeCylinder"/><MeleeAttackShapeRadius value="4"/><MeleeAttackCapsuleHalfHeight value="1.5"/><JointName value=""/><xRotationOffset value="0"/><yRotationOffset value="0"/><zRotationOffset value="0"/></ProceduralParams></Procedural>
+  <Blend ExitTime="0.13333334"/><Procedural type=""/>
+ </ProcLayer></Fragment></{name}>"#
+            )
+        };
+        let mut sources = sources();
+        sources.player = vec![
+            AnimDatabase::parse(&format!(
+                "<AnimDB><FragmentList>{}{}</FragmentList></AnimDB>",
+                strike(VINES),
+                strike(TAKEN)
+            ))
+            .expect("adb"),
+        ];
+        let data = AbilityRows {
+            cooldowns: HashMap::new(),
+            mana: HashMap::new(),
+            spells: HashMap::new(),
+        };
+        let mut skipped = Vec::new();
+        let hits = unlisted_hits(
+            (
+                &sources,
+                &BundleRows::with_weapon_classes(BTreeMap::new()),
+                &data,
+            ),
+            &BTreeSet::from([TAKEN.to_lowercase()]),
+            &[],
+            &mut skipped,
+        );
+        let built: Vec<(&str, &str)> = hits
+            .iter()
+            .map(|hit| (hit.attack.fragment.as_str(), hit.attack.damage_row.as_str()))
+            .collect();
+        assert_eq!(built, [(VINES, ROW)], "{skipped:?}");
     }
 
     #[test]

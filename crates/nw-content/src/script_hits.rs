@@ -78,18 +78,7 @@ impl ScriptHits {
             .map(str::to_lowercase)
             .collect();
         tags.extend_from_slice(more);
-        let own = [
-            &stance.light,
-            &stance.heavy,
-            &stance.charged,
-            &stance.aimed,
-            &stance.aimed_charged,
-        ];
-        let combo = stance
-            .combo
-            .iter()
-            .flat_map(|step| [&step.light, &step.heavy, &step.charged]);
-        for attack in own.into_iter().chain(combo).flatten() {
+        for attack in stance.own_attacks() {
             self.add_attack(attack, tags.clone());
         }
         for variant in &stance.variants {
