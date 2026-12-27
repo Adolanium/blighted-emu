@@ -14,19 +14,22 @@ struct Beetle {
     came_ms: u64,
     /// How far from the swarmancer it came.
     beside_m: f32,
+    /// How far in front of it for each metre to its right.
+    front_share: f32,
     hittable_ms: Option<u64>,
     charged_ms: Option<u64>,
     gone_ms: Option<u64>,
 }
 
-/// Each call of a swarmancer brings one beetle beside it that stands up, charges and goes, in the
-/// times of the retail ones (four calls in three ledgers, [`crate::mob_ai`]'s `called_beetle`).
+/// Each call of a swarmancer brings one beetle to the place of its slice, that stands up, charges
+/// and goes, in the times of the retail ones ([`crate::mob_ai`]'s `called_beetle`).
 /// Ours called nothing.
 #[test]
 fn a_swarmancer_calls_a_beetle_that_charges_and_goes() {
     const PLAYER_M: f32 = 8.0;
     const FIGHT_MS: u64 = 30_000;
     const BESIDE_M: std::ops::RangeInclusive<f32> = 1.4..=1.65;
+    const FRONT_SHARE: std::ops::RangeInclusive<f32> = 0.72..=0.78;
     const HITTABLE_MS: std::ops::RangeInclusive<u64> = 580..=650;
     const CHARGES_MS: std::ops::RangeInclusive<u64> = 600..=790;
     const LIVES_MS: std::ops::RangeInclusive<u64> = 3_300..=3_460;
@@ -46,9 +49,14 @@ fn a_swarmancer_calls_a_beetle_that_charges_and_goes() {
         let live = mobs.live_entities();
         for mob in live.iter().copied().filter(|mob| *mob != swarmancer) {
             let place = at(&mobs, spawn_index(mob).expect("index"));
+            let yaw_rad = mobs.facing(mob).expect("its turn");
+            let (sin, cos) = yaw_rad.sin_cos();
+            let caller = at(&mobs, 0);
+            let off = [place.x - caller.x, place.y - caller.y];
             let beetle = beetles.entry(mob).or_insert_with(|| Beetle {
                 came_ms: now,
-                beside_m: place.horizontal_distance(at(&mobs, 0)),
+                beside_m: place.horizontal_distance(caller),
+                front_share: (off[1] * cos - off[0] * sin) / (off[0] * cos + off[1] * sin),
                 ..Beetle::default()
             });
             let age_ms = now - beetle.came_ms;
@@ -73,6 +81,7 @@ fn a_swarmancer_calls_a_beetle_that_charges_and_goes() {
         ms.is_some_and(|ms| range.contains(&ms))
     };
     assert!(BESIDE_M.contains(&beetle.beside_m), "{beetle:?}");
+    assert!(FRONT_SHARE.contains(&beetle.front_share), "{beetle:?}");
     assert!(within(&HITTABLE_MS, beetle.hittable_ms), "{beetle:?}");
     assert!(within(&CHARGES_MS, beetle.charged_ms), "{beetle:?}");
     assert!(within(&LIVES_MS, beetle.gone_ms), "{beetle:?}");

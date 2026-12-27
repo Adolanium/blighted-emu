@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 26;
+const SCHEMA_VERSION: u32 = 27;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,8 +172,6 @@ pub struct Archetype {
     /// mouth slot (a creature's natural weapon). Its weapon row gives a blocked hit's
     /// `BlockStaminaDamage` and the ranged profile its `CAGE-RangedAttack` clips fire from.
     pub weapon_item: Option<NameId>,
-    /// the ammo item of the slice paperdoll (slot 13): its damage factor counts for each shot
-    pub ammo_item: Option<NameId>,
     /// The Mannequin tags the creature always has (slice default tags and main-hand weapon
     /// tags, as the creature animation table).
     pub default_tags: Vec<NameId>,
@@ -206,11 +204,14 @@ pub struct Archetype {
     pub beams: Vec<Beam>,
     /// What `SpawnProjectile` fires, for a slice with a `ProjectileSpawnerComponent`.
     pub launcher: Option<Launcher>,
-    /// The launchers that the slice's own area spawners set up as the creature comes.
+    /// The launchers, and the things with a networked tag, that the slice sets up as the creature
+    /// comes.
     pub own_launchers: Vec<OwnLauncher>,
 }
 
-/// A launcher that a creature's own area spawner sets up at one of its places.
+/// A launcher that a creature's own area spawner sets up at one of its places, or a thing with a
+/// networked tag that a spawner or a link of the creature's slice makes: the fire naga's vents, the
+/// eyes on the leviathan's arms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnLauncher {
     /// Its slice (lower-case pak path).
@@ -219,6 +220,27 @@ pub struct OwnLauncher {
     pub at: [f32; 3],
     /// Its facing there, radians.
     pub yaw_rad: f32,
+    /// its size in that of the creature (`m_spawnsInheritParentScale`); `None` for one with a size
+    /// of its own
+    pub scale: Option<f32>,
+    /// how it hangs on the creature; `None` for one that stands
+    pub link: Option<OwnLink>,
+    /// the slice asset of one that is a creature: the focus of the mammoth of First Light, the
+    /// flower and the ooze of the hercyne broodmother
+    pub creature: Option<[u8; 16]>,
+}
+
+/// How a thing hangs on a joint of the creature that brought it (`TransformLinkComponent`). its own
+/// place is that of the creature.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OwnLink {
+    /// its place among the links of the creature
+    pub index: u32,
+    /// where its body is in the space of the creature, metres
+    pub body: [f32; 3],
+    /// it stays on the dead body of the creature and goes with that (`m_destroySelfWithParentDeath`
+    /// is off): the flower of the broodmother, not her ooze
+    pub stays_on_body: bool,
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs
@@ -290,6 +312,27 @@ impl Blackboard for Archetype {
 pub const NAMED_CLIP: &str = "CAGE-Named";
 /// The param of [`NAMED_CLIP`] with the marker's name.
 pub const NAMED_CLIP_NAME: &str = "Name";
+
+/// the clip that spawns a slice
+pub const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
+/// its param with the slice
+pub const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
+/// its param with the number of the place in the area spawner of the creature
+pub const SPAWN_SLICE_PLACE: &str = "SpawnLocationOverrideIndex";
+/// its param that only the clients spawn it
+pub const SPAWN_SLICE_ON_CLIENTS: &str = "SpawnOnClientsOnly";
+/// its param that the area spawner brings it
+pub const SPAWN_SLICE_AREA: &str = "UseAreaSpawner";
+/// its param of how many come
+pub const SPAWN_SLICE_COUNT: &str = "SpawnCount";
+/// its param that the slice goes with the end of the clip
+pub const SPAWN_SLICE_ENDS: &str = "DespawnOnExit";
+/// its param with the key of the place to spawn at
+pub const SPAWN_SLICE_TARGET: &str = "TargetPosBlackboardKey";
+/// the move of the creature as its thing is broken
+pub const SPAWN_SLICE_BREAKS: &str = "SliceDestructionCageAction";
+/// Its parameter with the named condition it needs ([`AiData::clip_conditions`]).
+pub const SPAWN_SLICE_CONDITION: &str = "Condition";
 
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -823,8 +866,11 @@ pub struct Beam {
     pub length_m: f32,
     /// `m_radius`.
     pub radius_m: f32,
-    /// `m_beamSpeed`: how fast the end of a beam that follows its target walks.
+    /// `m_beamSpeed`: how fast its end walks after its target or along its line.
     pub speed_mps: f32,
+    /// `m_lineStartPointOffset` and `m_lineDestinationPointOffset`: where its end walks from and
+    /// to, metres to the side and along the way from the caster to the beam.
+    pub line_m: [[f32; 2]; 2],
     /// `m_startDelayMs`.
     pub delay_ms: u32,
     /// Its collision filter meets the walls and the ground.
@@ -1400,6 +1446,63 @@ pub struct ProjectileEntity {
     pub ownership_component: Option<u64>,
     /// What it spawns and hits with where it hits, when it names a slice with a damage area.
     pub impact: Option<ProjectileImpact>,
+    /// what stands where it lands
+    pub lands: Option<Landing>,
+}
+
+/// what a shot leaves where it lands: a thing of [`nw_content::tree_things::BROUGHT_THINGS`] or a
+/// creature
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landing {
+    /// its slice asset
+    pub asset: [u8; 16],
+    /// it goes with the entity of the shot
+    pub goes_with_shot: bool,
+}
+
+/// what the [`SPAWN_SLICE_CLIP`] clips of a creature bring: the things of
+/// [`nw_content::tree_things::BROUGHT_THINGS`] and the creatures of its area spawner
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BroughtThings {
+    /// its place in [`AiData::archetypes`]
+    pub archetype: u32,
+    /// the slice asset of each [`SPAWN_SLICE_PARAM`]
+    pub slices: Vec<(NameId, [u8; 16])>,
+    /// the places of its area spawner, by the number of [`SPAWN_SLICE_PLACE`]
+    pub places: Vec<BroughtPlace>,
+}
+
+/// a place in the slice of a creature
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BroughtPlace {
+    /// from the creature at size 1, m
+    pub at: [f32; 3],
+    /// its turn, radians
+    pub yaw_rad: f32,
+}
+
+/// where a creature has the ammo of a shot
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AmmoPlace {
+    /// in its hand: the weapon that it throws (javelins, axes, the ball of a blight fiend)
+    Hand,
+    /// in the paperdoll slot of this `AmmoSlot`
+    Slot(NameId),
+}
+
+/// the ammo of a creature: a ranged clip shoots the slice of its ammo, `SliceOverride` replaces it
+/// (the client's own words: "Override AmmoSlot slice"). Observed (retail): the skeleton archer of
+/// recording 970 sent `basic_ai_arrow` and `arcane_ai_arrow`, no clip of it names one
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatureAmmo {
+    /// the slice of the creature
+    pub creature: NameId,
+    /// where it has the ammo
+    pub place: AmmoPlace,
+    /// the item
+    pub item: NameId,
+    /// `AmmoPrefabPath`: the projectile slice of the item (lower-case pak path)
+    pub slice: NameId,
 }
 
 /// The row ids of a damage table in sheet order: a row's index is its projectile state's
@@ -1445,16 +1548,23 @@ pub struct AiData {
     pub creatures: Vec<Creature>,
     /// Every attack of the ranged attack database.
     pub ranged_attacks: Vec<RangedAttack>,
-    /// The projectiles of the slices the creatures' ranged clips name.
+    /// The projectiles of the slices the creatures' ranged clips and their ammo name.
     pub projectile_slices: Vec<ProjectileSlice>,
     /// The stream place and arc of every attack of the ranged attack database.
     pub ranged_attack_streams: Vec<RangedAttackStream>,
-    /// The replicated entities of the projectile slices the creatures' ranged clips name.
+    /// The replicated entities of the projectile slices the creatures' ranged clips and their ammo
+    /// name.
     pub projectile_entities: Vec<ProjectileEntity>,
+    /// the ammo of the creatures, sorted by creature and place
+    pub ammo: Vec<CreatureAmmo>,
     /// The rows of the archetypes' damage tables.
     pub damage_table_rows: Vec<DamageTableRows>,
     /// The targeting profiles that the trees and the archetypes name.
     pub targeting_profiles: Vec<TargetingProfile>,
+    /// what the moves of the creatures bring
+    pub brought_things: Vec<BroughtThings>,
+    /// the named conditions of [`SPAWN_SLICE_CONDITION`]
+    pub clip_conditions: Vec<(NameId, CageCondition)>,
 }
 
 impl AiData {
@@ -1493,9 +1603,20 @@ impl AiData {
         (elapsed_s, marker): (f32, NameId),
         named: (NameId, NameId),
     ) -> bool {
+        self.sets_marker_between(action, has_tag, ([elapsed_s; 2], marker), named)
+    }
+
+    /// [`Self::sets_marker`] at any time from `from_s` to `to_s` after its start
+    pub fn sets_marker_between(
+        &self,
+        action: &CageAction,
+        has_tag: &impl Fn(NameId) -> bool,
+        ([from_s, to_s], marker): ([f32; 2], NameId),
+        named: (NameId, NameId),
+    ) -> bool {
         markers_of(action, has_tag, named).any(|window| {
-            window.start_s <= elapsed_s
-                && window.end_s.is_none_or(|end| elapsed_s < end)
+            window.start_s <= to_s
+                && window.end_s.is_none_or(|end| from_s < end)
                 && self.same_text(window.marker, marker)
         })
     }
@@ -1597,6 +1718,13 @@ impl AiData {
         self.projectile_entities
             .iter()
             .find(|known| self.name(known.slice) == slice)
+    }
+
+    /// the ammo that the creature of slice `creature` has at `place`
+    pub fn ammo_of(&self, creature: NameId, place: AmmoPlace) -> Option<&CreatureAmmo> {
+        let known = |ammo: &CreatureAmmo| (ammo.creature, ammo.place);
+        let at = self.ammo.binary_search_by_key(&(creature, place), known);
+        self.ammo.get(at.ok()?)
     }
 
     /// The index of row `row` in the damage table of unique id `table` (any case).
@@ -1757,6 +1885,11 @@ mod tests {
             !data.sets_marker(&cage, &none, (0.7, 3), (0, 1)),
             "after its end"
         );
+        // the looks of a tick can stand on both sides of a short marker
+        let between = |span_s| data.sets_marker_between(&cage, &none, (span_s, 3), (0, 1));
+        assert!(between([0.1, 0.7]));
+        assert!(between([0.0, 0.2]) && between([0.5, 0.9]));
+        assert!(!between([0.0, 0.1]) && !between([0.6, 0.9]));
     }
 
     #[test]
@@ -2035,7 +2168,6 @@ mod tests {
                 damage_table: None,
                 damage_table_id: None,
                 weapon_item: None,
-                ammo_item: None,
                 default_tags: Vec::new(),
                 nw_tags: Vec::new(),
                 triggers: Vec::new(),
@@ -2157,6 +2289,7 @@ mod tests {
                 stuck_lifetime_s: 0.7,
                 ownership_component: Some(1),
                 impact: None,
+                lands: None,
             }],
             ranged_attack_streams: vec![RangedAttackStream {
                 profile: 0,

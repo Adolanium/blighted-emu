@@ -8,12 +8,16 @@
 //!   the live states over them.
 //! - **Objects.** One row for each slice that a target, a tile slot, a seasonal group or a held
 //!   spawner ([`nw_world::random_encounters::HoldingObject`], with its loot container) names
-//!   and for each slice that these spawn, when it has a place component and no ALC (a slice
-//!   with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
-//!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
-//!   `monolith`, whose root holds the manager, the place and the client's beam). An object that is itself an encounter which activates
-//!   at once runs its first stage (Observed: the four `enc_worldevent_brazier_off_to_on`
-//!   slices).
+//!   or that stands with an encounter ([`nw_world::dungeon_scripts::StandingMark`]),
+//!   and for each slice that these spawn or that a signal of a tree or an event of a stage brings out
+//!   ([`crate::spell_volumes::signals`]), and for the things of [`BROUGHT_THINGS`], when it has a
+//!   place component and no ALC (a slice with one is a mob, `mob-prefabs`). A target slice that
+//!   only spawns a mob is no object; one that runs an encounter of its own is (Observed:
+//!   `dg_enc_restlessshores_01_corruptedpriest_monolith`, whose root holds the manager, the place
+//!   and the client's beam). An object that is itself an encounter which activates at once runs its
+//!   first stage (Observed: the four `enc_worldevent_brazier_off_to_on` slices).
+//! - **Creatures.** in the object file: what the own triggers of the creatures of `mob-prefabs` do
+//!   on the server ([`nw_content::town_props::CreatureSignals`]).
 //!
 //! Every other component has its rest state ([`crate::slice_states`]). A variation component
 //! names the row of its variant in the variation table of this build; a vitals component has the
@@ -21,14 +25,17 @@
 //! group gives it. Observed (retail): the barrel `gimmick_static_pirate_explosive_barrel_10_12mb06`
 //! had 48 health at level 10, its spawner's `m_vitalsLevel`, and `..._6_12mb01` 30 at level 6.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
+use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;
-use nw_content::town_props::{TownPropRow, TownPropsFile};
+use nw_content::slice_signals::StageSignals;
+use nw_content::town_props::{CreatureSignals, TownPropRow, TownPropsFile};
+use nw_content::tree_things::{BROUGHT_THINGS, is_brought_thing};
 use nw_content::variation_rows::VariationRows;
 use nw_formats::asset_catalog::SLICES_FOLDER;
 use nw_formats::objectstream::lowercase_crc32;
@@ -53,12 +60,19 @@ use nw_world::stations::INTERACT_NAME;
 
 use crate::ai_data::launchers::metres;
 use crate::ai_data::nw_tags;
-use crate::collision::PakIndex;
+use crate::collision::{AssetKey, PakIndex};
+use crate::creature_animations::{AssetId, CreatureAnimationsError};
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;
 use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
+};
+use crate::spell_slices::spawn_marks;
+use crate::spell_spawns::brought_by_spells;
+use crate::spell_volumes::signals::{
+    SignalsBySlice, StagesBySlice, brought_by, brought_out, creature_signals, stage_signals,
+    tagged_signals, whole_signals,
 };
 use crate::war_forts::Slice;
 
@@ -74,6 +88,8 @@ pub struct EncounterSlicesReport {
     pub paths: [PathBuf; 2],
     /// Their rows.
     pub rows: [usize; 2],
+    /// the creatures whose own triggers do something on the server
+    pub creatures: usize,
     /// Slices named but not in the paks.
     pub missing: BTreeSet<String>,
 }
@@ -100,6 +116,8 @@ impl Named {
         for slice in encounter.targets.iter().flat_map(|target| &target.slices) {
             self.target(slice);
         }
+        self.objects
+            .extend(encounter.marks.iter().map(|mark| mark.slice.clone()));
     }
 
     fn target(&mut self, slice: &TargetSlice) {
@@ -170,7 +188,7 @@ struct Rows {
     level_vitals: BTreeMap<String, RowVitals>,
     /// The encounters that run at a difficulty.
     graded: BTreeSet<String>,
-    /// The target slices that spawn a mob.
+    /// The target slices that spawn a mob, and that no stage brings as a thing.
     mobs: BTreeSet<String>,
 }
 
@@ -186,8 +204,27 @@ pub fn build_encounter_slices(
     tables: &Tables,
     layout: &ContentLayout,
 ) -> Result<EncounterSlicesReport, ToolError> {
-    let named = Named::of(layout)?;
+    let mut named = Named::of(layout)?;
+    let roots: Vec<String> = named.encounters.keys().cloned().collect();
+    let of_roots = SliceSpawns::of_starts(index, roots.iter().cloned())?;
+    let root_signals = tagged_signals(index, &of_roots, &roots)?;
+    let stages = stage_signals(index, &of_roots, &roots)?;
+    let assets = index.slice_assets(SLICES_FOLDER)?;
+    let creatures = creature_slices(layout, &assets)?;
+    let of_creatures = SliceSpawns::of_starts(index, creatures.iter().cloned())?;
+    let creature_signals = creature_signals(index, &of_creatures, &creatures)?;
+    let mut brought = brought_out(&root_signals);
+    let by_stages = brought_by(stages.values().flat_map(StageSignals::all_deeds));
+    brought.extend(by_stages.iter().cloned());
+    brought.extend(brought_out(&creature_signals));
+    brought.extend(BROUGHT_THINGS.map(str::to_owned));
+    brought.extend(brought_by_spells(index, tables)?);
+    named.objects.extend(brought.iter().cloned());
     let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
+    let objects: Vec<String> = spawns.paths().map(str::to_owned).collect();
+    let mut object_signals = tagged_signals(index, &spawns, &objects)?;
+    let starts = &brought | &brought_out(&object_signals);
+    object_signals.extend(whole_signals(index, &spawns, starts)?);
     let rows = Rows {
         variants: VariationRows::from_tables(tables),
         vitals: object_vitals(tables, None)?,
@@ -202,10 +239,14 @@ pub fn build_encounter_slices(
             .filter(|(_, graded)| **graded)
             .map(|(path, _)| path.clone())
             .collect(),
-        mobs: named.mobs,
+        // the spawner of a cultist of Isabella is a pillar too
+        mobs: &named.mobs - &by_stages,
     };
-    let assets = index.slice_assets(SLICES_FOLDER)?;
-    let table = |paths: Vec<String>, of: SliceMembers| -> Result<TownPropsFile, ToolError> {
+    let table = |paths: Vec<String>,
+                 of: SliceMembers,
+                 mut signals: SignalsBySlice,
+                 mut stages: StagesBySlice|
+     -> Result<TownPropsFile, ToolError> {
         let mut file = TownPropsFile::default();
         for (path, slice) in index.read_each(&paths, Slice::read) {
             let slice = slice??;
@@ -214,6 +255,16 @@ pub fn build_encounter_slices(
             };
             file.props.push(TownPropRow {
                 asset: hex::encode(asset),
+                signals: signals.remove(&path).unwrap_or_default(),
+                stages: stages.remove(&path).unwrap_or_default(),
+                marks: if is_brought_thing(&path) {
+                    spawn_marks(&slice.root).map_err(|source| ToolError::SliceScript {
+                        path: path.clone(),
+                        source,
+                    })?
+                } else {
+                    Vec::new()
+                },
                 slice: Some(path),
                 members: members
                     .iter()
@@ -229,6 +280,12 @@ pub fn build_encounter_slices(
         Ok(file)
     };
     let mut missing = spawns.missing.clone();
+    // a slice of an alias that no slice names itself has no row
+    missing.extend(
+        brought_out(&object_signals)
+            .into_iter()
+            .filter(|path| !objects.contains(path)),
+    );
     missing.extend(
         named
             .encounters
@@ -240,25 +297,65 @@ pub fn build_encounter_slices(
         missing,
         ..EncounterSlicesReport::default()
     };
-    let files: [(_, _, SliceMembers); 2] = [
+    let creatures: Vec<CreatureSignals> = creature_signals
+        .into_iter()
+        .filter_map(|(slice, signals)| {
+            Some(CreatureSignals {
+                asset: assets.get(&slice)?.0,
+                slice,
+                signals,
+            })
+        })
+        .collect();
+    report.creatures = creatures.len();
+    let files: [(_, _, SliceMembers, _, _, _); 2] = [
         (
             ENCOUNTER_ROOTS,
-            named.encounters.into_keys().collect(),
+            roots,
             root_members,
+            root_signals,
+            stages,
+            Vec::new(),
         ),
         (
             ENCOUNTER_OBJECTS,
-            spawns.paths().map(str::to_owned).collect(),
+            objects,
             object_members,
+            object_signals,
+            StagesBySlice::new(),
+            creatures,
         ),
     ];
-    for (place, (file, paths, of)) in files.into_iter().enumerate() {
-        let table = table(paths, of)?;
+    for (place, (file, paths, of, signals, stages, creatures)) in files.into_iter().enumerate() {
+        let table = TownPropsFile {
+            creatures,
+            ..table(paths, of, signals, stages)?
+        };
         report.paths[place] = layout.file(file);
         report.rows[place] = table.props.len();
         service_table::write(&table, &report.paths[place])?;
     }
     Ok(report)
+}
+
+/// the pak paths of the creatures of `layout`, whose assets `assets` names, in order
+fn creature_slices(
+    layout: &ContentLayout,
+    assets: &HashMap<String, AssetKey>,
+) -> Result<Vec<String>, ToolError> {
+    let prefabs = MobPrefabs::load(layout).map_err(CreatureAnimationsError::from)?;
+    let shown: HashSet<AssetId> = prefabs
+        .iter()
+        .filter(|(_, prefab)| !prefab.object)
+        .map(|((_, asset), _)| asset)
+        .collect();
+    let mut paths: Vec<String> = assets
+        .iter()
+        .filter(|(_, (asset, _))| shown.contains(asset))
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 /// where the tagged entity of `slice` stands off its middle; none when it is at the middle or there
@@ -419,6 +516,7 @@ pub(crate) fn object_vitals(tables: &Tables, level: Option<u32>) -> Result<RowVi
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::Element;
+    use nw_world::dungeon_scripts::StandingMark;
     use nw_world::level_script::{EncounterManager, ScriptEntity, SliceScript, Transform};
 
     use super::*;
@@ -502,6 +600,22 @@ mod tests {
         let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
         let slice = Slice::entry(&index, GRUNTMASTER).expect("slice");
         assert_eq!(tag_off(&slice), Some([0.0, 0.0, 10.0]));
+    }
+
+    #[test]
+    fn the_marks_of_an_encounter_get_rows() {
+        const MARK: &str = "slices/test/gm_land.dynamicslice";
+        let mut named = Named::default();
+        named.encounter(&Encounter {
+            slice: PATH.to_owned(),
+            marks: vec![StandingMark {
+                slice: MARK.to_owned(),
+                ..StandingMark::default()
+            }],
+            ..Encounter::default()
+        });
+        assert!(named.objects.contains(MARK));
+        assert!(named.encounters.contains_key(PATH));
     }
 
     #[test]

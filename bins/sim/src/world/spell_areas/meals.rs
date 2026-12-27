@@ -7,6 +7,8 @@
 //! cloud or the arc opened 0.0 to 0.1 s after the start of the meal, then each 5 s. The arc goes
 //! from player to player ([`super::chains`]), and each gets a ring ([`super::player_casts`]).
 
+use super::mob_buff_areas::BuffArea;
+use super::pulses::Pulses;
 use super::*;
 
 /// The spells of the things (`TaggedUpyr`, `TaggedMeatbag`).
@@ -20,8 +22,13 @@ const CLOUD: &str = "AI_Upyr_Consumed_Green_Meatbag";
 const ARC: &str = "AI_Upyr_Consumed_Purple_Meatbag";
 
 /// Whether `spell` makes the tagged thing of a vampire or of a called meatbag.
-pub(super) fn is_meal_thing(spell: &str) -> bool {
+fn is_meal_thing(spell: &str) -> bool {
     THINGS.iter().any(|thing| thing.eq_ignore_ascii_case(spell))
+}
+
+/// Whether `spell` opens by the rule of the meal, not as the spells of other effects do.
+pub(super) fn is_meal_spell(spell: &str) -> bool {
+    is_meal_thing(spell) || [ARC, CLOUD].iter().any(|own| own.eq_ignore_ascii_case(spell))
 }
 
 impl SimWorld {
@@ -34,21 +41,47 @@ impl SimWorld {
             .iter()
             .filter_map(|crc| content.status_effects.get(*crc))
         {
-            let Some(id) = effect.cast_spell.as_deref() else {
+            let spell = effect
+                .cast_spell
+                .as_deref()
+                .and_then(|id| data.spell_by_id(id))
+                .filter(|spell| is_meal_spell(&spell.row.id));
+            let at = self.mobs.get(mob).map(|state| state.position);
+            let Some((spell, at)) = spell.zip(at) else {
                 continue;
             };
-            if is_meal_thing(id) {
-                self.cast_effect_spell(mob, effect, now_ms);
-                continue;
-            }
-            if ![ARC, CLOUD].iter().any(|own| own.eq_ignore_ascii_case(id)) {
-                continue;
-            }
-            let place = self.mobs.get(mob).map(|state| state.position);
-            if let Some((spell, at)) = data.spell_by_id(id).zip(place) {
+            if is_meal_thing(&spell.row.id) {
+                self.open_meal_thing((mob, at), (effect.crc, spell), now_ms);
+            } else {
                 self.cast_mob_spell(mob, spell, None, (at, now_ms));
             }
         }
+    }
+
+    /// Opens at `now_ms` the tagged thing `spell` that `effect` gives mob `mob` at `at`: it goes with
+    /// the effect. One that is still open stays as it is.
+    fn open_meal_thing(
+        &mut self,
+        (mob, at): (u64, Position),
+        (effect, spell): (u32, &MobSpell),
+        now_ms: u64,
+    ) {
+        let open = |area: &SpellArea| {
+            area.source == mob
+                && matches!(&area.buff, Some(BuffArea::Pulses(own)) if own.effect == effect)
+        };
+        if self.spell_areas.iter().any(open) {
+            return;
+        }
+        let Some(area) = self.mob_spell_area(mob, spell, None, (at, now_ms)) else {
+            return;
+        };
+        self.open_spell_area(SpellArea {
+            buff: Some(BuffArea::Pulses(Pulses { effect })),
+            // The end of the effect ends it.
+            ends_ms: u64::MAX,
+            ..area
+        });
     }
 }
 

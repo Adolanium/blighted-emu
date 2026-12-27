@@ -28,6 +28,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
 use nw_content::player_attacks::Flight;
+use nw_content::slice_signals::SliceSignals;
 use nw_content::spell_slices::SpellSlice;
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
@@ -401,6 +402,7 @@ impl SimWorld {
             shot: None,
             nw_tags: Vec::new(),
             marks: Vec::new(),
+            signals: SliceSignals::default(),
             unfilled: Vec::new(),
         };
         let ends_ms = now_ms.saturating_add(LIFE_MS);

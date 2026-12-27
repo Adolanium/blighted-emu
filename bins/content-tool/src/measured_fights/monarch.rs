@@ -23,5 +23,7 @@ pub(super) const ROUNDS: [MeasuredRound; 1] = [MeasuredRound {
         range_m: Some((2.5, 4.5)),
         again_s: None,
         stands_s: None,
+        leap_nav: None,
+        then: None,
     }],
 }];

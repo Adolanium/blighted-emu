@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, LOOT_LOCKS, write_atomic};
+use crate::slice_signals::SpawnRow;
 
 /// A bad loot locks file.
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +65,28 @@ pub struct LockKind {
     pub closed: Vec<LockDelay>,
 }
 
+/// a mob that comes out as a player opens a tomb.
+///
+/// Observed (retail, 63 openings of the tombs of Brimstone Sands): one came in 58 of them, 1.50 to
+/// 1.61 s after the tomb opened, and its encounter went 20.0 s after its death. Unknown: why none
+/// came in the 5 others. The tombs whose encounter holds nobody gave none in 22 openings
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LockGuard {
+    /// when it comes, seconds after the lock opened
+    pub after_s: f32,
+    /// how long it stays when nobody kills it, seconds; `None`: nothing takes it away
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stays_s: Option<f32>,
+    /// its rows and its level
+    pub row: SpawnRow,
+    /// where it comes out
+    pub position: [f32; 3],
+    /// the way it faces, radians
+    pub yaw_rad: f32,
+    /// the areas around it
+    pub territory_ids: Vec<u16>,
+}
+
 /// One lock of the level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LootLock {
@@ -83,6 +106,9 @@ pub struct LootLock {
     /// glyphs or cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<String>,
+    /// the mobs that come out as it opens
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<LockGuard>,
 }
 
 /// The loot locks of one level.
@@ -142,6 +168,18 @@ mod tests {
             locks: vec![LootLock {
                 position: [1.0, 2.0, 3.0],
                 required: Some("Lore_unlock_a && Lore_unlock_b".to_owned()),
+                guards: vec![LockGuard {
+                    after_s: 1.5,
+                    stays_s: Some(380.0),
+                    row: SpawnRow {
+                        vitals_id: 1,
+                        category_id: 2,
+                        level: 62,
+                    },
+                    position: [1.0, 2.0, 3.0],
+                    yaw_rad: 0.5,
+                    territory_ids: vec![16],
+                }],
                 ..LootLock::default()
             }],
         };

@@ -523,7 +523,7 @@ fn turned_affine(place: &Affine, centre: [f32; 3], yaw_deg: f32) -> Affine {
 }
 
 /// `encounter` (in a tile's frame) in the tile at `centre` turned by `yaw_deg`: its place, its
-/// detector, its spawn locations and its targets' patrol paths turn with the tile. A patrol path
+/// detector, its marks, its spawn locations and its targets' patrol paths turn with the tile. A patrol path
 /// holds offsets from its spawn's place (the script adds the place to them,
 /// [`crate::dungeon_scripts::TargetSlice::waypoints`]): they turn with the tile and do not move
 /// with its centre. Before (live 2026-12-13 05:43Z, `nw_catacomb_00`): each point was moved to
@@ -536,6 +536,10 @@ pub fn placed_encounter(encounter: &Encounter, centre: [f32; 3], yaw_deg: f32) -
     placed.yaw_deg = encounter.yaw_deg + yaw_deg;
     if let Some(detector) = placed.detector.as_mut() {
         detector.place = turned_affine(&detector.place, centre, yaw_deg);
+    }
+    for mark in &mut placed.marks {
+        mark.position = point(mark.position);
+        mark.yaw_deg += yaw_deg;
     }
     for spawn in placed
         .stages
@@ -1045,6 +1049,11 @@ mod tests {
                 shape: crate::collision::Geometry::Sphere { radius: 5.0 },
                 place: crate::collision::IDENTITY_AFFINE,
             }),
+            marks: vec![crate::dungeon_scripts::StandingMark {
+                position: [0.0, 3.0, -2.0],
+                yaw_deg: 10.0,
+                ..crate::dungeon_scripts::StandingMark::default()
+            }],
             targets: vec![crate::dungeon_scripts::Target {
                 slices: vec![crate::dungeon_scripts::TargetSlice {
                     waypoints: Some(path_of([4.0, 0.0, 1.0])),
@@ -1069,6 +1078,9 @@ mod tests {
             (location[0] - 125.0).abs() < 1e-3,
             "3 m north turns to west: {location:?}"
         );
+        let mark = &placed.marks[0];
+        assert_eq!(mark.position, location, "a mark turns as a spawn location");
+        assert!((mark.yaw_deg - 100.0).abs() < 1e-3);
         let path = &placed.targets[0].slices[0]
             .waypoints
             .as_ref()

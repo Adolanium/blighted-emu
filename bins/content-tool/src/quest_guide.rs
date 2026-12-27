@@ -5,7 +5,7 @@
 //! id with no place, and the client finds the place in its own level data
 //! ([`crate::world::plant_ids`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nw_content::ContentBundle;
@@ -29,15 +29,17 @@ use nw_formats::quest_guide::{
 use nw_messages::client_input::TOWN_BOARD_NAME;
 use nw_messages::{BundleMember, MemberState};
 use nw_world::WorldFile;
+use nw_world::area_levels::areas_near;
 use nw_world::capitals::capital_id;
 use nw_world::collision::Geometry;
-use nw_world::dungeon_scripts::DungeonScripts;
+use nw_world::dungeon_scripts::{DungeonScripts, TargetMob, TargetSlice};
 use nw_world::gather_points::level_gather_points;
 use nw_world::interact_tags::{TagOwner, interact_tags_of};
 use nw_world::level_script::SliceScript;
 use nw_world::metadata::{OUTPOST_LANDMARK_TYPE, SETTLEMENT_LANDMARK_TYPE, SHRINE_LANDMARK_TYPE};
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
+use nw_world::records::VitalsSpawn;
 use nw_world::sign_boards::TOWN_BOARD_SLICE;
 
 use crate::collision::{PakIndex, ReportedArea, level_quest_volumes, slice_areas};
@@ -196,7 +198,9 @@ pub fn write_quest_guides(
                 .collect(),
             slice_areas: slice_areas.clone(),
             mode_spawns: if is_open_world {
-                mode_spawns(layout, &bundle.tables)?
+                let mut spawns = mode_spawns(layout, &bundle.tables)?;
+                add_script_mode_spawns(&dungeon_scripts, &mut spawns);
+                spawns
             } else {
                 Vec::new()
             },
@@ -209,6 +213,7 @@ pub fn write_quest_guides(
             )
         };
         add_events(&dungeon_scripts, level, &mut records);
+        records.script_spawns = script_spawns(&dungeon_scripts, level, &world.vitals);
         for script in scripts.iter().filter(|script| script.folder == *level) {
             add_script_objects(&mut slices, script, &known, &mut records)?;
         }
@@ -737,6 +742,92 @@ fn level_records(
             })
             .collect(),
         charts: MusicCharts::default(),
+        script_spawns: Vec::new(),
+    }
+}
+
+/// every mob that one spawn of `slice` can make, at any difficulty
+fn slice_mobs(slice: &TargetSlice) -> impl Iterator<Item = &TargetMob> {
+    slice.mobs().chain(slice.difficulty_mobs.values())
+}
+
+/// the mobs that the stages of the scripts of `level` spawn, each with its game mode and place:
+/// the spawn's locations, or the encounter's place when it names none. a mob's territories are
+/// those of the level's spawns `vitals` near it ([`areas_near`])
+fn script_spawns(
+    scripts: &DungeonScripts,
+    level: &str,
+    vitals: &[VitalsSpawn],
+) -> Vec<(String, LevelSpawn)> {
+    let mut seen = HashSet::new();
+    let mut territories: HashMap<[u32; 3], Vec<u16>> = HashMap::new();
+    let mut spawns = Vec::new();
+    for (mode, script) in &scripts.game_modes {
+        if script.level != level {
+            continue;
+        }
+        for encounter in &script.encounters {
+            for spawn in encounter.stages.iter().flat_map(|stage| &stage.spawns) {
+                let Some(target) = encounter.targets.get(spawn.target) else {
+                    continue;
+                };
+                let places = if spawn.locations.is_empty() {
+                    std::slice::from_ref(&encounter.position)
+                } else {
+                    &spawn.locations
+                };
+                for mob in target.slices.iter().flat_map(slice_mobs) {
+                    let kind = (
+                        lowercase_crc32(&mob.vitals_id),
+                        lowercase_crc32(&mob.category_id),
+                    );
+                    for place in places {
+                        let cell = place.map(f32::to_bits);
+                        if !seen.insert((mode, kind, cell)) {
+                            continue;
+                        }
+                        let near = territories
+                            .entry(cell)
+                            .or_insert_with(|| areas_near(vitals, place).to_vec());
+                        spawns.push((
+                            mode.clone(),
+                            LevelSpawn {
+                                vitals: kind.0,
+                                category: kind.1,
+                                place: *place,
+                                territories: near.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    spawns
+}
+
+/// adds to `spawns` the mob types that only the scripts of the game modes' own levels bring
+fn add_script_mode_spawns(scripts: &DungeonScripts, spawns: &mut Vec<ModeSpawn>) {
+    let mut known: HashSet<ModeSpawn> = spawns.iter().cloned().collect();
+    for (mode, script) in &scripts.game_modes {
+        if script.level == OPEN_WORLD_LEVEL {
+            continue;
+        }
+        let slices = script
+            .encounters
+            .iter()
+            .flat_map(|encounter| &encounter.targets)
+            .flat_map(|target| &target.slices);
+        for mob in slices.flat_map(slice_mobs) {
+            let spawn = ModeSpawn {
+                mode: mode.clone(),
+                vitals: lowercase_crc32(&mob.vitals_id),
+                category: lowercase_crc32(&mob.category_id),
+            };
+            if known.insert(spawn.clone()) {
+                spawns.push(spawn);
+            }
+        }
     }
 }
 /// How many objects the gatherables `of` have together.
@@ -861,6 +952,7 @@ mod tests {
     use nw_content::dungeon_gates::{GatePart, GateVariation};
     use nw_formats::quest_guide::{AreaSwitch, GuideObjective, GuideTask};
     use nw_messages::HEALTHY_GATHERABLE;
+    use nw_world::dungeon_scripts::{Encounter, LevelScript, Spawn, Stage, Target};
 
     use super::*;
 
@@ -944,6 +1036,59 @@ mod tests {
             ]
         );
         assert!(openers(AMRINE, "OtherDoor", place_of).is_empty());
+    }
+
+    /// the Reekwater dungeon's script: the torso boss comes at a location of his stage, its map
+    /// icon names none and stands at the encounter's place
+    #[test]
+    fn a_script_s_mob_stands_at_its_location_else_at_the_encounter() {
+        const LEVEL: &str = "nw_dungeon_reekwater_00";
+        const MODE: &str = "DungeonReekwater00";
+        const ENCOUNTER: [f32; 3] = [923.981, 805.593_75, 175.0];
+        const LOCATION: [f32; 3] = [923.501_5, 806.881_8, 175.201_64];
+        let target = |vitals: &str| Target {
+            slices: vec![TargetSlice {
+                mob: Some(TargetMob {
+                    vitals_id: vitals.to_owned(),
+                    ..TargetMob::default()
+                }),
+                ..TargetSlice::default()
+            }],
+            ..Target::default()
+        };
+        let spawn = |target: usize, locations: Vec<[f32; 3]>| Spawn {
+            target,
+            locations,
+            ..Spawn::default()
+        };
+        let encounter = Encounter {
+            position: ENCOUNTER,
+            targets: vec![target("Torso_Boss"), target("Torso_Boss_Arcane_Orb")],
+            stages: vec![Stage {
+                spawns: vec![spawn(0, vec![LOCATION]), spawn(1, Vec::new())],
+                ..Stage::default()
+            }],
+            ..Encounter::default()
+        };
+        let script = LevelScript {
+            level: LEVEL.to_owned(),
+            encounters: vec![encounter],
+            ..LevelScript::default()
+        };
+        let scripts = DungeonScripts {
+            game_modes: BTreeMap::from([(MODE.to_owned(), script)]),
+        };
+        let found: Vec<_> = script_spawns(&scripts, LEVEL, &[])
+            .into_iter()
+            .map(|(mode, spawn)| (mode, spawn.vitals, spawn.place))
+            .collect();
+        let expected = [
+            ("Torso_Boss", LOCATION),
+            ("Torso_Boss_Arcane_Orb", ENCOUNTER),
+        ]
+        .map(|(vitals, place)| (MODE.to_owned(), lowercase_crc32(vitals), place));
+        assert_eq!(found, expected);
+        assert!(script_spawns(&scripts, OPEN_WORLD_LEVEL, &[]).is_empty());
     }
 
     /// The tutorial's door: the sphere of 11 m of its `Trigger`, at the entity's turn and scale.

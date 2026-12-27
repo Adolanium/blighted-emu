@@ -38,13 +38,14 @@ use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::{HitVolume, Repulsor};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::slice_signals::SpawnRow;
 use nw_formats::mannequin::DeathActivity;
 use nw_messages::stat_multipliers::stat_multiplier;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
-    step_toward, weighted,
+    mob_start_health, step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::records::SpawnerRespawn;
@@ -55,21 +56,23 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    BeamOrder, COMBAT_LEASH_KEY, EffectChange, GritHit, GuardHit, HeldEffects, MobAi, NearMob,
-    PATH_ASK_LIFE, Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
+    BeamOrder, COMBAT_LEASH_KEY, DeathDeed, EffectChange, GritHit, GuardHit, HeldEffects, MobAi,
+    NearMob, PATH_ASK_LIFE, Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
 use crate::random_encounters::throw_succeeds;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
+use hung::{Hang, Perch};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
+pub use objects::{LetGo, OwnThing, PlacedObject, RemoteSignal, SpawnMark, ThingOrder, turned_off};
 use objects::{ObjectMind, Sent};
-pub use objects::{PlacedObject, SpawnMark, ThingOrder, turned_off};
 
 mod comeback;
 mod companions;
 mod handover;
+mod hung;
 mod live;
 mod objects;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
@@ -89,6 +92,9 @@ const AWAY_FROM_HOME_M: f32 = 10.0;
 /// player online; live 2026-11-27: a mob in `ResetToHome` for 5 hours). What retail does with a
 /// mob that cannot walk home is Unknown; no player is near to see it.
 const STRANDED_MS: u64 = 120_000;
+/// how far back [`Mobs::comes_from`] follows who made whom: a bound, should the owners of reused
+/// indexes form a ring
+const MAKERS_MOST: usize = 8;
 /// A player scans for mobs to wake again after moving this far (about 2 s of running); far less
 /// than the wake radius, so a mob wakes before the player can reach it.
 pub const WAKE_RESCAN_M: f32 = 10.0;
@@ -143,6 +149,15 @@ const AGGRO_GRID_DRIFT_M: f32 = 10.0;
 pub const ROW_CARRIES_ATTACK: f64 = 1.0;
 /// The multiple of a mob's base hit before any mutation changes it.
 const PLAIN_DAMAGE_MOD: f64 = 1.0;
+
+/// the attack of base damage `base_damage` whose multiple the row of its hit carries
+pub(crate) const fn row_attack(base_damage: f64) -> MobAttack {
+    MobAttack {
+        base_damage,
+        damage_mod: PLAIN_DAMAGE_MOD,
+        factor: ROW_CARRIES_ATTACK,
+    }
+}
 
 /// The first index of the mobs a sim makes beside its level spawns (summons, personal, event and
 /// GM mobs): above the spawns of every level (our engineering limit; the open world has about
@@ -955,6 +970,15 @@ struct Personal {
     leash_m: f32,
 }
 
+/// what the death of a mob does later
+#[derive(Debug, Clone, Copy)]
+struct DeathRun {
+    mob: u64,
+    died_ms: u64,
+    at_ms: u64,
+    deed: DeathDeed,
+}
+
 /// The mobs of one sim.
 pub struct Mobs {
     spawns: Arc<[VitalsSpawn]>,
@@ -1026,6 +1050,8 @@ pub struct Mobs {
     left: Vec<u64>,
     /// Mobs that died or left since the last [`Mobs::take_ended`].
     ended: Vec<u64>,
+    /// the mobs that died since the last [`Mobs::take_deaths`], with the server ms
+    deaths: Vec<(u64, u64)>,
     /// Mobs that respawned since the last [`Mobs::take_respawned`].
     respawned: Vec<u64>,
     /// Mobs that fell asleep since the last [`Mobs::take_slept`].
@@ -1035,6 +1061,10 @@ pub struct Mobs {
     encounter_events: Vec<(u64, String)>,
     /// The slice triggers the mobs ran since the last [`Mobs::take_triggers`]: (mob, trigger).
     triggers: Vec<(u64, SliceTriggerRef)>,
+    /// the signals that trees sent since the last [`Mobs::take_signals`]
+    signals: Vec<RemoteSignal>,
+    /// what the deaths still run in the slices of the dead
+    death_runs: Vec<DeathRun>,
     /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
     held: FxHashMap<u64, HeldEffects>,
     /// The players that are stealthed now ([`Mobs::set_stealthed`]).
@@ -1055,12 +1085,15 @@ pub struct Mobs {
     /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
     /// table, row))
     self_hits: Vec<(u64, (String, String))>,
-    /// The beams the mobs' trees switched since the last [`Mobs::take_beam_orders`].
+    /// The beams the trees of the mobs and the objects switched since the last
+    /// [`Mobs::take_beam_orders`].
     beam_orders: Vec<(u64, BeamOrder)>,
     /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
     launch_orders: Vec<(u64, Position)>,
     /// the things that the trees made since the last [`Mobs::take_thing_orders`]
     thing_orders: Vec<ThingOrder>,
+    /// each thing that goes with a clip that ended since the last [`Mobs::take_let_go`]
+    let_go: Vec<LetGo>,
     /// the mobs whose reset ended since the last [`Mobs::take_reset`]
     reset: Vec<u64>,
     /// The way searches off the tick ([`Mobs::search_paths_off_tick`]); `None`: in the tick.
@@ -1091,6 +1124,21 @@ pub struct Invulnerable {
 const STANDS_UP: Invulnerable = Invulnerable {
     display_immune: false,
 };
+
+/// `slices/characters/swamp_dryad_archer_upyr_minion.dynamicslice`
+const MEMORY_ARCHER: [u8; ASSET_ID_LEN] = [
+    0x53, 0x6c, 0x81, 0x1d, 0x58, 0x58, 0x54, 0x23, 0xab, 0xd5, 0x61, 0x60, 0x2d, 0x5f, 0x0f, 0xaf,
+];
+/// how long the archer of the baroness's memory stands. Observed (recordings 818 and 938, all five):
+/// it shoots once and goes with full health and no `Death` 3.12, 3.15, 3.35, 3.40 and 3.45 s after
+/// its card; the clip that brings it ends without it (`DespawnOnExit` false). its tree is not in
+/// `Server.pak`
+const MEMORY_ARCHER_LIFE_MS: u64 = 3_290;
+
+/// how long a called mob of slice asset `asset` stands before it goes by itself
+fn called_life_ms(asset: &[u8; ASSET_ID_LEN]) -> Option<u64> {
+    (*asset == MEMORY_ARCHER).then_some(MEMORY_ARCHER_LIFE_MS)
+}
 
 /// Metres between mobs spawned together (a GM command, a tree's summon), on a ring around the
 /// point.
@@ -1256,8 +1304,6 @@ struct Step {
     status_changes: Vec<(NameId, EffectChange)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
-    /// The beams its tree switched.
-    beams: Vec<BeamOrder>,
     /// its reset ended
     reset: bool,
 }
@@ -1272,8 +1318,25 @@ struct Summoned {
     asset: [u8; ASSET_ID_LEN],
     /// Until when it stands up; `None` once it stands.
     stands_up_until_ms: Option<u64>,
+    /// when it goes by itself ([`called_life_ms`])
+    goes_ms: Option<u64>,
     /// It stood up after it was summoned.
     stood_up: bool,
+    /// It is a player's kill ([`Mobs::note_killed`]).
+    killed: bool,
+    /// how it hangs on its owner, for one that does ([`hung`])
+    hang: Option<Hang>,
+}
+
+/// A living creature that the tree of a mob brought out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BroughtCreature {
+    /// The mob that brought it.
+    pub(super) owner: u64,
+    pub(super) entity: u64,
+    /// The creature slice it shows.
+    pub(super) asset: [u8; ASSET_ID_LEN],
+    pub(super) vitals_id: u32,
 }
 
 /// What every mind reads in a tick.
@@ -1298,6 +1361,8 @@ struct TickView<'a> {
     dead: &'a [Seen],
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
+    /// where the hanging creatures are
+    perches: &'a FxHashMap<u32, Perch>,
 }
 
 /// The share of its health bar that `mob` has, 0 to 1.
@@ -1347,7 +1412,6 @@ impl TickView<'_> {
             casts: Vec::new(),
             self_hits: Vec::new(),
             death: None,
-            beams: Vec::new(),
             reset: false,
         };
         if let Mind::Tree(mind) = &mob.mind
@@ -1359,6 +1423,11 @@ impl TickView<'_> {
         step.sleeps = seen.is_empty();
         if !step.sleeps {
             mob.near_ms = self.now_ms;
+        }
+        let perch = self.perches.get(&index);
+        // our choice: a hanging creature starts no fight by itself, its owner does
+        if perch.is_some_and(|perch| !perch.owner_fights) {
+            seen.clear();
         }
         if matches!(mob.mind, Mind::Tree(_)) {
             mob.land(self.ground);
@@ -1396,8 +1465,12 @@ impl TickView<'_> {
         mind.set_stealthed(near_of(self.stealthed));
         mind.set_downed(near_of(self.downed));
         mind.count_minions(self.minions.get(&mob_entity(index)).copied().unwrap_or(0));
-        let mut thought = mind.step(self.ai, &mut mob.position, &around);
+        let mut at = perch.map_or(mob.position, |perch| perch.foot);
+        let mut thought = mind.step(self.ai, &mut at, &around);
         thought.calls.extend(mind.take_orders());
+        if perch.is_none() {
+            mob.position = at;
+        }
         step.sleeps &= mind.target().is_none();
         if thought.healed {
             mob.health.refill();
@@ -1415,7 +1488,6 @@ impl TickView<'_> {
         step.casts = thought.casts;
         step.self_hits = thought.self_hits;
         step.death = mind.take_death();
-        step.beams = thought.beams;
         step.hits = thought
             .hits
             .into_iter()
@@ -1474,10 +1546,13 @@ impl Mobs {
             wake_scans: 0,
             left: Vec::new(),
             ended: Vec::new(),
+            deaths: Vec::new(),
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
             triggers: Vec::new(),
+            signals: Vec::new(),
+            death_runs: Vec::new(),
             held: FxHashMap::default(),
             stealthed: Vec::new(),
             downed: Vec::new(),
@@ -1490,6 +1565,7 @@ impl Mobs {
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
             thing_orders: Vec::new(),
+            let_go: Vec::new(),
             reset: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
@@ -1634,6 +1710,12 @@ impl Mobs {
         std::mem::take(&mut self.ended)
     }
 
+    /// the mobs that died since the last call, by entity number, with the server ms: what the death
+    /// event of their slices does starts
+    pub fn take_deaths(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.deaths)
+    }
+
     /// Notes that mob `entity` is no longer here.
     fn leaves(&mut self, entity: u64) {
         self.left.push(entity);
@@ -1697,6 +1779,17 @@ impl Mobs {
         std::mem::take(&mut self.triggers)
     }
 
+    /// a tree sends `signal`
+    #[cfg(test)]
+    pub fn send_signal(&mut self, signal: RemoteSignal) {
+        self.signals.push(signal);
+    }
+
+    /// the signals that trees sent to others since the last call
+    pub fn take_signals(&mut self) -> Vec<RemoteSignal> {
+        std::mem::take(&mut self.signals)
+    }
+
     /// The archetype of a mob of `spawn` shown with slice asset `asset` (else its vitals id's
     /// default look).
     fn archetype(&self, spawn: &VitalsSpawn, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<u32> {
@@ -1722,15 +1815,26 @@ impl Mobs {
         ))
     }
 
+    /// the health that a mob of vitals id `vitals_id` at level `level` comes out with, or `None`
+    /// without its rows
+    fn first_health_of(&self, vitals_id: u32, level: u32) -> Option<Health> {
+        let max = self.full_health_of(vitals_id, level)?;
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
+        let start = mob_start_health(
+            level.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+            self.data.start_share(vitals_id),
+        );
+        Some(Health::at(start, max))
+    }
+
     /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
     /// that hits: an explosive barrel), or `None` without its rows.
     pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
         let (kind, level) = self.rows_of(vitals_id, level).ok()?;
-        Some(MobAttack {
-            base_damage: mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod),
-            damage_mod: PLAIN_DAMAGE_MOD,
-            factor: ROW_CARRIES_ATTACK,
-        })
+        let damage = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
+        Some(row_attack(damage))
     }
 
     /// The attack of a gimmick/structure object (such as an explosive barrel) at `level`:
@@ -1741,11 +1845,7 @@ impl Mobs {
         let (kind, level) = self.rows_of(vitals_id, level).ok()?;
         let typed = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
         let plain = mob_base_hit(level.base_damage, PLAIN_DAMAGE_MOD, PLAIN_DAMAGE_MOD);
-        Some(MobAttack {
-            base_damage: typed.max(plain),
-            damage_mod: PLAIN_DAMAGE_MOD,
-            factor: ROW_CARRIES_ATTACK,
-        })
+        Some(row_attack(typed.max(plain)))
     }
 
     /// The mob of spawn `index` (`spawn`, shown with `asset`), or `None` without its rows.
@@ -1796,7 +1896,7 @@ impl Mobs {
             });
         Some(Mob {
             position: at,
-            health: Health::full(self.full_health_of(spawn.vitals_id, spawn.level)?),
+            health: self.first_health_of(spawn.vitals_id, spawn.level)?,
             attack: self.attack_of(spawn.vitals_id, spawn.level)?,
             mutated_health: None,
             mind,
@@ -2008,8 +2108,35 @@ impl Mobs {
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
+        self.dismiss_called(entity);
         self.leaves(entity);
         true
+    }
+
+    /// the creatures that mob `caller` or one of its own objects called go with it: it was taken
+    /// away. one that dies or walks home ends them by the moves of its action list
+    fn dismiss_called(&mut self, caller: u64) {
+        let mut callers = self.objects_of(caller);
+        callers.push(caller);
+        let called = self.summoned.iter();
+        let called: Vec<u32> = called
+            .filter(|(_, summoned)| callers.contains(&summoned.owner))
+            .map(|(index, _)| *index)
+            .collect();
+        for index in called {
+            self.dismiss_called(mob_entity(index));
+            self.unsummon(index);
+        }
+    }
+
+    /// mob `entity` goes for good, when it is a GM mob or a summoned one
+    pub fn dismiss(&mut self, entity: u64) {
+        if !self.remove_gm(entity)
+            && let Some(index) = spawn_index(entity)
+        {
+            self.dismiss_called(entity);
+            self.unsummon(index);
+        }
     }
 
     /// Every live mob (spawned, alive or waiting for its respawn), by entity number.
@@ -2058,6 +2185,7 @@ impl Mobs {
             self.left_levels.insert(index, personal.spawn.level);
             self.live.remove(&index);
             self.awake.remove(&index);
+            self.dismiss_called(entity);
             self.leaves(entity);
         }
     }
@@ -2120,6 +2248,19 @@ impl Mobs {
             .into_iter()
             .flat_map(|arch| &arch.abilities)
             .map(|ability| self.ai.name(*ability))
+    }
+
+    /// the effects that a creature of slice `asset` starts with
+    pub fn start_effects_of(&self, asset: &[u8; 16]) -> impl Iterator<Item = &str> {
+        let archetype = self.ai.archetype_of(asset);
+        let arch = archetype.and_then(|archetype| self.ai.arch(archetype));
+        let effects = arch.into_iter().flat_map(|arch| &arch.initial_effects);
+        effects.map(|effect| self.ai.name(*effect))
+    }
+
+    /// which start of a move of mob `entity` it plays now
+    pub fn move_start_of(&self, entity: u64) -> Option<u32> {
+        Some(self.tree(entity)?.shown()?.serial)
     }
 
     /// What mob `entity` plays, with the names of its action and fragment, when it runs a tree
@@ -2307,6 +2448,7 @@ impl Mobs {
     /// was at `at_ms`: its capsule at its heights ([`MobBody::heights_m`]: a player walks free under
     /// an echidna in its pounce), and the balls that push a player off
     /// ([`MobBodies::repulsors`]). A mob of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
+    /// what hangs on a mob pushes nobody (our choice): the body of the mob does.
     pub fn bodies_facing(
         &self,
         entity: u64,
@@ -2314,9 +2456,13 @@ impl Mobs {
         yaw: Option<f32>,
         at_ms: u64,
     ) -> impl Iterator<Item = CharacterBody> + '_ {
-        let (balls, with_capsule) = self
-            .bodies
-            .repulsors(self.vitals_of(entity), self.asset(entity));
+        let hangs = spawn_index(entity).is_some_and(|index| self.owner_of_hung(index).is_some());
+        let (balls, with_capsule) = if hangs {
+            (&[][..], false)
+        } else {
+            self.bodies
+                .repulsors(self.vitals_of(entity), self.asset(entity))
+        };
         let capsule = with_capsule.then(|| {
             let body = self
                 .capsule_at(entity, yaw, at_ms)
@@ -2577,62 +2723,133 @@ impl Mobs {
     /// it stands up ([`TreeMind::stands_up_ms`]).
     fn summon(&mut self, owner: u64, summon: Summon, now_ms: u64) {
         let object = self.objects.get(&owner);
-        let summoner = object.and_then(|object| object.owner).unwrap_or(owner);
-        let (Some((caster, level)), Some(home)) = (
-            spawn_index(summoner)
-                .and_then(|index| self.spawn_of(index))
-                .map(|spawn| (spawn.vitals_id, spawn.level)),
-            object
-                .map(ObjectMind::at)
-                .or_else(|| Some(self.live.get(&spawn_index(owner)?)?.position)),
-        ) else {
+        let Some(home) = object
+            .map(ObjectMind::at)
+            .or_else(|| Some(self.live.get(&spawn_index(owner)?)?.position))
+        else {
             return;
         };
         let places = self.summon_places(owner, &summon, home);
-        let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset, caster) else {
+        self.bring_out(owner, summon.asset, places, now_ms);
+    }
+
+    /// what mob or object `owner` spawns, of slice asset `asset`, comes out at `places`, each with
+    /// its turn ([`Self::summon`])
+    pub fn bring_out(
+        &mut self,
+        owner: u64,
+        asset: [u8; ASSET_ID_LEN],
+        places: Vec<(Position, f32)>,
+        now_ms: u64,
+    ) {
+        self.bring_out_as(owner, (asset, None), places, now_ms);
+    }
+
+    /// [`Self::bring_out`] of a creature that its spawner makes a `row`. with a summoner above the
+    /// level of its own row it is no lower than that (Inferred: as its other helpers).
+    pub fn bring_out_as(
+        &mut self,
+        owner: u64,
+        (asset, row): ([u8; ASSET_ID_LEN], Option<SpawnRow>),
+        places: Vec<(Position, f32)>,
+        now_ms: u64,
+    ) {
+        let summoner = self.master_of(owner);
+        let Some((caster, level)) = spawn_index(summoner)
+            .and_then(|index| self.spawn_of(index))
+            .map(|spawn| (spawn.vitals_id, spawn.level))
+        else {
+            // the creatures of a stage come by the dungeon script, not by the signals of its root
+            let asset = hex::encode(asset);
+            tracing::warn!(owner, asset, "creature not brought: its bringer is no mob");
+            return;
+        };
+        let raised = self.raised_level(summoner).unwrap_or_default();
+        let given = row.map(|row| {
+            let of_row = || self.data.own_level(row.vitals_id).unwrap_or(level);
+            let own = Some(row.level)
+                .filter(|own| *own > 0)
+                .unwrap_or_else(of_row);
+            let level = own.max(raised);
+            SpawnRow { level, ..row }
+        });
+        let summoned = || {
+            Some(SpawnRow {
+                vitals_id: self.ai.summoned_vitals(&asset, caster)?,
+                category_id: 0,
+                level,
+            })
+        };
+        let row = given
+            .filter(|row| self.rows_of(row.vitals_id, row.level).is_ok())
+            .or_else(summoned);
+        let Some(row) = row else {
             let thing = |(at, yaw_rad)| ThingOrder {
                 mob: summoner,
                 by: owner,
-                asset: summon.asset,
+                asset,
                 at,
                 yaw_rad,
+                alone: false,
             };
             self.thing_orders.extend(places.into_iter().map(thing));
             return;
         };
         for (at, yaw_rad) in places {
             let spawn = VitalsSpawn {
-                vitals_id,
-                level,
+                vitals_id: row.vitals_id,
+                category_id: row.category_id,
+                level: row.level,
                 position: [at.x, at.y, at.z],
                 yaw_rad,
                 ..VitalsSpawn::default()
             };
-            let Some(index) = self.free_extra_index() else {
-                tracing::warn!(owner, "no free mob index in this sim's block");
+            if self
+                .bring_one(owner, spawn, (asset, None), now_ms)
+                .is_none()
+            {
                 return;
-            };
-            let Some(mob) = self.make(index, &spawn, Some(summon.asset)) else {
-                return;
-            };
-            self.extra.next = self.extra.after(index);
-            let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
-            if stands_up_ms.is_some() {
-                self.invulnerable.insert(index, STANDS_UP);
             }
-            self.enter(index, mob);
-            self.wake_index(index);
-            self.summoned.insert(
-                index,
-                Summoned {
-                    owner,
-                    spawn,
-                    asset: summon.asset,
-                    stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
-                    stood_up: false,
-                },
-            );
         }
+    }
+
+    /// `owner` brings the mob of `spawn` that shows slice asset `asset`, awake; it hangs on the
+    /// owner by `hang`: its number
+    fn bring_one(
+        &mut self,
+        owner: u64,
+        spawn: VitalsSpawn,
+        (asset, hang): ([u8; ASSET_ID_LEN], Option<Hang>),
+        now_ms: u64,
+    ) -> Option<u64> {
+        let Some(index) = self.free_extra_index() else {
+            tracing::warn!(owner, "no free mob index in this sim's block");
+            return None;
+        };
+        let mut mob = self.make(index, &spawn, Some(asset))?;
+        // what hangs on a joint is never put on the floor
+        mob.grounded |= hang.is_some();
+        self.extra.next = self.extra.after(index);
+        let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
+        if stands_up_ms.is_some() {
+            self.invulnerable.insert(index, STANDS_UP);
+        }
+        self.enter(index, mob);
+        self.wake_index(index);
+        self.summoned.insert(
+            index,
+            Summoned {
+                owner,
+                spawn,
+                asset,
+                stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
+                goes_ms: called_life_ms(&asset).map(|life_ms| now_ms + life_ms),
+                stood_up: false,
+                killed: false,
+                hang,
+            },
+        );
+        Some(mob_entity(index))
     }
 
     /// The summoned mobs whose stand-up is over by `now_ms` go on, and those that kill themselves
@@ -2648,11 +2865,9 @@ impl Mobs {
                 self.invulnerable.remove(index);
                 summoned.stood_up = true;
             }
-            if self
-                .live
-                .get(index)
-                .and_then(Mob::tree)
-                .is_some_and(|mind| mind.kills_itself(&self.ai, now_ms))
+            let mind = self.live.get(index).and_then(Mob::tree);
+            if summoned.goes_ms.is_some_and(|goes_ms| goes_ms <= now_ms)
+                || mind.is_some_and(|mind| mind.kills_itself(&self.ai, now_ms))
             {
                 gone.push(*index);
             }
@@ -2669,11 +2884,40 @@ impl Mobs {
             .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
     }
 
+    /// summoned mob `entity` died as the kill of a player, not by an order or a move of its own
+    pub fn note_killed(&mut self, entity: u64) {
+        if let Some(summoned) = spawn_index(entity).and_then(|index| self.summoned.get_mut(&index))
+        {
+            summoned.killed = true;
+        }
+    }
+
+    /// whether summoned mob `entity` is a kill of a player
+    pub fn was_killed(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.summoned.get(&index))
+            .is_some_and(|summoned| summoned.killed)
+    }
+
+    /// The living creatures that trees brought out; what hangs on a mob is a part of it.
+    pub(super) fn brought_creatures(&self) -> Vec<BroughtCreature> {
+        self.summoned
+            .iter()
+            .filter(|(index, summoned)| summoned.hang.is_none() && self.is_alive(**index))
+            .map(|(index, summoned)| BroughtCreature {
+                owner: summoned.owner,
+                entity: mob_entity(*index),
+                asset: summoned.asset,
+                vitals_id: summoned.spawn.vitals_id,
+            })
+            .collect()
+    }
+
     /// How many of the mobs that each tree spawned still live, by summoner.
     fn living_minions(&self) -> FxHashMap<u64, u32> {
         let mut minions = FxHashMap::default();
         for (index, summoned) in &self.summoned {
-            if self.is_alive(*index) {
+            if summoned.hang.is_none() && self.is_alive(*index) {
                 *minions.entry(summoned.owner).or_insert(0) += 1;
             }
         }
@@ -2724,6 +2968,7 @@ impl Mobs {
                 self.awake.remove(&index);
                 if self.live.remove(&index).is_some() {
                     changes.removed += 1;
+                    self.dismiss_called(mob_entity(index));
                     self.leaves(mob_entity(index));
                 }
             }
@@ -2798,6 +3043,7 @@ impl Mobs {
                 );
                 self.live.remove(&index);
                 self.awake.remove(&index);
+                self.dismiss_called(mob_entity(index));
                 self.leaves(mob_entity(index));
             } else if !live
                 && holds(index, false)
@@ -2855,6 +3101,7 @@ impl Mobs {
         let mut clock = PartClock::new();
         self.respawn_due(players, &player_grid, now_ms);
         self.age_summoned(now_ms);
+        self.run_deaths(ground, now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
@@ -2863,6 +3110,7 @@ impl Mobs {
         clock.mob(MobPart::Answers);
         let near = self.near_mobs();
         let minions = self.living_minions();
+        let perches = self.perches();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
@@ -2918,6 +3166,7 @@ impl Mobs {
                 downed: &self.downed,
                 dead: &self.dead,
                 paths: self.paths.as_ref(),
+                perches: &perches,
             };
             let fighting = trees
                 .iter()
@@ -2945,7 +3194,7 @@ impl Mobs {
             }
             let mob = mob_entity(step.index);
             if step.reset {
-                self.reset.push(mob);
+                self.end_reset(mob);
             }
             self.reach_others(mob, step.sent, ground, now_ms);
             for (effect, change) in step.status_changes {
@@ -2958,15 +3207,12 @@ impl Mobs {
                 if death.clears_credit && self.fails_way_home(step.index) {
                     self.died(mob, now_ms);
                     self.make_anew(step.index);
-                    self.reset.push(mob);
                 } else {
                     self.own_deaths.push((mob, death));
                 }
             }
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
-            self.beam_orders
-                .extend(step.beams.into_iter().map(|order| (mob, order)));
             intents.extend(step.hits);
             if let Some(target) = step.acquired {
                 acquired.push((step.index, target));
@@ -2984,6 +3230,7 @@ impl Mobs {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
         }
         clock.mob(MobPart::Chase);
+        self.carry_hung(now_ms);
         intents
     }
 
@@ -3047,27 +3294,84 @@ impl Mobs {
     }
 
     /// Another mob's tree runs the slice triggers named `trigger` on mob `target`
-    /// (`TriggerRemoteEntity`): each goes to the clients that show `target` as a 3135.
-    fn trigger_remote(&mut self, target: u64, trigger: NameId) {
+    /// (`TriggerRemoteEntity`): each goes to the clients that show `target` as a 3135, and the
+    /// signal goes to the slice of `target` ([`Mobs::take_signals`]).
+    fn trigger_remote(&mut self, sender: u64, target: u64, trigger: NameId) {
         let name = self.ai.name(trigger);
-        let found: Vec<SliceTriggerRef> = self
-            .mind(target)
+        let found = self.slice_triggers_of(target, name);
+        self.signals.push(RemoteSignal {
+            sender,
+            target,
+            name: name.to_owned(),
+            told: !found.is_empty(),
+            dying: false,
+        });
+        self.triggers
+            .extend(found.into_iter().map(|trigger| (target, trigger)));
+    }
+
+    /// the triggers `name` of the slice of mob `mob`
+    fn slice_triggers_of(&self, mob: u64, name: &str) -> Vec<SliceTriggerRef> {
+        self.mind(mob)
             .and_then(|mind| self.ai.arch(mind.archetype()))
             .map(|arch| {
                 arch.triggers_named(name, |id| self.ai.name(id))
                     .copied()
                     .collect()
             })
-            .unwrap_or_default();
-        if found.is_empty() {
-            tracing::debug!(
-                target,
-                trigger = name,
-                "remote trigger of no slice component"
-            );
+            .unwrap_or_default()
+    }
+
+    /// the script of a fight runs the triggers `name` of the slice of mob `mob`, as its missing tree
+    /// does
+    pub fn run_slice_triggers(&mut self, mob: u64, name: &str) {
+        let found = self.slice_triggers_of(mob, name);
+        self.run_own_triggers(mob, found, false);
+    }
+
+    /// `from` ran `triggers` of its own slice (`TriggerEntity`): each goes to the clients that show
+    /// it as a 3135, and each name goes one time to its slice ([`Mobs::take_signals`]); `dying`: its
+    /// death did it
+    fn run_own_triggers(&mut self, from: u64, triggers: Vec<SliceTriggerRef>, dying: bool) {
+        let first = self.signals.len();
+        for trigger in &triggers {
+            let name = self.ai.name(trigger.name);
+            let mut sent = self.signals[first..].iter();
+            if !sent.any(|signal| signal.name.eq_ignore_ascii_case(name)) {
+                self.signals.push(RemoteSignal {
+                    sender: from,
+                    target: from,
+                    name: name.to_owned(),
+                    told: true,
+                    dying,
+                });
+            }
         }
         self.triggers
-            .extend(found.into_iter().map(|trigger| (target, trigger)));
+            .extend(triggers.into_iter().map(|trigger| (from, trigger)));
+    }
+
+    /// what the deaths do that is due by `now_ms` happens, while the body is there
+    fn run_deaths(&mut self, ground: &(dyn Ground + Sync), now_ms: u64) {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.death_runs)
+            .into_iter()
+            .partition(|own| own.at_ms <= now_ms);
+        self.death_runs = later;
+        for own in due {
+            if self.died_ms(own.mob) != Some(own.died_ms) {
+                continue;
+            }
+            match own.deed {
+                DeathDeed::Trigger(trigger) => self.run_own_triggers(own.mob, vec![trigger], true),
+                DeathDeed::Thing(thing) => {
+                    let order = ThingOrder::of(thing, (own.mob, own.mob), true);
+                    self.thing_orders.push(order);
+                }
+                DeathDeed::Creature(creature) => {
+                    self.bring_creature(own.mob, creature, ground, now_ms);
+                }
+            }
+        }
     }
 
     /// A solid of the level turned (a gate, a wall, a door): each mob looks at the whole leg of its
@@ -3175,7 +3479,7 @@ impl Mobs {
         std::mem::take(&mut self.status_changes)
     }
 
-    /// The beams the mobs' trees switched since the last call: (mob, order).
+    /// The beams the trees switched since the last call: (mob or object, order).
     pub fn take_beam_orders(&mut self) -> Vec<(u64, BeamOrder)> {
         std::mem::take(&mut self.beam_orders)
     }
@@ -3188,6 +3492,49 @@ impl Mobs {
     /// the things that the trees made since the last call
     pub fn take_thing_orders(&mut self) -> Vec<ThingOrder> {
         std::mem::take(&mut self.thing_orders)
+    }
+
+    /// the things whose clip ended since the last call: the mob, and the asset of the slice
+    pub fn take_let_go(&mut self) -> Vec<LetGo> {
+        std::mem::take(&mut self.let_go)
+    }
+
+    /// the fight of mob `entity` is over without its death
+    pub fn end_reset(&mut self, entity: u64) {
+        self.reset.push(entity);
+    }
+
+    /// whether `entity` is `mob`, or a tree of `mob` made it, also through the ones it made
+    pub fn comes_from(&self, entity: u64, mob: u64) -> bool {
+        let maker = |&made: &u64| {
+            let summoned = spawn_index(made).and_then(|index| self.summoned.get(&index));
+            summoned
+                .map(|summoned| summoned.owner)
+                .or_else(|| self.objects.get(&made)?.owner)
+        };
+        std::iter::successors(Some(entity), maker)
+            .take(MAKERS_MOST)
+            .any(|one| one == mob)
+    }
+
+    /// a mob as the first of the spawn list, of index `index`, that the tree of `owner` made
+    #[cfg(test)]
+    pub fn make_helper(&mut self, index: u32, owner: u64) -> u64 {
+        let spawn = self.spawns.first().expect("a spawn").clone();
+        let mob = self.make(index, &spawn, None).expect("a mob");
+        self.enter(index, mob);
+        let summoned = Summoned {
+            owner,
+            spawn,
+            asset: [0; ASSET_ID_LEN],
+            stands_up_until_ms: None,
+            goes_ms: None,
+            stood_up: false,
+            killed: false,
+            hang: None,
+        };
+        self.summoned.insert(index, summoned);
+        mob_entity(index)
     }
 
     /// the mobs whose reset ended since the last call
@@ -3203,10 +3550,9 @@ impl Mobs {
             .as_ref()
     }
 
-    /// The beam `name` of the slice of mob `entity`, when it runs a tree.
+    /// The beam `name` of the slice of mob or object `entity`, when it runs a tree.
     pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
-        let arch = self.ai.arch(self.tree(entity)?.archetype())?;
-        arch.beams.iter().find(|beam| beam.name == name)
+        self.beams(entity).iter().find(|beam| beam.name == name)
     }
 
     /// The mobs that a move of theirs killed since the last call, but no held one that found no way
@@ -3381,6 +3727,12 @@ impl Mobs {
         {
             return;
         }
+        if let Some(owner) = self.owner_of_hung(index) {
+            if !self.is_awake(owner) {
+                self.doze(index);
+            }
+            return;
+        }
         let away = self.live.get(&index).is_some_and(|mob| {
             mob.dead_since_ms.is_none()
                 && self.spawn_of(index).is_some_and(|spawn| {
@@ -3401,11 +3753,16 @@ impl Mobs {
             self.make_anew_at_home(index);
             return;
         }
+        self.doze(index);
+        self.unsummon(index);
+    }
+
+    /// Mob `index` thinks no more until it wakes.
+    fn doze(&mut self, index: u32) {
         if let Some(mob) = self.live.get_mut(&index) {
             mob.awake = false;
             self.awake.remove(&index);
             self.slept.push(mob_entity(index));
-            self.unsummon(index);
         }
     }
 
@@ -3460,6 +3817,7 @@ impl Mobs {
         mob.awake = self.awake.contains(&index);
         self.enter(index, mob);
         self.respawned.push(mob_entity(index));
+        self.end_reset(mob_entity(index));
         true
     }
 
@@ -3673,6 +4031,13 @@ impl Mobs {
         if counts {
             mob.awake = true;
             self.awake.insert(index);
+            // a hit on what hangs on a mob starts the fight of the mob
+            if let Some(owner) = self.owner_of_hung(index)
+                && self.target(owner).is_none()
+                && self.invulnerable(owner).is_none()
+            {
+                self.provoke(owner, attacker, now_ms);
+            }
         }
         counts
     }
@@ -3687,11 +4052,14 @@ impl Mobs {
         }
     }
 
-    /// The dead world and GM mobs whose corpse is still shown, with when they died.
+    /// The dead world and GM mobs whose corpse is still shown, with when they died. what hangs on a
+    /// mob goes with the body of that.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.live.iter().filter_map(|(index, mob)| {
             let died_ms = mob.dead_since_ms.filter(|_| !mob.buried)?;
-            (!self.personal.contains_key(index)).then(|| (mob_entity(*index), died_ms))
+            let is_free =
+                !self.personal.contains_key(index) && self.owner_of_hung(*index).is_none();
+            is_free.then(|| (mob_entity(*index), died_ms))
         })
     }
 
@@ -3700,6 +4068,13 @@ impl Mobs {
         self.live
             .get(&spawn_index(entity)?)
             .and_then(|mob| mob.dead_since_ms)
+    }
+
+    /// whether mob `entity` lives or its body is still shown
+    pub fn has_body(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| !mob.buried)
     }
 
     /// The corpse of dead mob `entity` goes: it is not shown again until its respawn.
@@ -3727,11 +4102,20 @@ impl Mobs {
         let mut orders = Vec::new();
         if let Some(mob) = self.live.get_mut(&index) {
             self.ended.push(entity);
+            self.deaths.push((entity, now_ms));
             mob.dead_since_ms = Some(now_ms);
             mob.visited_ms = now_ms;
             let at = mob.position;
             match &mut mob.mind {
                 Mind::Tree(mind) => {
+                    let deeds = mind.death_deeds(&ai, at, now_ms, self.held.get(&entity));
+                    self.death_runs
+                        .extend(deeds.into_iter().map(|(at_ms, deed)| DeathRun {
+                            mob: entity,
+                            died_ms: now_ms,
+                            at_ms,
+                            deed,
+                        }));
                     mind.died(&ai, at, now_ms);
                     orders = mind.take_orders();
                     if mind.plays_last_move() {
@@ -3868,6 +4252,49 @@ impl Mobs {
             && let Mind::Tree(mind) = &mut mob.mind
         {
             mind.react(&ai, mob.position, now_ms, reaction);
+        }
+    }
+
+    /// the script of a fight calls moves of mob `entity` ([`crate::mob_ai::TreeMind::call_moves`]).
+    /// `false`: it has no tree or a name is not in its grid
+    pub fn call_moves(
+        &mut self,
+        entity: u64,
+        names: &[&str],
+        at: Option<u64>,
+        waits_and_frees: (bool, bool),
+    ) -> bool {
+        let ai = Arc::clone(&self.ai);
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.call_moves(&ai, names, at, waits_and_frees),
+            _ => false,
+        }
+    }
+
+    /// a hit broke the thing of slice asset `asset` of mob `entity`
+    /// ([`crate::mob_ai::TreeMind::thing_broke`])
+    pub fn thing_broke(&mut self, entity: u64, asset: &[u8; ASSET_ID_LEN]) {
+        let ai = Arc::clone(&self.ai);
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        if let Some(Mind::Tree(mind)) = mob.map(|mob| &mut mob.mind) {
+            mind.thing_broke(&ai, asset);
+        }
+    }
+
+    /// whether the newest call of mob `entity` ([`Self::call_moves`]) has not started
+    pub fn call_waits(&self, entity: u64) -> bool {
+        let mob = spawn_index(entity).and_then(|index| self.live.get(&index));
+        matches!(mob.map(|mob| &mob.mind), Some(Mind::Tree(mind)) if mind.call_waits())
+    }
+
+    /// the script of a fight sets or takes off the tag `name` of mob `entity`
+    pub fn set_tag(&mut self, entity: u64, name: &str, on: bool) {
+        let ai = Arc::clone(&self.ai);
+        if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
+            && let Mind::Tree(mind) = &mut mob.mind
+        {
+            mind.set_tag(&ai, name, on);
         }
     }
 
@@ -4721,6 +5148,133 @@ mod tests {
         assert!(mobs.take_left().contains(&add));
     }
 
+    /// retail: the hound of a coyote of level 63 has the row and the 64 of its spawner (839), the
+    /// ogres of Thorpe (45) the 46 of their own row (893, 943, 950). a row that no table has gives
+    /// what the slice and the summoner give
+    #[test]
+    fn a_spawner_gives_its_creature_a_row_and_a_level() {
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const CATEGORY: u32 = 9;
+        const OF_SPAWNER: u32 = TEST_LEVEL + 1;
+        let vitals_id = lowercase_crc32(TEST_MOB);
+        let mut source = crate::combat::test_support::test_source();
+        let (_, row) = source.levels[0];
+        source.levels.push((OF_SPAWNER, row));
+        let mut combat = test_combat();
+        let rows = nw_content::combat::CombatRows::default();
+        combat.data = Arc::new(CombatData::build(source, &rows).expect("rows"));
+        let coyote = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let mut mobs = Mobs::new(vec![coyote].into(), &combat);
+        mobs.ai = Arc::new(
+            MobAi::empty()
+                .with_slice_vitals(SliceVitals::of([(vitals_id, SLICE, true)], HashMap::new())),
+        );
+        mobs.set_cells(every);
+        let mut comes = |row: SpawnRow| {
+            let before = mobs.live_entities();
+            let place = (player_at(SPAWN_X).position, 0.0);
+            mobs.bring_out_as(mob_entity(0), (SLICE, Some(row)), vec![place], 0);
+            let mut all = mobs.live_entities().into_iter();
+            let new = all.find(|mob| !before.contains(mob)).expect("one more");
+            (mobs.vitals_of(new), mobs.category_of(new), mobs.level(new))
+        };
+        let given = SpawnRow {
+            vitals_id,
+            category_id: CATEGORY,
+            level: OF_SPAWNER,
+        };
+        let own = (Some(vitals_id), Some(CATEGORY), Some(OF_SPAWNER));
+        assert_eq!(comes(given), own);
+        let unknown = SpawnRow {
+            vitals_id: 1,
+            ..given
+        };
+        let summoned = comes(unknown);
+        assert_eq!(
+            (summoned.0, summoned.2),
+            (Some(vitals_id), Some(TEST_LEVEL))
+        );
+    }
+
+    /// recording 938, 1790410115491: the archer of the baroness's memory comes, shoots and is gone
+    /// after 3.35 s with full health; another helper stays
+    #[test]
+    fn the_archer_of_a_memory_goes_by_itself() {
+        const SEEN_ENDS_MS: std::ops::RangeInclusive<u64> = 3_116..=3_449;
+        const HELPER: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        let slices = [MEMORY_ARCHER, HELPER];
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            slices.map(|slice| (lowercase_crc32(TEST_MOB), slice, true)),
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let [archer, helper] = slices.map(|asset| {
+            let before = mobs.live_entities();
+            let summon = Summon {
+                asset,
+                count: 1,
+                at: None,
+            };
+            mobs.summon(mob_entity(0), summon, 0);
+            let called = mobs.live_entities();
+            let new = called.iter().find(|mob| !before.contains(mob));
+            *new.expect("one more")
+        });
+        mobs.age_summoned(*SEEN_ENDS_MS.start());
+        assert!(mobs.live_entities().contains(&archer), "it still shoots");
+        mobs.age_summoned(*SEEN_ENDS_MS.end());
+        assert_eq!(mobs.take_left(), [archer]);
+        assert!(mobs.live_entities().contains(&helper));
+    }
+
+    /// An encounter that starts again takes its boss away: the helpers of the boss, and theirs, go
+    /// with it, and another mob's stay.
+    #[test]
+    fn a_mob_that_is_taken_away_takes_all_that_it_called_with_it() {
+        const HELPER: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const HELPERS: u32 = 2;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), HELPER, true)],
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let boss = mobs.spawn_gm(spawn, None, None).expect("the boss");
+        let call = |mobs: &mut Mobs, caller: u64| -> Vec<u64> {
+            let before = mobs.live_entities();
+            let summon = Summon {
+                asset: HELPER,
+                count: HELPERS,
+                at: None,
+            };
+            mobs.summon(caller, summon, 0);
+            let mut called = mobs.live_entities();
+            called.retain(|mob| !before.contains(mob));
+            assert_eq!(called.len(), HELPERS as usize);
+            called
+        };
+        let mut gone = call(&mut mobs, boss);
+        gone.extend(call(&mut mobs, gone[0]));
+        gone.push(boss);
+        let others = call(&mut mobs, mob_entity(0));
+        mobs.note_killed(others[0]);
+        assert!(mobs.was_killed(others[0]) && !mobs.was_killed(gone[0]));
+
+        mobs.dismiss(boss);
+        let mut left = mobs.take_left();
+        left.sort_unstable();
+        gone.sort_unstable();
+        assert_eq!(left, gone, "each once");
+        let mut stay = mobs.live_entities();
+        stay.retain(|mob| *mob != mob_entity(0));
+        stay.sort_unstable();
+        let mut others = others;
+        others.sort_unstable();
+        assert_eq!(stay, others);
+    }
+
     /// Ground that rises [`SLOPE_RISE`] metres per metre east of [`SPAWN_X`].
     struct Slope;
 
@@ -4914,6 +5468,18 @@ mod tests {
         );
         assert_eq!(mobs.take_reset(), [entity], "once");
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
+    }
+
+    #[test]
+    fn what_the_tree_of_a_mob_made_comes_from_it() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        let (boss, other) = (mob_entity(0), mob_entity(3));
+        let helper = mobs.make_helper(1, boss);
+        let helpers_helper = mobs.make_helper(2, helper);
+        assert!(mobs.comes_from(boss, boss));
+        assert!(mobs.comes_from(helpers_helper, boss));
+        assert!(!mobs.comes_from(boss, helper));
+        assert!(!mobs.comes_from(other, boss));
     }
 
     #[test]
@@ -6269,6 +6835,10 @@ mod tests {
         assert!(
             at.horizontal_distance(home) <= AWAY_FROM_HOME_M,
             "at its spawn again: {at:?}"
+        );
+        assert!(
+            mobs.take_reset().contains(&mob_entity(0)),
+            "its fight is over: what it left goes"
         );
     }
 

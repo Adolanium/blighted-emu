@@ -212,6 +212,7 @@ impl SimWorld {
             area.entity = if matches!(buff, BuffArea::Beam(_)) {
                 self.show_beam(area, now_ms)
             } else {
+                area.thing_ends_ms = self.thing_ends_ms(area, now_ms);
                 self.spawn_spell_entity(area, now_ms)
                     .map(|spawned| spawned.number)
             };
@@ -226,6 +227,7 @@ impl SimWorld {
             now_ms < area.ends_ms
         };
         if !stands {
+            self.end_gifts(area, now_ms);
             self.clear_area(area, &[], &area.players_in);
             if let Some(number) = area.entity {
                 self.keep_spell_entity(number, now_ms);
@@ -253,6 +255,8 @@ impl SimWorld {
             // a mob's volumes tell their hits by themselves
             BuffArea::Pulses(_) => {
                 self.pulse_pass(area, now_ms);
+                self.gift_pass(area, now_ms);
+                self.trail_pass(area, now_ms);
             }
         }
         area.buff = Some(buff);
@@ -502,12 +506,16 @@ pub(super) mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,
+            areas_from_ms: None,
             pulses: Vec::new(),
             structures: false,
             spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
+            gifts: Vec::new(),
+            trail: None,
+            casts: Vec::new(),
         }
     }
 

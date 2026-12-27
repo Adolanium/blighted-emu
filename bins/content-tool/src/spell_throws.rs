@@ -11,7 +11,7 @@ use nw_content::player_attacks::Flight;
 use nw_content::spell_throws::{MOB_PROFILE, SpellSplit, SpellThrow, ThrowStart};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::level_script::PROJECTILE_COMPONENT_TYPE;
-use nw_world::slice_components::slice_parts;
+use nw_world::slice_components::{SlicePart, slice_parts};
 
 use crate::melee_shapes::MS_PER_SECOND;
 use crate::player_attacks::{
@@ -28,6 +28,9 @@ const SPELL_ENTRIES_FIELD: &str = "m_spellEntries";
 const SPELL_NAME_FIELD: &str = "m_spellName";
 const LAUNCH_ANGLES_FIELD: &str = "m_projectileLaunchAngles";
 const CAST_DELAY_FIELD: &str = "m_initialCastDelay";
+const CAST_AGAIN_FIELD: &str = "m_cooldown";
+const CASTS_FOR_FIELD: &str = "m_lifetime";
+const NEAR_FIELD: &str = "m_detectionVolumeEventEntityId";
 
 /// what the ranged attack database says of a mob's throw
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +76,49 @@ pub(crate) fn thrown_attacks(root: &Element) -> HashMap<(String, String), Thrown
         .collect()
 }
 
+/// what an `AutoSpellComponent` casts: its first spell
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AutoSpell {
+    pub(crate) spell: String,
+    /// from the start of its entity to the first cast, ms
+    pub(crate) after_ms: u64,
+    /// from one cast to the next, ms
+    pub(crate) every_ms: Option<u64>,
+    /// how long it casts, ms
+    pub(crate) lasts_ms: Option<u64>,
+    /// the entity that says whether a target is near
+    pub(crate) near: Option<u64>,
+    /// how far each shot turns, rad
+    turns_rad: Vec<f32>,
+}
+
+impl AutoSpell {
+    /// that of `part`; `None` for another component
+    pub(crate) fn of(part: &SlicePart<'_>) -> Option<Self> {
+        let entry = part.field(SPELL_ENTRIES_FIELD)?.children.first()?;
+        let of_entry = |name: &str| entry.child(lowercase_crc32(name));
+        // times of some seconds
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ms = |name: &str| {
+            let time_s = part.field(name)?.as_f32().ok()?;
+            Some((f64::from(time_s) * MS_PER_SECOND).round() as u64)
+        };
+        let angles = of_entry(LAUNCH_ANGLES_FIELD).into_iter();
+        Some(Self {
+            spell: of_entry(SPELL_NAME_FIELD)?.as_string().ok()?.to_owned(),
+            after_ms: ms(CAST_DELAY_FIELD)?,
+            every_ms: ms(CAST_AGAIN_FIELD).filter(|every_ms| *every_ms > 0),
+            lasts_ms: ms(CASTS_FOR_FIELD).filter(|lasts_ms| *lasts_ms > 0),
+            near: part.entity_ref(NEAR_FIELD),
+            // an angle grows to the right, a yaw to the left
+            turns_rad: angles
+                .flat_map(|angles| &angles.children)
+                .filter_map(|angle| Some(-angle.as_f32().ok()?.to_radians()))
+                .collect(),
+        })
+    }
+}
+
 /// what the slice `root` splits into: the first spell of the `AutoSpellComponent` that the end of its
 /// flight turns on
 pub(crate) fn slice_split(root: &Element) -> Option<SpellSplit> {
@@ -81,22 +127,12 @@ pub(crate) fn slice_split(root: &Element) -> Option<SpellSplit> {
         .iter()
         .find(|part| part.class == PROJECTILE_COMPONENT_TYPE)?;
     let end = event(shot.field(FLIGHT_END_EVENT)?).filter(|end| end.kind == ACTIVATE)?;
-    let own = parts.iter().filter(|part| part.entity_id == end.entity);
-    own.into_iter().find_map(|part| {
-        let entry = part.field(SPELL_ENTRIES_FIELD)?.children.first()?;
-        let of_entry = |name: &str| entry.child(lowercase_crc32(name));
-        let delay_s = part.field(CAST_DELAY_FIELD)?.as_f32().ok()?;
-        let angles = of_entry(LAUNCH_ANGLES_FIELD)?.children.iter();
-        Some(SpellSplit {
-            spell: of_entry(SPELL_NAME_FIELD)?.as_string().ok()?.to_owned(),
-            // a time of some seconds
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            after_ms: (f64::from(delay_s) * MS_PER_SECOND).round() as u64,
-            // an angle grows to the right, a yaw to the left
-            turns_rad: angles
-                .filter_map(|angle| Some(-angle.as_f32().ok()?.to_radians()))
-                .collect(),
-        })
+    let mut own = parts.iter().filter(|part| part.entity_id == end.entity);
+    let cast = own.find_map(AutoSpell::of)?;
+    Some(SpellSplit {
+        after_ms: cast.after_ms,
+        turns_rad: cast.turns_rad,
+        spell: cast.spell,
     })
 }
 

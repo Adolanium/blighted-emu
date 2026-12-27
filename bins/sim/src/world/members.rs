@@ -39,9 +39,12 @@ use nw_sim_core::Position;
 use nw_sim_core::combat::first_vitals;
 
 use super::MAX_BUNDLE_MEMBERS;
+use super::encounter_roots::{GATHERED_INTERACT, GATHERING_INTERACT, STOPPED_INTERACT};
 use super::mob_beams::CardBeams;
+use super::mob_links::CardLinks;
 use super::mob_timeline::MobFrame;
 use super::slayer::SlayerDue;
+use super::slice_signals::Pull;
 use super::slots::Slots;
 use crate::player_content::MobLook;
 
@@ -94,6 +97,12 @@ pub(super) struct MobCard {
     pub(super) boss_phase_changed: bool,
     /// Its beams, and what of them changed.
     pub(super) beams: CardBeams,
+    /// what hangs on it
+    pub(super) links: CardLinks,
+    /// how far the gather of it is while it stands, and the component of its interact
+    pub(super) pull: Option<(u64, Pull)>,
+    /// that changed since the last bundle step
+    pub(super) pull_changed: bool,
     /// How it shows that it takes no hits, while it takes none ([`crate::mobs::Mobs::set_invulnerable`]).
     pub(super) invulnerable: Option<crate::mobs::Invulnerable>,
     /// That changed since the last bundle step.
@@ -177,6 +186,9 @@ pub(super) const fn card_of(
         boss_phase: None,
         boss_phase_changed: false,
         beams: CardBeams::new(),
+        links: CardLinks::none(),
+        pull: None,
+        pull_changed: false,
         invulnerable: None,
         invulnerable_changed: false,
         remote_effects: None,
@@ -598,6 +610,7 @@ pub(super) fn mob_group(
         });
     }
     group.members.extend(card.beams.member(look, carded)?);
+    group.members.extend(card.links.member(look, carded)?);
     // The status effects others see go with the card and after each change, on the component of
     // the prefab's status effects state (status effects note: retail mob component 8).
     if let (Some((version, entries)), Some(component)) =
@@ -626,22 +639,36 @@ pub(super) fn mob_group(
             )),
         });
     }
+    let pull = card.pull.filter(|_| carded || card.pull_changed);
+    let emptied = pull.is_some_and(|(_, pull)| pull == Pull::Done);
     // A skinned corpse's gatherable controller is depleted, on the prefab's controller component
-    // (gather note: retail boar c6:12 `01 01 08` at the skinning's end).
+    // (gather note: retail boar c6:12 `01 01 08` at the skinning's end). so is that of a creature
+    // that was gathered while it stood, with its interact (retail, Isabella, 5 of 5 fights:
+    // c5:12 `01 01 08` and c29:2930 `01 03 00000000 00`)
     let controller = look
         .first
         .iter()
         .find(|member| member.state.type_index() == GATHERABLE_CONTROLLER_TYPE_INDEX)
         .map(|member| member.component);
     if let Some(component) = controller
-        && card.skinned
-        && (carded || card.skinned_changed)
+        && (emptied || (card.skinned && (carded || card.skinned_changed)))
     {
         group.members.push(BundleMember {
             component,
             state: MemberState::GatherableController(GatherableControllerState {
                 gatherable_state: Some(DEPLETED_GATHERABLE),
             }),
+        });
+    }
+    if let Some((component, pull)) = pull {
+        let state = match pull {
+            Pull::Runs => GATHERING_INTERACT,
+            Pull::Stopped => STOPPED_INTERACT,
+            Pull::Done => GATHERED_INTERACT,
+        };
+        group.members.push(BundleMember {
+            component,
+            state: MemberState::Interact(state),
         });
     }
     // A raised block goes with the card and each rise and fall after it, on the prefab's damage
@@ -2219,6 +2246,73 @@ mod tests {
         };
         assert_eq!(flags_of(true), Some(Some(nw_messages::FIRST_DAMAGE_FLAGS)));
         assert_eq!(flags_of(false), Some(None));
+    }
+
+    /// Isabella's end, retail (5 of 5 fights): c29:2930 `01 02 00000001` as a pull starts, and
+    /// c5:12 `01 01 08` with c29:2930 `01 03 00000000 00` as it is done
+    #[test]
+    fn a_creature_that_stands_shows_its_gather() {
+        const CONTROLLER: u64 = 5;
+        const INTERACT: u64 = 29;
+        let controller = |state: u8| BundleMember {
+            component: CONTROLLER,
+            state: MemberState::GatherableController(GatherableControllerState {
+                gatherable_state: Some(state),
+            }),
+        };
+        let interact = |enabled: Option<bool>, count: u32| BundleMember {
+            component: INTERACT,
+            state: MemberState::Interact(nw_messages::InteractState {
+                enabled,
+                has_interactors: Some(count),
+            }),
+        };
+        let look = MobLook {
+            asset: AssetId {
+                id: [0x29; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(4),
+            vitals_component: 9,
+            effects_component: None,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: vec![controller(nw_messages::HEALTHY_GATHERABLE)],
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let state = MobGhost {
+            health: 1,
+            max_health: 1,
+            returning: false,
+            vitals_id: 1,
+            category_id: 2,
+            level: 1,
+            asset: None,
+            target: None,
+        };
+        let shown = |pull, pull_changed| {
+            let card = MobCard {
+                health_changed: false,
+                pull: Some((INTERACT, pull)),
+                pull_changed,
+                ..card_of(ENTITY, at(), state, None)
+            };
+            let group = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false);
+            let members = group.expect("encode").map(|group| group.members);
+            let mut members = members.unwrap_or_default();
+            members.retain(|member| [CONTROLLER, INTERACT].contains(&member.component));
+            members
+        };
+        assert_eq!(shown(Pull::Runs, true), [interact(None, 1)]);
+        assert_eq!(shown(Pull::Stopped, true), [interact(None, 0)]);
+        let emptied = [controller(DEPLETED_GATHERABLE), interact(Some(false), 0)];
+        assert_eq!(shown(Pull::Done, true), emptied);
+        assert_eq!(shown(Pull::Done, false), []);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::{EffectRepeat, PlayerStatusEffect};
 use nw_content::combat::DamageCategory;
 use nw_content::item_rules::Consumable;
-use nw_content::passive_abilities::{EffectMatch, Trigger};
+use nw_content::passive_abilities::{EffectMatch, Trigger, runs_on_mob_events};
 use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{
     Control, LimitedValue, RowKey, StatusEffectRule, StatusEffectRules,
@@ -239,6 +239,8 @@ struct Held {
     hits_taken: u32,
     /// What a save and a handoff keep of it: set for a used consumable's effect.
     kept: Option<Kept>,
+    /// the held effect whose ability gives it ([`StatusEffectRule::on_equip`])
+    given_by: Option<u32>,
 }
 
 impl Held {
@@ -659,6 +661,7 @@ impl StatusEffects {
                 ends_record: ends_record(ends_ms),
                 hits_taken: 0,
                 kept: None,
+                given_by: None,
             }),
         }
         self.changed = true;
@@ -796,6 +799,7 @@ impl StatusEffects {
                 status_id: rule.id.clone(),
                 runs_offline: rule.runs_offline,
             }),
+            given_by: None,
         });
         self.changed = true;
         true
@@ -1291,6 +1295,51 @@ impl StatusEffects {
         changes
     }
 
+    /// Takes off, at server time `now_ms`, the effects of the abilities that their holder lost, and
+    /// those of an ability that are over, before their last change. Observed (retail, the second
+    /// spin of the siren, three rounds of each): four gusts 0.2 s apart in 1.1 s, those of `_B` to
+    /// `_E`; `_A` has its one change at its end (0.1 s), `_F` as its ability ends (1.0 s)
+    fn end_given(&mut self, now_ms: u64) {
+        let is_over = |held: &Held| held.over_ms().is_some_and(|over| over <= now_ms);
+        let stays: Vec<u32> = self
+            .held
+            .iter()
+            .filter(|held| !is_over(held))
+            .map(|held| held.crc)
+            .collect();
+        let count = self.held.len();
+        self.held.retain(|held| {
+            held.given_by
+                .is_none_or(|giver| stays.contains(&giver) && !is_over(held))
+        });
+        self.changed |= self.held.len() != count;
+    }
+
+    /// The effects that came on the mob since the last call, one per application, with those their
+    /// abilities give it at server time `now_ms` ([`StatusEffectRule::on_equip`]).
+    fn take_equipped(&mut self, rules: &StatusEffectRules, now_ms: u64) -> Vec<u32> {
+        let mut applied = self.take_applied();
+        let mut next = 0;
+        while let Some(&giver) = applied.get(next) {
+            let is_new = !applied[..next].contains(&giver);
+            next += 1;
+            let Some(rule) = rules.get(giver).filter(|_| is_new) else {
+                continue;
+            };
+            let Some(source) = self.source_of(giver) else {
+                continue;
+            };
+            for given in &rule.on_equip {
+                self.add(rules, *given, Application::plain(source), now_ms);
+                if let Some(index) = self.index(*given) {
+                    self.held[index].given_by = Some(giver);
+                }
+            }
+            applied.extend(self.take_applied());
+        }
+        applied
+    }
+
     /// One step of a living mob of `max_health` at server time `now_ms`: its vitals changes
     /// ([`Self::tick`]), the effects that came on it since the last step, and what became of them.
     pub(super) fn step(
@@ -1302,9 +1351,9 @@ impl StatusEffects {
         if self.held.is_empty() {
             return (Vec::new(), Vec::new(), Stepped::Gone);
         }
+        self.end_given(now_ms);
         let ticks = self.tick(rules, now_ms, max_health);
-        // no ability of a mob runs on an effect that was put on it, only the spell of the effect
-        let applied = self.take_applied();
+        let applied = self.take_equipped(rules, now_ms);
         // no state goes out for a mob, so only this reads its flag
         let stepped = if std::mem::take(&mut self.changed) {
             Stepped::Changed
@@ -2324,9 +2373,8 @@ impl SimWorld {
     /// mob's (so that they change its damage and show to the clients), and ends those they took
     /// off; an effect that ends so adds its `OnEndStatusEffect` (Inferred from the stagger's
     /// `AI_Staggered_Tracker`, which `Reaction_Staggered` removes on exit and whose follow-up
-    /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered"). An effect
-    /// that comes on casts its spell at `now_ms` ([`SimWorld::cast_effect_spell`]).
-    pub(super) fn add_tree_statuses(&mut self, now_ms: u64) {
+    /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered").
+    pub(super) fn add_tree_statuses(&mut self) {
         let changes = self.mobs.take_status_changes();
         if changes.is_empty() {
             return;
@@ -2347,7 +2395,9 @@ impl SimWorld {
                         Application::plain(mob),
                         server_ms,
                     );
-                    self.cast_effect_spell(mob, rule, now_ms);
+                    if self.mobs.own_abilities(mob).any(runs_on_mob_events) {
+                        self.mob_effects.holds_own_ability(mob);
+                    }
                 }
                 EffectChange::Off(removal) => {
                     if let Some(held) = self.mob_effects.get_mut(&mob) {
@@ -2549,7 +2599,8 @@ impl SimWorld {
 
     /// The effects of the mobs at `now_ms`: dead and gone mobs lose theirs; damage over time
     /// lands as hits of the player that applied it, who gets a 2071 with the status-effect flag;
-    /// a heal heals the mob.
+    /// a heal heals the mob. An effect that came on a mob casts its spell
+    /// ([`SimWorld::cast_mob_effects`]) and fires its abilities ([`SimWorld::run_mob_applied`]).
     fn tick_mob_effects(&mut self, now_ms: u64) {
         self.run_mob_events(now_ms);
         let server_ms = self.server_ms;
@@ -2567,20 +2618,90 @@ impl SimWorld {
             };
             let (ticks, applied, stepped) =
                 effects.step(rules, server_ms, alive.health.max().into());
+            due.extend(ticks.into_iter().map(|tick| (mob, tick)));
             if !applied.is_empty() {
                 came.push((mob, applied));
             }
-            due.extend(ticks.into_iter().map(|tick| (mob, tick)));
             stepped
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
-        for (mob, applied) in came {
-            self.cast_meal_spells(mob, &applied, now_ms);
+        for (mob, applied) in &came {
+            self.cast_meal_spells(*mob, applied, now_ms);
         }
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
         }
+        for (mob, applied) in came {
+            self.cast_mob_effects(mob, &applied, now_ms);
+            self.run_mob_applied(mob, &applied, now_ms);
+        }
+    }
+
+    /// those of `effects` that change the health of mob `mob` at once do so, by `by`; gives the
+    /// others, which it holds.
+    ///
+    /// Observed (404, the dead eyes of the leviathan): the arm loses 34 % and the boss 10 % of its
+    /// maximum in one change, and no hit message names it
+    pub(super) fn run_instant_effects_on_mob(
+        &mut self,
+        mob: u64,
+        effects: &[String],
+        by: u64,
+    ) -> Vec<String> {
+        let content = Arc::clone(&self.content);
+        let Some(max) = self.mobs.get(mob).map(|mob| mob.health.max()) else {
+            return Vec::new();
+        };
+        let mut held = Vec::new();
+        for effect in effects {
+            let rule = content.status_effects.by_id(effect);
+            if let Some(health) = rule.and_then(|rule| rule.health_at_once(max.into())) {
+                self.change_mob_health(mob, (by, health), None, self.last_now_ms);
+            } else {
+                held.push(effect.clone());
+            }
+        }
+        held
+    }
+
+    /// `health` of `source` comes on mob `mob` at `now_ms`, below 0 a loss, by the damage over time
+    /// `tick`: what the loss is, and whether the mob dies of it
+    fn change_mob_health(
+        &mut self,
+        mob: u64,
+        (source, health): (u64, f64),
+        tick: Option<TickEffect>,
+        now_ms: u64,
+    ) -> Option<(u32, bool)> {
+        // Health values of a few thousand.
+        let amount = health.abs().round() as u32;
+        if amount == 0 {
+            return None;
+        }
+        if health > 0.0 {
+            if let Some(mob) = self.mobs.get_mut(mob) {
+                mob.health.heal(amount);
+            }
+            return None;
+        }
+        let outcome = match tick {
+            // an effect of a mob, its own too (`TerminateAI`, `GruntFrenzy`), gives no threat
+            Some(effect) if self.mobs.get(source).is_some() => {
+                let amount = self.floored_hit(mob, source, amount);
+                self.mob_takes_from_mob(source, mob, (amount, effect.ignores_shields), now_ms);
+                return None;
+            }
+            Some(effect) => {
+                let style = MobHitStyle::of_tick(None, effect);
+                self.apply_hit_with(mob, source, amount, 0, now_ms, Some(&style))
+            }
+            None => self.apply_hit(mob, source, amount, 0, now_ms),
+        };
+        Some((
+            amount,
+            matches!(outcome, Some(AttackOutcome::Killed { .. })),
+        ))
     }
 
     /// what the damage over time of effect `crc` (CRC-32 of its lowercase id) goes through
@@ -2595,28 +2716,11 @@ impl SimWorld {
 
     /// Applies the change `tick` of an effect of mob `mob` at `now_ms`.
     pub(super) fn mob_vitals_tick(&mut self, mob: u64, tick: VitalsTick, now_ms: u64) {
-        // Health values of a few thousand.
-        let amount = tick.health.abs().round() as u32;
-        if amount == 0 {
+        let change = (tick.source, tick.health);
+        let effect = Some(self.tick_effect(tick.effect));
+        let Some((amount, killed)) = self.change_mob_health(mob, change, effect, now_ms) else {
             return;
-        }
-        if tick.health > 0.0 {
-            if let Some(mob) = self.mobs.get_mut(mob) {
-                mob.health.heal(amount);
-            }
-            return;
-        }
-        let effect = self.tick_effect(tick.effect);
-        // an effect of a mob, its own too (`TerminateAI`, `GruntFrenzy`), gives no threat
-        if self.mobs.get(tick.source).is_some() {
-            let amount = self.floored_hit(mob, tick.source, amount);
-            let amount = (amount, effect.ignores_shields);
-            self.mob_takes_from_mob(tick.source, mob, amount, now_ms);
-            return;
-        }
-        let style = MobHitStyle::of_tick(None, effect);
-        let outcome = self.apply_hit_with(mob, tick.source, amount, 0, now_ms, Some(&style));
-        let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
+        };
         let Some(connection) = self
             .player_by_number(tick.source)
             .and_then(|attacker| self.world.get::<Player>(attacker))

@@ -207,6 +207,15 @@ impl Element {
         self.fixed().map(f32::from_be_bytes)
     }
 
+    /// The value as a `Vector2` (2 big-endian `f32`).
+    pub fn as_vec2(&self) -> Result<[f32; 2], ObjectStreamError> {
+        let [a, b, c, d, e, f, g, h]: [u8; 2 * size_of::<f32>()] = self.fixed()?;
+        Ok([
+            f32::from_be_bytes([a, b, c, d]),
+            f32::from_be_bytes([e, f, g, h]),
+        ])
+    }
+
     /// The value as a `Vector3` (3 big-endian `f32`).
     pub fn as_vec3(&self) -> Result<[f32; 3], ObjectStreamError> {
         let bytes: [u8; VEC3_SIZE] = self.fixed()?;

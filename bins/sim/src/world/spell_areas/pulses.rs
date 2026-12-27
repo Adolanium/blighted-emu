@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The volumes of a spell's slice that hit at a beat ([`PulseVolume`]): the areas of the bosses, the
 //! spinning swords of a player, and the grave digger's siphon, which an effect of the mob casts
-//! (`CastSpell`): it hangs on the mob, turns with it and goes with the effect. The other spells that
-//! an effect of a mob casts are those of a vampire's meal ([`super::meals`]); the rest cast nothing.
+//! ([`super::effect_casts`]): it hangs on the mob, turns with it and goes with the effect.
 //!
 //! Observed (retail, 45 spells): a target is hit as soon as the volume is on and holds it, then at
 //! each beat of the volume; one that leaves and comes back starts anew. 33 siphons in 24
@@ -15,17 +14,17 @@
 //! `AI_Trial_Quest_Seraphim_Boss_Mute_Seraph_Cataclysm_FireAOE`; a player's
 //! `Rune_SpinningSwords_AttachedToPlayer` hit once, then each 0.7 s.
 
-use nw_content::player_abilities::{PulseBase, PulseShape, PulseTargets, PulseVolume, SliceTouch};
+use nw_content::player_abilities::{
+    GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+};
 use nw_content::player_attacks::ShapeKind;
-use nw_content::status_effects::StatusEffectRule;
 use nw_formats::rigid::{Rigid, lerp, scale, sub};
 use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_world::collision_index::Bounds;
 use nw_world::territory_areas::polygon_holds;
 
 use super::super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame, half_sides};
-use super::meals::is_meal_thing;
-use super::mob_buff_areas::{BuffArea, body_line, gap};
+use super::mob_buff_areas::{body_line, gap};
 use super::*;
 use crate::mobs::{Capsule, HitBox};
 
@@ -37,7 +36,7 @@ const HALF: f32 = 0.5;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Pulses {
     /// The effect that casts the spell (CRC-32 of its lowercase id).
-    effect: u32,
+    pub(super) effect: u32,
 }
 
 /// A target in a volume with a beat.
@@ -118,8 +117,14 @@ fn own_box(shape: &PulseShape) -> Option<Bounds> {
     }
 }
 
+/// whether a volume that comes on at `from_ms` of its spell came on since `was_ms`, the last tick
+/// (`None`: there was none), and until `until_ms`
+pub(super) fn came_on(from_ms: u64, was_ms: Option<u64>, until_ms: u64) -> bool {
+    from_ms <= until_ms && was_ms.is_none_or(|was_ms| from_ms > was_ms)
+}
+
 /// A volume from the last tick to this one, in the world.
-enum Placed<'a> {
+pub(super) enum Placed<'a> {
     Prism {
         ground: (&'a [[f32; 2]], f32),
         frame: Rigid,
@@ -129,7 +134,7 @@ enum Placed<'a> {
 
 impl<'a> Placed<'a> {
     /// `shape` that goes from `from` to `to`; `None` for one that its spell gave none.
-    fn of(shape: &'a PulseShape, from: Rigid, to: Rigid) -> Option<Self> {
+    pub(super) fn of(shape: &'a PulseShape, from: Rigid, to: Rigid) -> Option<Self> {
         match shape {
             PulseShape::OfItsSpell => None,
             PulseShape::Prism { corners, height_m } => Some(Self::Prism {
@@ -195,7 +200,7 @@ impl<'a> Placed<'a> {
 impl SpellArea {
     /// Its volumes with a beat end at `now_ms`.
     pub(super) fn pulses_over(&self, now_ms: u64) -> bool {
-        self.spell.pulses.is_empty() || self.pulses_end_ms().is_some_and(|end_ms| now_ms >= end_ms)
+        !self.spell.has_volumes() || self.pulses_end_ms().is_some_and(|end_ms| now_ms >= end_ms)
     }
 
     /// When its volumes with a beat end; `None` for as long as its caster lives. A player's end
@@ -220,55 +225,21 @@ impl SpellArea {
 }
 
 impl SimWorld {
-    /// Opens the spell that `effect` casts as it comes on mob `mob` at `now_ms`; one that is still
-    /// open stays as it is.
-    pub(in crate::world) fn cast_effect_spell(
-        &mut self,
-        mob: u64,
-        effect: &StatusEffectRule,
-        now_ms: u64,
-    ) {
-        let data = std::sync::Arc::clone(&self.combat.data);
-        let Some(spell) = effect
-            .cast_spell
-            .as_deref()
-            .and_then(|spell| data.spell_by_id(spell))
-            .filter(|spell| !spell.row.pulses.is_empty() || is_meal_thing(&spell.row.id))
-        else {
-            return;
-        };
-        let open = |area: &SpellArea| {
-            area.source == mob
-                && matches!(&area.buff, Some(BuffArea::Pulses(own)) if own.effect == effect.crc)
-        };
-        if self.spell_areas.iter().any(open) {
-            return;
-        }
-        let Some(at) = self.mobs.get(mob).map(|state| state.position) else {
-            return;
-        };
-        let Some(area) = self.mob_spell_area(mob, spell, None, (at, now_ms)) else {
-            return;
-        };
-        self.open_spell_area(SpellArea {
-            buff: Some(BuffArea::Pulses(Pulses { effect: effect.crc })),
-            // The end of the effect ends it.
-            ends_ms: u64::MAX,
-            ..area
-        });
-    }
-
     /// Whether mob `mob` lives and holds the effect that casts `pulses`.
     pub(super) fn holds_pulses(&self, mob: u64, pulses: &Pulses) -> bool {
-        let held = self.mob_effects.get(&mob);
-        held.is_some_and(|held| held.holds(pulses.effect)) && self.mob_lives(mob)
+        self.mob_holds((mob, pulses.effect))
     }
 
     /// Whether mob `mob` is here and alive.
-    pub(super) fn mob_lives(&self, mob: u64) -> bool {
+    pub(in crate::world) fn mob_lives(&self, mob: u64) -> bool {
         self.mobs
             .get(mob)
             .is_some_and(|state| !state.health.is_dead())
+    }
+
+    /// whether mob `source` lives, or the object `source` stands, which hits by itself
+    pub(super) fn mob_or_thing_stands(&self, source: u64) -> bool {
+        self.mob_lives(source) || self.encounter_objects.stands(source)
     }
 
     /// Where `area` is and how it is turned now: one that hangs on its owner turns with it.
@@ -314,7 +285,7 @@ impl SimWorld {
             .and_then(|at| Placed::of(&touch.shape, at, at))
             .is_some_and(|placed| {
                 !self
-                    .targets_met(area, &PulseTargets::Players, &placed)
+                    .targets_met(&area.caster, &PulseTargets::Players, &placed)
                     .is_empty()
             });
         if !met {
@@ -322,7 +293,10 @@ impl SimWorld {
             return;
         }
         let SliceTouch {
-            pulses, gone_ms, ..
+            pulses,
+            gifts,
+            gone_ms,
+            ..
         } = *touch;
         let later = |at_ms: u64| at_ms.saturating_add(since_ms);
         area.spell
@@ -332,10 +306,18 @@ impl SimWorld {
                 until_ms: volume.until_ms.map(later),
                 ..volume
             }));
+        area.spell
+            .gifts
+            .extend(gifts.into_iter().map(|gift| GiftVolume {
+                from_ms: later(gift.from_ms),
+                until_ms: gift.until_ms.map(later),
+                ..gift
+            }));
         let life_ms = area.spell.slice_life_ms;
         area.spell.slice_life_ms = Some(life_ms.unwrap_or(u64::MAX).min(later(gone_ms)));
         let gone_ms = now_ms.saturating_add(gone_ms);
         area.ends_ms = area.ends_ms.min(gone_ms);
+        area.thing_ends_ms = area.thing_ends_ms.min(gone_ms);
         if let Some(number) = area.entity {
             self.keep_spell_entity(number, gone_ms);
         }
@@ -359,13 +341,11 @@ impl SimWorld {
             let (was_ms, is_ms) = (since_ms(last_ms), since_ms(now_ms));
             // the volumes with one hit that came on since the last tick, one at the end too
             let until_ms = end_ms.map_or(is_ms, |end_ms| since_ms(end_ms).min(is_ms));
-            let comes_on = |volume: &PulseVolume| {
-                volume.from_ms <= until_ms && (last.is_none() || volume.from_ms > was_ms)
-            };
+            let last_tick_ms = last.is_some().then_some(was_ms);
             for (index, volume) in volumes.iter().enumerate() {
                 let hits_now = match volume.every_ms {
                     Some(_) => !over && volume.is_on(is_ms),
-                    None => comes_on(volume),
+                    None => came_on(volume.from_ms, last_tick_ms, until_ms),
                 };
                 let met = if hits_now {
                     let pose =
@@ -380,7 +360,7 @@ impl SimWorld {
                             )
                         })
                         .map(|placed| {
-                            let mut met = self.targets_met(area, &volume.hits, &placed);
+                            let mut met = self.targets_met(&area.caster, &volume.hits, &placed);
                             met.retain(|target| {
                                 !volume.needs_sight || self.is_seen_from(placed.at(), *target)
                             });
@@ -483,15 +463,65 @@ impl SimWorld {
         None
     }
 
-    /// The targets of `hits` for `area` that `placed` meets: its foes are the players for a mob,
-    /// the mobs and its PvP foes for a player.
-    fn targets_met(
+    /// the bodies of `hits` in the volume `shape` of a slice of the mobs that stands at `place`,
+    /// `on_ms` after it came on
+    pub(in crate::world) fn bodies_met(
         &mut self,
-        area: &SpellArea,
+        (shape, path): (&PulseShape, &PulsePath),
+        hits: &PulseTargets,
+        (centre, yaw): (Position, f32),
+        on_ms: u64,
+    ) -> Vec<u64> {
+        let pose = path.pose_at(on_ms);
+        let at = pose.map(|pose| body_frame(centre, yaw).then_local(&pose));
+        let Some(placed) = at.and_then(|at| Placed::of(shape, at, at)) else {
+            return Vec::new();
+        };
+        self.targets_met(&AreaCaster::Mob { table: None }, hits, &placed)
+    }
+
+    /// `volume` of the slice of `thing`, which stands at `place`, comes on at `now_ms` for the mob
+    /// `caster`, whose hits it gives; it moves with him when he is the thing, and ends with him when
+    /// `with_caster`. a thing that a stage brought is its own caster and stands still
+    pub(in crate::world) fn open_thing_pulse(
+        &mut self,
+        (caster, thing): (u64, u64),
+        place: (Position, f32),
+        (volume, with_caster): (PulseVolume, bool),
+        now_ms: u64,
+    ) {
+        let from_ms = volume.from_ms;
+        let lasting_ms = volume.until_ms.map(|until| until.saturating_sub(from_ms));
+        let volume = PulseVolume {
+            from_ms: 0,
+            until_ms: lasting_ms,
+            ..volume
+        };
+        let spell = SpellRow {
+            // one hit needs no time
+            slice_life_ms: lasting_ms.or(volume.every_ms.is_none().then_some(0)),
+            pulses: vec![volume],
+            attach_to_owner: caster == thing && self.mobs.get(thing).is_some(),
+            ..SpellRow::default()
+        };
+        self.open_spell_area(SpellArea {
+            // its thing shows it
+            shown: true,
+            ends_with_caster: with_caster,
+            made_by: Some(thing),
+            ..SpellArea::of_mob(caster, None, &spell, place, now_ms, 0.0)
+        });
+    }
+
+    /// The targets of `hits` for `caster` that `placed` meets: its foes are the players for a mob,
+    /// the mobs and its PvP foes for a player.
+    pub(super) fn targets_met(
+        &mut self,
+        caster: &AreaCaster,
         hits: &PulseTargets,
         placed: &Placed<'_>,
     ) -> Vec<u64> {
-        let player = area.player_caster();
+        let player = caster.player();
         let meets = |at: Position, body: Capsule| placed.meets(at, body);
         match (hits, player) {
             (PulseTargets::Mobs(category), _) => {
@@ -509,7 +539,7 @@ impl SimWorld {
                 );
                 met
             }
-            (PulseTargets::Things, _) => self.foe_things_met(&area.caster, meets),
+            (PulseTargets::Things, _) => self.foe_things_met(caster, meets),
             (PulseTargets::Players, Some(_)) => Vec::new(),
             (PulseTargets::Players | PulseTargets::Foes, None) => self
                 .players_met((placed.at(), placed.reach_m()), |feet| {
@@ -560,6 +590,7 @@ mod tests {
     use nw_content::status_effects::EffectSourceRow;
 
     use super::super::mob_buff_areas::tests::{kill, mob, mob_at, off, spell, stand};
+    use super::super::tests::tree_cast;
     use super::*;
     use crate::config::TICK_MS;
     use crate::mob_ai::test_support::TEST_MOB_ROW;
@@ -589,6 +620,7 @@ mod tests {
                 height_m: 3.25,
             },
             path: PulsePath::default(),
+            entity: None,
         }
     }
 
@@ -771,10 +803,15 @@ mod tests {
         }
     }
 
+    /// A mob that fights and has the spell `spell`.
+    fn boss_with(spell: SpellRow) -> SimWorld {
+        let ability = row(serde_json::json!({ "ability_id": LIFE_STEAL, "on_hit": true }));
+        fighting_mob(ability, vec![spell], Vec::new())
+    }
+
     /// A mob whose spell `spell` stands at the mob from [`NOW`].
     fn boss(spell: SpellRow) -> SimWorld {
-        let ability = row(serde_json::json!({ "ability_id": LIFE_STEAL, "on_hit": true }));
-        let mut world = fighting_mob(ability, vec![spell], Vec::new());
+        let mut world = boss_with(spell);
         let data = std::sync::Arc::clone(&world.combat.data);
         let spell = data.spell_by_id(BOSS_SPELL).expect("spell");
         let at = mob_at(&world);
@@ -825,6 +862,19 @@ mod tests {
         };
         assert_eq!(hits(OTHER_ROW), of(1));
         assert_eq!(hits(TEST_MOB_ROW), of(2));
+    }
+
+    #[test]
+    fn endless_beats_of_a_fight_end_with_the_reset_of_its_mob() {
+        let mut world = boss_with(boss_spell(-1, vec![round(4.0)]));
+        tree_cast(&mut world, mob(), BOSS_SPELL, NOW);
+        let near = off(mob_at(&world), [0.0, 2.0, 0.0]);
+        stand(&mut world, near);
+        assert_eq!(hit_ticks(&mut world, 0..1), [0]);
+        world.mobs.end_reset(mob());
+        world.cast_mob_spells(NOW + TICK_MS);
+        assert!(world.spell_areas.is_empty());
+        assert_eq!(hit_ticks(&mut world, 1..90), [0_u64; 0]);
     }
 
     /// Retail: `Dungeon_CutlassKeys00_TornadoTrap` hit for its own 6,000 times its row's 0.2, not

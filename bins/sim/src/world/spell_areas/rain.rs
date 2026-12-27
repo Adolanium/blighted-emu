@@ -100,6 +100,7 @@ impl SimWorld {
         area.rain = Some(left);
         if gone {
             area.ends_ms = now_ms;
+            area.thing_ends_ms = now_ms;
             if let Some(number) = area.entity {
                 self.keep_spell_entity(number, now_ms);
             }
@@ -166,6 +167,7 @@ impl SimWorld {
         let yaw = turned.and_then(|mob| self.mobs.facing(mob));
         SpellArea {
             turn,
+            ends_with_reset: area.ends_with_reset,
             ..SpellArea::of(
                 area.caster.clone(),
                 area.source,
@@ -187,6 +189,7 @@ mod tests {
     use nw_formats::rigid::rotate;
 
     use super::super::mob_buff_areas::tests::{kill, mob, mob_at, off, spell, stand};
+    use super::super::tests::tree_cast;
     use super::*;
     use crate::config::TICK_MS;
     use crate::mob_ai::test_support::TEST_MOB_ROW;
@@ -213,6 +216,7 @@ mod tests {
             spares_downed: false,
             shape: PulseShape::Solid(ShapeKind::Sphere { radius_m }),
             path: PulsePath::default(),
+            entity: None,
         }
     }
 
@@ -227,15 +231,20 @@ mod tests {
             shot: Box::new(SpellRow::of_shot(
                 SHOT.to_owned(),
                 Some(SHOT_LIFE_MS),
-                vec![hit(1_000, 2.0)],
+                (vec![hit(1_000, 2.0)], Vec::new()),
             )),
         }
     }
 
-    /// a mob whose spell `spell` stands at the mob from [`NOW`]
-    fn world_of(spell: SpellRow) -> SimWorld {
+    /// a mob that fights and has the spell `spell`
+    fn caster_of(spell: SpellRow) -> SimWorld {
         let ability = row(serde_json::json!({ "ability_id": "Test", "on_hit": true }));
-        let mut world = fighting_mob(ability, vec![spell], Vec::new());
+        fighting_mob(ability, vec![spell], Vec::new())
+    }
+
+    /// a mob whose spell `spell` stands at the mob from [`NOW`], cast as one of a buff is
+    fn world_of(spell: SpellRow) -> SimWorld {
+        let mut world = caster_of(spell);
         let data = std::sync::Arc::clone(&world.combat.data);
         let spell = data.spell_by_id(RAIN).expect("spell");
         let at = mob_at(&world);
@@ -243,12 +252,29 @@ mod tests {
         world
     }
 
-    fn raining(duration_ms: i64, rain: SpellRain) -> SimWorld {
-        world_of(SpellRow {
+    fn rain_spell(duration_ms: i64, rain: SpellRain) -> SpellRow {
+        SpellRow {
             damage_row: Some(TEST_MOB_ROW.to_owned()),
             rain: Some(Box::new(rain)),
             ..spell(RAIN, Some(5.0), duration_ms, &[])
-        })
+        }
+    }
+
+    fn raining(duration_ms: i64, rain: SpellRain) -> SimWorld {
+        world_of(rain_spell(duration_ms, rain))
+    }
+
+    /// a rain from [`NOW`] that a clip of the mob's tree cast
+    fn raining_in_fight(duration_ms: i64, rain: SpellRain) -> SimWorld {
+        let mut world = caster_of(rain_spell(duration_ms, rain));
+        tree_cast(&mut world, mob(), RAIN, NOW);
+        world
+    }
+
+    /// the reset of the mob ends at `at_ms` after [`NOW`]
+    fn reset_at(world: &mut SimWorld, at_ms: u64) {
+        world.mobs.end_reset(mob());
+        world.cast_mob_spells(NOW + at_ms);
     }
 
     /// how long after the start each shot and each hit came, and when the rain was gone, of the
@@ -318,6 +344,99 @@ mod tests {
         assert!(!world.spell_areas.iter().any(|area| area.spell.id == RAIN));
     }
 
+    /// a shot that is in the air goes too: nothing of it hurts after the reset
+    #[test]
+    fn an_endless_rain_of_a_fight_ends_with_the_reset_of_its_mob() {
+        const FIGHT_MS: u64 = 1_500;
+        let mut world = raining_in_fight(-1, rain(None, false));
+        let at = mob_at(&world);
+        stand(&mut world, at);
+        let (shots, ..) = run(&mut world, FIGHT_MS);
+        assert_eq!(shots.len(), 3, "it rains");
+        reset_at(&mut world, FIGHT_MS);
+        assert!(world.spell_areas.is_empty());
+        for at_ms in (FIGHT_MS..=4_000).step_by(usize::try_from(TICK_MS).expect("a tick")) {
+            world.tick_spell_areas(NOW + at_ms);
+            assert!(world.take_spell_area_mob_hits().is_empty(), "{at_ms}");
+        }
+        assert!(world.spell_areas.is_empty());
+    }
+
+    /// the rains that stand: who cast each, and how long after [`NOW`]
+    fn rains(world: &SimWorld) -> Vec<(u64, u64)> {
+        let rains = world
+            .spell_areas
+            .iter()
+            .filter(|area| area.spell.id == RAIN);
+        rains
+            .map(|area| (area.source, area.starts_ms - NOW))
+            .collect()
+    }
+
+    /// a boss that changes its target casts its storm again: the first one goes
+    #[test]
+    fn a_mob_has_one_endless_rain_of_a_spell() {
+        const AGAIN_MS: u64 = 1_500;
+        let mut world = raining_in_fight(-1, rain(None, false));
+        run(&mut world, AGAIN_MS);
+        tree_cast(&mut world, mob(), RAIN, NOW + AGAIN_MS);
+        assert_eq!(rains(&world), [(mob(), AGAIN_MS)]);
+    }
+
+    /// `AI_MammothBoss_Eruption_*` has a beat and no end of its own, and hits at 2.0 s
+    #[test]
+    fn an_eruption_cast_again_before_its_hit_leaves_the_first_one() {
+        const HIT_MS: u64 = 2_000;
+        const AGAIN_MS: u64 = 1_000;
+        let eruption = SpellRow {
+            pulses: vec![hit(HIT_MS, 2.0)],
+            ..spell(RAIN, None, -1, &[])
+        };
+        let mut world = caster_of(eruption);
+        let at = mob_at(&world);
+        stand(&mut world, at);
+        tree_cast(&mut world, mob(), RAIN, NOW);
+        let mut hits = Vec::new();
+        for at_ms in (0..=4_000).step_by(usize::try_from(TICK_MS).expect("a tick")) {
+            if at_ms == tick(AGAIN_MS) {
+                tree_cast(&mut world, mob(), RAIN, NOW + at_ms);
+            }
+            world.tick_spell_areas(NOW + at_ms);
+            hits.extend(world.take_spell_area_mob_hits().iter().map(|_| at_ms));
+        }
+        assert_eq!(hits, [HIT_MS, tick(AGAIN_MS) + HIT_MS].map(tick));
+    }
+
+    #[test]
+    fn an_endless_rain_of_a_helper_ends_with_the_reset_of_its_boss() {
+        const HELPER: u32 = 1;
+        const FIGHT_MS: u64 = 1_500;
+        let mut world = caster_of(rain_spell(-1, rain(None, false)));
+        let helper = world.mobs.make_helper(HELPER, mob());
+        tree_cast(&mut world, helper, RAIN, NOW);
+        run(&mut world, FIGHT_MS);
+        assert_eq!(rains(&world), [(helper, 0)]);
+        reset_at(&mut world, FIGHT_MS);
+        assert!(world.spell_areas.is_empty());
+    }
+
+    #[test]
+    fn a_rain_of_a_buff_stays_after_the_reset_of_its_mob() {
+        let mut world = raining(-1, rain(None, false));
+        run(&mut world, 1_000);
+        reset_at(&mut world, 1_000);
+        assert!(world.spell_areas.iter().any(|area| area.spell.id == RAIN));
+    }
+
+    /// retail (954 and 1018): the thorns of Typhon, 7.0 s by their row, went as its fight started anew
+    #[test]
+    fn a_short_rain_of_a_fight_goes_with_the_reset_too() {
+        let mut world = raining_in_fight(2_000, rain(Some(3), true));
+        world.tick_spell_areas(NOW);
+        reset_at(&mut world, 0);
+        assert_eq!(run(&mut world, 2_600), (vec![], vec![], Some(0)));
+    }
+
     #[test]
     fn an_even_rain_throws_once_on_each_place() {
         const POINTS: u32 = 20;
@@ -380,6 +499,7 @@ mod tests {
                     shape: PulseShape::Solid(ShapeKind::Sphere { radius_m: 1.3 }),
                     path: PulsePath::default(),
                     pulses: vec![hit(100, 1.5)],
+                    gifts: Vec::new(),
                     gone_ms: GONE_MS,
                 })),
                 ..spell(RAIN, None, i64::try_from(BALL_MS).expect("ms"), &[])

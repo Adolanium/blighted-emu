@@ -213,6 +213,7 @@ fn parts_of(spell: &SpellRow) -> Vec<&SpellRow> {
     let mut next = 0;
     while let Some(part) = parts.get(next).copied() {
         parts.extend(part.rain.as_ref().map(|rain| &*rain.shot));
+        parts.extend(part.trail.as_ref().map(|trail| &*trail.dropped));
         let throw = part.thrown.as_ref();
         parts.extend(throw.and_then(|throw| throw.second.as_ref()));
         next += 1;
@@ -286,7 +287,7 @@ mod tests {
         };
         let thrown = |throw: SpellThrow| SpellRow {
             thrown: Some(Box::new(throw)),
-            ..SpellRow::of_shot(id.to_owned(), None, Vec::new())
+            ..SpellRow::of_shot(id.to_owned(), None, Default::default())
         };
         let split = SpellSplit {
             after_ms: 100,
@@ -326,7 +327,7 @@ mod tests {
                 SpellRow::of_shot(
                     "AI_LostThorpe_RelicChannel_03".to_owned(),
                     None,
-                    vec![volume],
+                    (vec![volume], Vec::new()),
                 ),
                 orb(ORB, "AI_LostThorpe_RelicChannel_03"),
                 orb(SAFE_ORB, SAFE_ORB),

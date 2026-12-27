@@ -132,6 +132,9 @@ impl Names {
     }
 }
 
+/// The field with the name of a trigger.
+pub const TRIGGER_NAME: &str = "m_triggerName";
+
 /// Every `TriggerEntityComponent` of the dynamic slice whose ObjectStream root is `root` (an
 /// `AZ::Entity` holding the slice component), in stream order.
 ///
@@ -206,7 +209,7 @@ fn trigger(
         .child(names.trigger_name)
         .ok_or(SliceTriggerError::Missing(
             "trigger component",
-            "m_triggerName",
+            TRIGGER_NAME,
         ))?
         .as_string()?
         .to_owned();

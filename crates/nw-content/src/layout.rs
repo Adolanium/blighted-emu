@@ -1029,6 +1029,7 @@ pub const STEPS: [StepSpec; 53] = [
             StepFile::Build(DUNGEON_SCRIPTS),
             StepFile::Build(CATACOMB_TILES),
             StepFile::Build(SEASONAL_SPAWNS),
+            StepFile::Build(MOB_PREFABS),
             StepFile::Build(BUNDLE),
         ],
     ),

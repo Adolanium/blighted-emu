@@ -705,6 +705,17 @@ impl Brain {
         }
     }
 
+    /// sets or takes off the mob's own tag `tag`; whether that changed its tags
+    pub fn set_tag(&mut self, tag: NameId, set: bool) -> bool {
+        let has = self.tags.contains(&tag);
+        if set && !has {
+            self.tags.push(tag);
+        } else if !set && has {
+            self.tags.retain(|known| *known != tag);
+        }
+        set != has
+    }
+
     /// Every cooldown `name` the tree starts lasts a random time from `min_s` to `max_s` from now
     /// on, in place of the node's times (a spawn's override).
     pub fn set_cooldown_times(&mut self, name: NameId, min_s: f64, max_s: f64) {
@@ -1233,15 +1244,9 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     fn set_tag(&mut self, tag: NameId, set: bool) {
-        let has = self.brain.tags.contains(&tag);
-        if set && !has {
-            self.brain.tags.push(tag);
-        } else if !set && has {
-            self.brain.tags.retain(|known| *known != tag);
-        } else {
-            return;
+        if self.brain.set_tag(tag, set) {
+            self.out.push(Command::Tag { tag, set });
         }
-        self.out.push(Command::Tag { tag, set });
     }
 
     fn apply_delayed_tags(&mut self) {
@@ -3551,6 +3556,39 @@ mod tests {
         assert_eq!(tasks, ["Alert", "Fidget", "Idle", "Fidget", "Idle"]);
     }
 
+    /// The trial's empress calls her pedestals 1.17 s into the start of her wait: a start that is
+    /// cut before that plays again, one that is cut after it does not.
+    #[test]
+    fn a_cut_call_plays_again_until_the_helpers_came() {
+        const CUT_MS: u64 = 500;
+        const PEDESTALS: i64 = 4;
+        for came in [false, true] {
+            let mut build = Build::default();
+            let enter = build.gore("Enter");
+            let once = build.node(NodeKind::CountLimiter {
+                child: Some(enter),
+                max: Param::literal(Value::Int(1)),
+                count_on_success: true,
+                count_on_failure: false,
+            });
+            let alone = build.gate("Minion_Count", CompareOp::Equal, 0.0, once);
+            let hold = build.idle("Hold");
+            let root = build.selector(&[alone, hold]);
+            let data = build.finish(root);
+            let mut world = TestWorld::default();
+            world.set(EngineKey::MinionCount, Value::Int(0));
+            let mut mob = brain(&data);
+            assert_eq!(run(&data, &mut mob, &mut world, CUT_MS), ["Enter"]);
+            if came {
+                world.set(EngineKey::MinionCount, Value::Int(PEDESTALS));
+            }
+            mob.interrupt(&Runtime::new(data.clone()), &world, &mut Vec::new());
+            let next = run(&data, &mut mob, &mut world, 5_000);
+            let wanted: &[&str] = if came { &["Hold"] } else { &["Enter", "Hold"] };
+            assert_eq!(next, wanted, "came: {came}");
+        }
+    }
+
     #[test]
     fn a_weighted_utility_selector_draws_by_weight_and_keeps_its_choice() {
         let mut build = Build::default();
@@ -4460,6 +4498,55 @@ mod tests {
             run(&data, &mut brain(&data), &mut TestWorld::default(), 0),
             ["Idle"]
         );
+    }
+
+    /// a plan is made whole as its order starts. a repeater plans its child again, so a selector in
+    /// its second round takes the way of now (the hungry howl of `Hercyne_Typhon`)
+    #[test]
+    fn a_choice_in_the_second_round_of_a_repeater_goes_by_the_facts_of_then() {
+        for (near_m, expected) in [(2.0, "Close"), (NEAR_M + 9.0, "Long")] {
+            let mut build = Build::default();
+            let lasting = |build: &mut Build, task: &str| {
+                let params = Box::new(build.cage_params(task));
+                build.gore(task);
+                build.node_with(NodeKind::Cage(params), 0.0, false)
+            };
+            let prepare = lasting(&mut build, "Prepare");
+            let close = lasting(&mut build, "Close");
+            let long = lasting(&mut build, "Long");
+            let spec = build.cooldown_spec("Turn", 1.0, 1.0);
+            let set = build.node_with(NodeKind::SetCooldown(spec), 0.0, false);
+            let turn = NodeKind::IsCooldownActive {
+                child: Some(set),
+                name: spec.name,
+                invert: true,
+            };
+            let turn = build.node_with(turn, 0.0, false);
+            let close = build.gate("Target_Dist", CompareOp::LessThanOrEqual, NEAR_M, close);
+            let ways = build.selector(&[turn, close, long]);
+            let twice = Param::literal(Value::Int(2));
+            let unset = Param::literal(Value::Float(0.0));
+            let end = NodeKind::Repeater {
+                child: Some(ways),
+                count_min: twice,
+                count_max: twice,
+                seconds_min: unset,
+                seconds_max: unset,
+            };
+            let end = build.node_with(end, 0.0, false);
+            let root = build.sequence(&[prepare, end]);
+            let data = build.finish(root);
+            let mut world = TestWorld::default();
+            let mut mob = brain(&data);
+            // at the start the other way is the right one
+            let first_m = if near_m < NEAR_M { 30.0 } else { 0.5 };
+            world.set(EngineKey::TargetDist, Value::Float(first_m));
+            assert_eq!(run(&data, &mut mob, &mut world, 0), ["Prepare"]);
+            world.set(EngineKey::TargetDist, Value::Float(near_m));
+            let lasts_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
+            let next = run(&data, &mut mob, &mut world, lasts_ms + 3 * TICK_MS);
+            assert_eq!(next, [expected]);
+        }
     }
 
     #[test]

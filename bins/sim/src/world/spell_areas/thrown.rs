@@ -274,6 +274,21 @@ impl SimWorld {
             .map(|(number, _)| number)
     }
 
+    /// what `mob` and what it made threw goes: the fight is over
+    pub(super) fn end_thrown_of(&mut self, mob: u64, now_ms: u64) {
+        let mobs = &self.mobs;
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.thrown_spells)
+            .into_iter()
+            .partition(|thrown| mobs.comes_from(thrown.area.source, mob));
+        self.thrown_spells = kept;
+        for thrown in &gone {
+            self.end_mob_area(&thrown.area, now_ms);
+            if let Some(shot) = thrown.shot {
+                self.end_shot_entity(shot);
+            }
+        }
+    }
+
     /// the thrown spells go on to where they are at `now_ms`
     pub(super) fn tick_thrown_spells(&mut self, now_ms: u64) {
         for mut thrown in std::mem::take(&mut self.thrown_spells) {
@@ -283,8 +298,11 @@ impl SimWorld {
             if self.fly(&mut thrown, &throw, now_ms) {
                 thrown.area.spell.thrown = Some(throw);
                 self.thrown_spells.push(thrown);
-            } else if thrown.area.spell.clear_on_end {
-                self.clear_area(&thrown.area, &[], &thrown.area.players_in);
+            } else {
+                self.end_gifts(&thrown.area, now_ms);
+                if thrown.area.spell.clear_on_end {
+                    self.clear_area(&thrown.area, &[], &thrown.area.players_in);
+                }
             }
         }
     }
@@ -334,6 +352,7 @@ impl SimWorld {
             return false;
         }
         self.pulse_pass(&mut thrown.area, now_ms);
+        self.gift_pass(&mut thrown.area, now_ms);
         if let Some((at, entity)) = level {
             if let Some(shot) = thrown.shot {
                 self.shot_entity_on_level(shot, entity, at, now_ms);
@@ -434,7 +453,11 @@ impl SimWorld {
             let at = thrown.at;
             [at.x - body.x, at.y - body.y, at.z - body.z]
         });
-        self.open_spell_area(SpellArea { held_off_m, ..area });
+        self.open_spell_area(SpellArea {
+            held_off_m,
+            ends_with_reset: true,
+            ..area
+        });
     }
 
     /// `thrown` splits as `split` where its flight ended: each shot starts at the offset of its own
@@ -883,6 +906,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_a_mob_threw_goes_with_its_reset() {
+        let mut world = world_of(wave());
+        throw(&mut world, &cast_at(None, level()));
+        assert_eq!((world.thrown_spells.len(), world.live_shots.len()), (1, 1));
+        world.mobs.end_reset(mob());
+        world.cast_mob_spells(NOW + TICK_MS);
+        assert!(world.thrown_spells.is_empty());
+        assert!(world.live_shots.is_empty(), "nobody sees it any more");
+    }
+
     /// a volume of an orb goes with it: every 0.5 s in 2 m
     #[test]
     fn the_beat_of_an_orb_goes_with_it() {
@@ -901,6 +935,7 @@ mod tests {
             spares_downed: false,
             shape: PulseShape::Solid(ShapeKind::Sphere { radius_m: 2.0 }),
             path: PulsePath::default(),
+            entity: None,
         }];
         let ability = self::row(serde_json::json!({ "ability_id": "Test", "on_hit": true }));
         let mut world = fighting_mob(ability, vec![row], Vec::new());

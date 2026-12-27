@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, SPELL_SLICES};
+use crate::slice_signals::SliceSignals;
 use crate::town_props::ASSET_ID_LEN;
 
 /// A bad table file.
@@ -78,7 +79,7 @@ pub struct SpellSliceRow {
     pub parent: Option<u32>,
     /// The slice asset's id (hex).
     pub asset: String,
-    /// the component of its spell state; none for the shot of a rain
+    /// the component of its spell state; many things of spells have none, as the shot of a rain
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_component: Option<u64>,
     /// The component of the caster's ownership.
@@ -102,6 +103,9 @@ pub struct SpellSliceRow {
     /// where the things that its tree makes come out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<SliceMark>,
+    /// what the signals of the trees do in it, for a slice with a tag
+    #[serde(default, skip_serializing_if = "SliceSignals::is_empty")]
+    pub signals: SliceSignals,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -214,7 +218,7 @@ pub struct SliceHealth {
 pub struct SpellSlice {
     /// The slice asset's id.
     pub asset: [u8; ASSET_ID_LEN],
-    /// the component of its spell state; none for the shot of a rain
+    /// the component of its spell state; many things of spells have none, as the shot of a rain
     pub spell_component: Option<u64>,
     /// The component of the caster's ownership, when its spawn group holds one.
     pub ownership_component: Option<u64>,
@@ -232,6 +236,8 @@ pub struct SpellSlice {
     pub nw_tags: Vec<String>,
     /// where the things that its tree makes come out
     pub marks: Vec<SliceMark>,
+    /// what the signals of the trees do in it
+    pub signals: SliceSignals,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -306,6 +312,7 @@ impl SpellSlices {
                         shot: row.shot,
                         nw_tags: row.nw_tags.clone(),
                         marks: row.marks.clone(),
+                        signals: row.signals.clone(),
                         unfilled: row.unfilled.clone(),
                     },
                 ))

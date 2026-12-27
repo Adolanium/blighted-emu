@@ -264,9 +264,7 @@ impl Maker<'_> {
             slice: Some(slice.to_owned()),
             station,
             members,
-            lore_title: None,
-            nw_tags: Vec::new(),
-            tag_off: None,
+            ..TownPropRow::default()
         });
         Ok(())
     }
@@ -483,6 +481,7 @@ impl Maker<'_> {
         service_table::write(
             &TownPropsFile {
                 props: self.props.into_values().collect(),
+                ..TownPropsFile::default()
             },
             &report.props_path,
         )?;

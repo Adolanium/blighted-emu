@@ -34,11 +34,12 @@ use nw_content::layout::{ContentLayout, SPELL_SLICES};
 use nw_content::measured::prefabs::{MEASURED_SPELL_SIDES, MeasuredSide};
 use nw_content::player_abilities::rain_shot;
 use nw_content::service_table;
+use nw_content::slice_signals::SliceSignals;
 use nw_content::spell_slices::{
     SliceBody, SliceBreak, SliceHealthRow, SliceMark, SliceRun, SliceShot, SliceTimer, SliceWalk,
     SpellSliceFile, SpellSliceRow,
 };
-use nw_content::tree_things::{is_tree_thing_slice, tree_thing_rows};
+use nw_content::tree_things::{is_brought_thing, is_tree_thing_slice, tree_thing_rows};
 use nw_formats::asset_catalog::{DYNAMIC_SLICE_EXTENSION, SLICES_FOLDER};
 use nw_formats::mannequin::{CageGrid, parse_tree};
 use nw_formats::mannequin_motion::{CHARACTER_RELATIVE_MOVEMENT, MotionSetting, motion_setting};
@@ -46,8 +47,8 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::{BundleMember, MemberState, MessageError, VITALS_TYPE_INDEX};
 use nw_world::camps::{DAMAGE_RECEIVER, POSITION, VITALS};
 use nw_world::level_script::{
-    DAMAGEABLE_STRUCTURE_FILTER, GAME_RIGID_BODY_TYPE, PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
-    ScriptEntity, SpawnerKind, pak_path, slice_script,
+    DAMAGEABLE_STRUCTURE_FILTER, GAME_RIGID_BODY_TYPE, LevelScriptError,
+    PLAYER_DAMAGEABLE_STRUCTURE_FILTER, ScriptEntity, SpawnerKind, pak_path, slice_script,
 };
 use nw_world::prefab_slices::{ALC, ALIGN_TO_TERRAIN, GATHERABLE_CONTROLLER};
 use nw_world::slice_components::{SlicePart, replicated_components};
@@ -62,12 +63,15 @@ use crate::encounter_slices::{RowVitals, object_vitals};
 use crate::error::ToolError;
 use crate::melee_shapes::MS_PER_SECOND;
 use crate::slice_events::{EventSlice, Happening, event, field};
+use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     BEAM_ATTACK, EVENT_TIMELINE, TEMPORARY_AFFILIATION, TIMELINE, member, rest_members,
     temporary_affiliations,
 };
+use crate::spell_spawns::spawner_deeds;
 use crate::spell_throws::is_of_a_mob;
 use crate::spell_volumes::mob_category;
+use crate::spell_volumes::signals::{tagged_signals, whole_signals};
 use crate::world::stream_of;
 
 /// The spell component (member class 2912).
@@ -117,8 +121,8 @@ pub struct SpellSlicesReport {
     pub slices: usize,
     /// Slice paths named but not in the paks.
     pub missing: Vec<String>,
-    /// The slices without a spell component: no spell state could be sent.
-    pub without_spell: usize,
+    /// the projectiles without a spell component that no spell throws: they get no row
+    pub not_thrown: Vec<String>,
 }
 
 /// A spell and, for a slice its caster's row names, that caster.
@@ -132,7 +136,7 @@ pub(crate) fn prefab_slice(hint: Option<&str>) -> Option<String> {
 }
 
 /// The slice path of each spell of `tables` (module doc).
-fn slice_paths(tables: &Tables) -> BTreeMap<SpellKey, String> {
+pub(crate) fn slice_paths(tables: &Tables) -> BTreeMap<SpellKey, String> {
     let rows = || {
         let sheets = tables.spell_data.iter().flat_map(|table| &table.rows);
         sheets.chain(tree_thing_rows())
@@ -326,12 +330,10 @@ fn slice_break(root: &Element) -> Option<SliceBreak> {
     })
 }
 
-/// the places where the tree of the thing `root` spawns: those of its area spawner that names no
-/// slice, as the nine of `naga_corrupted_ventmanager`
-fn spawn_marks(root: &Element) -> Vec<SliceMark> {
-    let Ok(script) = slice_script(root) else {
-        return Vec::new();
-    };
+/// the places where the tree or the clips of the thing `root` spawn: those of its area spawner that
+/// names no slice, as the nine of `naga_corrupted_ventmanager`
+pub(crate) fn spawn_marks(root: &Element) -> Result<Vec<SliceMark>, LevelScriptError> {
+    let script = slice_script(root)?;
     let names_none = |entity: &&ScriptEntity| {
         let area = entity
             .rules
@@ -342,7 +344,7 @@ fn spawn_marks(root: &Element) -> Vec<SliceMark> {
             .is_some_and(|spawner| spawner.slice.is_none() && spawner.alias.is_none())
     };
     let places = script.entities.iter().filter(names_none);
-    places
+    let marks = places
         .filter_map(|entity| entity.spawner.as_ref())
         .flat_map(|spawner| &spawner.locations)
         .map(|place| {
@@ -353,12 +355,12 @@ fn spawn_marks(root: &Element) -> Vec<SliceMark> {
                 yaw_rad: place.facing_rad(),
                 share: share.unwrap_or(1.0),
             }
-        })
-        .collect()
+        });
+    Ok(marks.collect())
 }
 
 /// The row of the slice `root` for spell 0, without its asset.
-fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSliceRow, MessageError> {
+fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSliceRow, ToolError> {
     let components = replicated_components(root);
     // Observed (4 slices of build 25810808 with two): the state goes to the last one.
     let of_class = |class| {
@@ -414,10 +416,14 @@ fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSlice
             .map(|(component, stuck_s, _)| SliceShot { component, stuck_s }),
         nw_tags: nw_tags(root),
         marks: if is_tree_thing_slice(path) {
-            spawn_marks(root)
+            spawn_marks(root).map_err(|source| ToolError::SliceScript {
+                path: path.to_owned(),
+                source,
+            })?
         } else {
             Vec::new()
         },
+        signals: SliceSignals::default(),
         unfilled: vitals.into_iter().collect(),
     })
 }
@@ -501,6 +507,15 @@ fn thrown_spells(tables: &Tables) -> BTreeSet<u32> {
     .collect()
 }
 
+/// whether the thing of `row` shows where its spell opens: a projectile without the state of its
+/// spell shows only as a shot.
+///
+/// Observed (1,476 recordings): about 90 slices with neither state came as things of their spells
+/// (the bombs of the dryads, the pools of the naga, the ground slam of the war hammer)
+const fn stands_by_itself(row: &SpellSliceRow) -> bool {
+    row.spell_component.is_some() || row.shot.is_none()
+}
+
 /// each of `paths` one time, in order
 fn distinct<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<String> {
     let paths: BTreeSet<&String> = paths.collect();
@@ -535,9 +550,31 @@ pub fn build_spell_slices(
     let health = HealthRows::of(tables)?;
     let mut rows = HashMap::new();
     for (path, read) in index.read_each(&wanted, |path, bytes| {
-        Ok::<_, ToolError>(slice_row(path, &stream_of(path, &bytes)?, &health)?)
+        slice_row(path, &stream_of(path, &bytes)?, &health)
     }) {
         rows.insert(path, read.map_err(crate::source::SourceError::from)??);
+    }
+    let tagged: Vec<String> = rows
+        .iter()
+        .filter(|(_, row)| !row.nw_tags.is_empty())
+        .map(|(path, _)| path.clone())
+        .collect();
+    // the spawners of the mines of the restless priest bring them by themselves
+    let bring = rows.keys().filter(|path| is_brought_thing(path));
+    let bring: BTreeSet<String> = bring.cloned().collect();
+    let spawns = SliceSpawns::of_starts(index, tagged.iter().chain(&bring).cloned())?;
+    let mut signals = tagged_signals(index, &spawns, &tagged)?;
+    signals.extend(whole_signals(index, &spawns, bring)?);
+    for (path, signals) in signals {
+        if let Some(row) = rows.get_mut(&path) {
+            row.signals = signals;
+        }
+    }
+    let others = rows.keys().filter(|path| !is_brought_thing(path));
+    for (path, deeds) in spawner_deeds(index, others.cloned().collect())? {
+        if let Some(row) = rows.get_mut(&path) {
+            row.signals.loads = deeds;
+        }
     }
     let walking = |(path, row): (&String, &SpellSliceRow)| row.walk.as_ref().map(|_| path.clone());
     let walkers: Vec<String> = rows.iter().filter_map(walking).collect();
@@ -559,17 +596,15 @@ pub fn build_spell_slices(
     let is_shot = |((spell, _), path): &(&(u32, Option<u32>), &String)| {
         thrown.contains(spell) && rows.get(*path).is_some_and(|row| row.shot.is_some())
     };
-    // a thing of a spell shows nothing without its spell's state; the shot of a rain and the thing
-    // of a tree have none
     let is_shown = |path: &String| {
         rows.get(path)
-            .is_some_and(|row| row.spell_component.is_some() || is_tree_thing_slice(path))
+            .is_some_and(|row| stands_by_itself(row) || is_tree_thing_slice(path))
     };
     let shot_slices = distinct(paths.iter().filter(is_shot).map(|(_, path)| path));
-    let without_spell = distinct(paths.values())
-        .iter()
-        .filter(|path| rows.contains_key(*path) && !is_shown(path) && !shot_slices.contains(path))
-        .count();
+    let not_thrown = distinct(paths.values())
+        .into_iter()
+        .filter(|path| rows.contains_key(path) && !is_shown(path) && !shot_slices.contains(path))
+        .collect();
     let mut report = SpellSlicesReport {
         path: layout.file(SPELL_SLICES),
         slices: wanted.len(),
@@ -577,7 +612,7 @@ pub fn build_spell_slices(
             .into_iter()
             .filter(|path| !(rows.contains_key(path) && assets.contains_key(path)))
             .collect(),
-        without_spell,
+        not_thrown,
         rows: 0,
     };
     let shown = paths
@@ -609,8 +644,11 @@ mod tests {
 
     use nw_messages::VitalsState;
 
-    use nw_world::level_script::{AREA_SPAWNER_TYPE, DESTROY_GDE_TYPE, POINT_LOCATION_TYPE};
+    use nw_world::level_script::{
+        AREA_SPAWNER_TYPE, DESTROY_GDE_TYPE, POINT_LOCATION_TYPE, PROJECTILE_COMPONENT_TYPE,
+    };
 
+    use crate::ai_data::STUCK_LIFETIME;
     use crate::creature_animations::tests::{VOLUME_RADIUS_M, hit_volume};
     use crate::slice_events::tests::{DELAY_S, delay, triggers};
     use crate::slice_states::tests::{component, element, slice, slice_of};
@@ -689,6 +727,28 @@ mod tests {
         );
         assert_eq!(own_run(&list("<IfDead/>", true)), None);
         assert_eq!(own_run(&list("<True/>", false)), None);
+    }
+
+    /// retail: the bomb of the dryad mushroom (146 cards) has no spell state; the shots without one,
+    /// as `ai_mage_spell_ball`, show as shots
+    #[test]
+    fn only_a_shot_without_a_spell_state_does_not_stand_by_itself() {
+        let stands = |parts: Vec<Element>| {
+            let row = slice_row("", &slice(true, parts), &no_rows()).expect("states");
+            stands_by_itself(&row)
+        };
+        let position = || component(POSITION, 3, Vec::new());
+        let shot = || {
+            let stuck = element(STUCK_LIFETIME, &0.7_f32.to_be_bytes(), Vec::new());
+            component(PROJECTILE_COMPONENT_TYPE, 2, vec![stuck])
+        };
+        assert!(stands(vec![position()]));
+        assert!(!stands(vec![position(), shot()]));
+        assert!(stands(vec![
+            position(),
+            shot(),
+            component(SPELL, 4, Vec::new())
+        ]));
     }
 
     #[test]
@@ -850,7 +910,7 @@ mod tests {
             (3, true, place(first, None)),
             (4, true, place(second, Some(SHARE))),
         ]);
-        let marks = spawn_marks(&root);
+        let marks = spawn_marks(&root).expect("a slice");
         let read: Vec<_> = marks.iter().map(|mark| (mark.at, mark.share)).collect();
         assert_eq!(read, [(first, 1.0), (second, SHARE)]);
         assert!(

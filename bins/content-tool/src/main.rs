@@ -38,6 +38,7 @@ use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts}
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::encounter_slices::build_encounter_slices;
 use content_tool::error::ToolError;
+use content_tool::fight_report::FightGap;
 use content_tool::hit_volumes::write_hit_volumes;
 use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
@@ -1045,11 +1046,11 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let report = build_spell_slices(&paks()?, &tables, layout)?;
             println!(
-                "{}: {} rows of {} slices ({} without a spell component, missing {:?})",
+                "{}: {} rows of {} slices (shots that no spell throws {:?}, missing {:?})",
                 report.path.display(),
                 report.rows,
                 report.slices,
-                report.without_spell,
+                report.not_thrown,
                 report.missing
             );
             vec![FileRef::build(SPELL_SLICES)]
@@ -1229,8 +1230,8 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let report = build_encounter_slices(&paks()?, &tables, layout)?;
             println!(
-                "{:?}: {:?} rows, missing {:?}",
-                report.paths, report.rows, report.missing
+                "{:?}: {:?} rows, {} creatures with signals, missing {:?}",
+                report.paths, report.rows, report.creatures, report.missing
             );
             vec![
                 FileRef::build(ENCOUNTER_ROOTS),
@@ -1809,10 +1810,11 @@ fn print_level_doors(report: &LevelDoorsReport) {
 
 fn print_loot_locks(report: &LootLocksReport) {
     println!(
-        "{}: {} kinds of lock, {} locks, {} lock slices left out: {:?}",
+        "{}: {} kinds of lock, {} locks, {} guards of them, {} lock slices left out: {:?}",
         report.path.display(),
         report.kinds,
         report.locks,
+        report.guards,
         report.missing.len(),
         report.missing
     );
@@ -1935,6 +1937,39 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
     for (tree, slices) in report.missing_trees.iter().take(SHOWN_AI_GAPS) {
         println!("  {tree}: {} slices", slices.len());
     }
+    println!("creatures with a tree of ours: {}", report.filled_trees);
+    println!(
+        "creatures that lost moves to our filters: {}",
+        report.removed_moves.len()
+    );
+    for (slice, moves) in &report.removed_moves {
+        println!("  {slice}");
+        for (why, tasks) in moves {
+            let tasks: Vec<&str> = tasks.iter().map(String::as_str).collect();
+            println!("    {}: {}", why.reason(), tasks.join(", "));
+        }
+    }
+    println!(
+        "creatures whose slice brings more after a signal: {}",
+        report.later_spawns.len()
+    );
+    for (slice, later) in &report.later_spawns {
+        let later: Vec<&str> = later.iter().map(String::as_str).collect();
+        println!("  {slice}: {}", later.join(", "));
+    }
+    for (gap, slices) in &report.fight_gaps {
+        let what = match gap {
+            FightGap::NoTree => "HAS NO TREE",
+            FightGap::NoAttack => "HAS NO ATTACK IN ITS TREE",
+            FightGap::Harmless => {
+                println!("creatures with no attack in their grid: {slices:?}");
+                continue;
+            }
+        };
+        for slice in slices {
+            println!("WARNING: {slice} {what}");
+        }
+    }
     println!(
         "slices whose tree runs a task their grid lacks: {}",
         report.missing_tasks.len()
@@ -1961,11 +1996,12 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
         report.unknown_fragments.len()
     );
     println!(
-        "ranged attacks: {}, projectile slices of the mob ranged clips: {}, with an entity: {}",
-        report.ranged_attacks, report.projectile_slices, report.projectile_entities
+        "ranged attacks: {}, ammo of the mobs: {}, projectile slices of the mob ranged clips and \
+         the ammo: {}, with an entity: {}",
+        report.ranged_attacks, report.ammo, report.projectile_slices, report.projectile_entities
     );
     println!("files not used: {}", report.skipped.len());
-    for (file, reason) in report.skipped.iter().take(SHOWN_AI_GAPS) {
+    for (file, reason) in &report.skipped {
         println!("  {file}: {reason}");
     }
 }

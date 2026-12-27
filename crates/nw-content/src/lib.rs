@@ -98,6 +98,7 @@ pub mod service_table;
 pub mod shop;
 pub mod shot_entities;
 pub mod skins;
+pub mod slice_signals;
 pub mod soul_trials;
 pub mod spell_slices;
 pub mod spell_throws;

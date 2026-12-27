@@ -850,7 +850,11 @@ mod tests {
         );
         let standing = barrels(&world);
         assert_eq!(standing.len(), 2, "the live count");
-        let targets: HashMap<u64, Position> = world.encounter_objects.player_targets().collect();
+        let targets: HashMap<u64, Position> = world
+            .encounter_objects
+            .player_targets()
+            .map(|(number, at, _)| (number, at))
+            .collect();
         for barrel in &standing {
             let at = targets.get(barrel).expect("a barrel that takes hits");
             let east_m = at.x - CAPITAL_X - FIRST_PLACE_M;

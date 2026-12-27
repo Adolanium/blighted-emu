@@ -66,8 +66,15 @@ const OFF_HAND_SLOT: u32 = 27;
 /// is `EquippableMouth` with the `AI_Ghost` ranged profile its `LightningBolt` clip fires,
 /// game data sweep 2026-11-17; wolves hold `Wolf_Teeth` there).
 const MOUTH_SLOT: u32 = 21;
-/// the paperdoll slot of a creature's ammo (`ShotT2` on 26 slices of riflemen and pistoleers)
-const AMMO_SLOT: u32 = 13;
+/// the `AmmoSlot` of a ranged clip and its paperdoll slot. Observed in the slices: the skeleton archer
+/// has `Arrow_AI` in 12 and `Arcane_AI_Arrow` in 14, riflemen have `ShotT2` in 13, the swamp archer
+/// has its trap in 15, and retail shot each of them with the clip of that slot
+const AMMO_SLOTS: [(&str, u32); 4] = [
+    ("PaperdollSlotTypes::ARROW_AMMO_SLOT", 12),
+    ("PaperdollSlotTypes::CARTRIDGE_AMMO_SLOT", 13),
+    ("PaperdollSlotTypes::QUICK_SLOT_1", 14),
+    ("PaperdollSlotTypes::QUICK_SLOT_2", 15),
+];
 /// The separator of a `MannequinTag` cell (retail `1H_Melee,Club`).
 const MANNEQUIN_TAG_SEPARATOR: char = ',';
 /// A creature's body collider component's fields: the filter and the radius by name (their CRCs
@@ -978,11 +985,14 @@ pub fn slice_character(root: &Element) -> Option<String> {
     shown_character(&all)
 }
 
-/// the ammo item of the creature slice `root`'s paperdoll
-pub fn ammo_item(root: &Element) -> Option<String> {
+/// the ammo items of the creature slice `root`'s paperdoll, each with the `AmmoSlot` that takes it
+pub fn ammo_items(root: &Element) -> Vec<(&'static str, String)> {
     let mut all = Vec::new();
     descendants(root, &mut all);
-    hand_item_in(&all, AMMO_SLOT)
+    AMMO_SLOTS
+        .into_iter()
+        .filter_map(|(name, slot)| Some((name, hand_item_in(&all, slot)?)))
+        .collect()
 }
 
 /// The item of paperdoll slot `hand` among the elements `all` of a slice.
@@ -2118,14 +2128,15 @@ pub(crate) mod tests {
             0,
             vec![
                 slot(MOUTH_SLOT, "Ghost_Shipwrecked_Weapon"),
-                slot(AMMO_SLOT, "ShotT2"),
+                slot(13, "ShotT2"),
             ],
         );
         assert_eq!(
             weapon_item(&ghost).as_deref(),
             Some("Ghost_Shipwrecked_Weapon")
         );
-        assert_eq!(ammo_item(&ghost).as_deref(), Some("ShotT2"));
+        let shot = "PaperdollSlotTypes::CARTRIDGE_AMMO_SLOT";
+        assert_eq!(ammo_items(&ghost), [(shot, "ShotT2".to_owned())]);
         let soldier = Element::with_children(
             0,
             vec![
@@ -2138,7 +2149,7 @@ pub(crate) mod tests {
             Some("Weapon_AI_Dryad_Soldier"),
             "the main hand first"
         );
-        assert_eq!(ammo_item(&soldier), None);
+        assert_eq!(ammo_items(&soldier), []);
     }
 
     #[test]

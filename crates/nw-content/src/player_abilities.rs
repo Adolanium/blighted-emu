@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::generated::SpellData;
 use crate::layout::{ContentLayout, PLAYER_ABILITIES, write_atomic};
 use crate::player_attacks::{BasicAttack, DamageFalloff, Flight, ShapeKind, pose_between};
+use crate::slice_signals::SignalArea;
 use crate::spell_throws::SpellThrow;
 
 /// A bad table file.
@@ -51,8 +52,10 @@ pub enum PlayerAbilitiesError {
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
 /// ([`SpellRow::pulses`]). Form 7 says which volumes leave a downed player be
 /// ([`PulseVolume::spares_downed`]). Form 8 holds the volumes that take their targets in the box
-/// around their shape ([`PulseShape::Boxed`]).
-const TABLE_VERSION: u32 = 8;
+/// around their shape ([`PulseShape::Boxed`]). Form 11 holds the volumes that give effects
+/// ([`SpellRow::gifts`]), what a spell leaves on its way ([`SpellRow::trail`]) and what it casts by
+/// itself ([`SpellRow::casts`]).
+const TABLE_VERSION: u32 = 11;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -62,7 +65,7 @@ struct FormNumber {
 }
 
 /// A `SpellData` row, as far as the server reads it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpellRow {
     /// `SpellID`.
     pub id: String,
@@ -123,13 +126,19 @@ pub struct SpellRow {
     /// The box its area is, when it stands ahead of its caster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_box: Option<AheadBox>,
-    /// when its slice goes by itself, ms: the end of its volumes with a beat
-    /// ([`SpellRow::pulses_end_ms`])
+    /// when its slice removes itself, ms: it ends its area ([`SpellRow::lasting_ms`]), its
+    /// entity and its volumes with a beat ([`SpellRow::pulses_end_ms`])
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_life_ms: Option<u64>,
     /// the volumes of its slice that hit at a beat, in slice order
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulses: Vec<PulseVolume>,
+    /// the volumes of its slice that give status effects, in slice order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gifts: Vec<GiftVolume>,
+    /// when the first volume comes on that only the effect areas of its slice give to players, ms
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areas_from_ms: Option<u64>,
     /// the volume of its slice meets the structures of a fort too, by its collision filter
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structures: bool,
@@ -140,6 +149,12 @@ pub struct SpellRow {
     /// what it throws while it stands
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rain: Option<Box<SpellRain>>,
+    /// what it leaves on the way of the one that it goes with
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail: Option<Box<SpellTrail>>,
+    /// what it casts by itself while it stands
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub casts: Vec<SliceCast>,
     /// what a player that steps into it sets off
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch: Option<Box<SliceTouch>>,
@@ -164,8 +179,110 @@ pub struct SliceTouch {
     /// the volumes that the touch turns on, their times from the touch
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulses: Vec<PulseVolume>,
+    /// those that give effects
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gifts: Vec<GiftVolume>,
     /// from the touch until the slice goes, ms
     pub gone_ms: u64,
+}
+
+/// a volume of a spell's slice that gives status effects (`PersistentAreaStatusEffect`).
+///
+/// Observed (client code, `FUN_143fe6ca0`): who steps in waits the first delay, loses what it
+/// removes, then gets what it gives; its collision filter alone says who, and they come from the
+/// caster of the spell
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GiftVolume {
+    /// when it comes on, ms after the slice starts
+    #[serde(default)]
+    pub from_ms: u64,
+    /// when it goes off; `None`: with the spell
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// what it gives, to whom and where
+    pub area: SignalArea,
+}
+
+impl GiftVolume {
+    /// whether it is on `since_ms` after its slice started
+    pub fn is_on(&self, since_ms: u64) -> bool {
+        is_between(since_ms, (self.from_ms, self.until_ms))
+    }
+
+    /// this volume in the slice of the spell `row`, without the effects that the row gives by itself;
+    /// `None` for one that then does nothing, or with no shape in a spell with no radius
+    pub fn for_spell(self, row: &SpellData) -> Option<Self> {
+        let own = effects_of(row);
+        let is_own = |effect: &String| own.iter().any(|own| own.eq_ignore_ascii_case(effect));
+        let mut area = self.area;
+        area.effects.retain(|effect| !is_own(effect));
+        if area.effects.is_empty() && area.removes.is_empty() {
+            return None;
+        }
+        area.shape = area.shape.in_spell(row)?;
+        Some(Self { area, ..self })
+    }
+}
+
+/// a spell that a thing of a spell's slice casts by itself (`AutoSpellComponent`), at its own place
+/// and from the caster of that one.
+///
+/// Observed (retail): Typhon's thorns 2.53 to 2.60 s after their thing and then each 2.0 s (58 in two
+/// recordings), Thorpe's puddle at 2.2 to 2.3 s (198), the blade of the heiress at 3.1 to 3.3 s (36)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceCast {
+    /// the spell
+    pub spell: String,
+    /// the first one, ms after the slice starts
+    pub from_ms: u64,
+    /// when it stops; `None`: with the slice
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// the time from one to the next, ms; `None`: one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// the place of the thing that casts it, in the slice
+    pub place: Rigid,
+    /// it waits for a player in here
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<CastNear>,
+}
+
+/// the volume in which a thing looks for a player to cast at. Observed (retail, 962 and 967): a sun
+/// of the lotus scarab with nobody in its 20 m cast nothing until one came in, and then each 7 s
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CastNear {
+    /// its shape
+    pub shape: PulseShape,
+    /// its place in the slice
+    pub place: Rigid,
+}
+
+/// what a spell of `CastingTypes` `Burnout` leaves behind the one that it goes with: its
+/// `SecondarySpellID`, as it opens and then each `CastDistance` metres of that one.
+///
+/// Observed (retail, 503 such spells of 14 kinds): the rush of the gorilla left one with its card and
+/// the next 6.00 m on, in a straight line; the fire of Thorpe 1.00 m, the slime 3 m
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpellTrail {
+    /// the way from one to the next, m
+    pub step_m: f32,
+    /// one of them
+    pub dropped: Box<SpellRow>,
+}
+
+/// the `CastingTypes` of a spell with a trail
+const TRAIL_CASTING: &str = "Burnout";
+
+impl SpellTrail {
+    /// the step of the trail of the spell `row`, whose `SecondarySpellID` is `dropped`; `None` for no
+    /// trail
+    pub fn step_of(row: &SpellData, dropped: &SpellData) -> Option<f32> {
+        let leaves = row.casting_types.as_deref() == Some(TRAIL_CASTING);
+        // some metres
+        let step_m = dropped.cast_distance.map(|distance| distance as f32);
+        step_m.filter(|step_m| leaves && *step_m > 0.0)
+    }
 }
 
 /// the shots of a spell of `CastingTypes` `Meteor`: one each `SpawnRate`, a thing of its own of
@@ -338,6 +455,10 @@ pub struct PulseVolume {
     /// where it is
     #[serde(default)]
     pub path: PulsePath,
+    /// its entity in a slice whose signals open it without an end: one of them can close it
+    /// ([`crate::slice_signals::SignalDeeds::turns`])
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<u64>,
 }
 
 /// whose base damage a volume hits with.
@@ -440,10 +561,45 @@ impl PulsePath {
     }
 }
 
+/// whether `since_ms` is in the time from `from_ms` until `until_ms`
+fn is_between(since_ms: u64, (from_ms, until_ms): (u64, Option<u64>)) -> bool {
+    since_ms >= from_ms && until_ms.is_none_or(|until_ms| since_ms < until_ms)
+}
+
+/// the `Radius` of the spell `row`, m, when it has one
+fn radius_of(row: &SpellData) -> Option<f32> {
+    // lengths of metres
+    let radius_m = row.radius.map(|radius| radius as f32);
+    radius_m.filter(|radius_m| *radius_m > 0.0)
+}
+
+impl PulseShape {
+    /// this shape in the slice of the spell `row`: one of its spell takes the row's `Radius` and
+    /// `Height`; `None` for that one in a spell with no radius
+    fn in_spell(self, row: &SpellData) -> Option<Self> {
+        if self != Self::OfItsSpell {
+            return Some(self);
+        }
+        let radius_m = radius_of(row)?;
+        let half_height_m = row.height.map(|height| height as f32 * HALF);
+        Some(Self::Solid(match half_height_m {
+            Some(half_height_m)
+                if row.shape_types.as_deref() == Some(CYLINDER_SHAPE) && half_height_m > 0.0 =>
+            {
+                ShapeKind::Cylinder {
+                    radius_m,
+                    half_height_m,
+                }
+            }
+            _ => ShapeKind::Sphere { radius_m },
+        }))
+    }
+}
+
 impl PulseVolume {
     /// whether it is on `since_ms` after its slice started
     pub fn is_on(&self, since_ms: u64) -> bool {
-        since_ms >= self.from_ms && self.until_ms.is_none_or(|until_ms| since_ms < until_ms)
+        is_between(since_ms, (self.from_ms, self.until_ms))
     }
 
     /// this volume in the slice of the spell `row`, which is its only one when `alone`; `None`
@@ -455,11 +611,7 @@ impl PulseVolume {
     /// `AI_Trial_Quest_Seraphim_Boss_Mute_Seraph_Cataclysm_FireAOE` came at 3.5 to 3.9 m
     /// (row 3.5, volume 6).
     pub fn for_spell(self, row: &SpellData, alone: bool) -> Option<Self> {
-        // lengths of metres
-        let radius_m = row
-            .radius
-            .map(|radius| radius as f32)
-            .filter(|radius_m| *radius_m > 0.0);
+        let radius_m = radius_of(row);
         // the filter of a volume for mobs is no proof for it
         let alone = alone && self.every_ms.is_some() && self.hits == PulseTargets::Players;
         let stands_on_middle =
@@ -469,22 +621,6 @@ impl PulseVolume {
             shape => (shape, false),
         };
         let shape = match (shape, radius_m) {
-            (PulseShape::OfItsSpell, radius_m) => {
-                let radius_m = radius_m?;
-                let half_height_m = row.height.map(|height| height as f32 * HALF);
-                PulseShape::Solid(match half_height_m {
-                    Some(half_height_m)
-                        if row.shape_types.as_deref() == Some(CYLINDER_SHAPE)
-                            && half_height_m > 0.0 =>
-                    {
-                        ShapeKind::Cylinder {
-                            radius_m,
-                            half_height_m,
-                        }
-                    }
-                    _ => ShapeKind::Sphere { radius_m },
-                })
-            }
             (PulseShape::Solid(ShapeKind::Sphere { .. }), Some(radius_m))
                 if alone && stands_on_middle =>
             {
@@ -498,7 +634,7 @@ impl PulseVolume {
                     half_height_m,
                 })
             }
-            (shape, _) => shape,
+            (shape, _) => shape.in_spell(row)?,
         };
         let shape = if boxed {
             PulseShape::Boxed(Box::new(shape))
@@ -628,6 +764,17 @@ const CYLINDER_SHAPE: &str = "Cylinder";
 /// Half, for the half height of a cylinder.
 const HALF: f32 = 0.5;
 
+/// the `StatusEffects` of the spell `row`, in order
+fn effects_of(row: &SpellData) -> Vec<String> {
+    let cells = row.status_effects.iter();
+    cells
+        .flat_map(|effects| effects.split(SPELL_EFFECT_SEPARATOR))
+        .map(str::trim)
+        .filter(|effect| !effect.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 impl SpellRow {
     /// The spell of the `SpellData` row `row`: its `ManaCost` id costs `mana_cost`, it flies as
     /// `projectile`, it casts `secondary` and `tertiary` (`inner`) where it ends, and its slice
@@ -648,14 +795,7 @@ impl SpellRow {
             cast_distance_m: row.cast_distance.map(|distance| distance as f32),
             duration_ms: row.duration,
             damage_row: row.damage_table_row.clone(),
-            status_effects: row
-                .status_effects
-                .iter()
-                .flat_map(|effects| effects.split(SPELL_EFFECT_SEPARATOR))
-                .map(str::trim)
-                .filter(|effect| !effect.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            status_effects: effects_of(row),
             target_types: row.target_types.clone(),
             mana_cost,
             projectile,
@@ -670,16 +810,24 @@ impl SpellRow {
             ahead_box: AheadBox::of(row),
             slice_life_ms: None,
             pulses,
+            gifts: Vec::new(),
+            areas_from_ms: None,
             structures: false,
             spares_downed: false,
             rain: None,
+            trail: None,
+            casts: Vec::new(),
             touch: None,
             thrown: None,
         }
     }
 
-    /// a shot of a rain: it stands `life_ms`, and its slice holds `pulses`
-    pub fn of_shot(id: String, life_ms: Option<u64>, pulses: Vec<PulseVolume>) -> Self {
+    /// a shot of a rain: it stands `life_ms`, and its slice holds `pulses` and `gifts`
+    pub fn of_shot(
+        id: String,
+        life_ms: Option<u64>,
+        (pulses, gifts): (Vec<PulseVolume>, Vec<GiftVolume>),
+    ) -> Self {
         Self {
             id,
             types: None,
@@ -703,9 +851,13 @@ impl SpellRow {
             ahead_box: None,
             slice_life_ms: life_ms,
             pulses,
+            gifts,
+            areas_from_ms: None,
             structures: false,
             spares_downed: false,
             rain: None,
+            trail: None,
+            casts: Vec::new(),
             touch: None,
             thrown: None,
         }
@@ -736,18 +888,40 @@ impl SpellRow {
             })
     }
 
-    /// How long its area lasts: a `Duration` above 0; else, when it does not fly, as long as its
-    /// slice keeps it ([`SpellRow::slice_lasting_ms`]); else one pass (`None`). Observed in the
-    /// client data: `VoidGauntlet_NullChamber_AoE` (Oblivion, `Duration` -1) turns off its
-    /// detection volume 6 s after its slice starts and removes the slice at 7 s.
-    pub fn lasting_ms(&self) -> Option<u64> {
+    /// a `Duration` above 0, ms
+    pub fn timed_ms(&self) -> Option<u64> {
         self.duration_ms
             .and_then(|duration| u64::try_from(duration).ok())
             .filter(|duration| *duration > 0)
+    }
+
+    /// whether its row says that it has no end (`Duration` -1)
+    pub fn has_no_time(&self) -> bool {
+        self.duration_ms.is_some_and(|duration_ms| duration_ms < 0)
+    }
+
+    /// How long its area lasts: a `Duration` above 0, at most until its slice removes itself;
+    /// else, when it does not fly, as long as its slice keeps it
+    /// ([`SpellRow::slice_lasting_ms`]); else one pass (`None`). Observed (retail, the entities
+    /// of 34 spells): `AI_Staggered_Telegraph` went at 2.0 s (`Duration` 6.0, slice 2.0),
+    /// `AI_Fulgoris_Blight_Spew` at 10.0 s (1000, 10.0). Observed in the
+    /// client data: `VoidGauntlet_NullChamber_AoE` (Oblivion, `Duration` -1) turns off its
+    /// detection volume 6 s after its slice starts and removes the slice at 7 s.
+    pub fn lasting_ms(&self) -> Option<u64> {
+        self.timed_ms()
+            .map(|timed_ms| {
+                self.slice_life_ms
+                    .map_or(timed_ms, |life| life.min(timed_ms))
+            })
             .or(self.slice_lasting_ms.filter(|_| self.projectile.is_none()))
     }
 
-    /// when its volumes with a beat end, ms after its slice starts: at its `Duration` or as its
+    /// whether its slice has a volume that hits or gives effects
+    pub fn has_volumes(&self) -> bool {
+        !(self.pulses.is_empty() && self.gifts.is_empty() && self.areas_from_ms.is_none())
+    }
+
+    /// when its volumes end, ms after its slice starts: at its `Duration` or as its
     /// slice goes, whichever is first; `None` for neither.
     ///
     /// Observed (retail, the entities of 45 spells): `AI_Evil_Knight_Flamekeeper_Incinerate` went at
@@ -755,7 +929,11 @@ impl SpellRow {
     /// (6.0, 1.0). Inferred: a `Duration` that is over before the first volume comes on
     /// (`AI_Thorpe_MistShockwave_Projectile_Base`, 1 ms) is no end of them.
     pub fn pulses_end_ms(&self) -> Option<u64> {
-        let first_ms = self.pulses.iter().map(|pulse| pulse.from_ms).min()?;
+        let starts = self.pulses.iter().map(|pulse| pulse.from_ms);
+        let first_ms = starts
+            .chain(self.gifts.iter().map(|gift| gift.from_ms))
+            .chain(self.areas_from_ms)
+            .min()?;
         let duration_ms = self
             .duration_ms
             .and_then(|duration| u64::try_from(duration).ok())
@@ -1016,7 +1194,7 @@ mod tests {
         let row: SpellData = serde_json::from_value(cells).expect("row");
         let (id, prefab) = rain_shot(&row).expect("a rain");
         assert_eq!((id.as_str(), prefab), ("Rain/shot", "Rock"));
-        SpellRain::of_data(&row, SpellRow::of_shot(id, None, Vec::new())).expect("a rain")
+        SpellRain::of_data(&row, SpellRow::of_shot(id, None, Default::default())).expect("a rain")
     }
 
     /// Retail: `Werewolf_Lord_Rock_Meteor_Player` (`NumToSpawn` 3) threw three and was gone,
@@ -1076,6 +1254,21 @@ mod tests {
         let turned = sunflower((20, 20.0, 0.0), 7);
         assert_eq!(away(turned.clone()).len(), 20);
         assert!((turned[1][0] - places[1][0]).abs() > NEAR_M, "it is turned");
+    }
+
+    #[test]
+    fn a_slice_that_removes_itself_first_ends_its_area() {
+        const DURATION_MS: u64 = 6_000;
+        const LIFE_MS: u64 = 2_000;
+        let lasting = |life_ms| {
+            SpellRow {
+                slice_life_ms: Some(life_ms),
+                ..spell_row(serde_json::json!({ "spell_id": "Cut", "duration": DURATION_MS }))
+            }
+            .lasting_ms()
+        };
+        assert_eq!(lasting(LIFE_MS), Some(LIFE_MS));
+        assert_eq!(lasting(DURATION_MS + LIFE_MS), Some(DURATION_MS));
     }
 
     #[test]

@@ -1351,6 +1351,8 @@ const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAS
 const ENDLESS_MS: i64 = -1;
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
+/// the `CastingTypes` of a beam
+const BEAM_CAST: &str = "BeamAttack";
 /// the spells of a vampire on its meatbag (`Friend`, `IgnoreSelf`; `Direct`, or a `Chain` of one).
 /// Observed (retail): each of 37 calls (radius 5 m) called one meatbag, but one
 /// `Undead_Brute_Consume` killed two friends in the same frame: that is an area. The seeds of
@@ -1371,13 +1373,15 @@ impl SpellPlace {
             row.char_rel_pos_offset_y,
             row.char_rel_pos_offset_z,
         ];
-        // a projectile that its own slice moves starts at its launch place
+        // a projectile that its own slice moves starts at its launch place, and so does a beam.
+        // Observed (retail, 962): 16 of 16 beams 5.0 m over the scarab's sun (`ProjPosOffsetZ` 5)
+        let launched = casts(BEAM_CAST) || (on_caster && casts(PROJECTILE_CAST));
         let of_launch = [
             row.proj_pos_offset_x,
             row.proj_pos_offset_y,
             row.proj_pos_offset_z,
         ]
-        .map(|offset| offset.filter(|_| on_caster && casts(PROJECTILE_CAST)));
+        .map(|offset| offset.filter(|_| launched));
         // offsets of metres
         let offset_m = std::array::from_fn(|axis| {
             (from_caster[axis].unwrap_or_default() + of_launch[axis].unwrap_or_default()) as f32
@@ -1422,6 +1426,8 @@ pub struct CombatSource {
     pub variants: Vec<(String, String)>,
     /// `VitalsLevelVariantData`: (id, `Level`).
     pub own_levels: Vec<(String, u32)>,
+    /// the `VitalsBaseData` rows that come out below their max health: (id, `HealthInitial`)
+    pub start_shares: Vec<(String, f64)>,
     /// `VitalsLevelData` by level.
     pub levels: Vec<(u32, LevelRow)>,
     /// `WeaponItemDefinitions` by id.
@@ -1562,6 +1568,12 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.vitals_id.clone(), u32::try_from(row.level?).ok()?)))
+                .collect(),
+            // a cell of a creature is a share of its max health, one of a player's or a siege
+            // weapon's a number
+            start_shares: base_rows()
+                .filter_map(|row| Some((row.vitals_id.clone(), row.health_initial.parse().ok()?)))
+                .filter(|(_, share): &(String, f64)| *share > 0.0 && *share < 1.0)
                 .collect(),
             levels: tables
                 .vitals_level_data
@@ -1935,6 +1947,8 @@ pub struct CombatData {
     mob_types: HashMap<u32, MobType>,
     /// the level of each vitals row that has one
     own_levels: HashMap<u32, u32>,
+    /// the share of its max health that a mob of a vitals row comes out with, when not all
+    start_shares: HashMap<u32, f64>,
     levels: HashMap<u32, LevelRow>,
     weapon: WeaponRow,
     /// The row of the bare hands ([`UNARMED_WEAPON_ID`]); `None` when the tables lack it.
@@ -2233,8 +2247,15 @@ impl CombatData {
                 .entry(lowercase_crc32(&id))
                 .or_insert(MobType::PLAIN);
         }
+        let base_shares = source.start_shares.into_iter();
+        let mut start_shares: HashMap<u32, f64> = base_shares
+            .map(|(id, share)| (lowercase_crc32(&id), share))
+            .collect();
         for (id, base_id) in source.variants {
             let (id, base_id) = (lowercase_crc32(&id), lowercase_crc32(&base_id));
+            if let Some(share) = start_shares.get(&base_id).copied() {
+                start_shares.insert(id, share);
+            }
             match base.get(&base_id) {
                 // the base row a variant names counts before a base row of the variant's own id
                 // (retail health of Wereraven_20211 and Werewolf_20211)
@@ -2255,6 +2276,7 @@ impl CombatData {
                 .into_iter()
                 .map(|(id, level)| (lowercase_crc32(&id), level))
                 .collect(),
+            start_shares,
             levels: source.levels.into_iter().collect(),
             weapon,
             unarmed,
@@ -2324,6 +2346,12 @@ impl CombatData {
     /// the level the row of a vitals id crc32 gives
     pub fn own_level(&self, vitals_crc: u32) -> Option<u32> {
         self.own_levels.get(&vitals_crc).copied()
+    }
+
+    /// the share of its max health that a mob of a vitals id crc32 comes out with
+    pub fn start_share(&self, vitals_crc: u32) -> f64 {
+        let share = self.start_shares.get(&vitals_crc).copied();
+        share.unwrap_or(1.0)
     }
 
     /// The weapon row of item `item_id` (its `ItemStatsRef`); `None` for an item that is no
@@ -2533,8 +2561,9 @@ impl CombatData {
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
     /// it, and each the damage volumes of its slice ([`SpellRow::pulses`], and the damage row that
     /// it hits with beside them), whether it meets a fort's structures
-    /// ([`SpellRow::structures`]), its rain, its touch and how it is thrown; the rest of it stays
-    /// as its `SpellData` row makes it.
+    /// ([`SpellRow::structures`]), its rain, its trail, its touch, the effects that its slice gives,
+    /// the spells that it casts and how it is thrown; the rest of it stays as its `SpellData` row
+    /// makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
@@ -2549,6 +2578,10 @@ impl CombatData {
                     spell.row.damage_row.clone_from(&row.damage_row);
                 }
                 spell.row.pulses.clone_from(&row.pulses);
+                spell.row.gifts.clone_from(&row.gifts);
+                spell.row.areas_from_ms = row.areas_from_ms;
+                spell.row.trail.clone_from(&row.trail);
+                spell.row.casts.clone_from(&row.casts);
                 spell.row.slice_life_ms = row.slice_life_ms;
                 spell.row.structures = row.structures;
                 spell.row.rain.clone_from(&row.rain);
@@ -3388,9 +3421,10 @@ mod tests {
     #[test]
     fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
         use crate::player_abilities::{
-            PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch, SpellBlast,
-            SpellProjectile,
+            GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+            SpellBlast, SpellProjectile, SpellTrail,
         };
+        use crate::slice_signals::SignalArea;
         use crate::spell_throws::{SpellThrow, ThrowStart};
         const BLAST: &str = "AI_Explosion";
         let named = |id: &str| {
@@ -3422,12 +3456,33 @@ mod tests {
                 height_m: 3.25,
             },
             path: PulsePath::default(),
+            entity: None,
+        };
+        let gift = GiftVolume {
+            from_ms: 0,
+            until_ms: None,
+            area: SignalArea {
+                entity: 1,
+                effects: vec!["AI_SulfurBurn".to_owned()],
+                removes: Vec::new(),
+                remove_on_exit: false,
+                initial_delay_ms: 500,
+                reapply_ms: 500,
+                hits: PulseTargets::Players,
+                shape: pulse.shape.clone(),
+                path: PulsePath::default(),
+            },
+        };
+        let trail = SpellTrail {
+            step_m: 3.0,
+            dropped: Box::new(named("AI_Slime_Spawn").row),
         };
         let touch = Box::new(SliceTouch {
             from_ms: 0,
             shape: PulseShape::OfItsSpell,
             path: PulsePath::default(),
             pulses: Vec::new(),
+            gifts: Vec::new(),
             gone_ms: 500,
         });
         let projectile = SpellProjectile {
@@ -3470,6 +3525,8 @@ mod tests {
                 .map(|id| SpellRow {
                     blasts: vec![volume.clone()],
                     pulses: vec![pulse.clone()],
+                    gifts: vec![gift.clone()],
+                    trail: Some(Box::new(trail.clone())),
                     structures: true,
                     touch: Some(touch.clone()),
                     projectile: Some(projectile),
@@ -3484,6 +3541,8 @@ mod tests {
         assert_eq!(blasts(MOB_SPELL), []);
         let spell = data.spell_by_id(MOB_SPELL).expect("spell");
         assert_eq!(spell.row.pulses, [pulse]);
+        assert_eq!(spell.row.gifts, [gift]);
+        assert_eq!(spell.row.trail.as_deref(), Some(&trail));
         assert!(spell.row.structures);
         assert_eq!(spell.row.touch, Some(touch));
         assert_eq!(spell.row.thrown.as_deref(), Some(&thrown));
@@ -3510,12 +3569,23 @@ mod tests {
         assert_eq!(data.equip_ability_of_item(SWORD_ITEM), None);
     }
 
+    /// as `Hercyne_Broodmother_HercyneEgg`, whose level row has the id of its base row
+    #[test]
+    fn a_variant_starts_with_the_share_of_its_base_row() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        for (id, share) in [("Boar_20", 0.5), ("Boar_20_Elite", 0.5), ("Grunt", 1.0)] {
+            let start = data.start_share(lowercase_crc32(id));
+            assert!((start - share).abs() < f64::EPSILON, "{id}: {start}");
+        }
+    }
+
     fn source() -> CombatSource {
         CombatSource {
             base_types: vec![("Boar_20".to_owned(), boar())],
             plain_types: vec!["Grunt".to_owned(), "Boar_20".to_owned()],
             variants: vec![("Boar_20_Elite".to_owned(), "Boar_20".to_owned())],
             own_levels: vec![("Boar_20_Elite".to_owned(), LEVEL)],
+            start_shares: vec![("Boar_20".to_owned(), 0.5)],
             levels: vec![(
                 LEVEL,
                 LevelRow {

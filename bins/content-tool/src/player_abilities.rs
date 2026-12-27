@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
     FragmentAccuracy, FragmentHit, PlayerAbilities, SpellProjectile, SpellRain, SpellRow,
-    WeaponCooldowns, rain_shot,
+    SpellTrail, WeaponCooldowns, rain_shot,
 };
 use nw_content::player_attacks::{AttackHit, Flight, stance_tags};
 use nw_content::spell_throws::SpellThrow;
@@ -31,7 +31,7 @@ use crate::melee_shapes::WeaponBody;
 use crate::player_attacks::{
     AnimationSources, BundleRows, CAST_CLIP, ClipPlay, WeaponStance, fragment_attack, weapon_body,
 };
-use crate::spell_throws::throw_of;
+use crate::spell_throws::{is_of_a_mob, throw_of};
 use crate::spell_volumes::SlicePulses;
 
 /// Milliseconds per second.
@@ -196,9 +196,20 @@ impl<'a> AbilityRows<'a> {
             (slice_lasting_ms, blasts, pulses),
         );
         let own_row_hits = !volumes.is_some_and(SlicePulses::idles_own_row);
+        let casts = volumes.map_or_else(Vec::new, |volumes| volumes.casts().to_vec());
+        for cast in &casts {
+            if !self.spells.contains_key(&cast.spell.to_lowercase()) {
+                let why = format!("casts {} by itself: no row", cast.spell);
+                skipped.push((row.spell_id.clone(), why));
+            }
+        }
         SpellRow {
             damage_row: spell.damage_row.clone().filter(|_| own_row_hits),
             slice_life_ms: volumes.and_then(SlicePulses::life_ms),
+            gifts: volumes.map_or_else(Vec::new, |volumes| volumes.gifts(row)),
+            areas_from_ms: volumes.and_then(|volumes| volumes.areas_from_ms(row)),
+            casts,
+            trail: self.trail(row, sources, skipped).map(Box::new),
             structures: prefab.is_some_and(|prefab| sources.structure_slices.contains(&prefab)),
             spares_downed: volumes
                 .zip(row.damage_table_row.as_deref())
@@ -207,6 +218,42 @@ impl<'a> AbilityRows<'a> {
             touch: volumes.and_then(|volumes| volumes.touch(row)).map(Box::new),
             thrown: self.thrown(row, sources, skipped).map(Box::new),
             ..spell
+        }
+    }
+
+    /// what the spell `row` leaves on its way; `None` for one that leaves nothing
+    fn trail(
+        &self,
+        row: &SpellData,
+        sources: &AnimationSources,
+        skipped: &mut Vec<(String, String)>,
+    ) -> Option<SpellTrail> {
+        let dropped = self
+            .spells
+            .get(&row.secondary_spell_id.as_ref()?.to_lowercase())?;
+        let step_m = SpellTrail::step_of(row, dropped)?;
+        let dropped = self.second_of(row, dropped, sources, skipped);
+        Some(SpellTrail {
+            step_m,
+            dropped: Box::new(dropped),
+        })
+    }
+
+    /// the spell `second` that the spell `row` of a creature casts
+    fn second_of(
+        &self,
+        row: &SpellData,
+        second: &SpellData,
+        sources: &AnimationSources,
+        skipped: &mut Vec<(String, String)>,
+    ) -> SpellRow {
+        let own = second.spell_prefab_path.as_deref();
+        let prefab = row.secondary_prefab_path.as_deref().or(own);
+        SpellRow {
+            // the blasts of the table are those of the players
+            blasts: Vec::new(),
+            slice_lasting_ms: None,
+            ..self.spell_on((second, prefab), sources, skipped, false)
         }
     }
 
@@ -229,23 +276,15 @@ impl<'a> AbilityRows<'a> {
             .secondary_spell_id
             .as_ref()
             .and_then(|second| self.spells.get(&second.to_lowercase()))
-            .map(|second| {
-                let own = second.spell_prefab_path.as_deref();
-                let prefab = row.secondary_prefab_path.as_deref().or(own);
-                // a creature's: the blasts of the table are those of the players
-                SpellRow {
-                    blasts: Vec::new(),
-                    slice_lasting_ms: None,
-                    ..self.spell_on((second, prefab), sources, skipped, false)
-                }
-            });
+            .map(|second| self.second_of(row, second, sources, skipped));
         let split = sources.thrown.splits.get(&prefab).cloned();
         Some(throw_of(row, (attack, shot), flight, (second, split)))
     }
 
     /// Every spell of the game data by id: a player's script can cast any of them, also ones no
     /// action list of a weapon names. A flying spell with no flight goes into `skipped`; it stays in
-    /// the table for the volumes with a beat of its slice or for its rain, which a mob casts.
+    /// the table for the volumes of its slice, its rain or its trail, and when its profile is that of
+    /// a mob: a mob casts it, and takes what its slice does from here.
     fn every_spell(
         &self,
         sources: &AnimationSources,
@@ -257,9 +296,9 @@ impl<'a> AbilityRows<'a> {
             .into_iter()
             .filter_map(|(id, row)| {
                 let spell = self.spell(id, sources, skipped, true)?;
-                let flies = row.ranged_attack_profile.is_some();
-                let of_a_mob = !spell.pulses.is_empty() || spell.rain.is_some();
-                (spell.projectile.is_some() || !flies || of_a_mob).then_some(spell)
+                let stays = row.ranged_attack_profile.as_deref().is_none_or(is_of_a_mob);
+                let acts = spell.has_volumes() || spell.rain.is_some() || spell.trail.is_some();
+                (spell.projectile.is_some() || stays || acts).then_some(spell)
             })
             .collect()
     }
@@ -282,8 +321,10 @@ fn rain_of(row: &SpellData, sources: &AnimationSources) -> Option<SpellRain> {
             .map(Box::new),
         ..SpellRow::of_shot(
             id,
-            volumes.and_then(SlicePulses::stands_ms),
-            volumes.map_or_else(Vec::new, |volumes| volumes.for_spell(&own)),
+            volumes.and_then(SlicePulses::life_ms),
+            volumes.map_or_else(Default::default, |volumes| {
+                (volumes.for_spell(&own), volumes.shot_gifts(&own))
+            }),
         )
     };
     SpellRain::of_data(row, shot)
@@ -863,7 +904,7 @@ pub fn build_abilities(
     rows: &BundleRows,
     tables: &Tables,
 ) -> (PlayerAbilities, PlayerAbilitiesReport) {
-    let mut skipped = Vec::new();
+    let mut skipped = sources.volume_faults.clone();
     let inputs = input_names(sources, &mut skipped);
     let data = AbilityRows::of(tables);
     let any_weapon = every_tag(sources, rows);
@@ -1005,6 +1046,7 @@ mod tests {
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
+            volume_faults: Vec::new(),
             structure_slices: BTreeSet::new(),
             thrown: ThrownSources::default(),
             input_files: HashMap::new(),

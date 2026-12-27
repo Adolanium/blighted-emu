@@ -13,36 +13,51 @@
 //! The chest's variant names the lock's slice and variant. The first states are the rest states of
 //! the slice's components ([`crate::slice_states`]); the delayed events are those that the state
 //! entities `Healthy` and `Depleted` reach ([`crate::gatherable_states`]).
+//!
+//! some of the same events start a spawner: the encounter of a tomb, whose stage brings its guard
+//! ([`read_guards`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::layout::{ContentLayout, LOOT_LOCKS};
-use nw_content::loot_locks::{LockDelay, LockKind, LootLock, LootLocks};
+use nw_content::loot_locks::{LockDelay, LockGuard, LockKind, LootLock, LootLocks};
+use nw_content::slice_signals::SpawnRow;
 use nw_content::variation_rows::VariationRows;
 use nw_formats::asset_catalog::SLICES_FOLDER;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
 use nw_messages::{
     BundleMember, DEPLETED_GATHERABLE, DelayedEventState, HEALTHY_GATHERABLE, MemberState,
 };
+use nw_world::area_levels::{AreaLevels, AreaPostfixes, areas_near};
 use nw_world::camps::POSITION;
 use nw_world::capitals::capital_id;
-use nw_world::level_script::{VARIATION_DATA_TYPE, pak_path};
+use nw_world::level_script::{
+    EncounterManager, SliceScript, Transform, VARIATION_DATA_TYPE, pak_path,
+};
 use nw_world::prefab_slices::GATHERABLE_CONTROLLER;
-use nw_world::records::WorldFile;
+use nw_world::random_encounters::SceneMob;
+use nw_world::records::{VitalsSpawn, WorldFile};
 use nw_world::slice_components::{ReplicatedComponent, replicated_components};
 
 use crate::collision::PakIndex;
-use crate::dungeon_scripts::PakSlices;
+use crate::dungeon_scripts::{PakSlices, SliceSource, read_script, vitals_levels};
 use crate::error::ToolError;
 use crate::gatherable_states::{gatherable_states, way_events};
+use crate::random_encounters::{scene_mob, take_area_values};
 use crate::slice_events::{EventSlice, Happening, SliceTimelines};
 use crate::slice_states::{INTERACT, member, rest_state};
+use crate::spell_volumes::signals::comes_out;
 use crate::war_forts::Slice;
+use crate::world::{area_levels, area_postfixes};
 
 /// The name of the chest slice whose lock the server spawns.
 const LOCK_CHEST: &str = "Master_LootLock";
+/// the scale of a chest
+const UNSCALED: f32 = 1.0;
 /// A delayed event that rests has run already (Observed: every delayed event on the cards of 25
 /// kinds of lock, but the first card of a few that had not been opened since their server began).
 const RESTS_DONE: DelayedEventState = DelayedEventState {
@@ -59,6 +74,8 @@ pub struct LootLocksReport {
     pub kinds: usize,
     /// Its locks.
     pub locks: usize,
+    /// the guards that come out of them
+    pub guards: usize,
     /// The lock slices that chests name but the paks do not have, or that nobody can open.
     pub missing: BTreeSet<String>,
 }
@@ -69,9 +86,31 @@ struct NamedLock {
     variant: Option<String>,
 }
 
+/// a guard of a lock slice, as read.
+#[derive(Debug, Clone)]
+struct ReadGuard {
+    after_s: f32,
+    stays_s: Option<f32>,
+    /// the slice whose spawner `spawner` gives it its rows
+    script: Arc<SliceScript>,
+    spawner: u64,
+    /// the place of that slice, from the place of the lock
+    place: Transform,
+}
+
+/// what gives a guard its rows and its level
+struct GuardRows<'a> {
+    levels: AreaLevels,
+    postfixes: AreaPostfixes,
+    /// the level of each vitals row, by lower-case row
+    row_levels: HashMap<String, u32>,
+    vitals: &'a [VitalsSpawn],
+}
+
 /// A lock slice, as read.
 struct ReadLock {
     kind: LockKind,
+    guards: Vec<ReadGuard>,
     /// The gatherable of the slice itself.
     gatherable: Option<String>,
     /// The component number and the table of its variation.
@@ -105,6 +144,12 @@ pub fn build_loot_locks(
     let by_variant = named_locks(tables);
     let rules = variant_rules(tables);
     let variants = VariationRows::from_tables(tables);
+    let rows = GuardRows {
+        levels: area_levels(tables),
+        postfixes: area_postfixes(tables),
+        row_levels: vitals_levels(tables),
+        vitals: &world.vitals,
+    };
     let chests: Vec<_> = world
         .capitals
         .iter()
@@ -117,6 +162,8 @@ pub fn build_loot_locks(
     let wanted: BTreeSet<String> = chests.iter().map(|(_, lock)| lock.slice.clone()).collect();
     let assets = index.slice_assets(SLICES_FOLDER)?;
     let mut timelines = SliceTimelines::new(PakSlices::new(index));
+    let mut slices = PakSlices::new(index);
+    let mut unread = Vec::new();
     let mut report = LootLocksReport::default();
     let mut file = LootLocks::default();
     let mut read: BTreeMap<String, (usize, ReadLock)> = BTreeMap::new();
@@ -127,9 +174,10 @@ pub fn build_loot_locks(
         let Some((asset, _)) = assets.get(&path) else {
             continue;
         };
-        let Some(lock) = read_lock(&slice, &timelines, &variants, hex::encode(asset))? else {
+        let Some(mut lock) = read_lock(&slice, &timelines, &variants, hex::encode(asset))? else {
             continue;
         };
+        lock.guards = read_guards(&slice, &timelines, &mut slices, &mut unread)?;
         read.insert(path, (0, lock));
     }
     for (place, (_, (kind, lock))) in read.iter_mut().enumerate() {
@@ -139,6 +187,7 @@ pub fn build_loot_locks(
     report.missing = wanted
         .into_iter()
         .filter(|path| !read.contains_key(path))
+        .chain(unread)
         .collect();
     for (capital, named) in chests {
         let (Some((kind, lock)), Some(id)) = (read.get(&named.slice), capital_id(&capital.id))
@@ -169,6 +218,7 @@ pub fn build_loot_locks(
             })
             .map(|state| state.encode().map(hex::encode))
             .transpose()?;
+        let place = Transform::placed(capital.position, capital.rotation, UNSCALED);
         file.locks.push(LootLock {
             capital: id,
             kind: *kind,
@@ -177,11 +227,13 @@ pub fn build_loot_locks(
             gatherable: gatherable.clone(),
             variation,
             required: required(own.or_else(|| lock.variant.as_deref().and_then(rule)), lock),
+            guards: rows.guards(&lock.guards, &place),
         });
     }
     report.path = layout.level_file(LOOT_LOCKS, level);
     report.kinds = file.kinds.len();
     report.locks = file.locks.len();
+    report.guards = file.locks.iter().map(|lock| lock.guards.len()).sum();
     file.write(&report.path)?;
     Ok(report)
 }
@@ -291,6 +343,7 @@ fn read_lock(
     };
     Ok(Some(ReadLock {
         kind,
+        guards: Vec::new(),
         gatherable: slice
             .script
             .entity(opened_part.entity_id)
@@ -299,6 +352,141 @@ fn read_lock(
         variant: text(shown, "m_selectedVariant"),
         required: text(of_class(INTERACT), "m_requiredAchievementOverride"),
     }))
+}
+
+/// the guards of the lock slice `slice`: the opening starts a spawner, the slice it spawns is an
+/// encounter, and the stages of that bring the slices whose spawners name the guards.
+///
+/// Observed (build 25810808): `worldevent_io_legionstonetomb_16bs03b` starts its spawner 1.5 s after
+/// it opened, that spawns `enc_worldevent_legionstonetomb_a_16bs03b`, and its first stage spawns one
+/// `worldevent_ai_legionstonetomb_a_16bs03b` at `sp01`
+fn read_guards(
+    slice: &Slice,
+    timelines: &SliceTimelines<'_>,
+    slices: &mut impl SliceSource,
+    unread: &mut Vec<String>,
+) -> Result<Vec<ReadGuard>, ToolError> {
+    let events = EventSlice::new(&slice.root, &slice.script, &timelines.layers);
+    let states = gatherable_states(&events, |_| true);
+    let mut guards = Vec::new();
+    for event in way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE) {
+        for (what, after_s) in events.happens(event) {
+            let Happening::Reached { entity, kind } = what else {
+                continue;
+            };
+            let own = slice.script.entity(entity);
+            let own = own.filter(|own| comes_out(own, kind));
+            let named = own.and_then(|own| own.spawner.as_ref()?.slice.as_ref());
+            let Some(named) = named else {
+                continue;
+            };
+            let path = slices.asset_path(named)?;
+            let Some(script) = read_script(slices, &path, unread)? else {
+                continue;
+            };
+            let place = slice.script.placement_of(entity);
+            guards.extend(guards_of(&script, after_s, &place, slices, unread)?);
+        }
+    }
+    Ok(guards)
+}
+
+/// the guards that the encounter `script` brings, which stands at `place` `after_s` after its lock
+/// opened
+fn guards_of(
+    script: &SliceScript,
+    after_s: f32,
+    place: &Transform,
+    slices: &mut impl SliceSource,
+    unread: &mut Vec<String>,
+) -> Result<Vec<ReadGuard>, ToolError> {
+    let mut guards = Vec::new();
+    let mut managers = script
+        .entities
+        .iter()
+        .filter_map(|own| own.manager.as_ref());
+    let Some(manager) = managers.next().filter(|manager| manager.auto_activate) else {
+        return Ok(guards);
+    };
+    let first = manager.stages.first().and_then(|id| script.entity(*id));
+    let Some(first) = first.and_then(|own| own.stage.as_ref()) else {
+        return Ok(guards);
+    };
+    let stays_s = stays_s(script, manager);
+    for spawn in &first.spawns {
+        let Some(named) = &spawn.slice else {
+            continue;
+        };
+        let path = slices.asset_path(named)?;
+        let Some(brought) = read_script(slices, &path, unread)? else {
+            continue;
+        };
+        let count = usize::try_from(spawn.count).unwrap_or(usize::MAX);
+        for location in spawn.locations.iter().take(count) {
+            let spawners = brought.entities.iter().filter(|own| own.variant.is_some());
+            guards.extend(spawners.map(|own| ReadGuard {
+                after_s: after_s + whole_s(spawn.delay_s),
+                stays_s,
+                script: Arc::clone(&brought),
+                spawner: own.id,
+                place: place.then(&script.placement_of(*location)),
+            }));
+        }
+    }
+    Ok(guards)
+}
+
+/// how long the encounter `script` of `manager` stands when nobody kills its guard: the time limits
+/// of its stages, then its grace period; `None` when its first stage has none.
+///
+/// Observed (retail): the encounter of a tomb went 20.0 s after its guard died, the 10 s of its
+/// second stage and its 10 s of grace
+fn stays_s(script: &SliceScript, manager: &EncounterManager) -> Option<f32> {
+    let limit = |id: &u64| {
+        let stage = script.entity(*id)?.stage.as_ref()?;
+        let limits = stage.objectives.iter().map(|goal| goal.time_limit_s);
+        limits.filter(|limit_s| *limit_s > 0).max()
+    };
+    manager.stages.first().and_then(limit)?;
+    let stages: u32 = manager.stages.iter().filter_map(limit).sum();
+    Some(whole_s(stages + manager.grace_period_s))
+}
+
+/// `seconds` as a time
+fn whole_s(seconds: u32) -> f32 {
+    f32::from(u16::try_from(seconds).unwrap_or(u16::MAX))
+}
+
+impl GuardRows<'_> {
+    /// the guards `read` of a lock that stands at `lock`
+    fn guards(&self, read: &[ReadGuard], lock: &Transform) -> Vec<LockGuard> {
+        let mob_of = |guard: &ReadGuard| {
+            let own = guard.script.entity(guard.spawner)?;
+            scene_mob(&guard.script, own, &lock.then(&guard.place))
+        };
+        let guards = read.iter();
+        let guards = guards.filter_map(|guard| Some(self.guard(guard, mob_of(guard)?)));
+        guards.collect()
+    }
+
+    /// the guard `guard` as the mob `mob`; one without a level takes that of its row
+    fn guard(&self, guard: &ReadGuard, mut mob: SceneMob) -> LockGuard {
+        take_area_values([&mut mob], (&self.levels, &self.postfixes), self.vitals);
+        let own_level = Some(mob.level).filter(|level| *level > 0);
+        let row_level = || self.row_levels.get(&mob.vitals_id.to_lowercase()).copied();
+        LockGuard {
+            after_s: guard.after_s,
+            stays_s: guard.stays_s,
+            row: SpawnRow {
+                vitals_id: lowercase_crc32(&mob.vitals_id),
+                category_id: lowercase_crc32(&mob.category_id),
+                level: own_level.or_else(row_level).unwrap_or_default(),
+            },
+            position: mob.position,
+            yaw_rad: mob.yaw_rad,
+            territory_ids: areas_near(self.vitals, &mob.position).to_vec(),
+        }
+    }
 }
 
 /// The first states of a lock's components. Its place is its chest's, and its interact state
@@ -326,7 +514,166 @@ fn first_members(
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::objectstream::Element;
+    use nw_world::level_script::{
+        AssetRef, EncounterStage, Objective, ObjectiveKind, ScriptEntity, SpawnDefinition, Spawner,
+        VitalsVariant,
+    };
+
     use super::*;
+    use crate::dungeon_scripts::DungeonScriptsBuildError;
+
+    const GUARD_SLICE: &str = "slices/test/worldevent_ai_tomb.dynamicslice";
+    const GHOST: &str = "Ghost_Charred_62";
+    const GHOST_CATEGORY: &str = "Ghost_Charred_16BS04c";
+    const GHOST_LEVEL: u32 = 62;
+
+    /// slices that a test wrote
+    struct Written(HashMap<String, SliceScript>);
+
+    impl SliceSource for Written {
+        fn root(&mut self, _path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
+            Ok(None)
+        }
+
+        fn script(
+            &mut self,
+            path: &str,
+        ) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+            Ok(self.0.get(path).cloned().map(Arc::new))
+        }
+    }
+
+    fn stage(id: u64, time_limit_s: u32, spawns: Vec<SpawnDefinition>) -> ScriptEntity {
+        ScriptEntity {
+            id,
+            stage: Some(EncounterStage {
+                spawns,
+                objectives: vec![Objective {
+                    time_limit_s,
+                    succeed_on_timeout: true,
+                    failure: false,
+                    kind: ObjectiveKind::TeamWipe,
+                }],
+                ..EncounterStage::default()
+            }),
+            ..ScriptEntity::default()
+        }
+    }
+
+    /// `enc_worldevent_fm_1617`: its first stage brings one guard and has `limit_s`, the second waits
+    /// 10 s, and 10 s of grace end it
+    fn tomb_encounter(limit_s: u32) -> SliceScript {
+        const MANAGER: u64 = 1;
+        const FIRST: u64 = 2;
+        const CLEANUP: u64 = 3;
+        const PLACE: u64 = 4;
+        const TEN_S: u32 = 10;
+        let spawn = SpawnDefinition {
+            slice: Some(AssetRef {
+                path: GUARD_SLICE.to_owned(),
+                ..AssetRef::default()
+            }),
+            count: 1,
+            locations: vec![PLACE],
+            ..SpawnDefinition::default()
+        };
+        SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: MANAGER,
+                    manager: Some(EncounterManager {
+                        auto_activate: true,
+                        grace_period_s: TEN_S,
+                        stages: vec![FIRST, CLEANUP],
+                        ..EncounterManager::default()
+                    }),
+                    ..ScriptEntity::default()
+                },
+                stage(CLEANUP, TEN_S, Vec::new()),
+                stage(FIRST, limit_s, vec![spawn]),
+                ScriptEntity {
+                    id: PLACE,
+                    local: moved([1.0, 0.0, 0.0]),
+                    ..ScriptEntity::default()
+                },
+            ],
+        }
+    }
+
+    fn moved(translation: [f64; 3]) -> Transform {
+        Transform {
+            translation,
+            ..Transform::default()
+        }
+    }
+
+    /// the slice whose spawner gives the guard its rows
+    fn guard_slice() -> Written {
+        let own = ScriptEntity {
+            id: 1,
+            spawner: Some(Spawner::default()),
+            variant: Some(VitalsVariant {
+                vitals_id: GHOST.to_owned(),
+                category_id: GHOST_CATEGORY.to_owned(),
+                ..VitalsVariant::default()
+            }),
+            ..ScriptEntity::default()
+        };
+        let script = SliceScript {
+            entities: vec![own],
+        };
+        Written(HashMap::from([(GUARD_SLICE.to_owned(), script)]))
+    }
+
+    fn guards_in(encounter: &SliceScript) -> Vec<ReadGuard> {
+        const AFTER_S: f32 = 1.5;
+        let place = moved([0.0, 0.0, 2.0]);
+        let (mut slices, mut unread) = (guard_slice(), Vec::new());
+        let guards = guards_of(encounter, AFTER_S, &place, &mut slices, &mut unread);
+        assert!(unread.is_empty(), "{unread:?}");
+        guards.expect("reads")
+    }
+
+    /// retail (1011, 977, 709): the cards of the guards of `enc_worldevent_fm_1617` have level 62 and
+    /// this category
+    #[test]
+    fn the_first_stage_of_a_tombs_encounter_brings_its_guard() {
+        const LIMIT_S: u32 = 360;
+        let guards = guards_in(&tomb_encounter(LIMIT_S));
+        let area = VitalsSpawn {
+            territory_ids: vec![16],
+            ..VitalsSpawn::default()
+        };
+        let rows = GuardRows {
+            levels: AreaLevels::of([]),
+            postfixes: AreaPostfixes::of([], [""; 0]),
+            row_levels: HashMap::from([(GHOST.to_lowercase(), GHOST_LEVEL)]),
+            vitals: &[area],
+        };
+        assert_eq!(
+            rows.guards(&guards, &moved([10.0, 20.0, 30.0])),
+            [LockGuard {
+                after_s: 1.5,
+                stays_s: Some(380.0),
+                row: SpawnRow {
+                    vitals_id: lowercase_crc32(GHOST),
+                    category_id: lowercase_crc32(GHOST_CATEGORY),
+                    level: GHOST_LEVEL,
+                },
+                position: [11.0, 20.0, 32.0],
+                yaw_rad: 0.0,
+                territory_ids: vec![16],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_guard_whose_stage_has_no_time_limit_stays() {
+        let guards = guards_in(&tomb_encounter(0));
+        assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].stays_s, None);
+    }
 
     /// Buried treasure 08_01: its row names its own page, its interact component a page that no
     /// table has. A glyph chest has no row and asks by its interact component.
@@ -336,6 +683,7 @@ mod tests {
         const INTERACT_PAGE: &str = "Lore_unlock_Tales_of_Elysian_Wilds_Title_01_01";
         let lock = ReadLock {
             kind: LockKind::default(),
+            guards: Vec::new(),
             gatherable: None,
             variation: None,
             variant: None,

@@ -41,6 +41,10 @@
 //! flies straight at the slice's speed (Observed: one retail bomb at 20 m/s down, with the
 //! gravity of 10 of the near end).
 //!
+//! **Landing.** what a shot leaves ([`nw_ai::data::Landing`]) comes where it lands and hurts by
+//! itself. it stands on when its shooter dies; one that goes with its shot ends with the entity of
+//! that. Observed (retail): 6 of 6 pools stood on after their archer, up to 16 s
+//!
 //! **Impact.** A slice that spawns a slice with a damage area where it hits
 //! ([`nw_ai::data::ProjectileImpact`]) explodes where it lands, hit or miss: the impact's entity
 //! (card, ownership, position and its delayed events) spawns there and its row hits each player
@@ -49,12 +53,12 @@
 //! hits of 0); retail sent its explosion's card (`corrupted_miner_bomb_explosion`) 36 to 58 ms
 //! after the one hit the player took of `Drowned_Miner_Bomb_Explosion` (coefficient 1: 295.86,
 //! a fifth of it 60.3 for the grenadier's torch swing, `12a_msq_22` 135.678 s), and 5 misses
-//! each spawned an explosion. Inferred: a player the shot's own hit landed on takes no impact
-//! hit (retail's anchor flew on past the player it hit and landed 5 m away, newchar-retail
-//! 1247.990 s; the sim's shot ends at the player); the impact entity stays until its last
-//! delayed event ends (the slice's `destroy`); an impact's hit needs its mob alive.
+//! each spawned an explosion. a player whom the shot itself hit takes the explosion too: 1,146 of
+//! an ice arrow and 421 of its blast 2 ms later (909), 2,319 twice of a shard spike (1011).
+//! Inferred: the impact entity stays until its last delayed event ends (the slice's `destroy`);
+//! an impact's hit needs its mob alive.
 
-use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
+use nw_ai::data::{DelayedEvent, Landing, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::{Flight, ShapeKind};
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::DeathActivity;
@@ -77,6 +81,7 @@ use super::hit_shape::{PLAYER_CAPSULE, SweptShape, turn};
 use super::mob_timeline::yaw_toward;
 use super::projectile::{AimLine, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
+use super::slice_signals::Bringer;
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
 use super::turrets::HeldHit;
 use crate::combat::AttackOutcome;
@@ -105,6 +110,10 @@ pub(super) struct MobShot {
     entity: Option<u64>,
     /// What it spawns and hits with where it lands, and the yaw it flew along.
     impact: Option<(ProjectileImpact, f32)>,
+    /// what stands where it lands, and that yaw
+    lands: Option<(Landing, f32)>,
+    /// how long its entity stands on once it landed
+    stuck_ms: u64,
 }
 
 /// How a lobbed throw flies ([`lob`]).
@@ -135,12 +144,9 @@ fn lob(from: Position, to: Position, lob_m: f32, gravity_mps2: f32) -> Option<Lo
     })
 }
 
-/// The flight of a projectile a clip names no slice for: straight at the clip's
-/// `ProjectileSpeed`, the speed its aim leads with, until it passes the attack's range. Inferred:
-/// the ranged attack database's own flight fields are not named (`AI_Risen_Vomit_Ball` `Basic`:
-/// not a hit scan, range 100 m, radius 0.3 m, and unnamed speeds of 100). Without it the risen
-/// regurgitator's `AVOMIT` and `Attack_Throw` clips (`ProjectileSpeed` 15 and 30, no
-/// `SliceOverride`) fired nothing: "mob projectile flight missing" (live 2026-11-12 13:24:26).
+/// The flight of a shot whose clip names no slice and whose mob has no ammo for it: straight at the
+/// clip's `ProjectileSpeed`, the speed its aim leads with, until it passes the attack's range.
+/// Inferred: retail shows no such shot.
 fn straight_flight(speed_mps: f32, range_m: f32) -> Flight {
     Flight {
         base_speed_mps: speed_mps,
@@ -233,6 +239,8 @@ pub(super) struct RowHit<'a> {
     pub unblockable: bool,
     /// [`Strike::spares_downed`]
     pub spares_downed: bool,
+    /// the thing of the mob that the hit names in its place
+    pub thing: Option<u64>,
 }
 
 impl<'a> RowHit<'a> {
@@ -245,6 +253,7 @@ impl<'a> RowHit<'a> {
             beam_block: None,
             unblockable: false,
             spares_downed: false,
+            thing: None,
         }
     }
 
@@ -424,12 +433,13 @@ impl SimWorld {
         let flight = if attack.hit_scan {
             None
         } else {
-            let flight = match clip.slice.as_deref() {
-                Some(slice) => data.projectile_flight(slice),
-                None => clip
-                    .speed_mps
-                    .map(|speed_mps| straight_flight(speed_mps, attack.range_m)),
-            };
+            let of_slice = clip.slice.as_deref();
+            let of_slice = of_slice.and_then(|slice| data.projectile_flight(slice));
+            // the slice of an ammo can have no flight of its own
+            let flight = of_slice.or_else(|| {
+                let speed_mps = clip.speed_mps?;
+                Some(straight_flight(speed_mps, attack.range_m))
+            });
             if flight.is_none() {
                 tracing::warn!(
                     mob = intent.mob,
@@ -481,6 +491,10 @@ impl SimWorld {
             }
             _ => None,
         };
+        let lands = entity.as_ref().and_then(|entity| entity.lands);
+        let stuck_s = entity
+            .as_ref()
+            .map_or(0.0, |entity| entity.stuck_lifetime_s);
         self.mob_shots.push(MobShot {
             mob: intent.mob,
             target: intent.target,
@@ -493,6 +507,8 @@ impl SimWorld {
             impact: entity
                 .and_then(|entity| entity.impact)
                 .map(|impact| (impact, yaw_toward(way.muzzle, aim))),
+            lands: lands.map(|thing| (thing, yaw_toward(way.muzzle, aim))),
+            stuck_ms: whole_ms(stuck_s).saturating_add(AFTER_END_MS),
         });
     }
 
@@ -564,11 +580,15 @@ impl SimWorld {
             );
             return None;
         };
+        let ammo = strike.ranged.as_ref().and_then(|clip| clip.ammo.as_ref());
         let state = ProjectileState {
             velocity: Some(way.velocity),
             gravity_override: way.gravity_mps2,
             owner: Some(facet_entity(intent.mob)),
             ranged_attack: Some(stream.index),
+            thrown_weapon: ammo
+                .and_then(|item| self.content.kits.item(item))
+                .map(|item| item.item_index),
             damage_table: Some(lowercase_crc32(&strike.table)),
             damage_row: Some(row),
             ..ProjectileState::default()
@@ -606,21 +626,39 @@ impl SimWorld {
                     None => self.shot_entity_impact(entity, None, shot.aim, now_ms),
                 }
             }
+            let leaves = shot.impact.is_some() || shot.lands.is_some();
             let own_hit = met
-                .filter(|_| shot.impact.is_none() || !shot.style.is_harmless())
+                .filter(|_| !(leaves && shot.style.is_harmless()))
                 .and_then(|_| {
                     self.land_mob_hit(shot.target, shot.mob, shot.amount, shot.style, now_ms)
                 });
-            let spared = own_hit
-                .as_ref()
-                .filter(|outcome| matches!(outcome, AttackOutcome::Hit { .. }))
-                .map(|_| shot.target);
             outcomes.extend(own_hit);
+            if let Some((landing, yaw)) = shot.lands {
+                self.leave_landing(&shot, (landing, yaw), now_ms);
+            }
             if let Some((impact, yaw)) = &shot.impact {
-                outcomes.extend(self.land_impact(&shot, (impact, *yaw), spared, now_ms));
+                outcomes.extend(self.land_impact(&shot, (impact, *yaw), now_ms));
             }
         }
         outcomes
+    }
+
+    /// `landing` of `shot` comes where that landed, turned to `yaw`
+    fn leave_landing(&mut self, shot: &MobShot, (landing, yaw): (Landing, f32), now_ms: u64) {
+        let bringer = Bringer {
+            landed: true,
+            lasts_ms: landing.goes_with_shot.then_some(shot.stuck_ms),
+            ..Bringer::mob(shot.mob)
+        };
+        let is_thing = self.bring_thing(&landing.asset, (shot.aim, yaw), bringer, now_ms);
+        // retail (993 and 1007): of 14 shots of dead shooters no creature came
+        if !is_thing && self.stands(shot.mob) {
+            // a creature, as the fiend of the swamp beast's egg
+            let Position { x, y, z } = shot.aim;
+            let z = self.mob_ground.floor_at(x, y, z).unwrap_or(z);
+            let stands = vec![(Position { x, y, z }, yaw)];
+            self.mobs.bring_out(shot.mob, landing.asset, stands, now_ms);
+        }
     }
 
     /// Where the target of `shot` stands when its body is on the shot's way; `None` when the
@@ -640,12 +678,11 @@ impl SimWorld {
     }
 
     /// The impact of `shot` where it landed, turned to `yaw`, at `now_ms`: its entity spawns
-    /// and its row hits each player within its radius but `spared`.
+    /// and its row hits each player within its radius.
     fn land_impact(
         &mut self,
         shot: &MobShot,
         (impact, yaw): (&ProjectileImpact, f32),
-        spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
         let data = self.mobs.ai().data();
@@ -665,17 +702,16 @@ impl SimWorld {
             spares_downed: impact.spares_downed,
         };
         let place = (shot.aim, Some(yaw_rotation(yaw)));
-        self.land_area_impact(shot.mob, place, &area, spared, now_ms)
+        self.land_area_impact(shot.mob, place, &area, now_ms)
     }
 
     /// The area impact `impact` of mob `mob` at `at`, turned by `turn` when it has a turn, at
-    /// `now_ms`: its entity spawns and its row hits each player within its radius but `spared`.
+    /// `now_ms`: its entity spawns and its row hits each player within its radius.
     pub(super) fn land_area_impact(
         &mut self,
         mob: u64,
         (at, turn): (Position, Option<Rotation>),
         impact: &AreaImpact<'_>,
-        spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
         self.spawn_impact_slice(&impact.slice, (at, turn), now_ms);
@@ -683,7 +719,6 @@ impl SimWorld {
             .players_within(at, impact.radius_m)
             .into_iter()
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
-            .filter(|number| Some(*number) != spared)
             .collect();
         let row = RowHit {
             spares_downed: impact.spares_downed,
@@ -862,6 +897,7 @@ impl SimWorld {
         let defender = self.player_by_number(target);
         let (amount, mut style, _) = self.mob_intent_hit(&intent, None, defender)?;
         style.blockable &= !row.unblockable;
+        style.thing = row.thing;
         self.land_mob_hit(target, mob, amount, style, now_ms)
     }
 
@@ -1055,8 +1091,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A clip without a projectile slice flies at its own `ProjectileSpeed` (the risen
-    /// regurgitator's `AVOMIT`, live 2026-11-12: "mob projectile flight missing" and no shot).
+    /// a shot with no slice of its clip or of its ammo flies at its clip's `ProjectileSpeed`
     #[test]
     fn a_shot_without_a_slice_flies_at_its_clip_speed() {
         let mut world = range();
@@ -1142,6 +1177,7 @@ pub(super) mod tests {
     use crate::combat::test_support::{TEST_MOB, test_player_attacks, test_source};
     use crate::config::tests::committed;
     use crate::mob_ai::test_support::{TEST_RANGED_PROFILE, test_ai_data, test_ai_with};
+    use crate::world::encounter_roots::EncounterObjects;
     use crate::world::tests::{MANY, MAX_PLAYERS, settings, world_with_combat};
 
     /// The grenadier's bomb row (coefficient 0) and its explosion's (coefficient 1), made-up
@@ -1257,6 +1293,7 @@ pub(super) mod tests {
                     delay_s: EXPLOSION_DELAY_S,
                 }],
             }),
+            lands: None,
         }
     }
 
@@ -1269,6 +1306,7 @@ pub(super) mod tests {
             stuck_lifetime_s: 2.5,
             ownership_component: None,
             impact: None,
+            lands: None,
         }
     }
 
@@ -1387,6 +1425,103 @@ pub(super) mod tests {
         assert_eq!(explosion_hits(None), (1, true), "one hit, the explosion's");
         assert_eq!(explosion_hits(Some(1.6)), (1, true), "within 2 m");
         assert_eq!(explosion_hits(Some(3.0)), (0, false), "beyond 2 m");
+    }
+
+    /// retail: 1297 (`Arrow_AI`) under the arrows of the archers, nothing under a slice without ammo
+    #[test]
+    fn a_shot_sends_the_number_of_its_ammo() {
+        const ARROW: &str = "Arrow_AI";
+        let kits = crate::world::gear::tests::kits_with(&[(ARROW, "Ammo+Arrow")]);
+        let number = kits.item(ARROW).expect("the arrow").item_index;
+        let mut world = range_with(data_with(anchor, None));
+        world.content = Arc::new(crate::player_content::PlayerContent {
+            kits,
+            ..crate::player_content::PlayerContent::default()
+        });
+        for (ammo, wanted) in [(Some(ARROW), Some(number)), (None, None)] {
+            let mut shot = shot_at(Some(TEST_RANGED_ITEM));
+            let strike = shot.strike.as_mut().expect("a strike");
+            strike.ranged.as_mut().expect("a clip").ammo = ammo.map(str::to_owned);
+            world.mob_hits(vec![(shot, None)], NOW);
+            let flying = world.mob_shots.last().and_then(|shot| shot.entity);
+            let members = world.stations.members(flying.expect("an entity"));
+            let states = members.expect("its members").iter();
+            let sent: Vec<Option<u32>> = states
+                .filter_map(|member| match &member.state {
+                    MemberState::Projectile(state) => Some(state.thrown_weapon),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, [wanted]);
+        }
+    }
+
+    /// retail (548, 1790426828048): the unstable tissue of Fulgoris came out where his shot landed,
+    /// not before
+    #[test]
+    fn a_shot_brings_its_thing_where_it_lands() {
+        const TISSUE: &str = nw_content::tree_things::BROUGHT_THINGS[9];
+        const TISSUE_ASSET: [u8; 16] = [9; 16];
+        const NEAR_M: f32 = 0.05;
+        let shot = |data: &mut AiData| ProjectileEntity {
+            lands: Some(Landing {
+                asset: TISSUE_ASSET,
+                goes_with_shot: false,
+            }),
+            ..anchor(data)
+        };
+        let mut world = range_with(data_with(shot, Some(GRENADIER_ARC)));
+        let table = serde_json::json!({ "props": [{
+            "asset": hex(&TISSUE_ASSET),
+            "slice": TISSUE,
+            "members": [],
+        }]});
+        let table = nw_content::town_props::TownProps::parse(&table.to_string()).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+        world.mob_hits(vec![(bomb_throw(), None)], NOW);
+        let (aim, land_ms) = (world.mob_shots[0].aim, world.mob_shots[0].land_ms);
+        let stands = |world: &SimWorld| {
+            let mut near = world.encounter_objects.numbers_near(aim, NEAR_M);
+            near.next().is_some()
+        };
+        world.mob_shots_due(land_ms - 1);
+        assert!(!stands(&world));
+        let hits = world.mob_shots_due(land_ms);
+        assert!(stands(&world));
+        assert!(hits.is_empty(), "its own row does no damage");
+    }
+
+    /// retail (993 and 1007): of 14 shots of dead shooters no creature came
+    #[test]
+    fn a_shot_of_a_dead_shooter_brings_no_creature() {
+        const EGG: [u8; 16] = [8; 16];
+        let shot = |data: &mut AiData| ProjectileEntity {
+            lands: Some(Landing {
+                asset: EGG,
+                goes_with_shot: false,
+            }),
+            ..anchor(data)
+        };
+        for (dead, orders) in [(false, 1), (true, 0)] {
+            let mut world = range_with(data_with(shot, Some(GRENADIER_ARC)));
+            world.mob_hits(vec![(bomb_throw(), None)], NOW);
+            let (mob, land_ms) = (world.mob_shots[0].mob, world.mob_shots[0].land_ms);
+            if dead {
+                let shooter = world.mobs.get_mut(mob).expect("the shooter");
+                shooter.health.take(u32::MAX);
+            }
+            world.mob_shots_due(land_ms);
+            assert_eq!(world.mobs.take_thing_orders().len(), orders);
+        }
+    }
+
+    /// retail (909): an ice arrow took 1,146 and its blast 421 more, 2 ms later
+    #[test]
+    fn a_shot_that_hurts_hits_with_its_blast_too() {
+        let mut world = range_with(data_with(bomb, None));
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        let land_ms = world.mob_shots[0].land_ms;
+        assert_eq!(world.mob_shots_due(land_ms).len(), 2);
     }
 
     /// The bomb flies the lob's time, and its entity holds the card of its slice, the retail

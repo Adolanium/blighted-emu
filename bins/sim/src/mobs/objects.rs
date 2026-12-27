@@ -7,14 +7,17 @@
 //! the thing tagged `YonasCore`, and the core's tree shoots at three things tagged
 //! `MagicLocation`. So these stay objects: no hit, no kill and no corpse comes from them.
 
-use nw_ai::data::SliceTriggerRef;
+use nw_ai::data::{Beam, BeamSource, OwnLink, SliceTriggerRef};
 use nw_ai::value::NameId;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::spell_slices::SliceMark;
 use nw_content::tree_things::{PLACED_MARKS, tree_thing};
 use nw_sim_core::{Ground, Position, Seen, weighted};
 
 use super::{Mobs, PlayerGrid, position_of, ring, seen_of};
-use crate::mob_ai::{MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind};
+use crate::mob_ai::{
+    BeamOrder, BroughtThing, MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind,
+};
 
 /// the entity numbers of [`PLACED_MARKS`]
 const PLACED_MARK_ENTITY_BASE: u64 = 1 << 48;
@@ -34,7 +37,7 @@ pub struct SpawnMark {
     pub share: f32,
 }
 
-/// a thing that a tree makes and that is no creature
+/// a thing that a tree or a clip makes and that is no creature
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThingOrder {
     /// the mob it comes from: `by`, or the mob that spawned the object `by`
@@ -47,6 +50,40 @@ pub struct ThingOrder {
     pub at: Position,
     /// radians
     pub yaw_rad: f32,
+    /// the death of `mob` brings it, so it goes on without that
+    pub alone: bool,
+}
+
+/// a thing of this slice asset that this mob brought
+pub type LetGo = (u64, [u8; ASSET_ID_LEN]);
+
+impl ThingOrder {
+    /// the order for what a clip brings; `mob` and `by` are its fields of the same name
+    pub(super) const fn of(thing: BroughtThing, (mob, by): (u64, u64), alone: bool) -> Self {
+        Self {
+            mob,
+            by,
+            asset: thing.asset,
+            at: thing.at,
+            yaw_rad: thing.yaw_rad,
+            alone,
+        }
+    }
+}
+
+/// a signal that a tree sent to a thing, which it found by its tag (`TriggerRemoteEntity`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSignal {
+    /// the mob or object whose tree sent it
+    pub sender: u64,
+    /// the mob, object, encounter root or thing of a spell that gets it
+    pub target: u64,
+    /// its name
+    pub name: String,
+    /// the clients get the 3135 of the target from [`Mobs::take_triggers`]
+    pub told: bool,
+    /// its own death sent it: what it does goes on on the body
+    pub dying: bool,
 }
 
 /// `off` metres from `at` in the frame of a thing turned `yaw_rad`
@@ -79,6 +116,23 @@ pub struct PlacedObject {
     pub marks: Vec<SpawnMark>,
 }
 
+/// a thing that the slice of a mob sets up as the mob comes
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnThing {
+    /// its slice
+    pub slice: String,
+    /// where it stands
+    pub at: Position,
+    /// its facing, radians
+    pub yaw_rad: f32,
+    /// its size; `None` for one with that of its slice
+    pub scale: Option<f32>,
+    /// how it hangs on the mob, its body in the frame of the mob
+    pub link: Option<OwnLink>,
+    /// the slice asset of one that is a creature
+    pub creature: Option<[u8; ASSET_ID_LEN]>,
+}
+
 /// An object as the trees see it.
 #[derive(Debug, Clone)]
 pub(super) struct ObjectMind {
@@ -101,6 +155,12 @@ pub(super) struct Sent {
     pub(super) launches: Vec<Position>,
     /// its orders to those it spawned
     pub(super) calls: Vec<u32>,
+    pub(super) things: Vec<BroughtThing>,
+    /// the slice asset of each thing whose clip ended
+    pub(super) let_go: Vec<[u8; ASSET_ID_LEN]>,
+    pub(super) creatures: Vec<BroughtThing>,
+    /// the beams that it switched
+    pub(super) beams: Vec<BeamOrder>,
 }
 
 impl Sent {
@@ -113,11 +173,24 @@ impl Sent {
             remote_facts: std::mem::take(&mut thought.remote_facts),
             launches: std::mem::take(&mut thought.launches),
             calls: std::mem::take(&mut thought.calls),
+            things: std::mem::take(&mut thought.things),
+            let_go: std::mem::take(&mut thought.let_go),
+            creatures: std::mem::take(&mut thought.creatures),
+            beams: std::mem::take(&mut thought.beams),
         }
     }
 }
 
 impl SpawnMark {
+    /// `mark` of the slice of a thing at `at` that is turned `yaw_rad`
+    pub fn of(mark: &SliceMark, (at, yaw_rad): (Position, f32)) -> Self {
+        Self {
+            at: turned_off(at, yaw_rad, mark.at),
+            yaw_rad: yaw_rad + mark.yaw_rad,
+            share: mark.share,
+        }
+    }
+
     /// the rolls that pick it
     #[allow(
         clippy::cast_possible_truncation,
@@ -289,6 +362,22 @@ impl Mobs {
         }
     }
 
+    /// the mob that `entity` fights for: the one an object comes from, also by way of another
+    /// object, else itself
+    pub fn master_of(&self, entity: u64) -> u64 {
+        let owner_of = |entity: &u64| self.objects.get(entity).and_then(|object| object.owner);
+        std::iter::successors(Some(entity), owner_of)
+            .last()
+            .unwrap_or(entity)
+    }
+
+    /// the tree of `object` stops: a hit broke it
+    pub fn stop_object(&mut self, object: u64) {
+        if let Some(object) = self.objects.get_mut(&object) {
+            object.mind = None;
+        }
+    }
+
     /// The objects that the slice of mob `owner` spawned.
     pub fn objects_of(&self, owner: u64) -> Vec<u64> {
         self.objects
@@ -307,9 +396,11 @@ impl Mobs {
         Some((self.places(entity)?.0, mind.yaw(), mind.scale()))
     }
 
-    /// The launchers that the slice of mob `entity` sets up: the slice of each, its place and
-    /// its facing, radians.
-    pub fn own_launchers(&self, entity: u64) -> Vec<(String, Position, f32)> {
+    /// what the slice of mob `entity` sets up: its launchers and its things with a tag.
+    ///
+    /// Observed (581, 655, 887, 917, 956 and 997): the places of the slice grow with the mob; the
+    /// vent of a naga of 1.25 stands at 1.25 times its place
+    pub fn own_things(&self, entity: u64) -> Vec<OwnThing> {
         let Some(mind) = self.tree(entity) else {
             return Vec::new();
         };
@@ -323,14 +414,31 @@ impl Mobs {
         let Some((_, at)) = self.places(entity) else {
             return Vec::new();
         };
-        let yaw = mind.yaw();
+        let (yaw, scale) = (mind.yaw(), mind.scale());
+        let grown = |place: [f32; 3]| place.map(|along| along * scale);
         arch.own_launchers
             .iter()
-            .map(|own| {
-                let place = turned_off(at, yaw, own.at);
-                (self.ai.name(own.slice).to_owned(), place, yaw + own.yaw_rad)
+            .map(|own| OwnThing {
+                slice: self.ai.name(own.slice).to_owned(),
+                at: turned_off(at, yaw, grown(own.at)),
+                yaw_rad: yaw + own.yaw_rad,
+                scale: own.scale.map(|own| own * scale),
+                link: own.link.map(|link| OwnLink {
+                    body: grown(link.body),
+                    ..link
+                }),
+                creature: own.creature,
             })
             .collect()
+    }
+
+    /// where the point `off` in the frame of mob `entity` is now, while its card shows
+    pub fn point_of(&self, entity: u64, off: [f32; 3]) -> Option<Position> {
+        Some(turned_off(
+            self.places(entity)?.0,
+            self.facing(entity)?,
+            off,
+        ))
     }
 
     /// The objects as the trees of the others see them.
@@ -357,7 +465,8 @@ impl Mobs {
         (wake_m, now_ms): (f32, u64),
     ) {
         let mut done = Vec::new();
-        for (entity, object) in &mut self.objects {
+        let minds = self.objects.iter_mut();
+        for (entity, object) in minds.filter(|(_, object)| object.mind.is_some()) {
             let seen: Vec<Seen> = players
                 .near(object.at)
                 .filter(|(_, position)| position.horizontal_distance(object.at) <= wake_m)
@@ -392,10 +501,9 @@ impl Mobs {
             };
             self.summon(from, summon, now_ms);
         }
-        self.triggers
-            .extend(sent.triggers.into_iter().map(|trigger| (from, trigger)));
+        self.run_own_triggers(from, sent.triggers, false);
         for (target, trigger) in sent.remote_triggers {
-            self.trigger_remote(target, trigger);
+            self.trigger_remote(from, target, trigger);
         }
         for fact in sent.remote_facts {
             if let Some(mind) = self.mind_mut(fact.mob) {
@@ -404,9 +512,34 @@ impl Mobs {
         }
         self.launch_orders
             .extend(sent.launches.into_iter().map(|at| (from, at)));
+        self.beam_orders
+            .extend(sent.beams.into_iter().map(|order| (from, order)));
         for order in sent.calls {
             self.call(from, order);
         }
+        let mob = self.master_of(from);
+        let brought = sent.things.into_iter();
+        self.thing_orders
+            .extend(brought.map(|thing| ThingOrder::of(thing, (mob, from), false)));
+        self.let_go
+            .extend(sent.let_go.into_iter().map(|asset| (mob, asset)));
+        for creature in sent.creatures {
+            self.bring_creature(from, creature, ground, now_ms);
+        }
+    }
+
+    /// `creature` comes out for `owner`, on the floor
+    pub(super) fn bring_creature(
+        &mut self,
+        owner: u64,
+        creature: BroughtThing,
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) {
+        let at = creature.at;
+        let z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
+        let place = (Position { z, ..at }, creature.yaw_rad);
+        self.bring_out(owner, creature.asset, vec![place], now_ms);
     }
 
     /// where each of what `owner` spawns with `summon` comes out, and its turn: on the marks of
@@ -502,6 +635,39 @@ impl Mobs {
             Some(object) => object.mind.as_ref(),
             None => self.tree(entity),
         }
+    }
+
+    /// whether object `entity` stands and has a tree
+    pub fn thinks(&self, entity: u64) -> bool {
+        let object = self.objects.get(&entity);
+        object.is_some_and(|object| object.mind.is_some())
+    }
+
+    /// whether a thing of slice `asset` has a tree and beams for it
+    pub fn shoots_beams(&self, asset: &[u8; ASSET_ID_LEN]) -> bool {
+        self.ai.archetype_of(asset).is_some_and(|archetype| {
+            let arch = self.ai.arch(archetype);
+            self.ai.has_tree(archetype) && arch.is_some_and(|arch| !arch.beams.is_empty())
+        })
+    }
+
+    /// the beams of the slice of mob or object `entity`, when it runs a tree
+    pub fn beams(&self, entity: u64) -> &[Beam] {
+        let arch = self
+            .mind(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()));
+        arch.map_or(&[][..], |arch| arch.beams.as_slice())
+    }
+
+    /// where `beam` of mob or object `entity` starts at `now_ms`, in its own space
+    pub fn beam_source(&self, entity: u64, beam: &Beam, now_ms: u64) -> Option<BeamSource> {
+        Some(self.mind(entity)?.beam_source(beam, now_ms))
+    }
+
+    /// whom the beams of mob or object `entity` aim at: its own target, else the one of its mob
+    pub fn aims_at(&self, entity: u64) -> Option<u64> {
+        let own = self.mind(entity).and_then(TreeMind::target);
+        own.or_else(|| self.target(self.master_of(entity)))
     }
 }
 
@@ -775,6 +941,52 @@ mod tests {
         assert_eq!(mobs.take_own_deaths(), [(called, death)]);
     }
 
+    /// retail: a swamp beast's call stands with its helper still alive from the last one, no
+    /// cap; each counts for the `Minion_Count` of its owner
+    #[test]
+    fn a_creature_that_a_clip_brings_is_a_minion_of_its_mob() {
+        const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
+        let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
+        let ai = MobAi::new(cannon_data(), AiRates::default(), LookAssets::new());
+        let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
+        let place = Position {
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for _ in 0..2 {
+            let creature = BroughtThing {
+                asset: MINION,
+                at: place,
+                yaw_rad: 0.0,
+            };
+            let sent = Sent {
+                creatures: vec![creature],
+                ..Sent::default()
+            };
+            mobs.reach_others(mob_entity(0), sent, &Flat, 0);
+        }
+        assert!(mobs.take_thing_orders().is_empty());
+        assert_eq!(mobs.living_minions().get(&mob_entity(0)), Some(&2));
+    }
+
+    /// Horus' doom manager brings his dooms: each is a thing of the manager and fights for him
+    #[test]
+    fn a_thing_of_a_thing_fights_for_the_mob() {
+        const DOOM: u64 = ENTITY + 1;
+        let mut mobs = mobs_with(cannon_data(), LookAssets::new(), 0.0);
+        let horus = mob_entity(0);
+        mobs.add_object(&cannon(Some(horus)));
+        mobs.add_object(&PlacedObject {
+            entity: DOOM,
+            ..cannon(Some(ENTITY))
+        });
+        assert_eq!(mobs.objects_of(horus), [ENTITY]);
+        assert_eq!(mobs.objects_of(ENTITY), [DOOM]);
+        assert_eq!(mobs.master_of(DOOM), horus);
+        assert_eq!(mobs.master_of(horus), horus);
+    }
+
     /// the marks of the vent manager of Tempest's Heart from its place (`m_minionSpawnerEntity`),
     /// the second with the share 1 and the others with 0.001. Retail (recording 1029): 36 of 36
     /// minions came out on one, never on that of a vent of the same round; a mark stayed closed
@@ -868,7 +1080,7 @@ mod tests {
     /// height is not that of our floor
     #[test]
     fn the_vent_manager_comes_out_at_the_place_of_its_mark() {
-        let [mark] = PLACED_MARKS;
+        let [mark, _] = PLACED_MARKS;
         let [x, y, z] = mark.at;
         let place = Position { x, y, z };
         let mut data = cannon_data();
@@ -952,12 +1164,23 @@ mod tests {
             slice,
             at: [0.0, AHEAD_M, 1.0],
             yaw_rad: 0.5,
+            scale: None,
+            link: None,
+            creature: None,
         }];
         let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
         let west = std::f32::consts::FRAC_PI_2;
         let mobs = mobs_with(data, looks, west);
-        let own = mobs.own_launchers(mob_entity(0));
-        let [(slice, at, yaw)] = &own[..] else {
+        let own = mobs.own_things(mob_entity(0));
+        let [
+            OwnThing {
+                slice,
+                at,
+                yaw_rad: yaw,
+                ..
+            },
+        ] = &own[..]
+        else {
             panic!("one launcher: {own:?}");
         };
         let (_, home) = mobs.places(mob_entity(0)).expect("the boss");
@@ -965,5 +1188,69 @@ mod tests {
         assert!((at.x - (home.x - AHEAD_M)).abs() < 1e-3, "{at:?}");
         assert!((at.y - home.y).abs() < 1e-3 && (at.z - home.z - 1.0).abs() < 1e-3);
         assert!((yaw - west - 0.5).abs() < 1e-5);
+    }
+
+    /// retail (581, 655 and 917): the fire naga is 1.25 of her slice, home at (777.42, 595.77,
+    /// 221.72) with yaw 45. her vent stands at (773.25, 595.77, 219.61) and its target is 0.83 large
+    #[test]
+    fn the_things_of_a_large_mob_stand_as_far_out_as_it_is_large() {
+        const NAGA_SCALE: f32 = 1.25;
+        const VENT: [f32; 3] = [-2.36, 2.36, -1.7];
+        const VENT_OFF: [f32; 3] = [-4.17, 0.0, -2.11];
+        const TARGET_SCALE: f32 = 0.667;
+        const RETAIL_SCALE: f32 = 0.83;
+        let mut data = cannon_data();
+        let slice = data.intern("slices/vent.dynamicslice");
+        let own = |at, scale, link| OwnLauncher {
+            slice,
+            at,
+            yaw_rad: 0.0,
+            scale,
+            link,
+            creature: None,
+        };
+        let link = OwnLink {
+            index: 2,
+            body: VENT,
+            stays_on_body: false,
+        };
+        data.archetypes[0].own_launchers = vec![
+            own(VENT, None, None),
+            own([0.0; 3], Some(TARGET_SCALE), Some(link)),
+        ];
+        let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
+        let naga = nw_world::records::VitalsSpawn {
+            yaw_rad: std::f32::consts::FRAC_PI_4,
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        };
+        let mut source = crate::combat::test_support::test_source();
+        source.base_types[0].1.scale = NAGA_SCALE;
+        let combat = crate::config::tests::committed().combat_settings(
+            Arc::new(crate::combat::test_support::test_data_of(source)),
+            Arc::from([]),
+            Arc::new(MobAi::new(data, AiRates::default(), looks)),
+            crate::combat::test_support::test_scripts(),
+        );
+        let mut mobs = Mobs::new(vec![naga].into(), &combat);
+        mobs.set_cells(every);
+        let near = |at: Position, home: Position| {
+            let off = [at.x - home.x, at.y - home.y, at.z - home.z];
+            let gaps = off.iter().zip(VENT_OFF).map(|(ours, retail)| ours - retail);
+            assert!(gaps.into_iter().all(|gap| gap.abs() < 0.02), "{off:?}");
+        };
+        let (_, home) = mobs.places(mob_entity(0)).expect("the naga");
+        let own = mobs.own_things(mob_entity(0));
+        let [vent, target] = own.as_slice() else {
+            panic!("two things: {own:?}");
+        };
+        near(vent.at, home);
+        assert_eq!(vent.scale, None);
+        assert_eq!(target.at, home);
+        let scale = target.scale.expect("a size");
+        assert!((scale - RETAIL_SCALE).abs() < 0.01, "{scale}");
+        let hangs = target.link.expect("a link");
+        assert_eq!(hangs.index, 2);
+        let body = mobs.point_of(mob_entity(0), hangs.body).expect("a place");
+        near(body, home);
     }
 }

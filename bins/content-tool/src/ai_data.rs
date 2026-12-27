@@ -21,6 +21,7 @@
 //! - Every targeting profile that a tree or a creature slice names ([`targeting`]).
 
 mod beams;
+mod brought;
 mod hearing;
 mod hit_shapes;
 pub(crate) mod launchers;
@@ -31,12 +32,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nw_ai::data::{
-    AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
-    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EffectRemoval,
-    EntityTrigger, FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid,
-    NavConfig, OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice,
-    RangedAttack, RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef,
-    Vision,
+    AiData, AmmoPlace, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction,
+    CageCondition, Completion, Creature, CreatureAmmo, DamageTableRows, DelayedEvent,
+    EffectActivity, EffectRemoval, EntityTrigger, FacingLength, FacingMode, FragmentCase,
+    FragmentLength, FragmentVariant, Grid, Landing, NavConfig, OutOfReach, ProcWindow,
+    ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream,
+    SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SliceTriggerRef, TagActivity, TagCase, TagEffect,
+    TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -46,7 +48,9 @@ use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
-use nw_content::tree_things::{TREE_THINGS, TreeThing};
+use nw_content::tree_things::{
+    BROUGHT_THINGS, LANDING_CREATURES, TREE_THINGS, TreeThing, comes_as_a_thing,
+};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::caf::Caf;
@@ -65,33 +69,49 @@ use nw_oodle::KrakenDecompressor;
 use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, DAMAGED_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
-    PROJECTILE_COMPONENT_TYPE, SPARES_DOWNED, asset as level_asset,
+    PROJECTILE_COMPONENT_TYPE, SPARES_DOWNED, asset as level_asset, pak_path,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::creature_animations::{
-    ammo_item, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
+    ammo_items, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
+use crate::fight_report::{FightGap, RemovedMoves, fight_gap};
 use crate::later_tree_changes::{LaterChangeError, make_later_changes};
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
 use crate::player_attacks::{
-    RANGED_ATTACK_DATABASE, RANGED_CLIP, ranged_attack_entries, ranged_attacks, root_motion,
-    slice_flight,
+    RANGED_ATTACK_DATABASE, RANGED_CLIP, ammo_slice, ranged_attack_entries, ranged_attacks,
+    root_motion, slice_flight,
 };
 use crate::source::GameSource;
+use crate::spell_slices::slice_paths as spell_slice_paths;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
-use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments};
+use self::brought::{brought_things, comes_with, hit_thing, landing_thing, takes_hit_along};
+use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
-    LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
+    LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_slices,
+    own_spawns,
 };
 use self::targeting::targeting_profiles;
+
+/// the fragment that a creature plays while things hang on its joints (`tendril_leviathan_base`
+/// plays it from the start of the fight to its end).
+///
+/// Observed (404): the lines of sight of the 16 hits on the eyes of both arms pass 0.4 m from the
+/// eyes of its first pose, 0.8 m at the most; they pass 13 m from those of the bind pose.
+///
+/// A creature without it hangs its things as it stands in a fight. Observed (retail, in the frame of
+/// the owner in `Combat_Idle`: right, forward, up): the focus of the mammoth of First Light at (0.0,
+/// 0.34, 7.24) (937, 971), the flower of the hercyne broodmother at (-0.15, -0.7, 2.92) (981, 999,
+/// 1018); in her `Intro_Idle` it is 5.6 m behind her and 15.3 m up.
+const HANGING_FRAGMENTS: [&str; 2] = ["Tethered_Idle", "Combat_Idle"];
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
 pub const DEFAULT_SERVER_PAK: &str = "local-data/server-pak/Server.pak";
@@ -110,6 +130,8 @@ pub const SERVER_PAK_ENV: &str = "NW_SERVER_PAK";
 pub(crate) const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
 /// The folder of the dynamic slices in the asset catalog.
 const SLICES_FOLDER: &str = "slices/";
+/// where the slices of the creatures and of their spells lie
+const CREATURE_SLICES: &str = "slices/characters/";
 /// The column of a damage table's row ids.
 const DAMAGE_ID_COLUMN: &str = "DamageID";
 /// The projectile component's slice to spawn where it hits.
@@ -191,7 +213,7 @@ const INITIAL_ABILITIES: &str = "m_initialAbilities";
 const ABILITY_ID: &str = "m_abilityId";
 /// `NWTagComponentServerFacet` (the client's class table: `62E0BC1E-9FB2-489B-B575-C890CE0C300B`)
 /// and its field of the entity's networked tags.
-const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
+pub(crate) const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
     0x62, 0xe0, 0xbc, 0x1e, 0x9f, 0xb2, 0x48, 0x9b, 0xb5, 0x75, 0xc8, 0x90, 0xce, 0x0c, 0x30, 0x0b,
 ];
 const NW_TAGS: &str = "Tags";
@@ -371,6 +393,14 @@ pub struct AiDataReport {
     pub timed_variants: usize,
     /// Trees a slice names that Server.pak does not have, with the slices that name them.
     pub missing_trees: BTreeMap<String, BTreeSet<String>>,
+    /// Creatures without a Server.pak tree that got one of ours.
+    pub filled_trees: usize,
+    /// The moves that the filters of our trees took from a creature, by slice.
+    pub removed_moves: BTreeMap<String, RemovedMoves>,
+    /// what the slice of a creature brings only after a signal, by slice.
+    pub later_spawns: BTreeMap<String, BTreeSet<String>>,
+    /// The creatures that cannot fight, by what they lack.
+    pub fight_gaps: BTreeMap<FightGap, BTreeSet<String>>,
     /// CAGE tasks a slice's tree runs that its grid has no action for, by slice.
     pub missing_tasks: BTreeMap<String, BTreeSet<String>>,
     /// Clips whose length is Unknown, with the reason.
@@ -385,6 +415,8 @@ pub struct AiDataReport {
     pub shape_faults: BTreeMap<String, usize>,
     /// Attacks of the ranged attack database.
     pub ranged_attacks: usize,
+    /// the ammo items of the creatures that have a projectile slice
+    pub ammo: usize,
     /// Projectile slices the ranged clips name, with a flight.
     pub projectile_slices: usize,
     /// Projectile slices the ranged clips name, with a replicated entity.
@@ -422,7 +454,8 @@ struct SliceAi {
     animation_database: Option<String>,
     damage_table: Option<String>,
     weapon: Option<String>,
-    ammo: Option<String>,
+    /// its ammo items, each with the `AmmoSlot` that takes it
+    ammo: Vec<(&'static str, String)>,
     /// Its character definition.
     character: Option<String>,
     /// The slice's `TriggerEntityComponent`s: name, child (main `Id` XOR owner `Id`), component.
@@ -439,7 +472,7 @@ struct SliceAi {
     large_status_effects_fx: bool,
     /// The beams of its beam component, in its order.
     beams: Vec<SliceBeam>,
-    /// What its own area spawners spawn as it comes.
+    /// What its own spawners and its transform link bring as it comes.
     own_spawns: Vec<OwnSpawn>,
 }
 
@@ -622,7 +655,6 @@ impl SliceAi {
                 .collect();
         }
         slice.nw_tags = nw_tags(root);
-        slice.own_spawns = own_spawns(root);
         slice.grit_uses_stamina = first(root, GRIT_USES_STAMINA)
             .and_then(|element| element.as_bool().ok())
             .unwrap_or(false);
@@ -2074,12 +2106,16 @@ pub fn build_ai_data(
     }
     // In path order: reading a slice names its strings in the tree decoder, and the file must
     // come out the same on each build (a hash set's order differs from run to run).
-    let slice_paths: BTreeSet<String> = creatures
+    let mut slice_paths: BTreeSet<String> = creatures
         .iter()
         .map(|row| row.slice.to_lowercase())
         .chain(LAUNCHER_SLICES.map(str::to_owned))
         .chain(thinking_things().map(|thing| thing.slice.to_owned()))
         .collect();
+    let mut brought: BTreeSet<String> = BROUGHT_THINGS.map(str::to_owned).into();
+    brought.extend(LANDING_CREATURES.map(str::to_owned));
+    brought.extend(things_of_spells(content));
+    brought.retain(|path| slice_paths.insert(path.clone()));
     let slice_bytes = read_entries(source, &slice_paths.iter().cloned().collect())?;
     let mut slices: BTreeMap<String, SliceAi> = BTreeMap::new();
     for path in &slice_paths {
@@ -2091,9 +2127,13 @@ pub fn build_ai_data(
         };
         match slice_root(bytes) {
             Ok(root) => {
+                // most brought things have no tree
+                if brought.contains(path) && !names_a_tree(&root) {
+                    continue;
+                }
                 let mut slice = SliceAi::read(&root, &mut decoder, path)?;
                 slice.weapon = weapon_item(&root);
-                slice.ammo = ammo_item(&root);
+                slice.ammo = ammo_items(&root);
                 slice.character = slice_character(&root);
                 match slice_beams(&root) {
                     Ok(beams) => slice.beams = beams,
@@ -2101,21 +2141,40 @@ pub fn build_ai_data(
                         report.skipped.insert(format!("{path}: beams"), reason);
                     }
                 }
-                // A slice without triggers, or with an unreadable one, runs none.
-                slice.triggers = slice_triggers(&root)
-                    .map(|triggers| {
-                        triggers
-                            .into_iter()
-                            .map(|trigger| {
-                                (
-                                    trigger.name,
-                                    trigger.main ^ trigger.owner,
-                                    trigger.component,
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                match own_spawns(&root) {
+                    Ok(own) => {
+                        slice.own_spawns = own.at_load;
+                        if own.names_alias {
+                            let reason = "its spawner names an alias".to_owned();
+                            report.skipped.insert(format!("{path}: own things"), reason);
+                        }
+                        if !own.later.is_empty() {
+                            report.later_spawns.insert(path.clone(), own.later);
+                        }
+                    }
+                    Err(error) => {
+                        report
+                            .skipped
+                            .insert(format!("{path}: own things"), error.to_string());
+                    }
+                }
+                match slice_triggers(&root) {
+                    Ok(triggers) => {
+                        let own = triggers.into_iter().map(|trigger| {
+                            (
+                                trigger.name,
+                                trigger.main ^ trigger.owner,
+                                trigger.component,
+                            )
+                        });
+                        slice.triggers = own.collect();
+                    }
+                    Err(error) => {
+                        report
+                            .skipped
+                            .insert(format!("{path}: triggers"), error.to_string());
+                    }
+                }
                 slices.insert(path.clone(), slice);
             }
             Err(reason) => {
@@ -2237,6 +2296,14 @@ pub fn build_ai_data(
                 .filter_map(|slice| adbs.get(slice.animation_database.as_ref()?))
                 .flat_map(|database| &database.fragments),
         )
+        .chain(
+            slices
+                .values()
+                .filter(|slice| slice.own_spawns.iter().any(|spawn| spawn.hook.is_some()))
+                .filter_map(|slice| adbs.get(slice.animation_database.as_ref()?))
+                .flat_map(|database| &database.fragments)
+                .filter(|fragment| HANGING_FRAGMENTS.contains(&fragment.name.as_str())),
+        )
         .flat_map(|fragment| fragment.anim_layers.iter().flatten())
         .map(|clip| clip.name.to_lowercase())
         .collect();
@@ -2255,7 +2322,7 @@ pub fn build_ai_data(
     let mut grids: Vec<Grid> = Vec::new();
     let mut grid_index: HashMap<GridKey, u32> = HashMap::new();
     let mut archetypes: Vec<Archetype> = Vec::new();
-    let mut spawns_of: Vec<Vec<OwnSpawn>> = Vec::new();
+    let mut spawns_of: Vec<Vec<(OwnSpawn, Option<[f32; 3]>)>> = Vec::new();
     let mut archetype_of_slice: HashMap<String, u32> = HashMap::new();
     for (path, slice) in &slices {
         let weapon_adb = weapon_adbs.get(path);
@@ -2380,7 +2447,6 @@ pub fn build_ai_data(
                 .and_then(|table| tables.get(table))
                 .map(|sheet| decoder.intern(&sheet.unique_id)),
             weapon_item: slice.weapon.as_ref().map(|item| decoder.intern(item)),
-            ammo_item: slice.ammo.as_ref().map(|item| decoder.intern(item)),
             default_tags: row_tags.into_iter().map(|tag| decoder.tag(tag)).collect(),
             nw_tags: slice
                 .nw_tags
@@ -2427,17 +2493,47 @@ pub fn build_ai_data(
             u32::try_from(archetypes.len()).unwrap_or(u32::MAX),
         );
         archetypes.push(archetype);
-        spawns_of.push(slice.own_spawns.clone());
+        let body = hit_bodies.body(&body_key);
+        let hangs = database(&adbs, slice.animation_database.as_deref()).and_then(|(_, adb)| {
+            HANGING_FRAGMENTS
+                .iter()
+                .find_map(|fragment| fragment_start(adb, fragment, &lengths, &roots))
+        });
+        let mut spawns = Vec::new();
+        for spawn in &slice.own_spawns {
+            let place = spawn.hook.as_ref().map(|hook| {
+                let (clip, file) = hangs.as_ref()?;
+                body.as_ref()?
+                    .attachment_at(&hook.attachment, (clip, *file))
+            });
+            match place {
+                None => spawns.push((spawn.clone(), None)),
+                Some(Some(at)) => spawns.push((spawn.clone(), Some(at))),
+                Some(None) => {
+                    let joint = spawn.hook.as_ref().map(|hook| hook.attachment.as_str());
+                    let reason = format!(
+                        "no place for {} in {HANGING_FRAGMENTS:?}: nothing hangs on it",
+                        joint.unwrap_or_default()
+                    );
+                    report.skipped.insert(format!("{path}: links"), reason);
+                }
+            }
+        }
+        spawns_of.push(spawns);
     }
-    let shots = ranged_shots(source, &mut decoder, &builder.actions, &mut report)?;
+    let ammo = creature_ammo(&mut decoder, content, &slices);
+    report.ammo = ammo.len();
+    let shots = ranged_shots(source, &mut decoder, (&builder.actions, &ammo), &mut report)?;
     let names = ShotNames {
         tables: content,
         attacks: &shots.attacks,
         streams: &shots.streams,
     };
     let launchers = launchers(source, &names, &filters, &mut decoder, &mut report)?;
+    let all_spawns = spawns_of.iter().flatten().map(|(spawn, _)| spawn);
+    let things = own_slices(source, all_spawns, &mut report)?;
     for (archetype, spawns) in archetypes.iter_mut().zip(&spawns_of) {
-        archetype.own_launchers = own_launchers(spawns, &launchers, &mut decoder);
+        archetype.own_launchers = own_launchers(spawns, &launchers, &things, &mut decoder);
     }
     let damage_table_rows = table_rows(&mut decoder, tables.into_values());
     for archetype in &mut archetypes {
@@ -2447,7 +2543,7 @@ pub fn build_ai_data(
         }
     }
     let wipes = Wipes::of(&CombatSource::from_tables(content), abilities);
-    fill_missing_trees(
+    let filled = fill_missing_trees(
         &mut decoder,
         &mut archetypes,
         &grids,
@@ -2458,12 +2554,16 @@ pub fn build_ai_data(
         path: "stand-in".to_owned(),
         source,
     })?;
+    report.filled_trees = filled.filled;
+    report.removed_moves = filled.removed;
     let profile_assets = decoder
         .targeting_profiles()
         .chain(archetypes.iter().filter_map(|arch| arch.targeting_profile))
         .collect();
     let targeting_profiles =
         targeting_profiles(source, &profile_assets, &mut decoder, &mut report)?;
+    let clip_conditions =
+        clip_conditions(&mut decoder, &builder.actions, &lists, &mut report.skipped);
     let trees = decoder.finish();
     for archetype in &mut archetypes {
         for reference in &archetype.trees {
@@ -2479,6 +2579,7 @@ pub fn build_ai_data(
             let tree = reference.tree?;
             trees.trees[tree as usize].root
         });
+        let mut all_kinds = Vec::new();
         for root in roots {
             let kinds = tree_nodes(&trees.nodes, &trees.child_ids, root);
             for key in plan_facts(&kinds) {
@@ -2496,6 +2597,17 @@ pub fn build_ai_data(
                         .insert(trees.names[task as usize].clone());
                 }
             }
+            all_kinds.extend(kinds);
+        }
+        let name_of = |id: NameId| trees.names[id as usize].as_str();
+        let grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
+        let own = (grid, builder.actions.as_slice());
+        // a farm animal or a player names no tree
+        if !archetype.trees.is_empty()
+            && let Some(gap) = fight_gap(&name_of, archetype, &all_kinds, own)
+        {
+            let slice = name_of(archetype.slice).to_owned();
+            report.fight_gaps.entry(gap).or_default().insert(slice);
         }
     }
     let mut creature_list = Vec::new();
@@ -2512,6 +2624,13 @@ pub fn build_ai_data(
             });
             archetypes[*archetype as usize].launcher = Some(launcher);
         }
+    }
+    brought.retain(|path| archetype_of_slice.contains_key(path));
+    for (path, asset) in slice_assets(source, &brought, &mut report)? {
+        creature_list.push(Creature {
+            asset,
+            archetype: archetype_of_slice[&path],
+        });
     }
     for thing in thinking_things() {
         if let Some(archetype) = archetype_of_slice.get(thing.slice) {
@@ -2586,9 +2705,13 @@ pub fn build_ai_data(
         projectile_slices: shots.flights,
         ranged_attack_streams: shots.streams,
         projectile_entities: shots.entities,
+        ammo,
         damage_table_rows,
         targeting_profiles,
+        brought_things: Vec::new(),
+        clip_conditions,
     };
+    data.brought_things = brought_things(source, &data, &mut report)?;
     let out_of_reach: Vec<OutOfReach> = data
         .archetypes
         .iter()
@@ -2598,6 +2721,40 @@ pub fn build_ai_data(
         creature.out_of_reach = what;
     }
     Ok((data, report))
+}
+
+/// the conditions that the spawn clips of `actions` name, out of `lists`; one that no list holds
+/// goes to `skipped`
+fn clip_conditions(
+    decoder: &mut TreeDecoder,
+    actions: &[CageAction],
+    lists: &HashMap<String, ParsedList>,
+    skipped: &mut BTreeMap<String, String>,
+) -> Vec<(NameId, CageCondition)> {
+    let [clip, param] = [SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION].map(|name| decoder.intern(name));
+    let names: BTreeSet<NameId> = actions
+        .iter()
+        .flat_map(|action| action.variants.iter().chain(&action.weapon_variants))
+        .flat_map(|variant| &variant.windows)
+        .filter(|window| window.kind == clip)
+        .flat_map(|window| &window.params)
+        .filter(|(name, value)| *name == param && !decoder.name(*value).is_empty())
+        .map(|(_, value)| *value)
+        .collect();
+    let mut by_path: Vec<_> = lists.iter().collect();
+    by_path.sort_unstable_by_key(|(path, _)| *path);
+    let mut found = Vec::new();
+    for name in names {
+        let text = decoder.name(name).to_owned();
+        let mut all = by_path.iter().flat_map(|(_, list)| &list.conditions);
+        match all.find(|(own, _)| same_condition_name(own, &text)) {
+            Some((_, condition)) => found.push((name, cage_condition(decoder, condition))),
+            None => {
+                skipped.insert(text, "no action list has this condition".to_owned());
+            }
+        }
+    }
+    found
 }
 
 /// What the ranged clips of the creatures fire: every attack of the ranged attack database (its
@@ -2783,11 +2940,34 @@ fn thinking_things() -> impl Iterator<Item = &'static TreeThing> {
     TREE_THINGS.iter().filter(|thing| thing.thinks)
 }
 
-/// The asset GUID of each of the dynamic slices `paths` in the asset catalog of `source`; a
-/// catalog that cannot be read is listed in the report and gives none.
+/// the slices of the spells of `content` that lie with the creatures: those with a tree have a mind
+/// too, as the suns of Horus and of the scarab. those of the players lie with the weapons
+fn things_of_spells(content: &Tables) -> impl Iterator<Item = String> {
+    let slices = spell_slice_paths(content).into_values();
+    slices.filter(|path| path.starts_with(CREATURE_SLICES))
+}
+
+/// whether the slice `root` names a behaviour tree
+fn names_a_tree(root: &Element) -> bool {
+    first(root, TREE_ASSETS).is_some_and(|trees| !trees.children.is_empty())
+}
+
+/// The asset GUID of each of the dynamic slices `paths` in the asset catalog of `source`
+/// ([`catalog_slices`]).
 fn slice_assets(
     source: &GameSource,
     paths: &BTreeSet<String>,
+    report: &mut AiDataReport,
+) -> Result<HashMap<String, [u8; 16]>, ToolError> {
+    let mut assets = catalog_slices(source, report)?;
+    assets.retain(|path, _| paths.contains(path));
+    Ok(assets)
+}
+
+/// The asset GUID of each dynamic slice in the asset catalog of `source`, by its pak path; a
+/// catalog that cannot be read is listed in the report and gives none.
+fn catalog_slices(
+    source: &GameSource,
     report: &mut AiDataReport,
 ) -> Result<HashMap<String, [u8; 16]>, ToolError> {
     let mut catalog = None;
@@ -2815,21 +2995,48 @@ fn slice_assets(
     };
     Ok(assets
         .into_iter()
-        .filter_map(|(path, (guid, _))| {
-            let path = path.to_lowercase();
-            paths.contains(&path).then_some((path, guid))
-        })
+        .map(|(path, (guid, _))| (path.to_lowercase(), guid))
         .collect())
 }
 
+/// the ammo of the creatures `slices` that has a projectile slice (`AmmoItemDefinitions`): the
+/// weapon in the hand when it is one, and the items of the ammo slots
+fn creature_ammo(
+    decoder: &mut TreeDecoder,
+    content: &Tables,
+    slices: &BTreeMap<String, SliceAi>,
+) -> Vec<CreatureAmmo> {
+    let mut all = Vec::new();
+    for (path, slice) in slices {
+        let hand = slice.weapon.iter().map(|item| (None, item));
+        let slots = slice.ammo.iter().map(|(slot, item)| (Some(*slot), item));
+        for (slot, item) in hand.chain(slots) {
+            let Some(projectile) = ammo_slice(content, item) else {
+                continue;
+            };
+            all.push(CreatureAmmo {
+                creature: decoder.intern(path),
+                place: match slot {
+                    Some(slot) => AmmoPlace::Slot(decoder.intern(slot)),
+                    None => AmmoPlace::Hand,
+                },
+                item: decoder.intern(item),
+                slice: decoder.intern(&projectile),
+            });
+        }
+    }
+    all.sort_by_key(|ammo| (ammo.creature, ammo.place));
+    all
+}
+
 /// Every attack of the ranged attack database, and the flight and replicated entity of each
-/// projectile slice that a `CAGE-RangedAttack` clip of `actions` names (`SliceOverride`). A slice
-/// that is missing, has no projectile component or is not in the asset catalog, and an impact
-/// slice that is missing, go to the report's skipped files.
+/// projectile slice that a `CAGE-RangedAttack` clip of `actions` names (`SliceOverride`) or that
+/// comes with the `ammo` of a creature. A slice that is missing, has no projectile component or is
+/// not in the asset catalog, and an impact slice that is missing, go to the report's skipped files.
 fn ranged_shots(
     source: &GameSource,
     decoder: &mut TreeDecoder,
-    actions: &[CageAction],
+    (actions, ammo): (&[CageAction], &[CreatureAmmo]),
     report: &mut AiDataReport,
 ) -> Result<RangedShots, ToolError> {
     let ranged_clip = decoder.intern(RANGED_CLIP);
@@ -2844,9 +3051,10 @@ fn ranged_shots(
                 .params
                 .iter()
                 .find(|(name, _)| *name == slice_param)
-                .map(|(_, slice)| decoder.name(*slice).to_lowercase())
+                .map(|(_, slice)| pak_path(decoder.name(*slice).trim()))
         })
-        .filter(|slice| !slice.is_empty())
+        .chain(ammo.iter().map(|ammo| decoder.name(ammo.slice).to_owned()))
+        .filter(|slice| !slice.is_empty() && !comes_as_a_thing(slice))
         .collect();
     let wanted: HashSet<String> = slice_paths
         .iter()
@@ -2873,7 +3081,11 @@ fn ranged_shots(
             (Vec::new(), Vec::new())
         }
     };
-    let assets = slice_assets(source, &slice_paths, report)?;
+    let assets = catalog_slices(source, report)?;
+    let path_of: HashMap<[u8; 16], &str> = assets
+        .iter()
+        .map(|(path, asset)| (*asset, path.as_str()))
+        .collect();
     let mut flights = Vec::new();
     let mut projectiles = Vec::new();
     for path in &slice_paths {
@@ -2903,45 +3115,52 @@ fn ranged_shots(
                 .insert(path.clone(), "not in the asset catalog".to_owned());
             continue;
         };
-        let ownership = replicated(&root, &OWNERSHIP);
-        projectiles.push((
-            path.clone(),
-            *asset,
-            (component, stuck_s),
-            ownership,
-            impact,
-        ));
+        let lands = landing_thing(&root).unwrap_or_else(|error| {
+            let what = format!("{path}: what lands");
+            report.skipped.insert(what, error.to_string());
+            None
+        });
+        // the path beside an asset can be an old one (the fireball of the mammoth)
+        let hit = impact.map(|hit| {
+            let path = path_of.get(&hit.guid);
+            let path = path.map_or(hit.path, |path| (*path).to_owned());
+            let hit = Landing {
+                asset: hit.guid,
+                goes_with_shot: takes_hit_along(&root),
+            };
+            (path, hit)
+        });
+        let entity = ProjectileEntity {
+            slice: decoder.intern(path),
+            asset: *asset,
+            projectile_component: component,
+            stuck_lifetime_s: stuck_s,
+            ownership_component: replicated(&root, &OWNERSHIP),
+            impact: None,
+            lands,
+        };
+        projectiles.push((entity, hit));
     }
+    let is_blast = |(path, hit): &&(String, Landing)| hit_thing(path, *hit).is_none();
     let impact_paths: HashSet<String> = projectiles
         .iter()
-        .filter_map(|(_, _, _, _, impact)| impact.as_ref().map(|impact| impact.path.clone()))
+        .filter_map(|(_, hit)| hit.as_ref().filter(is_blast))
+        .map(|(path, _)| path.clone())
         .collect();
     let impact_bytes = read_entries(source, &impact_paths)?;
     let mut entities = Vec::new();
-    for (path, asset, (projectile_component, stuck_lifetime_s), ownership_component, impact) in
-        projectiles
-    {
-        let impact = impact.and_then(|impact| {
-            let root = impact_bytes
-                .get(&impact.path)
-                .ok_or_else(|| "not in the paks".to_owned())
-                .and_then(|bytes| slice_root(bytes));
-            match root {
-                Ok(root) => projectile_impact(decoder, &root, impact.guid),
-                Err(reason) => {
-                    report.skipped.insert(impact.path, reason);
-                    None
-                }
+    for (mut entity, hit) in projectiles {
+        if let Some((path, hit)) = hit {
+            // a thing does by itself all that its slice does, its hits too
+            let thing = hit_thing(&path, hit);
+            if thing.is_none() {
+                let (impact, brought) = blast_of(decoder, (&path, hit), &impact_bytes, report);
+                entity.impact = impact;
+                entity.lands = entity.lands.or(brought);
             }
-        });
-        entities.push(ProjectileEntity {
-            slice: decoder.intern(&path),
-            asset,
-            projectile_component,
-            stuck_lifetime_s,
-            ownership_component,
-            impact,
-        });
+            entity.lands = entity.lands.or(thing);
+        }
+        entities.push(entity);
     }
     report.ranged_attacks = attacks.len();
     report.projectile_slices = flights.len();
@@ -2952,6 +3171,38 @@ fn ranged_shots(
         flights,
         entities,
     })
+}
+
+/// the hit of the slice `path` of asset `hit`, which is no thing, and what comes with it, from
+/// `bytes`, those of the slices by path
+fn blast_of(
+    decoder: &mut TreeDecoder,
+    (path, hit): (&str, Landing),
+    bytes: &HashMap<String, Vec<u8>>,
+    report: &mut AiDataReport,
+) -> (Option<ProjectileImpact>, Option<Landing>) {
+    let root = bytes
+        .get(path)
+        .ok_or_else(|| "not in the paks".to_owned())
+        .and_then(|bytes| slice_root(bytes));
+    let root = match root {
+        Ok(root) => root,
+        Err(reason) => {
+            report.skipped.insert(path.to_owned(), reason);
+            return (None, None);
+        }
+    };
+    let brought = comes_with(&root).unwrap_or_else(|error| {
+        let what = format!("{path}: what comes");
+        report.skipped.insert(what, error.to_string());
+        None
+    });
+    let impact = projectile_impact(decoder, &root, hit.asset);
+    if impact.is_none() && brought.is_none() {
+        let reason = "a shot brings it, and it neither hurts nor is a known thing".to_owned();
+        report.skipped.insert(path.to_owned(), reason);
+    }
+    (impact, brought)
 }
 
 /// The rows of each of the damage tables `sheets`, once per unique id.

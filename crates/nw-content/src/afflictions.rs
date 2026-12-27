@@ -70,7 +70,7 @@ use crate::combat::DEFAULT_PLAYER_VITALS_ID;
 use crate::generated::{AbilityData, AffixStatData, StatusEffectData, VitalsBaseData};
 use crate::passive_abilities::list_of;
 use crate::perk_effects::GearScoreScale;
-use crate::status_effects::RowKey;
+use crate::status_effects::{RowKey, first_tick_s};
 
 /// The erosion affliction's `AfflictionID`.
 pub const EROSION_AFFLICTION: &str = "AfflictionErosion";
@@ -140,7 +140,9 @@ pub struct AfflictionTick {
     pub effect: u32,
     /// What one tick adds: the `Afflictions` entries.
     pub gains: Vec<AfflictionGain>,
-    /// When the first tick falls after the application (`DelayInitialTick`), ms.
+    /// When the first tick falls after the application ([`first_tick_s`]), ms. Observed
+    /// (`CATACOMBS6`): the +2.0 of `Catacombs_ApplyErosion` (a `TickRate` of 0.75, a delay of 0.1)
+    /// 0.785 and 0.766 s after the hits at 916.723 and 937.542 s
     pub first_ms: u64,
     /// The time between two ticks (`TickRate`), ms; 0 for an effect without a rate, which
     /// ticks once.
@@ -314,7 +316,9 @@ impl AfflictionRules {
                 (!gains.is_empty()).then(|| AfflictionTick {
                     effect: *crc,
                     gains,
-                    first_ms: ms(row.delay_initial_tick.unwrap_or_default()),
+                    first_ms: ms(
+                        first_tick_s(row.delay_initial_tick, row.tick_rate).unwrap_or_default()
+                    ),
                     period_ms: ms(row.tick_rate.unwrap_or_default()),
                 })
             })
@@ -906,7 +910,7 @@ mod tests {
                     kind: erosion,
                     amount: 2.0
                 }],
-                100,
+                750,
                 750
             )
         );

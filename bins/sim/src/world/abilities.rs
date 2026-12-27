@@ -2057,12 +2057,16 @@ mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,
+            areas_from_ms: None,
             pulses: Vec::new(),
             structures: false,
             spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
+            gifts: Vec::new(),
+            trail: None,
+            casts: Vec::new(),
         }
     }
 

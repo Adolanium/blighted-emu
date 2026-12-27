@@ -15,7 +15,7 @@
 //! move running, and it never shot (`spider_ranged` 47 of 64). it runs in and bites.
 
 /// Each creature (the file name of its slice) with the tasks it never picks.
-const UNSEEN_MOVES: [(&str, &[&str]); 15] = [
+const UNSEEN_MOVES: [(&str, &[&str]); 13] = [
     ("wildlife_rat_hercynerat", &["Attack_BigBite_CAGE_Task"]),
     (
         "wildlife_rat_plaguerat_nogatherable",
@@ -59,8 +59,6 @@ const UNSEEN_MOVES: [(&str, &[&str]); 15] = [
             "Attack_Uppercut_CAGE_Task",
         ],
     ),
-    ("hercyne_typhon", &["Typhon_FromTheShadow_CAGE_Task"]),
-    ("lost_heiress", &["Attack_AbyssMark_Counter_CAGE_Task"]),
     // the evil knight's flamekeeper boss plays them each 4 to 36 s in its phases; this one plays
     // none in two fights down to 5 % and 15 % of its health
     (

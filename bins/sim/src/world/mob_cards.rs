@@ -7,7 +7,7 @@
 //! learns of a reaction) happens after, on the loop thread. The cards are the same with any
 //! number of threads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nw_bus::MobGhost;
 use nw_content::creature_animations::CreatureAnimations;
@@ -19,8 +19,10 @@ use nw_sim_core::Position;
 use super::members::{self, MobCard, card_of};
 use super::mob_beams::ToldBeams;
 use super::mob_copies::MobCopies;
+use super::mob_links::ToldLinks;
 use super::mob_reaction::MobHit;
 use super::mob_timeline::{MobPose, MobTrack, TreeEntry, TreePose};
+use super::slice_signals::Pull;
 use super::{SimWorld, facet_entity};
 use crate::mobs::{Invulnerable, Mobs, MoveFragment};
 use crate::tail_trace::JoinSite;
@@ -46,6 +48,9 @@ struct CardView {
     invulnerable: Option<Option<Invulnerable>>,
     boss_phase: Option<u32>,
     beams: ToldBeams,
+    links: ToldLinks,
+    /// how far the gather of it was
+    pull: Option<Pull>,
     /// The remote effects its clients have, with the map's version.
     effects: Option<(u64, Vec<(u16, RemoteEffect)>)>,
 }
@@ -187,6 +192,8 @@ struct CardFacts<'a> {
     positions: &'a HashMap<u64, Position>,
     /// The players whose clients are in the world.
     spawned: &'a HashSet<u64>,
+    /// the gathers of the creatures that stand ([`SimWorld::pulls`])
+    pulls: BTreeMap<u64, (u64, Pull)>,
 }
 
 impl SimWorld {
@@ -211,6 +218,7 @@ impl SimWorld {
             server_time,
             positions,
             spawned,
+            pulls: self.pulls(),
         };
         let world = &*self;
         let mut work: Vec<(u64, &mut ShownMob)> = timelines
@@ -294,6 +302,10 @@ impl SimWorld {
             card.boss_phase_changed = view.boss_phase.replace(phase) != Some(phase);
         }
         card.beams = view.beams.tell(self.beams_of(entity));
+        card.links = view.links.tell(self.mob_links.get(&entity));
+        card.pull = facts.pulls.get(&entity).copied();
+        let pull = card.pull.map(|(_, pull)| pull);
+        card.pull_changed = std::mem::replace(&mut view.pull, pull) != pull;
         let effects = self
             .mob_effects
             .get(&entity)
@@ -337,7 +349,7 @@ impl SimWorld {
             let pose = MobPose {
                 position,
                 fighting: last_move || self.mobs.fighting(entity).unwrap_or(false),
-                dead: state.health == 0 && !last_move,
+                dead: (state.health == 0 || self.mobs.died_ms(entity).is_some()) && !last_move,
                 target,
                 phase_two: self.mobs.phase_two(entity).is_some(),
                 tree: tree_pose(

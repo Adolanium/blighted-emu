@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
+use crate::status_effects::first_tick_s;
 
 /// Separates the status effects of an `AddStatusEffects` cell.
 const EFFECT_SEPARATOR: char = '+';
@@ -60,7 +61,7 @@ pub struct VitalsEffect {
 /// The repeats of a vitals change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticks {
-    /// `DelayInitialTick`: the first change comes this long after the use.
+    /// how long after the use the first change comes ([`first_tick_s`])
     pub first_ms: u64,
     /// `TickRate`: the time between two changes.
     pub every_ms: u64,
@@ -109,7 +110,7 @@ pub struct EffectRow {
     pub base_duration_s: Option<f64>,
     /// `TickRate`, seconds.
     pub tick_s: Option<f64>,
-    /// `DelayInitialTick`, seconds.
+    /// `DelayInitialTick` ([`first_tick_s`]).
     pub delay_s: Option<f64>,
     /// `Health`.
     pub health: Option<f64>,
@@ -375,7 +376,7 @@ fn vitals_effect(
         .filter(|seconds| *seconds > 0.0)
         .zip(duration_s)
         .map(|(every_s, duration_s)| Ticks {
-            first_ms: ms(row.delay_s.unwrap_or(0.0).max(0.0)),
+            first_ms: ms(first_tick_s(row.delay_s, row.tick_s).unwrap_or(0.0)),
             every_ms: ms(every_s),
             duration_ms: ms(duration_s),
         });

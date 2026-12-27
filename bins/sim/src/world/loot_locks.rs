@@ -17,11 +17,15 @@
 //!
 //! A lock opens only for a player with its lore pages ([`LootLock::required`]), as the client's
 //! interact card says, and the chest under a closed lock is refused.
+//!
+//! a tomb has a guard ([`LockGuard`]): it comes out as the tomb opens, and goes when its time is over.
+//! the encounter that brings it in retail has nothing to see and is not shown. one tomb has one guard
+//! at a time (our choice: retail shows no tomb that opened again while its guard lived)
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nw_content::loot_locks::{LockDelay, LockKind, LootLock, LootLocks};
+use nw_content::loot_locks::{LockDelay, LockGuard, LockKind, LootLock, LootLocks};
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
 use nw_messages::{
     BundleMember, DEPLETED_GATHERABLE, DelayedEventState, GatherableControllerState,
@@ -30,6 +34,7 @@ use nw_messages::{
 use nw_sim_core::Position;
 use nw_world::collision::{Body, SliceState};
 use nw_world::collision_index::CollisionIndex;
+use nw_world::records::VitalsSpawn;
 
 use super::SimWorld;
 use super::crafting::{Station, Stations, dynamic_ref};
@@ -62,9 +67,19 @@ struct LiveLock {
     gde_ref: [u8; RAW_ID_LEN],
     gatherable: u32,
     required: Option<String>,
+    guards: Vec<LockGuard>,
     place: PositionInTheWorldReplicatedState,
     at: Position,
     state: u8,
+}
+
+/// a guard that came out of a lock
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Standing {
+    lock: u64,
+    entity: u64,
+    /// when it goes; `None`: nothing takes it away
+    goes_ms: Option<u64>,
 }
 
 /// The locks of the level, by their slot keys in the stations' list.
@@ -74,6 +89,10 @@ pub(super) struct LiveLocks {
     locks: BTreeMap<u64, LiveLock>,
     /// The changes to come, each with its time and lock.
     coming: Vec<(u64, u64, Coming)>,
+    /// the guards to come, each with its time and lock
+    called: Vec<(u64, u64, LockGuard)>,
+    /// the guards that stand
+    standing: Vec<Standing>,
     solids: ShownSolids,
     /// Whether a lock changed since [`Self::solids`] was made.
     stale: bool,
@@ -120,6 +139,7 @@ fn station(index: usize, lock: &LootLock, kind: &LockKind) -> Option<(Station, L
         gde_ref,
         gatherable: nw_formats::objectstream::lowercase_crc32(&lock.gatherable),
         required: lock.required.clone(),
+        guards: lock.guards.clone(),
         place,
         at,
         state: HEALTHY_GATHERABLE,
@@ -251,6 +271,12 @@ impl LiveLocks {
         self.coming.retain(|(_, lock, _)| *lock != number);
         self.coming
             .push((now_ms.saturating_add(closed_ms), number, Coming::Closes));
+        let guards = self.locks.get(&number).map(|lock| lock.guards.clone());
+        let called = guards.into_iter().flatten().map(|guard| {
+            let comes_ms = now_ms.saturating_add(seconds_ms(guard.after_s));
+            (comes_ms, number, guard)
+        });
+        self.called.extend(called);
         let off = InteractState {
             enabled: Some(false),
             has_interactors: Some(0),
@@ -398,7 +424,61 @@ impl SimWorld {
         for (number, changes) in self.loot_locks.due(now_ms) {
             self.change_lock(number, changes);
         }
+        self.tick_lock_guards(now_ms);
         self.loot_locks.sync_solids(&self.content.slice_solids);
+    }
+
+    /// the guards whose time is over go, and those that are due at `now_ms` come out
+    fn tick_lock_guards(&mut self, now_ms: u64) {
+        let mut standing = std::mem::take(&mut self.loot_locks.standing);
+        standing.retain(|guard| {
+            if guard.goes_ms.is_some_and(|goes_ms| now_ms >= goes_ms) {
+                self.remove_gm(&[guard.entity]);
+            }
+            self.mobs.get(guard.entity).is_some()
+        });
+        let called = std::mem::take(&mut self.loot_locks.called);
+        let (due, called) = called.into_iter().partition(|(at_ms, ..)| *at_ms <= now_ms);
+        self.loot_locks.called = called;
+        for (_, lock, guard) in due {
+            let lives = standing.iter().any(|other| {
+                let health = self.mobs.health(other.entity);
+                other.lock == lock && health.is_some_and(|health| health > 0)
+            });
+            if !lives {
+                standing.extend(self.lock_guard_comes(lock, &guard, now_ms));
+            }
+        }
+        self.loot_locks.standing = standing;
+    }
+
+    /// the guard `guard` of lock `lock` comes out at `now_ms`; `None` without its rows. a killed one
+    /// does not come back
+    fn lock_guard_comes(&mut self, lock: u64, guard: &LockGuard, now_ms: u64) -> Option<Standing> {
+        let spawn = VitalsSpawn {
+            vitals_id: guard.row.vitals_id,
+            category_id: guard.row.category_id,
+            level: guard.row.level,
+            position: guard.position,
+            yaw_rad: guard.yaw_rad,
+            territory_ids: guard.territory_ids.clone(),
+            ..VitalsSpawn::default()
+        };
+        let Some(entity) = self.mobs.spawn_gm(spawn, None, None) else {
+            tracing::warn!(
+                vitals_id = guard.row.vitals_id,
+                "no rows for the guard of a lock"
+            );
+            return None;
+        };
+        self.mobs.hold_gm(entity);
+        Some(Standing {
+            lock,
+            entity,
+            goes_ms: guard
+                .stays_s
+                .map(|stays_s| now_ms.saturating_add(seconds_ms(stays_s))),
+        })
     }
 
     fn change_lock(&mut self, number: u64, changes: Vec<BundleMember>) {
@@ -410,5 +490,96 @@ impl SimWorld {
             |members| changes.iter().for_each(|change| merge(members, change)),
             changes.clone(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::slice_signals::SpawnRow;
+
+    use super::super::tests::{CELL_M, test_spawn, world_with_spawns};
+    use super::*;
+
+    const NOW: u64 = 10_000;
+    const CLOSES_MS: u64 = 60_000;
+    /// the fire tomb of `enc_worldevent_fm_1617`: 1.5 s, then 360, 10 and 10 s
+    const AFTER_S: f32 = 1.5;
+    const AFTER_MS: u64 = 1_500;
+    const STAYS_S: f32 = 380.0;
+    const STAYS_MS: u64 = 380_000;
+    const AT: f32 = CELL_M / 2.0;
+
+    /// a world with one tomb, and its number
+    fn tomb_world() -> (SimWorld, u64) {
+        let mob = test_spawn(AT);
+        let file = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([7; RAW_ID_LEN]),
+                place: 1,
+                ..LockKind::default()
+            }],
+            locks: vec![LootLock {
+                position: mob.position,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                guards: vec![LockGuard {
+                    after_s: AFTER_S,
+                    stays_s: Some(STAYS_S),
+                    row: SpawnRow {
+                        vitals_id: mob.vitals_id,
+                        category_id: mob.category_id,
+                        level: mob.level,
+                    },
+                    position: mob.position,
+                    yaw_rad: 0.0,
+                    territory_ids: Vec::new(),
+                }],
+                ..LootLock::default()
+            }],
+        };
+        let mut world = world_with_spawns(Vec::new());
+        world.loot_locks = LiveLocks::build(&file, &mut world.stations);
+        let [(number, _)] = world.loot_locks.refs()[..] else {
+            panic!("one tomb stands");
+        };
+        (world, number)
+    }
+
+    /// retail (52 guards): 1.50 to 1.61 s after the tomb opened
+    #[test]
+    fn a_guard_comes_out_of_an_opened_tomb_and_goes_when_nobody_kills_it() {
+        let (mut world, tomb) = tomb_world();
+        world.tick_loot_locks(NOW);
+        assert!(world.mobs.gm_mobs().is_empty(), "the tomb is closed");
+        world.loot_lock_opened(tomb, NOW, CLOSES_MS);
+        world.tick_loot_locks(NOW + AFTER_MS - 1);
+        assert!(world.mobs.gm_mobs().is_empty());
+        let came = NOW + AFTER_MS;
+        world.tick_loot_locks(came);
+        assert_eq!(world.mobs.gm_mobs().len(), 1);
+        world.tick_loot_locks(came + STAYS_MS - 1);
+        assert_eq!(world.mobs.gm_mobs().len(), 1);
+        world.tick_loot_locks(came + STAYS_MS);
+        assert!(world.mobs.gm_mobs().is_empty());
+    }
+
+    #[test]
+    fn a_tomb_that_opens_again_has_a_new_guard_only_when_the_first_is_dead() {
+        let (mut world, tomb) = tomb_world();
+        let opens = |world: &mut SimWorld, now_ms: u64| {
+            world.loot_lock_opened(tomb, now_ms, CLOSES_MS);
+            world.tick_loot_locks(now_ms + AFTER_MS);
+            world.mobs.gm_mobs()
+        };
+        let first = opens(&mut world, NOW);
+        let [guard] = first[..] else {
+            panic!("one guard: {first:?}");
+        };
+        let again = NOW + CLOSES_MS;
+        assert_eq!(opens(&mut world, again), first, "it still stands");
+        let mob = world.mobs.get_mut(guard).expect("it stands");
+        mob.health.take(mob.health.max());
+        world.mobs.died(guard, again + AFTER_MS);
+        let both = opens(&mut world, again + CLOSES_MS);
+        assert_eq!(both.len(), 2, "its body and the next one");
     }
 }

@@ -35,35 +35,6 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
         run_m: (6.4, 4.4),
         strafe_m: Some((3.0, 4.3)),
     },
-    // 54 attacks in 7 retail fights
-    MeasuredFight {
-        tree: "sharedassets/ai/behaviortrees/dynasty_empress/soultrialversion/empress_solo_base_behavior.behaviortree",
-        tag: None,
-        rounds: &[],
-        attacks: &[
-            attack(&["Attack_Corruption_Blast_CAGE_Task"], 0.18, 0.5, 5.4),
-            attack(&["Attack_Corruption_Wave_CAGE_Task"], 0.18, 0.5, 5.2),
-            attack(
-                &["Attack_Place_Pearl_Loop_Shot_Solo_CAGE_Task"],
-                0.26,
-                3.4,
-                15.6,
-            ),
-            attack(&["Attack_Pearl_Sweep_R_CAGE_Task"], 0.12, 0.3, 5.1),
-            attack(&["Attack_Dragon_Round_Solo_CAGE_Task"], 0.10, 0.0, 6.7),
-            attack(&["Attack_Dragon_Dive_Solo_CAGE_Task"], 0.07, 0.0, 18.0),
-            attack(&["Attack_Dragon_Breath_Solo_CAGE_Task"], 0.06, 0.0, 7.1),
-            attack(&["Attack_Corruption_Shot_CAGE_Task"], 0.05, 0.0, 12.8),
-            attack(&["Attack_Corruption_Shot_Double_CAGE_Task"], 0.08, 0.2, 3.1),
-            attack(&["Attack_Pearl_Sweep_L_CAGE_Task"], 0.07, 0.1, 3.7),
-            attack(&["Attack_Pearl_Combo_2_CAGE_Task"], 0.05, 1.3, 4.9),
-            attack(&["Attack_Pearl_Combo_1_CAGE_Task"], 0.02, 0.9, 4.9),
-        ],
-        chained: 0.47,
-        pause_s: (0.64, 0.65),
-        run_m: (5.4, 4.2),
-        strafe_m: None,
-    },
     // 255 attacks in 28 retail fights
     MeasuredFight {
         tree: "sharedassets/ai/behaviortrees/grunt/bloodbeast_basebehavior.behaviortree",

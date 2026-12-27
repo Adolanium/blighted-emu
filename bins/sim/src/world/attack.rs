@@ -712,6 +712,8 @@ pub(super) struct MobHitStyle {
     beam: bool,
     /// the effect whose damage over time it is
     effect: Option<TickEffect>,
+    /// the thing of the mob that it names as its attacker, in place of the mob
+    pub(super) thing: Option<u64>,
 }
 
 /// the effect whose damage over time kills a player
@@ -795,6 +797,7 @@ impl MobHitStyle {
         forced: false,
         beam: false,
         effect: None,
+        thing: None,
     };
 
     /// the last damage of `effect`, over time, that lands as `landing` says
@@ -1443,6 +1446,7 @@ impl SimWorld {
             ranged: false,
             beam: false,
             effect: None,
+            thing: None,
             blockable: row.blockable,
             spares_downed: false,
             category: row.category,
@@ -3352,10 +3356,11 @@ impl SimWorld {
             attacker_at,
             items,
         };
-        self.send_reliable(
-            connection.clone(),
-            &ServerMessage::OnDamage(OnDamageMsg::melee(target, &melee)),
-        );
+        let mut told = OnDamageMsg::melee(target, &melee);
+        if let Some(thing) = style.thing {
+            told.u64_c = self.facet_of(thing);
+        }
+        self.send_reliable(connection.clone(), &ServerMessage::OnDamage(told));
         if damage == Damage::Hurt || downs {
             return Some(AttackOutcome::Hit { target, amount });
         }
@@ -3604,7 +3609,7 @@ impl SimWorld {
                 .and_then(|entity| self.world.get::<Body>(entity))
                 .map(|body| body.motion.position())
                 .or_else(|| self.ghost(attacker).map(|(_, ghost)| ghost.position))
-                .or_else(|| self.hit_source(attacker).map(|(_, at)| at)),
+                .or_else(|| self.encounter_objects.place_of(attacker)),
         }
     }
 
@@ -4168,6 +4173,7 @@ impl SimWorld {
                 forced: row.forced,
                 beam: strike.beam_block.is_some(),
                 effect: None,
+                thing: None,
             };
         }
         let mob = intent.mob;
@@ -4210,6 +4216,7 @@ impl SimWorld {
             forced: row.forced,
             beam: false,
             effect: None,
+            thing: None,
         }
     }
 
@@ -4724,8 +4731,10 @@ impl SimWorld {
         style: &MobHitStyle,
         armor: &ArmorShares,
     ) -> Option<(u32, Position)> {
-        let (mut attack, at) = self.hit_source(intent.mob)?;
         let own_damage = intent.strike.as_ref().and_then(|strike| strike.base_damage);
+        let (mut attack, at) = self
+            .hit_source(intent.mob)
+            .or_else(|| self.thing_hit_source(intent.mob, own_damage?.into()))?;
         if let Some(base_damage) = own_damage {
             attack.base_damage = f64::from(base_damage);
         }
@@ -6485,12 +6494,16 @@ pub(super) mod tests {
                 blasts: Vec::new(),
                 ahead_box: None,
                 slice_life_ms: None,
+                areas_from_ms: None,
                 pulses: Vec::new(),
                 structures: false,
                 spares_downed: false,
                 rain: None,
                 touch: None,
                 thrown: None,
+                gifts: Vec::new(),
+                trail: None,
+                casts: Vec::new(),
             },
             ranged: false,
             table: None,

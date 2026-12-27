@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use nw_world::level_script::{SliceScript, Transform, slice_script};
+use nw_world::level_script::{ScriptEntity, SliceScript, Transform, slice_script};
 use nw_world::slice_data::{GUID_LEN, MAX_SPAWN_DEPTH};
 
 use crate::collision::PakIndex;
@@ -56,6 +56,8 @@ pub struct SliceSpawns {
     spawners: HashMap<String, Vec<SliceSpawner>>,
     /// The paths named but not in the paks.
     pub missing: BTreeSet<String>,
+    /// The asset of each slice of the catalog, by pak path.
+    assets: HashMap<String, [u8; GUID_LEN]>,
 }
 
 /// The pak path of each slice GUID, and which paths the catalog has.
@@ -74,16 +76,41 @@ impl SliceSpawns {
         index: &PakIndex,
         starts: impl IntoIterator<Item = String>,
     ) -> Result<Self, ToolError> {
-        let paths = SlicePaths {
-            by_guid: index
-                .slice_assets(ANY_FOLDER)?
-                .into_iter()
-                .map(|(path, (guid, _))| (guid, path))
-                .collect(),
+        Self::read_to(index, starts, usize::MAX)
+    }
+
+    /// The spawners of the slices at `starts` alone, not of what they spawn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when the asset catalog or a slice cannot be read.
+    pub fn of_starts(
+        index: &PakIndex,
+        starts: impl IntoIterator<Item = String>,
+    ) -> Result<Self, ToolError> {
+        Self::read_to(index, starts, 1)
+    }
+
+    /// [`Self::read`], at most `rounds` spawns deep.
+    fn read_to(
+        index: &PakIndex,
+        starts: impl IntoIterator<Item = String>,
+        rounds: usize,
+    ) -> Result<Self, ToolError> {
+        let catalog = index.slice_assets(ANY_FOLDER)?.into_iter();
+        let mut spawns = Self {
+            assets: catalog.map(|(path, (guid, _))| (path, guid)).collect(),
+            ..Self::default()
         };
-        let mut spawns = Self::default();
+        let by_guid = spawns.assets.iter();
+        let paths = SlicePaths {
+            by_guid: by_guid.map(|(path, guid)| (*guid, path.clone())).collect(),
+        };
         let mut next: BTreeSet<String> = starts.into_iter().collect();
-        while !next.is_empty() {
+        for _ in 0..rounds {
+            if next.is_empty() {
+                break;
+            }
             let wanted: Vec<String> = std::mem::take(&mut next).into_iter().collect();
             let read = index.read_each(&wanted, |path, bytes| {
                 let root = slice_root(path, bytes)?;
@@ -129,6 +156,11 @@ impl SliceSpawns {
     /// The pak path of every slice read.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.spawners.keys().map(String::as_str)
+    }
+
+    /// The asset of each slice of the catalog, by pak path.
+    pub const fn assets(&self) -> &HashMap<String, [u8; GUID_LEN]> {
+        &self.assets
     }
 
     /// The spawners of the slice at `path`.
@@ -215,11 +247,6 @@ fn spawners_of(
                 .as_ref()
                 .filter(|spawner| !spawner.client_spawned)?;
             let slice = spawner.slice.as_ref()?;
-            let at = if spawner.locations.is_empty() {
-                std::slice::from_ref(&entity.id)
-            } else {
-                &spawner.locations
-            };
             Some(SliceSpawner {
                 entity: entity.id,
                 slice: path_of(&slice.guid, &slice.path),
@@ -228,18 +255,29 @@ fn spawners_of(
                     && (spawner.on_initialize
                         || entity.rules.is_some_and(|rules| rules.spawn_on_enable)),
                 persists: spawner.persists,
-                places: at
-                    .iter()
-                    .map(|id| script.spawned_placement_of(*id))
-                    .collect(),
+                places: spawn_places(script, entity),
             })
         })
         .collect()
 }
 
+/// Where the spawner of `entity` in `script` spawns: its own place, or each of its locations.
+pub(crate) fn spawn_places(script: &SliceScript, entity: &ScriptEntity) -> Vec<Transform> {
+    let locations = entity
+        .spawner
+        .as_ref()
+        .map(|spawner| &spawner.locations[..]);
+    locations
+        .filter(|locations| !locations.is_empty())
+        .unwrap_or(std::slice::from_ref(&entity.id))
+        .iter()
+        .map(|id| script.spawned_placement_of(*id))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use nw_world::level_script::{AssetRef, ScriptEntity, Spawner};
+    use nw_world::level_script::{AssetRef, Spawner};
 
     use super::*;
 

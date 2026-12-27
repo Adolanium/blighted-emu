@@ -22,7 +22,7 @@ use nw_world::level_script::{
 };
 use nw_world::prefab_slices::DELAYED_EVENT;
 use nw_world::slice_components::{SlicePart, entity_ref, slice_parts};
-use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
+use nw_world::slice_triggers::{TRIGGER_ENTITY_COMPONENT_TYPE, TriggerEvent};
 use nw_world::travel_slices::descendants;
 
 use crate::dungeon_gates::latest_clip_end;
@@ -31,7 +31,7 @@ use crate::slice_states::{ENVIRONMENT_SERVER_CONTROLLED, ENVIRONMENT_SERVER_STRI
 
 /// The kinds of an event (`m_type`).
 pub(crate) const TRIGGER: u32 = 0;
-const UNTRIGGER: u32 = 1;
+pub(crate) const UNTRIGGER: u32 = 1;
 pub(crate) const ACTIVATE: u32 = 2;
 pub(crate) const DEACTIVATE: u32 = 3;
 /// The timeline actions (Observed: `FUN_145cbc400` names each).
@@ -114,6 +114,17 @@ pub(crate) fn number(element: &Element, name: &str) -> u32 {
 
 pub(crate) fn flag(element: &Element, name: &str) -> bool {
     field(element, name).is_some_and(|value| value.as_bool().unwrap_or_default())
+}
+
+/// The `m_type` value of `event`.
+pub(crate) const fn event_value(event: TriggerEvent) -> u32 {
+    match event {
+        TriggerEvent::Trigger => TRIGGER,
+        TriggerEvent::UnTrigger => UNTRIGGER,
+        TriggerEvent::Activate => ACTIVATE,
+        TriggerEvent::Deactivate => DEACTIVATE,
+        TriggerEvent::Unnamed(value) => value,
+    }
 }
 
 /// The event of the event reference `element`; `None` when it names no entity.
@@ -227,6 +238,8 @@ struct Causes {
     depth: usize,
     /// The lap of the looped timeline among them, seconds.
     lap_s: Option<f32>,
+    /// a clip of a timeline is among them
+    by_clip: bool,
 }
 
 /// A slice, and the layers of its timelines' assets by pak path.
@@ -430,6 +443,7 @@ impl<'a> EventSlice<'a> {
                         lap_s: causes
                             .lap_s
                             .or((loops && length_s > 0.0).then_some(length_s)),
+                        by_clip: true,
                         ..causes.clone()
                     };
                     for (next, clip_s) in clips {
@@ -459,9 +473,13 @@ impl<'a> EventSlice<'a> {
                 }
             }
         }
+        // Observed (retail): the eye of the leviathan's arm turns `Damage Ctrl` on as it dies,
+        // whose three areas are off in the slice, and the effects of all three came 37 to 53 ms
+        // later (6 of 6 eyes). what a clip of a timeline turns on is not observed and leaves the
+        // children that are off
         if recursive {
             for child in self.children.get(&id).into_iter().flatten() {
-                if kind == ACTIVATE && !self.entities[child].active {
+                if kind == ACTIVATE && causes.by_clip && !self.entities[child].active {
                     continue;
                 }
                 let next = Event {
@@ -472,6 +490,15 @@ impl<'a> EventSlice<'a> {
             }
         }
         all
+    }
+
+    /// Everything that one round of `part`, a timeline component, does, and how long the round is,
+    /// seconds.
+    pub(crate) fn round(&self, part: &SlicePart<'_>) -> (Vec<Timed>, f32) {
+        let (clips, length_s) = self.clip_events(part);
+        let clips = clips.into_iter();
+        let all = clips.flat_map(|(event, at_s)| self.causes(event, at_s, &Causes::default()));
+        (all.collect(), length_s)
     }
 
     /// The events that the activate, deactivate and trigger clips of `part`, a timeline component,
@@ -671,32 +698,36 @@ pub(crate) mod tests {
         );
     }
 
-    /// A looped timeline whose clip triggers another one.
-    #[test]
-    fn a_looped_timeline_starts_what_its_clips_name_each_lap() {
-        const LOOPED: u64 = 3;
-        const CLIP: u64 = 4;
-        const LAP_S: f32 = 9.0;
-        const CLIP_S: f32 = 0.5;
+    /// The timeline component number `index` with `action` on a trigger, that stops at an
+    /// untrigger.
+    fn timeline(index: u32, action: u32, more: Vec<Element>) -> Element {
+        let number = |name: &str, value: u32| element(name, &value.to_be_bytes(), Vec::new());
+        let mut fields = vec![
+            number("Environment", ENVIRONMENT_SERVER_CONTROLLED),
+            number("OnTriggerAction", action),
+            number("OnUntriggerAction", PAUSE),
+        ];
+        fields.extend(more);
+        let one = element("element", &[], fields);
+        component(
+            TIMELINE,
+            index,
+            vec![element("m_timelines", &[], vec![one])],
+        )
+    }
+
+    pub(crate) const LAP_S: f32 = 9.0;
+    pub(crate) const CLIP_S: f32 = 0.5;
+
+    /// The timeline component number `index` that goes round in [`LAP_S`] and triggers `target` at
+    /// [`CLIP_S`] of each round, and the layers of its asset.
+    pub(crate) fn looped(
+        index: u32,
+        target: u64,
+    ) -> (Element, HashMap<String, Vec<TimelineLayer>>) {
         const LAYER: [u8; 16] = [7; 16];
         const PATH: &str = "libs/timeline/test_loop.timeline";
-        let number = |name: &str, value: u32| element(name, &value.to_be_bytes(), Vec::new());
-        let timeline = |index: u64, action: u32, more: Vec<Element>| {
-            let mut fields = vec![
-                number("Environment", ENVIRONMENT_SERVER_CONTROLLED),
-                number("OnTriggerAction", action),
-                number("OnUntriggerAction", PAUSE),
-            ];
-            fields.extend(more);
-            let one = element("element", &[], fields);
-            let index = u32::try_from(index).expect("a component");
-            component(
-                TIMELINE,
-                index,
-                vec![element("m_timelines", &[], vec![one])],
-            )
-        };
-        let id = element("id", &SECOND.to_be_bytes(), Vec::new());
+        let id = element("id", &target.to_be_bytes(), Vec::new());
         let layer = element(
             "element",
             &[],
@@ -705,23 +736,11 @@ pub(crate) mod tests {
                 element("entityID", &[], vec![id]),
             ],
         );
-        let looped = vec![
+        let more = vec![
             set("LOOP"),
             asset_value("TimelineAsset", [1; 16], PATH),
             Element::with_children(LAYER_ASSIGNMENTS_NAME, vec![layer]),
         ];
-        let root = slice_of(vec![
-            (FIRST, true, vec![timeline(LOOPED, PLAY, looped)]),
-            (
-                SECOND,
-                true,
-                vec![timeline(CLIP, RESET_AND_PLAY, Vec::new())],
-            ),
-        ]);
-        let script = slice_script(&root).expect("script");
-        let looped = script.timelines(|_| LAP_S);
-        let marks: Vec<bool> = looped.iter().map(|timeline| timeline.loops).collect();
-        assert_eq!(marks, [true, false]);
         let clip = |start_s, end_s, action| TimelineClip {
             start_s,
             end_s,
@@ -737,6 +756,27 @@ pub(crate) mod tests {
                 ],
             }],
         )]);
+        (timeline(index, PLAY, more), layers)
+    }
+
+    /// A looped timeline whose clip triggers another one.
+    #[test]
+    fn a_looped_timeline_starts_what_its_clips_name_each_lap() {
+        const LOOPED: u32 = 3;
+        const CLIP: u32 = 4;
+        let (looped, layers) = looped(LOOPED, SECOND);
+        let root = slice_of(vec![
+            (FIRST, true, vec![looped]),
+            (
+                SECOND,
+                true,
+                vec![timeline(CLIP, RESET_AND_PLAY, Vec::new())],
+            ),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let looped = script.timelines(|_| LAP_S);
+        let marks: Vec<bool> = looped.iter().map(|timeline| timeline.loops).collect();
+        assert_eq!(marks, [true, false]);
         let slice = EventSlice::new(&root, &script, &layers);
         let event = |entity, kind| Event {
             entity,
@@ -744,8 +784,8 @@ pub(crate) mod tests {
             recursive: false,
             local_player_only: false,
         };
-        let start = |component, every_s, resumes| TimelineStart {
-            component,
+        let start = |component: u32, every_s, resumes| TimelineStart {
+            component: u64::from(component),
             every_s,
             resumes,
         };
@@ -757,9 +797,40 @@ pub(crate) mod tests {
             ]
         );
         for (kind, at) in [(UNTRIGGER, StopPlace::Here), (DEACTIVATE, StopPlace::Off)] {
-            assert_eq!(slice.stops(event(FIRST, kind)), [(LOOPED, at, 0.0)]);
+            assert_eq!(
+                slice.stops(event(FIRST, kind)),
+                [(u64::from(LOOPED), at, 0.0)]
+            );
             assert_eq!(slice.stops(event(SECOND, kind)), [], "it does not loop");
         }
+    }
+
+    /// `corruptedleviathan_eyeball`: the areas under `Damage Ctrl` are off in the slice and come on
+    /// with it
+    #[test]
+    fn a_recursive_activate_wakes_the_children_that_are_off() {
+        let parent = element("id", &FIRST.to_be_bytes(), Vec::new());
+        let under_first = component(TIMELINE, 0, vec![element("m_parentId", &[], vec![parent])]);
+        let root = slice_of(vec![
+            (FIRST, false, vec![component(TIMELINE, 0, Vec::new())]),
+            (SECOND, false, vec![under_first]),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let layers = HashMap::new();
+        let on = Event {
+            entity: FIRST,
+            kind: ACTIVATE,
+            recursive: true,
+            local_player_only: false,
+        };
+        let slice = EventSlice::new(&root, &script, &layers);
+        assert_eq!(
+            slice.happens(on),
+            [
+                (reached(FIRST, ACTIVATE), 0.0),
+                (reached(SECOND, ACTIVATE), 0.0),
+            ]
+        );
     }
 
     #[test]

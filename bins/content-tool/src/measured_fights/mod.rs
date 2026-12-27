@@ -13,10 +13,29 @@
 //! their time, has only those here ([`timed_rounds`]).
 
 mod echidna;
+mod empress;
+mod heiress;
 mod lost_thorpe;
 mod monarch;
 mod table;
 mod twin_jesters;
+mod typhon;
+
+pub use empress::{Interlude, interlude};
+
+/// the fights that are not in [`table::MEASURED_FIGHTS`]
+const OWN_FIGHTS: [&MeasuredFight; 10] = [
+    &echidna::FIGHT,
+    &twin_jesters::FIGHT,
+    &empress::FIGHT,
+    &empress::PEDESTAL_FIGHTS[0],
+    &empress::PEDESTAL_FIGHTS[1],
+    &heiress::FIGHT,
+    &heiress::MANAGER,
+    &lost_thorpe::RELIC,
+    &lost_thorpe::MANAGER,
+    &typhon::FIGHT,
+];
 
 /// The part of a boss's fight in which it plays a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +45,26 @@ pub struct FightPhase {
     pub key: &'static str,
     /// Whether the phase of the key ended.
     pub ended: bool,
+}
+
+/// A place that the encounter of a creature marks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    /// the tag of its slice
+    pub tag: &'static str,
+    /// how near to it the creature stops
+    pub arrival_m: f32,
+}
+
+/// What a move goes on with: from a mark, at one random player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtRandomPlayer {
+    /// where it goes before
+    pub from_mark: Mark,
+    /// the first tasks, all at that player
+    pub tasks: &'static [&'static str],
+    /// The last task: the first one whose most distance to that player holds as its turn comes.
+    pub ends: &'static [(&'static str, f32)],
 }
 
 /// One move of a [`MeasuredRound`].
@@ -41,6 +80,11 @@ pub struct RoundMove {
     pub again_s: Option<(f32, f32)>,
     /// The creature stands in the middle of it, for this long; `None` when it runs there.
     pub stands_s: Option<(f32, f32)>,
+    /// its own run setting for a move that goes to another random player with each part after the
+    /// first; `None`: at its own target with the run of its chase
+    pub leap_nav: Option<&'static str>,
+    /// what follows the tasks
+    pub then: Option<AtRandomPlayer>,
 }
 
 /// Moves that a creature plays as soon as their time is over, before any attack that it picks:
@@ -79,6 +123,12 @@ pub struct MeasuredAttack {
     pub phase: Option<FightPhase>,
     /// Its own time; `None`: only the pause of the fight.
     pub time: Option<AttackTime>,
+    /// a mannequin tag that its tree sets while it plays
+    pub sets_tag: Option<&'static str>,
+    /// the mark it goes to first
+    pub from_mark: Option<Mark>,
+    /// it acts on a random player, not on its target
+    pub at_random: bool,
 }
 
 impl MeasuredAttack {
@@ -92,6 +142,26 @@ impl MeasuredAttack {
 
     const fn in_phase(mut self, phase: FightPhase) -> Self {
         self.phase = Some(phase);
+        self
+    }
+
+    const fn from_mark(mut self, mark: Mark) -> Self {
+        self.from_mark = Some(mark);
+        self
+    }
+
+    const fn at_random(mut self) -> Self {
+        self.at_random = true;
+        self
+    }
+
+    const fn sets_tag(mut self, tag: &'static str) -> Self {
+        self.sets_tag = Some(tag);
+        self
+    }
+
+    const fn stands(mut self, seconds: f32) -> Self {
+        self.stands_s = Some((seconds, seconds));
         self
     }
 }
@@ -109,6 +179,9 @@ const fn attack(
         stands_s: None,
         phase: None,
         time: None,
+        sets_tag: None,
+        from_mark: None,
+        at_random: false,
     }
 }
 
@@ -121,7 +194,7 @@ pub struct MeasuredFight {
     pub tag: Option<&'static str>,
     /// The moves in a fixed order, tried before the attacks, each round in turn.
     pub rounds: &'static [MeasuredRound],
-    /// The attacks it picks.
+    /// The attacks it picks; none for a creature that only a script of the sim moves.
     pub attacks: &'static [MeasuredAttack],
     /// The share of attacks that the next one follows at once; 1: only the own times of the
     /// attacks hold one back.
@@ -135,6 +208,21 @@ pub struct MeasuredFight {
     pub strafe_m: Option<(f32, f32)>,
 }
 
+/// the fight of the creatures of the missing tree `tree` that pick nothing and never run: a script
+/// of the sim orders all their moves
+const fn scripted(tree: &'static str) -> MeasuredFight {
+    MeasuredFight {
+        tree,
+        tag: None,
+        rounds: &[],
+        attacks: &[],
+        chained: 0.0,
+        pause_s: (1.0, 2.0),
+        run_m: (f32::MAX, 0.0),
+        strafe_m: None,
+    }
+}
+
 /// The measured fight of a creature with the missing tree `tree` and the tags of `has_tag`.
 pub fn measured_fight(
     tree: &str,
@@ -142,14 +230,13 @@ pub fn measured_fight(
 ) -> Option<&'static MeasuredFight> {
     table::MEASURED_FIGHTS
         .iter()
-        .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
+        .chain(OWN_FIGHTS)
         .find(|fight| fight.tree == tree && fight.tag.is_none_or(&has_tag))
 }
 
 /// The timed moves of a creature with the missing tree `tree` that picks its attacks from its list.
 pub fn timed_rounds(tree: &str) -> &'static [MeasuredRound] {
     match tree {
-        lost_thorpe::TREE => &lost_thorpe::ROUNDS,
         monarch::TREE => &monarch::ROUNDS,
         _ => &[],
     }
@@ -248,24 +335,45 @@ mod tests {
         );
     }
 
-    /// Bug, 2026-12-26: he never recalled his relic. Without a bearer the recall fails; the other
-    /// end casts `AI_LostThorpe_RelicChannel_03`, which kills the raid.
+    /// their moves come from the script of the raid's fight; a manager that picks throws the players
+    /// off a relic that nobody recalls
     #[test]
-    fn lost_thorpe_recalls_his_relic_at_its_time_and_fails() {
-        let [recall] = timed_rounds(lost_thorpe::TREE) else {
-            panic!("the recall alone");
-        };
-        assert!(recall.first_s.is_some(), "not as the fight starts");
-        let [only] = recall.moves else {
-            panic!("one way");
-        };
-        assert_eq!(
-            only.tasks.last(),
-            Some(&"Attack_RelicRecall_Fail_CAGE_Task")
-        );
-        assert!(only.stands_s.is_some(), "he holds it for a time");
-        assert!(measured_fight(lost_thorpe::TREE, |_| true).is_none());
+    fn the_relic_and_the_manager_of_lost_thorpe_pick_nothing() {
+        for own in [lost_thorpe::RELIC, lost_thorpe::MANAGER] {
+            let fight = measured_fight(own.tree, |_| false).expect("a fight");
+            assert!(fight.attacks.is_empty() && fight.rounds.is_empty());
+        }
         assert!(timed_rounds("another").is_empty());
+    }
+
+    /// Bug, 2026-12-26: he marked and held a player, and no delivery of the howl came.
+    #[test]
+    fn typhon_s_howl_goes_on_to_a_delivery_at_each_distance() {
+        let fight = measured_fight(typhon::FIGHT.tree, |_| false).expect("his fight");
+        let [howl] = fight.rounds else {
+            panic!("the howl alone");
+        };
+        let then = howl.moves[0].then.expect("a delivery");
+        let end = |distance_m: f32| {
+            let end = then.ends.iter().find(|(_, most_m)| distance_m <= *most_m);
+            end.map(|(task, _)| *task)
+        };
+        // recordings 954 and 1018
+        for (distance_m, task) in [
+            (13.4, "Typhon_HungryHowl_Delivery_Middle_CAGE_Task"),
+            (13.6, "Typhon_HungryHowl_Delivery_Middle_CAGE_Task"),
+            (1.7, "Typhon_HungryHowl_Delivery_Close_CAGE_Task"),
+        ] {
+            assert_eq!(end(distance_m), Some(task), "{distance_m} m");
+        }
+        assert!(end(80.0).is_some(), "it never stops after the mark");
+        assert!(
+            fight
+                .attacks
+                .iter()
+                .all(|x| x.tasks.iter().all(|task| !task.contains("HungryHowl"))),
+            "no pick"
+        );
     }
 
     fn can_be_played(tree: &str, rounds: &[MeasuredRound]) {
@@ -285,13 +393,8 @@ mod tests {
 
     #[test]
     fn every_fight_can_be_played() {
-        for tree in [lost_thorpe::TREE, monarch::TREE] {
-            can_be_played(tree, timed_rounds(tree));
-        }
-        for fight in table::MEASURED_FIGHTS
-            .iter()
-            .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
-        {
+        can_be_played(monarch::TREE, timed_rounds(monarch::TREE));
+        for fight in table::MEASURED_FIGHTS.iter().chain(OWN_FIGHTS) {
             let (from_m, until_m) = fight.run_m;
             assert!(from_m > until_m, "{}: {:?}", fight.tree, fight.run_m);
             assert!((0.0..=1.0).contains(&fight.chained), "{}", fight.tree);

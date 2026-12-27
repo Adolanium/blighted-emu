@@ -34,6 +34,8 @@ mod field {
     pub(super) const LENGTH: &str = "m_maxLength";
     pub(super) const RADIUS: &str = "m_radius";
     pub(super) const SPEED: &str = "m_beamSpeed";
+    pub(super) const LINE_START: &str = "m_lineStartPointOffset";
+    pub(super) const LINE_END: &str = "m_lineDestinationPointOffset";
     pub(super) const DELAY: &str = "m_startDelayMs";
     pub(super) const FILTER: &str = "m_strCollisionFilter";
     pub(super) const USES_BONE: &str = "m_useBone";
@@ -57,6 +59,7 @@ pub(super) struct SliceBeam {
     length_m: f32,
     radius_m: f32,
     speed_mps: f32,
+    line_m: [[f32; 2]; 2],
     delay_ms: u32,
     filter: String,
     /// The clip of its bone; `None`: it starts at `source`.
@@ -83,6 +86,11 @@ impl SliceBeam {
         let flag = |name: &str| first(data, name)?.as_bool().ok();
         let text = |name: &str| text_leaf(first(data, name)?);
         let vector = |name: &str| child(data, name)?.as_vec3().ok();
+        // most slices leave these at zero
+        let off = |name: &str| {
+            let off = child(data, name).and_then(|off| off.as_vec2().ok());
+            off.unwrap_or_default()
+        };
         let name = text(field::NAME)?;
         let bone = if flag(field::USES_BONE)? {
             let mut clip = joint_clip(
@@ -122,6 +130,7 @@ impl SliceBeam {
             length_m: float(field::LENGTH)?,
             radius_m: float(field::RADIUS)?,
             speed_mps: float(field::SPEED)?,
+            line_m: [off(field::LINE_START), off(field::LINE_END)],
             delay_ms: child(data, field::DELAY)?.as_u32().ok()?,
             filter: text(field::FILTER).unwrap_or_default(),
             bone,
@@ -160,6 +169,7 @@ impl SliceBeam {
             length_m: self.length_m,
             radius_m: self.radius_m,
             speed_mps: self.speed_mps,
+            line_m: self.line_m,
             delay_ms: self.delay_ms,
             stopped_by_walls: WALLS.iter().any(|wall| touches.contains(*wall)),
             hit: self
@@ -208,9 +218,12 @@ mod tests {
         Element::with_value(lowercase_crc32(name), value)
     }
 
-    /// The `EyeBeam` of `corruptedlegion_cyclops.dynamicslice`, with the filter `filter`.
+    /// The `EyeBeam` of `corruptedlegion_cyclops.dynamicslice`, with the filter `filter` and the
+    /// line of the scarab's razing beam.
     fn eye_beam(filter: &str) -> Element {
         let float = |name: &str, value: f32| field_of(name, value.to_be_bytes().to_vec());
+        let pair =
+            |name: &str, value: [f32; 2]| field_of(name, value.map(f32::to_be_bytes).concat());
         let text = |name: &str, value: &str| field_of(name, value.as_bytes().to_vec());
         let yes = |name: &str| field_of(name, vec![1]);
         let mut data = Element::with_children(
@@ -220,6 +233,8 @@ mod tests {
                 float(field::LENGTH, 100.0),
                 float(field::RADIUS, 0.25),
                 float(field::SPEED, 4.0),
+                pair(field::LINE_START, [0.0, 5.0]),
+                pair(field::LINE_END, [0.0, 23.0]),
                 field_of(field::DELAY, 0_u32.to_be_bytes().to_vec()),
                 text(field::FILTER, filter),
                 yes(field::USES_BONE),
@@ -282,6 +297,7 @@ mod tests {
         let cyclops = read("AIProjectileCast");
         assert!(cyclops.stopped_by_walls);
         assert_eq!((cyclops.length_m, cyclops.speed_mps), (100.0, 4.0));
+        assert_eq!(cyclops.line_m, [[0.0, 5.0], [0.0, 23.0]]);
         let hit = cyclops.hit.expect("it hurts");
         assert_eq!((hit.every_s, hit.block_stamina), (0.25, 100.0));
         let thorpe = read("OnlyPlayerTarget");

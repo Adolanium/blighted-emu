@@ -971,6 +971,7 @@ mod tests {
     use super::*;
     use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
     use crate::position::WorldPosition;
+    use crate::transform_links::TRANSFORM_LINK_TYPE_INDEX;
     use crate::vitals::{VITALS_TYPE_INDEX, VitalsSlot0, VitalsState};
     use crate::wire::RAW_ID_LEN;
 
@@ -1111,12 +1112,14 @@ mod tests {
     fn a_member_of_a_class_without_a_reader_is_passed_by_its_layout() {
         // `MB::TransformLinkComponentReplicatedState` (5980) has no reader here; its layout
         // passes it: slot 0, child 0 `m_childGDEVector`, the full form of an empty list.
-        const TRANSFORM_LINK: u64 = 5980;
         let mut bytes = Writer::new();
         bytes.prefixed(LEADING).expect("leading").u8(3);
         bytes.bytes(&position_member(1.0).encode().expect("member"));
         bytes.prefixed(ENTITY).expect("entity");
-        bytes.bytes(&nw_reflect::encode_type_id(&TypeId::FileSlot(TRANSFORM_LINK)).expect("class"));
+        bytes.bytes(
+            &nw_reflect::encode_type_id(&TypeId::FileSlot(TRANSFORM_LINK_TYPE_INDEX))
+                .expect("class"),
+        );
         let body = [0x01, 0x01, 0x00, 0x00, 0x00];
         bytes.bytes(&body);
         bytes.bytes(&position_member(2.0).encode().expect("member"));
@@ -1127,7 +1130,7 @@ mod tests {
         assert_eq!(
             known.members[1].0.state,
             MemberState::Recorded {
-                class: TRANSFORM_LINK,
+                class: TRANSFORM_LINK_TYPE_INDEX,
                 body: body.to_vec()
             }
         );

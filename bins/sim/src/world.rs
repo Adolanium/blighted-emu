@@ -161,6 +161,7 @@ mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
 mod mob_effects;
+mod mob_links;
 mod mob_reaction;
 mod mob_shot;
 mod mob_targets;
@@ -178,6 +179,7 @@ mod outpost_rush_events;
 mod outpost_rush_structures;
 mod outpost_rush_summons;
 mod own_floor;
+mod palatine_fight;
 mod passives;
 mod placed_weapons;
 #[cfg(all(test, feature = "local-data"))]
@@ -196,6 +198,7 @@ mod quest_walk;
 mod queue;
 mod quick_course;
 mod raids;
+mod relic_fight;
 mod remote_now;
 mod repair;
 mod replica;
@@ -218,6 +221,7 @@ mod shot_entity;
 mod siege_areas;
 mod siege_structures;
 mod slayer;
+mod slice_signals;
 mod slots;
 pub mod social;
 mod social_bus;
@@ -1871,6 +1875,10 @@ pub struct SimWorld {
     health_floors: health_floors::HealthFloors,
     /// The intros and the linked Goliaths of the expedition bosses ([`linked_bosses`]).
     linked_bosses: linked_bosses::LinkedBosses,
+    /// the raid's fight of the heiress and her guards ([`palatine_fight`])
+    palatine_fights: palatine_fight::PalatineFights,
+    /// the raid's fight of Lost Thorpe for his relic ([`relic_fight`])
+    relic_fights: relic_fight::RelicFights,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
     /// What the timelines of harvested level entities still have to do to the solids
@@ -1938,6 +1946,8 @@ pub struct SimWorld {
     ice_pylons: Vec<ice_pylons::IcePylon>,
     /// The things of spells that players can break ([`spell_things`]).
     spell_things: Vec<spell_things::SpellThing>,
+    /// the things that a signal of a tree works on ([`slice_signals`])
+    signal_things: Vec<slice_signals::SignalThing>,
     /// the things of spells that walk ([`spell_walkers`])
     spell_walkers: Vec<spell_walkers::SpellWalker>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
@@ -1958,6 +1968,10 @@ pub struct SimWorld {
     mob_shots: Vec<mob_shot::MobShot>,
     /// The beams the mobs switched on ([`mob_beams`]).
     mob_beams: mob_beams::MobBeams,
+    /// what hangs on the joints of the mobs, by mob ([`mob_links`])
+    mob_links: HashMap<u64, mob_links::MobLinks>,
+    /// the objects that stand for what the slice of each mob sets up, in the order of the slice
+    own_things: HashMap<u64, Vec<Option<u64>>>,
     /// The shots of the machines ([`launchers`]).
     launches: launchers::Launches,
     /// Swings that a tutorial script started, for the next tick.
@@ -2181,6 +2195,8 @@ impl SimWorld {
             boss_fights: boss_scripts::BossFights::default(),
             health_floors: health_floors::HealthFloors::default(),
             linked_bosses: linked_bosses::LinkedBosses::default(),
+            palatine_fights: palatine_fight::PalatineFights::default(),
+            relic_fights: relic_fight::RelicFights::default(),
             nodes: Nodes::default(),
             timeline_steps: stated_solids::TimelineSteps::default(),
             stations,
@@ -2224,6 +2240,7 @@ impl SimWorld {
             placed_traps: Vec::new(),
             ice_pylons: Vec::new(),
             spell_things: Vec::new(),
+            signal_things: Vec::new(),
             spell_walkers: Vec::new(),
             live_shots: Vec::new(),
             cannon_balls: Vec::new(),
@@ -2234,6 +2251,8 @@ impl SimWorld {
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
             mob_beams: mob_beams::MobBeams::default(),
+            mob_links: HashMap::new(),
+            own_things: HashMap::new(),
             launches: launchers::Launches::default(),
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),
@@ -2950,14 +2969,6 @@ impl SimWorld {
         })
     }
 
-    /// Use the same water column and swim entry depth as the body.
-    fn in_deep_water(&self, entity: Entity) -> bool {
-        self.over_player_ground(entity, |ground, at, sea_level_m| {
-            nw_sim_core::character::swim_height_at(ground, at, sea_level_m).is_some()
-        })
-        .unwrap_or(false)
-    }
-
     /// `look` at player `entity`'s body where the server has it, over its ground with the
     /// solids shown to it, with the sea level.
     fn over_player_ground<T>(
@@ -3362,10 +3373,11 @@ impl SimWorld {
     fn end_mob_ids(&mut self) {
         for entity in self.mobs.take_left() {
             nw_messages::release_raw_id(self.raw_ids, entity);
-            self.take_launchers_of(entity);
+            self.take_own_things_of(entity);
         }
         for entity in self.mobs.take_respawned() {
-            self.take_launchers_of(entity);
+            self.take_own_things_of(entity);
+            self.renew_signals_of(entity, self.last_now_ms);
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);
@@ -3380,7 +3392,19 @@ impl SimWorld {
     /// (Inferred: the captures hold one client each, so whether retail sends it to all of them is
     /// Unknown; oquests triggers note, section 1.3).
     fn send_mob_triggers(&mut self) {
-        let triggers = self.mobs.take_triggers();
+        let triggers = self.mobs.take_triggers().into_iter();
+        let addressed = triggers.map(|(mob, trigger)| {
+            let address = TriggerAddress {
+                child: trigger.child,
+                component: trigger.component,
+            };
+            (mob, address)
+        });
+        self.send_triggers(&addressed.collect::<Vec<_>>());
+    }
+
+    /// each trigger of `triggers` (3135) goes to every client that has the card of its entity
+    fn send_triggers(&mut self, triggers: &[(u64, TriggerAddress)]) {
         if triggers.is_empty() {
             return;
         }
@@ -3395,17 +3419,13 @@ impl SimWorld {
                 )
             })
             .collect();
-        for (mob, trigger) in triggers {
-            let address = TriggerAddress {
-                child: trigger.child,
-                component: trigger.component,
-            };
+        for (entity, address) in triggers {
             let message = ServerMessage::SyncExecuteEntities(SyncExecuteEntitiesMsg::of_facet(
-                address,
-                self.facet_of(mob),
+                *address,
+                self.facet_of(*entity),
             ));
             for (connection, shown) in &viewers {
-                if shown.contains(&mob) {
+                if shown.contains(entity) {
                     self.send_reliable(connection.clone(), &message);
                 }
             }
@@ -3577,6 +3597,7 @@ impl SimWorld {
         let mut swings = self.tick_mobs(now_ms);
         self.end_mob_ids();
         self.send_mob_triggers();
+        self.run_slice_signals(now_ms);
         swings.append(&mut self.scripted_swings);
         let intents = self.swings_landing(swings, now_ms, server_time);
         let mut mob_hits = self.mob_hits(intents, now_ms);
@@ -3614,6 +3635,8 @@ impl SimWorld {
         groups.play(PlayGroup::Quests);
         self.tick_boss_fights(now_ms);
         self.tick_linked_bosses(now_ms);
+        self.tick_palatine_fight(now_ms);
+        self.tick_relic_fight(now_ms);
         self.tick_boss_phases();
         groups.play(PlayGroup::Bosses);
         self.tick_dungeon_script(now_ms);
@@ -3678,6 +3701,7 @@ impl SimWorld {
         let bundles_started = Instant::now();
         let mut messages = self.take_messages();
         let bundled = self.bundles(now_ms, server_time)?;
+        self.encounter_objects.settle();
         messages.extend(bundled.outgoing);
         messages.append(&mut self.after_bundles);
         let parts = TickParts {
@@ -3763,7 +3787,8 @@ impl SimWorld {
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
-        self.add_tree_statuses(now_ms);
+        self.move_hung_things();
+        self.add_tree_statuses();
         self.cast_mob_spells(now_ms);
         self.make_tree_things(now_ms);
         intents
