@@ -39,6 +39,11 @@
 //! ([`super::gates`]): the script and the states of a gate turn single ones on and off
 //! ([`SimWorld::turn_slice_areas`]).
 //!
+//! The areas that a creature carries ([`nw_world::effect_areas::EffectAreas::creatures`]) go with it
+//! while it lives. **Observed** (retail): the ticks of the poison of an earth wolf name that wolf as
+//! the attacker and take the 2.0 % of the row's own share, nothing for its damage. **Inferred**: the
+//! time of an area that its slice turns on later counts from when a player comes near its creature.
+//!
 //! **Inferred**: an area without a reapplication delay gives its effects once per entry; a
 //! player that leaves an area with `m_removeOnExit` (every level area found), dies in it, or
 //! stays in it when its spell ends, loses the applications that area gave; the level areas
@@ -49,16 +54,18 @@
 //! not its PvP foes.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::objectstream::{UUID_SIZE, lowercase_crc32};
 use nw_formats::rigid::Rigid;
 use nw_sim_core::Position;
 use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
 use nw_world::collision_index::{Bounds, BoxGrid};
 use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
+use super::hit_shape::body_frame;
 use super::ice_pylons::IcePylon;
 use super::status_effects::Application;
 use super::{Body, Player, SimWorld, Vitals};
@@ -112,6 +119,18 @@ struct SpellRuns {
     ground: u64,
     source: u64,
     spell: String,
+    /// by area of its slice
+    runs: Vec<Vec<Inside<Entity>>>,
+}
+
+/// a creature that carries areas: its number and its slice
+type Carrier = (u64, [u8; UUID_SIZE]);
+
+/// the players in the areas that a creature carries
+#[derive(Debug, Clone)]
+struct CarriedRuns {
+    /// since when a player is near it
+    since_ms: u64,
     /// by area of its slice
     runs: Vec<Vec<Inside<Entity>>>,
 }
@@ -222,6 +241,8 @@ pub(super) struct EffectAreaRuns {
     stages: Vec<OpenStage>,
     /// The open areas of placed slices, in the order they opened.
     slices: Vec<OpenSlice>,
+    /// those of the living creatures near players
+    carried: BTreeMap<Carrier, CarriedRuns>,
     /// The handles of slices and the numbers of spell areas given so far.
     handles: u64,
 }
@@ -237,6 +258,31 @@ pub(super) fn yaw_place(at: [f32; 3], yaw_deg: f32, scale: f32) -> Affine {
         [sin, cos, 0.0, y],
         [0.0, 0.0, scale, z],
     ]
+}
+
+/// the players of `players` in `area` of a slice that stands at `frame`, `since_ms` after it came;
+/// nobody while the area is off
+fn standing_in(
+    area: &EffectArea,
+    frame: &Rigid,
+    since_ms: u64,
+    players: &[(Entity, Position)],
+) -> Vec<Entity> {
+    let place = match &area.plays {
+        Some(plays) => plays.place_at(since_ms).map(|way| frame.then_local(&way)),
+        None => Some(*frame),
+    };
+    let Some(place) = place else {
+        return Vec::new();
+    };
+    let bounds = area.bounds_at(&place_of(place.rotation, 1.0, place.translation));
+    let into = place.inverse();
+    let within = |at: [f32; 3]| bounds.holds(at) && (area.boxed || area.contains(into.apply(at)));
+    players
+        .iter()
+        .filter(|(_, at)| within([at.x, at.y, at.z]))
+        .map(|(entity, _)| *entity)
+        .collect()
 }
 
 /// One step of an area with `rules` at `now_ms`, whose volume holds `present` now (module
@@ -376,6 +422,7 @@ impl SimWorld {
             }
         }
         self.effect_area_runs.slices = slices;
+        self.step_carried_areas(&players, now_ms);
         let open = self.open_spells(now_ms);
         let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.effect_area_runs.spells)
             .into_iter()
@@ -426,25 +473,8 @@ impl SimWorld {
             };
             for (slot, area) in slice_areas.iter().enumerate() {
                 let since_ms = now_ms.saturating_sub(starts_ms);
-                let place = match &area.plays {
-                    Some(plays) => plays.place_at(since_ms).map(|way| frame.then_local(&way)),
-                    None => Some(frame),
-                };
-                let present: Vec<Entity> = if let Some(place) = place {
-                    let bounds = area.bounds_at(&place_of(place.rotation, 1.0, place.translation));
-                    let into = place.inverse();
-                    let within = |at: [f32; 3]| {
-                        bounds.holds(at) && (area.boxed || area.contains(into.apply(at)))
-                    };
-                    players
-                        .iter()
-                        .filter(|(_, at)| within([at.x, at.y, at.z]))
-                        .map(|(entity, _)| *entity)
-                        .filter(|entity| self.spell_area_takes(player, area.targets, *entity))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let mut present = standing_in(area, &frame, since_ms, &players);
+                present.retain(|entity| self.spell_area_takes(player, area.targets, *entity));
                 let done = step(
                     &mut self.effect_area_runs.spells[index].runs[slot],
                     &present,
@@ -454,6 +484,56 @@ impl SimWorld {
                 self.run_effect_area(area, giver, &done, now_ms);
             }
         }
+    }
+
+    /// one step of the areas that the living creatures near `players` carry. a creature that dies or
+    /// goes, or that nobody is near any more, takes back what they gave
+    fn step_carried_areas(&mut self, players: &[(Entity, Position)], now_ms: u64) {
+        let content = Arc::clone(&self.content);
+        let areas = &content.effect_areas;
+        if areas.creatures.is_empty() {
+            return;
+        }
+        let mut near = BTreeMap::new();
+        for (_, at) in players {
+            let mobs = self.mobs.awake_near(*at).into_iter();
+            near.extend(mobs.filter_map(|(mob, place, lives)| lives.then_some((mob, place))));
+        }
+        let mut known = std::mem::take(&mut self.effect_area_runs.carried);
+        for (mob, place) in near {
+            let Some(slice) = self.shown_slice(mob) else {
+                continue;
+            };
+            let own = areas.of_creature(slice);
+            if own.is_empty() {
+                continue;
+            }
+            let frame = body_frame(place, self.mobs.facing(mob).unwrap_or_default());
+            let mut carried = known.remove(&(mob, slice)).unwrap_or_else(|| CarriedRuns {
+                since_ms: now_ms,
+                runs: vec![Vec::new(); own.len()],
+            });
+            let since_ms = now_ms.saturating_sub(carried.since_ms);
+            for (area, run) in own.iter().zip(&mut carried.runs) {
+                let mut present = standing_in(area, &frame, since_ms, players);
+                present.retain(|_| area.targets != AreaTargets::Friends);
+                let done = step(run, &present, area.rules, now_ms);
+                self.run_effect_area(area, Application::plain(mob), &done, now_ms);
+            }
+            self.effect_area_runs.carried.insert((mob, slice), carried);
+        }
+        for ((mob, slice), carried) in known {
+            for (area, run) in areas.of_creature(slice).iter().zip(&carried.runs) {
+                self.close_effect_area(area, Application::plain(mob), run, now_ms);
+            }
+        }
+    }
+
+    /// the slice that mob `mob` shows
+    fn shown_slice(&self, mob: u64) -> Option<[u8; UUID_SIZE]> {
+        let vitals_id = self.mobs.vitals_of(mob)?;
+        let looks = &self.content.mob_looks;
+        Some(looks.look(vitals_id, self.mobs.asset(mob))?.asset.id)
     }
 
     /// the spell areas and the ice pylons open at `now_ms` whose slice has effect areas
@@ -778,19 +858,11 @@ mod tests {
         );
     }
 
-    /// A world with one player and the status effect `ApplyCurseL4`; the file holds one
-    /// `Setup` stage area around the whole test world (Observed: the corruption area's rules,
-    /// remove on exit, delays 0).
-    fn invasion_world() -> (SimWorld, Entity) {
-        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
-        use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::StageAreas;
-
+    /// a world with the mobs `spawns`, one player and the status effect `ApplyCurseL4`
+    fn world_with_effect(spawns: Vec<crate::mobs::VitalsSpawn>) -> (SimWorld, Entity) {
         use crate::world::afflictions::tests::effect_row;
         use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
-        /// A sphere around the whole test world, metres.
-        const WIDE_M: f32 = 100_000.0;
-        let mut world = world_with_spawns(Vec::new());
+        let mut world = world_with_spawns(spawns);
         let content = Arc::make_mut(&mut world.content);
         content.status_effects =
             nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
@@ -801,6 +873,23 @@ mod tests {
                 }],
                 ..nw_content::Tables::default()
             });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        (world, entity)
+    }
+
+    /// [`world_with_effect`] whose file holds one `Setup` stage area around the whole test world
+    /// (Observed: the corruption area's rules, remove on exit, delays 0).
+    fn invasion_world() -> (SimWorld, Entity) {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::StageAreas;
+        /// A sphere around the whole test world, metres.
+        const WIDE_M: f32 = 100_000.0;
+        let (mut world, entity) = world_with_effect(Vec::new());
+        let content = Arc::make_mut(&mut world.content);
         content.effect_areas.stages.insert(
             String::new(),
             vec![StageAreas {
@@ -819,11 +908,71 @@ mod tests {
                 }],
             }],
         );
-        world
-            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
-            .expect("admit");
-        let entity = world.player_by_number(PLAYER).expect("player");
         (world, entity)
+    }
+
+    /// the poison around an earth wolf goes with it and ends at its death
+    #[test]
+    fn a_creature_carries_its_area_until_it_dies() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::CreatureSlice;
+
+        use crate::world::tests::{CELL_M, NOW, looks_with_body, table, test_spawn};
+        const MOB_X: f32 = CELL_M / 2.0;
+        const RADIUS_M: f32 = 1.7;
+        const BODY_S: f32 = 100.0;
+        const LETHAL: u32 = 100_000;
+        let spawn = test_spawn(MOB_X);
+        let looks = looks_with_body(spawn.vitals_id, BODY_S, BODY_S);
+        let slice = looks.look(spawn.vitals_id, None).expect("a look").asset.id;
+        let mob = crate::mobs::mob_entity(0);
+        let (mut world, entity) = world_with_effect(vec![spawn]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        let content = Arc::make_mut(&mut world.content);
+        content.mob_looks = looks;
+        let area = |targets| EffectArea {
+            effects: vec![CORRUPTION_EFFECT.to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius: RADIUS_M },
+                place: IDENTITY_AFFINE,
+            },
+            rules: CORRUPTION,
+            targets,
+            plays: None,
+            boxed: false,
+        };
+        let own = vec![area(AreaTargets::All), area(AreaTargets::Friends)];
+        let creatures = &mut content.effect_areas.creatures;
+        creatures.insert(CreatureSlice(slice), own);
+        world.mobs.wake(mob);
+        let held_at = |world: &mut SimWorld, away_m: f32| {
+            let at = world.mobs.get(mob).expect("the mob").position;
+            let beside = Position {
+                x: at.x + away_m,
+                ..at
+            };
+            let limits = world.settings.limits;
+            world.world.get_mut::<Body>(entity).expect("body").motion =
+                crate::world::Motion::new(beside, NOW, &limits);
+            world.tick_effect_areas();
+            applications(world, entity)
+        };
+        assert_eq!(held_at(&mut world, RADIUS_M + 0.1), None);
+        assert_eq!(
+            held_at(&mut world, RADIUS_M - 0.1),
+            Some(1),
+            "the area for its friends takes no player"
+        );
+        world.mobs.get_mut(mob).expect("the mob").position.x += 1.0;
+        assert_eq!(held_at(&mut world, RADIUS_M - 0.1), Some(1));
+        assert_eq!(held_at(&mut world, RADIUS_M - 1.1), Some(1));
+        assert_eq!(held_at(&mut world, RADIUS_M + 0.1), None, "it left");
+        assert_eq!(held_at(&mut world, 0.0), Some(1));
+        world.apply_hit(mob, PLAYER, LETHAL, 0, NOW);
+        assert!(world.mobs.get(mob).is_some(), "its body lies there still");
+        assert_eq!(held_at(&mut world, 0.0), None);
     }
 
     const SETUP: &str = "Setup";

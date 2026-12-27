@@ -65,8 +65,19 @@
 //! encounter detectors do (without the entity's scale); a polygon prism stands on its entity, its
 //! corners in the entity's plane and its height up (the engine's `PolygonPrismShape`); a slice a
 //! stage spawns stands at its spawn location's place in the placed slice, as the encounter mobs
-//! do. The areas of a slice that an encounter's object, a creature or an arena spawns by a spawner
-//! of its own are not read.
+//! do.
+//!
+//! - A creature carries the areas of its own slice while it lives ([`EffectAreas::creatures`]).
+//!   **Observed** (retail): players who stood in the 7.5 m high capsule of a cursed totem held
+//!   `Totem_Player_Defense_Debuff` in 504 of 509 samples, in the ball of a withered, dryad or
+//!   scorpion nest its effect in 217 of 217. Those balls do not grow with their entity (the dryad
+//!   nest: 2 of 165 samples between its 4.5 m and 3.42 times that). An earth wolf gives
+//!   `AI_Poison_55` within 1.7 m. The effect ends 0.02 to 0.52 s after the death of its carrier (46
+//!   of 52), whose body lies on for seconds.
+//! - Retail tells the client nothing of the marks among them, yet they work: the spell of
+//!   `AI_Ice_Torso_Boss_Targeting` came out 157 times in four fights on the bridges that give it,
+//!   and the broodmother's `AI_Hercyne_Broodmother_GunkWatcherAbility` took the gunk off a player
+//!   as the cleansing water came.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -317,6 +328,11 @@ pub struct TriggerTurn {
     pub on: bool,
 }
 
+/// the asset of a creature's slice
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CreatureSlice(#[serde(with = "hex::serde")] pub [u8; UUID_SIZE]);
+
 /// The effect areas of the levels and of the spell slices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EffectAreas {
@@ -343,6 +359,9 @@ pub struct EffectAreas {
     /// the areas of each level script's slice, by its lower-case pak path
     #[serde(default)]
     pub scripts: BTreeMap<String, Vec<ScriptArea>>,
+    /// the areas that a creature carries, by its slice, in the slice's own space
+    #[serde(default)]
+    pub creatures: BTreeMap<CreatureSlice, Vec<EffectArea>>,
 }
 
 impl EffectAreas {
@@ -411,6 +430,13 @@ impl EffectAreas {
         self.slices.get(path).map_or(&[], Vec::as_slice)
     }
 
+    /// the areas that a creature with the slice `asset` carries
+    pub fn of_creature(&self, asset: [u8; UUID_SIZE]) -> &[EffectArea] {
+        self.creatures
+            .get(&CreatureSlice(asset))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The areas that the stages named `stage` (any case) of the placed slices of every level
     /// spawn.
     pub fn of_stage<'a>(&'a self, stage: &'a str) -> impl Iterator<Item = &'a EffectArea> + 'a {
@@ -433,6 +459,7 @@ impl EffectAreas {
             .values()
             .chain(self.spells.values())
             .chain(self.slices.values())
+            .chain(self.creatures.values())
             .map(Vec::len)
             .sum::<usize>()
             + self.scripts.values().map(Vec::len).sum::<usize>()
@@ -864,6 +891,16 @@ mod tests {
                     },
                 }],
             )]),
+            trigger_turns: BTreeMap::from([(
+                HAZARD.to_owned(),
+                vec![TriggerTurn {
+                    trigger: "Rise_1".to_owned(),
+                    area: 0,
+                    at_ms: 2_865,
+                    on: true,
+                }],
+            )]),
+            creatures: BTreeMap::from([(CreatureSlice(TOTEM), vec![area.clone()])]),
         };
         assert_eq!(
             areas.of_level("newworld_vitaeeterna"),
@@ -884,7 +921,11 @@ mod tests {
         );
         assert_eq!(areas.turns_of(HAZARD).len(), 1);
         assert!(areas.turns_of("slices/other.dynamicslice").is_empty());
-        assert_eq!(areas.len(), 5);
+        assert_eq!(areas.trigger_turns_of(HAZARD, "Rise_1"), [(0, 2_865, true)]);
+        assert!(areas.trigger_turns_of(HAZARD, "Rise_2").is_empty());
+        assert_eq!(areas.of_creature(TOTEM), std::slice::from_ref(&area));
+        assert!(areas.of_creature([0; UUID_SIZE]).is_empty());
+        assert_eq!(areas.len(), 6);
         assert!(area.contains([1.0, 1.0, 1.0]) && !area.contains([2.0, 1.0, 0.0]));
         let text = serde_json::to_string(&areas).expect("json");
         assert_eq!(
@@ -920,6 +961,11 @@ mod tests {
         assert_eq!(area.placed(&turn).centre(), [15.0, 20.0, 30.0]);
     }
 
+    /// the slice of a cursed totem
+    const TOTEM: [u8; UUID_SIZE] = [
+        0xa3, 0x6c, 0x89, 0xba, 0x51, 0x58, 0x54, 0xaa, 0x88, 0x2f, 0xf2, 0x1e, 0xfa, 0x1e, 0xaf,
+        0x29,
+    ];
     /// A darkness hazard's slice path.
     const HAZARD: &str =
         "slices/darkness/events/general/hazards/darkness_hazard_corruption_minor_l4.dynamicslice";

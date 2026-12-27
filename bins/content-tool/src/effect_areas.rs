@@ -40,6 +40,10 @@
 //! space ([`nw_world::effect_areas::EffectAreas::slices`]: the darkness hazards a breach's setup
 //! stage spawns, the Myrkgard portal's own hazard, the pits of the catacomb tiles, the ice vents of
 //! the Great Cleave).
+//!
+//! The slices of the mob prefab table ([`nw_content::mob_prefabs`]) are read for the areas that
+//! creatures carry ([`nw_world::effect_areas::EffectAreas::creatures`]): those their slice turns on
+//! by itself, by the same rule. What a tree or a move turns on is not among them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -47,6 +51,7 @@ use std::path::PathBuf;
 use nw_content::Tables;
 use nw_content::dungeon_gates::{DungeonGates, DungeonGatesError};
 use nw_content::layout::{ContentLayout, EFFECT_AREAS};
+use nw_content::mob_prefabs::{MobPrefabs, MobPrefabsError};
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey, paths_of};
 use nw_formats::objectstream::Element;
@@ -55,8 +60,8 @@ use nw_world::catacomb_tiles::{CatacombTiles, CatacombTilesError};
 use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
 use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
 use nw_world::effect_areas::{
-    AreaPlay, AreaTurn, EffectArea, EffectAreas, EffectAreasError, ScriptArea, SliceArea,
-    StageAreas, TriggerTurn, slice_areas,
+    AreaPlay, AreaTurn, CreatureSlice, EffectArea, EffectAreas, EffectAreasError, ScriptArea,
+    SliceArea, StageAreas, TriggerTurn, slice_areas,
 };
 use nw_world::level_script::{
     ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, Transform, slice_script,
@@ -125,6 +130,9 @@ pub enum EffectAreasBuildError {
     /// the dungeon gates file does not read
     #[error(transparent)]
     Gates(#[from] DungeonGatesError),
+    /// the mob prefab table does not read
+    #[error(transparent)]
+    Prefabs(#[from] MobPrefabsError),
     /// the spawners of the placed slices do not read
     #[error(transparent)]
     Spawners(#[from] Box<ToolError>),
@@ -150,6 +158,8 @@ pub struct EffectAreasReport {
     pub turned_slices: usize,
     /// those with areas that a named trigger of the gate turns on or off
     pub triggered_slices: usize,
+    /// the creature slices whose creature carries areas
+    pub creature_slices: usize,
     /// The spells with areas kept.
     pub spells: usize,
     /// The areas the encounter stages of the placed slices spawn, by level.
@@ -853,6 +863,29 @@ pub fn build_effect_areas(
     }
     report.turned_slices = file.turns.len();
     report.triggered_slices = file.trigger_turns.len();
+    let prefabs = MobPrefabs::load(layout)?;
+    let wanted: HashSet<AssetKey> = prefabs
+        .iter()
+        .map(|(_, prefab)| (prefab.asset, prefab.sub_id))
+        .collect();
+    let mut assets_of: BTreeMap<String, Vec<CreatureSlice>> = BTreeMap::new();
+    for ((asset, _), path) in paths_of(&catalog, &wanted)? {
+        assets_of
+            .entry(path)
+            .or_default()
+            .push(CreatureSlice(asset));
+    }
+    let paths: Vec<String> = assets_of.keys().cloned().collect();
+    let (with_areas, assets) = slices_with_areas(index, &paths, &mut report)?;
+    for (path, root) in &with_areas {
+        let own = spawned_slice_areas(root, &assets, false, &keep, &mut report.tally)?;
+        if !own.areas.is_empty() {
+            let creatures = assets_of[path].iter();
+            file.creatures
+                .extend(creatures.map(|creature| (*creature, own.areas.clone())));
+        }
+    }
+    report.creature_slices = file.creatures.len();
     let path = layout.file(EFFECT_AREAS);
     file.write(&path)?;
     if EffectAreas::load(layout)? != file {
@@ -1215,6 +1248,25 @@ mod tests {
         let edge = RADIUS_M * SCALE;
         assert!(area.contains([100.0 + edge - 0.1, 0.0, 0.0]));
         assert!(!area.contains([100.0 + edge + 0.1, 0.0, 0.0]));
+    }
+
+    /// the guards' areas are off until their tree turns them on: a creature does not carry them
+    #[test]
+    fn a_creature_carries_only_what_its_slice_turns_on() {
+        let carried = |active: bool| {
+            let assets = TimelineAssets::default();
+            let keep = keep(&["ApplyCurseL4"]);
+            let mut tally = Tally::default();
+            let own = spawned_slice_areas(&hazard(active), &assets, false, &keep, &mut tally);
+            (own.expect("areas").areas, tally)
+        };
+        let (on, tally) = carried(true);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].plays, None);
+        assert_eq!(tally, Tally::default());
+        let (off, tally) = carried(false);
+        assert!(off.is_empty());
+        assert_eq!(tally.left_out[&LeftOut::Off]["ApplyCurseL4"], 1);
     }
 
     #[test]
