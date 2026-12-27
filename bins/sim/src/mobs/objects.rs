@@ -26,6 +26,7 @@ const SHARE_ROLLS: f32 = 1_000.0;
 /// a place where what its tree spawns comes out
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpawnMark {
+    /// where it stands
     pub at: Position,
     /// radians
     pub yaw_rad: f32,
@@ -42,6 +43,7 @@ pub struct ThingOrder {
     pub by: u64,
     /// the asset of its slice
     pub asset: [u8; ASSET_ID_LEN],
+    /// where it stands
     pub at: Position,
     /// radians
     pub yaw_rad: f32,
@@ -83,7 +85,7 @@ pub(super) struct ObjectMind {
     at: Position,
     yaw_rad: f32,
     tags: Vec<NameId>,
-    owner: Option<u64>,
+    pub(super) owner: Option<u64>,
     marks: Vec<SpawnMark>,
     /// `None`: a tagged place.
     pub(super) mind: Option<TreeMind>,
