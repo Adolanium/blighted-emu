@@ -433,11 +433,12 @@ mod built_table_tests {
     use nw_content::layout::repo_layout;
 
     use super::*;
-    use crate::stand_in_trees::tests::entries;
+    use crate::stand_in_trees::{BASEAI_TARGET_DEATH_BOSS, tests::entries};
 
     /// every creature: a tree that is not in `Server.pak` is ours, whatever its path, and starts no
-    /// move that ends a fight. The trees of the game do, each with its own condition; the test prints
-    /// them
+    /// move that ends a fight, also not as the finisher of a downed player. The trees of the game do,
+    /// each with its own condition, and so does their sub-tree for a boss whose foes are all dead
+    /// ([`BASEAI_TARGET_DEATH_BOSS`]), that ours hold too; the test prints them
     #[test]
     fn no_tree_that_we_built_starts_a_wipe() {
         let layout = repo_layout();
@@ -448,6 +449,13 @@ mod built_table_tests {
         let abilities = PlayerAbilities::load(&layout).expect("the abilities");
         let wipes = Wipes::of(&CombatSource::from_tables(&tables), &abilities);
         let of_the_game: HashSet<String> = entries().into_iter().map(|(path, _)| path).collect();
+        let all_dead = data
+            .trees
+            .iter()
+            .find(|tree| data.name(tree.path) == BASEAI_TARGET_DEATH_BOSS)
+            .and_then(|tree| tree.root)
+            .expect("the sub-tree of the bosses");
+        let all_dead = tree_nodes(&data.nodes, &data.child_ids, all_dead);
         let (mut built, mut found) = (0, BTreeSet::new());
         for creature in &data.archetypes {
             for index in creature.trees.iter().filter_map(|tree| tree.tree) {
@@ -462,7 +470,8 @@ mod built_table_tests {
                     if let Some(task) = task_of(kind, creature)
                         && wipes.task(&data, creature, task)
                     {
-                        found.insert((is_built, data.name(task), path));
+                        let guarded = all_dead.iter().any(|own| std::ptr::eq(*own, kind));
+                        found.insert((is_built && !guarded, data.name(task), path));
                     }
                 }
             }

@@ -14,6 +14,7 @@
 
 mod echidna;
 mod lost_thorpe;
+mod monarch;
 mod table;
 mod twin_jesters;
 
@@ -152,10 +153,10 @@ pub fn measured_fight(
 
 /// The timed moves of a creature with the missing tree `tree` that picks its attacks from its list.
 pub fn timed_rounds(tree: &str) -> &'static [MeasuredRound] {
-    if tree == lost_thorpe::TREE {
-        &lost_thorpe::ROUNDS
-    } else {
-        &[]
+    match tree {
+        lost_thorpe::TREE => &lost_thorpe::ROUNDS,
+        monarch::TREE => &monarch::ROUNDS,
+        _ => &[],
     }
 }
 
@@ -289,7 +290,9 @@ mod tests {
 
     #[test]
     fn every_fight_can_be_played() {
-        can_be_played(lost_thorpe::TREE, timed_rounds(lost_thorpe::TREE));
+        for tree in [lost_thorpe::TREE, monarch::TREE] {
+            can_be_played(tree, timed_rounds(tree));
+        }
         for fight in table::MEASURED_FIGHTS
             .iter()
             .chain([&echidna::FIGHT, &twin_jesters::FIGHT])
