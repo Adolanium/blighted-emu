@@ -126,7 +126,7 @@ pub struct SavedProgression {
     /// The town board state of each territory, in the order they came (world migration 0090).
     pub community_goals: Vec<SavedCommunityGoal>,
     /// The PvP rank and reward track as the sim carries it; JSON null for none (world
-    /// migration 0095).
+    /// migration 0093).
     pub pvp_track: serde_json::Value,
 }
 

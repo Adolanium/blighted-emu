@@ -983,12 +983,12 @@ pub struct PlayerProgression {
     /// migration 0090), in the order they came.
     #[serde(default)]
     pub community_goals: Vec<CarriedCommunityGoal>,
-    /// Its PvP rank and reward track (world migration 0095).
+    /// Its PvP rank and reward track (world migration 0093).
     #[serde(default)]
     pub pvp_track: CarriedPvpTrack,
 }
 
-/// A player's PvP rank and reward track (world migration 0095), as a join, a handoff and a save
+/// A player's PvP rank and reward track (world migration 0093), as a join, a handoff and a save
 /// carry it. The points of the rank are the `PvP_XP` progression of its masteries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarriedPvpTrack {
