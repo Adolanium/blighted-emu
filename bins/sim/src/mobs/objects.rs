@@ -130,6 +130,7 @@ pub(super) struct Sent {
     /// its orders to those it spawned
     pub(super) calls: Vec<u32>,
     pub(super) things: Vec<BroughtThing>,
+    pub(super) creatures: Vec<BroughtThing>,
 }
 
 impl Sent {
@@ -143,6 +144,7 @@ impl Sent {
             launches: std::mem::take(&mut thought.launches),
             calls: std::mem::take(&mut thought.calls),
             things: std::mem::take(&mut thought.things),
+            creatures: std::mem::take(&mut thought.creatures),
         }
     }
 }
@@ -445,6 +447,12 @@ impl Mobs {
             yaw_rad: thing.yaw_rad,
         });
         self.thing_orders.extend(brought);
+        for creature in sent.creatures {
+            let at = creature.at;
+            let z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
+            let place = (Position { z, ..at }, creature.yaw_rad);
+            self.bring_out(from, creature.asset, vec![place], now_ms);
+        }
     }
 
     /// where each of what `owner` spawns with `summon` comes out, and its turn: on the marks of
@@ -737,6 +745,35 @@ mod tests {
         assert_eq!(mobs.asset(minion), Some(MINION));
         assert_eq!(mobs.places(minion).map(|(_, spawn)| spawn), Some(PLACE));
         assert_eq!(mobs.living_minions().get(&MANAGER), Some(&1));
+    }
+
+    /// retail: a swamp beast's call stands with its helper still alive from the last one, no
+    /// cap; each counts for the `Minion_Count` of its owner
+    #[test]
+    fn a_creature_that_a_clip_brings_is_a_minion_of_its_mob() {
+        const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
+        let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
+        let ai = MobAi::new(cannon_data(), AiRates::default(), LookAssets::new());
+        let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
+        let place = Position {
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for _ in 0..2 {
+            let creature = BroughtThing {
+                asset: MINION,
+                at: place,
+                yaw_rad: 0.0,
+            };
+            let sent = Sent {
+                creatures: vec![creature],
+                ..Sent::default()
+            };
+            mobs.reach_others(mob_entity(0), sent, &Flat, 0);
+        }
+        assert!(mobs.take_thing_orders().is_empty());
+        assert_eq!(mobs.living_minions().get(&mob_entity(0)), Some(&2));
     }
 
     /// the marks of the vent manager of Tempest's Heart from its place (`m_minionSpawnerEntity`),
