@@ -4,7 +4,8 @@
 //! a player's quests live on one sim at a time, and three paths would lose a credit:
 //!
 //! - A kill of a mob of this sim that credits a player of another sim: it goes with the kill's
-//!   [`nw_bus::KillCredit`] ([`SimWorld::remote_kill_credit`]), which feeds the quests there.
+//!   [`nw_bus::KillCredit`] ([`SimWorld::remote_kill_credit`]), which feeds the quests there. The
+//!   death of a player that credits one goes the same way ([`SimWorld::quest_event_anywhere`]).
 //! - An event of a player frozen for its handoff: its offer already carries its quests, so the
 //!   event waits on the player and goes with the answer, to the taker when it took the player,
 //!   into the player's own quests when it stays.
@@ -246,6 +247,32 @@ fn in_credit_range(position: Position, near: Point) -> bool {
 }
 
 impl SimWorld {
+    /// The sim that has player `number`, when that is another one: the one it was handed on to, or
+    /// the one whose ghost of it is seen here.
+    pub(super) fn player_elsewhere(&self, number: u64) -> Option<BusId> {
+        let taker = self.credit_routes.taker_of(number, self.last_now_ms);
+        taker.cloned().or_else(|| {
+            let (owner, _) = self
+                .ghost(number)
+                .filter(|(_, ghost)| ghost.player.is_some())?;
+            Some(owner.clone())
+        })
+    }
+
+    /// Event `event` for every quest of player `number` at `now_ms`, here or on the sim that has it.
+    pub(super) fn quest_event_anywhere(&mut self, number: u64, event: Event<'_>, now_ms: u64) {
+        if self.player_by_number(number).is_some() {
+            self.quest_event(number, event, now_ms);
+        } else if let Some(sim) = self.player_elsewhere(number) {
+            let credit = QuestCreditEvent {
+                objective: None,
+                near: None,
+                event: owned(event),
+            };
+            self.credit_routes.send(sim, number, vec![credit]);
+        }
+    }
+
     /// Event `event` of player `number` for quest `objective` (`None`: every quest): a frozen
     /// player keeps it for its handoff's answer, and `true` comes back; a player a handoff
     /// brought here notes a copy for a cancel of that handoff (module text).
@@ -384,6 +411,7 @@ mod tests {
     use std::sync::Arc;
 
     use nw_bus::HandoffOffer;
+    use nw_content::deaths_door::DeathsDoorRules;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_sim_core::test_support::NoGround;
 
@@ -394,6 +422,7 @@ mod tests {
     use crate::objectives::{KillTypes, TaskBook, TaskRow};
     use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
     use crate::world::HandoffEnd;
+    use crate::world::attack::{PLAYER_KILL_EVENT, Vitals};
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, connection, join, settings, slot,
         table, test_spawn, tick,
@@ -410,24 +439,38 @@ mod tests {
     /// The test mob's place on the mob's sim.
     const MOB_X: f32 = CELL_M / 2.0;
 
-    /// The content of both sims: the boar quest and the test mob as a boar.
+    /// The quest: kill [`KILLS`] players.
+    const FOE_QUEST: &str = "Border_Foes";
+    const FOE_TASK: &str = "Border_Foes_Kill";
+    /// The player whom [`PLAYER`] puts down.
+    const FOE: u64 = 2;
+    const DOOR_MS: u64 = 120_000;
+    const LETHAL: u32 = 100_000;
+
+    /// The content of both sims: both quests, the test mob as a boar and death's door.
     fn content() -> Arc<PlayerContent> {
+        let quest = |id: &str, root: &str| ObjectiveRow {
+            id: id.to_owned(),
+            root: root.to_owned(),
+            ..ObjectiveRow::default()
+        };
+        let task = |id: &str, kind: &str, enemy: &str| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            kill_enemy_type: Some(enemy.to_owned()),
+            target_qty: Some(KILLS),
+            ..TaskRow::default()
+        };
         Arc::new(PlayerContent {
             kill_types: KillTypes::build([(TEST_MOB.to_owned(), format!("{TEST_MOB},{BOAR}"))]),
             quests: QuestBook::build(
-                [ObjectiveRow {
-                    id: QUEST.to_owned(),
-                    root: TASK.to_owned(),
-                    ..ObjectiveRow::default()
-                }],
-                TaskBook::new(vec![TaskRow {
-                    task_id: TASK.to_owned(),
-                    kind: "TaskKillContribution".to_owned(),
-                    kill_enemy_type: Some(BOAR.to_owned()),
-                    target_qty: Some(KILLS),
-                    ..TaskRow::default()
-                }]),
+                [quest(QUEST, TASK), quest(FOE_QUEST, FOE_TASK)],
+                TaskBook::new(vec![
+                    task(TASK, "TaskKillContribution", BOAR),
+                    task(FOE_TASK, "TaskGameEvent", PLAYER_KILL_EVENT),
+                ]),
             ),
+            deaths_door: DeathsDoorRules::new((DOOR_MS, 0), &[], None),
             ..PlayerContent::default()
         })
     }
@@ -450,12 +493,80 @@ mod tests {
 
     /// The boars player `number` killed for the quest.
     fn kills(world: &SimWorld, number: u64) -> u32 {
+        counted(world, number, TASK)
+    }
+
+    /// What `task` of player `number` counted.
+    fn counted(world: &SimWorld, number: u64, task: &str) -> u32 {
         world
             .quests_of_player(number)
             .iter()
             .flat_map(|quest| quest.run.progress())
-            .find(|task| task.task == lowercase_crc32(TASK))
-            .map_or(0, |task| task.progress)
+            .find(|run| run.task == lowercase_crc32(task))
+            .map_or(0, |run| run.progress)
+    }
+
+    /// [`PLAYER`] and [`FOE`], both on the quest to kill players, `x` along the cells of `sim-a`;
+    /// the player put the foe down.
+    fn foe_down(x: f32) -> (SimWorld, Entity) {
+        let mut world = world_of("sim-a", &["sim-a", "sim-b"]);
+        for number in [PLAYER, FOE] {
+            join(&mut world, number, x);
+            world.start_quest(number, FOE_QUEST, NOW).expect("quest");
+        }
+        world.apply_hit(FOE, PLAYER, LETHAL, 0, NOW);
+        let foe = world.player_by_number(FOE).expect("foe");
+        assert!(world.world.get::<Vitals>(foe).expect("vitals").downed());
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 0, "not dead yet");
+        (world, foe)
+    }
+
+    /// Retail names the one who put a player down as the killer, also after a give up.
+    #[test]
+    fn a_foe_that_gives_up_or_runs_out_of_time_is_the_kill_of_who_put_it_down() {
+        let (mut world, foe) = foe_down(MOB_X);
+        assert!(world.give_up_deaths_door(foe, FOE, NOW + 1));
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1);
+        assert_eq!(counted(&world, FOE, FOE_TASK), 0, "it did not kill itself");
+
+        let (mut world, _) = foe_down(MOB_X);
+        world.tick_deaths_door(NOW + DOOR_MS);
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1);
+        assert_eq!(counted(&world, FOE, FOE_TASK), 0);
+    }
+
+    #[test]
+    fn a_kill_counts_for_a_player_who_walked_into_the_next_sim() {
+        let (mut giver, foe) = foe_down(BORDER_X + 50.0);
+        let handoffs = tick(&mut giver, NOW).handoffs;
+        let [handoff] = &handoffs[..] else {
+            panic!("the downed player stays: {} handoffs", handoffs.len());
+        };
+        assert_eq!(handoff.offer.entity, PLAYER);
+        giver.handoff_done(&connection(PLAYER), Some(&slot("sim-b").id), NOW);
+        giver.take_quest_credits();
+
+        assert!(giver.give_up_deaths_door(foe, FOE, NOW + 1));
+        let credits = giver.take_quest_credits();
+        assert_eq!(counted(&giver, FOE, FOE_TASK), 0);
+        let mut taker = world_of("sim-b", &["sim-a", "sim-b"]);
+        taker.take(&handoff.offer, NOW, SERVER_TIME).expect("take");
+        for (sim, credit) in credits {
+            assert_eq!(sim, slot("sim-b").id);
+            taker.quest_credit_in(credit, NOW + 1);
+        }
+        assert_eq!(counted(&taker, PLAYER, FOE_TASK), 1);
+    }
+
+    /// A player who got up again has no killer: what kills it next does not count for the first.
+    #[test]
+    fn a_player_who_got_up_forgets_who_put_it_down() {
+        let (mut world, foe) = foe_down(MOB_X);
+        world.world.get_mut::<Vitals>(foe).expect("vitals").rise();
+        world.apply_hit(FOE, FOE, LETHAL, 0, NOW + 1);
+        assert!(world.give_up_deaths_door(foe, FOE, NOW + 2));
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);
+        assert_eq!(counted(&world, FOE, FOE_TASK), 0, "a fall is nobody's kill");
     }
 
     /// A boar kill credit for [`PLAYER`], near `near`.

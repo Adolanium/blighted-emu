@@ -12,7 +12,9 @@
 //! first when the rules allow it; a revive brings a downed or a dead player back, a hit after
 //! the door's delay kills a downed one ([`SimWorld::apply_hit`]), and so do the end of the
 //! door's time ([`SimWorld::tick_deaths_door`]), its own give up
-//! ([`SimWorld::give_up_deaths_door`]) and water ([`SimWorld::die_in_water`]). A dead player stays
+//! ([`SimWorld::give_up_deaths_door`]) and water ([`SimWorld::die_in_water`]). The one who put the
+//! player down is the killer then (Observed, retail: 143 of the 150 recaps after a give up that we
+//! can check name that mob). A downed player stays in its sim (`start_handoffs`). A dead player stays
 //! dead until a revive or its respawn request (retail sent the respawn request only after the dead
 //! block; Inferred: a downed player cannot ask for it). No time forces the respawn (Observed: of
 //! retail's 60 deaths of more than 20 s 57 ended within 0.9 s after the request, and the longest
@@ -149,7 +151,7 @@ impl Vitals {
     /// the next own state sends the alive vitals (health above 0 after 0).
     pub(super) const fn rise(&mut self) {
         self.dead_since_ms = None;
-        self.deaths_door_since_ms = None;
+        self.leave_deaths_door();
     }
 
     /// Whether it is dead or down at death's door.
@@ -169,13 +171,13 @@ impl SimWorld {
             if let Some(since) = vitals.deaths_door_since_ms
                 && now_ms.saturating_sub(since) >= time_ms
             {
-                vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
-                ended.push((entity, player.number, player.connection.clone()));
+                let killer = vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
+                ended.push(((entity, player.number), killer, player.connection.clone()));
             }
         }
-        for (entity, number, connection) in ended {
-            tracing::debug!(player = number, "death's door ended");
-            self.player_died(entity, number, number, connection);
+        for (player, killer, connection) in ended {
+            tracing::debug!(player = player.1, "death's door ended");
+            self.player_died(player, killer, connection);
         }
     }
 
@@ -222,9 +224,9 @@ impl SimWorld {
             tracing::debug!(player = number, "no death: not at death's door");
             return false;
         }
-        vitals.close_deaths_door(door_ms, now_ms);
+        let killer = vitals.close_deaths_door(door_ms, now_ms);
         tracing::debug!(player = number, door_ms, "died at death's door");
-        self.player_died(entity, number, number, connection);
+        self.player_died((entity, number), killer, connection);
         true
     }
 }
@@ -236,7 +238,7 @@ mod tests {
     use super::super::attack::Life;
     use super::*;
     use crate::mob_ai::Seen;
-    use crate::world::tests::{connection, join, world};
+    use crate::world::tests::{connection, join, test_spawn, world, world_with_spawns};
 
     /// A lethal hit.
     const LETHAL: u32 = 100_000;
@@ -372,6 +374,55 @@ mod tests {
             !world.give_up_deaths_door(dead, DEAD, NOW + WAITED_MS + 1),
             "dead already"
         );
+    }
+
+    /// Retail: `@VC_Damned_Rifleman_M-F_03GC09_ELITE` after a give up 3.5 s later, and a hit that
+    /// ends the stay names the one who gave it (8 of 8 with another one than the first).
+    #[test]
+    fn the_death_recap_names_who_killed_the_player() {
+        const CATEGORY: &str = "Damned_Rifleman_Elite";
+        const TAG: &str = "@VC_Damned_Rifleman";
+        let mob = crate::mobs::mob_entity(0);
+        let named = |finisher: Option<u64>| {
+            let mut spawn = test_spawn(2.0);
+            spawn.category_id = nw_formats::objectstream::lowercase_crc32(CATEGORY);
+            let mut world = world_with_spawns(vec![spawn]);
+            let content = std::sync::Arc::make_mut(&mut world.content);
+            content.deaths_door =
+                nw_content::deaths_door::DeathsDoorRules::new((DOOR_MS, 0), &[], None);
+            content.kill_types = nw_content::kill_types::KillTypes::default()
+                .with_names([(CATEGORY, Some(TAG))], []);
+            join(&mut world, REVIVER, 0.0);
+            join(&mut world, DEAD, 2.0);
+            world.apply_hit(DEAD, mob, LETHAL, 0, NOW);
+            let _ = world.take_messages();
+            match finisher {
+                Some(finisher) => {
+                    world.apply_hit(DEAD, finisher, 1, 0, NOW + 1);
+                }
+                None => {
+                    let dead = world.player_by_number(DEAD).expect("player");
+                    assert!(world.give_up_deaths_door(dead, DEAD, NOW + 1));
+                }
+            }
+            let messages = crate::world::tests::messages_to(&world.take_messages(), DEAD);
+            let names = messages.into_iter().filter_map(|message| match message {
+                ServerMessage::DeathRecap(recap) => String::from_utf8(recap.killer_name).ok(),
+                _ => None,
+            });
+            let player = world.player_by_number(REVIVER).expect("player");
+            let own = world
+                .world
+                .get::<Player>(player)
+                .expect("player")
+                .name
+                .clone();
+            (names.collect::<Vec<_>>(), own)
+        };
+        assert_eq!(named(None).0, [TAG]);
+        let (names, player) = named(Some(REVIVER));
+        assert_eq!(names, [player]);
+        assert_eq!(named(Some(DEAD)).0, [""], "its own doing has no killer");
     }
 
     #[test]

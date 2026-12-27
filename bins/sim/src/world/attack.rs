@@ -206,10 +206,19 @@ pub(super) struct Vitals {
     pub(super) deaths_door_since_ms: Option<u64>,
     /// How long its last death's door lasted, for its dead block.
     pub(super) deaths_door_ms: Option<u64>,
+    /// Who put it down at death's door, while it is there.
+    downed_by: Option<Killer>,
     /// Its grit ([`super::hit_reaction::Grit`]).
     pub(super) grit: Grit,
     /// Its hits in a row ([`super::hit_reaction::ReactionCount`]).
     pub(super) reaction_count: ReactionCount,
+}
+
+/// Who killed a player, or put it down at death's door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Killer {
+    pub(super) number: u64,
+    pub(super) by_player: bool,
 }
 
 /// A player's life: at death's door it has no health but is not dead yet.
@@ -253,6 +262,7 @@ impl Vitals {
             guard_broken: false,
             deaths_door_since_ms: None,
             deaths_door_ms: None,
+            downed_by: None,
             grit: Grit::FULL,
             reaction_count: ReactionCount::NONE,
         }
@@ -288,11 +298,25 @@ impl Vitals {
                 .is_some_and(|since| spares_downed || now_ms < since.saturating_add(delay_ms))
     }
 
-    /// Its death's door ends in death at `now_ms`, after `door_ms` there.
-    pub(super) const fn close_deaths_door(&mut self, door_ms: u64, now_ms: u64) {
+    /// It goes down to death's door at `now_ms` by `killer`.
+    pub(super) const fn open_deaths_door(&mut self, killer: Option<Killer>, now_ms: u64) {
+        self.deaths_door_since_ms = Some(now_ms);
+        self.downed_by = killer;
+    }
+
+    /// Its death's door ends in life: nobody killed it.
+    pub(super) const fn leave_deaths_door(&mut self) {
         self.deaths_door_since_ms = None;
+        self.downed_by = None;
+    }
+
+    /// Its death's door ends in death at `now_ms`, after `door_ms` there. Returns who put it down.
+    pub(super) const fn close_deaths_door(&mut self, door_ms: u64, now_ms: u64) -> Option<Killer> {
+        let downed_by = self.downed_by;
+        self.leave_deaths_door();
         self.deaths_door_ms = Some(door_ms);
         self.dead_since_ms = Some(now_ms);
+        downed_by
     }
 }
 
@@ -3120,11 +3144,13 @@ impl SimWorld {
         let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
         let goes_down = self.goes_down(entity, attacker);
+        let killer = self.killer_of(target, attacker);
         let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         let max_health = amount_of(vitals.health.max());
         let finishes = vitals.downed();
         let damage = match vitals.deaths_door_since_ms {
             Some(since) => {
+                // retail names the finisher, not the one who put the player down (8 of 8)
                 vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
                 Damage::Killed
             }
@@ -3135,7 +3161,7 @@ impl SimWorld {
         }
         let downs = damage == Damage::Killed && !finishes && goes_down;
         if downs {
-            vitals.deaths_door_since_ms = Some(now_ms);
+            vitals.open_deaths_door(killer, now_ms);
             tracing::debug!(player = target, attacker, "player at death's door");
         } else if damage == Damage::Killed {
             vitals.dead_since_ms = Some(now_ms);
@@ -3183,8 +3209,20 @@ impl SimWorld {
         if damage == Damage::Hurt || downs {
             return Some(AttackOutcome::Hit { target, amount });
         }
-        self.player_died(entity, target, attacker, connection);
+        self.player_died((entity, target), killer, connection);
         Some(AttackOutcome::Killed { target })
+    }
+
+    /// Who `attacker` is as the killer of player `target`: a mob, a player (of this sim, seen from
+    /// another one or handed on to it) or a thing of the level; `None` for `target` itself (a fall,
+    /// an effect of its own, a GM's kill).
+    fn killer_of(&mut self, target: u64, attacker: u64) -> Option<Killer> {
+        (attacker != target).then(|| Killer {
+            number: attacker,
+            by_player: spawn_index(attacker).is_none()
+                && (self.player_by_number(attacker).is_some()
+                    || self.player_elsewhere(attacker).is_some()),
+        })
     }
 
     /// Whether player `entity` killed by `attacker` goes down to death's door first: the sim's
@@ -3210,16 +3248,16 @@ impl SimWorld {
         duel || self.content.deaths_door.takes(mode, gap)
     }
 
-    /// Player `entity` (`target`) died to `attacker`: its mobs hear of it, its quests count the
+    /// Player `target` (`entity`) died by `killer`: its mobs hear of it, its quests count the
     /// death, its worn items wear, its weapon goes away, its departure is saved and its client
     /// gets its death recap.
     pub(super) fn player_died(
         &mut self,
-        entity: Entity,
-        target: u64,
-        attacker: u64,
+        (entity, target): (Entity, u64),
+        killer: Option<Killer>,
         connection: ConnectionRef,
     ) {
+        let attacker = killer.map_or(target, |killer| killer.number);
         self.mobs.player_died(target);
         if let Some(player) = self.world.get::<Player>(entity) {
             let at = player.tracked.position();
@@ -3239,15 +3277,14 @@ impl SimWorld {
         self.quest_event(target, crate::objectives::Event::Died, now_ms);
         // A death wears the worn items (durability loss, [`super::repair`]); a player killer
         // makes it a PvP death.
-        let by_player =
-            spawn_index(attacker).is_none() && self.player_by_number(attacker).is_some();
+        let by_player = killer.is_some_and(|killer| killer.by_player);
         self.wear_at_death(entity, by_player);
         // A player's kill of a player counts for the killer's quests as game event
         // `PlayerKill` (Inferred: the only use of that id in the game data is the event of
         // `C10A_Q6_KillPlayers`, "Kill Players in the Citadel", no row of `GameEventData` has
         // it, and no retail capture of that quest exists).
         if by_player {
-            self.quest_event(
+            self.quest_event_anywhere(
                 attacker,
                 crate::objectives::Event::GameEvent(PLAYER_KILL_EVENT),
                 now_ms,
@@ -3264,11 +3301,34 @@ impl SimWorld {
         if let Some(departure) = self.departure(entity) {
             self.deaths.push(departure);
         }
-        self.send_reliable(
-            connection,
-            &ServerMessage::DeathRecap(DeathRecapMsg::of(target)),
-        );
+        let recap = DeathRecapMsg {
+            killer_name: self.killer_name(killer),
+            ..DeathRecapMsg::of(target)
+        };
+        self.send_reliable(connection, &ServerMessage::DeathRecap(recap));
         self.arena_death(target, attacker);
+    }
+
+    /// The name of `killer` in a death recap. Observed (retail, 299 recaps): a mob's text tag, a
+    /// player's name, none for a death without one. A player's recap also flags it as a player and
+    /// names its character, company and weapon; the client then asks a social service for the rest,
+    /// which is not here, and shows a name alone at once.
+    fn killer_name(&mut self, killer: Option<Killer>) -> Vec<u8> {
+        let Some(Killer { number, by_player }) = killer else {
+            return Vec::new();
+        };
+        if by_player {
+            let here = self
+                .player_by_number(number)
+                .and_then(|entity| self.world.get::<Player>(entity));
+            let name = here.map(|player| player.name.clone());
+            return name.unwrap_or_default().into();
+        }
+        let name = self.mobs.vitals_of(number).and_then(|vitals| {
+            let category = self.mobs.category_of(number);
+            self.content.kill_types.name_of(vitals, category)
+        });
+        name.unwrap_or_default().into()
     }
 
     /// Where `attacker` stands: a mob or a player, here or as a ghost; the origin when it is

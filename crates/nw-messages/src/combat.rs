@@ -703,9 +703,9 @@ pub struct DeathRecapMsg {
     pub head_a: u64,
     /// The second big-endian `u64`; Unknown.
     pub head_b: u64,
-    /// The first string.
-    pub string_a: Vec<u8>,
-    /// The second string.
+    /// The killer's name (`killerName`): a mob's text tag or a player's name; empty without one.
+    pub killer_name: Vec<u8>,
+    /// The killer's character id (`killerCharacterId`), of a player only.
     pub string_b: Vec<u8>,
     /// A 0/1 byte.
     pub flag_a: bool,
@@ -773,7 +773,7 @@ impl DeathRecapMsg {
         Self {
             head_a: header.target,
             head_b: header.entity,
-            string_a: Vec::new(),
+            killer_name: Vec::new(),
             string_b: Vec::new(),
             flag_a: false,
             u32_a: 0,
@@ -865,7 +865,7 @@ impl BodyCodec for DeathRecapMsg {
     fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
         writer.u64(self.head_a).u64(self.head_b);
-        write_string(&mut writer, &self.string_a)?;
+        write_string(&mut writer, &self.killer_name)?;
         write_string(&mut writer, &self.string_b)?;
         writer
             .boolean(self.flag_a)
@@ -905,7 +905,7 @@ impl BodyCodec for DeathRecapMsg {
         let message = Self {
             head_a: reader.u64()?,
             head_b: reader.u64()?,
-            string_a: read_string(&mut reader)?,
+            killer_name: read_string(&mut reader)?,
             string_b: read_string(&mut reader)?,
             flag_a: reader.boolean()?,
             u32_a: reader.u32()?,
@@ -1064,7 +1064,7 @@ mod tests {
         ) {
             let message = DeathRecapMsg {
                 head_a: heads.0, head_b: heads.1,
-                string_a: strings[0].clone(), string_b: strings[1].clone(),
+                killer_name: strings[0].clone(), string_b: strings[1].clone(),
                 flag_a: flags[0], u32_a: words[0], word_a: words[1], word_b: words[2],
                 string_c: strings[2].clone(), u16_a: shorts[0], block_1: blocks.0,
                 u16_b: shorts[1], block_2: blocks.1, raw_7: blocks.2, u16_c: shorts[2],

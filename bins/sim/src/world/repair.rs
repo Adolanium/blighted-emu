@@ -225,6 +225,7 @@ impl SimWorld {
 mod tests {
     use std::sync::Arc;
 
+    use nw_content::deaths_door::DeathsDoorRules;
     use nw_content::gameplay_config::GameplayConfig;
     use nw_content::item_repair::GearScoreUpgrades;
     use nw_content::item_rolls::{ItemRollRow, ItemRolls};
@@ -235,6 +236,7 @@ mod tests {
     use nw_messages::{FacetHeader, ItemRef, ItemRepairMsg};
 
     use super::*;
+    use crate::mobs::mob_entity;
     use crate::player_content::PlayerContent;
     use crate::world::gear::Gear;
     use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
@@ -422,6 +424,29 @@ mod tests {
         assert_eq!(player(&world, entity).coins, 8);
         // ceil(45 × 0.1 × 0.25 ÷ 3.75) = 1 part.
         assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS - 1);
+    }
+
+    /// A mob or a player puts player 1 down, and it gives up: the wear is that of the killer.
+    #[test]
+    fn a_give_up_wears_by_who_put_the_player_down() {
+        const FOE: u64 = 2;
+        const LETHAL: u32 = 100_000;
+        const NOW: u64 = 10_000;
+        const DOOR: (u64, u64) = (120_000, 1_000);
+        // ceil(375 × 0.12), and 0.4 of it by a player.
+        for (killer, lost) in [(mob_entity(0), 45), (FOE, 18), (1, 45)] {
+            let (mut world, entity) = world(REPAIR_PARTS_PROGRESSION, PARTS);
+            Arc::make_mut(&mut world.content).deaths_door = DeathsDoorRules::new(DOOR, &[], None);
+            join(&mut world, FOE, 2.0);
+            world.apply_hit(1, killer, LETHAL, 0, NOW);
+            assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
+            assert!(world.give_up_deaths_door(entity, 1, NOW + 1));
+            assert_eq!(
+                sword_durability(&world, entity),
+                Some(SWORD_DURABILITY - lost),
+                "killer {killer}"
+            );
+        }
     }
 
     #[test]
