@@ -8910,7 +8910,9 @@ mod retail_tests {
         let resolved = crate::mob_ai::resolve_ai(&world, &ai);
         let picked: Vec<usize> = (0..world.vitals.len())
             .filter(|index| {
+                // a spawn with a luck has no mob before its throw
                 !world.vitals[*index].is_encounter
+                    && world.vitals[*index].luck.is_none()
                     && resolved[*index]
                         .as_ref()
                         .is_some_and(|spawn| spawn.route.is_some())
@@ -8947,8 +8949,9 @@ mod retail_tests {
         mobs.set_cells(every);
         const BASE: u64 = 1_000_000;
         const RUN_UNTIL_MS: u64 = 12_000;
-        const AFTER_MS: u64 = 60_000;
         const SETTLED_MS: u64 = 20_000;
+        // a mob that finds no way home is made anew there after [`STRANDED_MS`]
+        const AFTER_MS: u64 = STRANDED_MS + 2 * SETTLED_MS;
         const SWEEP_THREADS: usize = 16;
         const SEARCH_PROBES: usize = 40;
         const SEARCH_AHEAD_M: f32 = 12.0;
