@@ -487,11 +487,11 @@ mod tests {
         assert_eq!(step(&mut keeper, &World::default(), START, 0), None);
         let far = [PLACE[0] + PERSEUS_NEAR_M + 1.0, 0.0];
         assert_eq!(step(&mut keeper, &world, far, 0), None);
-        let to_him = Some(QuestNext::Walk {
-            to: PLACE.into(),
-            arrive_m: USE_REACH_M,
-        });
-        assert_eq!(step(&mut keeper, &world, START, 0), to_him);
+        let to_him = step(&mut keeper, &world, START, 0);
+        assert!(matches!(
+            to_him,
+            Some(QuestNext::Walk { to, arrive_m: USE_REACH_M }) if to.place == flat(PLACE)
+        ));
         let mut kept_away = keeper.clone();
         assert_eq!(step(&mut kept_away, &world, START, TALK_WAIT_MS), None);
         let Some(QuestNext::Play {
