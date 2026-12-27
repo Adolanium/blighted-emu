@@ -3443,7 +3443,13 @@ impl Mobs {
         if now_ms.saturating_sub(mob.near_ms) < self.sleep_after_ms {
             return;
         }
-        if mob.returning(&self.ai) {
+        // our choice, what retail does is Unknown: a mob left at a long door stands new, as one
+        // that walks home. nothing else ends a door of hours when the players are gone
+        let long_door = self
+            .doors
+            .get(&index)
+            .is_some_and(|until| until.saturating_sub(now_ms) > STRANDED_MS);
+        if long_door || mob.returning(&self.ai) {
             self.make_anew_at_home(index);
             return;
         }
@@ -5396,6 +5402,14 @@ pub(crate) mod tests {
     pub(crate) fn door_combat(
         change: impl FnOnce(&mut nw_ai::data::AiData),
     ) -> crate::combat::CombatSettings {
+        door_combat_of(SKELETON_DOOR_MS, change)
+    }
+
+    /// [`door_combat`] with a door of `door_ms`
+    fn door_combat_of(
+        door_ms: u64,
+        change: impl FnOnce(&mut nw_ai::data::AiData),
+    ) -> crate::combat::CombatSettings {
         use crate::combat::test_support::test_source;
         use crate::mob_ai::MobAi;
         use nw_content::combat::{CombatData, CombatRows, MobType};
@@ -5404,7 +5418,7 @@ pub(crate) mod tests {
         let mut source = test_source();
         source.base_types.retain(|(id, _)| id != TEST_MOB);
         let kind = MobType {
-            door_ms: SKELETON_DOOR_MS,
+            door_ms,
             ..MobType::PLAIN
         };
         source.base_types.push((TEST_MOB.to_owned(), kind));
@@ -5525,6 +5539,28 @@ pub(crate) mod tests {
         assert!(!mobs.at_door(entity));
         tick(&mut mobs, &[], SKELETON_DOOR_MS);
         assert!(mobs.take_own_deaths().is_empty());
+    }
+
+    #[test]
+    fn a_mob_left_at_a_long_door_stands_new() {
+        /// the door of a tiger of Ebonscale
+        const LONG_DOOR_MS: u64 = 9_999_000;
+        let combat = door_combat_of(LONG_DOOR_MS, reads_its_vitals_state);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+        mobs.set_cells(every);
+        tick(&mut mobs, &[player_at(SPAWN_X + 1.0)], 0);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        // the players are gone
+        run(
+            &mut mobs,
+            &[],
+            TICK_MS,
+            combat.sleep_after_ms + NEXT_PLAN_MS,
+        );
+        assert!(!mobs.at_door(entity));
+        let health = &mobs.get(entity).expect("mob").health;
+        assert_eq!(health.current(), health.max());
     }
 
     /// Retail (8 of 8 skeletons): the revive of its move stands the mob up with 45 % of its
