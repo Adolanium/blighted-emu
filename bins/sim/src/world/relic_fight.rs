@@ -236,8 +236,8 @@ enum Order {
     Dismiss(u64),
     /// player `0` holds this effect of his
     Give(u64, &'static str),
-    /// player `0` holds no spear
-    EndSpear(u64),
+    /// no player holds the spear
+    EndSpears,
     Event(&'static str),
     Reset,
 }
@@ -389,8 +389,7 @@ impl RelicFight {
             self.cues.clear();
             let own = self.relic.into_iter().chain(self.manager);
             orders.extend(own.map(Order::Dismiss));
-            let bearers = sight.heroes.iter().filter(|hero| hero.bears);
-            orders.extend(bearers.map(|hero| Order::EndSpear(hero.number)));
+            orders.push(Order::EndSpears);
             return orders;
         };
         self.newcomers(sight, roll, &mut orders);
@@ -539,6 +538,8 @@ impl RelicFight {
             }
             (Stands::WithBearer, None) if self.recall != Recall::Runs => {
                 self.stands = Stands::Away;
+                // a bearer that left the arena still has it
+                orders.push(Order::EndSpears);
                 self.at(now_ms + BACKUP_MS, Cue::Backup);
                 self.at(now_ms + ORPHAN_GOES_MS, Cue::Destroy);
                 self.at(now_ms + ORPHAN_NEXT_MS, Cue::RelicComes);
@@ -832,9 +833,7 @@ impl SimWorld {
                     );
                 });
             }
-            Order::EndSpear(player) => self.with_hero(player, |player| {
-                player.status_effects.remove(lowercase_crc32(SPEAR));
-            }),
+            Order::EndSpears => self.end_spears(),
             Order::Event(event) => {
                 tracing::info!(event, "relic fight event");
                 self.relic_fights.events.push((thorpe, event.to_owned()));
@@ -854,6 +853,17 @@ impl SimWorld {
         }
     }
 
+    /// nobody bears the spear any more, one who left the arena with it neither
+    fn end_spears(&mut self) {
+        let spear = lowercase_crc32(SPEAR);
+        let mut players = self.world.query::<&mut Player>();
+        for mut player in players.iter_mut(&mut self.world) {
+            if player.status_effects.holds(spear) {
+                player.status_effects.remove(spear);
+            }
+        }
+    }
+
     fn end_relic_fight(&mut self) {
         let Some(fight) = self.relic_fights.fight.take() else {
             return;
@@ -861,6 +871,7 @@ impl SimWorld {
         let thorpe = fight.thorpe;
         self.mobs.set_invulnerable(thorpe, None);
         self.mobs.call_moves(thorpe, &[], None, FREES);
+        self.end_spears();
     }
 }
 
@@ -1211,7 +1222,7 @@ mod tests {
         assert!(run.brought.is_empty());
         assert!(
             run.since(run.now_ms)
-                .any(|order| *order == Order::EndSpear(1))
+                .any(|order| *order == Order::EndSpears)
         );
         let orders = run.log.len();
         run.wait(10_000);
