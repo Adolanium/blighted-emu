@@ -125,6 +125,8 @@ struct Root {
     tags: Vec<String>,
     tag_at: Position,
     yaw_rad: f32,
+    /// the objects of its encounter's marks, while it shows
+    marks: Vec<u64>,
 }
 
 /// The objective of an encounter's root (encounter objectives note): the task tree of the
@@ -700,6 +702,7 @@ impl EncounterRoots {
                     .and_then(|row| row.tag_off)
                     .map_or(position, |off| turned_off(position, yaw_rad, off)),
                 yaw_rad,
+                marks: Vec::new(),
             });
         }
         roots
@@ -746,6 +749,15 @@ impl EncounterRoots {
         let root = self.roots.get(index)?;
         let number = ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(index).ok()?;
         Some((number, (root.tag_at, root.yaw_rad), &root.tags))
+    }
+
+    /// `marks` are the objects of the marks of encounter `encounter`; those it had before
+    pub(super) fn swap_marks(&mut self, encounter: usize, marks: Vec<u64>) -> Vec<u64> {
+        let root = self
+            .by_encounter
+            .get(&encounter)
+            .and_then(|index| self.roots.get_mut(*index));
+        root.map_or_else(Vec::new, |root| std::mem::replace(&mut root.marks, marks))
     }
 
     /// whether root `number` shows and has tags
@@ -2337,9 +2349,9 @@ pub(in crate::world) mod tests {
         "12af19010300010701000001070100000000",
     ];
     /// Its stages.
-    const STAGES: usize = 7;
+    pub(in crate::world) const STAGES: usize = 7;
 
-    fn table() -> TownProps {
+    pub(in crate::world) fn table() -> TownProps {
         let members: Vec<String> = MEMBERS.iter().map(|hex| format!("\"{hex}\"")).collect();
         TownProps::parse(&format!(
             r#"{{"props": [{{"asset": "6e56650a3eb85decb1f4f0f709a8fc24", "slice": "{SLICE}",
@@ -2349,7 +2361,7 @@ pub(in crate::world) mod tests {
         .expect("table")
     }
 
-    fn encounter(stages: usize) -> Encounter {
+    pub(in crate::world) fn encounter(stages: usize) -> Encounter {
         Encounter {
             slice: SLICE.to_owned(),
             position: AT,

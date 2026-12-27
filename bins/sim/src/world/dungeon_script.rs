@@ -4454,6 +4454,9 @@ impl SimWorld {
                 let shown = *owned && run.chosen(index) && run.stands(index);
                 if self.encounter_roots.set(index, shown, manager, &stages) {
                     self.add_root_tags(index);
+                    self.stand_marks(index, &run.script.encounters[index].marks);
+                } else if !shown {
+                    self.take_marks(index);
                 }
                 if let Some(difficulty) = run.script.encounters[index].difficulty {
                     self.encounter_roots.set_difficulty(index, difficulty);
@@ -7128,6 +7131,55 @@ mod tests {
         let mobs = wave_living(&world);
         assert_eq!(mobs.len(), WAVE_MOBS as usize, "the wave's mobs stand");
         (world, mobs)
+    }
+
+    /// as `enc_gruntmaster`, which sets up `gm_land` and the marks around it
+    #[test]
+    fn the_marks_of_an_encounter_stand_while_its_root_shows() {
+        use nw_content::town_props::TownProps;
+        use nw_world::dungeon_scripts::StandingMark;
+
+        use crate::world::encounter_roots::{EncounterRoots, tests as roots};
+        use crate::world::tests::{NOW, world_with_spawns};
+        const MARK: &str = "slices/test/gm_land.dynamicslice";
+        const OFF_M: f32 = 15.0;
+        const HERE_M: f32 = 1.0;
+        let mut fight = roots::encounter(roots::STAGES);
+        let [x, y, z] = fight.position;
+        let places = [[x, y, z], [x + OFF_M, y, z]];
+        fight.marks = places
+            .map(|position| StandingMark {
+                slice: MARK.to_owned(),
+                position,
+                yaw_deg: 0.0,
+            })
+            .to_vec();
+        let script = script(vec![fight]);
+        let mut world = world_with_spawns(Vec::new());
+        world.encounter_roots = EncounterRoots::build(&roots::table(), &script.encounters);
+        world.encounter_objects = EncounterObjects::build(
+            &TownProps::parse(&format!(
+                r#"{{"props": [{{"asset": "{}", "slice": "{MARK}", "members": []}}]}}"#,
+                "6e".repeat(16)
+            ))
+            .expect("a table"),
+        );
+        let mut run = DungeonRun::of_open_world(script, open_rules(), &|_| false);
+        let mut standing = |shown: bool| {
+            world.show_encounters(&mut run, &[shown], NOW);
+            places.map(|at| {
+                let near = world.encounter_objects.numbers_near(position(at), HERE_M);
+                near.collect::<Vec<_>>()
+            })
+        };
+        let none: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        assert_eq!(standing(false), none);
+        let came = standing(true);
+        assert!(came.iter().all(|here| here.len() == 1), "{came:?}");
+        assert_eq!(standing(true), came, "they stay");
+        assert_eq!(standing(false), none, "they go with the root");
+        let again = standing(true);
+        assert!(again.iter().all(|here| here.len() == 1), "{again:?}");
     }
 
     /// `world` ticks on for `ms`.

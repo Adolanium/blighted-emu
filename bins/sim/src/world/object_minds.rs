@@ -3,12 +3,14 @@
 //! core of Yonas and its marks, and the cannons that Isabella's slice sets up as she comes. The
 //! tagged things of spells are places for the trees too, until they break or go: the small withered
 //! of a brute run to its `Spew` and eat. so are the tagged roots of the encounters while they show:
-//! Horus flies to `Horus_Teleport_Location`, which is his own encounter.
+//! Horus flies to `Horus_Teleport_Location`, which is his own encounter. the marks of an encounter
+//! ([`StandingMark`]) stand as long as its root shows.
 //!
 //! Observed (recordings 857, 957 and 964): three cannons stand from the start of Isabella's
 //! fight to its end.
 
 use nw_sim_core::Position;
+use nw_world::dungeon_scripts::StandingMark;
 
 use super::SimWorld;
 use crate::mobs::PlacedObject;
@@ -47,6 +49,29 @@ impl SimWorld {
     pub(super) fn add_root_tags(&mut self, encounter: usize) {
         if let Some((entity, place, tags)) = self.encounter_roots.tree_look(encounter) {
             self.mobs.add_tagged_thing(entity, place, tags);
+        }
+    }
+
+    /// the marks of encounter `encounter` stand from now on
+    pub(super) fn stand_marks(&mut self, encounter: usize, marks: &[StandingMark]) {
+        let stand = marks
+            .iter()
+            .filter_map(|mark| {
+                self.spawn_tree_object(&mark.slice, mark.position, mark.yaw_deg, None)
+            })
+            .collect();
+        self.swap_marks(encounter, stand);
+    }
+
+    /// the marks of encounter `encounter` go
+    pub(super) fn take_marks(&mut self, encounter: usize) {
+        self.swap_marks(encounter, Vec::new());
+    }
+
+    /// the objects `marks` take the place of the marks of encounter `encounter`
+    fn swap_marks(&mut self, encounter: usize, marks: Vec<u64>) {
+        for old in self.encounter_roots.swap_marks(encounter, marks) {
+            self.encounter_objects.remove(old);
         }
     }
 
