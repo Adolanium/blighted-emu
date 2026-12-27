@@ -28,7 +28,7 @@
 //! the club sailors ended after 134 to 999 ms, when their attack cooldown ran out, although the
 //! idle fragment loops. A finished plan is followed by a new plan in the same tick (retail: the
 //! boar's second `Move_Combat` started 0 ms after its `Attack_Gore` ended). A mob for which nothing
-//! plans waits for the clock or a watched fact.
+//! plans waits for the clock or a watched fact, or for the end of its hit reaction.
 //!
 //! The runtime does not move, animate or damage anything: it emits [`Command`]s and reads the
 //! world through [`World`].
@@ -512,7 +512,8 @@ struct TreeRun {
     anew: bool,
     /// The last ring of the evaluation clock ([`Ctx::clock_rings`]).
     evaluated_ms: Option<u64>,
-    /// The last plan made found nothing to do: the next one waits for the clock or a fact.
+    /// The last plan made found nothing to do: the next one waits for the clock or a fact. Not
+    /// set during a hit reaction ([`Ctx::reacting`]).
     planless: bool,
 }
 
@@ -944,12 +945,16 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             let idle = self.tree().active.is_empty();
             if idle || self.interruptable() {
                 self.watch();
-                let finished = idle && !self.tree().planless;
+                let finished = idle && (!self.tree().planless || self.reacting());
                 if finished || rings || self.tree().anew {
                     let mut fresh = Vec::new();
                     let planned = self.plan(slot, root, &mut fresh).is_some();
-                    self.tree_mut().planless = idle && !planned;
+                    let reacting = self.reacting();
+                    self.tree_mut().planless = idle && !planned && !reacting;
                     if idle {
+                        if !planned {
+                            return false;
+                        }
                         self.tree_mut().plan = fresh;
                     } else if planned && fresh != self.tree().plan {
                         if self.executing_differs(&fresh) {
@@ -975,6 +980,14 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             }
         }
         false
+    }
+
+    /// Whether the mob plays a hit reaction or a move of its own, which its tree waits for.
+    /// Observed on retail: the next move comes when it ends and not with the clock. Of 3,656 moves
+    /// after a reaction, 77 % lie in the densest 0.1 s of their mob and reaction (28 % for attacks
+    /// out of idle).
+    fn reacting(&self) -> bool {
+        self.world.engine_value(EngineKey::FullBodyReaction) == Some(Value::Bool(true))
     }
 
     /// Whether a running plan is made again now: once in each `m_autoEvaluationFrequency`. The
@@ -2868,6 +2881,25 @@ mod tests {
         world.set(EngineKey::TargetDist, Value::Float(2.0));
         let near = starts(&data, &mut mob, &mut world, 2 * PERIOD_MS);
         assert_eq!(near, [("Gore".to_owned(), 2 * PERIOD_MS)]);
+    }
+
+    /// A tree that waits for a hit reaction plans in the tick the reaction ends, not a second
+    /// later. Observed: a retail beach boar, hit at 625,346 ms, starts its turn at 625,727 ms.
+    #[test]
+    fn the_end_of_a_hit_reaction_starts_a_plan_at_once() {
+        const REACTION_TICKS: u64 = 12;
+        let mut build = Build::default();
+        let turn = build.gore("Combat_Turn");
+        let root = build.gate("Full_Body_Reaction", CompareOp::Equal, 0.0, turn);
+        let data = build.finish(root);
+        let mut world = TestWorld::default();
+        world.set(EngineKey::FullBodyReaction, Value::Bool(true));
+        let mut mob = brain(&data);
+        let ends_ms = REACTION_TICKS * TICK_MS;
+        assert_eq!(starts(&data, &mut mob, &mut world, ends_ms - TICK_MS), []);
+        world.set(EngineKey::FullBodyReaction, Value::Bool(false));
+        let turn = starts(&data, &mut mob, &mut world, ends_ms);
+        assert_eq!(turn, [("Combat_Turn".to_owned(), ends_ms)]);
     }
 
     /// The end of a move starts the next at once and leaves the clock alone.
