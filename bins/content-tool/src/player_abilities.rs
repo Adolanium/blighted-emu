@@ -207,6 +207,7 @@ impl<'a> AbilityRows<'a> {
             damage_row: spell.damage_row.clone().filter(|_| own_row_hits),
             slice_life_ms: volumes.and_then(SlicePulses::life_ms),
             gifts: volumes.map_or_else(Vec::new, |volumes| volumes.gifts(row)),
+            areas_from_ms: volumes.and_then(|volumes| volumes.areas_from_ms(row)),
             casts,
             trail: self.trail(row, sources, skipped).map(Box::new),
             structures: prefab.is_some_and(|prefab| sources.structure_slices.contains(&prefab)),
@@ -319,7 +320,7 @@ fn rain_of(row: &SpellData, sources: &AnimationSources) -> Option<SpellRain> {
             id,
             volumes.and_then(SlicePulses::life_ms),
             volumes.map_or_else(Default::default, |volumes| {
-                (volumes.for_spell(&own), volumes.gifts(&own))
+                (volumes.for_spell(&own), volumes.shot_gifts(&own))
             }),
         )
     };

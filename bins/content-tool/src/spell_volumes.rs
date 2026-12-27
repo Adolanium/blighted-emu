@@ -223,9 +223,21 @@ impl SlicePulses {
         &self.casts
     }
 
-    /// its volumes that give effects in a cast of the spell `row`
+    /// its volumes that give effects in a cast of the spell `row`, without those that the effect
+    /// areas of its slice give to players
     pub(crate) fn gifts(&self, row: &SpellData) -> Vec<GiftVolume> {
-        gifts_for(&self.gifts, row)
+        gifts_for(&self.gifts, row, |volume| !is_effect_area(volume))
+    }
+
+    /// all of them, for a shot of a rain, which has no effect areas
+    pub(crate) fn shot_gifts(&self, row: &SpellData) -> Vec<GiftVolume> {
+        gifts_for(&self.gifts, row, |_| true)
+    }
+
+    /// when the first of those that the effect areas give comes on
+    pub(crate) fn areas_from_ms(&self, row: &SpellData) -> Option<u64> {
+        let of_areas = gifts_for(&self.gifts, row, is_effect_area).into_iter();
+        of_areas.map(|volume| volume.from_ms).min()
     }
 
     /// what a player that steps into it sets off in a cast of the spell `row`
@@ -235,7 +247,7 @@ impl SlicePulses {
             shape: own.shape.clone(),
             path: own.path.clone(),
             pulses: volumes_for(&own.volumes, row),
-            gifts: gifts_for(&own.gifts, row),
+            gifts: gifts_for(&own.gifts, row, |_| true),
             gone_ms: own.gone_ms,
         })
     }
@@ -274,8 +286,18 @@ fn volumes_for(volumes: &[SliceVolume], row: &SpellData) -> Vec<PulseVolume> {
         .collect()
 }
 
-/// `gifts` in a cast of the spell `row`
-fn gifts_for(gifts: &[SliceGift], row: &SpellData) -> Vec<GiftVolume> {
+/// whether the `effect-areas` table has `volume` too: it takes players, and has a shape of its own
+fn is_effect_area(volume: &GiftVolume) -> bool {
+    let players = matches!(volume.area.hits, PulseTargets::Players | PulseTargets::Foes);
+    players && volume.area.shape != PulseShape::OfItsSpell
+}
+
+/// those of `gifts` that are `wanted`, in a cast of the spell `row`
+fn gifts_for(
+    gifts: &[SliceGift],
+    row: &SpellData,
+    wanted: fn(&GiftVolume) -> bool,
+) -> Vec<GiftVolume> {
     let for_friends = row.target_types.as_deref() == Some(FRIENDS);
     let taken = gifts.iter().flat_map(|own| {
         let takers = takers_of(&own.filter, for_friends).into_iter();
@@ -285,7 +307,10 @@ fn gifts_for(gifts: &[SliceGift], row: &SpellData) -> Vec<GiftVolume> {
             volume
         })
     });
-    taken.filter_map(|volume| volume.for_spell(row)).collect()
+    taken
+        .filter(wanted)
+        .filter_map(|volume| volume.for_spell(row))
+        .collect()
 }
 
 /// who gets the effects of a volume with the collision filter `filter`, in the slice of a spell for
@@ -1181,6 +1206,25 @@ mod tests {
         assert_eq!(gifts(off.to_vec())[0].volume.until_ms, Some(2_000));
         let before = [on[0], (reached(DEACTIVATE), 1.25), on[1]];
         assert!(gifts(before.to_vec()).is_empty(), "never both");
+
+        // a volume for everybody: the effect areas give it to players, its spell to mobs
+        let own = SlicePulses {
+            gifts: vec![SliceGift {
+                filter: String::new(),
+                volume: gift.volume.clone(),
+            }],
+            ..SlicePulses::default()
+        };
+        let hits = |volumes: Vec<GiftVolume>| -> Vec<PulseTargets> {
+            volumes.into_iter().map(|volume| volume.area.hits).collect()
+        };
+        let mobs = PulseTargets::Mobs(EVERY_MOB.to_owned());
+        assert_eq!(hits(own.gifts(&row(None))), [mobs.clone()]);
+        assert_eq!(own.areas_from_ms(&row(None)), Some(1_500));
+        assert_eq!(
+            hits(own.shot_gifts(&row(None))),
+            [PulseTargets::Players, mobs]
+        );
     }
 
     #[test]

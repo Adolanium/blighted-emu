@@ -499,6 +499,7 @@ pub(super) mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,
+            areas_from_ms: None,
             pulses: Vec::new(),
             structures: false,
             rain: None,

@@ -413,6 +413,7 @@ impl SpellArea {
         if matches!(caster, AreaCaster::Player { .. }) {
             // a player's spell gives by its row and the areas of `effect_areas`
             own.gifts.clear();
+            own.areas_from_ms = None;
             own.trail = None;
             own.casts.clear();
         }
@@ -498,10 +499,12 @@ impl SpellArea {
     /// whether it goes in the instant that its mob dies.
     ///
     /// Observed (retail): the things of 45 spells with `EndOnCasterDeath` went in that instant, and
-    /// 7 of 7 without it stood to their own end. Not seen there: the blade of the heiress at a wipe,
-    /// the thorns of Typhon at its death
+    /// 7 of 7 without it stood to their own end. The pool of a shot that lies on the ground hurts to
+    /// its own end after the death of its mob (956 at 891.45 s, 918 at 188.47 s, 910 at 462.5 s), and
+    /// its hits go with it alone. Unknown: the pool of the sulfur elemental, the blade of the heiress
+    /// at a wipe, the thorns of Typhon at its death
     fn goes_with_its_mob(&self) -> bool {
-        self.ends_with_caster || self.thing_ends_ms == u64::MAX || self.beats_without_end()
+        self.ends_with_caster || (self.made_by.is_none() && self.beats_without_end())
     }
 
     /// The area opened by a shot that stuck to `holder`.
@@ -579,11 +582,12 @@ impl SpellArea {
     }
 
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
-    /// areas of its slice ([`super::effect_areas`]); `None` before its start, from its end, and for
-    /// one that gives them by itself ([`effect_volumes`]).
+    /// areas of its slice ([`super::effect_areas`]), which give their effects to players; `None`
+    /// before its start and once it and its volumes are over.
     pub(super) fn open_slice(&self, now_ms: u64) -> Option<(u64, &str, u64, Position)> {
-        let is_open = self.starts_ms <= now_ms && now_ms < self.ends_ms;
-        (is_open && self.spell.gifts.is_empty()).then_some((
+        let by_player = matches!(self.caster, AreaCaster::Player { .. });
+        let stands = now_ms < self.stands_until_ms() || !(by_player || self.pulses_over(now_ms));
+        (self.starts_ms <= now_ms && stands).then_some((
             self.source,
             self.spell.id.as_str(),
             self.starts_ms,
@@ -2071,6 +2075,7 @@ pub(super) mod tests {
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,
+            areas_from_ms: None,
             pulses: Vec::new(),
             structures: false,
             rain: None,
@@ -2559,6 +2564,10 @@ pub(super) mod tests {
             None,
             "it ends after the cast's time"
         );
+        weary.areas_from_ms = Some(500);
+        let mut pool = SpellArea::of_game_mode(TARGET, &weary, MOB_AT, NOW, LASTING_MS);
+        pool.caster = AreaCaster::Mob { table: None };
+        assert!(pool.open_slice(NOW + LASTING_MS).is_some(), "its volumes");
     }
 
     /// The spell `row` of a mob.

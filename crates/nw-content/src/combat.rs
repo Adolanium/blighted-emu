@@ -2511,6 +2511,7 @@ impl CombatData {
                 }
                 spell.row.pulses.clone_from(&row.pulses);
                 spell.row.gifts.clone_from(&row.gifts);
+                spell.row.areas_from_ms = row.areas_from_ms;
                 spell.row.trail.clone_from(&row.trail);
                 spell.row.casts.clone_from(&row.casts);
                 spell.row.slice_life_ms = row.slice_life_ms;

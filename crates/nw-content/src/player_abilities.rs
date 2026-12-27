@@ -133,6 +133,9 @@ pub struct SpellRow {
     /// the volumes of its slice that give status effects, in slice order
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gifts: Vec<GiftVolume>,
+    /// when the first volume comes on that only the effect areas of its slice give to players, ms
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areas_from_ms: Option<u64>,
     /// the volume of its slice meets the structures of a fort too, by its collision filter
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structures: bool,
@@ -772,6 +775,7 @@ impl SpellRow {
             slice_life_ms: None,
             pulses,
             gifts: Vec::new(),
+            areas_from_ms: None,
             structures: false,
             rain: None,
             trail: None,
@@ -811,6 +815,7 @@ impl SpellRow {
             slice_life_ms: life_ms,
             pulses,
             gifts,
+            areas_from_ms: None,
             structures: false,
             rain: None,
             trail: None,
@@ -875,7 +880,7 @@ impl SpellRow {
 
     /// whether its slice has a volume that hits or gives effects
     pub fn has_volumes(&self) -> bool {
-        !(self.pulses.is_empty() && self.gifts.is_empty())
+        !(self.pulses.is_empty() && self.gifts.is_empty() && self.areas_from_ms.is_none())
     }
 
     /// when its volumes end, ms after its slice starts: at its `Duration` or as its
@@ -889,6 +894,7 @@ impl SpellRow {
         let starts = self.pulses.iter().map(|pulse| pulse.from_ms);
         let first_ms = starts
             .chain(self.gifts.iter().map(|gift| gift.from_ms))
+            .chain(self.areas_from_ms)
             .min()?;
         let duration_ms = self
             .duration_ms
