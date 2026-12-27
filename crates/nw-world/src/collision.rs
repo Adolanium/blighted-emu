@@ -36,7 +36,7 @@ pub const COLLISION_MAGIC: [u8; 4] = *b"NWCO";
 pub const COLLISION_FORMAT_VERSION: u16 = 1;
 /// Version of the record types. Raise it when a type in this module changes; the golden test
 /// fails until it is raised.
-pub const COLLISION_SCHEMA_VERSION: u32 = 8;
+pub const COLLISION_SCHEMA_VERSION: u32 = 9;
 /// Header fields of the collision file.
 pub const COLLISION_CONTAINER: ContainerSpec = ContainerSpec {
     magic: COLLISION_MAGIC,
@@ -426,6 +426,9 @@ pub struct DeferredSlice {
     pub healthy: Vec<Body>,
     /// Its placed shapes that stand only while it is depleted (its `Depleted` entity).
     pub depleted: Vec<Body>,
+    /// Those of its shapes above that no mob stops at (a torso boss's shield, whose filter
+    /// blocks the players only).
+    pub passed_by_mobs: Vec<Body>,
 }
 
 /// The gatherable state of a slice's entity: which of its shapes stand.
@@ -780,15 +783,17 @@ mod tests {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0,
-        0, 0, 0, 1, 2, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128,
-        63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 1, 1,
-        1, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 195, 164, 161, 130,
-        196, 179, 152, 138, 140, 1, 1, 1, 0, 195, 164, 161, 130, 196, 179, 152, 138, 140, 1, 1, 1,
-        195, 164, 161, 130, 196, 179, 152, 138, 140, 1, 1, 1, 1, 0, 2, 0, 0, 32, 64, 0, 0, 0, 238,
-        65, 1, 1, 0, 0, 236, 65, 0, 0, 238, 65, 2, 0, 0, 0, 64, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
+        0, 0, 0, 1, 1, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128,
+        63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 2, 0, 0,
+        128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 128, 63, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 195, 164, 161, 130, 196, 179, 152, 138,
+        140, 1, 1, 1, 0, 195, 164, 161, 130, 196, 179, 152, 138, 140, 1, 1, 1, 195, 164, 161, 130,
+        196, 179, 152, 138, 140, 1, 1, 1, 1, 0, 2, 0, 0, 32, 64, 0, 0, 0, 238, 65, 1, 1, 0, 0, 236,
+        65, 0, 0, 238, 65, 2, 0, 0, 0, 64, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0,
+        0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
     ];
     /// The capital id of the start beach watchtower ([`crate::capitals::capital_id`]).
     const WATCHTOWER: u64 = 0x8c14_619c_4048_5243;
@@ -843,6 +848,10 @@ mod tests {
                 }],
                 depleted: vec![Body {
                     geometry: 0,
+                    place: IDENTITY_AFFINE,
+                }],
+                passed_by_mobs: vec![Body {
+                    geometry: 1,
                     place: IDENTITY_AFFINE,
                 }],
             }],

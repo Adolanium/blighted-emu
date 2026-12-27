@@ -85,8 +85,6 @@ use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::{BundleMember, MemberState};
 use nw_messages::{GameModeServerMsg, LeftGameModeQueueMsg, LevelSpec, ServerMessage};
 use nw_sim_core::Position;
-use nw_sim_core::level_ground::LevelGround;
-use nw_sim_core::movement::Ground;
 use nw_world::catacomb_tiles::{
     CatacombSolids, CatacombTile, CatacombTiles, NO_PICTURE, RunSolids, TileEncounter, TilePiece,
     placed_encounter, turned_point,
@@ -546,9 +544,6 @@ pub(super) struct CatacombRun {
     /// The solids of the run's art tiles: the floors and walls its players and mobs stand on
     /// and run into (the tile collision); `None` without the catacombs collision file.
     solids: Option<RunSolids>,
-    /// The mobs' ground of the sim before the run laid its solids over it, while the run's
-    /// tiles stand.
-    base_mob_ground: Option<BaseGround>,
     /// The run's secret doors and levers as its gates, with their rules ([`secrets`]).
     gates: (GateLevel, Vec<(usize, usize)>),
     /// The run's erosion chests and shrines, start objects to take away at its end
@@ -556,23 +551,6 @@ pub(super) struct CatacombRun {
     erosion_props: Vec<u64>,
     /// the open areas of its gameplay tiles, by handle ([`SimWorld::open_slice_areas`])
     pits: Vec<u64>,
-}
-
-/// A ground the run keeps to give back ([`CatacombRun::base_mob_ground`]).
-#[derive(Clone)]
-pub(super) struct BaseGround(Arc<dyn Ground + Send + Sync>);
-
-impl std::fmt::Debug for BaseGround {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("BaseGround")
-    }
-}
-
-/// Two are equal when they are the same ground.
-impl PartialEq for BaseGround {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
 }
 
 /// The solids of the tiles of `layout` ([`CatacombSolids::placed`]): each room's art tile at
@@ -967,7 +945,6 @@ pub(super) fn open_run(
         pool: RunPool::default(),
         board: RunBoard::default(),
         solids: run_solids(&layout, &content.catacomb_tiles, &content.catacomb_solids),
-        base_mob_ground: None,
         gates: secret_gates(&spawns.secrets),
         erosion_props: Vec::new(),
         pits: Vec::new(),
@@ -1133,20 +1110,21 @@ impl SimWorld {
         self.lay_catacomb_solids();
     }
 
-    /// Lays the solids of this sim's run over the mobs' ground while its tiles stand (the
+    /// Lays the solids of this sim's run in the mobs' ground while its tiles stand (the
     /// players get them as they arrive, [`Self::join_catacombs`]).
     fn lay_catacomb_solids(&mut self) {
-        let base = Arc::clone(&self.mob_ground);
-        let Some(run) = self.catacomb_run_mut() else {
+        let Some(run) = self.catacomb_run() else {
             return;
         };
         let Some(index) = run.solids.as_ref().map(|solids| Arc::clone(solids.index())) else {
             tracing::warn!("no catacombs tile solids: the run's floors and walls are not known");
             return;
         };
-        run.base_mob_ground = Some(BaseGround(Arc::clone(&base)));
-        let bodies = index.body_count();
-        self.mob_ground = Arc::new(LevelGround::new(base, index));
+        let (bodies, area) = (index.body_count(), index.area());
+        self.mob_solids.stand(index);
+        if let Some(area) = area {
+            self.mob_solids_turned(&area);
+        }
         tracing::info!(bodies, "catacombs tile solids laid");
     }
 
@@ -1158,8 +1136,11 @@ impl SimWorld {
         for number in run.take_placed() {
             self.stations.remove_camp(number);
         }
-        if let Some(BaseGround(base)) = run.base_mob_ground.take() {
-            self.mob_ground = base;
+        if let Some(index) = run.solids.as_ref().map(RunSolids::index) {
+            self.mob_solids.take_away(index);
+            if let Some(area) = index.area() {
+                self.mob_solids_turned(&area);
+            }
         }
         for object in run
             .pool
@@ -2424,6 +2405,7 @@ pub(in crate::world) mod tests {
                     }],
                     healthy: Vec::new(),
                     depleted: Vec::new(),
+                    passed_by_mobs: Vec::new(),
                 })
                 .collect(),
             ..LevelCollision::default()

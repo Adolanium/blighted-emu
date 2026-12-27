@@ -1774,6 +1774,12 @@ impl SimWorld {
             for handle in of_gates.map(|open| open.handle).chain(of_script) {
                 self.close_slice_areas(handle);
             }
+            if let Some(shown) = gates.solids.mob_index() {
+                self.mob_solids.take_away(shown);
+                if let Some(area) = shown.area() {
+                    self.mob_solids_turned(&area);
+                }
+            }
             if let Some(shown) = gates.solids.index() {
                 let mut query = self.world.query::<&mut Player>();
                 for mut player in query.iter_mut(&mut self.world) {
@@ -1789,8 +1795,9 @@ impl SimWorld {
         }
     }
 
-    /// The standing gates' solids, in every player's ground. A catacombs run's players stand on
-    /// its tiles' solids instead ([`super::catacombs`]), which its gates have none of.
+    /// The standing gates' solids, in every player's ground and in the mobs'. A catacombs run's
+    /// players and mobs stand on its tiles' solids instead ([`super::catacombs`]), which its gates
+    /// have none of.
     fn sync_gate_solids(&mut self) {
         if self.catacomb_run().is_some() {
             return;
@@ -1799,8 +1806,16 @@ impl SimWorld {
             return;
         };
         let bodies = gates.standing_bodies(&self.content.slice_solids);
-        gates.solids.show(&self.content.slice_solids, bodies);
+        let before = gates.solids.mob_index().cloned();
+        let turned = gates.solids.show(&self.content.slice_solids, bodies);
         let shown = gates.solids.index();
+        if turned.is_some() {
+            match (gates.solids.mob_index(), &before) {
+                (Some(shown), _) => self.mob_solids.stand(Arc::clone(shown)),
+                (None, Some(before)) => self.mob_solids.take_away(before),
+                (None, None) => {}
+            }
+        }
         let mut newly_shown = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player)>();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
@@ -1812,6 +1827,9 @@ impl SimWorld {
                 player.solids = shown.cloned();
                 newly_shown.push(entity);
             }
+        }
+        if let Some(area) = turned {
+            self.mob_solids_turned(&area);
         }
         // A gate that closes on a player does not hold it ([`SimWorld::free_player`]).
         let now_ms = self.last_now_ms;
@@ -2754,6 +2772,7 @@ pub(in crate::world) mod tests {
                 bodies: vec![body(0, 0.5)],
                 healthy: vec![body(1, 1.0)],
                 depleted: vec![body(2, 1.5)],
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         }
@@ -3127,6 +3146,38 @@ pub(in crate::world) mod tests {
             areas.follow(&BTreeMap::from([(PORTAL, false)])),
             [(1, 0, false)]
         );
+    }
+
+    #[test]
+    fn the_standing_gates_solids_stand_in_the_mobs_ground_too() {
+        use nw_world::collision_index::CollisionIndex;
+
+        use crate::player_content::PlayerContent;
+        use crate::world::tests::world_with_spawns;
+        let level = level();
+        let [x, y, z] = level.gates[0].position;
+        let collision = gate_collision([x, y, z]);
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            slice_solids: SliceSolids::of(&collision, &index),
+            ..PlayerContent::default()
+        });
+        // the way search threads hold the ground from before the gates
+        let held = Arc::clone(&world.mob_ground);
+        let floor = || held.floor_at(x, y, z + 4.0);
+        let without = floor();
+        let stands_at = |top_m: f32| floor().is_some_and(|at| (at - (z + top_m)).abs() < 1e-3);
+        world.spawn_gates(&level, GateRules::Open, 0);
+        assert!(stands_at(3.0), "the depleted ledge: {:?}", floor());
+        if let Some(gates) = &mut world.dungeon_gates {
+            gates.gates[0].set(0, HEALTHY_GATHERABLE, NOW);
+        }
+        world.sync_gate_solids();
+        assert!(stands_at(2.0), "the healthy blocker: {:?}", floor());
+        assert!(Arc::ptr_eq(&held, &world.mob_ground));
+        world.stop_gates();
+        assert_eq!(floor(), without, "no gate stands after the instance");
     }
 
     #[test]

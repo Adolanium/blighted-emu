@@ -742,7 +742,9 @@ pub async fn serve(
     state
         .world
         .set_entity_states(ground.entity_states, ground.stated_ground);
-    state.world.set_mob_ground(ground.mob_ground);
+    state
+        .world
+        .set_mob_ground(ground.mob_ground, ground.mob_solids);
     if let Err(error) = state
         .world
         .search_paths_off_tick(state.settings.path_threads)
@@ -4268,6 +4270,7 @@ mod tests {
                 WorldGround {
                     ground: Arc::new(NoGround),
                     mob_ground: Arc::new(NoGround),
+                    mob_solids: Arc::default(),
                     entity_states: Arc::default(),
                     stated_ground: None,
                 },

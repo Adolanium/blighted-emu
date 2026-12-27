@@ -150,7 +150,7 @@ pub(crate) fn offline_world(
     );
     world.set_mob_ai(spawn_ai);
     world.set_entity_states(ground.entity_states, ground.stated_ground);
-    world.set_mob_ground(ground.mob_ground);
+    world.set_mob_ground(ground.mob_ground, ground.mob_solids);
     world.set_design(&level.design);
     Ok(world)
 }

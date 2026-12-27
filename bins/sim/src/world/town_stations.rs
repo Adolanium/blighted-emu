@@ -621,6 +621,7 @@ mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         };
@@ -669,6 +670,7 @@ mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         };
@@ -730,6 +732,7 @@ mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         };

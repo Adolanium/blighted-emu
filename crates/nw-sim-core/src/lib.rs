@@ -22,6 +22,7 @@ pub mod movement;
 pub mod new_player;
 mod round_bottom;
 pub mod slayer_script;
+pub mod standing_solids;
 pub mod steering;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
@@ -59,6 +60,7 @@ pub use new_player::{
     StartBeach, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,
     TUTORIAL_START_FLOOR, at_tutorial_exit,
 };
+pub use standing_solids::{StandingGround, StandingSolids};
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};
 pub use tick::{DueTicks, TICKS_PER_SECOND, TickClock};
 pub use tracking::{Tracked, TrackedBody};

@@ -61,8 +61,8 @@ use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, Trig
 use nw_sim_core::slayer_script::facets::stick_strafes;
 use nw_sim_core::{
     CellBounds, Dice, Footing, Ground, GroundCheck, Health, Interest, LevelGround, MobState,
-    Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen, SpatialGrid, StartBeach,
-    StatedGround, TrackedBody, at_tutorial_exit,
+    Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen, SpatialGrid, StandingGround,
+    StandingSolids, StartBeach, StatedGround, TrackedBody, at_tutorial_exit,
 };
 use nw_world::collision_index::{CollisionIndex, EntityStates};
 use thiserror::Error;
@@ -1733,6 +1733,8 @@ pub struct SimWorld {
     /// The mobs' ground: the solids of their `AI` filter and the navigation marks (the players'
     /// ground until [`Self::set_mob_ground`]).
     mob_ground: Arc<dyn Ground + Send + Sync>,
+    /// The gates, bridges and run tiles that stand in the mobs' ground now.
+    mob_solids: Arc<StandingSolids>,
     /// The states that the stated solids of both grounds stand by
     /// ([`Self::set_entity_states`]); none until then.
     entity_states: Arc<EntityStates>,
@@ -2137,6 +2139,7 @@ impl SimWorld {
         combat: CombatSettings,
         content: Arc<PlayerContent>,
     ) -> Self {
+        let mob_solids = Arc::<StandingSolids>::default();
         let mut stations = crafting::Stations::build(
             &content.stations,
             &content.structure_costs,
@@ -2294,7 +2297,11 @@ impl SimWorld {
             by_connection: HashMap::new(),
             settings,
             ids,
-            mob_ground: Arc::clone(&ground),
+            mob_ground: Arc::new(StandingGround::new(
+                Arc::clone(&ground),
+                Arc::clone(&mob_solids),
+            )),
+            mob_solids,
             entity_states: Arc::default(),
             stated_ground: None,
             ground,
@@ -2313,9 +2320,15 @@ impl SimWorld {
         self.by_connection.contains_key(connection)
     }
 
-    /// The mobs' ground (`run::LoadedLevel::mob_ground`); set before the first cells.
-    pub fn set_mob_ground(&mut self, ground: Arc<dyn Ground + Send + Sync>) {
+    /// The mobs' ground (`run::LoadedLevel::mob_ground`) and the placed solids on it; set before
+    /// the first cells.
+    pub fn set_mob_ground(
+        &mut self,
+        ground: Arc<dyn Ground + Send + Sync>,
+        solids: Arc<StandingSolids>,
+    ) {
         self.mob_ground = ground;
+        self.mob_solids = solids;
     }
 
     /// The states of this world's own that the stated solids of its grounds stand by, with the
@@ -19087,6 +19100,7 @@ pub(crate) mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         };

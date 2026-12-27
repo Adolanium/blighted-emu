@@ -19,15 +19,15 @@
 //! The gates, bridges, blockers, pressure plates, teleporters and portal stones of an instance
 //! level are such slices too ([`crate::world`] gates): the instance sim spawns each where its
 //! level script's spawner places it, and while it stands its solids stand in every player's
-//! ground there, those of its `Healthy` or `Depleted` entity by its gatherable state
-//! ([`nw_world::collision::SliceState`]; level-collision note section 5.2: retail players stood
-//! on the Shattered Mountain throne bridge at 1,345 own places while its entity was healthy, on
-//! the Amrine light bridge at 116 while it was depleted).
+//! ground there and in the mobs' ([`nw_sim_core::StandingSolids`]), those of its `Healthy` or
+//! `Depleted` entity by its gatherable state ([`nw_world::collision::SliceState`]; level-collision
+//! note section 5.2: retail players stood on the Shattered Mountain throne bridge at 1,345 own
+//! places while its entity was healthy, on the Amrine light bridge at 116 while it was depleted).
 
 use std::sync::Arc;
 
 use nw_world::collision::{Body, DeferredSlice, LevelCollision, SliceState};
-use nw_world::collision_index::CollisionIndex;
+use nw_world::collision_index::{Bounds, CollisionIndex};
 use nw_world::tutorial_level::{EntityCard, TutorialEntity};
 
 /// How far an entity's place may be from its deferred slice's origin, m (our choice: a place on
@@ -162,6 +162,21 @@ impl SliceSolids {
             .unwrap_or_default()
     }
 
+    /// Those of `bodies` that stop the mobs too.
+    fn for_mobs(&self, bodies: &[Body]) -> Vec<Body> {
+        let deferred = &self.deferred.deferred;
+        let passed = |body: &Body| {
+            deferred
+                .iter()
+                .any(|slice| slice.passed_by_mobs.contains(body))
+        };
+        bodies
+            .iter()
+            .filter(|body| !passed(body))
+            .copied()
+            .collect()
+    }
+
     /// The solids `bodies` as a ground's structures; `None` without any.
     pub fn index(&self, bodies: Vec<Body>) -> Option<Arc<CollisionIndex>> {
         solids_index(self.level.as_ref(), bodies)
@@ -174,6 +189,8 @@ impl SliceSolids {
 pub struct ShownSolids {
     bodies: Vec<Body>,
     index: Option<Arc<CollisionIndex>>,
+    /// Those that stop the mobs too: [`Self::index`] itself when all do.
+    mob_index: Option<Arc<CollisionIndex>>,
 }
 
 /// Two are equal when their solids are: the index only places them.
@@ -184,17 +201,33 @@ impl PartialEq for ShownSolids {
 }
 
 impl ShownSolids {
-    /// Shows `bodies` over the shapes of `solids`.
-    pub fn show(&mut self, solids: &SliceSolids, bodies: Vec<Body>) {
-        if bodies != self.bodies {
-            self.index = solids.index(bodies.clone());
-            self.bodies = bodies;
+    /// Shows `bodies` over the shapes of `solids`: the box around those that came or went.
+    pub fn show(&mut self, solids: &SliceSolids, bodies: Vec<Body>) -> Option<Bounds> {
+        if bodies == self.bodies {
+            return None;
         }
+        let went = self.bodies.iter().filter(|body| !bodies.contains(body));
+        let came = bodies.iter().filter(|body| !self.bodies.contains(body));
+        let turned = solids.index(went.chain(came).copied().collect());
+        self.index = solids.index(bodies.clone());
+        let for_mobs = solids.for_mobs(&bodies);
+        self.mob_index = if for_mobs.len() == bodies.len() {
+            self.index.clone()
+        } else {
+            solids.index(for_mobs)
+        };
+        self.bodies = bodies;
+        turned?.area()
     }
 
     /// The shown solids as a ground's structures; `None` without any.
     pub const fn index(&self) -> Option<&Arc<CollisionIndex>> {
         self.index.as_ref()
+    }
+
+    /// The shown solids as the mobs' ground has them; `None` without any that stops a mob.
+    pub const fn mob_index(&self) -> Option<&Arc<CollisionIndex>> {
+        self.mob_index.as_ref()
     }
 }
 
@@ -222,6 +255,7 @@ mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         }
@@ -274,5 +308,44 @@ mod tests {
             index.floor_at(10.0, 0.0, 1.0).is_none(),
             "not in the level itself"
         );
+    }
+
+    #[test]
+    fn a_show_names_the_box_of_what_turned() {
+        let collision = level();
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let solids = SliceSolids::of(&collision, &index);
+        let deferred = &collision.deferred[0];
+        let bodies = solids.bodies_of(deferred.slice, deferred.sub_id, deferred.origin);
+        let mut shown = ShownSolids::default();
+        let wall = Some(([9.75, -5.0, 0.0], [10.25, 5.0, 1.0]));
+        let mut show = |bodies| {
+            shown
+                .show(&solids, bodies)
+                .map(|area| (area.min(), area.max()))
+        };
+        assert_eq!(show(bodies.clone()), wall, "it comes");
+        assert_eq!(show(bodies), None, "nothing turned");
+        assert_eq!(show(Vec::new()), wall, "it goes");
+    }
+
+    #[test]
+    fn a_solid_for_the_players_alone_is_not_in_the_mobs_ground() {
+        let mut collision = level();
+        let of = |collision: &LevelCollision| {
+            let index = Arc::new(CollisionIndex::new(collision.clone()));
+            let solids = SliceSolids::of(collision, &index);
+            let bodies = collision.deferred[0].bodies.clone();
+            let mut shown = ShownSolids::default();
+            assert!(shown.show(&solids, bodies).is_some());
+            shown
+        };
+        let shown = of(&collision);
+        let (players, mobs) = (shown.index().expect("wall"), shown.mob_index());
+        assert!(Arc::ptr_eq(players, mobs.expect("wall")), "one ground");
+        collision.deferred[0].passed_by_mobs = collision.deferred[0].bodies.clone();
+        let shown = of(&collision);
+        assert!(shown.index().is_some());
+        assert!(shown.mob_index().is_none());
     }
 }

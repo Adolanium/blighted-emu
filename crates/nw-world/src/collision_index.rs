@@ -130,6 +130,16 @@ impl Bounds {
         (0..AXES).all(|axis| point[axis] >= self.min[axis] && point[axis] <= self.max[axis])
     }
 
+    /// How far `place` lies from the box on the ground plane, m; 0 over it.
+    #[must_use]
+    pub fn ground_distance(&self, place: [f32; GROUND_AXES]) -> f32 {
+        place
+            .iter()
+            .zip(self.min.iter().zip(&self.max))
+            .map(|(at, (min, max))| (min - at).max(at - max).max(0.0))
+            .fold(0.0, f32::hypot)
+    }
+
     /// Whether the box covers a finite part of the ground plane (an empty box covers none).
     fn spans_ground(&self) -> bool {
         (0..GROUND_AXES).all(|axis| {
@@ -1052,6 +1062,14 @@ impl CollisionIndex {
             }
         });
         Near::Several(places.start, lists)
+    }
+
+    /// The box around all its bodies; `None` without any.
+    pub fn area(&self) -> Option<Bounds> {
+        self.bodies
+            .iter()
+            .map(|placed| placed.bounds)
+            .reduce(|area, bounds| area.join(&bounds))
     }
 
     /// The number of placed bodies.

@@ -236,6 +236,7 @@ mod tests {
                 bodies,
                 healthy,
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         };

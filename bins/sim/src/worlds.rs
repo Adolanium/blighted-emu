@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use nw_bus::Bus;
 use nw_common::logging::PLAY_TARGET;
-use nw_sim_core::{Ground, StatedGround};
+use nw_sim_core::{Ground, StandingSolids, StatedGround};
 use nw_world::collision_index::EntityStates;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
@@ -41,6 +41,8 @@ pub struct WorldGround {
     pub ground: Arc<dyn Ground + Send + Sync>,
     /// The mobs' ground of the level.
     pub mob_ground: Arc<dyn Ground + Send + Sync>,
+    /// The placed solids that stand in the mobs' ground.
+    pub mob_solids: Arc<StandingSolids>,
     /// The states that the stated solids of both grounds stand by.
     pub entity_states: Arc<EntityStates>,
     /// The players' ground as one player's own is made from it; `None` for a ground without

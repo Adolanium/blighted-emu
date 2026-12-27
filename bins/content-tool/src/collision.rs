@@ -615,6 +615,10 @@ struct SolidEntity {
     place: Affine,
     /// Its shape; `None` when it names none (a variant may give it a mesh).
     source: Option<ShapeSource>,
+    /// its shape is a leftover query shape: its kind takes its mesh ([`BY_ASSET`])
+    leftover_shape: bool,
+    /// the mesh that loads with it
+    mesh: Option<AssetKey>,
     /// Its entity id, which a variation binding names.
     entity: Option<u64>,
     /// Its entity's name ([`SolidOrigin::entity`]).
@@ -633,6 +637,22 @@ struct SolidEntity {
     filter: Arc<str>,
     /// [`SolidOrigin::nav_obstacle`].
     nav_obstacle: Option<NavObstacleOrigin>,
+}
+
+impl SolidEntity {
+    /// the body as the level has it. a slice that spawns later (`spawned`) drops a leftover shape
+    /// for its mesh, as the client does (`FUN_1416a0100`): the light bridges keep a box of 4,000 m.
+    /// the level as it loads keeps those shapes, no recording clears them all
+    fn standing(&self, spawned: bool) -> Cow<'_, Self> {
+        if spawned && self.leftover_shape {
+            Cow::Owned(Self {
+                source: self.mesh.map(ShapeSource::Mesh),
+                ..self.clone()
+            })
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
 }
 
 /// What one slice holds that the collision needs.
@@ -722,6 +742,8 @@ struct SliceEntity {
     place: Option<Affine>,
     body: Option<RigidBody>,
     mesh: Option<AssetKey>,
+    /// Its mesh waits for a script: `Load Mesh On Activate` is off.
+    mesh_waits: bool,
     spawn: Option<(AssetKey, bool)>,
     variation: Option<Variation>,
     /// Its `ObjectiveDetectionVolumeComponent`'s `m_targetTag`.
@@ -778,10 +800,15 @@ struct NavMarkRead {
     inline: Vec<Element>,
 }
 
+/// `m_collisionType` 0: a physics asset, the body's own or else its mesh's.
+const BY_ASSET: u64 = 0;
+
 /// A `GameRigidBodyComponent`'s configuration.
 #[derive(Debug, Clone)]
 struct RigidBody {
     filter: String,
+    /// What gives its shape (`m_collisionType`).
+    shape_by: u64,
     rnr: Option<AssetKey>,
     shape: Option<Element>,
     centre: [f32; AXES],
@@ -793,6 +820,7 @@ struct Names {
     entities: u32,
     world_tm: u32,
     configuration: u32,
+    collision_type: u32,
     rnr_asset: u32,
     collision_shape: u32,
     filter: u32,
@@ -804,6 +832,7 @@ struct Names {
     axis: u32,
     render_node: u32,
     static_mesh: u32,
+    load_mesh: u32,
     slice_asset: u32,
     spawn_on_initialize: u32,
     is_runtime_active: u32,
@@ -831,6 +860,7 @@ impl Names {
             entities: lowercase_crc32("Entities"),
             world_tm: lowercase_crc32("m_worldTM"),
             configuration: lowercase_crc32("m_configuration"),
+            collision_type: lowercase_crc32("m_collisionType"),
             rnr_asset: lowercase_crc32("m_rnrAsset"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             filter: lowercase_crc32("m_strFilter"),
@@ -842,6 +872,7 @@ impl Names {
             axis: lowercase_crc32("m_axis"),
             render_node: lowercase_crc32("Static Mesh Render Node"),
             static_mesh: lowercase_crc32("Static Mesh"),
+            load_mesh: lowercase_crc32("Load Mesh On Activate"),
             slice_asset: lowercase_crc32("m_sliceAsset"),
             spawn_on_initialize: lowercase_crc32("m_spawnOnInitialize"),
             is_runtime_active: lowercase_crc32("IsRuntimeActive"),
@@ -1082,6 +1113,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                     .and_then(|filter| filter.as_string().ok())
                     .unwrap_or_default()
                     .to_owned(),
+                shape_by: config
+                    .child(names.collision_type)
+                    .and_then(unsigned)
+                    .unwrap_or(BY_ASSET),
                 rnr: config.child(names.rnr_asset).and_then(asset_key),
                 shape: config
                     .child(names.collision_shape)
@@ -1098,6 +1133,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(names.render_node)
                 .and_then(|node| node.child(names.static_mesh))
                 .and_then(asset_key);
+            entity.mesh_waits = component
+                .child(names.load_mesh)
+                .and_then(|loads| loads.as_bool().ok())
+                == Some(false);
         }
         types::PREFAB_SPAWNER => {
             let on_initialize = component
@@ -1354,6 +1393,8 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         let solid = |source, solid_for, mark, filter: &str| SolidEntity {
             place,
             source,
+            leftover_shape: false,
+            mesh: entity.mesh.filter(|_| !entity.mesh_waits),
             entity: entity.id,
             name: Arc::from(entity.name.as_str()),
             state,
@@ -1446,9 +1487,11 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         } else {
             entity.mesh.map(ShapeSource::Mesh)
         };
-        solids
-            .bodies
-            .push(solid(source, solid_for, top_mark, &body.filter));
+        solids.bodies.push(SolidEntity {
+            leftover_shape: body.shape_by == BY_ASSET
+                && matches!(source, Some(ShapeSource::Own(..))),
+            ..solid(source, solid_for, top_mark, &body.filter)
+        });
     }
     solids
 }
@@ -2915,6 +2958,7 @@ fn collide(
                     .iter()
                     .filter(|body| body.state != Some(SliceState::Depleted) && !mesh_slot(body))
                 {
+                    let body = body.standing(pending.deferred.is_some());
                     if let Some(source) = &body.source {
                         placed_solids.push(PlacedSolid {
                             place: compose(&pending.place, &body.place),
@@ -2922,7 +2966,7 @@ fn collide(
                             deferred: pending.deferred,
                             state: body.state,
                             moving: body.layer.is_some(),
-                            turns: turns_of(body),
+                            turns: turns_of(&body),
                             solid_for: body.solid_for,
                             mark: body.mark,
                             entity: pending.entity,
@@ -2957,9 +3001,10 @@ fn collide(
                 continue;
             }
             for body in &solids.bodies {
+                let body = body.standing(pending.deferred.is_some());
                 let body = match (row, &solids.variation) {
-                    (Some(Some(row)), Some(variation)) => varied(body, variation, row),
-                    _ => Some(body.clone()),
+                    (Some(Some(row)), Some(variation)) => varied(&body, variation, row),
+                    _ => Some(body.into_owned()),
                 };
                 let Some(body) = body else {
                     continue;
@@ -3528,6 +3573,10 @@ fn place_solids(
         let mut put = |bodies: &mut dyn Iterator<Item = Body>| match group {
             Some(group) => {
                 if solid_for.player {
+                    let bodies: Vec<Body> = bodies.collect();
+                    if !solid_for.ai {
+                        deferred_bodies[*group].passed_by_mobs.extend(&bodies);
+                    }
                     deferred_bodies[*group].of(stands).extend(bodies);
                 }
             }
@@ -3609,6 +3658,7 @@ fn place_solids(
             bodies: bodies.always,
             healthy: bodies.healthy,
             depleted: bodies.depleted,
+            passed_by_mobs: bodies.passed_by_mobs,
         })
         .collect();
     let collision = LevelCollision {
@@ -3809,6 +3859,8 @@ struct StateBodies {
     always: Vec<Body>,
     healthy: Vec<Body>,
     depleted: Vec<Body>,
+    /// Those of them that block the players only.
+    passed_by_mobs: Vec<Body>,
 }
 
 impl StateBodies {
@@ -4978,6 +5030,8 @@ mod tests {
         let body = SolidEntity {
             place: IDENTITY_AFFINE,
             source: Some(ShapeSource::Rnr(([1; GUID_LEN], 100))),
+            leftover_shape: false,
+            mesh: None,
             entity: Some(9),
             name: Arc::from("Collision"),
             state: None,
@@ -5356,6 +5410,78 @@ mod tests {
         assert_eq!(slice.tagged.len(), 1);
         assert_eq!(slice.tagged[0].0, "No_Shape");
         assert_eq!(slice.tagged[0].2, None);
+    }
+
+    /// the light bridge: its kind takes the mesh, and a box of 4,000 m still lies next to it
+    #[test]
+    fn a_slice_that_spawns_later_drops_a_leftover_box() {
+        const LEFTOVER_HALF_M: f32 = 2_000.0;
+        const BY_OWN_SHAPE: u32 = 1;
+        let names = Names::new();
+        let filters = player_filters("Structure");
+        let bridge = |shape_by: u32, loads: bool| {
+            let body = component(
+                types::GAME_RIGID_BODY,
+                vec![list(
+                    "m_configuration",
+                    vec![
+                        string("m_strFilter", "Structure"),
+                        element(
+                            "m_collisionType",
+                            [0; 16],
+                            shape_by.to_be_bytes().to_vec(),
+                            Vec::new(),
+                        ),
+                        list(
+                            "m_collisionShape",
+                            vec![query(
+                                types::QUERY_SHAPE_BOX,
+                                &[],
+                                &[("m_box", [LEFTOVER_HALF_M; 3])],
+                            )],
+                        ),
+                    ],
+                )],
+            );
+            let mesh = component(
+                types::MESH,
+                vec![
+                    element(
+                        "Load Mesh On Activate",
+                        [0; 16],
+                        vec![u8::from(loads)],
+                        Vec::new(),
+                    ),
+                    list("Static Mesh Render Node", vec![asset("Static Mesh", 7, 0)]),
+                ],
+            );
+            slice_solids(&one_entity(vec![body, mesh]), &names, &filters)
+                .bodies
+                .pop()
+                .expect("a body")
+        };
+        let leftover = Some(ShapeSource::Own(
+            Geometry::Box {
+                half_extents: [LEFTOVER_HALF_M; 3],
+            },
+            IDENTITY_AFFINE,
+        ));
+        let by_asset = bridge(0, true);
+        assert_eq!(
+            by_asset.standing(true).source,
+            Some(ShapeSource::Mesh(([7; GUID_LEN], 0)))
+        );
+        assert_eq!(by_asset.standing(false).source, leftover, "a loaded level");
+        assert_eq!(
+            bridge(0, false).standing(true).source,
+            None,
+            "a mesh that waits gives nothing yet"
+        );
+        assert_eq!(
+            bridge(BY_OWN_SHAPE, true).standing(true).source,
+            leftover,
+            "its kind takes the box"
+        );
     }
 
     #[test]

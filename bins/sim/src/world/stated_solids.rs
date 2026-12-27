@@ -374,14 +374,20 @@ impl SimWorld {
         }
     }
 
-    /// Solids in `area` turned at `now_ms`: the mobs' walk map judges the area again
-    /// ([`Ground::solids_changed`]), each mob looks at its way again, and each player whose body the
-    /// change leaves inside a solid goes out of it ([`Self::free_player`]).
-    fn solids_turned(&mut self, area: Bounds, now_ms: u64) {
+    /// Solids in `area` turned under the mobs: their walk map judges the area again
+    /// ([`Ground::solids_changed`]) and the mobs near it take the change
+    /// ([`crate::mobs::Mobs::solids_turned`]).
+    pub(super) fn mob_solids_turned(&mut self, area: &Bounds) {
         let (min, max) = (area.min(), area.max());
         self.mob_ground
             .solids_changed([min[0], min[1]], [max[0], max[1]]);
-        self.mobs.look_at_ways_again();
+        self.mobs.solids_turned(&*self.mob_ground, area);
+    }
+
+    /// Solids in `area` turned at `now_ms`: the mobs take the change ([`Self::mob_solids_turned`]),
+    /// and each player whose body it leaves inside a solid goes out of it ([`Self::free_player`]).
+    fn solids_turned(&mut self, area: Bounds, now_ms: u64) {
+        self.mob_solids_turned(&area);
         let inside: Vec<Entity> = self
             .world
             .query::<(Entity, &Body, &Player)>()

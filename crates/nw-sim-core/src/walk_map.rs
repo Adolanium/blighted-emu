@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nw_content::measured::mob_body_radius_m;
 
@@ -232,6 +233,8 @@ pub struct WalkMapGround<G> {
     body: Body,
     enabled: bool,
     cells: RwLock<HashMap<CellKey, CellAnswer>>,
+    /// how often solids turned: an answer judged over the ones before is not kept
+    turns: AtomicU64,
 }
 
 /// A kept cell: its column, row and height layer, and the body radius it was judged for, mm.
@@ -259,6 +262,7 @@ impl<G: Ground> WalkMapGround<G> {
             body,
             enabled,
             cells: RwLock::new(HashMap::new()),
+            turns: AtomicU64::new(0),
         }
     }
 
@@ -296,6 +300,7 @@ impl<G: Ground> WalkMapGround<G> {
         };
         let cell = Self::cell_of(feet, radius_m);
         let answer = self.kept(cell).unwrap_or_else(|| {
+            let turns = self.turns.load(Ordering::Acquire);
             // The middle of a cell of a level of some kilometres.
             #[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
             let middle = Position {
@@ -308,7 +313,9 @@ impl<G: Ground> WalkMapGround<G> {
                 Err(Refusal::NoFloor) => CellAnswer::AtFeet,
                 Err(_) => CellAnswer::Closed,
             };
-            if let Ok(mut cells) = self.cells.write() {
+            if let Ok(mut cells) = self.cells.write()
+                && self.turns.load(Ordering::Acquire) == turns
+            {
                 if cells.len() >= MAX_KEPT_CELLS {
                     cells.clear();
                 }
@@ -420,6 +427,7 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     fn solids_changed(&self, min: [f32; 2], max: [f32; 2]) {
         self.ground.solids_changed(min, max);
         if let Ok(mut cells) = self.cells.write() {
+            self.turns.fetch_add(1, Ordering::Release);
             cells.retain(|&(column, row, _, radius_mm), _| {
                 // Cells of a level of some kilometres; a radius of a few metres.
                 #[allow(clippy::cast_precision_loss, reason = "cells of a level")]
