@@ -963,14 +963,18 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
     }
 }
 
-/// The PvP track `saved` as a sim keeps it; the default for a character without one.
+/// The PvP track `saved` as a sim keeps it; the default for a character without one. One that
+/// does not read is marked, so no save writes over it.
 fn player_pvp_track(saved: serde_json::Value) -> nw_bus::CarriedPvpTrack {
     if saved.is_null() {
         return nw_bus::CarriedPvpTrack::default();
     }
     serde_json::from_value(saved).unwrap_or_else(|error| {
-        tracing::error!(%error, "PvP track not read");
-        nw_bus::CarriedPvpTrack::default()
+        tracing::error!(%error, "PvP track not read: it stays stored as it is");
+        nw_bus::CarriedPvpTrack {
+            unread: true,
+            ..nw_bus::CarriedPvpTrack::default()
+        }
     })
 }
 
@@ -1553,6 +1557,7 @@ mod tests {
                 unavailable_missions: vec![0xc37e_fe60],
             }],
             pvp_track: serde_json::json!({ "rank": 156, "rewards": [], "selected": [1, 3] }),
+            keep_pvp_track: false,
         };
         assert_eq!(
             player_progression(saved, SAVED_NS + AWAY_NS),
@@ -1694,9 +1699,17 @@ mod tests {
                     rank: 156,
                     rewards: Vec::new(),
                     selected: vec![1, 3],
+                    unread: false,
                 },
             }
         );
+    }
+
+    #[test]
+    fn a_pvp_track_that_does_not_read_is_marked() {
+        let unread = player_pvp_track(serde_json::json!({ "rank": "not a number" }));
+        assert!(unread.unread);
+        assert!(!player_pvp_track(serde_json::Value::Null).unread);
     }
 
     #[test]

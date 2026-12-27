@@ -634,6 +634,8 @@ impl SimWorld {
     /// The loop saved the reward entitlement of `grant` (`answer`): the player, if it is still on
     /// this sim, holds it and its client gets the entitlement state again.
     fn reward_entitlement_given(&mut self, grant: &StoreGrant, answer: Result<Purchase, DbError>) {
+        let bought = matches!(answer, Ok(Purchase::Bought { .. }));
+        self.settle_track_take(grant.number, &grant.entitlement, bought);
         let wallet = match answer {
             Ok(
                 Purchase::Bought { wallet, .. }

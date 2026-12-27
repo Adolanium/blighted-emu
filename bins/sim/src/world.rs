@@ -1666,6 +1666,7 @@ impl Player {
             items: self.gear.as_ref().map_or(0, Gear::version),
             mount: self.mount.list_version(),
             fishing: self.fishing.list_version(),
+            pvp_track: self.pvp_track.list_version(),
             ..self.travel.list_versions()
         }
     }
@@ -4556,6 +4557,7 @@ impl SimWorld {
                             } else {
                                 mastery.rank_of(experience).0
                             })
+                        })
                     }
                 };
                 let territories = player_territories(content, &player.territories);
@@ -6409,6 +6411,7 @@ impl SimWorld {
                         &arrival.progression.pvp_track,
                         &self.content.kits,
                         arrival.character,
+                        arrival.list_versions.pvp_track.max(FIRST_VERSION),
                     ),
                     coins: arrival.progression.coins,
                     coins_changed: false,
@@ -17677,6 +17680,7 @@ pub(crate) mod tests {
             items: 45,
             mount: 7,
             fishing: 30,
+            pvp_track: 9,
         };
         offer.list_versions = carried;
         let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
@@ -17695,7 +17699,8 @@ pub(crate) mod tests {
                 && held.iter().all(|versions| versions.mount > carried.mount
                     && versions.lists >= carried.lists
                     && versions.board >= carried.board
-                    && versions.fishing >= carried.fishing),
+                    && versions.fishing >= carried.fishing
+                    && versions.pvp_track >= carried.pvp_track),
             "the client drops a list that is not newer than its own: {held:?}"
         );
         for step in 1..=3 {

@@ -12,6 +12,8 @@
 //! **Our choice** (the server's draw rule is in no table and no client function; no capture shows
 //! it either way): a reward the player already took on this track is not drawn again when its
 //! `SelectOnceOnly` is set, and a type the player took (`ExcludeTypeStage`) is not drawn again.
+//! A reward that gives nothing is passed over for the next one, and so is an entitlement the
+//! account already holds (the client's scripts and text say nothing of a second one).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -250,9 +252,10 @@ impl PvpTrackCatalog {
     }
 
     /// The rewards of stage `stage` (from 0) for a player who took the rewards `taken` on this
-    /// track: up to [`REWARDS_PER_STAGE`] different ones by their weights, with `below(n)` a
-    /// random number below `n` (module note).
-    pub fn draw(
+    /// track, each once, in the order they are drawn by their weights, with `below(n)` a random
+    /// number below `n`: the stage shows the first [`REWARDS_PER_STAGE`] of them that it can
+    /// give (module note).
+    pub fn draw_order(
         &self,
         stage: usize,
         taken: &[&str],
@@ -281,7 +284,7 @@ impl PvpTrackCatalog {
             .filter_map(|entry| Some((entry, self.reward(&entry.reward)?)))
             .collect();
         let mut drawn = Vec::new();
-        while drawn.len() < REWARDS_PER_STAGE {
+        loop {
             let total = open
                 .iter()
                 .fold(0_u32, |sum, (entry, _)| sum.saturating_add(entry.weight));
@@ -341,9 +344,9 @@ mod tests {
             entry("c", 10, false, None),
             entry("d", 0, false, None),
         ]);
-        let drawn = catalog.draw(0, &[], &mut |total| total - 1);
+        let drawn = catalog.draw_order(0, &[], &mut |total| total - 1);
         assert_eq!(ids(&drawn), ["c", "b", "a"]);
-        assert!(catalog.draw(2, &[], &mut |_| 0).is_empty());
+        assert!(catalog.draw_order(2, &[], &mut |_| 0).is_empty());
     }
 
     #[test]
@@ -354,10 +357,10 @@ mod tests {
             entry("first", 1, false, Some("Artifact")),
             entry("second", 1, false, Some("Artifact")),
         ]);
-        let drawn = catalog.draw(1, &["once", "first"], &mut |_| 0);
+        let drawn = catalog.draw_order(1, &["once", "first"], &mut |_| 0);
         assert_eq!(ids(&drawn), ["again"]);
         // with nothing taken, two of one type may show
-        let drawn = catalog.draw(1, &[], &mut |total| total - 1);
+        let drawn = catalog.draw_order(1, &[], &mut |total| total - 1);
         assert_eq!(ids(&drawn), ["second", "first", "again"]);
     }
 
