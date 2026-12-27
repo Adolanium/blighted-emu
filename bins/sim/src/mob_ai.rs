@@ -212,6 +212,8 @@ const MS_PER_S: f32 = 1_000.0;
 const MS_PER_S_F64: f64 = 1_000.0;
 const HALF: f32 = 0.5;
 const FULL_TURN_DEG: f64 = 360.0;
+/// the middle of an arc, as a share of it
+const ARC_MIDDLE: f64 = 0.5;
 /// `SelectPositionParams.Direction` (study section 1.4: `AnchorToOrigin` 1, `OriginOrientation`
 /// 2 Observed; `OriginToAnchor` 0 Inferred).
 const ANCHOR_TO_ORIGIN: i64 = 1;
@@ -7145,6 +7147,11 @@ impl World for View<'_> {
         let start = number(&params.start_angle, &params.start_angle_param).unwrap_or(0.0);
         let stop = number(&params.stop_angle, &params.stop_angle_param).unwrap_or(0.0);
         let span = (stop - start).rem_euclid(FULL_TURN_DEG);
+        // a run at the target goes for the middle of its arc, straight in. retail boars: 29 of 56
+        // runs ended dead straight, 0 of 45 of ours with an even pick (Observed; Inferred for
+        // the other kinds). a walk around another place stays even: what the flag does there is
+        // Unknown
+        let middle_first = params.favor_middle_angle && params.origin == PositionType::Target;
         let (range_min, range_max) = pick_range(params, board);
         let attempts = number(&params.max_attempts, &params.max_attempts_param)
             .unwrap_or(1.0)
@@ -7157,7 +7164,12 @@ impl World for View<'_> {
         )]
         let attempts = attempts as u32;
         for attempt in 1..=attempts {
-            let angle = start + f64::from(self.draw()) * span;
+            let along = if middle_first && attempt == 1 {
+                ARC_MIDDLE
+            } else {
+                f64::from(self.draw())
+            };
+            let angle = start + along * span;
             let range = range_min + f64::from(self.draw()) * (range_max - range_min);
             // Metres of a pick.
             #[allow(clippy::cast_possible_truncation, reason = "metres of a pick")]
@@ -12174,6 +12186,63 @@ mod tests {
             assert!(bearing.abs() <= 50.0 + 1e-3, "{bearing}");
             assert_eq!(point.z, GROUND_Z);
         }
+    }
+
+    /// the boar's `RunToTarget`: 1.5 to 2 m from the player, 300 to 60 degrees
+    #[test]
+    fn a_run_at_the_target_goes_for_the_middle_of_its_arc() {
+        const RANGE: (f32, f32) = (1.5, 2.0);
+        const PICKS: u64 = 200;
+        const STRAIGHT_DEG: f32 = 0.1;
+        const PLAYER_M: f32 = 6.0;
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let ground = FlatGround(GROUND_Z);
+        let value = |number: f32| Param::literal(Value::Float(number));
+        // the widest angle between the picked places and the straight way in
+        let widest = |origin, favor_middle_angle| {
+            let params = SelectPositionParams {
+                origin,
+                anchor: PositionType::Own,
+                start_angle: value(300.0),
+                stop_angle: value(60.0),
+                favor_middle_angle,
+                range_min: value(RANGE.0),
+                range_max: value(RANGE.1),
+                ..test_support::exact_pick()
+            };
+            let at = east(PLAYER_M);
+            (0..PICKS)
+                .map(|seed| {
+                    let mut view = mind.state.view(&ai, at, 0, false);
+                    view.ground = Some(&ground);
+                    view.target = Some(TargetView {
+                        position: START,
+                        distance_m: PLAYER_M,
+                        angle_deg: 0.0,
+                        visible: true,
+                        reachable: true,
+                        facing: None,
+                    });
+                    view.picks = Cell::new(Rng48::new(seed));
+                    let point = view
+                        .select_position(&params, &NoBoard)
+                        .map(position_of)
+                        .expect("a point");
+                    let off_m = point.horizontal_distance(START);
+                    assert!(
+                        (RANGE.0 - 1e-3..=RANGE.1 + 1e-3).contains(&off_m),
+                        "{off_m}"
+                    );
+                    yaw_gap(yaw_toward(START, at), yaw_toward(START, point))
+                        .to_degrees()
+                        .abs()
+                })
+                .fold(0.0, f32::max)
+        };
+        assert!(widest(PositionType::Target, true) < STRAIGHT_DEG);
+        assert!(widest(PositionType::Target, false) > 50.0);
+        assert!(widest(PositionType::SpawnPosition, true) > 50.0);
     }
 
     /// The surroundings of one step: player 7 at `player` on `ground`.
