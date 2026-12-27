@@ -24,7 +24,9 @@ use nw_content::combat::DamageCategory;
 use nw_content::item_rules::Consumable;
 use nw_content::passive_abilities::{EffectMatch, Trigger};
 use nw_content::perk_effects::PerkEffects;
-use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
+use nw_content::status_effects::{
+    Control, LimitedValue, RowKey, StatusEffectRule, StatusEffectRules,
+};
 use nw_formats::mannequin::{StatusTest, holds_stacks};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::keyed_list::KeyedList;
@@ -1382,8 +1384,11 @@ impl StatusEffects {
     /// absorption (`Abs*`) plus their weakness (`WKN*`), at least 0 (Inferred: the two add, as
     /// the stance pair `Greatsword_Stance_Offense` 0.15 and `_Defense` -0.15 of one type does).
     pub(super) fn taken_share(&self, rules: &StatusEffectRules, tag: u8) -> f64 {
-        let absorbed = self.sum_by_type(rules, tag, |rule| &rule.absorption);
-        let weakness = self.sum_by_type(rules, tag, |rule| &rule.weakness);
+        let absorbed = self.limited_sum(rules, LimitedValue::Absorption(tag));
+        let weakness = self.sum_of(rules, |rule| {
+            let own = rule.weakness.iter().filter(|(own, _)| *own == tag);
+            own.map(|(_, value)| value).sum::<f64>()
+        });
         (PLAIN_POTENCY - absorbed + weakness).max(0.0)
     }
 
@@ -1393,13 +1398,18 @@ impl StatusEffects {
         (PLAIN_POTENCY + self.sum_of(rules, value)).max(0.0)
     }
 
+    /// one plus the limited sum of `value`, at least 0
+    fn limited_scale(&self, rules: &StatusEffectRules, value: LimitedValue) -> f64 {
+        (PLAIN_POTENCY + self.limited_sum(rules, value)).max(0.0)
+    }
+
     /// The multiples of the holder's speeds: one plus the sum of `MoveSpeedMod` and one plus the
     /// sum of `SprintSpeedMod`. The shares add (retail pairs 11000 and 9500, 12800 and 11300: an
     /// exhausted player's sprint is 0.15 below its move speed).
     pub(super) fn speed_multipliers(&self, rules: &StatusEffectRules) -> SpeedMultipliers {
         SpeedMultipliers {
-            move_speed: stat_multiplier(self.scale_of(rules, |rule| rule.move_speed_mod)),
-            sprint_speed: stat_multiplier(self.scale_of(rules, |rule| rule.sprint_speed_mod)),
+            move_speed: stat_multiplier(self.limited_scale(rules, LimitedValue::MoveSpeed)),
+            sprint_speed: stat_multiplier(self.limited_scale(rules, LimitedValue::SprintSpeed)),
         }
     }
 
@@ -1424,7 +1434,7 @@ impl StatusEffects {
 
     /// The multiple of the holder's stamina regen (`StaminaRate`: the exhaust effects).
     pub(super) fn stamina_regen_scale(&self, rules: &StatusEffectRules) -> f64 {
-        self.scale_of(rules, |rule| rule.stamina_rate)
+        self.limited_scale(rules, LimitedValue::StaminaRate)
     }
 
     /// The multiple of the stamina the holder's hits take from a blocker
@@ -1461,19 +1471,12 @@ impl StatusEffects {
     /// The `ConsumableHealMod` of the holder's abilities adds to those of its effects (Inferred: the
     /// amulet perk's 0.02 is the text's "2%", as an effect's cell is).
     pub(super) fn heal_scale(&self, rules: &StatusEffectRules, consumable: bool) -> f64 {
-        let mods = self.sum_of(rules, |rule| {
-            rule.heal_mod
-                + if consumable {
-                    rule.consumable_heal_mod
-                } else {
-                    rule.non_consumable_heal_mod
-                }
-        });
-        let own = if consumable {
-            self.consumable_heal_share
+        let (of_kind, own) = if consumable {
+            (LimitedValue::ConsumableHeal, self.consumable_heal_share)
         } else {
-            0.0
+            (LimitedValue::NonConsumableHeal, 0.0)
         };
+        let mods = self.limited_sum(rules, LimitedValue::Heal) + self.limited_sum(rules, of_kind);
         (PLAIN_POTENCY + mods + own).max(0.0)
     }
 
@@ -1483,19 +1486,18 @@ impl StatusEffects {
     /// weapon 0.012). Inferred: it multiplies the whole heal (the fit of
     /// [`nw_content::attribute_damage::AttributeDamage::heal_scaling`]).
     pub(super) fn outgoing_heal_scale(&self, rules: &StatusEffectRules) -> f64 {
-        self.scale_of(rules, |rule| rule.outgoing_heal_mod)
+        self.limited_scale(rules, LimitedValue::OutgoingHeal)
     }
 
     /// The multiple of the holder's armor against a hit of physical (`true`) or elemental damage
     /// (`PhysicalArmor`, `ElementalArmor`: the rend effects).
     pub(super) fn armor_scale(&self, rules: &StatusEffectRules, physical: bool) -> f64 {
-        self.scale_of(rules, |rule| {
-            if physical {
-                rule.physical_armor
-            } else {
-                rule.elemental_armor
-            }
-        })
+        let armor = if physical {
+            LimitedValue::PhysicalArmor
+        } else {
+            LimitedValue::ElementalArmor
+        };
+        self.limited_scale(rules, armor)
     }
 
     /// The least health damage leaves the holder (`HealthMin`: the hatchet's last stand and the
@@ -1521,19 +1523,19 @@ impl StatusEffects {
     pub(super) fn held_view(&self, rules: &StatusEffectRules) -> HeldEffects {
         // A rate of a few units.
         #[allow(clippy::cast_possible_truncation, reason = "a rate of a few units")]
-        let stamina_rate = self.sum_of(rules, |rule| rule.stamina_rate) as f32;
+        let stamina_rate = self.limited_sum(rules, LimitedValue::StaminaRate) as f32;
         // A share of 1 or less.
         #[allow(clippy::cast_possible_truncation, reason = "a share of 1 or less")]
         let stagger_reduction = self.sum_of(rules, |rule| rule.stagger_reduction) as f32;
         // A share of 1 or less.
         #[allow(clippy::cast_possible_truncation, reason = "a share of 1 or less")]
-        let move_speed_mod = self.sum_of(rules, |rule| rule.move_speed_mod) as f32;
+        let move_speed_mod = self.limited_sum(rules, LimitedValue::MoveSpeed) as f32;
         let mut held = HeldEffects {
             control: self.control(rules),
             stamina_rate,
             stagger_reduction,
             move_speed_mod,
-            max_health_mod: self.sum_of(rules, |rule| rule.max_health_mod),
+            max_health_mod: self.limited_sum(rules, LimitedValue::MaxHealth),
             ..HeldEffects::default()
         };
         for (rule, stacks) in self.stacked_rules(rules) {
@@ -1555,7 +1557,7 @@ impl StatusEffects {
 
     /// The multiple the held effects give the holder's hits of damage type `tag` (`Dmg*`).
     pub(super) fn damage_scale(&self, rules: &StatusEffectRules, tag: u8) -> f64 {
-        (1.0 + self.sum_by_type(rules, tag, |rule| &rule.damage_mods)).max(0.0)
+        self.limited_scale(rules, LimitedValue::Damage(tag))
     }
 
     /// the share the abilities of the held effects add to a mob's hits
@@ -1634,17 +1636,15 @@ impl StatusEffects {
     /// (`TerritoryStandingMod`, `FactionReputationMod`, `FactionTokensMod`, `AzothMod`); see
     /// [`nw_content::status_effects::RewardMods`] for the retail numbers.
     pub(super) fn gain_scale(&self, rules: &StatusEffectRules, id: &str, kind: GainKind) -> f64 {
-        self.scale_of(rules, |rule| {
-            let rewards = &rule.rewards;
-            let of_kind = match kind {
-                GainKind::Progression => 0.0,
-                GainKind::Standing => rewards.territory_standing,
-                GainKind::FactionReputation => rewards.faction_reputation,
-                GainKind::FactionTokens => rewards.faction_tokens,
-                GainKind::Azoth => rewards.azoth,
-            };
-            rewards.progression_share(id) + of_kind
-        })
+        let of_kind = match kind {
+            GainKind::Progression => 0.0,
+            GainKind::Standing => self.sum_of(rules, |rule| rule.rewards.territory_standing),
+            GainKind::FactionReputation => self.limited_sum(rules, LimitedValue::FactionReputation),
+            GainKind::FactionTokens => self.limited_sum(rules, LimitedValue::FactionTokens),
+            GainKind::Azoth => self.limited_sum(rules, LimitedValue::Azoth),
+        };
+        let progression = self.sum_of(rules, |rule| rule.rewards.progression_share(id));
+        (PLAIN_POTENCY + progression + of_kind).max(0.0)
     }
 
     /// The multiple the held effects give the yield of gathers of tradeskill `tradeskill`
@@ -1681,26 +1681,42 @@ impl StatusEffects {
             .sum()
     }
 
-    /// The sum over the held effects of their `values` for damage type `tag`, each times its
-    /// potency.
-    fn sum_by_type(
-        &self,
-        rules: &StatusEffectRules,
-        tag: u8,
-        values: impl Fn(&StatusEffectRule) -> &Vec<(u8, f64)>,
-    ) -> f64 {
-        self.held
-            .iter()
-            .filter_map(|held| Some((held, rules.get(held.crc)?)))
-            .map(|(held, rule)| {
-                let potency = self.potency(rules, held, rule);
-                values(rule)
-                    .iter()
-                    .filter(|(own, _)| *own == tag)
-                    .map(|(_, value)| value * potency)
-                    .sum::<f64>()
-            })
-            .sum()
+    /// the sum over the held effects of `value`, each times its potency, held inside the
+    /// `ValueLimits` of their categories: the widest limit on a side counts for the whole sum,
+    /// and effects without a limit on that side widen it to their own sum
+    /// (`FUN_146835320`, `FUN_1467f13a0`, `FUN_146834bf0`)
+    ///
+    /// Observed: a 0.5 haste gives a speed of 1.4 (531 changes of two recordings), slows of
+    /// -0.07 (limit -0.5) and -0.6 (no limit) one of 0.4, a creature weakened by 0.86 hits for
+    /// half, a rend of 1.11 leaves 0.3 of the armor
+    fn limited_sum(&self, rules: &StatusEffectRules, value: LimitedValue) -> f64 {
+        let mut whole = 0.0;
+        // below and above 0: the widest limit, and the sum of the effects without one
+        let mut sides = [(-1.0, None::<f64>, 0.0), (1.0, None, 0.0)];
+        for held in &self.held {
+            let Some(rule) = rules.get(held.crc) else {
+                continue;
+            };
+            let own = rule.limited(value);
+            if own == 0.0 {
+                continue;
+            }
+            let own = own * self.potency(rules, held, rule);
+            whole += own;
+            for (sign, limit, free) in &mut sides {
+                let widest = rule.limits_of(value, *sign).map(f64::abs).reduce(f64::max);
+                if widest.is_none() && own * *sign > 0.0 {
+                    *free += own.abs();
+                }
+                *limit = limit.iter().copied().chain(widest).reduce(f64::max);
+            }
+        }
+        for (sign, limit, free) in sides {
+            if let Some(limit) = limit {
+                whole = (whole * sign).min(limit.max(free)) * sign;
+            }
+        }
+        whole
     }
 
     /// Keeps the held equip-load effects those of `load` (`EQUIP_LOAD_EFFECTS` with the load's
@@ -2762,7 +2778,7 @@ mod tests {
                 },
             ],
             damage_types: vec![("Standard".to_owned(), 1, DamageCategory::Physical)],
-            hit_effects: Vec::new(),
+            ..StatusEffectSource::default()
         })
     }
 
@@ -3308,6 +3324,114 @@ mod tests {
         assert!((held.outgoing_heal_scale(&rules) - OWN_POTENCY).abs() < f64::EPSILON);
     }
 
+    #[test]
+    fn the_categories_of_the_held_effects_limit_their_sum() {
+        const SLASH: u8 = 4;
+        const TYPE: &str = "Slash";
+        let effect = |id: &str, categories: &str| EffectSourceRow {
+            categories: Some(categories.to_owned()),
+            ..row(id)
+        };
+        let speed = |id: &str, categories: &str, value: f64| EffectSourceRow {
+            move_speed_mod: Some(value),
+            ..effect(id, categories)
+        };
+        let damage = |id: &str, categories: &str, value: f64| EffectSourceRow {
+            damage_mods: vec![(TYPE.to_owned(), value)],
+            ..effect(id, categories)
+        };
+        let armor = |id: &str, categories: &str, value: f64| EffectSourceRow {
+            physical_armor: Some(value),
+            ..effect(id, categories)
+        };
+        let absorption = |id: &str, categories: &str, value: f64| EffectSourceRow {
+            absorption: vec![(TYPE.to_owned(), value)],
+            ..effect(id, categories)
+        };
+        let limit = |category: &str, cell: &str| (category.to_owned(), cell.to_owned());
+        // values and limits of retail rows (build 25810808)
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                speed("Blunderbuss_Run_And_Gun", "Buff+Haste", 0.5),
+                speed("Blunderbuss_SplittingGrenade_Movespeed", "Haste", 0.15),
+                speed("AI_Cryptkeeper_ReaperEmbrace", "Slow", -0.5),
+                speed("LightChest", "Slow", -0.07),
+                speed("AI_Slime_Slow", "Debuff", -0.6),
+                damage("Weak", "Debuff+Weaken", -0.86),
+                damage("Weak_Held", "NonDispellableWeaken", -0.2),
+                damage("Sandworm_Agitated", "Buff", 0.2),
+                armor("Armor_Rend", "ArmorRend", -0.96),
+                armor("Status_Flail_Trip_Rend", "Rend", -0.15),
+                absorption("Fortified", "Fortify", 0.8),
+                absorption("Stasis", "Rend", 100.0),
+            ],
+            damage_types: vec![(TYPE.to_owned(), SLASH, DamageCategory::Physical)],
+            category_limits: vec![
+                limit("Haste", "MoveSpeedMod:0.4"),
+                limit("Slow", "MoveSpeedMod:-0.5"),
+                limit("Weaken", "DMGSlash:0.5"),
+                limit("NonDispellableWeaken", "DMGSlash:0.5"),
+                limit("ArmorRend", "PhysicalArmor:-0.7"),
+                limit("Rend", "ABSSlash:-0.3"),
+                limit("Fortify", "ABSSlash:0.5"),
+            ],
+            ..StatusEffectSource::default()
+        });
+        let holder = |ids: &[&str]| {
+            let mut held = StatusEffects::default();
+            for id in ids {
+                assert!(held.add_by_id(&rules, id, PLAIN_POTENCY, PLAYER, START_MS));
+            }
+            held
+        };
+        let speeds: [(&[&str], u32); 5] = [
+            (&["Blunderbuss_Run_And_Gun"], 14_000),
+            (
+                &[
+                    "Blunderbuss_Run_And_Gun",
+                    "Blunderbuss_SplittingGrenade_Movespeed",
+                ],
+                14_000,
+            ),
+            // both ways: one sum
+            (
+                &[
+                    "AI_Cryptkeeper_ReaperEmbrace",
+                    "LightChest",
+                    "Blunderbuss_SplittingGrenade_Movespeed",
+                ],
+                5_800,
+            ),
+            (&["AI_Cryptkeeper_ReaperEmbrace", "LightChest"], 5_000),
+            // no limit of its own: it goes past the other's
+            (&["AI_Slime_Slow", "LightChest"], 4_000),
+        ];
+        for (ids, speed) in speeds {
+            assert_eq!(
+                holder(ids).speed_multipliers(&rules).move_speed,
+                speed,
+                "{ids:?}"
+            );
+        }
+        let near = |value: f64, expected: f64| assert!((value - expected).abs() < 1e-9, "{value}");
+        for ids in [
+            &["Weak"][..],
+            &["Weak", "Weak_Held"],
+            &["Weak", "Sandworm_Agitated"],
+        ] {
+            near(holder(ids).damage_scale(&rules, SLASH), 0.5);
+        }
+        near(holder(&["Weak_Held"]).damage_scale(&rules, SLASH), 0.8);
+        let rent = holder(&["Armor_Rend", "Status_Flail_Trip_Rend"]);
+        near(rent.armor_scale(&rules, true), 0.3);
+        near(holder(&["Fortified"]).taken_share(&rules, SLASH), 0.5);
+        // a rend category does not limit an absorption
+        near(
+            holder(&["Fortified", "Stasis"]).taken_share(&rules, SLASH),
+            0.0,
+        );
+    }
+
     /// A mob's held effects heal it scaled by its `HealMod`s (the ticks [`SimWorld`] heals mobs
     /// with), and its tree reads their ids, categories and control.
     #[test]
@@ -3734,7 +3858,7 @@ mod tests {
                 },
             ],
             damage_types: vec![("Standard".to_owned(), STANDARD, DamageCategory::Physical)],
-            hit_effects: Vec::new(),
+            ..StatusEffectSource::default()
         });
         let mut effects = StatusEffects::default();
         let add = |effects: &mut StatusEffects, id: &str| {
@@ -4440,7 +4564,7 @@ mod tests {
                 endless(ALERT, true, true),
             ],
             damage_types: Vec::new(),
-            hit_effects: Vec::new(),
+            ..StatusEffectSource::default()
         });
         let mut held = StatusEffects::default();
         for id in [GRIT, DAMAGE, ALERT] {

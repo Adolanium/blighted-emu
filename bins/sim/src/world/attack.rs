@@ -6932,7 +6932,7 @@ pub(super) mod tests {
                 })
                 .to_vec(),
             damage_types: Vec::new(),
-            hit_effects: Vec::new(),
+            ..StatusEffectSource::default()
         });
         world.content = Arc::new(content);
         let rows: [nw_content::generated::AbilityData; 2] = [
@@ -7015,7 +7015,7 @@ pub(super) mod tests {
                     },
                 ],
                 damage_types: Vec::new(),
-                hit_effects: Vec::new(),
+                ..StatusEffectSource::default()
             });
             let row: nw_content::generated::AbilityData =
                 serde_json::from_value(serde_json::json!({
@@ -7124,7 +7124,7 @@ pub(super) mod tests {
                     })
                     .to_vec(),
                 damage_types: Vec::new(),
-                hit_effects: Vec::new(),
+                ..StatusEffectSource::default()
             });
             world.content = Arc::new(content);
             holding(
