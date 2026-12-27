@@ -3819,6 +3819,16 @@ pub(in crate::world) mod tests {
         defended_table((EYE_SLICE, EYE_ASSET), &EYE_MEMBERS, vitals, signals)
     }
 
+    /// supplies that go some time after they break
+    pub(in crate::world) const SUPPLIES_SLICE: &str = "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice";
+    const SUPPLIES_ASSET: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+    /// the table of the supplies, with the event of their break and the vitals of the eye
+    pub(in crate::world) fn supplies_table() -> TownProps {
+        let members = [EYE_MEMBERS[0], "0583310103000000"];
+        defended_table((SUPPLIES_SLICE, SUPPLIES_ASSET), &members, None, "{}")
+    }
+
     /// the asset of an active tissue of Fulgoris
     pub(in crate::world) const TISSUE_ASSET: [u8; 16] = [
         0x8b, 0x28, 0xd4, 0x32, 0xea, 0x1a, 0x51, 0xc7, 0x99, 0x85, 0xf3, 0x2b, 0x22, 0x3b, 0x4f,

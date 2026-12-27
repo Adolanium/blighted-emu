@@ -156,7 +156,7 @@ impl SimWorld {
     }
 
     /// mob `mob` was reset: new ones take the place of its own things that a hit or a signal
-    /// changed.
+    /// changed, or that went.
     ///
     /// Observed (953, a wipe): both arms of the leviathan went with all their eyes, one of them
     /// dead, and 19.7 s later new arms came with six new, whole eyes. our choice: a mob that walks
@@ -164,8 +164,11 @@ impl SimWorld {
     pub(super) fn renew_own_things(&mut self, mob: u64) {
         let things = self.mobs.own_things(mob);
         let mut stand = self.own_things.get(&mob).cloned().unwrap_or_default();
+        let is_gone =
+            |thing: &u64| !self.encounter_objects.stands(*thing) && self.mobs.get(*thing).is_none();
         let is_changed = |thing: &u64| {
-            self.encounter_objects.was_hurt(*thing)
+            is_gone(thing)
+                || self.encounter_objects.was_hurt(*thing)
                 || self.has_signal_thing(*thing)
                 || self.mobs.was_hurt(*thing)
         };
@@ -254,10 +257,13 @@ mod tests {
     use std::sync::Arc;
 
     use nw_ai::data::{Creature, OwnLauncher, OwnLink};
+    use nw_content::town_props::TownProps;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::super::encounter_roots::EncounterObjects;
-    use super::super::encounter_roots::tests::{EYE_SLICE, eye_table};
+    use super::super::encounter_roots::tests::{
+        EYE_SLICE, SUPPLIES_SLICE, eye_table, supplies_table,
+    };
     use super::super::spell_areas::tests::{MOB_AT, world_with_ai};
     use super::super::tests::{NOW, test_spawn};
     use super::*;
@@ -271,8 +277,13 @@ mod tests {
 
     /// a world with an arm of the leviathan that has its three eyes
     fn arm_world() -> SimWorld {
+        world_with_own(EYE_SLICE, &eye_table(None, "{}"))
+    }
+
+    /// a world with a mob that has three things of `slice`, whose table is `table`
+    fn world_with_own(slice: &str, table: &TownProps) -> SimWorld {
         let mut data = test_ai_data();
-        let slice = data.intern(EYE_SLICE);
+        let slice = data.intern(slice);
         let eye = |index| OwnLauncher {
             slice,
             at: [0.0; 3],
@@ -288,7 +299,7 @@ mod tests {
         data.archetypes[0].own_launchers = (0..EYES).map(eye).collect();
         let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
         let mut world = world_with_ai(test_source(), test_spawn(MOB_AT.x), ai);
-        world.encounter_objects = EncounterObjects::build(&eye_table(None, "{}"));
+        world.encounter_objects = EncounterObjects::build(table);
         world.set_up_own_things(mob_entity(0));
         world
     }
@@ -332,6 +343,29 @@ mod tests {
         world.renew_own_things(arm);
         assert_eq!(eyes(&world), after, "a second reset finds them whole");
         assert_eq!(world.mob_links[&arm].changes, 1);
+    }
+
+    /// the supplies go 3.0 s after they break, long before a reset
+    #[test]
+    fn a_thing_that_went_after_its_break_is_made_again_at_the_reset() {
+        const WENT_MS: u64 = 3_000;
+        let mob = mob_entity(0);
+        let mut world = world_with_own(SUPPLIES_SLICE, &supplies_table());
+        let before = eyes(&world);
+        world.encounter_objects.hurt(before[0], u32::MAX, NOW);
+        world.encounter_objects.tick(NOW + WENT_MS, 0);
+        world.encounter_objects.tick(NOW + WENT_MS + 1, 0);
+        assert!(!world.encounter_objects.stands(before[0]), "it went");
+
+        world.mobs.end_reset(mob);
+        world.cast_mob_spells(NOW + 2 * WENT_MS);
+        let after = eyes(&world);
+        assert_ne!(after[0], before[0]);
+        assert!(world.encounter_objects.stands(after[0]));
+        assert!(!world.encounter_objects.was_hurt(after[0]));
+        assert_eq!(after[1..], before[1..], "nothing changed them");
+        let card = world.encounter_objects.card_id_of(after[0]);
+        assert_eq!(world.mob_links[&mob].ids[0], card.map(|(id, _)| id));
     }
 
     /// retail (999, a wipe): the new broodmother came with a new, whole flower; her joint names it
