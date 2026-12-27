@@ -415,6 +415,14 @@ const SIBLING_TREES: [(&str, &str); 14] = [
     ),
 ];
 
+/// Trees that start no attack until they find a thing which their encounter places, while trees
+/// see mobs only: the creature gets a grid-built tree in their place.
+///
+/// the ice guardian's solo trial: a `RuneInteraction` object (Observed: one alert, then it stood)
+const WAITING_TREES: [&str; 1] = [
+    "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_solo_base_behavior.behaviortree",
+];
+
 /// Name fragments of the middle of an attack: the creature runs on to its target until it is
 /// there.
 const RUN_TASK_MARKERS: [&str; 4] = ["_loop_", "_move_", "_nav_", "_run_"];
@@ -551,7 +559,8 @@ const STRAFE_FACING_RATE: f32 = 0.25;
 const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 
 /// Fills missing behavior trees for archetypes whose `.behaviortree` Server.pak does not hold
-/// (spiders, plague rats, werebeasts, Upyr, Inquisitors and more):
+/// (spiders, plague rats, werebeasts, Upyr, Inquisitors and more), or holds as one of
+/// [`WAITING_TREES`]:
 ///
 /// 1. Leaves the three FTUE tutorial trees unbound so the tutorial keeps its measured script.
 /// 2. Builds the tree of a creature with a measured retail fight from that
@@ -587,9 +596,6 @@ pub fn fill_missing_trees(
         .collect();
     let mut filled = 0;
     for archetype in archetypes.iter_mut() {
-        if archetype.trees.iter().any(|tree| tree.tree.is_some()) {
-            continue;
-        }
         let Some(first_path) = archetype
             .trees
             .first()
@@ -597,7 +603,10 @@ pub fn fill_missing_trees(
         else {
             continue;
         };
-        if FTUE_SCRIPTED_TREES.contains(&first_path.as_str()) {
+        let bound = archetype.trees.iter().any(|tree| tree.tree.is_some());
+        if FTUE_SCRIPTED_TREES.contains(&first_path.as_str())
+            || bound && !WAITING_TREES.contains(&first_path.as_str())
+        {
             continue;
         }
         let default_tags: Vec<&str> = archetype
@@ -1838,11 +1847,13 @@ mod unit_tests {
             BASEAI_DAMAGE_OUTSIDE_AOI,
             BASEAI_TURN,
             "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base.behaviortree",
+            WAITING_TREES[0],
         ] {
             decoder
                 .add_built_tree(path, fake_node, 1)
                 .expect("base tree");
         }
+        let waiting = decoder.tree_by_path(WAITING_TREES[0]).map(|(idx, _)| idx);
 
         let bite = make_action(
             &mut decoder,
@@ -1935,11 +1946,24 @@ mod unit_tests {
                 Some(1),
                 &["Spider"],
             ),
+            empty_archetype(
+                &mut decoder,
+                "slices/characters/ice_guardian_solo.dynamicslice",
+                WAITING_TREES[0],
+                Some(0),
+                &["Spider"],
+            ),
         ];
+        archetypes[4].trees[0].tree = waiting;
 
         let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions, &[])
             .expect("fill missing trees");
-        assert_eq!(filled, 3);
+        assert_eq!(filled, 4);
+        assert!(archetypes[4].trees[0].tree.is_some());
+        assert_ne!(
+            archetypes[4].trees[0].tree, waiting,
+            "a tree that waits for a placed thing gives way to a grid-built one"
+        );
         assert!(
             archetypes[0].trees[0].tree.is_none(),
             "FTUE tutorial tree must stay unbound"
@@ -2118,6 +2142,14 @@ pub(crate) mod tests {
         for (missing, sibling) in SIBLING_TREES {
             assert!(!held(missing), "{missing} has its own file");
             assert!(held(sibling), "{sibling}");
+        }
+    }
+
+    #[test]
+    fn each_waiting_tree_is_a_file() {
+        let entries = entries();
+        for path in WAITING_TREES {
+            assert!(entries.iter().any(|(known, _)| known == path), "{path}");
         }
     }
 
