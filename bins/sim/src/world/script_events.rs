@@ -676,6 +676,11 @@ fn known_joint_m(damage: &DamageStep) -> Option<f32> {
 mod tests {
     use super::*;
 
+    const ORIGIN: Position = Position {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
     const MARK: u32 = 4;
     const KEY: u32 = 9;
     const TARGET: u64 = 77;
@@ -798,11 +803,6 @@ mod tests {
         const NUMBER: u64 = 1;
         const OPENED_WITH: u64 = 5;
         const KIND: u8 = 3;
-        const ORIGIN: Position = Position {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        };
         const STATION: &str = "Blacksmith3";
         let mut world = world_with_spawns(Vec::new());
         join(&mut world, NUMBER, 0.0);

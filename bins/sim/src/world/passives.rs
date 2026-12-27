@@ -2149,11 +2149,11 @@ impl SimWorld {
         (row, amount): (Option<RowKey>, u32),
         now_ms: u64,
     ) {
-        let (Some(base), Some(number)) = (
+        let (Some(base), Some(_)) = (
             self.mobs
                 .get(mob)
                 .map(|state| mob_hit(&state.attack, NO_ARMOR_SHARE).amount),
-            self.world.get::<Player>(target).map(|player| player.number),
+            self.world.get::<Player>(target),
         ) else {
             return;
         };

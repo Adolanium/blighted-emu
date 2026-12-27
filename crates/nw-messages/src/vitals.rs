@@ -998,7 +998,7 @@ mod tests {
         let bytes = |state: &VitalsState| {
             let mut writer = Writer::new();
             state.write(&mut writer).expect("it writes");
-            writer.into_bytes()
+            writer.finish()
         };
         let door = VitalsState::creature_life(Some(0), VitalsData::CREATURE_AT_DOOR);
         let door = bytes(&door);
