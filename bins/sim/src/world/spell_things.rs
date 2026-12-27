@@ -462,9 +462,11 @@ mod tests {
                 .any(|(target, ..)| *target == core),
             "a swing meets it"
         );
-        let stance = &test_stances()[0];
-        let row = stance.attack(AttackKind::Light).expect("a swing");
-        let row = row.damage_row.clone();
+        // the table has no order, and not every stance has a light attack
+        let row = test_stances()
+            .iter()
+            .find_map(|stance| Some(stance.attack(AttackKind::Light)?.damage_row.clone()))
+            .expect("a swing");
         let hit = |world: &mut SimWorld, now_ms: u64| {
             let by = connection(PLAYER);
             world.thing_hit((player, PLAYER, &by), core, &row, now_ms)
