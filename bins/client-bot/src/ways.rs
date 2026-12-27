@@ -143,6 +143,17 @@ const POINTS_AHEAD: usize = 12;
 /// than one round of the detour ([`crate::detour`]), and shorter than the wait of the stop rule
 /// ([`crate::hang`]), so the bot tries a new way first.
 const STUCK_ON_WAY_MS: u64 = 7_000;
+/// Places where the bot came no farther that are this near to each other are at one wall that the
+/// map does not know, m (live 2026-12-26 05:47:51 to 05:48:57 UTC: a bot tried the 7 m of a rock
+/// cell by cell).
+const ONE_WALL_M: f32 = 8.0;
+/// From the third such place on, each one closes this much more of the wall to both sides, m (our
+/// choice: one or two stops may be at a thing that stands alone).
+const WALL_GROWS_M: f32 = 2.0;
+/// The most of a wall that is closed to each side, m.
+const WALL_MOST_M: f32 = 8.0;
+/// The closed places of a wall are this far from each other, m: no cell between them stays open.
+const WALL_STEP_M: f32 = 1.0;
 
 /// A side of a door has its floor within this, m: nearer than the door itself (retail puts the
 /// player 3 m from it).
@@ -771,6 +782,8 @@ pub struct Way {
     at: (usize, u64),
     /// The places where the bot came no farther on its ways to this goal.
     closed: Vec<[f32; 2]>,
+    /// The places beside them that are closed too: the walls the bot stopped at again and again.
+    walls: Vec<[f32; 2]>,
     /// The places closed from the start on the ways to the next goal.
     carried: Vec<[f32; 2]>,
     /// The places where the bot died.
@@ -807,6 +820,7 @@ impl Way {
             points: Vec::new(),
             at: (0, 0),
             closed: Vec::new(),
+            walls: Vec::new(),
             carried: Vec::new(),
             deaths: Vec::new(),
             used_ms: None,
@@ -953,6 +967,7 @@ impl Way {
         if new_goal {
             level.clone_into(&mut self.ground.level);
             self.closed = std::mem::take(&mut self.carried);
+            self.walls.clear();
             self.ask(feet, goal);
         }
         if let Some(search) = &self.search {
@@ -996,9 +1011,24 @@ impl Way {
             &self.ground,
             feet,
             goal,
-            self.closed.clone(),
+            [self.closed.as_slice(), &self.walls].concat(),
             self.deaths.clone(),
         ));
+    }
+
+    /// Closes `blocked`, where the bot at `here` came no farther; a `wall` that stopped it often
+    /// enough is closed to both sides too.
+    fn close(&mut self, here: [f32; 2], blocked: [f32; 2], wall: bool) {
+        let before = self
+            .closed
+            .iter()
+            .filter(|place| distance(**place, blocked) <= ONE_WALL_M)
+            .count();
+        if wall && before > 1 {
+            let half_m = (WALL_GROWS_M * (before - 1) as f32).min(WALL_MOST_M);
+            self.walls.extend(wall_across(here, blocked, half_m));
+        }
+        self.closed.push(blocked);
     }
 
     /// The next place on the way; a new search when the bot left it or comes no farther.
@@ -1116,7 +1146,7 @@ impl Way {
                     ),
                 });
             self.at = (index, now_ms);
-            self.closed.push(blocked);
+            self.close(here, blocked, act.is_none());
             self.ask(feet, goal);
             return Heading::Wait;
         }
@@ -1179,6 +1209,30 @@ impl Way {
             By::Walk | By::Narrow | By::Climb => Heading::Climb(top_of(&point)),
         }
     }
+}
+
+/// The places of a wall at `blocked` that lies across the way of a bot at `here`, up to `half_m` to
+/// each side of `blocked`; none when the bot stands at `blocked`.
+fn wall_across(here: [f32; 2], blocked: [f32; 2], half_m: f32) -> Vec<[f32; 2]> {
+    let way_m = distance(here, blocked);
+    if way_m <= f32::EPSILON {
+        return Vec::new();
+    }
+    let across = [
+        (here[1] - blocked[1]) / way_m,
+        (blocked[0] - here[0]) / way_m,
+    ];
+    (1..)
+        .map(|step| step as f32 * WALL_STEP_M)
+        .take_while(|off_m| *off_m <= half_m)
+        .flat_map(|off_m| [off_m, -off_m])
+        .map(|off_m| {
+            [
+                blocked[0] + across[0] * off_m,
+                blocked[1] + across[1] * off_m,
+            ]
+        })
+        .collect()
 }
 
 /// Whether the floor of `point` is a step up from the feet at `feet`.
@@ -1828,6 +1882,35 @@ mod tests {
     #[test]
     fn a_wall_that_no_hop_passes_closes_the_way_there() {
         assert!(tries_at(&river(0), FROM, [FROM[0], 60.0]) > 1);
+    }
+
+    #[test]
+    fn a_wall_that_stops_a_bot_again_and_again_closes_to_both_sides() {
+        const SIDE_M: f32 = 1.0;
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &land(&[]));
+        let mut stops = |wall: bool, count: usize| {
+            way.closed.clear();
+            way.walls.clear();
+            for stop in 0..count {
+                let x = 20.0 + stop as f32 * SIDE_M;
+                way.close([x, 10.0], [x, 12.0], wall);
+            }
+            way.walls.clone()
+        };
+        assert!(stops(true, 2).is_empty(), "two things that stand alone");
+        let third = stops(true, 3);
+        assert!(third.iter().all(|place| place[1] == 12.0), "{third:?}");
+        for x in [20.0, 21.0, 23.0, 24.0] {
+            assert!(third.contains(&[x, 12.0]), "{x} in {third:?}");
+        }
+        assert!(stops(true, 4).len() > 2 * third.len());
+        assert!(stops(false, 4).is_empty(), "a door is no wall");
+    }
+
+    #[test]
+    fn a_wall_has_no_side_for_a_bot_that_stands_in_it() {
+        assert!(wall_across([3.0, 4.0], [3.0, 4.0], WALL_MOST_M).is_empty());
     }
 
     #[test]
