@@ -211,6 +211,52 @@ pub struct PoseTable {
     pub values: Vec<i16>,
 }
 
+impl PoseTable {
+    /// The longest translation of each joint of each track, m.
+    fn track_moves_m(&self) -> Vec<Vec<f32>> {
+        let joint_m = |track: &PoseTrack, &PoseCurve(at, moves): &PoseCurve| {
+            let at = at as usize * JOINT_VALUES;
+            let samples = if moves { track.steps as usize } else { 1 };
+            self.values
+                .get(at..at + samples * JOINT_VALUES)
+                .unwrap_or_default()
+                .chunks_exact(JOINT_VALUES)
+                .map(|values| {
+                    let [x, y, z] = moved(values).translation;
+                    (x * x + y * y + z * z).sqrt()
+                })
+                .fold(0.0, f32::max)
+        };
+        let track_m = |track: &PoseTrack| {
+            let joints = track.joints.iter();
+            joints.map(|curve| joint_m(track, curve)).collect()
+        };
+        self.index.tracks.iter().map(track_m).collect()
+    }
+
+    /// The longest of `track_moves_m` over the clips of creature `creature` and the joints of its
+    /// hit volumes, m.
+    fn farthest_move_m(&self, creature: usize, track_moves_m: &[Vec<f32>]) -> f32 {
+        let index = &self.index;
+        let creature = &index.creatures[creature];
+        index.sets[creature.set as usize]
+            .fragments
+            .values()
+            .filter_map(|&entries| index.entries.get(entries as usize))
+            .flatten()
+            .filter_map(|entry| index.clips.get(entry.clips? as usize))
+            .flatten()
+            .flat_map(|clip| &clip.choices)
+            .filter_map(|choice| track_moves_m.get(choice.track as usize))
+            .flat_map(|joints| {
+                let of_volumes = creature.joints.iter().flatten();
+                of_volumes.filter_map(|&joint| joints.get(usize::from(joint)))
+            })
+            .copied()
+            .fold(0.0, f32::max)
+    }
+}
+
 /// The sample values of the move `delta`.
 pub fn sample_values(delta: &Rigid) -> [i16; JOINT_VALUES] {
     // A float cast to i16 saturates at its ends.
@@ -381,6 +427,7 @@ impl PoseTable {
 pub struct CreaturePose {
     table: Arc<PoseTable>,
     creature: usize,
+    farthest_move_mm: u32,
 }
 
 // the table is tens of megabytes: a print names the creature only
@@ -396,17 +443,32 @@ impl std::fmt::Debug for CreaturePose {
 impl CreaturePose {
     /// Every creature of `table` with its slice asset (hex).
     pub fn of_table(table: PoseTable) -> impl Iterator<Item = (String, Self)> {
+        let track_moves_m = table.track_moves_m();
         let table = Arc::new(table);
         (0..table.index.creatures.len()).map(move |creature| {
+            // a move of some metres, rounded up
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let farthest_move_mm =
+                (table.farthest_move_m(creature, &track_moves_m) * MILLI).ceil() as u32;
             let asset = table.index.creatures[creature].asset.clone();
             (
                 asset,
                 Self {
                     table: Arc::clone(&table),
                     creature,
+                    farthest_move_mm,
                 },
             )
         })
+    }
+
+    /// The longest translation of a hit volume in any sample of the creature's clips, m: no pose
+    /// takes a part farther from the root than its reach at rest and this.
+    pub fn farthest_move_m(&self) -> f32 {
+        // some thousand millimetres are exact in an f32
+        #[allow(clippy::cast_precision_loss)]
+        let farthest_mm = self.farthest_move_mm as f32;
+        farthest_mm / MILLI
     }
 
     /// The move of each hit volume from its bind pose when fragment `fragment`, of an entry of
@@ -581,6 +643,7 @@ mod tests {
     fn a_pose_follows_the_clip_time_the_pace_and_the_fallback() {
         let (asset, pose) = CreaturePose::of_table(table()).next().expect("a creature");
         assert_eq!(asset, ASSET);
+        assert!((pose.farthest_move_m() - RISE_M).abs() < TOLERANCE_M);
         let at = |fragment, time_s, speed| pose.moves((fragment, 0, &[0]), time_s, speed);
         let in_a_fight = pose.moves((IDLE, 0, &[ALERTED.2]), 0.53, 0.0);
         assert!(

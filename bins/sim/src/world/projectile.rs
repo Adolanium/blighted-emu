@@ -47,6 +47,7 @@ use std::sync::PoisonError;
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::creature_animations::HitVolume;
+use nw_content::creature_poses::CreaturePose;
 use nw_content::player_abilities::SpellRow;
 use nw_content::player_attacks::{DamageFalloff, Flight, ShotLaunch};
 use nw_content::shot_entities::ShotSource;
@@ -76,9 +77,6 @@ const PIECE_S: f32 = TICK_MS as f32 / MS_PER_SECOND;
 /// The radius of the crosshair's look: a line (Inferred: the client's camera ray; no retail
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
-/// How far a pose can take a hit part from its creature's place, as a multiple of the reach of its
-/// parts at rest (Inferred). It only picks the creatures whose pose a shot or a swing reads.
-const POSED_REACH_SHARE: f32 = 2.0;
 /// The top share of the height of a body without hit volumes that is its head (Inferred: a 1.8 m body's head is about
 /// 0.27 m).
 const HEAD_SHARE: f32 = 0.15;
@@ -602,10 +600,14 @@ impl SimWorld {
             .clone()
     }
 
-    /// How far from its place the parts `volumes` of a creature at model scale `size` can be in
-    /// some pose.
-    pub(super) fn posed_reach_m(volumes: &[HitVolume], size: f32) -> f32 {
-        volumes_reach_m(volumes, size) * POSED_REACH_SHARE
+    /// How far from its place the parts `volumes` of mob `mob` at model scale `size` can be in
+    /// some pose of its clips. It only picks the creatures whose pose a shot or a swing reads.
+    pub(super) fn posed_reach_m(&self, mob: u64, volumes: &[HitVolume], size: f32) -> f32 {
+        let moved_m = self
+            .mobs
+            .pose(mob)
+            .map_or(0.0, CreaturePose::farthest_move_m);
+        volumes_reach_m(volumes, size) + moved_m * size
     }
 
     /// Whether `shot` along `line` meets mob `target` on a head when it lands at `now_ms`, and the
@@ -658,7 +660,7 @@ impl SimWorld {
         }
         let parts = self.mobs.hit_volumes(mob).zip(self.mobs.places(mob));
         let (middle, reach_m) = match parts {
-            Some(((volumes, _, size), (root, _))) => (root, Self::posed_reach_m(volumes, size)),
+            Some(((volumes, _, size), (root, _))) => (root, self.posed_reach_m(mob, volumes, size)),
             None => (at, body.radius_m),
         };
         let reach_m = reach_m + shot.radius_m;

@@ -2824,7 +2824,7 @@ impl SimWorld {
         self.mobs
             .hit_volumes(mob)
             .filter(|(volumes, _, size)| {
-                !shape.is_beyond(root, Self::posed_reach_m(volumes, *size))
+                !shape.is_beyond(root, self.posed_reach_m(mob, volumes, *size))
             })
             .is_some()
             && self
