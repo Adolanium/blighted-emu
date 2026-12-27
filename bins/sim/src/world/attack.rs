@@ -4680,6 +4680,7 @@ pub(super) mod tests {
     use nw_content::player_attacks::stance_key;
     use nw_content::starter::EquipSlot;
     use nw_messages::client_input::INPUT_FRAME_S;
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
     use nw_messages::{
         BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
         ServerMessage, SpreadHit,
@@ -10352,6 +10353,7 @@ pub(super) mod tests {
             mob: Some(MobGhost {
                 health,
                 max_health: MOB_HEALTH,
+                health_multiplier: PLAIN_STAT_MULTIPLIER,
                 returning,
                 vitals_id: 0,
                 category_id: 0,

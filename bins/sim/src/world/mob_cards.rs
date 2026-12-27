@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use nw_bus::MobGhost;
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
+use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
 use nw_messages::{FRAG_TAGS_LEN, MobStep, RemoteEffect};
 use nw_sim_core::Position;
 
@@ -37,6 +38,8 @@ pub(super) const CARDS_PER_THREAD: usize = 128;
 #[derive(Debug, Clone, Default)]
 struct CardView {
     health: Option<u32>,
+    /// The health multiplier its clients have, with the map's version; `None`: the plain one.
+    health_multiplier: Option<(u64, u32)>,
     /// The last player it picked as its target, by entity number.
     look_target: Option<u64>,
     /// How it showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
@@ -45,6 +48,19 @@ struct CardView {
     beams: ToldBeams,
     /// The remote effects its clients have, with the map's version.
     effects: Option<(u64, Vec<(u16, RemoteEffect)>)>,
+}
+
+impl CardView {
+    /// Tells the health multiplier `now`; whether the clients have another one. The plain one,
+    /// which nobody tells, is version 1 (retail: a fresh spawn's map is version 2).
+    fn tell_health_multiplier(&mut self, now: u32) -> bool {
+        let (version, told) = self.health_multiplier.unwrap_or((1, PLAIN_STAT_MULTIPLIER));
+        let changed = told != now;
+        if changed {
+            self.health_multiplier = Some((version + 1, now));
+        }
+        changed
+    }
 }
 
 /// What a mob told that stays told while nobody is near it.
@@ -262,8 +278,12 @@ impl SimWorld {
         let previous = view.health.replace(state.health);
         card.health_changed = previous != Some(state.health);
         card.first_damage = card.health_changed
-            && previous == Some(state.max_health)
-            && state.health < state.max_health;
+            && previous == Some(state.most_health())
+            && state.health < state.most_health();
+        if view.tell_health_multiplier(state.health_multiplier) {
+            card.health_multiplier_changed = true;
+        }
+        card.health_multiplier = view.health_multiplier;
         card.invulnerable = self.mobs.invulnerable(entity);
         card.invulnerable_changed = view
             .invulnerable
@@ -427,6 +447,7 @@ mod tests {
     const STATE: MobGhost = MobGhost {
         health: VIEW_HEALTH,
         max_health: VIEW_HEALTH,
+        health_multiplier: PLAIN_STAT_MULTIPLIER,
         returning: false,
         vitals_id: 0,
         category_id: 0,
@@ -460,6 +481,19 @@ mod tests {
         shown.copies.at_tick(COMPONENT, Some(STEP));
         mobs.end_step(|_| true, |_| false);
         mobs
+    }
+
+    #[test]
+    fn a_health_multiplier_is_told_when_it_changes() {
+        const QUARTER_MORE: u32 = 12_500;
+        let mut view = CardView::default();
+        assert!(!view.tell_health_multiplier(PLAIN_STAT_MULTIPLIER));
+        assert_eq!(view.health_multiplier, None, "a plain mob has no map");
+        assert!(view.tell_health_multiplier(QUARTER_MORE));
+        assert!(!view.tell_health_multiplier(QUARTER_MORE));
+        assert_eq!(view.health_multiplier, Some((2, QUARTER_MORE)));
+        assert!(view.tell_health_multiplier(PLAIN_STAT_MULTIPLIER));
+        assert_eq!(view.health_multiplier, Some((3, PLAIN_STAT_MULTIPLIER)));
     }
 
     #[test]

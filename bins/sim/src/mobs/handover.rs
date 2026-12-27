@@ -42,7 +42,7 @@ impl Mobs {
                         Mind::Tree(mind) if mind.turned() => Some(mind.yaw()),
                         _ => None,
                     },
-                    health: mob.health.current(),
+                    health: mob.health.of_plain_max(),
                     dead,
                 })
             })
@@ -76,6 +76,7 @@ impl Mobs {
                 mind.face(yaw);
             }
             self.live.insert(index, mob);
+            self.multiply_health(mob_entity(index));
             let Some(dead) = handed.dead else {
                 continue;
             };

@@ -1877,6 +1877,8 @@ pub struct HeldEffects {
     /// The sum of their `MoveSpeedMod`: its speeds are `1 +` this times the plain ones
     /// ([`HeldEffects::speed_scale`]).
     pub move_speed_mod: f32,
+    /// The sum of their `MaxHealthMod`: the share they add to its max health.
+    pub max_health_mod: f64,
 }
 
 impl HeldEffects {

@@ -44,6 +44,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Quat, Rigid};
 use nw_messages::buildables::{NO_OWNER_KIND, OwnerIdentification};
 use nw_messages::spell_state::{NO_ATTACHMENT, SPELL_REF_LEN, SpellState};
+use nw_messages::vitals::short_health;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AssetId, BundleMember, CombatEffectMsg, DYNAMIC_SLICE_SUB_ID, FacetHeader,
@@ -208,10 +209,9 @@ pub(super) fn born_vitals(
 fn set_most_health(slot: &mut VitalsSlot0, health: f32) {
     slot.health_amount = Some(health);
     slot.health_max = Some(health);
-    // the field holds no more than its type, as a mob's
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let most = health.ceil() as u16;
-    slot.max_health = Some(most);
+    let most = health.ceil() as u32;
+    slot.max_health = Some(short_health(most));
 }
 
 /// Who cast a spell area.

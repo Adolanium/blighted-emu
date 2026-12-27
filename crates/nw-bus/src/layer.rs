@@ -216,7 +216,7 @@ pub struct HandoverMob {
     pub position: Point,
     /// Its heading, radians; `None` when it never turned from its spawn's.
     pub yaw: Option<f32>,
-    /// Its health.
+    /// Its health, of its max health without effects: the new sim gives it its buffs anew.
     pub health: u32,
     /// Since when it is dead; `None` while it lives.
     pub dead: Option<DeadMob>,

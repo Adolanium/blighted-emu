@@ -8088,6 +8088,7 @@ pub(crate) mod tests {
     use nw_carrier::sender::MAX_CHUNK_PAYLOAD;
     use nw_content::gathering::{Gatherable, Gatherables};
     use nw_content::loot::{LootContext, LootRow, LootSource, LootTables, MobLoot, MobLootRow};
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
     use nw_messages::{
         ALC_TYPE_INDEX, ClientControls, ClientKey, GDE_METADATA_TYPE_INDEX, InputDevice,
         InputPosition, LOCAL_PLAYER_INTEREST, LOGIN_MESSAGE_TYPES, LOOK_CHOICES, MemberState,
@@ -17836,6 +17837,7 @@ pub(crate) mod tests {
             mob: Some(MobGhost {
                 health: 900,
                 max_health: 1000,
+                health_multiplier: PLAIN_STAT_MULTIPLIER,
                 returning: false,
                 vitals_id: 1,
                 category_id: 2,

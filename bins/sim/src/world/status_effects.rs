@@ -29,6 +29,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::stat_multipliers::{
     MOVE_SPEED_STAT, PLAIN_STAT_MULTIPLIER, SPRINT_SPEED_STAT, StatMultiplierTableState,
+    stat_multiplier,
 };
 use nw_messages::{
     BundleMember, DamageDealtMsg, DamageItem, EffectMap, HIT_TAG, LocalEffect, MemberState,
@@ -1348,13 +1349,9 @@ impl StatusEffects {
     /// sum of `SprintSpeedMod`. The shares add (retail pairs 11000 and 9500, 12800 and 11300: an
     /// exhausted player's sprint is 0.15 below its move speed).
     pub(super) fn speed_multipliers(&self, rules: &StatusEffectRules) -> SpeedMultipliers {
-        // A multiple of a few units, at least 0.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let ten_thousandths =
-            |scale: f64| (scale * f64::from(PLAIN_STAT_MULTIPLIER)).round() as u32;
         SpeedMultipliers {
-            move_speed: ten_thousandths(self.scale_of(rules, |rule| rule.move_speed_mod)),
-            sprint_speed: ten_thousandths(self.scale_of(rules, |rule| rule.sprint_speed_mod)),
+            move_speed: stat_multiplier(self.scale_of(rules, |rule| rule.move_speed_mod)),
+            sprint_speed: stat_multiplier(self.scale_of(rules, |rule| rule.sprint_speed_mod)),
         }
     }
 
@@ -1488,6 +1485,7 @@ impl StatusEffects {
             stamina_rate,
             stagger_reduction,
             move_speed_mod,
+            max_health_mod: self.sum_of(rules, |rule| rule.max_health_mod),
             ..HeldEffects::default()
         };
         for rule in self.rules(rules) {
@@ -2231,7 +2229,7 @@ impl SimWorld {
 
     /// Gives each mob whose effects changed those this sim holds on it, for its tick: its tree reads
     /// them (`SE_` keys, `StatusEffectDecorator` conditions) and its control holds it
-    /// ([`crate::mob_ai::TreeMind::step`]).
+    /// ([`crate::mob_ai::TreeMind::step`]), and its max health is as they make it.
     pub(super) fn share_mob_effects(&mut self) {
         let changed = self.mob_effects.take_changed(&self.content.status_effects);
         self.mobs.set_held_effects(changed);

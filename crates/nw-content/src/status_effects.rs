@@ -465,6 +465,9 @@ pub struct StatusEffectRule {
     pub elemental_armor: f64,
     /// `HealthRate`: the share added to the holder's health regen (`Erosion_lv1` -0.5).
     pub health_rate: f64,
+    /// `MaxHealthMod`: the share added to the holder's max health (`AI_Swamp_Dryad_Death_Buff`,
+    /// the eaten bag's, 0.25).
+    pub max_health_mod: f64,
     /// What it keeps its holder from doing.
     pub control: Control,
     /// `RemoveOnDeathsDoor`: it ends when its holder goes to death's door.
@@ -768,6 +771,8 @@ pub struct EffectSourceRow {
     pub elemental_armor: Option<f64>,
     /// `HealthRate`.
     pub health_rate: Option<f64>,
+    /// `MaxHealthMod`.
+    pub max_health_mod: Option<f64>,
     /// The control flag columns.
     pub control: Control,
     /// `RemoveOnDeathsDoor` is set.
@@ -958,6 +963,7 @@ impl EffectSourceRow {
             physical_armor: row.physical_armor,
             elemental_armor: row.elemental_armor,
             health_rate: row.health_rate,
+            max_health_mod: row.max_health_mod,
             control: Control {
                 no_dodge: set(row.no_dodge),
                 stunned: set(row.stunned),
@@ -1289,6 +1295,7 @@ fn rule(
         physical_armor: row.physical_armor.unwrap_or(0.0),
         elemental_armor: row.elemental_armor.unwrap_or(0.0),
         health_rate: row.health_rate.unwrap_or(0.0),
+        max_health_mod: row.max_health_mod.unwrap_or(0.0),
         control: row.control,
         remove_on_deaths_door: row.remove_on_deaths_door,
         remove_on_deaths_door_revive: row.remove_on_deaths_door_revive,

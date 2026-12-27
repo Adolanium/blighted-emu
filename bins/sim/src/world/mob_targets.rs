@@ -110,6 +110,7 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
 
     use super::super::tests::{
         BORDER_X, CELL_M, NOW, connection, join, messages_to, slot, table, test_spawn, tick,
@@ -210,6 +211,7 @@ mod tests {
                 mob: Some(MobGhost {
                     health: 900,
                     max_health: 1000,
+                    health_multiplier: PLAIN_STAT_MULTIPLIER,
                     returning: false,
                     vitals_id: 1,
                     category_id: 2,

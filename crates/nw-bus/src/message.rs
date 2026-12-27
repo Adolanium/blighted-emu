@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nw_formats::mannequin::AccuracyBonus;
+use nw_messages::stat_multipliers::{PLAIN_STAT_MULTIPLIER, multiplied};
 use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::{Character, Position};
@@ -2064,13 +2065,21 @@ pub struct GhostSlayer {
     pub second_stopped: bool,
 }
 
+/// The health multiplier of a mob whose effects do not change it.
+const fn plain_multiplier() -> u32 {
+    PLAIN_STAT_MULTIPLIER
+}
+
 /// The state of a mob ghost (M6-A spec section 6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobGhost {
     /// Health now.
     pub health: u32,
-    /// Max health.
+    /// Max health without the effects on it.
     pub max_health: u32,
+    /// Its max health with them, in ten-thousandths of `max_health`.
+    #[serde(default = "plain_multiplier")]
+    pub health_multiplier: u32,
     /// The mob walks back to its spawn and takes no damage.
     pub returning: bool,
     /// crc32 of the lower-case vitals id (the world file's value).
@@ -2085,6 +2094,13 @@ pub struct MobGhost {
     /// The entity number of its target.
     #[serde(default)]
     pub target: Option<u64>,
+}
+
+impl MobGhost {
+    /// Its max health with the effects on it.
+    pub fn most_health(&self) -> u32 {
+        multiplied(self.max_health, self.health_multiplier)
+    }
 }
 
 /// The public part of one own state of a player ghost
@@ -3241,6 +3257,7 @@ mod tests {
             mob: Some(MobGhost {
                 health: u32::MAX,
                 max_health: u32::MAX,
+                health_multiplier: u32::MAX,
                 returning: true,
                 vitals_id: u32::MAX,
                 category_id: u32::MAX,

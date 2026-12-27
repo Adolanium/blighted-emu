@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use nw_content::combat::CardVitals;
+use nw_messages::stat_multipliers::{PLAIN_STAT_MULTIPLIER, multiplied};
 use nw_messages::{VitalsData, VitalsState};
 
 /// The smallest hit of an attack that has damage.
@@ -92,20 +93,27 @@ pub enum Damage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Health {
     current: u32,
-    max: u32,
+    /// The max without effects.
+    plain: u32,
+    /// The max with effects, in ten-thousandths of the plain one.
+    multiplier: u32,
 }
 
 impl Health {
     /// Health at its `max`.
     pub const fn full(max: u32) -> Self {
-        Self { current: max, max }
+        Self {
+            current: max,
+            plain: max,
+            multiplier: PLAIN_STAT_MULTIPLIER,
+        }
     }
 
     /// Health at `current`, at most `max` (a player that arrives from another sim).
     pub fn at(current: u32, max: u32) -> Self {
         Self {
             current: current.min(max),
-            max,
+            ..Self::full(max)
         }
     }
 
@@ -128,24 +136,49 @@ impl Health {
     }
 
     /// Back to the max.
-    pub const fn refill(&mut self) {
-        self.current = self.max;
+    pub fn refill(&mut self) {
+        self.current = self.max();
     }
 
     /// Adds `amount`, at most to the max; the health after it.
     pub fn heal(&mut self, amount: u32) -> u32 {
-        self.current = self.current.saturating_add(amount).min(self.max);
+        self.current = self.current.saturating_add(amount).min(self.max());
         self.current
     }
 
     /// A new max: a rise adds to the health too, a fall takes it down to the max at most
     /// (Inferred: retail shows the player full after each level up of newchar 2026-09-18).
     pub fn set_max(&mut self, max: u32) {
-        if max > self.max && self.current > 0 {
-            self.current = self.current.saturating_add(max - self.max);
+        let before = self.max();
+        if max > before && self.current > 0 {
+            self.current = self.current.saturating_add(max - before);
         }
-        self.max = max;
-        self.current = self.current.min(max);
+        *self = Self::at(self.current, max);
+    }
+
+    /// Effects make the max `multiplier` ten-thousandths of the plain one. The health keeps its
+    /// share of the max, and the living stay alive (Observed on eaten bags: 5,646.8 became
+    /// 7,058.5 and 9,778 of 9,778 became 12,222.5 of 12,222.5; at the end it was 9,778 again).
+    pub fn set_multiplier(&mut self, multiplier: u32) {
+        let before = *self;
+        self.multiplier = multiplier;
+        self.current = before.share_of(self.max());
+    }
+
+    /// The health that is the same share of `max` as this is of its own; at least 1 for the
+    /// living.
+    fn share_of(self, max: u32) -> u32 {
+        let own = u64::from(self.max());
+        if self.current == 0 || own == 0 {
+            return self.current;
+        }
+        let share = (u64::from(self.current) * u64::from(max) + own / 2) / own;
+        u32::try_from(share).unwrap_or(u32::MAX).max(1)
+    }
+
+    /// The health now, as a share of the max without effects.
+    pub fn of_plain_max(self) -> u32 {
+        self.share_of(self.plain)
     }
 
     /// The health now.
@@ -153,9 +186,19 @@ impl Health {
         self.current
     }
 
-    /// The max.
-    pub const fn max(&self) -> u32 {
-        self.max
+    /// The max, at least 1 for a thing that has health.
+    pub fn max(&self) -> u32 {
+        multiplied(self.plain, self.multiplier).max(self.plain.min(1))
+    }
+
+    /// The max without effects.
+    pub const fn plain_max(&self) -> u32 {
+        self.plain
+    }
+
+    /// The max in ten-thousandths of the plain one.
+    pub const fn multiplier(&self) -> u32 {
+        self.multiplier
     }
 }
 
@@ -580,6 +623,31 @@ mod tests {
         }
         assert_eq!(player_max_health(BASE, 5, CONSTITUTION_10), 1_099);
         assert_eq!(player_max_health(BASE, 64, CONSTITUTION_200), 14_443);
+    }
+
+    #[test]
+    fn effects_move_the_max_and_the_health_keeps_its_share() {
+        const QUARTER_MORE: u32 = 12_500;
+        let mut hurt = Health::at(5_647, 9_778);
+        hurt.set_multiplier(QUARTER_MORE);
+        assert_eq!((hurt.current(), hurt.max()), (7_059, 12_223));
+        assert_eq!((hurt.plain_max(), hurt.multiplier()), (9_778, QUARTER_MORE));
+        hurt.set_multiplier(QUARTER_MORE);
+        assert_eq!(hurt.current(), 7_059, "the same effects change nothing");
+        assert_eq!(hurt.of_plain_max(), 5_647);
+        hurt.refill();
+        assert_eq!(hurt.current(), 12_223);
+        hurt.set_multiplier(PLAIN_STAT_MULTIPLIER);
+        assert_eq!((hurt.current(), hurt.max()), (9_778, 9_778));
+        let mut last = Health::at(1, 9_778);
+        last.set_multiplier(QUARTER_MORE / 10);
+        assert_eq!(last.current(), 1, "the end of an effect kills nobody");
+        let mut dead = Health::at(0, 9_778);
+        dead.set_multiplier(QUARTER_MORE);
+        assert!(dead.is_dead());
+        let mut least = Health::full(3);
+        least.set_multiplier(0);
+        assert_eq!((least.current(), least.max()), (1, 1));
     }
 
     #[test]

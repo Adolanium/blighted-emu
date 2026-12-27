@@ -39,6 +39,7 @@ use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PL
 use nw_content::creature_animations::{HitVolume, Repulsor};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_formats::mannequin::DeathActivity;
+use nw_messages::stat_multipliers::stat_multiplier;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
@@ -224,6 +225,9 @@ pub struct Mob {
     pub health: Health,
     /// Its attack.
     pub attack: MobAttack,
+    /// The share that the run's mutation adds to its max health; `None` before that one looked at
+    /// it.
+    mutated_health: Option<f64>,
     mind: Mind,
     /// When it died, while it waits for its respawn.
     dead_since_ms: Option<u64>,
@@ -1787,6 +1791,7 @@ impl Mobs {
             position: at,
             health: Health::full(self.full_health_of(spawn.vitals_id, spawn.level)?),
             attack: self.attack_of(spawn.vitals_id, spawn.level)?,
+            mutated_health: None,
             mind,
             dead_since_ms: None,
             visited_ms: 0,
@@ -3072,6 +3077,38 @@ impl Mobs {
                 Some(held) => self.held.insert(mob, held),
                 None => self.held.remove(&mob),
             };
+            self.multiply_health(mob);
+        }
+    }
+
+    /// Whether the run's mutation looked at mob `entity` in this life.
+    pub fn is_mutated(&self, entity: u64) -> bool {
+        self.get(entity)
+            .is_some_and(|mob| mob.mutated_health.is_some())
+    }
+
+    /// The run's mutation adds `health` times its plain max health to mob `entity`, and its hits do
+    /// `damage` times as much.
+    pub fn mutate(&mut self, entity: u64, health: f64, damage: f64) {
+        if let Some(mob) = self.get_mut(entity) {
+            mob.mutated_health = Some(health);
+            mob.attack.damage_mod *= damage;
+            self.multiply_health(entity);
+        }
+    }
+
+    /// The max health of mob `entity`: the shares of the mutation and of its effects add up
+    /// (Observed: 2.75 and 4.75 for a buff of 0.25 in runs of 2.5 and 4.5). A dead mob keeps its
+    /// last one.
+    fn multiply_health(&mut self, entity: u64) {
+        let of_effects = self
+            .held
+            .get(&entity)
+            .map_or(0.0, |held| held.max_health_mod);
+        if let Some(mob) = self.get_mut(entity).filter(|mob| !mob.health.is_dead()) {
+            let of_mutation = mob.mutated_health.unwrap_or_default();
+            mob.health
+                .set_multiplier(stat_multiplier(1.0 + of_mutation + of_effects));
         }
     }
 
@@ -3774,7 +3811,8 @@ impl Mobs {
                 mob.position,
                 MobGhost {
                     health: mob.health.current(),
-                    max_health: mob.health.max(),
+                    max_health: mob.health.plain_max(),
+                    health_multiplier: mob.health.multiplier(),
                     returning: mob.returning(&self.ai),
                     vitals_id: spawn.vitals_id,
                     category_id: spawn.category_id,
