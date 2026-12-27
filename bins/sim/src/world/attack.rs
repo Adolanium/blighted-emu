@@ -7530,6 +7530,142 @@ pub(super) mod tests {
         assert_eq!(struck(breaking, None).breakout, 2.0, "the second in a row");
     }
 
+    /// Retail's `reactionFlags` of a hit that grit holds: no reaction (`08`) and no push (`10`), in
+    /// 305 of 305. A plain hit has neither. The push itself stays in the state, the client clears it.
+    #[test]
+    fn a_hit_that_grit_holds_does_not_push() {
+        const HELD_FLAGS: u8 = 0x18;
+        let mut world = reacting_fight();
+        let entity = world.player_by_number(1).expect("player");
+        let mut flags = |grit: bool| {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.grit = grit;
+            world.react_to_hit(entity, mob(), shaking(2, 15), None, NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.script.hit.as_ref().expect("the hit").flags()
+        };
+        assert_eq!(flags(false), 0);
+        assert_eq!(flags(true), HELD_FLAGS);
+    }
+
+    /// [`shaking`] with a full cell of the reaction count.
+    const fn counted(power_level: u32, hit_stun: u32) -> Blow {
+        Blow {
+            breakout: 1.0,
+            ..shaking(power_level, hit_stun)
+        }
+    }
+
+    /// The reaction count that player 1 has after the `hits`, each a time after [`NOW`] in retail
+    /// records of 1/30 s, a blow and its guard.
+    fn count_after(world: &mut SimWorld, hits: &[(u64, Blow, Option<Guard>)]) -> f32 {
+        const RECORDS_PER_S: u64 = 30;
+        let entity = world.player_by_number(1).expect("player");
+        for &(record, blow, guard) in hits {
+            let at_ms = NOW + record * 1_000 / RECORDS_PER_S;
+            world.react_to_hit(entity, mob(), blow, guard, at_ms);
+        }
+        let player = world.world.get::<Player>(entity).expect("player");
+        player.script.hit.as_ref().expect("the hit").breakout
+    }
+
+    /// A hit that grit holds starts no reaction: its count is over 2 records later, where a flinch
+    /// that plays goes on to its own end in record 16.
+    #[test]
+    fn a_hit_that_grit_holds_keeps_no_count() {
+        const HELD: u64 = 4;
+        const FLINCH_END: u64 = 16;
+        const LATER: u64 = 2;
+        const LEVEL: u32 = 2;
+        // the count after the `hits` with grit on, which come after the ones `before` it
+        let count = |before: &[(u64, Blow, Option<Guard>)], hits: &[_]| {
+            let mut world = reacting_fight();
+            if !before.is_empty() {
+                count_after(&mut world, before);
+            }
+            let entity = world.player_by_number(1).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.grit = true;
+            count_after(&mut world, hits)
+        };
+        for held in [counted(0, 0), counted(LEVEL, 15)] {
+            for guard in [None, Some(Guard::Held)] {
+                let hits = [(0, held, guard), (LATER, held, guard)];
+                assert_eq!(count(&[], &hits), 1.0);
+            }
+            let next = |record| {
+                let flinch = [(0, counted(0, 0), None)];
+                count(&flinch, &[(HELD, held, None), (record, held, None)])
+            };
+            assert_eq!(next(FLINCH_END), 3.0, "the flinch keeps the count");
+            assert_eq!(next(FLINCH_END + LATER), 1.0, "the flinch is over");
+        }
+    }
+
+    /// Retail's hits of a `NoReaction` row have the flag `08` alone (270 of 270 with no grit on) and
+    /// `10` too when grit holds them (13). They cut a flinch and its count, and leave a stagger alone.
+    #[test]
+    fn a_hit_of_a_no_reaction_row_cuts_a_flinch() {
+        const ROW_FLAGS: u8 = 0x08;
+        const HELD_FLAGS: u8 = 0x18;
+        const LANDS: u64 = 4;
+        const NEXT: u64 = 6;
+        const STUN: u32 = 20;
+        let mut source = crate::combat::test_support::test_source();
+        let row = &mut source.attacks[0];
+        row.impact.no_reaction = true;
+        let quiet = Blow {
+            row: Some(RowKey::of(&row.table, &row.damage_id)),
+            ..counted(0, 0)
+        };
+        let data = Arc::new(crate::world::hit_reaction::test_support::with_reactions(
+            test_data_of(source),
+        ));
+        let count = |first: Blow| {
+            let mut world = reacting_fight();
+            world.combat.data = Arc::clone(&data);
+            let next = counted(0, 0);
+            let hits = [(0, first, None), (LANDS, quiet, None), (NEXT, next, None)];
+            count_after(&mut world, &hits)
+        };
+        assert_eq!(count(counted(0, 0)), 1.0, "the flinch is cut");
+        assert_eq!(count(counted(2, STUN)), 3.0, "the stagger goes on");
+        for (grit, flags) in [(false, ROW_FLAGS), (true, HELD_FLAGS)] {
+            let mut world = reacting_fight();
+            world.combat.data = Arc::clone(&data);
+            let entity = world.player_by_number(1).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.grit = grit;
+            count_after(&mut world, &[(0, quiet, None)]);
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.script.hit.as_ref().expect("the hit").flags(), flags);
+        }
+    }
+
+    /// The records after a hit in which retail has its count at 0 again: a flinch 16 (4,963 of
+    /// 6,541), a held block 19, a stagger its `HitStun`, a knockdown the record after its marker at
+    /// 50. A hit in the record of the end still adds to the count, one 2 records later does not.
+    #[test]
+    fn a_hit_adds_to_the_count_until_the_reaction_is_over() {
+        const LATER: u64 = 2;
+        for (first, guard, end) in [
+            (counted(0, 0), None, 16),
+            (counted(2, 15), Some(Guard::Held), 19),
+            (counted(1, 15), None, 15),
+            (counted(2, 20), None, 20),
+            (counted(3, 30), None, 30),
+            (counted(4, 30), None, 50),
+        ] {
+            let next = |record| {
+                let hits = [(0, first, guard), (record, counted(0, 0), None)];
+                count_after(&mut reacting_fight(), &hits)
+            };
+            let level = first.power_level;
+            assert_eq!(next(end), 2.0, "level {level}, record {end}");
+            assert_eq!(next(end + LATER), 1.0, "level {level}, after record {end}");
+        }
+    }
+
     /// Player 1's input record `number` of a still client: the at-rest inputs of every retail
     /// record, its camera behind the body.
     fn still_record(world: &SimWorld, number: u16) -> InputRecord {

@@ -757,18 +757,21 @@ mod local_data_tests {
         const NEXT_HIT_IN: u16 = 13;
         const RECORDS: u16 = 40;
         const SLOW_FRAME_S: f32 = 0.05;
+        const GRIT: Gauge = Gauge {
+            now: 5_000.0,
+            most: 10_000.0,
+        };
         let hit = |angle_deg: f32| PlayerHit {
             angle_deg,
             way: [0.0, 1.0, 0.0],
             ..PlayerHit::default()
         };
+        let taking = |hits: Vec<(u16, PlayerHit)>| Scene {
+            hits,
+            ..Scene::default()
+        };
         // each start of a flinch: its sequence and its records to the next start or the end
-        let flinches = |frame_s: f32, hits: Vec<(u16, PlayerHit)>| {
-            let scene = Scene {
-                hits,
-                frame_s,
-                ..Scene::default()
-            };
+        let flinches = |scene: Scene| {
             let records = play_scene(template(), &scene, &[(RECORDS, &[])]).unwrap();
             let mut layers: Vec<_> = records
                 .iter()
@@ -783,8 +786,12 @@ mod local_data_tests {
         };
         for (angle_deg, sequence) in [(0.0, 3316), (180.0, 1563), (90.0, 1552), (-90.0, 3412)] {
             for (frame_s, records) in [(FRAME_S, 16), (SLOW_FRAME_S, 11)] {
+                let scene = Scene {
+                    frame_s,
+                    ..taking(vec![(HIT_IN, hit(angle_deg))])
+                };
                 assert_eq!(
-                    flinches(frame_s, vec![(HIT_IN, hit(angle_deg))]),
+                    flinches(scene),
                     [(Some(sequence), records)],
                     "{angle_deg} degrees, records of {frame_s} s"
                 );
@@ -792,14 +799,31 @@ mod local_data_tests {
         }
         let twice = vec![(HIT_IN, hit(0.0)), (NEXT_HIT_IN, hit(180.0))];
         assert_eq!(
-            flinches(FRAME_S, twice),
+            flinches(taking(twice)),
             [(Some(3316), NEXT_HIT_IN - HIT_IN), (Some(1563), 16)]
         );
         let no_reaction = PlayerHit {
             no_reaction: true,
             ..hit(0.0)
         };
-        assert_eq!(flinches(FRAME_S, vec![(HIT_IN, no_reaction)]), [(None, 1)]);
+        let quiet = taking(vec![(HIT_IN, no_reaction.clone())]);
+        assert_eq!(flinches(quiet), [(None, 1)]);
+        // retail: a `NoReaction` row cuts a flinch that plays (62 of 76), a hit that grit holds
+        // does not (2 of 70). the cut one starts anew for one record with its old sequence still
+        // named (62 of 62)
+        let cut = taking(vec![(HIT_IN, hit(0.0)), (NEXT_HIT_IN, no_reaction.clone())]);
+        assert_eq!(
+            flinches(cut),
+            [(Some(3316), NEXT_HIT_IN - HIT_IN), (Some(3316), 1)]
+        );
+        let held = PlayerHit {
+            no_push: true,
+            ..no_reaction
+        };
+        let mut gritty = taking(vec![(HIT_IN, hit(0.0)), (NEXT_HIT_IN, held)]);
+        gritty.state.grit = GRIT;
+        gritty.state.grit_active = true;
+        assert_eq!(flinches(gritty), [(Some(3316), 16)]);
     }
 
     /// Live 2026-12-23 22:10:26: a rider changed the sim, its runner started anew there, and the

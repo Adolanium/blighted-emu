@@ -324,6 +324,7 @@ pub mod test_support {
             hit: pull,
             blocked: pull,
             crit: pull,
+            no_reaction: false,
         }
     }
 

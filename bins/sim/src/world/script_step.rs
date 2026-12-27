@@ -76,6 +76,8 @@ const BACK_NAV_BITS: [u32; 3] = [0x17, 0x1c, 0x1d];
 const MOUNT_BIT: u32 = 0x57;
 const BLOCKING_BIT: u32 = 0x4c;
 const REACTION_BIT: u32 = 0x21;
+/// `Reaction_UB`: an additive reaction plays.
+const UPPER_REACTION_BIT: u32 = 0x22;
 const RELOAD_BIT: u32 = 0x70;
 /// The tags among the first [`WIRE_TAGS`] that the tests of a hit's reaction, of a spread shot
 /// and of the weapon accuracy name, with their bits.
@@ -189,6 +191,8 @@ pub(super) struct ScriptTags {
     pub(super) blocking: bool,
     /// It plays a full-body reaction to a hit.
     pub(super) reacting: bool,
+    /// It plays an additive reaction to a hit.
+    pub(super) upper_reacting: bool,
     /// It reloads.
     pub(super) reloading: bool,
 }
@@ -215,6 +219,7 @@ impl ScriptTags {
             mount: tag(MOUNT_BIT)?,
             blocking: tag(BLOCKING_BIT)?,
             reacting: tag(REACTION_BIT)?,
+            upper_reacting: tag(UPPER_REACTION_BIT)?,
             reloading: tag(RELOAD_BIT)?,
         })
     }
@@ -1622,6 +1627,15 @@ mod tests {
             ScriptTags::read(|bit| Ok(bit == GENERIC_TAG_A || bit == WIRE_TAGS)).expect("the tags");
         assert_eq!(tags.wire, POWER_SHOT_FLAGS);
         assert!(!tags.back);
+    }
+
+    /// A full-body and an additive reaction have a tag each.
+    #[test]
+    fn the_tags_tell_the_two_reactions_apart() {
+        let of = |only: u32| ScriptTags::read(|bit| Ok(bit == only)).expect("the tags");
+        let (full, upper) = (of(REACTION_BIT), of(UPPER_REACTION_BIT));
+        assert_eq!((full.reacting, full.upper_reacting), (true, false));
+        assert_eq!((upper.reacting, upper.upper_reacting), (false, true));
     }
 
     /// The posture is the one the body has, on a mount the rider's; the asked one is its own.
