@@ -48,7 +48,7 @@ use nw_formats::mannequin::{
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::skeleton::Skeleton;
-use nw_world::level_script::{ScriptEntity, SliceScript, slice_script};
+use nw_world::level_script::{SliceScript, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};

@@ -22,7 +22,7 @@ use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_world::territory_areas::polygon_holds;
 
 use super::super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame};
-use super::mob_buff_areas::{BuffArea, body_line, gap};
+use super::mob_buff_areas::{body_line, gap};
 use super::*;
 use crate::mobs::{Capsule, HitBox};
 

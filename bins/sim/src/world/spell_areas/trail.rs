@@ -13,7 +13,7 @@ use super::*;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Trailing {
     /// where the last one lies
-    last: Option<Position>,
+    pub(super) last: Option<Position>,
     /// the move that casts it, by its start ([`crate::mobs::Mobs::move_start_of`])
     pub(super) of_move: Option<u32>,
 }

@@ -2016,21 +2016,23 @@ pub fn build_ai_data(
                             .insert(format!("{path}: own things"), error.to_string());
                     }
                 }
-                // A slice without triggers, or with an unreadable one, runs none.
-                slice.triggers = slice_triggers(&root)
-                    .map(|triggers| {
-                        triggers
-                            .into_iter()
-                            .map(|trigger| {
-                                (
-                                    trigger.name,
-                                    trigger.main ^ trigger.owner,
-                                    trigger.component,
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                match slice_triggers(&root) {
+                    Ok(triggers) => {
+                        let own = triggers.into_iter().map(|trigger| {
+                            (
+                                trigger.name,
+                                trigger.main ^ trigger.owner,
+                                trigger.component,
+                            )
+                        });
+                        slice.triggers = own.collect();
+                    }
+                    Err(error) => {
+                        report
+                            .skipped
+                            .insert(format!("{path}: triggers"), error.to_string());
+                    }
+                }
                 slices.insert(path.clone(), slice);
             }
             Err(reason) => {

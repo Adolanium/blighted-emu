@@ -1168,6 +1168,7 @@ mod tests {
                     source_row,
                 })
                 .to_vec(),
+            gifts: Vec::new(),
             life_ms: None,
             takes_players,
             touch: None,

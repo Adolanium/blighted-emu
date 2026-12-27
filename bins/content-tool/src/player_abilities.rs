@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
     FragmentAccuracy, FragmentHit, PlayerAbilities, SpellProjectile, SpellRain, SpellRow,
-    WeaponCooldowns, rain_shot,
+    SpellTrail, WeaponCooldowns, rain_shot,
 };
 use nw_content::player_attacks::{AttackHit, Flight, stance_tags};
 use nw_content::spell_throws::SpellThrow;
