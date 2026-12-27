@@ -42,14 +42,18 @@
 //! with the camera's look 0.03 to 0.14 m beside the boar), and the old rule met 2,245 of 2,876 of
 //! those retail hits, the new one 2,568.
 
+mod bouncing;
+
+pub(super) use bouncing::BouncingShot;
+
 use std::sync::PoisonError;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::creature_animations::HitVolume;
 use nw_content::creature_poses::CreaturePose;
-use nw_content::player_abilities::SpellRow;
-use nw_content::player_attacks::{DamageFalloff, Flight, ShotLaunch};
+use nw_content::player_abilities::{SpellLaunch, SpellRow};
+use nw_content::player_attacks::{Bounce, DamageFalloff, Flight, ShotLaunch};
 use nw_content::shot_entities::ShotSource;
 use nw_formats::rigid::Rigid;
 use nw_sim_core::{Ground, Position};
@@ -61,9 +65,11 @@ use super::hit_shape::{
     volumes_reach_m,
 };
 use super::mob_timeline::yaw_toward;
+use super::shot_entity::velocity;
+use super::spell_areas::SpellArea;
 use super::status_effects::SpellGiver;
 use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
-use super::{Body, SimWorld, server_time_of};
+use super::{Body, Player, SimWorld, server_time_of};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::config::TICK_MS;
 use crate::mobs::{Capsule, spawn_index};
@@ -433,6 +439,14 @@ pub(super) fn muzzle_of(from: Position) -> Position {
     Position {
         z: from.z + PLAYER_CAPSULE.height_m * HALF,
         ..from
+    }
+}
+
+/// Where a shooter stands whose shot leaves from `muzzle` ([`muzzle_of`]).
+fn stance_of(muzzle: Position) -> Position {
+    Position {
+        z: muzzle.z - PLAYER_CAPSULE.height_m * HALF,
+        ..muzzle
     }
 }
 
@@ -808,6 +822,17 @@ impl SimWorld {
         tracing::debug!(attacker = ?attacker, damage_id = ?hit.damage_id, aim = ?line.1, stop = ?stop, "player shot");
         let entity = self.shot_entity_of(attacker, &shot, &hit, line, now_ms);
         let load = self.load_of(attacker, (shot, hit), entity);
+        let bounces = |spell: &SpellRow| {
+            spell
+                .projectile
+                .is_some_and(|projectile| projectile.bounce.is_some())
+        };
+        if let Some((spell, caster)) = spell.clone()
+            && bounces(&spell)
+        {
+            self.send_bouncing(load, (spell, caster), shot, line, now_ms);
+            return;
+        }
         self.shots_in_air.push(AirShot {
             load,
             spell: spell.map(Box::new),
@@ -1230,7 +1255,7 @@ impl SimWorld {
         self.projectile_flights = later;
         let mut results = Vec::new();
         let in_air = std::mem::take(&mut self.shots_in_air);
-        if !in_air.is_empty() {
+        if !in_air.is_empty() || !self.bouncing_shots.is_empty() {
             // One list for all shots of the tick: their hits land below, after every shot flew,
             // so no mob of the list dies while they fly.
             let mobs = self.mob_places_now();
@@ -1245,6 +1270,7 @@ impl SimWorld {
                     None => {}
                 }
             }
+            self.bouncing_shots_fly(&mobs, now_ms, &mut due);
         }
         for flight in due {
             // the head and the volume it meets are decided now, when it gets there

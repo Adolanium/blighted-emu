@@ -3553,6 +3553,7 @@ mod tests {
                 launch: None,
             }),
             falloff: None,
+            bounce: None,
         };
         let thrown = SpellThrow {
             attack: 63,

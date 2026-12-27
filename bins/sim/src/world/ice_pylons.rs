@@ -641,6 +641,7 @@ impl SimWorld {
             drop_after_m: 0.0,
             flight: Some(SHOT_FLIGHT),
             falloff: None,
+            bounce: None,
         };
         let shooter = owner.shooting_at(pylon.at, target, now_ms);
         self.fire_ability_spell(&shooter, &row, projectile, now_ms)

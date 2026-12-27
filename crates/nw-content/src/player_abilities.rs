@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::generated::SpellData;
 use crate::layout::{ContentLayout, PLAYER_ABILITIES, write_atomic};
-use crate::player_attacks::{BasicAttack, DamageFalloff, Flight, ShapeKind, pose_between};
+use crate::player_attacks::{BasicAttack, Bounce, DamageFalloff, Flight, ShapeKind, pose_between};
 use crate::slice_signals::SignalArea;
 use crate::spell_throws::SpellThrow;
 
@@ -101,6 +101,9 @@ pub struct SpellRow {
     /// itself (its own secondary and tertiary left out).
     #[serde(default)]
     pub secondary: Option<Box<SpellRow>>,
+    /// how the shots of its secondary leave it where its projectile goes off
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SpellLaunch>,
     /// `TertiarySpellId`: the spell it casts with its secondary, in the same place (its own
     /// secondary and tertiary left out).
     #[serde(default)]
@@ -807,6 +810,7 @@ impl SpellRow {
             clear_on_exit: row.clear_on_exit.as_deref() == Some(CELL_TRUE),
             clear_on_end: row.clear_on_end == Some(true),
             secondary: secondary.map(Box::new),
+            split: SpellLaunch::of(row),
             tertiary: tertiary.map(Box::new),
             slice_lasting_ms,
             attach_to_owner: row.attach_to_owner == Some(true),
@@ -849,6 +853,7 @@ impl SpellRow {
             clear_on_exit: false,
             clear_on_end: false,
             secondary: None,
+            split: None,
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
@@ -884,6 +889,7 @@ impl SpellRow {
                     slice_lasting_ms: None,
                     projectile: None,
                     secondary: None,
+                    split: None,
                     tertiary: None,
                     blasts: vec![SpellBlast {
                         after_ms: 0,
@@ -994,6 +1000,51 @@ pub struct SpellProjectile {
     /// how it loses damage over distance; `None`: it does not
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub falloff: Option<DamageFalloff>,
+    /// how it bounces off the level; `None`: it stops there
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounce: Option<Bounce>,
+}
+
+/// How the shots of a spell's `SecondarySpellID` leave its projectile: each at
+/// `SecondarySpellProjectileLaunchAngles` from its way, toward a point `CastDistance` ahead and
+/// as high as `SecondaryProjectileLaunchMinZSpeeds` to `MaxZSpeeds`, from
+/// `SecondaryProjectileLaunchZOffset` above it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpellLaunch {
+    /// one shot each, degrees
+    pub angles_deg: Vec<f32>,
+    /// `SecondaryProjectileLaunchMinZSpeeds`, by shot
+    pub min_up_m: Vec<f32>,
+    /// `SecondaryProjectileLaunchMaxZSpeeds`, by shot
+    pub max_up_m: Vec<f32>,
+    /// `SecondaryProjectileLaunchZOffset`, m
+    pub z_offset_m: f32,
+    /// `CastDistance`, m
+    pub distance_m: f32,
+}
+
+impl SpellLaunch {
+    /// the launch of the row, when it names a secondary spell and its angles
+    fn of(row: &SpellData) -> Option<Self> {
+        row.secondary_spell_id.as_ref()?;
+        let list = |cell: &Option<String>| -> Vec<f32> {
+            let cells = cell.as_deref().unwrap_or_default().split(',');
+            cells.filter_map(|cell| cell.trim().parse().ok()).collect()
+        };
+        let angles_deg = list(&row.secondary_spell_projectile_launch_angles);
+        if angles_deg.is_empty() {
+            return None;
+        }
+        // lengths of metres
+        let metres = |cell: Option<f64>| cell.unwrap_or_default() as f32;
+        Some(Self {
+            angles_deg,
+            min_up_m: list(&row.secondary_projectile_launch_min_z_speeds),
+            max_up_m: list(&row.secondary_projectile_launch_max_z_speeds),
+            z_offset_m: metres(row.secondary_projectile_launch_z_offset),
+            distance_m: metres(row.cast_distance),
+        })
+    }
 }
 
 /// The hit or the shot of an ability fragment, as a basic attack's.
@@ -1305,6 +1356,7 @@ mod tests {
                 drop_after_m: 0.0,
                 flight: None,
                 falloff: None,
+                bounce: None,
             }),
             ..slice.clone()
         };

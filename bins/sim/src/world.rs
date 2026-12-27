@@ -1182,6 +1182,8 @@ struct Player {
     tracked: TrackedBody,
     /// The counter of the newest input record its body moved by.
     input_counter: Option<u16>,
+    /// The ability key of its newest press: it cast the spell its script casts next.
+    ability_key: Option<usize>,
     /// The server time its input records may still move its body by ([`InputTime`]).
     input_time: InputTime,
     /// The newest record of the player's first input here, when it is run in parts
@@ -1931,6 +1933,8 @@ pub struct SimWorld {
     projectile_flights: Vec<projectile::ProjectileFlight>,
     /// The weapon shots in the air ([`projectile::AirShot`]).
     shots_in_air: Vec<projectile::AirShot>,
+    /// The bouncing shots in the air or stuck ([`projectile::BouncingShot`]).
+    bouncing_shots: Vec<projectile::BouncingShot>,
     /// The pose of each mob a shot or a swing has read in the tick of the time.
     pose_moves: Mutex<(u64, FxHashMap<u64, Vec<nw_formats::rigid::Rigid>>)>,
     /// The status effects of friendly ability projectiles on their way to their player.
@@ -2239,6 +2243,7 @@ impl SimWorld {
             script_batches: Vec::new(),
             projectile_flights: Vec::new(),
             shots_in_air: Vec::new(),
+            bouncing_shots: Vec::new(),
             pose_moves: Mutex::default(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
@@ -6375,6 +6380,7 @@ impl SimWorld {
                         tracked
                     },
                     input_counter: None,
+                    ability_key: None,
                     input_time: InputTime::default(),
                     first_input_to: None,
                     stop_sync: StopSync::default(),

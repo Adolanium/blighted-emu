@@ -431,6 +431,7 @@ mod tests {
             hit_scan: false,
             launch: None,
             falloff: None,
+            bounce: None,
         };
         let attack = |name: &str| ("Spear".to_owned(), name.to_owned());
         let ranged = HashMap::from([
