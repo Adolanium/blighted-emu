@@ -28,8 +28,9 @@ use nw_ai::classes::{Class, class_of};
 use nw_ai::data::{Archetype, CageAction, DamageTableRows, Grid, ProcWindow};
 use nw_ai::decode::{DecodeError, TreeDecoder};
 use nw_ai::node::{
-    ActionTarget, CageParams, CooldownOverride, CooldownSpec, FactOp, Gates, Motion, NavRayCast,
-    NavigationParams, Node, NodeId, NodeKind, SelectionMethod, StrafeParams, TargetLimits,
+    ActionTarget, AssetRef, CageParams, CooldownOverride, CooldownSpec, FactOp, Gates, Motion,
+    NavRayCast, NavigationParams, Node, NodeId, NodeKind, SelectionMethod, StrafeParams,
+    TargetLimits, TrackerParams,
 };
 use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
@@ -437,6 +438,10 @@ const START_TASK_MARKERS: [&str; 2] = ["_start_", "_intro_"];
 const END_TASK_MARKERS: [&str; 2] = ["_end_", "_outro_"];
 /// The longest such run: the fail timeout of the held trees' own (`Attack_Teleport_AOE_Loop`).
 const ATTACK_RUN_MOST_S: f32 = 5.0;
+/// the game's own profile that picks one random enemy, and its guid
+const RANDOM_ENEMY_PROFILE: &str =
+    "sharedassets/ai/targeting/spellcurves/random_detected_enemy.curveconfiglist";
+const RANDOM_ENEMY_PROFILE_GUID: u128 = 0xf95c_2910_e080_5e26_8cdd_c8e8_00a4_c41f;
 
 /// the tree of the seraph's torrent, a thing of a spell; `Server.pak` lacks it
 const TORRENT_TREE: &str =
@@ -648,9 +653,10 @@ pub fn fill_missing_trees(
         let fight =
             measured_fight(&first_path, |tag| default_tags.contains(&tag)).filter(|fight| {
                 grid.is_some_and(|grid| {
-                    fight.attacks.iter().any(|attack| {
-                        playable_tasks(decoder, archetype, (grid, actions), attack.tasks).is_some()
-                    })
+                    fight.attacks.is_empty()
+                        || fight.attacks.iter().any(|attack| {
+                            playable_attack(decoder, archetype, (grid, actions), attack).is_some()
+                        })
                 })
             });
         if fight.is_none()
@@ -868,13 +874,34 @@ fn archetype_nav_config(
 }
 
 /// The tasks of `attack`; `None` when the creature cannot play one of them.
+fn playable_attack(
+    decoder: &TreeDecoder,
+    archetype: &Archetype,
+    grid: (&Grid, &[CageAction]),
+    attack: &MeasuredAttack,
+) -> Option<Vec<NameId>> {
+    tasks_with_tag(decoder, archetype, grid, (attack.tasks, attack.sets_tag))
+}
+
+/// `tasks`; `None` when the creature cannot play one of them.
 fn playable_tasks(
     decoder: &TreeDecoder,
     archetype: &Archetype,
-    (grid, actions): (&Grid, &[CageAction]),
+    grid: (&Grid, &[CageAction]),
     tasks: &[&str],
 ) -> Option<Vec<NameId>> {
-    let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
+    tasks_with_tag(decoder, archetype, grid, (tasks, None))
+}
+
+/// `tasks` for a creature that also has the tag `sets_tag` while it plays them
+fn tasks_with_tag(
+    decoder: &TreeDecoder,
+    archetype: &Archetype,
+    (grid, actions): (&Grid, &[CageAction]),
+    (tasks, sets_tag): (&[&str], Option<&str>),
+) -> Option<Vec<NameId>> {
+    let has_tag =
+        |tag: NameId| archetype.default_tags.contains(&tag) || sets_tag == Some(decoder.name(tag));
     tasks
         .iter()
         .map(|wanted| {
@@ -914,6 +941,12 @@ fn attack_parts(decoder: &TreeDecoder, grid: &Grid, task: NameId) -> Vec<NameId>
         .collect()
 }
 
+/// whether `task` is the middle of an attack in parts
+fn is_middle(decoder: &TreeDecoder, task: NameId) -> bool {
+    let name = decoder.name(task).to_lowercase();
+    RUN_TASK_MARKERS.iter().any(|marker| name.contains(marker))
+}
+
 /// The node that plays the `tasks` of one attack in order, with its `utility`, and the count of
 /// its nodes: in the middle part the creature runs on to its target, or stands for a time of
 /// `stands_s`.
@@ -923,47 +956,137 @@ fn attack_in_parts(
     (utility, stands_s): (f32, Option<(f32, f32)>),
     (run_nav, empty): (Option<NameId>, NameId),
 ) -> Result<(NodeId, u32), DecodeError> {
-    let mut nodes = 1;
+    let mut nodes = 0;
     let mut steps = Vec::with_capacity(tasks.len());
     for (index, &task) in tasks.iter().enumerate() {
-        let name = decoder.name(task).to_lowercase();
-        let middle = index > 0 && RUN_TASK_MARKERS.iter().any(|marker| name.contains(marker));
-        let kind = if middle && stands_s.is_none() {
-            let mut run = default_navigation(task, run_nav, empty);
-            run.cage.wait_for_completion = true;
-            run.cage.fail_timeout = Param::literal(Value::Float(ATTACK_RUN_MOST_S));
-            NodeKind::Navigation(Box::new(run))
-        } else {
-            NodeKind::Cage(Box::new(cage_params(task, true, empty)))
+        let middle = index > 0 && is_middle(decoder, task);
+        let step = attack_part(
+            decoder,
+            task,
+            middle && stands_s.is_none(),
+            (run_nav, empty),
+        )?;
+        let step = match stands_s.filter(|_| middle) {
+            Some((least_s, most_s)) => {
+                nodes += 1;
+                decoder.intern_node(Node {
+                    name: task,
+                    utility: DEFAULT_UTILITY,
+                    interruptable: false,
+                    kind: NodeKind::Timer {
+                        child: Some(step),
+                        min: Param::literal(Value::Float(least_s)),
+                        max: Param::literal(Value::Float(most_s)),
+                        succeed_on_timeout: true,
+                    },
+                })?
+            }
+            None => step,
         };
-        let step = |kind| Node {
-            name: task,
-            utility: DEFAULT_UTILITY,
-            interruptable: false,
-            kind,
-        };
-        let mut node = decoder.intern_node(step(kind))?;
         nodes += 1;
-        if let Some((least_s, most_s)) = stands_s.filter(|_| middle) {
-            node = decoder.intern_node(step(NodeKind::Timer {
-                child: Some(node),
-                min: Param::literal(Value::Float(least_s)),
-                max: Param::literal(Value::Float(most_s)),
-                succeed_on_timeout: true,
-            }))?;
-            nodes += 1;
-        }
-        steps.push(node);
+        steps.push(step);
     }
+    Ok((in_order(decoder, steps, utility)?, nodes + 1))
+}
+
+/// one part of an attack: the run `task` to the target with `run_nav`, or the move `task`
+fn attack_part(
+    decoder: &mut TreeDecoder,
+    task: NameId,
+    runs: bool,
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<NodeId, DecodeError> {
+    let kind = if runs {
+        let mut run = default_navigation(task, run_nav, empty);
+        run.cage.wait_for_completion = true;
+        run.cage.fail_timeout = Param::literal(Value::Float(ATTACK_RUN_MOST_S));
+        NodeKind::Navigation(Box::new(run))
+    } else {
+        NodeKind::Cage(Box::new(cage_params(task, true, empty)))
+    };
+    decoder.intern_node(Node {
+        name: task,
+        utility: DEFAULT_UTILITY,
+        interruptable: false,
+        kind,
+    })
+}
+
+fn in_order(
+    decoder: &mut TreeDecoder,
+    steps: Vec<NodeId>,
+    utility: f32,
+) -> Result<NodeId, DecodeError> {
     let steps = decoder.intern_children(steps)?;
     let name = decoder.intern("AttackInParts");
-    let sequence = decoder.intern_node(Node {
+    decoder.intern_node(Node {
         name,
         utility,
         interruptable: false,
         kind: NodeKind::Sequencer(steps),
-    })?;
-    Ok((sequence, nodes))
+    })
+}
+
+/// the node that plays the first of `tasks`, then each other one at a random player, a run with
+/// `leap_nav` and the move after it at the same one; and the count of its nodes
+fn leaps_in_order(
+    decoder: &mut TreeDecoder,
+    tasks: &[NameId],
+    (leap_nav, empty): (Option<NameId>, NameId),
+) -> Result<(NodeId, u32), DecodeError> {
+    let mut nodes = 1;
+    let mut steps = Vec::new();
+    let mut parts = tasks.iter().copied();
+    if let Some(first) = parts.next() {
+        steps.push(attack_part(decoder, first, false, (None, empty))?);
+        nodes += 1;
+    }
+    while let Some(part) = parts.next() {
+        let runs = is_middle(decoder, part);
+        let mut leap = vec![attack_part(decoder, part, runs, (leap_nav, empty))?];
+        if runs && let Some(hit) = parts.next() {
+            leap.push(attack_part(decoder, hit, false, (None, empty))?);
+        }
+        // the order and the pick
+        nodes += u32::try_from(leap.len()).unwrap_or(u32::MAX) + 2;
+        let leap = in_order(decoder, leap, DEFAULT_UTILITY)?;
+        // a name of its own: the sim keeps the pick of a node
+        let name = decoder.intern(&format!("Leap{}", steps.len()));
+        steps.push(at_random_enemy(decoder, leap, (name, empty))?);
+    }
+    Ok((in_order(decoder, steps, DEFAULT_UTILITY)?, nodes))
+}
+
+/// `child` with one random enemy for all of its moves
+fn at_random_enemy(
+    decoder: &mut TreeDecoder,
+    child: NodeId,
+    (name, empty): (NameId, NameId),
+) -> Result<NodeId, DecodeError> {
+    let unset = Param::literal(Value::Int(UNSET_LIMIT));
+    let profile = AssetRef {
+        guid: RANDOM_ENEMY_PROFILE_GUID.to_be_bytes(),
+        hint: Some(decoder.intern(RANDOM_ENEMY_PROFILE)),
+    };
+    decoder.intern_node(Node {
+        name,
+        utility: DEFAULT_UTILITY,
+        interruptable: false,
+        kind: NodeKind::ActionTargetTracker {
+            child: Some(child),
+            params: Box::new(TrackerParams {
+                target: default_action_target(empty),
+                evaluation_ms: Param::literal(Value::Int(TARGET_EVAL_MS)),
+                profile: Some(profile),
+                tag_filter: empty,
+                min_targets: unset,
+                max_targets: unset,
+                top_exclude: unset,
+                all_valid_targets: false,
+                range_behavior: Param::literal(Value::Int(0)),
+            }),
+        },
+    })
 }
 
 /// The leaf of a stand-in attack that `task` starts, and the count of its nodes.
@@ -1229,12 +1352,18 @@ fn measured_round(
         let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), wanted.tasks) else {
             continue;
         };
-        let (sequence, nodes) = attack_in_parts(
-            decoder,
-            &tasks,
-            (DEFAULT_UTILITY, wanted.stands_s),
-            (run_nav, empty),
-        )?;
+        let (sequence, nodes) = match wanted.leap_nav {
+            Some(leap_nav) => {
+                let leap_nav = archetype_nav_config(decoder, archetype, leap_nav).or(run_nav);
+                leaps_in_order(decoder, &tasks, (leap_nav, empty))?
+            }
+            None => attack_in_parts(
+                decoder,
+                &tasks,
+                (DEFAULT_UTILITY, wanted.stands_s),
+                (run_nav, empty),
+            )?,
+        };
         let conditions = move_conditions(decoder, wanted.range_m, wanted.phase);
         let gate_name = decoder.intern("RoundMoveGate");
         let mut node = decoder.intern_node(Node {
@@ -1289,16 +1418,29 @@ fn measured_attacks(
     let picked =
         |attack: &&MeasuredAttack| !attack.tasks.iter().any(|task| never_picked(&slice, task));
     for attack in fight.attacks.iter().filter(picked) {
-        let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), attack.tasks) else {
+        let Some(tasks) = playable_attack(decoder, archetype, (grid, actions), attack) else {
             continue;
         };
-        let (sequence, nodes) = attack_in_parts(
+        let (mut sequence, nodes) = attack_in_parts(
             decoder,
             &tasks,
             (attack.weight, attack.stands_s),
             (run_nav, empty),
         )?;
         expanded += 1 + nodes;
+        if let Some(tag) = attack.sets_tag {
+            let tag = decoder.tag(tag);
+            sequence = decoder.intern_node(Node {
+                name: tag,
+                utility: attack.weight,
+                interruptable: false,
+                kind: NodeKind::SetMannequinTag {
+                    child: Some(sequence),
+                    tag,
+                },
+            })?;
+            expanded += 1;
+        }
         let conditions = move_conditions(decoder, Some(attack.range_m), attack.phase);
         let gate_name = decoder.intern("AttackRange");
         let mut pick = decoder.intern_node(Node {
@@ -1454,7 +1596,7 @@ fn build_grid_tree(
         combat_children.push(round);
         expanded += nodes;
     }
-    if let Some(fight) = fight {
+    if let Some(fight) = fight.filter(|fight| !fight.attacks.is_empty()) {
         let (picker, nodes) = measured_attacks(
             decoder,
             archetype,
@@ -2431,6 +2573,7 @@ mod unit_tests {
                     stands_s: Some((5.0, 5.0)),
                     phase: None,
                     time: None,
+                    sets_tag: None,
                 },
                 MeasuredAttack {
                     tasks: &["Attack_Of_Another_CAGE_Task"],
@@ -2439,6 +2582,7 @@ mod unit_tests {
                     stands_s: None,
                     phase: None,
                     time: None,
+                    sets_tag: None,
                 },
             ],
             chained: 0.0,
@@ -2516,6 +2660,7 @@ mod unit_tests {
             stands_s: None,
             phase: None,
             time: Some(SWIPES),
+            sets_tag: None,
         };
         const FIGHT: MeasuredFight = MeasuredFight {
             tree: "warden",
@@ -2620,6 +2765,7 @@ mod unit_tests {
                     range_m: None,
                     again_s: Some(SLAM_AGAIN_S),
                     stands_s: None,
+                    leap_nav: None,
                 },
                 RoundMove {
                     tasks: &["Move_Of_Another_CAGE_Task"],
@@ -2627,6 +2773,7 @@ mod unit_tests {
                     range_m: None,
                     again_s: None,
                     stands_s: None,
+                    leap_nav: None,
                 },
                 RoundMove {
                     tasks: &["Roar_CAGE_Task"],
@@ -2634,6 +2781,7 @@ mod unit_tests {
                     range_m: Some((2.0, 9.0)),
                     again_s: None,
                     stands_s: None,
+                    leap_nav: None,
                 },
             ],
         };
@@ -2707,6 +2855,102 @@ mod unit_tests {
             "with no phase data no phase ended"
         );
         assert_eq!(conditions(trees.child_ids[first + 1]).len(), 2, "its range");
+    }
+
+    /// the raid's `Lost_Heiress`: each hit of her dance goes to another player, and the run before it
+    /// to the same one
+    #[test]
+    fn each_leap_of_a_move_picks_its_own_player() {
+        const TASKS: [&str; 6] = [
+            "Dance_Preparation_CAGE_Task",
+            "Dance_Loop_CAGE_Task",
+            "Dance_Delivery_CAGE_Task",
+            "Dance_Loop_CAGE_Task",
+            "Dance_Delivery_CAGE_Task",
+            "Dance_Finisher_CAGE_Task",
+        ];
+        let mut decoder = TreeDecoder::default();
+        let empty = decoder.intern("");
+        let leap_nav = decoder.intern("DanceOfDeath");
+        let tasks = TASKS.map(|task| decoder.intern(task));
+        let (root, nodes) =
+            leaps_in_order(&mut decoder, &tasks, (Some(leap_nav), empty)).expect("the dance");
+        assert_eq!(nodes, 1 + 1 + 2 * 4 + 3);
+        let trees = decoder.finish();
+        let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let steps = |id: NodeId| match kind(id) {
+            NodeKind::Sequencer(steps) => {
+                let first = usize::try_from(steps.first).expect("a child list");
+                let count = usize::try_from(steps.count).expect("a count");
+                trees.child_ids[first..first + count].to_vec()
+            }
+            other => panic!("an order, not {other:?}"),
+        };
+        let dance = steps(root);
+        assert!(
+            matches!(kind(dance[0]), NodeKind::Cage(_)),
+            "at her own target"
+        );
+        let picks = &dance[1..];
+        assert_eq!(picks.len(), 3, "two hits and the finisher");
+        assert!(
+            picks[0] != picks[1],
+            "a node keeps its pick, so each leap has a node of its own"
+        );
+        let parts: Vec<_> = picks
+            .iter()
+            .map(|pick| match kind(*pick) {
+                NodeKind::ActionTargetTracker { child, params } => {
+                    let guid = params.profile.expect("the profile").guid;
+                    assert_eq!(guid, RANDOM_ENEMY_PROFILE_GUID.to_be_bytes());
+                    steps(child.expect("its moves"))
+                }
+                other => panic!("a pick, not {other:?}"),
+            })
+            .collect();
+        let NodeKind::Navigation(run) = kind(parts[0][0]) else {
+            panic!("the run to the player");
+        };
+        assert_eq!(run.motion.nav_config, Some(leap_nav));
+        assert!(matches!(kind(parts[0][1]), NodeKind::Cage(_)));
+        assert_eq!(parts[2].len(), 1, "the finisher has no run");
+    }
+
+    /// `Attack_PurgingBlade` has no version for the tags that the `Lost_Heiress` always has
+    #[test]
+    fn an_attack_that_sets_a_tag_can_play_its_version_of_it() {
+        const BLADE: MeasuredAttack = MeasuredAttack {
+            tasks: &["Blade_CAGE_Task"],
+            weight: 1.0,
+            range_m: (0.0, 5.0),
+            stands_s: None,
+            phase: None,
+            time: None,
+            sets_tag: Some("Alt"),
+        };
+        let mut decoder = TreeDecoder::default();
+        let blade = make_action(
+            &mut decoder,
+            "warden/warden.actionlist",
+            "Blade",
+            WINDOW_DAMAGE,
+            &["Alt"],
+        );
+        let actions = vec![blade];
+        let grid = Grid {
+            path: decoder.intern("warden/warden.grid"),
+            animation_database: None,
+            tasks: vec![(decoder.intern(BLADE.tasks[0]), 0)],
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "warden", "warden", Some(0), &[]);
+        let grid = (&grid, actions.as_slice());
+        assert!(playable_attack(&decoder, &archetype, grid, &BLADE).is_some());
+        assert_eq!(
+            playable_tasks(&decoder, &archetype, grid, BLADE.tasks),
+            None
+        );
     }
 
     /// The trial's empress while her pedestals stand (retail: 5 fights): the start of her wait

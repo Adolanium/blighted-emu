@@ -14,6 +14,7 @@
 
 mod echidna;
 mod empress;
+mod heiress;
 mod lost_thorpe;
 mod monarch;
 mod table;
@@ -22,12 +23,14 @@ mod twin_jesters;
 pub use empress::{Interlude, interlude};
 
 /// the fights that are not in [`table::MEASURED_FIGHTS`]
-const OWN_FIGHTS: [&MeasuredFight; 5] = [
+const OWN_FIGHTS: [&MeasuredFight; 7] = [
     &echidna::FIGHT,
     &twin_jesters::FIGHT,
     &empress::FIGHT,
     &empress::PEDESTAL_FIGHTS[0],
     &empress::PEDESTAL_FIGHTS[1],
+    &heiress::FIGHT,
+    &heiress::MANAGER,
 ];
 
 /// The part of a boss's fight in which it plays a move.
@@ -53,6 +56,9 @@ pub struct RoundMove {
     pub again_s: Option<(f32, f32)>,
     /// The creature stands in the middle of it, for this long; `None` when it runs there.
     pub stands_s: Option<(f32, f32)>,
+    /// its own run setting for a move that goes to another random player with each part after the
+    /// first; `None`: at its own target with the run of its chase
+    pub leap_nav: Option<&'static str>,
 }
 
 /// Moves that a creature plays as soon as their time is over, before any attack that it picks:
@@ -91,6 +97,8 @@ pub struct MeasuredAttack {
     pub phase: Option<FightPhase>,
     /// Its own time; `None`: only the pause of the fight.
     pub time: Option<AttackTime>,
+    /// a mannequin tag that its tree sets while it plays
+    pub sets_tag: Option<&'static str>,
 }
 
 impl MeasuredAttack {
@@ -104,6 +112,11 @@ impl MeasuredAttack {
 
     const fn in_phase(mut self, phase: FightPhase) -> Self {
         self.phase = Some(phase);
+        self
+    }
+
+    const fn sets_tag(mut self, tag: &'static str) -> Self {
+        self.sets_tag = Some(tag);
         self
     }
 
@@ -126,6 +139,7 @@ const fn attack(
         stands_s: None,
         phase: None,
         time: None,
+        sets_tag: None,
     }
 }
 
@@ -138,7 +152,7 @@ pub struct MeasuredFight {
     pub tag: Option<&'static str>,
     /// The moves in a fixed order, tried before the attacks, each round in turn.
     pub rounds: &'static [MeasuredRound],
-    /// The attacks it picks.
+    /// The attacks it picks; none for a creature that only a script of the sim moves.
     pub attacks: &'static [MeasuredAttack],
     /// The share of attacks that the next one follows at once; 1: only the own times of the
     /// attacks hold one back.

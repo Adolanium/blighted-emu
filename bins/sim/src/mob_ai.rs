@@ -3350,9 +3350,20 @@ impl MindState {
             }]);
         }
         let aim = self.aim?;
+        self.picked_by(ai, at, now_ms, (aim.node, others))
+    }
+
+    /// whom the pick of `node` gives now; `None`: the mob's own target
+    fn picked_by(
+        &mut self,
+        ai: &MobAi,
+        at: Position,
+        now_ms: u64,
+        (node, others): (NodeId, Others<'_>),
+    ) -> Option<Vec<ActedOn>> {
         let mut view = self.view(ai, at, now_ms, false);
         view.others = others;
-        let targets = view.acted_on(aim.node);
+        let targets = view.acted_on(node);
         let (picks, node_picks) = (view.picks.get(), view.node_picks.into_inner());
         self.picks = picks;
         self.node_picks = node_picks;
@@ -4237,14 +4248,11 @@ impl MindState {
     fn stands_at_target(
         &self,
         ai: &MobAi,
-        at: Position,
+        (at, target_at): (Position, Position),
         around: Option<Around>,
         arrival_m: f32,
         ground: &dyn Ground,
     ) -> bool {
-        let Some(target_at) = self.target_known_at else {
-            return false;
-        };
         if !self.reaches_in_height(at, target_at) || walled(ground, at, target_at) {
             return false;
         }
@@ -5027,10 +5035,9 @@ impl TreeMind {
     /// whether an attack of its tree plays
     fn attacks(&self, ai: &MobAi) -> bool {
         let data = ai.data();
-        self.brain.running_leaves(data).any(|leaf| {
-            let node = data.node(leaf);
-            !node.interruptable && matches!(node.kind, NodeKind::Cage(_))
-        })
+        self.brain
+            .running_leaves(data)
+            .any(|leaf| !data.node(leaf).interruptable)
     }
 
     /// the newest call takes the place of the one that plays, and the next move of the call that
@@ -6101,12 +6108,22 @@ impl TreeMind {
                     // 1.5 m from it) 52 of 1,392 retail attacks were followed by a run and 1,340
                     // by the next attack, and from 3 m on 260 of 835 by a run; of 29,299 attacks
                     // 133 were followed by a run of under 0.35 s and an attack.
+                    let picks = picking_node(ai.data(), node, &self.state.trackers);
+                    let runs_to = match picks {
+                        // a run under a pick goes to the picked one, not to the mob's own target
+                        Some(picks) => self
+                            .state
+                            .picked_by(ai, at, now_ms, (picks, others))
+                            .map(|picked| picked.first().map(|first| first.position)),
+                        None => None,
+                    }
+                    .unwrap_or(self.state.target_known_at);
                     if matches!(destination, Destination::Target)
                         && !flees
-                        && others.ground.is_some_and(|ground| {
+                        && others.ground.zip(runs_to).is_some_and(|(ground, runs_to)| {
                             self.state.stands_at_target(
                                 ai,
-                                at,
+                                (at, runs_to),
                                 config_index.map(Around::Config),
                                 steering.arrival_m,
                                 ground,
@@ -12410,6 +12427,55 @@ mod tests {
         let met_m = WIDE_M + PLAYER_RADIUS_M;
         assert!(!runs(met_m + ARRIVAL_M / 2.0, WIDE_M));
         assert!(runs(met_m + ARRIVAL_M * 2.0, WIDE_M));
+    }
+
+    /// retail's `lost_heiress` goes to another player for each hit of her dance: a run under a pick
+    /// is not over because the mob stands at its own target
+    #[test]
+    fn a_run_to_a_picked_one_is_not_done_at_the_own_target() {
+        const RUN_TASK: &str = "Move_Combat_CAGE_Task";
+        const RUN_SLOT: Slot = 1;
+        const OWN_M: f32 = 1.0;
+        let runs = |picked_m: f32| {
+            let mut build = nw_ai::build::Build::default();
+            let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
+            let mut data = build.finish(run);
+            if let NodeKind::Navigation(nav) = &mut data.nodes[run as usize].kind {
+                nav.motion.arrival_threshold = Param::literal(Value::Float(OWN_M));
+            }
+            let task = data.name_id(RUN_TASK).expect("the run");
+            let place = name_in(&mut data, "Picked_Place");
+            let tracker = tracker_in(&mut data, place);
+            let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.state.target_at = Some(east(OWN_M));
+            mind.state.target_known_at = Some(east(OWN_M));
+            mind.apply(
+                &ai,
+                START,
+                0,
+                vec![
+                    Command::TrackActionTargets(Some(tracker)),
+                    Command::Navigate {
+                        slot: RUN_SLOT,
+                        node: run,
+                        task,
+                        destination: Destination::Target,
+                        config: None,
+                    },
+                ],
+                &mut Thought::default(),
+                Others {
+                    entity: 1,
+                    seen: &[],
+                    mobs: &[tagged_mob(5, picked_m, place)],
+                    ground: Some(&FlatGround(GROUND_Z)),
+                },
+            );
+            mind.state.motion.is_some()
+        };
+        assert!(runs(12.0), "the picked one is far");
+        assert!(!runs(OWN_M), "it stands at the picked one");
     }
 
     /// A tree that only runs to its target, to a place 1 to 1.5 m behind it.
