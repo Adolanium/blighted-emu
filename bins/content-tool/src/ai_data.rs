@@ -2006,6 +2006,10 @@ pub fn build_ai_data(
                 match own_spawns(&root) {
                     Ok(own) => {
                         slice.own_spawns = own.at_load;
+                        if own.names_alias {
+                            let reason = "its spawner names an alias".to_owned();
+                            report.skipped.insert(format!("{path}: own things"), reason);
+                        }
                         if !own.later.is_empty() {
                             report.later_spawns.insert(path.clone(), own.later);
                         }

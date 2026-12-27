@@ -20,7 +20,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::effect_areas::slice_areas;
 use nw_world::level_script::{
     AREA_SPAWNER_TYPE, AssetRef, LevelScriptError, NETWORK_POSITION_TYPE, POINT_SPAWNER_TYPE,
-    PREFAB_SPAWNER_TYPE, SliceScript, asset, slice_script,
+    PREFAB_SPAWNER_TYPE, ScriptEntity, SliceScript, Spawner, asset, slice_script,
 };
 use nw_world::prefab_slices::{ALC, DELAYED_EVENT, PROJECTILE_SPAWNER};
 use nw_world::slice_components::{SlicePart, replicated_components, slice_parts};
@@ -73,6 +73,8 @@ pub(super) struct OwnSpawns {
     /// the slices of the spawners that are off as it comes: a trigger, a timeline or a delay of its
     /// slice turns them on ([`nw_content::slice_signals`])
     pub(super) later: BTreeSet<String>,
+    /// one that comes with the creature names an alias, which is not read here
+    pub(super) names_alias: bool,
 }
 
 /// A joint of a creature with a slice on it (`TransformLinkComponent`).
@@ -106,12 +108,16 @@ pub(super) fn own_spawns(root: &Element) -> Result<OwnSpawns, LevelScriptError> 
     let script = slice_script(root)?;
     let mut own = OwnSpawns::default();
     for part in &slice_parts(root) {
+        let on = on_at_load(&script, part.entity_id);
+        own.names_alias |= on
+            && coming(&script, part)
+                .is_some_and(|(_, spawner)| spawner.slice.is_none() && spawner.alias.is_some());
         let spawns = match part.class {
             AREA_SPAWNER_TYPE | PREFAB_SPAWNER_TYPE => spawned(&script, part).unwrap_or_default(),
             TRANSFORM_LINK if part.flag("m_spawnChildrenOnInitialize") => hanging(part),
             _ => Vec::new(),
         };
-        if on_at_load(&script, part.entity_id) {
+        if on {
             own.at_load.extend(spawns);
         } else {
             let paths = spawns.into_iter().map(|spawn| spawn.slice.path);
@@ -137,19 +143,29 @@ fn on_at_load(script: &SliceScript, id: u64) -> bool {
     true
 }
 
-/// what the spawner `part` of `script` brings as it comes on; `None` when it waits
-fn spawned(script: &SliceScript, part: &SlicePart<'_>) -> Option<Vec<OwnSpawn>> {
+/// the spawner `part` of `script` with its entity; `None` when it is none or waits for a trigger
+fn coming<'a>(
+    script: &'a SliceScript,
+    part: &SlicePart<'_>,
+) -> Option<(&'a ScriptEntity, &'a Spawner)> {
     let entity = script.entity(part.entity_id)?;
     let spawner = entity
         .spawner
         .as_ref()
         .filter(|_| !entity.waits_for_trigger())?;
-    let is_area = part.class == AREA_SPAWNER_TYPE;
-    let comes = match entity.rules {
-        Some(rules) if is_area => rules.spawn_on_enable,
-        _ => !is_area && spawner.on_initialize,
+    let comes = match (part.class, entity.rules) {
+        (AREA_SPAWNER_TYPE, rules) => rules.is_some_and(|rules| rules.spawn_on_enable),
+        (PREFAB_SPAWNER_TYPE, _) => spawner.on_initialize,
+        _ => false,
     };
-    let slice = spawner.slice.as_ref().filter(|_| comes)?;
+    comes.then_some((entity, spawner))
+}
+
+/// what the spawner `part` of `script` brings as it comes on; `None` when it waits
+fn spawned(script: &SliceScript, part: &SlicePart<'_>) -> Option<Vec<OwnSpawn>> {
+    let (entity, spawner) = coming(script, part)?;
+    let is_area = part.class == AREA_SPAWNER_TYPE;
+    let slice = spawner.slice.as_ref()?;
     let takes_scale = part.flag("m_spawnsInheritParentScale");
     let here = [entity.id];
     let places = match spawner.locations.as_slice() {
@@ -642,6 +658,21 @@ mod tests {
         assert_eq!(later(true, true, false), [""; 0]);
         assert_eq!(later(true, false, true), [VENT]);
         assert_eq!(later(false, true, true), [VENT]);
+    }
+
+    /// no creature of build 25810808 has one: a new one must not get lost without a word
+    #[test]
+    fn a_spawner_of_an_alias_that_comes_with_the_creature_is_told() {
+        let spawner = |field: &str| {
+            component(
+                PREFAB_SPAWNER_TYPE,
+                0,
+                vec![asset_field(field), flag("m_spawnOnInitialize", true)],
+            )
+        };
+        assert!(creature(true, true, spawner("m_aliasAsset")).names_alias);
+        assert!(!creature(true, false, spawner("m_aliasAsset")).names_alias);
+        assert!(!creature(true, true, spawner("m_sliceAsset")).names_alias);
     }
 
     /// the arms of the leviathan (404): the slices of the joints in their order
