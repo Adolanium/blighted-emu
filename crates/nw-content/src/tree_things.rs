@@ -117,9 +117,12 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 ///   outlive it.
 /// - the fire champion: 1,223 pictures of his fireball where it hit, each 2.0 s.
 /// - Isabella: 868 mounds where her shattering ball landed, each 1.5 s.
+/// - the slices that a `SpawnSlice` clip names and that are no creature, as the blast of the
+///   sandworm's emerge (968, 13.5 s into the move). the two homing projectiles stay out: nothing
+///   moves them here.
 /// - what more the shots name where they land: the pedestal of the empress's pearl and the fiend
 ///   of the swamp beast's egg (creatures), the ice blast, Morgaine's pool and the worm pellet.
-pub const BROUGHT_THINGS: [&str; 25] = [
+pub const BROUGHT_THINGS: [&str; 56] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -145,6 +148,37 @@ pub const BROUGHT_THINGS: [&str; 25] = [
     "slices/characters/spellslices/seasons/season_04/ice_torso_boss_ice_attack_aoe.dynamicslice",
     "slices/characters/soultrial/morgaine/ai_morgaine_poison_pool.dynamicslice",
     "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_wormpellet.dynamicslice",
+    "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_emerge_explosion_aoe.dynamicslice",
+    "slices/characters/auras/shaman_healing_aura.dynamicslice",
+    "slices/characters/bt/corruptionmound_bear.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_backflowerintro.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_endclear.dynamicslice",
+    "slices/characters/namedcharacters/medusa_gaze_blocker.dynamicslice",
+    "slices/characters/spellslices/admiralbrute/admiralbrute_blackpowder_area.dynamicslice",
+    "slices/characters/spellslices/ai_medusa_deathclear.dynamicslice",
+    "slices/characters/spellslices/ai_swamp_soldier_aoe.dynamicslice",
+    "slices/characters/spellslices/anubianguardian_horus_aoeteleport_leavebehind.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_1.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_2a.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_3a.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_4.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_5.dynamicslice",
+    "slices/characters/spellslices/invasion_priest_shield.dynamicslice",
+    "slices/characters/spellslices/mammoth/ai_mammoth_tectonic_stomp_vfx.dynamicslice",
+    "slices/characters/spellslices/naga_ancientguardian_pool_despawn.dynamicslice",
+    "slices/characters/spellslices/naga_fire/firenaga_projection_intro.dynamicslice",
+    "slices/characters/spellslices/sulfur_elemental_entity_swarm.dynamicslice",
+    "slices/characters/spellslices/twin_jesters/twinjesters_ai_destroyinterludeclones.dynamicslice",
+    "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_area.dynamicslice",
+    "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_cannon_leap.dynamicslice",
+    "slices/characters/worldboss/mammoth_firstlight/wb_mammoth_fl_mahantaram_tectonic_stomp_vfx.dynamicslice",
+    "slices/dungeon/raid_monarchbluff/encounter2_heiressandpg/palatine_deathtotem.dynamicslice",
+    "slices/encounters/msq/ai_adiana_phaseorbs.dynamicslice",
+    "slices/encounters/msq/ai_ww_medea_jewelio.dynamicslice",
+    "slices/test/vfx/vfx_veg_bend_2m.dynamicslice",
+    "slices/test/vfx/vfx_veg_bend_5m.dynamicslice",
+    "slices/test/vfx/vfx_veg_bend_pullin_01.dynamicslice",
+    "slices/test/vfx/vfx_veg_push_2m.dynamicslice",
 ];
 
 /// whether `path` is one of [`BROUGHT_THINGS`]
@@ -221,5 +255,19 @@ mod tests {
             assert!(is_tree_thing_slice(thing.slice));
         }
         assert_eq!(tree_thing(&[0; ASSET_ID_LEN]), None);
+    }
+
+    /// retail: 968 (the blast of the emerge) and 30 cards of the shaman's aura
+    #[test]
+    fn what_a_clip_names_and_is_no_creature_is_brought() {
+        for path in [
+            "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_emerge_explosion_aoe.dynamicslice",
+            "slices/characters/auras/shaman_healing_aura.dynamicslice",
+            "slices/characters/dynasty_empress_solo_pearl_pedestal.dynamicslice",
+        ] {
+            assert!(is_brought_thing(path), "{path}");
+        }
+        let still = "slices/characters/simple/naga_angryearth_homing_projectile.dynamicslice";
+        assert!(!is_brought_thing(still));
     }
 }
