@@ -9877,12 +9877,12 @@ mod retail_tests {
                 ) else {
                     continue;
                 };
-                let radius_m = mobs
+                let body = mobs
                     .tree(entity)
-                    .map_or(nw_sim_core::walk_map::MOB_BODY.radius_m, |tree| {
-                        mobs.ai.body_radius_m(tree.archetype())
+                    .map_or(nw_sim_core::walk_map::MOB_BODY.radius_m.into(), |tree| {
+                        mobs.ai.kind_body(tree.archetype())
                     });
-                let sized = nw_sim_core::walk_map::SizedGround::new(&ground, radius_m);
+                let sized = nw_sim_core::walk_map::SizedGround::new(&ground, body);
                 let points: Vec<[Position; 2]> = world.paths
                     [world.vitals_ai[index].path.as_ref().expect("a path")]
                 .points
@@ -10186,7 +10186,7 @@ mod retail_tests {
             .tree(mob_entity(0))
             .map(TreeMind::archetype)
             .expect("a tree");
-        assert_eq!(mobs.ai.body_radius_m(archetype), BEETLE_RADIUS_M);
+        assert_eq!(mobs.ai.kind_body(archetype).radius_m, BEETLE_RADIUS_M);
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
             level.ground(),

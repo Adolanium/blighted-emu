@@ -31,7 +31,7 @@ use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
 
 use crate::character::STEP_UP_M;
 use crate::movement::{Ground, Position};
-use crate::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
+use crate::walk_map::{KindBody, MOB_BODY, OffMap, RING_STEP_M, SizedGround};
 
 /// A moving mob keeps its own height when the level's ground lies more than this far below it
 /// (our engineering limit): it stands on a floor the height map does not hold, such as the
@@ -573,7 +573,7 @@ impl PartialOrd for Queued {
 }
 
 /// The way over the floors of `ground` from `from` to `to` for a mob of the slope limit
-/// `max_slope_deg` on the walk map of its body radius `radius_m` ([`SizedGround`]); a partial
+/// `max_slope_deg` on the ground of the body `body` of its kind ([`SizedGround`]); a partial
 /// way to the reachable place nearest `to` when `to` cannot be reached. `None` when no step from
 /// `from` gets nearer to `to`. With `off_map` the walk map closes no place ([`OffMap`]: the way
 /// home of a mob that the map gives none).
@@ -597,18 +597,10 @@ pub fn find_path(
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
-    radius_m: f32,
+    body: impl Into<KindBody>,
     off_map: bool,
 ) -> Option<PathPlan> {
-    find_path_with(
-        ground,
-        from,
-        to,
-        max_slope_deg,
-        radius_m,
-        off_map,
-        MOB_SEARCH,
-    )
+    find_path_with(ground, from, to, max_slope_deg, body, off_map, MOB_SEARCH)
 }
 
 /// [`find_path`] with `options` in place of a mob's [`MOB_SEARCH`].
@@ -617,11 +609,11 @@ pub fn find_path_with(
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
-    radius_m: f32,
+    body: impl Into<KindBody>,
     off_map: bool,
     options: SearchOptions,
 ) -> Option<PathPlan> {
-    way_and_end(ground, from, to, max_slope_deg, radius_m, off_map, options).0
+    way_and_end(ground, from, to, max_slope_deg, body, off_map, options).0
 }
 
 /// [`find_path_with`], and why its search ended
@@ -630,20 +622,27 @@ pub fn way_and_end(
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
-    radius_m: f32,
+    body: impl Into<KindBody>,
     off_map: bool,
     options: SearchOptions,
 ) -> (Option<PathPlan>, SearchEnd) {
-    let own_body = SizedGround::new(ground, radius_m);
+    let body = body.into();
+    let own_body = SizedGround::new(ground, body);
     let own = map_way(&own_body, from, to, max_slope_deg, off_map, options);
     if own.end == SearchEnd::Whole
         || off_map
         || !own.map_closed_a_step
-        || radius_m <= MOB_BODY.radius_m
+        || body.radius_m <= MOB_BODY.radius_m
     {
         return (own.way, own.end);
     }
-    let plain_body = SizedGround::new(ground, MOB_BODY.radius_m);
+    let plain_body = SizedGround::new(
+        ground,
+        KindBody {
+            radius_m: MOB_BODY.radius_m,
+            ..body
+        },
+    );
     let narrow = map_way(&plain_body, from, to, max_slope_deg, false, options);
     match narrow.end {
         SearchEnd::Whole => {
@@ -965,8 +964,8 @@ struct PathJob {
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
-    /// The body radius of the mob's walk map ([`SizedGround`]).
-    radius_m: f32,
+    /// The body of the mob's kind ([`SizedGround`]).
+    body: KindBody,
     off_map: bool,
     asked: Instant,
 }
@@ -1069,7 +1068,7 @@ impl PathPool {
     }
 
     /// Asks the way of mob `mob` from `from` to `to` for its slope limit `max_slope_deg` on the
-    /// walk map of body radius `radius_m`, without the walk map when `off_map`
+    /// ground of the body `body` of its kind, without the walk map when `off_map`
     /// ([`find_path_with`]);
     /// the ask's id, which its answer carries ([`Self::answers`]).
     pub fn ask(
@@ -1078,7 +1077,7 @@ impl PathPool {
         from: Position,
         to: Position,
         max_slope_deg: Option<f32>,
-        radius_m: f32,
+        body: impl Into<KindBody>,
         off_map: bool,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, atomic::Ordering::Relaxed);
@@ -1088,7 +1087,7 @@ impl PathPool {
             from,
             to,
             max_slope_deg,
-            radius_m,
+            body: body.into(),
             off_map,
             asked: Instant::now(),
         };
@@ -1148,7 +1147,7 @@ fn search_jobs(
             job.from,
             job.to,
             job.max_slope_deg,
-            job.radius_m,
+            job.body,
             job.off_map,
             options,
         );
@@ -1162,12 +1161,8 @@ fn search_jobs(
         counts.micros.fetch_add(micros, atomic::Ordering::Relaxed);
         if result != RESULT_FOUND {
             // Why it found no whole way, for the log of a play.
-            let closed = |at: Position| {
-                (
-                    ground.no_stand_sized(at, job.radius_m),
-                    ground.closed_by_walk_map_sized(at, job.radius_m),
-                )
-            };
+            let own_body = SizedGround::new(ground, job.body);
+            let closed = |at| (own_body.no_stand(at), own_body.closed_by_walk_map(at));
             tracing::debug!(
                 mob = job.mob,
                 result,
@@ -1612,6 +1607,44 @@ mod tests {
         );
         let plain = find_path(&Gap, from, to, None, MOB_BODY.radius_m, false).expect("a way");
         assert!(plain.complete && !plain.narrow, "{plain:?}");
+    }
+
+    #[test]
+    fn a_way_goes_through_deep_water_for_a_kind_that_swims() {
+        const SHORE_M: f32 = 4.0;
+        const DEEP_M: f32 = 5.0;
+        /// flat ground under a lake east of [`SHORE_M`]
+        struct Lake;
+        impl Ground for Lake {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn water_surface(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+                (x > SHORE_M).then_some(GROUND_Z + DEEP_M)
+            }
+        }
+        let (dry, wet) = (at(0.0, 0.0), at(10.0, 0.0));
+        let pool = PathPool::new(Arc::new(Lake), 1, ANSWER_WAIT).expect("a pool");
+        let way = |from, to, swims| {
+            let body = KindBody {
+                swims,
+                ..MOB_BODY.radius_m.into()
+            };
+            let way = find_path(&Lake, from, to, None, body, false);
+            pool.ask(1, from, to, None, body, false);
+            assert_eq!(answers_of(&pool, 1)[0].plan, way, "the same off the tick");
+            way.expect("a way")
+        };
+        assert!(way(dry, wet, true).complete, "into the lake");
+        assert!(way(wet, dry, true).complete, "and back");
+        let stops = way(dry, wet, false);
+        let end = stops.points.last().expect("points");
+        assert!(!stops.complete && end.x <= SHORE_M, "at the shore: {end:?}");
+        assert!(
+            way(wet, dry, false).complete,
+            "a walker in deep water leaves it"
+        );
     }
 
     fn walk_is_free(ground: &dyn Ground, from: Position, plan: &PathPlan) -> bool {

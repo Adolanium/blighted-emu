@@ -18,6 +18,7 @@ use std::sync::RwLock;
 
 use nw_content::measured::mob_body_radius_m;
 
+use crate::character::SWIM_DEPTH_M;
 use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// The distance between the points of the ground that the rule looks at around the feet (our
@@ -60,6 +61,25 @@ const ASSET_LEN: usize = 16;
 /// beetles of its kind keep 0.5 m (99.53 % of 4,460 moving places on the map of 0.5 m).
 pub fn kind_radius_m(asset: &[u8; ASSET_LEN]) -> f32 {
     mob_body_radius_m(asset).unwrap_or(MOB_BODY.radius_m)
+}
+
+/// What the walk map and the water ask of the body of a mob's kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KindBody {
+    /// The radius of its walk map ([`kind_radius_m`]).
+    pub radius_m: f32,
+    /// Deep water is no wall for it (`SWIM` in the `m_navAbilities` of its slice).
+    pub swims: bool,
+}
+
+/// A body of this radius that swims, as 1,082 of the 1,103 mob slices do.
+impl From<f32> for KindBody {
+    fn from(radius_m: f32) -> Self {
+        Self {
+            radius_m,
+            swims: true,
+        }
+    }
 }
 
 /// The size and the limits of the body that a map is for.
@@ -495,18 +515,38 @@ impl Ground for OffMap<'_> {
     }
 }
 
-/// A ground as a mob of one body radius has it: the walk map of `radius_m`
-/// ([`Ground::no_stand_sized`], [`kind_radius_m`]). Every other answer is the ground's own.
+/// No sea outside the water map.
+const NO_SEA_M: f32 = f32::NEG_INFINITY;
+
+/// A ground as a mob of one kind has it: the walk map of its body's radius
+/// ([`Ground::no_stand_sized`], [`kind_radius_m`]), and for a kind that does not swim no place in
+/// water deeper than [`SWIM_DEPTH_M`]. Every other answer is the ground's own.
+///
+/// The slices of 21 kinds (rabbits, turkeys, a fox) have no `SWIM`: retail showed 4,357 mobs of
+/// such kinds and none of them in water. Of the others 233 were deeper than a body swims, on the
+/// bed (713 recordings). The depth where the retail mesh ends for those 21 is Unknown.
 #[derive(Debug, Clone, Copy)]
 pub struct SizedGround<'a, G: ?Sized> {
     ground: &'a G,
-    radius_m: f32,
+    body: KindBody,
 }
 
 impl<'a, G: Ground + ?Sized> SizedGround<'a, G> {
-    /// `ground` for a body of radius `radius_m`.
-    pub const fn new(ground: &'a G, radius_m: f32) -> Self {
-        Self { ground, radius_m }
+    /// `ground` for `body`.
+    pub fn new(ground: &'a G, body: impl Into<KindBody>) -> Self {
+        Self {
+            ground,
+            body: body.into(),
+        }
+    }
+
+    /// Whether the water at `feet` closes the place for its body.
+    fn too_deep(&self, feet: Position) -> bool {
+        !self.body.swims
+            && self
+                .ground
+                .water_at_feet(feet, NO_SEA_M)
+                .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
     }
 }
 
@@ -573,19 +613,19 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
     }
 
     fn no_stand(&self, feet: Position) -> bool {
-        self.ground.no_stand_sized(feet, self.radius_m)
+        self.no_stand_sized(feet, self.body.radius_m)
     }
 
     fn closed_by_walk_map(&self, feet: Position) -> bool {
-        self.ground.closed_by_walk_map_sized(feet, self.radius_m)
+        self.closed_by_walk_map_sized(feet, self.body.radius_m)
     }
 
     fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.no_stand_sized(feet, radius_m)
+        self.too_deep(feet) || self.ground.no_stand_sized(feet, radius_m)
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.closed_by_walk_map_sized(feet, radius_m)
+        !self.too_deep(feet) && self.ground.closed_by_walk_map_sized(feet, radius_m)
     }
 }
 
@@ -732,6 +772,56 @@ mod tests {
             !map.closed_by_walk_map(in_the_air),
             "no floor near the feet: the map does not judge"
         );
+    }
+
+    /// The bed of a lake over [`HERE`], with a rock on the bed east of [`EDGE_EAST_M`].
+    struct Bed;
+    impl Bed {
+        const DEEP_M: f32 = 5.0;
+    }
+    impl Ground for Bed {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn water_surface(&self, _: f32, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z + Self::DEEP_M)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            feet.x - HERE.x >= EDGE_EAST_M
+        }
+    }
+
+    #[test]
+    fn deep_water_closes_a_place_only_for_a_kind_that_does_not_swim() {
+        let swimmer = KindBody::from(MOB_BODY.radius_m);
+        let walker = KindBody {
+            swims: false,
+            ..swimmer
+        };
+        let map = WalkMapGround::new(Bed, MOB_BODY, true);
+        let swims = SizedGround::new(&map, swimmer);
+        assert!(!swims.no_stand(HERE), "on the bed");
+        assert!(
+            swims.no_stand(east(EDGE_EAST_M + 1.0)),
+            "in the rock under water"
+        );
+        let walks = SizedGround::new(&map, walker);
+        assert!(walks.no_stand(HERE), "too deep");
+        let shallow = Position {
+            z: GROUND_Z + Bed::DEEP_M - SWIM_DEPTH_M / 2.0,
+            ..HERE
+        };
+        assert!(!walks.no_stand(shallow), "wading");
+        assert!(
+            SizedGround::new(&walks, MOB_BODY.radius_m).no_stand(HERE),
+            "the plain body of a walker does not swim"
+        );
+        // the map closes this place too, the water stays a wall without the map
+        let beside = east(EDGE_EAST_M - MOB_BODY.radius_m / 2.0);
+        assert!(swims.closed_by_walk_map(beside) && !walks.closed_by_walk_map(beside));
+        assert!(!OffMap(&swims).no_stand(beside) && OffMap(&walks).no_stand(beside));
     }
 
     #[test]

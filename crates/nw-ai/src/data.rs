@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 18;
+const SCHEMA_VERSION: u32 = 19;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +157,8 @@ pub struct Archetype {
     pub nav_configs: Vec<NavConfig>,
     /// `m_maxSlope` (degrees).
     pub max_slope_deg: Option<f32>,
+    /// Its `m_navAbilities` hold `SWIM`: deep water is no wall for it.
+    pub swims: bool,
     /// The CAGE grid, by index in [`AiData::grids`].
     pub grid: Option<u32>,
     /// `m_animationDatabase` (`.adb`).
@@ -1953,6 +1955,7 @@ mod tests {
                 aggro_delay_override_s: None,
                 nav_configs: Vec::new(),
                 max_slope_deg: None,
+                swims: true,
                 grid: Some(0),
                 animation_database: None,
                 damage_table: None,

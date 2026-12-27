@@ -178,6 +178,10 @@ const NAV_TURN_ACTION: &str = "m_turnActionName";
 const NAV_START_ACTION: &str = "m_startActionName";
 const NAV_START_RULE: &str = "m_navStartRule";
 const MAX_SLOPE: &str = "m_maxSlope";
+/// The `NavigationProfile` field of what the creature does on its way, and its value for a swim
+/// (`NavAbility` of the client: `WALK` 1, `SWIM` 2, `STEEP` 4).
+const NAV_ABILITIES: &str = "m_navAbilities";
+const NAV_ABILITY_SWIM: u32 = 2;
 /// The `StatusEffectsComponent` field of the effects the creature spawns with.
 const INITIAL_STATUS_EFFECTS: &str = "m_initialStatusEffects";
 /// The `AbilityComponent` field of the abilities the creature spawns with, and the id of one.
@@ -402,6 +406,8 @@ struct SliceAi {
     aggro_delay_override_s: Option<f32>,
     nav_configs: Vec<NavConfig>,
     max_slope_deg: Option<f32>,
+    /// Its navigation profile has no `SWIM`.
+    walks_only: bool,
     grid: Option<String>,
     animation_database: Option<String>,
     damage_table: Option<String>,
@@ -588,6 +594,12 @@ impl SliceAi {
             .filter_map(|component| text_leaf(child(component, BODY_FILTER)?))
             .collect();
         slice.max_slope_deg = float(decoder, root, MAX_SLOPE)?;
+        slice.walks_only = first(root, NAV_ABILITIES).is_some_and(|abilities| {
+            !abilities
+                .children
+                .iter()
+                .any(|ability| ability.as_u32() == Ok(NAV_ABILITY_SWIM))
+        });
         if let Some(effects) = first(root, INITIAL_STATUS_EFFECTS) {
             // Each entry holds the effect id as its one text value (Observed in the bear slice).
             slice.initial_effects = effects.children.iter().filter_map(text_leaf).collect();
@@ -2239,6 +2251,7 @@ pub fn build_ai_data(
             aggro_delay_override_s: slice.aggro_delay_override_s,
             nav_configs: slice.nav_configs.clone(),
             max_slope_deg: slice.max_slope_deg,
+            swims: !slice.walks_only,
             grid,
             animation_database: slice
                 .animation_database
@@ -4233,6 +4246,32 @@ pub(crate) mod tests {
                 ),
             ],
         )
+    }
+
+    #[test]
+    fn a_slice_whose_navigation_has_no_swim_walks_only() {
+        const WALK: u32 = 1;
+        const STEEP: u32 = 4;
+        let walks_only = |abilities: &[u32]| {
+            let list = abilities
+                .iter()
+                .map(|ability| {
+                    typed(
+                        "element",
+                        Class::Int,
+                        ability.to_be_bytes().to_vec(),
+                        Vec::new(),
+                    )
+                })
+                .collect();
+            let list = typed(NAV_ABILITIES, Class::Node, Vec::new(), list);
+            let root = typed("root", Class::Node, Vec::new(), vec![list]);
+            SliceAi::read(&root, &mut TreeDecoder::default(), "a creature")
+                .expect("slice")
+                .walks_only
+        };
+        assert!(walks_only(&[WALK]), "a rabbit");
+        assert!(!walks_only(&[WALK, NAV_ABILITY_SWIM, STEEP]), "a wolf");
     }
 
     #[test]
