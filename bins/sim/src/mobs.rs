@@ -3599,6 +3599,33 @@ impl Mobs {
         }
     }
 
+    /// the script of a fight calls moves of mob `entity` ([`crate::mob_ai::TreeMind::call_moves`]).
+    /// `false`: it has no tree or a name is not in its grid
+    pub fn call_moves(
+        &mut self,
+        entity: u64,
+        names: &[&str],
+        at: Option<u64>,
+        waits_and_frees: (bool, bool),
+    ) -> bool {
+        let ai = Arc::clone(&self.ai);
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.call_moves(&ai, names, at, waits_and_frees),
+            _ => false,
+        }
+    }
+
+    /// the script of a fight sets or takes off the tag `name` of mob `entity`
+    pub fn set_tag(&mut self, entity: u64, name: &str, on: bool) {
+        let ai = Arc::clone(&self.ai);
+        if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
+            && let Mind::Tree(mind) = &mut mob.mind
+        {
+            mind.set_tag(&ai, name, on);
+        }
+    }
+
     /// Mob `entity` takes `target` as its target when it has none (the tutorial's scripted
     /// pick: retail Thorpe fought the player from his spawn, 26.5 m away).
     pub fn provoke(&mut self, entity: u64, target: u64, now_ms: u64) {

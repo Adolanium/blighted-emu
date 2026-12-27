@@ -696,6 +696,17 @@ impl Brain {
         }
     }
 
+    /// sets or takes off the mob's own tag `tag`; whether that changed its tags
+    pub fn set_tag(&mut self, tag: NameId, set: bool) -> bool {
+        let has = self.tags.contains(&tag);
+        if set && !has {
+            self.tags.push(tag);
+        } else if !set && has {
+            self.tags.retain(|known| *known != tag);
+        }
+        set != has
+    }
+
     /// Every cooldown `name` the tree starts lasts a random time from `min_s` to `max_s` from now
     /// on, in place of the node's times (a spawn's override).
     pub fn set_cooldown_times(&mut self, name: NameId, min_s: f64, max_s: f64) {
@@ -1221,15 +1232,9 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     fn set_tag(&mut self, tag: NameId, set: bool) {
-        let has = self.brain.tags.contains(&tag);
-        if set && !has {
-            self.brain.tags.push(tag);
-        } else if !set && has {
-            self.brain.tags.retain(|known| *known != tag);
-        } else {
-            return;
+        if self.brain.set_tag(tag, set) {
+            self.out.push(Command::Tag { tag, set });
         }
-        self.out.push(Command::Tag { tag, set });
     }
 
     fn apply_delayed_tags(&mut self) {

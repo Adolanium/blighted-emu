@@ -1821,6 +1821,19 @@ pub struct Surroundings<'a> {
     pub paths: Option<&'a PathPool>,
 }
 
+/// moves that a fight's script calls ([`TreeMind::call_moves`])
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Call {
+    /// the actions that have not started, the next one first
+    moves: VecDeque<u32>,
+    /// whom they act on; `None`: the mob's target
+    at: Option<u64>,
+    /// the first one starts after the attack that plays, not in its place
+    waits: bool,
+    /// the tree goes on after the last one
+    frees: bool,
+}
+
 /// One mob's mind: its tree's brain and what the engine keeps for it.
 #[derive(Debug, Clone)]
 pub struct TreeMind {
@@ -1951,6 +1964,10 @@ struct MindState {
     effect_run: Option<EffectRun>,
     /// Its own moves that played and whose tests have held since.
     own_moves_done: Vec<u32>,
+    /// the newest call of a fight's script, until it starts
+    called: Option<Call>,
+    /// the call that plays: while it stands the tree starts nothing
+    call: Option<Call>,
     /// Its share of its health, as of its last step.
     health_share: f32,
     /// The node that plays its stun ([`CageAction::is_stun`]).
@@ -3280,6 +3297,14 @@ impl MindState {
         now_ms: u64,
         others: Others<'_>,
     ) -> Option<Vec<ActedOn>> {
+        if let Some(called_at) = self.call.as_ref().and_then(|call| call.at) {
+            let player = others.seen.iter().find(|seen| seen.entity == called_at)?;
+            return Some(vec![ActedOn {
+                entity: player.entity,
+                position: player.position,
+                ally: false,
+            }]);
+        }
         let aim = self.aim?;
         let mut view = self.view(ai, at, now_ms, false);
         view.others = others;
@@ -4328,6 +4353,8 @@ impl TreeMind {
                 own_move: None,
                 effect_run: None,
                 own_moves_done: Vec::new(),
+                called: None,
+                call: None,
                 health_share: 1.0,
                 stun_slot: None,
                 stun_end: None,
@@ -4503,6 +4530,7 @@ impl TreeMind {
     /// the reaction table of that move is empty ([`CageAction::own_move`]).
     pub fn holds_stagger(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
         self.state.own_move.is_some()
+            || self.state.call.is_some()
             || self.with_cage(ai, now_ms, held, |mob| {
                 ai.names
                     .enable_stagger
@@ -4844,8 +4872,12 @@ impl TreeMind {
         held: Option<&HeldEffects>,
         thought: &mut Thought,
     ) {
+        self.follow_call(ai, at, now_ms, thought);
         if self.state.own_move.is_some() {
             self.follow_effects(ai, now_ms, held);
+            return;
+        }
+        if self.state.call.is_some() {
             return;
         }
         let own_moves = ai.own_moves(self.state.archetype);
@@ -4879,10 +4911,82 @@ impl TreeMind {
         }
     }
 
+    /// the script of a fight calls the moves `names`, one after the other, on `at` (`None`: its
+    /// target). the first starts in the next step in the place of all that plays, or when it
+    /// `waits` after the attack that plays. each ends with its fragment, a loop at the next call.
+    /// after the last one the tree goes on when the call `frees` it, else the mob stands and waits
+    /// for the next call. no names and `frees` ends the loop that plays. `false`: a name is not in
+    /// its grid
+    pub fn call_moves(
+        &mut self,
+        ai: &MobAi,
+        names: &[&str],
+        at: Option<u64>,
+        (waits, frees): (bool, bool),
+    ) -> bool {
+        let moves: Option<VecDeque<u32>> = names
+            .iter()
+            .map(|name| ai.named(self.state.archetype, ai.data().name_id(name)))
+            .collect();
+        let Some(moves) = moves else {
+            return false;
+        };
+        self.state.called = Some(Call {
+            moves,
+            at,
+            waits,
+            frees,
+        });
+        self.state.next_tick_ms = 0;
+        true
+    }
+
+    /// the script of a fight sets or takes off the mob's tag `name`
+    pub fn set_tag(&mut self, ai: &MobAi, name: &str, on: bool) {
+        if let Some(tag) = ai.data().name_id(name) {
+            self.brain.set_tag(tag, on);
+        }
+    }
+
+    /// whether an attack of its tree plays
+    fn attacks(&self, ai: &MobAi) -> bool {
+        let data = ai.data();
+        self.brain.running_leaves(data).any(|leaf| {
+            let node = data.node(leaf);
+            !node.interruptable && matches!(node.kind, NodeKind::Cage(_))
+        })
+    }
+
+    /// the newest call takes the place of the one that plays, and the next move of the call that
+    /// plays starts when none does
+    fn follow_call(&mut self, ai: &MobAi, at: Position, now_ms: u64, thought: &mut Thought) {
+        let ready = self.state.called.as_ref().is_some_and(|called| {
+            !called.waits || self.state.own_move.is_some() || !self.attacks(ai)
+        });
+        if ready {
+            if let Some(playing) = self.state.own_move {
+                self.reaction(ai, at, now_ms, playing, None);
+            }
+            self.state.call = self.state.called.take();
+        }
+        if self.state.own_move.is_some() {
+            return;
+        }
+        let Some(call) = self.state.call.as_mut() else {
+            return;
+        };
+        match call.moves.pop_front() {
+            Some(action) => self.start_own_move(ai, at, now_ms, action, thought),
+            None if call.frees => self.state.call = None,
+            None => {}
+        }
+    }
+
     /// The move of its own `action` of the mob at `at` starts at `now_ms`, when the length of its
-    /// fragment is known: a reaction that plays ends, the tree's plan stops, its tags apply, its
-    /// triggers run, its damage windows open and its animation moves the body, until its fragment
-    /// is done ([`CageAction::end_offset_s`]).
+    /// fragment is known or a fight's script called it ([`Self::call_moves`]): a reaction that
+    /// plays ends, the tree's plan stops, its tags apply, its triggers run, its damage windows open
+    /// and its animation moves the body, until its fragment is done
+    /// ([`CageAction::end_offset_s`]).
     fn start_own_move(
         &mut self,
         ai: &MobAi,
@@ -4894,11 +4998,15 @@ impl TreeMind {
         let Some(cage) = ai.cage_action(action) else {
             return;
         };
-        let (Some(length_ms), Some(offset_s)) =
-            (self.entry_length_ms(&cage.variants), cage.end_offset_s)
-        else {
+        let length_ms = self.entry_length_ms(&cage.variants);
+        let called = self.state.call.is_some();
+        if !called && (length_ms.is_none() || cage.end_offset_s.is_none()) {
             return;
-        };
+        }
+        let offset_s = cage.end_offset_s.unwrap_or_else(|| {
+            let completion = cage.completion.as_ref();
+            completion.map_or(0.0, |completion| completion.default_offset_s)
+        });
         if let Some(reaction) = self.state.reaction_action {
             self.reaction(ai, at, now_ms, reaction, None);
         }
@@ -4909,10 +5017,10 @@ impl TreeMind {
             reason = "an offset of a few seconds"
         )]
         let offset_ms = (offset_s * MS_PER_SECOND_F32).round() as u64;
-        let ends_ms = now_ms + length_ms.saturating_sub(offset_ms);
+        let ends_ms = length_ms.map(|length_ms| now_ms + length_ms.saturating_sub(offset_ms));
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.start_triggers(ai, cage, thought);
-        self.state.reaction_until_ms = Some(ends_ms);
+        self.state.reaction_until_ms = ends_ms;
         self.state.own_move = Some(action);
         self.state.serial = self.state.serial.wrapping_add(1);
         self.state.engine_move = Some((
@@ -4928,10 +5036,11 @@ impl TreeMind {
         self.state.end_attack();
         self.state.turn = None;
         self.state
-            .open_body(ai, self.brain.tags(), cage, now_ms, Some(ends_ms));
+            .open_body(ai, self.brain.tags(), cage, now_ms, ends_ms);
         tracing::debug!(
             archetype = self.state.archetype,
             action = ai.name(cage.action),
+            called,
             "mob move of its own"
         );
     }
@@ -5501,6 +5610,8 @@ impl TreeMind {
         state.shown = None;
         state.engine_move = None;
         state.own_move = None;
+        state.called = None;
+        state.call = None;
         state.effect_run = None;
         state.engine_runs.clear();
         state.blocking = false;
@@ -5650,8 +5761,8 @@ impl TreeMind {
         }
         // A plan that ends at once after an action of the sim is planned again after the
         // action ([`Brain::tick`]). A move of its own keeps the tree still
-        // ([`CageAction::own_move`]).
-        let plans = if self.state.own_move.is_some() {
+        // ([`CageAction::own_move`]), and so does a fight's script.
+        let plans = if self.state.own_move.is_some() || self.state.call.is_some() {
             0
         } else {
             MAX_PLANS_PER_TICK
@@ -11277,6 +11388,88 @@ mod tests {
         assert_eq!(mind.take_status_changes(), [(marked, true)]);
         mind.step(&ai, &mut at, &in_stun(STARTS_MS + 900));
         assert_eq!(mind.take_status_changes(), [(marked, false)]);
+    }
+
+    /// retail recording 1010: the Heiress of the raid played `Intro` for 6.6 s, then her loop
+    /// `Idle` with no gap, and her tree did nothing until her script let her go
+    #[test]
+    fn a_called_move_plays_at_once_and_the_loop_after_it_holds_the_mob() {
+        use super::test_support::{test_ai_with, test_stagger_ai_data};
+        const INTRO: &str = "Intro_CAGE_Task";
+        const IDLE: &str = "Idle_CAGE_Task";
+        const INTRO_S: f32 = 7.0;
+        const OFFSET_S: f32 = 0.4;
+        const INTRO_MS: u64 = 6_600;
+        const LONG_MS: u64 = 60_000;
+        let mut data = test_stagger_ai_data();
+        let grid = data.archetypes[0].grid.expect("a grid") as usize;
+        let [intro, idle] = [
+            (INTRO, FragmentLength::Seconds(INTRO_S)),
+            (IDLE, FragmentLength::Loops),
+        ]
+        .map(|(text, length)| {
+            data.names.push(text.to_owned());
+            let name = u32::try_from(data.names.len() - 1).expect("name id");
+            let index = u32::try_from(data.cage_actions.len()).expect("action index");
+            let mut cage = data.cage_actions[0].clone();
+            cage.action = name;
+            cage.fragment = name;
+            cage.fragment_cases = Vec::new();
+            cage.variants = vec![FragmentVariant {
+                tags: Vec::new(),
+                frag_tags: Vec::new(),
+                length,
+                windows: Vec::new(),
+                root_motion: None,
+            }];
+            cage.end_offset_s = Some(OFFSET_S);
+            data.cage_actions.push(cage);
+            data.grids[grid].actions.push((name, index));
+            name
+        });
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let around = |now_ms| Surroundings {
+            now_ms,
+            seen: &[],
+            ground: &ground,
+            health_share: 1.0,
+            entity: 1,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        assert!(!mind.call_moves(&ai, &["No_Such_Move"], None, (false, false)));
+        assert!(mind.call_moves(&ai, &[INTRO, IDLE], None, (false, false)));
+        mind.step(&ai, &mut at, &around(0));
+        assert_eq!(mind.engine_fragment(), Some(intro));
+        assert!(mind.holds_stagger(&ai, 0, None), "no hit reels it");
+        mind.step(&ai, &mut at, &around(INTRO_MS - 1));
+        assert_eq!(mind.engine_fragment(), Some(intro));
+        mind.step(&ai, &mut at, &around(INTRO_MS));
+        assert_eq!(mind.engine_fragment(), Some(idle), "with no gap");
+        mind.step(&ai, &mut at, &around(LONG_MS));
+        assert_eq!(mind.engine_fragment(), Some(idle), "a loop has no end");
+        assert_eq!(at, START, "it stands");
+
+        // a new call takes the place of the loop, and then the tree is free
+        assert!(mind.call_moves(&ai, &[INTRO], None, (false, true)));
+        mind.step(&ai, &mut at, &around(LONG_MS + 1));
+        assert_eq!(mind.engine_fragment(), Some(intro));
+        mind.step(&ai, &mut at, &around(LONG_MS + 1 + INTRO_MS));
+        assert_eq!(mind.engine_fragment(), None);
+        assert!(mind.state.call.is_none(), "free");
+
+        // no moves and free: the loop ends at once
+        assert!(mind.call_moves(&ai, &[IDLE], None, (false, false)));
+        mind.step(&ai, &mut at, &around(2 * LONG_MS));
+        assert_eq!(mind.engine_fragment(), Some(idle));
+        assert!(mind.call_moves(&ai, &[], None, (false, true)));
+        mind.step(&ai, &mut at, &around(2 * LONG_MS + 1));
+        assert_eq!(mind.engine_fragment(), None);
+        assert!(mind.state.call.is_none());
     }
 
     /// One retail guard sequence: the attacker's weapon, its blocked hits (seconds after the
