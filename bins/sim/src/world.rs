@@ -18700,24 +18700,23 @@ pub(crate) mod tests {
                     joints: vec![PoseCurve(0, false)],
                     duration_ms: 1_000,
                 }],
+                clips: vec![vec![PoseClip {
+                    start_ms: 0,
+                    from_ms: 0,
+                    speed_milli: 1_000,
+                    looped: true,
+                    choices: vec![PoseChoice {
+                        track: 0,
+                        pace_mm_s: 0,
+                    }],
+                }]],
+                entries: vec![vec![PoseEntry {
+                    needs: Vec::new(),
+                    clips: Some(0),
+                }]],
                 sets: vec![PoseSet {
                     fallbacks: Vec::new(),
-                    fragments: std::collections::BTreeMap::from([(
-                        IDLE,
-                        vec![PoseEntry {
-                            needs: Vec::new(),
-                            clips: Some(vec![PoseClip {
-                                start_ms: 0,
-                                from_ms: 0,
-                                speed_milli: 1_000,
-                                looped: true,
-                                choices: vec![PoseChoice {
-                                    track: 0,
-                                    pace_mm_s: 0,
-                                }],
-                            }]),
-                        }],
-                    )]),
+                    fragments: std::collections::BTreeMap::from([(IDLE, 0)]),
                 }],
                 creatures: vec![PosedCreature {
                     asset: String::new(),

@@ -21,7 +21,7 @@ use crate::creature_animations::TagRow;
 use crate::layout::write_atomic;
 
 /// The first bytes of the file; the digits count its format.
-pub const MAGIC: &[u8; 8] = b"NWPOSE03";
+pub const MAGIC: &[u8; 8] = b"NWPOSE04";
 /// Samples of a clip per second.
 pub const STEPS_PER_S: f32 = 15.0;
 /// The values of one joint in one sample: rotation x, y, z, w and translation x, y, z.
@@ -62,7 +62,7 @@ pub enum CreaturePosesError {
 }
 
 /// The samples of one joint in one clip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct PoseCurve(
     /// Its first sample, counted in samples of [`JOINT_VALUES`] values.
     pub u32,
@@ -71,7 +71,7 @@ pub struct PoseCurve(
 );
 
 /// One sampled clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct PoseTrack {
     /// Its samples: one each step, and one at its end.
     pub steps: u32,
@@ -82,7 +82,7 @@ pub struct PoseTrack {
 }
 
 /// One clip a clip name can play: a `.caf` itself, or one example of a blend space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct PoseChoice {
     /// Its track.
     pub track: u32,
@@ -91,7 +91,7 @@ pub struct PoseChoice {
 }
 
 /// One clip of the first animation layer of a fragment option.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct PoseClip {
     /// When it starts, after the fragment starts.
     pub start_ms: u32,
@@ -107,7 +107,7 @@ pub struct PoseClip {
 
 /// The bits of the tag state that one tag of an entry needs: the byte, the mask of its group and
 /// the value in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct TagNeed(pub u8, pub u8, pub u8);
 
 impl TagNeed {
@@ -131,17 +131,18 @@ impl TagNeed {
 }
 
 /// One entry of a fragment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct PoseEntry {
     /// The tags it needs.
     pub needs: Vec<TagNeed>,
-    /// Its clips; `None` for an entry without one.
-    pub clips: Option<Vec<PoseClip>>,
+    /// Its clips, as a place in [`PoseIndex::clips`]; `None` for an entry without one.
+    pub clips: Option<u32>,
 }
 
-/// The clips of the option of `entries` that an entry of last byte `tail` plays for the tag state
-/// `tags`: Mannequin picks among the entries whose every tag is on, those with the most tags.
-fn option_for<'a>(entries: &'a [PoseEntry], tail: u8, tags: &[u8]) -> Option<&'a [PoseClip]> {
+/// The clips ([`PoseEntry::clips`]) of the option of `entries` that an entry of last byte `tail`
+/// plays for the tag state `tags`: Mannequin picks among the entries whose every tag is on, those
+/// with the most tags.
+fn option_for(entries: &[PoseEntry], tail: u8, tags: &[u8]) -> Option<u32> {
     let fits = |entry: &&PoseEntry| entry.needs.iter().all(|need| need.holds(tags));
     let most = entries
         .iter()
@@ -155,7 +156,7 @@ fn option_for<'a>(entries: &'a [PoseEntry], tail: u8, tags: &[u8]) -> Option<&'a
             .filter(|entry| entry.needs.len() == most)
     };
     let option = usize::from(tail).checked_rem(options().count())?;
-    options().nth(option)?.clips.as_deref()
+    options().nth(option)?.clips
 }
 
 /// The fragments that creatures of one skeleton, database and tag definition play.
@@ -164,8 +165,8 @@ pub struct PoseSet {
     /// The fragments (numbers in the controller definitions) that stand in for one without a
     /// clip, the first that has one.
     pub fallbacks: Vec<u16>,
-    /// The entries of each fragment number, in file order.
-    pub fragments: BTreeMap<u16, Vec<PoseEntry>>,
+    /// The entries of each fragment number, as a place in [`PoseIndex::entries`].
+    pub fragments: BTreeMap<u16, u32>,
 }
 
 /// The pose data of one creature.
@@ -185,6 +186,10 @@ pub struct PosedCreature {
 pub struct PoseIndex {
     /// The sampled clips.
     pub tracks: Vec<PoseTrack>,
+    /// The clip lists of the entries: many entries play the same one.
+    pub clips: Vec<Vec<PoseClip>>,
+    /// The entry lists of the fragments, each in file order: many sets share one.
+    pub entries: Vec<Vec<PoseEntry>>,
     /// The fragment sets.
     pub sets: Vec<PoseSet>,
     /// The creatures.
@@ -289,10 +294,21 @@ impl PoseTable {
                     (u64::from(at) + samples) * JOINT_VALUES as u64 <= values.len() as u64
                 })
         });
-        let known = index
-            .creatures
-            .iter()
-            .all(|creature| (creature.set as usize) < index.sets.len());
+        let entries_known = index.entries.iter().flatten().all(|entry| {
+            entry
+                .clips
+                .is_none_or(|clips| (clips as usize) < index.clips.len())
+        });
+        let known = entries_known
+            && index.sets.iter().all(|set| {
+                set.fragments
+                    .values()
+                    .all(|&entries| (entries as usize) < index.entries.len())
+            })
+            && index
+                .creatures
+                .iter()
+                .all(|creature| (creature.set as usize) < index.sets.len());
         if !whole || !known {
             return Err(CreaturePosesError::Format);
         }
@@ -372,7 +388,11 @@ impl CreaturePose {
         let set = &self.table.index.sets[creature.set as usize];
         let clips = std::iter::once(fragment)
             .chain(set.fallbacks.iter().copied())
-            .find_map(|number| option_for(set.fragments.get(&number)?, tail, tags));
+            .find_map(|number| {
+                let entries = *set.fragments.get(&number)?;
+                option_for(self.table.index.entries.get(entries as usize)?, tail, tags)
+            })
+            .and_then(|clips| self.table.index.clips.get(clips as usize));
         let sample = clips.and_then(|clips| self.sample(clips, time_s, speed_mps));
         creature
             .joints
@@ -495,24 +515,18 @@ mod tests {
                     // still through its second: one sample
                     track(PoseCurve(turned, false), steps, DURATION_MS),
                 ],
+                clips: vec![
+                    vec![clip(vec![choice(0, 0)], false)],
+                    vec![clip(vec![choice(1, 0)], false)],
+                    vec![clip(vec![choice(0, 0), choice(1, 3_000)], true)],
+                ],
+                entries: vec![
+                    vec![entry(&[], 0), entry(&[ALERTED], 1)],
+                    vec![entry(&[], 2)],
+                ],
                 sets: vec![PoseSet {
                     fallbacks: vec![IDLE],
-                    fragments: BTreeMap::from([
-                        (
-                            IDLE,
-                            vec![
-                                entry(&[], vec![clip(vec![choice(0, 0)], false)]),
-                                entry(&[ALERTED], vec![clip(vec![choice(1, 0)], false)]),
-                            ],
-                        ),
-                        (
-                            WALK,
-                            vec![entry(
-                                &[],
-                                vec![clip(vec![choice(0, 0), choice(1, 3_000)], true)],
-                            )],
-                        ),
-                    ]),
+                    fragments: BTreeMap::from([(IDLE, 0), (WALK, 1)]),
                 }],
                 creatures: vec![PosedCreature {
                     asset: ASSET.to_owned(),

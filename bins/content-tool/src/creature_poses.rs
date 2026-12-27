@@ -2,6 +2,7 @@
 //! The pose table of the creatures with hit volumes ([`nw_content::creature_poses`]): every clip
 //! of the first animation layer of their fragments, sampled on the joints that carry volumes.
 
+use std::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::creature_poses::{
@@ -64,6 +65,9 @@ pub(crate) fn pose_table(
         table: PoseTable::default(),
         tracks: HashMap::new(),
         curves: HashMap::new(),
+        track_places: HashMap::new(),
+        clip_places: HashMap::new(),
+        entry_places: HashMap::new(),
     };
     let mut sets = HashMap::new();
     for slice in slices {
@@ -100,12 +104,34 @@ pub(crate) fn pose_table(
 /// A sampled track and the pace of its root, by character and clip name.
 type Tracks<'a> = HashMap<(&'a str, String), Option<PoseChoice>>;
 
+/// The place of each value of a list of the table: equal values are kept once. Many characters
+/// sample a clip to the same track, and many sets play the same entries.
+type Places<T> = HashMap<T, u32>;
+
+/// The place of `value` in `list`, added to it when it has none yet.
+fn place_of<T: Clone + Eq + Hash>(
+    list: &mut Vec<T>,
+    places: &mut Places<T>,
+    value: T,
+) -> Option<u32> {
+    if let Some(&place) = places.get(&value) {
+        return Some(place);
+    }
+    let place = u32::try_from(list.len()).ok()?;
+    list.push(value.clone());
+    places.insert(value, place);
+    Some(place)
+}
+
 struct Builder<'a> {
     clips: &'a HashMap<String, ClipBytes>,
     lengths: &'a ClipLengths,
     table: PoseTable,
     tracks: Tracks<'a>,
     curves: Curves,
+    track_places: Places<PoseTrack>,
+    clip_places: Places<Vec<PoseClip>>,
+    entry_places: Places<Vec<PoseEntry>>,
 }
 
 /// The first sample of each run of samples in the table.
@@ -161,12 +187,20 @@ impl<'a> Builder<'a> {
                     .entries(name)
                     .filter_map(|fragment| {
                         let needs = fragment.tags.iter().map(need).collect::<Option<_>>()?;
-                        let clips = self.option(slice.character, joints, fragment);
+                        let clips = self.option(slice.character, joints, fragment).and_then(|clips| {
+                            let index = &mut self.table.index;
+                            place_of(&mut index.clips, &mut self.clip_places, clips)
+                        });
                         Some(PoseEntry { needs, clips })
                     })
                     .collect();
                 if entries.iter().any(|entry| entry.clips.is_some()) {
-                    fragments.insert(number, entries);
+                    let index = &mut self.table.index;
+                    if let Some(place) =
+                        place_of(&mut index.entries, &mut self.entry_places, entries)
+                    {
+                        fragments.insert(number, place);
+                    }
                 }
             }
         }
@@ -299,8 +333,7 @@ impl<'a> Builder<'a> {
             .into_iter()
             .map(|column| keep_curve(&mut self.table.values, &mut self.curves, column))
             .collect::<Option<Vec<_>>>()?;
-        let track = u32::try_from(self.table.index.tracks.len()).ok()?;
-        self.table.index.tracks.push(PoseTrack {
+        let sampled = PoseTrack {
             steps,
             joints: curves,
             duration_ms: {
@@ -309,7 +342,9 @@ impl<'a> Builder<'a> {
                 let ms = (f64::from(duration_s) * MS_PER_S).round() as u32;
                 ms
             },
-        });
+        };
+        let tracks = &mut self.table.index.tracks;
+        let track = place_of(tracks, &mut self.track_places, sampled)?;
         Some(PoseChoice { track, pace_mm_s })
     }
 }
@@ -373,8 +408,8 @@ mod tests {
         let lengths = ClipLengths::resolved(&HashMap::new());
         let table = pose_table(&[slice], &HashMap::new(), &lengths);
         assert_eq!(table.index.creatures[0].joints, vec![Some(0), None]);
-        let options = &table.index.sets[0].fragments[&1];
-        let clips = options[0].clips.as_deref().expect("clips");
+        let options = &table.index.entries[table.index.sets[0].fragments[&1] as usize];
+        let clips = &table.index.clips[options[0].clips.expect("clips") as usize];
         assert_eq!(clips.len(), 1, "one clip: the upper body layer is left out");
         assert_eq!(table.index.sets[0].fallbacks, vec![1]);
         let pose = CreaturePose::of_table(table).next().expect("a creature").1;
