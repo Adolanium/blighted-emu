@@ -3257,12 +3257,13 @@ impl Tour {
         let left = self
             .floor
             .map(|floor| (floor, distance(scene.here, floor)))
-            .filter(|(_, left_m)| *left_m > FLOOR_ARRIVE_M)
-            .filter(|_| scene.now_ms.saturating_sub(since_ms) < OFF_A_THING_MS);
-        let Some((floor, left_m)) = left else {
+            .filter(|(_, left_m)| *left_m > FLOOR_ARRIVE_M);
+        // out of time it goes on, and tries again only after it was on the floor
+        let gives_up = scene.now_ms.saturating_sub(since_ms) >= OFF_A_THING_MS;
+        if left.is_none() || gives_up && !over_floor {
             self.off_since_ms = None;
-            return None;
-        };
+        }
+        let (floor, left_m) = left.filter(|_| !gives_up)?;
         let part = (STRAIGHT_M / left_m).min(1.0);
         let [x, y] = scene.here;
         let to = [x + (floor[0] - x) * part, y + (floor[1] - y) * part];
@@ -4238,6 +4239,23 @@ mod tests {
             None,
             "it goes on where it cannot get off"
         );
+        let mut tour = Tour::default();
+        let late = then + OFF_A_THING_MS;
+        let mut walks = |world: &World, here: [f32; 2], now_ms: u64| {
+            let scene = Scene {
+                world,
+                here,
+                now_ms,
+                near: &[],
+            };
+            tour.off_a_thing(&scene).is_some()
+        };
+        assert!(!walks(&on_floor, FLOOR, 0));
+        assert!(walks(&on_beam, BEAM, then));
+        assert!(!walks(&on_beam, BEAM, late));
+        assert!(!walks(&on_beam, BEAM, late + 1), "no new try from there");
+        assert!(!walks(&on_floor, FLOOR, late + 2));
+        assert!(walks(&on_beam, BEAM, late + 3), "it was on the floor");
     }
 
     #[test]
