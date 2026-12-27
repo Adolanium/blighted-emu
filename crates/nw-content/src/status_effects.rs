@@ -644,11 +644,17 @@ impl StatusEffectRule {
             || self.stamina != 0.0
     }
 
-    /// the health that it gives a holder of `max_health` as it comes, below 0 a loss, when it does
-    /// so once and is over
-    pub fn health_at_once(&self, max_health: f64) -> Option<f64> {
-        let health = self.health + self.health_share * max_health;
-        (self.instant && self.tick_ms.is_none() && health != 0.0).then_some(health)
+    /// the health that one change gives a holder of `max_health`, below 0 a loss, before
+    /// potency and heal mods; `hit_amount` is the hit that applied it
+    pub fn health_per_change(&self, max_health: f64, hit_amount: f64) -> f64 {
+        self.health + self.health_share * max_health + self.hit_share * hit_amount
+    }
+
+    /// whether it changes health as it comes: it has no time and no tick
+    pub fn pays_at_once(&self) -> bool {
+        self.instant
+            && self.tick_ms.is_none()
+            && (self.health != 0.0 || self.health_share != 0.0 || self.hit_share != 0.0)
     }
 }
 
@@ -1466,7 +1472,9 @@ mod tests {
                 ..StatusEffectSource::default()
             });
             let rule = rules.by_id("AI_CorruptedLeviathan_EyeballDamage_Tentacle");
-            rule.expect("rule").health_at_once(ARM_HEALTH)
+            let rule = rule.expect("rule");
+            rule.pays_at_once()
+                .then(|| rule.health_per_change(ARM_HEALTH, 0.0))
         };
         let change = eye(0.0, Some(0.0)).expect("a change");
         assert!((change + LOSS).abs() < 0.1, "{change}");

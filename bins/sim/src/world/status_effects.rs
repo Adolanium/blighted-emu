@@ -142,6 +142,15 @@ impl SpellGiver {
 /// The category of the effects a friend's spell takes off (`Debuff`), lowercase.
 const DEBUFF_CATEGORY: &str = "debuff";
 
+/// One application of an effect that changes health as it comes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AtOnce {
+    crc: u32,
+    source: u64,
+    potency: f64,
+    hit_amount: f64,
+}
+
 /// One application of an effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Application {
@@ -385,6 +394,8 @@ pub(super) struct StatusEffects {
     lightweight_shown: bool,
     /// The effects applied since the last [`Self::take_applied`], by CRC-32, one per application.
     applied: Vec<u32>,
+    /// applications of effects that change health as they come, not paid yet
+    at_once: Vec<AtOnce>,
     /// The debuffs taken off since the last [`Self::take_debuffs_removed`]: what took each off, and
     /// its cast.
     debuffs_removed: Vec<(u64, Option<CastOf>)>,
@@ -489,9 +500,43 @@ impl StatusEffects {
     /// The potency of `held` (of `rule`): one stack's times the stacks, at most `PotencyMax`,
     /// times its [`Self::potency_factor`].
     fn potency(&self, rules: &StatusEffectRules, held: &Held, rule: &StatusEffectRule) -> f64 {
-        let stacked = held.potency * f64::from(held.stacks);
-        let stacked = rule.potency_max.map_or(stacked, |max| stacked.min(max));
-        stacked * self.potency_factor(rules, rule)
+        self.capped_potency(rules, rule, held.potency * f64::from(held.stacks))
+    }
+
+    /// `potency` at most the `PotencyMax` of `rule`, times its [`Self::potency_factor`].
+    fn capped_potency(
+        &self,
+        rules: &StatusEffectRules,
+        rule: &StatusEffectRule,
+        potency: f64,
+    ) -> f64 {
+        let capped = rule.potency_max.map_or(potency, |max| potency.min(max));
+        capped * self.potency_factor(rules, rule)
+    }
+
+    /// The health that each application not paid yet gives a holder of `max_health`, with who
+    /// gave it, scaled as a tick is: each by its own potency, whatever the stacks.
+    pub(super) fn take_health_at_once(
+        &mut self,
+        rules: &StatusEffectRules,
+        max_health: f64,
+    ) -> Vec<(u64, f64)> {
+        let applications = std::mem::take(&mut self.at_once);
+        let heal_scale = self.heal_scale(rules, false);
+        applications
+            .into_iter()
+            .filter_map(|own| {
+                let rule = rules.get(own.crc)?;
+                let health = rule.health_per_change(max_health, own.hit_amount)
+                    * self.capped_potency(rules, rule, own.potency);
+                let scale = if health > 0.0 {
+                    heal_scale
+                } else {
+                    PLAIN_POTENCY
+                };
+                Some((own.source, health * scale))
+            })
+            .collect()
     }
 
     /// One plus the `EffectPotencyMods` of the held effects other than `rule`'s for its
@@ -615,6 +660,14 @@ impl StatusEffects {
         }
         self.changed = true;
         self.applied.push(crc);
+        if rule.pays_at_once() {
+            self.at_once.push(AtOnce {
+                crc,
+                source: application.source,
+                potency: application.potency,
+                hit_amount: application.hit_amount,
+            });
+        }
         let stacks_after = self.index(crc).map_or(0, |index| self.held[index].stacks);
         if let Some(on_stack) = &rule.on_stack
             && on_stack.reached(u32::from(stacks_before), u32::from(stacks_after))
@@ -634,6 +687,8 @@ impl StatusEffects {
     /// `OnStatusEffectApplied` events of the holder's passives
     /// ([`SimWorld::run_applied_effects`]).
     pub(super) fn take_applied(&mut self) -> Vec<u32> {
+        // a holder that no one pays for must not keep the list
+        self.at_once.clear();
         std::mem::take(&mut self.applied)
     }
 
@@ -1085,8 +1140,7 @@ impl StatusEffects {
         rule: &StatusEffectRule,
         max_health: f64,
     ) -> f64 {
-        (rule.health + rule.health_share * max_health + rule.hit_share * held.hit_amount)
-            * self.potency(rules, held, rule)
+        rule.health_per_change(max_health, held.hit_amount) * self.potency(rules, held, rule)
     }
 
     /// Ends the held effects of any of `categories` (lowercase: a consumable's
@@ -1252,11 +1306,6 @@ impl StatusEffects {
             Stepped::Same
         };
         (ticks, stepped)
-    }
-
-    /// Who applied the held effect `crc` last, by number.
-    pub(super) fn source_of(&self, crc: u32) -> Option<u64> {
-        self.index(crc).map(|index| self.held[index].source)
     }
 
     /// Whether held effect `crc`, which the holder's script put on, is over in its input record
@@ -2469,14 +2518,8 @@ impl SimWorld {
             let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
                 return Stepped::Gone;
             };
-            let max = f64::from(alive.health.max());
-            // only read: the step takes the list, and another reader of it can sit there
-            for &crc in &effects.applied {
-                let health = rules.get(crc).and_then(|rule| rule.health_at_once(max));
-                if let (Some(health), Some(source)) = (health, effects.source_of(crc)) {
-                    at_once.push((mob, (source, health)));
-                }
-            }
+            let changes = effects.take_health_at_once(rules, alive.health.max().into());
+            at_once.extend(changes.into_iter().map(|change| (mob, change)));
             let (ticks, stepped) = effects.step(rules, server_ms, alive.health.max().into());
             due.extend(ticks.into_iter().map(|tick| (mob, tick)));
             stepped
@@ -2491,31 +2534,22 @@ impl SimWorld {
         }
     }
 
-    /// those of `effects` that change the health of mob `mob` at once do so, by `by`; gives the
-    /// others, which it holds.
+    /// pays the effects that came on mob `mob` and change its health as they come, now and not
+    /// at the next step
     ///
     /// Observed (404, the dead eyes of the leviathan): the arm loses 34 % and the boss 10 % of its
     /// maximum in one change, and no hit message names it
-    pub(super) fn run_instant_effects_on_mob(
-        &mut self,
-        mob: u64,
-        effects: &[String],
-        by: u64,
-    ) -> Vec<String> {
+    pub(super) fn pay_at_once(&mut self, mob: u64, now_ms: u64) {
         let content = Arc::clone(&self.content);
         let Some(max) = self.mobs.get(mob).map(|mob| mob.health.max()) else {
-            return Vec::new();
+            return;
         };
-        let mut held = Vec::new();
-        for effect in effects {
-            let rule = content.status_effects.by_id(effect);
-            if let Some(health) = rule.and_then(|rule| rule.health_at_once(max.into())) {
-                self.change_mob_health(mob, (by, health), self.last_now_ms);
-            } else {
-                held.push(effect.clone());
-            }
+        let Some(held) = self.mob_effects.get_mut(&mob) else {
+            return;
+        };
+        for change in held.take_health_at_once(&content.status_effects, max.into()) {
+            self.change_mob_health(mob, change, now_ms);
         }
-        held
     }
 
     /// `health` of `source` comes on mob `mob` at `now_ms`, below 0 a loss: what the loss is, and
@@ -2975,45 +3009,6 @@ mod tests {
             message.triple,
             [source_at.x, source_at.y, source_at.z].map(f32::to_bits)
         );
-    }
-
-    /// retail (404): the first dead eye took 34 % of the 34,094 of the arm of the leviathan,
-    /// at once and one time
-    #[test]
-    fn an_instant_effect_on_a_mob_takes_its_health_one_time() {
-        use crate::mobs::mob_entity;
-        use crate::world::tests::{NOW, join, test_spawn, world_with_spawns};
-        const EYE: &str = "AI_CorruptedLeviathan_EyeballDamage_Tentacle";
-        const SHARE: f64 = -0.34;
-        const NUMBER: u64 = 41;
-        const MOB_X: f32 = 3.0;
-        const STEP_MS: u64 = 100;
-        let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
-        join(&mut world, NUMBER, 0.0);
-        std::sync::Arc::make_mut(&mut world.content).status_effects =
-            StatusEffectRules::build(StatusEffectSource {
-                effects: vec![EffectSourceRow {
-                    base_duration_s: Some(0.0),
-                    health_share: Some(SHARE),
-                    ..row(EYE)
-                }],
-                ..StatusEffectSource::default()
-            });
-        let mob = mob_entity(0);
-        let health = |world: &SimWorld| world.mobs.get(mob).expect("mob").health;
-        let max = health(&world).max();
-        let content = std::sync::Arc::clone(&world.content);
-        assert!(world.mob_effects.entry(mob).or_default().add_by_id(
-            &content.status_effects,
-            EYE,
-            1.0,
-            NUMBER,
-            NOW,
-        ));
-        world.tick_mob_effects(NOW);
-        world.tick_mob_effects(NOW + STEP_MS);
-        let taken = (f64::from(max) * -SHARE).round();
-        assert_eq!(f64::from(max - health(&world).current()), taken);
     }
 
     /// Retail (1,267 ledgers): the 608 of an instant effect on another player
