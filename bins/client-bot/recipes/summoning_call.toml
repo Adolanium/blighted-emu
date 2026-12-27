@@ -1,0 +1,31 @@
+name = "summoning_call"
+action = "summoning_call"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/opr_match_4-cefc1103dc3bed11/opr_match_4/dtls/ledger.bin"
+connection = "2420681705408:0"
+from_ms = 1782163744256
+to_ms = 1782163744320
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the circle takes a stone (interaction kind 53, @ui_outpost_rush_summoning_circle; mask bit 8 names the object, with the item and the action), under the interaction of the open choice; the server takes it (3743, status 1) at 724.545 s of the ledger and the bear is first seen at 724.6 s; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 315 aim_shoot_hold, 359 aim_shoot_depressed, 439 rotate_character, 536 fishing_primary_hold"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 315, 359, 439, 536]
+stretch = false

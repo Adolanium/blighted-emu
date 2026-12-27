@@ -973,8 +973,9 @@ fn enemy_places(level: &LevelRecords) -> Vec<[f32; 2]> {
     places
 }
 
-/// The items a player brings to the structures of a level of Outpost Rush, and the one its
-/// armories take; none in any other level.
+/// The items a player brings to the structures of a level of Outpost Rush, the one its armories
+/// take, the structure a bot buys there and the stones of its summoning circles; none in any other
+/// level.
 fn match_resources(level: &str) -> &'static [&'static str] {
     const OUTPOST_RUSH_LEVELS: &str = "nw_opr_";
     if level.starts_with(OUTPOST_RUSH_LEVELS) {
@@ -983,6 +984,10 @@ fn match_resources(level: &str) -> &'static [&'static str] {
             "OutpostRushOre",
             "OutpostRushRawhide",
             "OutpostRushAzothEssence",
+            "OR_Bulwark",
+            "OR_SummonStoneBear",
+            "OR_SummonStoneWraiths",
+            "OR_SummonStoneBrute",
         ]
     } else {
         &[]

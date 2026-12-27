@@ -1482,12 +1482,13 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         // 47 `Arcana-Card-18` 1793365921857 ms, 40 of 40, 40 ms;
         // 54 CAP-0089 1793943093445 ms, 3 of 3, 167 ms ([`desk_access`]);
         // 76 `opr_match_4` 1782163742406 ms, 1 of 1, 46 ms;
+        // 53 with a stone, the same circle, 1782163744274 ms, 1 of 1;
         // 62 `fort-equipements-territory` 1782906268416 ms, 17 of 17, 34 ms.
         "interact" | "talk" | "talk_topic" | "use_inn" | "use_object" | "give_resources"
         | "storage_open" | "use_storage" | "town_board_open" | "use_town_board"
         | "faction_board_open" | "trading_post_open" | "use_trading_post" | "territory_board"
-        | "camp_edit" | "add_to_journal" | "read_lore" | "summoning_circle" | "siege_build"
-        | DESK_RECIPE => {
+        | "camp_edit" | "add_to_journal" | "read_lore" | "summoning_circle" | "summoning_call"
+        | "siege_build" | DESK_RECIPE => {
             return came(Sign::Interaction);
         }
         // `99a_msq_15` 1790416404307 ms, 34 of 34, 36 ms; the lobby counts: `join_covenant`

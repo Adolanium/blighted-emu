@@ -56,7 +56,7 @@ use crate::ways::{Goal, Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 315] = [
+pub const ACTIONS: [&str; 317] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -284,7 +284,9 @@ pub const ACTIONS: [&str; 315] = [
     "storage_put_class",
     "storage_take",
     "storage_take_class",
+    "summoning_call",
     "summoning_circle",
+    "summoning_close",
     "swim_dash",
     "trade_equip",
     "trade_unequip",

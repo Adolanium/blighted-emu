@@ -1,0 +1,65 @@
+name = "summoning_close"
+action = "summoning_close"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/opr_match_4-cefc1103dc3bed11/opr_match_4/dtls/ledger.bin"
+connection = "2420681705408:0"
+from_ms = 1782163744330
+to_ms = 1782163744549
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "the choice of the circle closes (interaction kind 76, @ui_outpost_rush_summoning_circle; mask bit 8 names the object): 2473; recorded inputs: 59 ui_click, 159 fishing_primary_release, 222 character_collided, 315 aim_shoot_hold, 359 aim_shoot_depressed, 536 fishing_primary_hold, 567 attack_primary_release, 590 aim_shoot_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [222]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 63421
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [222]
+stretch = false
