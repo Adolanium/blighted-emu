@@ -480,7 +480,13 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 /// combat picks). A `_loop_` task is the held middle of an action that its start task leads
 /// into and its end task leaves: picked alone it never ends (bots, 2026-11-27: an Inquisitor
 /// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
-const NON_ATTACK_TASK_MARKERS: [&str; 24] = [
+///
+/// The last five are orders of an encounter, or the kill at the end of a longer move (Typhon's
+/// hungry howl, factor 99.99). Observed: in 175 recorded fights of 16 of the kinds
+/// that have them, one creature played one (`Attack_RelicRecall_Fail_NoVoice`, once).
+/// `Attack_Sacrifice_Wipe` and `Victory_Wipe` have the factor 999 against every player near,
+/// `Spell_Consume` hits the caster's own side.
+const NON_ATTACK_TASK_MARKERS: [&str; 29] = [
     "reaction_",
     "breakout",
     "death",
@@ -505,6 +511,11 @@ const NON_ATTACK_TASK_MARKERS: [&str; 24] = [
     "_outro_",
     "_loop_",
     "_success_",
+    "encounterevent_",
+    "relicrecall",
+    "victory",
+    "spell_consume",
+    "hungryhowl_delivery",
 ];
 
 /// Whether the grid task of lowercase name `task` is no attack a tree picks by itself
@@ -2159,6 +2170,25 @@ pub(crate) mod tests {
         assert!(no_standalone_attack("inqcleric_ignite_end_cage_task"));
         assert!(!no_standalone_attack("inqcleric_ignite_start_cage_task"));
         assert!(!no_standalone_attack("inqcleric_overhead_cage_task"));
+    }
+
+    /// Bug, grid trees 2026-12-26: the raid's soul harvesters, heiress and manager picked the
+    /// sacrifice of their encounter as an attack, four bosses their victory.
+    #[test]
+    fn the_orders_of_an_encounter_are_no_attacks_a_tree_picks() {
+        assert!(no_standalone_attack("encounterevent_sacrifice_cage_task"));
+        assert!(no_standalone_attack(
+            "attack_relicrecall_successful_cage_task"
+        ));
+        assert!(no_standalone_attack("victory_cage_task"));
+        assert!(no_standalone_attack("spell_consume_meatbag_cage_task"));
+        assert!(no_standalone_attack(
+            "typhon_hungryhowl_delivery_long_cage_task"
+        ));
+        // retail kinds pick their own end: it hits the mob itself
+        assert!(!no_standalone_attack(
+            "unstable_swamp_fiend_self_destruct_cage_task"
+        ));
     }
 
     #[test]
