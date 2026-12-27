@@ -415,7 +415,7 @@ fn half_length(shape: ShapeKind) -> f32 {
 /// The frame of `clip` (an animation clip of a fragment) `fragment_s` after the fragment starts.
 fn frame_of(clip: &AnimClip, caf: &Caf, fragment_s: f64) -> f32 {
     let duration = f64::from(caf.duration_s());
-    let mut at = clip.anim_start_s + (fragment_s - clip.start_s).max(0.0) * clip.speed;
+    let mut at = clip.anim_start_s() + (fragment_s - clip.start_s).max(0.0) * clip.speed;
     if clip.looped && duration > 0.0 {
         at = at.rem_euclid(duration);
     }
@@ -595,7 +595,7 @@ fn root_steps_on(
         let (at, yaw) = root_of_frame(frame_of(body_clip, body, time_s));
         lap.map_or((at, yaw), |(moved, turned): ([f32; 3], f32)| {
             let clip_s =
-                body_clip.anim_start_s + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
+                body_clip.anim_start_s() + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
             // A few turns of a clip of a second or two.
             #[allow(clippy::cast_possible_truncation)]
             let laps = (clip_s / duration_s).floor() as f32;
@@ -962,7 +962,7 @@ mod tests {
         AnimClip {
             name: "swing".to_owned(),
             start_s: 0.0,
-            anim_start_s: 0.0,
+            start_time_s: 0.0,
             speed: 1.0,
             looped: false,
             weight: 1.0,
@@ -1115,15 +1115,15 @@ mod tests {
         let bodies = bodies();
         let fragment = Fragment {
             anim_layers: vec![vec![AnimClip {
-                anim_start_s: 0.25,
+                start_time_s: 0.25,
                 speed: 1.25,
                 ..swing()
             }]],
             ..Fragment::default()
         };
-        // (1 s - 0.25 s) / 1.25.
+        // 1 s / 1.25 - 0.25 s
         let length = bodies.fragment_length_s(&fragment).expect("length");
-        assert!((length - 0.6).abs() < 1e-6);
+        assert!((length - 0.55).abs() < 1e-6);
         let untimed = Fragment {
             awaits_clip_lengths: true,
             ..fragment
