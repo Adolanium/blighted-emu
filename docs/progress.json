@@ -4259,8 +4259,8 @@
               "proof": "tests"
             },
             {
-              "check": "Not done: a vampire that calls a meatbag eats it and gets its power for the rest of the fight. It calls now, but no meatbag comes.",
-              "proof": "none"
+              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (2026-12-27, written, not built and not tested). Not done: the eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
+              "proof": "code"
             }
           ]
         },
