@@ -467,13 +467,16 @@ impl StatusEffects {
 
     /// The duration `ms` of `rule` after the `EffectDurationMods` of the held effects for its
     /// categories, the shares its holder's abilities add and the giver's `given`, at most its
-    /// `DurationMax`.
+    /// `DurationMax`. One that ends by its one payment keeps its time.
     fn scaled_duration(
         &self,
         rules: &StatusEffectRules,
         rule: &StatusEffectRule,
         (ms, given): (u64, f64),
     ) -> u64 {
+        if rule.pays_once {
+            return ms;
+        }
         let factor: f64 = self
             .rules(rules)
             .flat_map(|held| &held.duration_mods)
@@ -4040,6 +4043,54 @@ mod tests {
         effects.add(&rules, crc(&rules, STUN), hit_by(MOB), START_MS);
         let stun = &effects.held[effects.index(crc(&rules, STUN)).expect("stun")];
         assert_eq!(stun.ends_ms, Some(START_MS + 1_600), "2 s x (1 - 0.2)");
+    }
+
+    /// The flail's disease payment comes 1 s after the hit, also under the warhammer's debuff cut.
+    #[test]
+    fn a_debuff_cut_does_not_take_a_one_payment_effect_away() {
+        const DISEASE: &str = "Status_Conqueror_Flail_DiseaseConsumption";
+        const CUT: &str = "Warhammer_Pass_DebuffShorten";
+        const SHARE: f64 = -0.3;
+        const PAID_MS: u64 = 1_000;
+        const CUT_MS: u64 = 750;
+        const LATER_MS: u64 = 5_000;
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    base_duration_s: Some(0.0),
+                    duration_max_s: Some(1.0),
+                    delay_s: Some(1.0),
+                    tick_s: Some(1.0),
+                    hit_share: Some(SHARE),
+                    categories: Some("Debuff".to_owned()),
+                    ..row(DISEASE)
+                },
+                EffectSourceRow {
+                    base_duration_s: Some(-1.0),
+                    duration_mods: Some("Debuff=-0.25".to_owned()),
+                    ..row(CUT)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let mut held = StatusEffects::default();
+        held.add(
+            &rules,
+            crc(&rules, CUT),
+            Application::plain(PLAYER),
+            START_MS,
+        );
+        held.add(&rules, crc(&rules, DISEASE), hit_by(PLAYER), START_MS);
+        let mut paid_after = |ms: u64| -> Vec<f64> {
+            held.tick(&rules, START_MS + ms, MAX_HEALTH)
+                .iter()
+                .map(|tick| tick.health)
+                .collect()
+        };
+        assert_eq!(paid_after(CUT_MS), [] as [f64; 0], "not yet");
+        assert_eq!(paid_after(PAID_MS), [SHARE * HIT]);
+        assert_eq!(paid_after(LATER_MS), [] as [f64; 0], "one payment");
+        assert!(held.index(crc(&rules, DISEASE)).is_none(), "gone");
     }
 
     /// Retail own bodies (component 44 of open world ledgers): every own state carries the

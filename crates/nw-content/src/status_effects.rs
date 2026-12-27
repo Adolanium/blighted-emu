@@ -314,6 +314,8 @@ pub struct StatusEffectRule {
     /// other players) and 3 without one; the other 10 are the potions (-1, a consumable's own
     /// script); none of the 2,671 timed effects.
     pub instant: bool,
+    /// it ends by its one payment ([`one_payment_s`]), so no share of its time ends it sooner
+    pub pays_once: bool,
     /// `DurationMax`: the longest it may last after the mods.
     pub duration_max_ms: Option<u64>,
     /// `TickRate`: the time between two of its vitals changes; `None`: it does not tick.
@@ -1221,6 +1223,7 @@ fn rule(
 ) -> StatusEffectRule {
     let ms = |seconds: f64| (seconds * MS_PER_SECOND).round() as u64;
     let positive_ms = |seconds: Option<f64>| seconds.filter(|seconds| *seconds > 0.0).map(ms);
+    let payment_s = one_payment_s(row);
     let type_of = |name: &str| damage_types.get(&name.trim().to_lowercase()).copied();
     let typed = |values: &[(String, f64)]| {
         values
@@ -1232,8 +1235,9 @@ fn rule(
         id: row.status_id.clone(),
         crc,
         key,
-        duration_ms: positive_ms(row.base_duration_s).or_else(|| one_payment_s(row).map(ms)),
+        duration_ms: positive_ms(row.base_duration_s).or_else(|| payment_s.map(ms)),
         instant: is_instant(row),
+        pays_once: payment_s.is_some(),
         duration_max_ms: positive_ms(row.duration_max_s),
         // a rate that rounds to 0 ms would tick forever
         tick_ms: positive_ms(row.tick_s).filter(|ms| *ms > 0),
@@ -1488,6 +1492,9 @@ mod tests {
             }));
         let rules = StatusEffectRules::build(source);
         let duration = |id: &str| rules.by_id(id).expect("rule").duration_ms;
+        let once = [DISEASE, DODGE_BALL, HEAL_AREA, RICOCHET]
+            .map(|id| rules.by_id(id).expect("rule").pays_once);
+        assert_eq!(once, [true, false, false, false]);
         assert_eq!(duration(DISEASE), Some(DISEASE_DELAY_MS), "paid once");
         assert_eq!(duration(DODGE_BALL), None, "held by its area");
         assert_eq!(duration(HEAL_AREA), None, "no `DurationMax`: it goes on");
