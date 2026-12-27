@@ -3392,7 +3392,7 @@
               "proof": "tests"
             },
             {
-              "check": "A downed player who holds the interact key to give up (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). Before, the server did not read the call and the give up did nothing. The call's layout comes from the client, not from a capture: a live check is open.",
+              "check": "A downed player whose client asks to die (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). The call's layout comes from the client, not from a capture. Corrected 2026-12-27: the give up key does not send this call. It goes out in the input record, and no recording has the call.",
               "proof": "tests"
             },
             {
@@ -7507,6 +7507,7 @@
     }
   ],
   "nextSteps": [
+    "**Light bots: build and test the code of 2026-12-27 (written, not compiled, no proof yet).** The bot presses the give up key at death's door, asks to respawn only after the server tells the death, drinks only with free hands, leaves a quest that killed it three times, goes round a wall it hit three times, keeps to one station when two are equally far, stops when it hops at one place for 30 s, and logs out with a report on Ctrl-C. New in instances: the summoning circle, the portal and the key chest of the Catacombs, the creature call of Outpost Rush, and the talk with Perseus in the gorgon raid. A setting, off by default, lets a bot leave the tutorial at once.\n\nNext: build, run the tests, build the bot tables again, then play the beach, the first town and the tour on the test server.",
     "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: press Q for the void blade, do light and heavy attacks, press Q again. The normal gauntlet attacks must come back at once. Do light chains with two other weapons too.\n- Solo dungeons: set `allowed = true` in `[solo_dungeons]`, start the servers and the game again. Go alone into one expedition, one raid and one season trial, and come out again. Then open a raid door, walk away without entering, and see that the raid of one ends.",
     "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
     "**Live check of the mobs that had lost their look (2026-12-24, tests only).** Build the content again, then start the servers. See the Ancient Guardian mage summon its skeletons, an elite undead pirate brute and a named undead shaman at a siren cage, and the briar tangles of the Cutlass Keys raid. Fight a boss: its marker, its helpers and its ice bridges should be as on retail. The new tables are proven by tests only, not by live play.\n\nThe light bots of this version are proven live in the tutorial only. Their other systems (quests, gear, trade, houses, dungeons, player fights, wars) are not proven live.",
