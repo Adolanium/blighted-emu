@@ -9103,7 +9103,8 @@ mod tests {
     #[test]
     fn a_mob_held_on_a_way_that_ends_beside_its_home_goes_on_when_it_is_free() {
         const STEP_MS: u64 = 33;
-        const HELD_MS: std::ops::Range<u64> = 2_500..5_500;
+        /// How long the body holds it, from the first step of that way on.
+        const HELD_MS: u64 = 3_000;
         const UNTIL_MS: u64 = 30_000;
         const SLOT: Slot = 1;
         let ai = test_ai(&[]);
@@ -9141,7 +9142,11 @@ mod tests {
             let dt_s = STEP_MS as f32 / MS_PER_S;
             mind.state
                 .move_and_turn(&ai, &mut mind.brain, &mut at, None, &around, dt_s);
-            if HELD_MS.contains(&now_ms) {
+            let way = mind.state.path.as_ref();
+            if mind.state.no_way_to == Some(home) && way.is_some_and(|way| !way.walked()) {
+                held_from_ms.get_or_insert(now_ms);
+            }
+            if held_from_ms.is_some_and(|from_ms| now_ms < from_ms + HELD_MS) {
                 at = held_at;
                 assert_eq!(mind.state.no_way_to, Some(home), "its way ends short");
                 assert!(mind.state.path.is_some(), "it has a way at {now_ms} ms");
@@ -9506,6 +9511,7 @@ mod tests {
             let step_m = speed_mps * HEARING_SAMPLE_MS as f32 / MS_PER_S;
             // from beside the mob outwards, so that both places are near
             let first = mind.state.hears(hearing, START, &at(to_m - step_m), 0);
+        let mut held_from_ms = None;
             assert!(first.is_empty(), "the first look only places the player");
             !mind
                 .state
@@ -9531,6 +9537,7 @@ mod tests {
             hearing_m: -100.0,
         };
         let ai = test_ai(&[]);
+        assert!(held_from_ms.is_some(), "its way ends short");
         let ground = FlatGround(GROUND_Z);
         // the target of a mob that first sees the player `metres` away
         let target = |metres: f32, senses: Option<StealthSenses>, stealthed: Vec<u64>| {
