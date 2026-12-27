@@ -11,7 +11,8 @@
 //! does this: of 2,273 shots of the retail recordings at creatures that moved over 1 m/s, the impact
 //! lies 0.10 m (middle value) from the hit parts of the creature at its place 0.1 s before the hit,
 //! and 0.29 m from them at its place 0.1 s before the shot; of 240 with 0.3 s of flight or more,
-//! 0.11 m and 0.79 m. A hit scan and a spell's shot take their body when they are fired.
+//! 0.11 m and 0.79 m. A hit scan, and a spell's shot with a friend on its line or on friends
+//! only, take their body when they are fired.
 //!
 //! **Level stops.** A solid of the level on the way stops the shot there ([`LevelStop`]): it
 //! meets no body behind it, and its projectile entity names the level entity of the solid as its
@@ -20,9 +21,8 @@
 //! capital, [`nw_world::collision::BodyEntity`]) send children 0, 7 and 9 and no child 8; a hit of
 //! the world (a solid of no entity) sends 0 and 9 only (projectile study 2026-11-11). A turret's
 //! shot names the same id as its 2720 target with result `ff` (helpers B15 and B19). Inferred: the
-//! shot's way to the solid is the straight line from its muzzle to where it ends (the body it
-//! meets, else the end of its reach with its fall), and a splash meets the bodies around the
-//! solid's point.
+//! shot's way to the solid is its arc from its muzzle to where it ends (the body it meets, else
+//! the end of its reach), and a splash meets the bodies around the solid's point.
 //!
 //! **Crosshair.** A shot without a lock or an aim point (a weapon's shot and a projectile spell
 //! alike, [`SimWorld::shot_aim`]) flies from the shooter toward the point under the crosshair: the
@@ -64,10 +64,15 @@ use super::status_effects::SpellGiver;
 use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
 use super::{Body, SimWorld, server_time_of};
 use crate::combat::{AttackOutcome, AttackRefusal};
+use crate::config::TICK_MS;
 use crate::mobs::{Capsule, spawn_index};
 
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
+/// The level is tested along straight pieces of a shot's arc, each what it flies in one tick,
+/// s: a piece is at most 1.2 cm from the arc at the steepest fall of a shot (85 m/s²).
+#[allow(clippy::cast_precision_loss, reason = "a tick of some milliseconds")]
+const PIECE_S: f32 = TICK_MS as f32 / MS_PER_SECOND;
 /// The radius of the crosshair's look: a line (Inferred: the client's camera ray; no retail
 /// value).
 const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
@@ -967,6 +972,46 @@ impl SimWorld {
         })
     }
 
+    /// The first solid of the level that `shot` from `muzzle` along `aim` meets on its way to
+    /// `way_m` along the ground: along its arc, in the pieces it flies in a tick ([`PIECE_S`]),
+    /// as it meets its bodies ([`SimWorld::shot_flies`]). A hit scan is one straight piece.
+    fn arc_stop(
+        &self,
+        shot: &Shot,
+        muzzle: Position,
+        aim: AimLine,
+        way_m: f32,
+    ) -> Option<LevelStop> {
+        let piece = |from_m, to_m| {
+            let [from, to] = [from_m, to_m].map(|along_m| point_along(shot, muzzle, aim, along_m));
+            self.level_stop(from, to).map(|stop| LevelStop {
+                along_m: muzzle.horizontal_distance(stop.at),
+                ..stop
+            })
+        };
+        let Some(flight) = shot.flight else {
+            return piece(0.0, way_m);
+        };
+        // A flight of at most its lifetime, a few seconds.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let (pieces, time_s) = (
+            (flight_time_to(shot, way_m) / PIECE_S).ceil().max(1.0) as u32,
+            |count: u32| count as f32 * PIECE_S,
+        );
+        let along_m = |count| {
+            if count == pieces {
+                way_m
+            } else {
+                flight.distance_at(time_s(count))
+            }
+        };
+        (1..=pieces).find_map(|count| piece(along_m(count - 1), along_m(count)))
+    }
+
     /// Where `shot` from a shooter standing at `position` along `aim` ends: on the body `met`
     /// ([`first_on_line`] of `places`) unless a solid of the level stands on the way to it,
     /// else on the first solid within its reach (module doc **Level stops**). The way to the
@@ -991,7 +1036,7 @@ impl SimWorld {
             Some((target, flight_s, touch_m))
         });
         let way_m = body.map_or(shot.end().0, |(_, _, along_m)| along_m);
-        if let Some(stop) = self.level_stop(muzzle, point_along(shot, muzzle, aim, way_m)) {
+        if let Some(stop) = self.arc_stop(shot, muzzle, aim, way_m) {
             return ShotEnd::Level {
                 stop,
                 flight_s: flight_time_to(shot, stop.along_m),
@@ -1755,6 +1800,101 @@ pub(super) mod tests {
             };
             Some((at, None))
         }
+    }
+
+    /// A floor at height 0 with a wall across the north at [`WALL_M`] / 2 up to `top_m`.
+    struct LowWall {
+        top_m: f32,
+    }
+
+    impl nw_sim_core::Ground for LowWall {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let wall = FROM.y + WALL_M / 2.0;
+            let share = (wall - from.y) / (to.y - from.y);
+            let met = Position {
+                x: from.x + (to.x - from.x) * share,
+                y: wall,
+                z: from.z + (to.z - from.z) * share,
+            };
+            ((0.0..=1.0).contains(&share) && met.z <= self.top_m)
+                .then_some((met, Some(PERIMETER)))
+                .or_else(|| SolidFloor(0.0).first_solid(from, to))
+        }
+    }
+
+    /// A thrown spell as its row and its prefab have it: speed (m/s), fall (m/s²), the metres
+    /// before the fall, the height it leaves over the feet and its launch pitch (degrees up).
+    type Throw = (&'static str, f32, f32, f32, f32, f32);
+    /// The throws that reach a body 10 m away at a flat aim.
+    const THROWS: [Throw; 6] = [
+        ("sticky bomb", 20.0, 18.0, 0.0, 1.75, 10.0),
+        ("mortar charge", 30.0, 30.0, 5.0, 0.9, 0.0),
+        ("fire grenade", 25.0, 13.0, 0.0, 0.9, 0.0),
+        ("splitting grenade", 25.0, 13.0, 2.0, 0.9, 0.0),
+        ("fireball", 40.0, 15.0, 2.0, 1.6, 0.0),
+        ("thrown torch", 20.0, 5.0, 2.0, 1.6, 0.0),
+    ];
+
+    /// Where `throw` ends on `ground` at a flat aim with a body 10 m north of the thrower.
+    fn thrown(ground: impl nw_sim_core::Ground + Send + Sync + 'static, throw: Throw) -> ShotEnd {
+        let (_, base_speed_mps, gravity_mps2, drop_after_m, height_m, pitch_deg) = throw;
+        let shot = Shot::projectile(
+            50.0,
+            0.33,
+            Flight {
+                base_speed_mps,
+                extra_speed_mps: 0.0,
+                time_for_max_speed_s: 0.0,
+                gravity_mps2,
+                lifetime_s: 10.0,
+                launch: None,
+            },
+        )
+        .with_drop_after(drop_after_m);
+        let feet = Position { z: 0.0, ..FROM };
+        let from = Position {
+            z: height_m - PLAYER_CAPSULE.height_m * HALF,
+            ..feet
+        };
+        let aim = AimLine {
+            yaw: 0.0,
+            pitch: -pitch_deg.to_radians(),
+        };
+        let body = [(
+            1,
+            Position {
+                y: FROM.y + 10.0,
+                ..feet
+            },
+            BODY,
+        )];
+        let met = first_on_line(&shot, from, aim, &body);
+        assert!(met.is_some(), "{} passes over the body", throw.0);
+        world_on(ground).shot_stop(&shot, (from, aim), met, &body)
+    }
+
+    #[test]
+    fn a_throw_on_a_floor_of_the_level_reaches_the_body_in_line() {
+        for throw in THROWS {
+            let end = thrown(SolidFloor(0.0), throw);
+            assert!(matches!(end, ShotEnd::Body { .. }), "{}: {end:?}", throw.0);
+        }
+    }
+
+    #[test]
+    fn a_wall_stops_a_lob_only_when_the_arc_meets_it() {
+        // The sticky bomb passes [`WALL_M`] / 2 about 2 m up, the straight line to its end 1.5 m.
+        let under = thrown(LowWall { top_m: 1.8 }, THROWS[0]);
+        assert!(matches!(under, ShotEnd::Body { .. }), "{under:?}");
+        let in_it = thrown(LowWall { top_m: 2.5 }, THROWS[0]);
+        assert!(
+            matches!(in_it, ShotEnd::Level { stop, .. } if stop.entity == Some(PERIMETER)),
+            "{in_it:?}"
+        );
     }
 
     #[test]
