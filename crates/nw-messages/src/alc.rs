@@ -2753,7 +2753,7 @@ impl FirstTurn {
 pub const SPAWN_MOVEMENT: (u64, u64) = (31, 1081);
 
 use SpawnValue::{
-    Anchor, Byte, DataBits, DataBitsHigh, FirstFacing, FirstLook, FirstPosture,
+    Anchor as SpawnAnchor, Byte, DataBits, DataBitsHigh, FirstFacing, FirstLook, FirstPosture,
     FirstSlayerSequence, FirstSlayerState, Float, IdHigh, IdLow, Position as SpawnPosition,
     PositionOffset, Prefixed, Raw, StartedBefore, TimeHigh, TimeLow, Word,
 };
@@ -2939,7 +2939,7 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (35, Float(0.0)),
     (STANCE_ACCURACY_CHILD, Word(SPAWN_STANCE_ACCURACY_BITS)),
     (37, Word(0)),
-    (TIME_ANCHOR_CHILD, Anchor),
+    (TIME_ANCHOR_CHILD, SpawnAnchor),
     (DATA_BITS_CHILD, DataBits),
     (DATA_BITS_HIGH_CHILD, DataBitsHigh),
     (POSTURE_CHILD, FirstPosture),
@@ -2995,7 +2995,7 @@ fn write_children(
             PositionOffset => {
                 writer.bytes(&place.offset);
             }
-            Anchor => {
+            SpawnAnchor => {
                 writer.u64(stamp.anchor_us);
             }
             IdLow => {
@@ -3639,12 +3639,12 @@ mod tests {
         };
         let anchor = InputPosition::from_metres(480.0, 210.0, 22.0).expect("finite");
         let at = InputPosition::from_metres(
-            anchor.x + offset_metres(RETAIL_OFFSET[0]),
-            anchor.y + offset_metres(RETAIL_OFFSET[1]),
-            anchor.z() + offset_metres(RETAIL_OFFSET[2]),
+            anchor.x + offset_metres(RETAIL_OFFSET[0], NORMAL_QUANTIZATION),
+            anchor.y + offset_metres(RETAIL_OFFSET[1], NORMAL_QUANTIZATION),
+            anchor.z() + offset_metres(RETAIL_OFFSET[2], NORMAL_QUANTIZATION),
         )
         .expect("finite");
-        let place = StepPlace::of(Some(anchor), at);
+        let place = StepPlace::of(Some(Anchor::normal(anchor)), at);
         assert_eq!(place, StepPlace::Offset(RETAIL_OFFSET));
         let state = AlcState::own_step(
             stamp,
@@ -3672,7 +3672,7 @@ mod tests {
         let far = InputPosition::from_metres(anchor.x + 3.0, anchor.y, anchor.z()).expect("finite");
         let moved = AlcState::own_step(
             stamp,
-            Some(StepPlace::of(Some(anchor), far)),
+            Some(StepPlace::of(Some(Anchor::normal(anchor)), far)),
             None,
             false,
             None,
