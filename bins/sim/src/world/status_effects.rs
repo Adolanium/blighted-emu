@@ -2470,7 +2470,8 @@ impl SimWorld {
                 return Stepped::Gone;
             };
             let max = f64::from(alive.health.max());
-            for crc in effects.take_applied() {
+            // only read: the step takes the list, and another reader of it can sit there
+            for &crc in &effects.applied {
                 let health = rules.get(crc).and_then(|rule| rule.health_at_once(max));
                 if let (Some(health), Some(source)) = (health, effects.source_of(crc)) {
                     at_once.push((mob, (source, health)));
