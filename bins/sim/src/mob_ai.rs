@@ -2318,14 +2318,14 @@ pub(crate) fn placed(ground: &dyn Ground, at: Position) -> Position {
     )
 }
 
-/// the terrain over `at`; none through a solid, or onto a closed spot from an open floor
+/// the terrain over `at`; none through a solid or onto a closed spot
 fn open_surface(ground: &dyn Ground, at: Position) -> Option<Position> {
     let terrain = ground
         .height_at(at.x, at.y)
         .filter(|terrain| *terrain > at.z)?;
     let surface = Position { z: terrain, ..at };
-    let shut = ground.no_stand(surface) && !ground.no_stand(on_floor(ground, at));
-    (!shut && ground.first_solid(at, surface).is_none()).then_some(surface)
+    let is_open = !ground.no_stand(surface) && ground.first_solid(at, surface).is_none();
+    is_open.then_some(surface)
 }
 
 /// [`open_surface`] when the terrain is nearer than the floor below
