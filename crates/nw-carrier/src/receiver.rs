@@ -7,7 +7,8 @@
 //! reliable sequence 0 on every channel, as all captured connections start; a capture that starts
 //! in the middle of a session learns the start from its first reliable frame. Every datagram is
 //! acked, as retail does: the client's connection check counts an unacked datagram as lost and
-//! raises connection warnings. A datagram that holds only acks asks for no ack of its own, so two
+//! raises connection warnings. Each datagram is named in [`ACK_SENDS`] ack messages, so one lost
+//! ack does not read as loss. A datagram that holds only acks asks for no ack of its own, so two
 //! idle peers do not ack each other without end; it is acked with the next ack that goes out.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,6 +37,9 @@ const HALF_SEQUENCE_SPACE: u16 = 0x8000;
 /// The chunk count of the frame before the last chunk.
 const LAST_CHUNK_COUNT: u16 = 2;
 const BITS_PER_BYTE: usize = 8;
+/// Ack messages that name one datagram, as both sides of the retail captures do (retail server
+/// and client, 3 ledgers 2026-12-27: 3 each).
+pub const ACK_SENDS: u8 = 3;
 /// Datagrams one bitmap ack can name behind its last datagram.
 const ACK_HISTORY_DATAGRAMS: usize = MAX_ACK_BITMAP_LEN * BITS_PER_BYTE;
 
@@ -96,8 +100,13 @@ pub struct Receiver {
     channels: [ChannelIn; CHANNEL_COUNT],
     recent: VecDeque<u16>,
     recent_set: HashSet<u16>,
-    unacked: Vec<u16>,
-    ack_requested: bool,
+    /// Datagrams to name in acks, with the acks each one still gets.
+    unacked: Vec<(u16, u8)>,
+    /// Acks still to send without a new datagram that asks for one.
+    acks_owed: u8,
+    skipped: u64,
+    late: u64,
+    newest: Option<u16>,
     held_total: usize,
     accept_data: bool,
 }
@@ -124,7 +133,10 @@ impl Receiver {
             recent: VecDeque::with_capacity(RECENT_DATAGRAMS),
             recent_set: HashSet::with_capacity(RECENT_DATAGRAMS),
             unacked: Vec::new(),
-            ack_requested: false,
+            acks_owed: 0,
+            skipped: 0,
+            late: 0,
+            newest: None,
             held_total: 0,
             accept_data: true,
         }
@@ -149,9 +161,10 @@ impl Receiver {
     /// breaks the count rule, an unreliable chunk, a message over the limit, or too many held
     /// frames. The caller closes the connection.
     pub fn receive(&mut self, datagram: &Datagram) -> Result<Vec<Inbound>, CarrierError> {
-        self.unacked.push(datagram.sequence);
+        self.count_order(datagram.sequence);
+        self.unacked.push((datagram.sequence, ACK_SENDS));
         if !self.remember(datagram.sequence) {
-            self.ack_requested = true;
+            self.acks_owed = ACK_SENDS;
             return Ok(Vec::new());
         }
         let frames = decode_frames(&datagram.body)?;
@@ -163,12 +176,12 @@ impl Receiver {
             if frame.channel == SYSTEM_CHANNEL {
                 let system = SystemMessage::decode(&frame.payload)?;
                 if !matches!(system, SystemMessage::Acks(_)) {
-                    self.ack_requested = true;
+                    self.acks_owed = ACK_SENDS;
                 }
                 delivered.push(Inbound::System(system));
                 continue;
             }
-            self.ack_requested = true;
+            self.acks_owed = ACK_SENDS;
             if frame.reliable {
                 self.order(frame, &mut delivered)?;
             } else if frame.chunks_remaining.is_some() {
@@ -184,32 +197,50 @@ impl Receiver {
         Ok(delivered)
     }
 
-    /// Whether a received datagram that is not ack-only waits for an ack.
+    /// Whether a datagram that is not ack-only is still owed an ack.
     pub fn wants_ack(&self) -> bool {
-        self.ack_requested
+        self.acks_owed > 0
     }
 
-    /// An ack of every datagram received since the last call, or `None` when there is none.
-    pub fn take_acks(&mut self) -> Option<Acks> {
-        self.ack_requested = false;
-        let first = *self.unacked.first()?;
-        let last = self
-            .unacked
-            .iter()
-            .copied()
-            .fold(first, |newest, sequence| {
-                if is_newer(sequence, newest) {
-                    sequence
-                } else {
-                    newest
+    /// Sequence numbers of the peer that did not come in turn, and datagrams that came after a
+    /// newer one.
+    pub fn order_counts(&self) -> (u64, u64) {
+        (self.skipped, self.late)
+    }
+
+    fn count_order(&mut self, sequence: u16) {
+        match self.newest {
+            Some(newest) if !is_newer(sequence, newest) => self.late += 1,
+            newest => {
+                if let Some(newest) = newest {
+                    self.skipped += u64::from(sequence.wrapping_sub(newest) - 1);
                 }
-            });
+                self.newest = Some(sequence);
+            }
+        }
+    }
+
+    /// An ack of every datagram with acks left, or `None` when there is none.
+    pub fn take_acks(&mut self) -> Option<Acks> {
+        self.acks_owed = self.acks_owed.saturating_sub(1);
+        let (first, _) = *self.unacked.first()?;
+        let last = self.unacked.iter().fold(first, |newest, &(sequence, _)| {
+            if is_newer(sequence, newest) {
+                sequence
+            } else {
+                newest
+            }
+        });
         let behind: HashSet<u16> = self
             .unacked
-            .drain(..)
-            .map(|sequence| last.wrapping_sub(sequence))
+            .iter()
+            .map(|&(sequence, _)| last.wrapping_sub(sequence))
             .filter(|distance| *distance > 0 && usize::from(*distance) <= ACK_HISTORY_DATAGRAMS)
             .collect();
+        self.unacked.retain_mut(|(_, sends)| {
+            *sends -= 1;
+            *sends > 0
+        });
         let deepest = behind.iter().copied().max();
         Some(match deepest {
             None => Acks::Last(last),
@@ -556,6 +587,17 @@ mod tests {
     }
 
     #[test]
+    fn skipped_and_late_datagrams_are_counted() {
+        let mut receiver = Receiver::mid_stream(ReceiveLimits::SESSION);
+        for sequence in [DATAGRAM, DATAGRAM + 3, DATAGRAM + 1, DATAGRAM + 4] {
+            receiver
+                .receive(&datagram(sequence, &[]))
+                .expect("datagram");
+        }
+        assert_eq!(receiver.order_counts(), (2, 1));
+    }
+
+    #[test]
     fn the_held_limit_covers_all_channels() {
         let limits = ReceiveLimits {
             max_message_len: MAX_SESSION_MESSAGE_LEN,
@@ -586,6 +628,13 @@ mod tests {
         );
     }
 
+    /// Sends every ack still owed; returns the first one.
+    fn every_ack(receiver: &mut Receiver) -> Option<Acks> {
+        let first = receiver.take_acks();
+        while receiver.take_acks().is_some() {}
+        first
+    }
+
     /// An unreliable frame on the system channel with an ack payload.
     fn ack_frame(payload: &[u8]) -> Frame {
         Frame {
@@ -608,14 +657,17 @@ mod tests {
             .receive(&datagram(DATAGRAM + 1, &[loose]))
             .expect("unreliable");
         assert!(receiver.wants_ack());
-        assert_eq!(
-            receiver.take_acks(),
-            Some(Acks::Range {
-                last: DATAGRAM + 1,
-                first: DATAGRAM
-            })
-        );
+        for _ in 0..ACK_SENDS {
+            assert_eq!(
+                receiver.take_acks(),
+                Some(Acks::Range {
+                    last: DATAGRAM + 1,
+                    first: DATAGRAM
+                })
+            );
+        }
         assert!(!receiver.wants_ack());
+        assert_eq!(receiver.take_acks(), None);
     }
 
     #[test]
@@ -628,7 +680,7 @@ mod tests {
             .receive(&datagram(DATAGRAM, &[loose]))
             .expect("unreliable");
         assert!(receiver.wants_ack());
-        assert_eq!(receiver.take_acks(), Some(Acks::Last(DATAGRAM)));
+        assert_eq!(every_ack(&mut receiver), Some(Acks::Last(DATAGRAM)));
         let control = SystemMessage::ConnectionWarning { count: 1 }.encode();
         receiver
             .receive(&datagram(DATAGRAM + 1, &[ack_frame(&control)]))
@@ -648,7 +700,7 @@ mod tests {
         }
         assert!(receiver.wants_ack());
         assert_eq!(
-            receiver.take_acks(),
+            every_ack(&mut receiver),
             Some(Acks::Range {
                 last: DATAGRAM + 2,
                 first: DATAGRAM
@@ -656,12 +708,12 @@ mod tests {
         );
         let single = reliable_datagram(&mut next, DATAGRAM + 5);
         receiver.receive(&single).expect("single");
-        assert_eq!(receiver.take_acks(), Some(Acks::Last(DATAGRAM + 5)));
+        assert_eq!(every_ack(&mut receiver), Some(Acks::Last(DATAGRAM + 5)));
         for sequence in [DATAGRAM + 6, DATAGRAM + 9] {
             let datagram = reliable_datagram(&mut next, sequence);
             receiver.receive(&datagram).expect("gap");
         }
-        let acks = receiver.take_acks().expect("bitmap");
+        let acks = every_ack(&mut receiver).expect("bitmap");
         assert_eq!(
             acks,
             Acks::Bitmap {
@@ -674,6 +726,6 @@ mod tests {
         receiver
             .receive(&datagram(DATAGRAM + 9, &[]))
             .expect("repeat");
-        assert_eq!(receiver.take_acks(), Some(Acks::Last(DATAGRAM + 9)));
+        assert_eq!(every_ack(&mut receiver), Some(Acks::Last(DATAGRAM + 9)));
     }
 }

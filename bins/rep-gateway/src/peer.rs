@@ -12,7 +12,8 @@ use std::time::SystemTime;
 
 use nw_capture::{CLIENT_TO_SERVER, SERVER_TO_CLIENT};
 use nw_carrier::{
-    CarrierError, Connection, ConnectionState, Event, MESSAGE_CHANNEL, Message, ReceiveLimits,
+    CarrierError, Connection, ConnectionState, Event, LinkCounts, MESSAGE_CHANNEL, Message,
+    ReceiveLimits, SendCounts,
 };
 use nw_dtls::{DtlsError, DtlsSession};
 use nw_reflect::{
@@ -66,6 +67,13 @@ pub enum PeerEvent {
     RoundTrip {
         /// Milliseconds.
         ms: u64,
+    },
+    /// The client raised a connection warning: what the client's pop-up counts.
+    ConnectionWarning {
+        /// Warnings the client raised on this connection, this one included.
+        count: u32,
+        /// The link as the gateway saw it up to now.
+        link: LinkCounts,
     },
 }
 
@@ -153,6 +161,8 @@ pub struct Peer {
     settings: PeerSettings,
     dtls: DtlsSession,
     carrier: Connection,
+    /// The link counts of the last [`Peer::take_link_change`].
+    reported_link: LinkCounts,
     phase: Phase,
     created_ms: u64,
     last_received_ms: u64,
@@ -177,6 +187,7 @@ impl Peer {
             settings,
             dtls,
             carrier: Connection::server(now_ms),
+            reported_link: LinkCounts::default(),
             phase: Phase::AwaitingRegistration,
             created_ms: now_ms,
             last_received_ms: now_ms,
@@ -248,6 +259,21 @@ impl Peer {
             .map(|measured| measured.max(waiting))
     }
 
+    /// What the link counts grew by since the last call.
+    pub fn take_link_change(&mut self) -> LinkCounts {
+        let now = self.carrier.link_counts();
+        let before = std::mem::replace(&mut self.reported_link, now);
+        LinkCounts {
+            send: SendCounts {
+                sent: now.send.sent - before.send.sent,
+                lost: now.send.lost - before.send.lost,
+                resent: now.send.resent - before.send.resent,
+            },
+            skipped: now.skipped - before.skipped,
+            late: now.late - before.late,
+        }
+    }
+
     /// Whether the connection is over and its last datagrams are sent.
     pub fn is_finished(&self) -> bool {
         self.carrier.state() == ConnectionState::Closed
@@ -280,7 +306,10 @@ impl Peer {
                         }
                     }
                     Event::ConnectionWarning { count } => {
-                        tracing::debug!(count, "client raised a connection warning");
+                        events.push(PeerEvent::ConnectionWarning {
+                            count,
+                            link: self.carrier.link_counts(),
+                        });
                     }
                     Event::Connected | Event::Closed { .. } => {}
                 }
@@ -793,7 +822,9 @@ mod tests {
                     assert!(!reliable, "sent unreliable");
                     Some(Envelope::decode(envelope).expect("envelope").type_index())
                 }
-                PeerEvent::RegistrationRequested(_) | PeerEvent::RoundTrip { .. } => None,
+                PeerEvent::RegistrationRequested(_)
+                | PeerEvent::RoundTrip { .. }
+                | PeerEvent::ConnectionWarning { .. } => None,
             })
             .collect();
         assert_eq!(forwarded, vec![Some(INPUT_TYPE_INDEX)]);

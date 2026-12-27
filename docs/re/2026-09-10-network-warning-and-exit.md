@@ -55,6 +55,18 @@ Labels: **Observed** = seen in code, captures, or logs. **Inferred** = a conclus
 
 With these, channel-1 bundles can go unreliable again. Large bundles are still split into reliable chunks, as retail does.
 
+### Repeats of each ack (2026-12-27)
+
+**Observed (client logs).** A play session on a remote server had 231 `OnLocalNetworkConnectionWarning` lines in 39 minutes, then `triggering ShowConnectionWarningMessage()`: the pop-up `mm_connwarn_unstable_network`.
+
+**Observed (3 retail ledgers, counts only).** Both sides name each received datagram in 3 ack messages. The server sends an ack each 16 ms (median; 90th percentile 19 ms), the client each 32 to 35 ms.
+
+**Observed (code).** `nw-carrier` named each datagram in one ack, each 33 ms.
+
+**Inferred.** With one ack per datagram, one lost ack on the way to the client makes the client count the datagrams in it as lost. `nw-carrier` now repeats each ack as retail does. A live test must confirm the drop in warnings. `rep-gateway` logs each client warning with the link counts (lost, resent, skipped, late).
+
+**Unknown.** The values of the `client-connection.warnings.*` settings, and how much of the loss is real loss on the player's line.
+
 ## 4. Exit to desktop and exit to main menu
 
 **Observed.** In the live run the client sent no new message type when the exit buttons were used. The client messages after spawn (sim debug log) are all component requests: 2728 `WaypointsComponentServerFacet_RequestSetWaypoint`, 2709 `ObjectivesComponentServerFacet_SetObjectiveAutoPinning`, 1094 `PlayerComponentServerFacet_OnSetBandwidthModeRequest`, 3967 `PlayerComponentServerFacet_OnCullLimitPctChangeRequest`, 4143 `SocialComponentServerFacet_SendAvailableTitlesToClient`, 2617 `ObjectivesComponentServerFacet_NotifyOpenUiScreen`, 2556 `ContractsComponentServerFacet_LookupContractsByParticipant`, 843 `MetaAchievementComponentServerFacet_ServerRequestGetPendingMetaAchievements`, 6444 `SocialComponentServerFacet_RequestCrossplayPermissionsDataSync`, and at spawn 4272, 4122, 6268, 6271, 4142, 1643, 4248, 2515, 5463, 3092, 3970, 2776 (names from `local-data/packet-catalog/packets`). None is a logout request.

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
 use nw_bus::LayerWish;
+use nw_carrier::LinkCounts;
 use nw_common::time::unix_seconds;
 use nw_dtls::{DtlsServerConfig, FirstDatagram};
 use nw_login::queue::{EntryRecord, QueueStore};
@@ -53,6 +54,17 @@ pub const METRIC_DROPPED: &str = "rep_gateway_dropped_total";
 pub const METRIC_DATAGRAMS_IN: &str = "rep_gateway_datagrams_in_total";
 /// Metric: sent datagrams.
 pub const METRIC_DATAGRAMS_OUT: &str = "rep_gateway_datagrams_out_total";
+/// Metric: connection warnings the clients raised.
+pub const METRIC_CONNECTION_WARNINGS: &str = "rep_gateway_client_connection_warnings_total";
+/// Metric: sent datagrams no client ack named in time: lost on the way there, or the ack on the
+/// way back.
+pub const METRIC_DATAGRAMS_LOST: &str = "rep_gateway_datagrams_lost_total";
+/// Metric: reliable frames sent again, one per expired datagram.
+pub const METRIC_DATAGRAMS_RESENT: &str = "rep_gateway_datagrams_resent_total";
+/// Metric: client datagram sequence numbers that did not come in turn.
+pub const METRIC_DATAGRAMS_SKIPPED: &str = "rep_gateway_datagrams_skipped_total";
+/// Metric: client datagrams that came after a newer one.
+pub const METRIC_DATAGRAMS_LATE: &str = "rep_gateway_datagrams_late_total";
 /// Metric: UDP payload bytes received.
 pub const METRIC_BYTES_IN: &str = "rep_gateway_bytes_in_total";
 /// Metric: UDP payload bytes sent.
@@ -227,6 +239,19 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                         PeerEvent::RoundTrip { ms } => {
                             metrics::histogram!(METRIC_ROUND_TRIP_MS).record(ms as f64);
                             self.gateway.world.round_trip(connection, ms);
+                        }
+                        PeerEvent::ConnectionWarning { count, link } => {
+                            metrics::counter!(METRIC_CONNECTION_WARNINGS).increment(1);
+                            tracing::info!(
+                                %address,
+                                count,
+                                sent = link.send.sent,
+                                lost = link.send.lost,
+                                resent = link.send.resent,
+                                skipped = link.skipped,
+                                late = link.late,
+                                "client raised a connection warning"
+                            );
                         }
                     }
                 }
@@ -429,6 +454,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         };
         match peer.poll(now) {
             Ok(datagrams) => {
+                count_link(peer.take_link_change());
                 for datagram in datagrams {
                     send(&self.socket, address, &datagram).await;
                 }
@@ -557,6 +583,14 @@ fn percentile(mut values: Vec<u64>, percent: usize) -> Option<u64> {
 fn count_in(datagram: &[u8]) {
     metrics::counter!(METRIC_DATAGRAMS_IN).increment(1);
     metrics::counter!(METRIC_BYTES_IN).increment(datagram.len() as u64);
+}
+
+/// Counts what a link saw go wrong since its last report.
+fn count_link(change: LinkCounts) {
+    metrics::counter!(METRIC_DATAGRAMS_LOST).increment(change.send.lost);
+    metrics::counter!(METRIC_DATAGRAMS_RESENT).increment(change.send.resent);
+    metrics::counter!(METRIC_DATAGRAMS_SKIPPED).increment(change.skipped);
+    metrics::counter!(METRIC_DATAGRAMS_LATE).increment(change.late);
 }
 
 /// Counts one sent datagram and its bytes.
