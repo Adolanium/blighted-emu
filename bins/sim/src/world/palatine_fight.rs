@@ -16,12 +16,15 @@
 //! 4. she comes down with two `Attack_RiseAgain`, the second one brings the guards back with their
 //!    whole health. Then she fights on her own feet and takes hits. She plays it again later while
 //!    a guard lies, and the sacrifice comes by its time.
-//! 5. all die with her. When all players are dead she plays `Victory` and the fight starts anew.
+//! 5. all die with her. When all players are dead she plays `Victory`. The level's own script
+//!    starts the fight anew when the last body is out of the arena (`FUN_14116a3c0`).
 //!
 //! Inferred: each time that only one or two recordings show (at the constants), which guard is the
-//! champion, and that a raid is lost when no living player is in the arena.
+//! champion, that a player at death's door still fights, and that a fight goes on for a player who
+//! comes back before the last body left.
 
 use nw_formats::objectstream::lowercase_crc32;
+use nw_sim_core::Position;
 
 use super::{Body, Player, SimWorld, Vitals};
 use crate::mobs::Invulnerable;
@@ -107,8 +110,6 @@ const REVIVE_AFTER_MS: u64 = 1_520;
 const OWN_FIGHT_AFTER_MS: u64 = 9_800;
 /// from the second one to a later one (1 sample)
 const RISE_AGAIN_AFTER_MS: u64 = 102_900;
-/// from `Victory` to the new set of creatures
-const RESET_AFTER_MS: u64 = 7_500;
 /// how long an order that cannot be given yet waits
 const LATER_MS: u64 = 1_000;
 
@@ -137,8 +138,6 @@ enum Stage {
     Flying,
     /// she fights on the ground
     Grounded,
-    /// all players are dead
-    Lost,
     /// she is dead
     Over,
 }
@@ -162,7 +161,6 @@ enum Cue {
     SecondRise,
     Revive,
     OwnFight,
-    Reset,
 }
 
 /// what the sim does for the fight
@@ -188,7 +186,6 @@ enum Order {
     Drop(u64),
     Kill(u64),
     Event(&'static str),
-    Reset,
 }
 
 pub(super) const HOLDS: (bool, bool) = (false, false);
@@ -210,8 +207,10 @@ struct Sight<'a> {
     now_ms: u64,
     /// a living player is within [`INTRO_REACH_M`]
     near: bool,
-    /// the living players of the arena
+    /// the players of the arena who are on their feet
     living: &'a [u64],
+    /// nobody of the arena is on their feet or at death's door
+    all_dead: bool,
     /// the guards that a hit took down to their floor
     fell: &'a [usize],
     heiress_dead: bool,
@@ -223,6 +222,8 @@ struct Sight<'a> {
 struct PalatineFight {
     cast: Cast,
     stage: Stage,
+    /// since when all players are dead: until one comes back nothing goes on
+    lost_ms: Option<u64>,
     cues: Vec<(u64, Cue)>,
     /// the guards that kneel or lie
     down: [bool; GUARD_COUNT],
@@ -263,6 +264,7 @@ impl PalatineFight {
         let fight = Self {
             cast,
             stage: Stage::Waiting,
+            lost_ms: None,
             cues: vec![(now_ms + SETUP_MS, Cue::SetUp)],
             down: [false; GUARD_COUNT],
             falls: 0,
@@ -291,6 +293,10 @@ impl PalatineFight {
         self.cues.retain(|(_, cue)| !cues.contains(cue));
     }
 
+    fn is_due(&self, cue: Cue) -> bool {
+        self.cues.iter().any(|(_, known)| *known == cue)
+    }
+
     /// one step; `roll` gives a random number below its own
     fn step(&mut self, sight: &Sight<'_>, roll: &mut impl FnMut(u32) -> u32) -> Vec<Order> {
         let now_ms = sight.now_ms;
@@ -313,11 +319,17 @@ impl PalatineFight {
             }
             self.at(now_ms + INTRO_MS, Cue::IntroOver);
         }
-        if !matches!(self.stage, Stage::Waiting | Stage::Lost) && sight.living.is_empty() {
-            self.lose(now_ms, &mut orders);
-        }
         for guard in sight.fell {
             self.fall(*guard, now_ms, roll, &mut orders);
+        }
+        match self.lost_ms {
+            Some(_) if sight.all_dead => return orders,
+            Some(since_ms) => self.go_on(since_ms, now_ms, &mut orders),
+            None if sight.all_dead && self.stage != Stage::Waiting => {
+                self.lose(now_ms, &mut orders);
+                return orders;
+            }
+            None => {}
         }
         self.rise(sight, &mut orders);
         let (mut due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.cues)
@@ -331,14 +343,54 @@ impl PalatineFight {
         orders
     }
 
+    /// all players are dead: a fight that was in its intro waits for one again
     fn lose(&mut self, now_ms: u64, orders: &mut Vec<Order>) {
-        self.stage = Stage::Lost;
-        self.cues = vec![(now_ms + RESET_AFTER_MS, Cue::Reset)];
-        orders.push(call(self.cast.heiress, &["Victory", HEIRESS_IDLE], HOLDS));
-        for guard in self.guards(false) {
-            orders.push(call(guard, &["Victory", HEIRESS_IDLE], HOLDS));
+        let standing = self.guards(false);
+        let winners = std::iter::once(self.cast.heiress).chain(standing.iter().copied());
+        if self.stage == Stage::Intro {
+            orders.extend(winners.map(|mob| call(mob, &["Victory", "Intro_Idle"], HOLDS)));
+            self.stage = Stage::Waiting;
+            self.cues.retain(|(_, cue)| *cue == Cue::SetUp);
+            return;
         }
+        orders.extend(winners.map(|mob| call(mob, &["Victory", HEIRESS_IDLE], HOLDS)));
         orders.extend(self.cast.all().map(|mob| Order::Immune(mob, true)));
+        self.lost_ms = Some(now_ms);
+        self.rises = false;
+        if std::mem::take(&mut self.sacrifice) {
+            self.cancel(&[Cue::SacrificeEnd, Cue::SacrificeFall]);
+            orders.push(call(self.cast.manager, &[MANAGER_IDLE], HOLDS));
+            orders.extend(
+                standing
+                    .iter()
+                    .map(|guard| Order::Take(*guard, &SACRIFICE_HEAL)),
+            );
+            // the whole one again for who comes back
+            self.at(now_ms, Cue::Sacrifice);
+        }
+    }
+
+    /// a player stands in the arena again: all goes on from where it was at `since_ms`
+    fn go_on(&mut self, since_ms: u64, now_ms: u64, orders: &mut Vec<Order>) {
+        self.lost_ms = None;
+        let pause_ms = now_ms - since_ms;
+        for (at_ms, _) in &mut self.cues {
+            *at_ms += pause_ms;
+        }
+        self.rise_from_ms = self.rise_from_ms.map(|from_ms| from_ms + pause_ms);
+        for guard in self.guards(false) {
+            orders.push(call(guard, &[], FREES));
+            if !self.is_due(Cue::GuardsOpen) {
+                orders.push(Order::Immune(guard, false));
+            }
+        }
+        // she takes hits since her second `Attack_RiseAgain`
+        if self.rise_from_ms.is_some() {
+            orders.push(Order::Immune(self.cast.heiress, false));
+            if !self.is_due(Cue::OwnFight) {
+                orders.push(call(self.cast.heiress, &[], FREES));
+            }
+        }
     }
 
     /// a hit took guard `index` down to its floor
@@ -385,7 +437,7 @@ impl PalatineFight {
                     self.stop_sacrifice(now_ms, roll, orders);
                 }
             }
-            Stage::Waiting | Stage::Intro | Stage::Lost | Stage::Over => {}
+            Stage::Waiting | Stage::Intro | Stage::Over => {}
         }
     }
 
@@ -492,6 +544,8 @@ impl PalatineFight {
             Cue::GuardsOpen => {
                 orders.extend(guards.map(|guard| Order::Immune(guard, false)));
             }
+            // the only players of the arena are down
+            Cue::Blade if sight.living.is_empty() => self.at(now_ms + LATER_MS, Cue::Blade),
             Cue::Blade => {
                 let others: Vec<u64> = sight
                     .living
@@ -557,7 +611,6 @@ impl PalatineFight {
                 self.down = [false; GUARD_COUNT];
             }
             Cue::OwnFight => orders.push(call(heiress, &[], FREES)),
-            Cue::Reset => orders.push(Order::Reset),
         }
     }
 }
@@ -628,10 +681,12 @@ impl SimWorld {
             }
         }
         let (living, near) = self.palatine_players(fight.cast.heiress);
+        let mark = self.mobs.get(fight.cast.heiress).map(|mob| mob.position);
         let sight = Sight {
             now_ms,
             near,
             living: &living,
+            all_dead: mark.is_none_or(|at| self.all_dead_around(at)),
             fell: &fell,
             heiress_dead: self
                 .mobs
@@ -639,11 +694,12 @@ impl SimWorld {
                 .is_none_or(|health| health == 0),
             heiress_waits: self.mobs.call_waits(fight.cast.heiress),
         };
-        let before = fight.stage;
+        let before = (fight.stage, fight.lost_ms);
         let dice = &mut self.dice;
         orders.extend(fight.step(&sight, &mut |below| dice.below(below)));
-        if fight.stage != before {
-            tracing::info!(stage = ?fight.stage, "palatine fight stage");
+        if (fight.stage, fight.lost_ms) != before {
+            let lost = fight.lost_ms.is_some();
+            tracing::info!(stage = ?fight.stage, lost, "palatine fight stage");
         }
         let heiress = fight.cast.heiress;
         self.palatine_fights.fight = Some(fight);
@@ -666,7 +722,16 @@ impl SimWorld {
         })
     }
 
-    /// the living players of the arena, and whether one is near enough to start the fight
+    /// nobody in the arena around `at` is on their feet or at death's door
+    pub(super) fn all_dead_around(&mut self, at: Position) -> bool {
+        let mut query = self.world.query::<(&Body, &Vitals)>();
+        let mut inside = query
+            .iter(&self.world)
+            .filter(|(body, _)| body.motion.position().distance(at) <= ARENA_REACH_M);
+        inside.all(|(_, vitals)| vitals.is_dead())
+    }
+
+    /// the players of the arena on their feet, and whether one is near enough to start the fight
     fn palatine_players(&mut self, heiress: u64) -> (Vec<u64>, bool) {
         let Some(at) = self.mobs.get(heiress).map(|mob| mob.position) else {
             return (Vec::new(), false);
@@ -736,11 +801,6 @@ impl SimWorld {
                     .events
                     .push((heiress, event.to_owned()));
             }
-            Order::Reset => {
-                if let Some(run) = self.dungeon_run.as_mut() {
-                    run.reset_encounter_of(heiress);
-                }
-            }
         }
     }
 
@@ -758,7 +818,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const CAST: Cast = Cast {
@@ -775,6 +835,8 @@ mod tests {
         fight: PalatineFight,
         now_ms: u64,
         living: Vec<u64>,
+        /// one more player is at death's door
+        downed: bool,
         near: bool,
         orders: Vec<(u64, Order)>,
         roll: u32,
@@ -787,6 +849,7 @@ mod tests {
                 fight,
                 now_ms: T0,
                 living: RAID.to_vec(),
+                downed: false,
                 near: false,
                 orders: first.into_iter().map(|order| (T0, order)).collect(),
                 roll: 0,
@@ -799,6 +862,7 @@ mod tests {
                 now_ms: self.now_ms,
                 near: self.near,
                 living: &self.living,
+                all_dead: self.living.is_empty() && !self.downed,
                 fell,
                 heiress_dead,
                 heiress_waits: false,
@@ -1136,7 +1200,8 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_raid_gets_a_new_set_of_creatures() {
+    fn a_lost_fight_stands_still_and_goes_on_for_who_comes_back() {
+        const AWAY_MS: u64 = 60_000;
         let mut run = Run::new();
         run.to_the_flight();
         run.tick(&[1], false);
@@ -1146,10 +1211,232 @@ mod tests {
         assert_eq!(run.called(CAST.heiress, "Victory"), Some(lost_ms));
         assert_eq!(run.called(CAST.guards[0], "Victory"), Some(lost_ms));
         assert_eq!(run.called(CAST.guards[1], "Victory"), None, "it lies");
+        run.wait(AWAY_MS);
+        assert_eq!(run.orders.last().map(|(at_ms, _)| *at_ms), Some(lost_ms));
         run.living = RAID.to_vec();
-        run.wait(20_000);
-        within(run.gave(Order::Reset), lost_ms, (7_500, 7_500));
-        let blades = run.called(CAST.heiress, "Attack_PurgingBlade");
-        assert!(blades.is_none_or(|at_ms| at_ms < lost_ms), "she stopped");
+        run.tick(&[], false);
+        let back_ms = run.now_ms;
+        assert_eq!(
+            run.gave(Order::Immune(CAST.guards[0], false)),
+            Some(back_ms)
+        );
+        assert!(run.gave(Order::Immune(CAST.guards[1], false)) < Some(lost_ms));
+        assert!(run.gave(Order::Immune(CAST.heiress, false)).is_none());
+        run.wait(CHAMPION_AFTER_MS.1);
+        within(
+            run.called(CAST.manager, "EncounterEvent_AssignChampion"),
+            back_ms,
+            (CHAMPION_AFTER_MS.0 - 2 * TICK_MS, CHAMPION_AFTER_MS.1),
+        );
+    }
+
+    #[test]
+    fn the_sacrifice_of_a_lost_fight_starts_anew() {
+        let mut run = Run::new();
+        run.to_the_flight();
+        for guard in 0..3 {
+            run.tick(&[guard], false);
+        }
+        let last = CAST.guards[3];
+        run.wait(SACRIFICE_END_MS / 2);
+        run.living.clear();
+        run.tick(&[], false);
+        let lost_ms = run.now_ms;
+        assert_eq!(run.gave(Order::Take(last, &SACRIFICE_HEAL)), Some(lost_ms));
+        run.wait(SACRIFICE_FALL_MS);
+        assert_eq!(run.gave(Order::Drop(last)), None);
+        run.living = RAID.to_vec();
+        run.tick(&[], false);
+        let back_ms = run.now_ms;
+        let sacrifice = run.called(CAST.manager, "EncounterEvent_Sacrifice");
+        assert_eq!(sacrifice, Some(back_ms));
+        run.wait(SACRIFICE_FALL_MS + 2 * TICK_MS);
+        within(
+            run.gave(Order::Drop(last)),
+            back_ms,
+            (SACRIFICE_FALL_MS, SACRIFICE_FALL_MS),
+        );
+    }
+
+    #[test]
+    fn a_raid_that_dies_in_the_intro_gets_it_again() {
+        let mut run = Run::new();
+        run.near = true;
+        run.wait(INTRO_MS / 2);
+        (run.near, run.living) = (false, Vec::new());
+        run.wait(INTRO_MS);
+        assert_eq!(run.fight.stage, Stage::Waiting);
+        assert_eq!(run.gave(Order::Event(INTRO_COMPLETE)), None);
+        run.living = RAID.to_vec();
+        run.to_the_guards();
+    }
+
+    #[test]
+    fn a_player_at_deaths_door_loses_nothing() {
+        let mut run = Run::new();
+        run.to_the_flight();
+        run.living.clear();
+        run.downed = true;
+        run.wait(BLADE_MS.1 * 2);
+        assert_eq!(run.called(CAST.heiress, "Victory"), None);
+        let blade = |run: &Run| run.called(CAST.heiress, "Attack_PurgingBlade");
+        let before = blade(&run);
+        run.living = RAID.to_vec();
+        run.wait(LATER_MS + 2 * TICK_MS);
+        assert!(blade(&run) > before, "the blade waited for one who stands");
+        (run.living, run.downed) = (Vec::new(), false);
+        run.tick(&[], false);
+        assert_eq!(run.called(CAST.heiress, "Victory"), Some(run.now_ms));
+    }
+
+    pub(in crate::world) const RAIDER: u64 = 1;
+
+    /// the raid whose real script runs `encounter` alone, with [`RAIDER`] far from it
+    pub(in crate::world) fn raid_with(encounter: &str) -> SimWorld {
+        use std::sync::Arc;
+
+        use nw_content::combat::{CombatData, CombatRows, MobType};
+        use nw_content::instances::{InstanceCatalog, InstanceKind};
+        use nw_world::dungeon_scripts::DungeonScripts;
+
+        use crate::combat::test_support::{test_source, with_runner_tables};
+        use crate::player_content::PlayerContent;
+        use crate::world::tests::{
+            MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, settings, table, world_with_combat,
+        };
+        const RAID_MODE: &str = "RaidMonarchsBluffs00";
+        const RUN: uuid::Uuid = uuid::Uuid::from_u128(0x3b1f);
+        const PHASE: u64 = 1;
+        const DOOR_MS: (u64, u64) = (600_000, 500);
+        let scripts = DungeonScripts::load(&nw_content::layout::repo_layout());
+        let scripts = scripts.expect("dungeon scripts file");
+        let mut script = scripts.game_mode(RAID_MODE).expect("the raid").clone();
+        script.encounters.retain(|known| known.name == encounter);
+        assert_eq!(script.encounters.len(), 1, "{encounter}");
+        let mut source = test_source();
+        let level = source.levels.first().map(|(_, row)| *row).expect("a level");
+        let slices = script.encounters[0]
+            .targets
+            .iter()
+            .flat_map(|target| &target.slices);
+        for mob in slices.filter_map(|slice| slice.mob.as_ref()) {
+            if !source.base_types.iter().any(|(id, _)| *id == mob.vitals_id) {
+                let row = (mob.vitals_id.clone(), MobType::PLAIN);
+                source.base_types.push(row);
+            }
+            if !source.levels.iter().any(|(known, _)| *known == mob.level) {
+                source.levels.push((mob.level, level));
+            }
+        }
+        let mut combat = crate::combat::tests::test_combat();
+        combat.data = Arc::new(with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        ));
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world.instance_sim = true;
+        world.content = Arc::new(PlayerContent {
+            instances: InstanceCatalog::build([crate::world::instances::tests::mode(
+                RAID_MODE,
+                world.settings.level.folder,
+                InstanceKind::RaidTrial,
+            )]),
+            dungeon_scripts: DungeonScripts {
+                game_modes: [(RAID_MODE.to_owned(), script)].into_iter().collect(),
+            },
+            deaths_door: nw_content::deaths_door::DeathsDoorRules::new(DOOR_MS, &[], None),
+            ..PlayerContent::default()
+        });
+        let admit = admit_at(RAIDER, 0.0, true);
+        let members = vec![admit.character];
+        let opened = world.open_instance(RUN, RAID_MODE, PHASE, members, None, NOW);
+        assert_eq!(opened, nw_bus::InstanceOpened::Opened);
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        world
+    }
+
+    /// ticks `world` from `now_ms` on until `done`, and gives the time
+    pub(in crate::world) fn tick_until(
+        world: &mut SimWorld,
+        mut now_ms: u64,
+        what: &str,
+        done: impl Fn(&SimWorld) -> bool,
+    ) -> u64 {
+        use crate::world::tests::SERVER_TIME;
+        const STEP_MS: u64 = 100;
+        const MOST_STEPS: u32 = 600;
+        for _ in 0..MOST_STEPS {
+            if done(world) {
+                return now_ms;
+            }
+            now_ms += STEP_MS;
+            world.tick(now_ms, SERVER_TIME + now_ms).expect("tick");
+        }
+        panic!("never: {what}");
+    }
+
+    /// [`RAIDER`] stands at `at`, whole
+    pub(in crate::world) fn put_raider(world: &mut SimWorld, at: Position, now_ms: u64) {
+        let limits = world.settings.limits;
+        let raider = world.player_by_number(RAIDER).expect("raider");
+        let mut body = world.world.get_mut::<Body>(raider).expect("body");
+        body.motion = super::super::Motion::new(at, now_ms, &limits);
+        let mut vitals = world.world.get_mut::<Vitals>(raider).expect("vitals");
+        vitals.health.refill();
+        vitals.dead_since_ms = None;
+    }
+
+    /// [`RAIDER`] falls to death's door
+    pub(in crate::world) fn down_raider(world: &mut SimWorld, now_ms: u64) {
+        let raider = world.player_by_number(RAIDER).expect("raider");
+        let mut vitals = world.world.get_mut::<Vitals>(raider).expect("vitals");
+        vitals.health = nw_sim_core::Health::at(0, vitals.health.max());
+        vitals.deaths_door_since_ms = Some(now_ms);
+    }
+
+    /// [`RAIDER`] gives up at death's door
+    pub(in crate::world) fn kill_raider(world: &mut SimWorld, now_ms: u64) {
+        let raider = world.player_by_number(RAIDER).expect("raider");
+        assert!(world.give_up_deaths_door(raider, RAIDER, now_ms));
+    }
+
+    /// the real script of the raid, the world's own tick and its own look at the players
+    #[test]
+    fn the_raid_loses_the_heiress_with_its_last_death_not_with_its_last_fall() {
+        use crate::world::tests::NOW;
+        const WHILE_MS: u64 = 5_000;
+        let mut world = raid_with("EncounterCh02Boss02");
+        let fight = |world: &SimWorld| {
+            let fight = world.palatine_fights.fight.as_ref();
+            fight.map(|fight| (fight.stage, fight.lost_ms.is_some()))
+        };
+        let mut now_ms = tick_until(&mut world, NOW, "the fight", |world| fight(world).is_some());
+        assert_eq!(fight(&world), Some((Stage::Waiting, false)));
+        let heiress = world
+            .palatine_fights
+            .fight
+            .as_ref()
+            .map(|fight| fight.cast.heiress);
+        let mark = heiress
+            .and_then(|mob| world.mobs.get(mob))
+            .map(|mob| mob.position);
+        put_raider(&mut world, mark.expect("her mark"), now_ms);
+        now_ms = tick_until(&mut world, now_ms, "the guards", |world| {
+            fight(world) == Some((Stage::Guards, false))
+        });
+        down_raider(&mut world, now_ms);
+        let later_ms = now_ms + WHILE_MS;
+        now_ms = tick_until(&mut world, now_ms, "a while", |world| {
+            world.last_now_ms >= later_ms
+        });
+        assert_eq!(fight(&world), Some((Stage::Guards, false)), "only down");
+        kill_raider(&mut world, now_ms);
+        now_ms = tick_until(&mut world, now_ms, "the loss", |world| {
+            fight(world) == Some((Stage::Guards, true))
+        });
+        put_raider(&mut world, mark.expect("her mark"), now_ms);
+        tick_until(&mut world, now_ms, "the way on", |world| {
+            fight(world) == Some((Stage::Guards, false))
+        });
     }
 }

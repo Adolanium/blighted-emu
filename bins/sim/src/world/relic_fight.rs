@@ -18,7 +18,8 @@
 //! 4. 5.2 s later the next relic stands at the place of the first one. With a bearer it jumps to
 //!    that player and stays there, hidden. A bearer that dies outside a recall ends it.
 //! 5. at 90, 70 and 40 % of his health he plays a move of his own, which stops a recall.
-//! 6. all go with him. When all players are dead he plays `Victory` and the fight starts anew.
+//! 6. all go with him. When all players are dead he plays `Victory`. The level's own script starts
+//!    the fight anew when the last body is out of the arena (`FUN_141172080`).
 //!
 //! What the relic shows are the triggers of its slice, each at its retail time (their 3135 messages
 //! in the raw recordings). The hidden relic of a bearer gets its two again and again in retail;
@@ -116,8 +117,6 @@ const PHASE_NEXT_MS: u64 = 530;
 const PHASE_MS: u64 = 6_200;
 /// the message of `DestroySelf` goes out before the relic
 const DESTROYED_MS: u64 = 33;
-/// from `Victory` to the new set of creatures
-const RESET_AFTER_MS: u64 = 3_400;
 
 /// the call waits for the end of his attack, and he holds the last move
 const WAITS_AND_HOLDS: (bool, bool) = (true, false);
@@ -165,8 +164,6 @@ enum Stage {
     Waiting,
     Intro,
     Fight,
-    /// all players are dead
-    Lost,
     /// he is dead
     Over,
 }
@@ -207,7 +204,6 @@ enum Cue {
     RelicComes,
     /// he fails with no word, as his relic or its bearer is gone
     FailNoVoice,
-    Reset,
 }
 
 /// what the sim does for the fight
@@ -239,7 +235,6 @@ enum Order {
     /// no player holds the spear
     EndSpears,
     Event(&'static str),
-    Reset,
 }
 
 const fn call(mob: u64, moves: &'static [&'static str], waits_and_frees: (bool, bool)) -> Order {
@@ -251,7 +246,7 @@ const fn call(mob: u64, moves: &'static [&'static str], waits_and_frees: (bool, 
     }
 }
 
-/// a living player of the arena
+/// a player of the arena who is on their feet
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Hero {
     number: u64,
@@ -265,6 +260,8 @@ struct Hero {
 struct Sight<'a> {
     now_ms: u64,
     heroes: &'a [Hero],
+    /// nobody of the arena is on their feet or at death's door
+    all_dead: bool,
     /// where he stands; `None`: he is dead
     thorpe: Option<Position>,
     health_share: f64,
@@ -279,6 +276,8 @@ struct Sight<'a> {
 struct RelicFight {
     thorpe: u64,
     stage: Stage,
+    /// since when all players are dead: until one comes back nothing goes on
+    lost_ms: Option<u64>,
     cues: Vec<(u64, Cue)>,
     /// the relic of now
     relic: Option<u64>,
@@ -336,6 +335,7 @@ impl RelicFight {
         let fight = Self {
             thorpe,
             stage: Stage::Waiting,
+            lost_ms: None,
             cues: Vec::new(),
             relic: None,
             relic_at: RELIC_HOME.0,
@@ -403,11 +403,14 @@ impl RelicFight {
             self.at(now_ms + OPEN_AFTER_MS, Cue::Open);
             self.at(now_ms + INTRO_MS, Cue::IntroOver);
         }
-        if matches!(self.stage, Stage::Intro | Stage::Fight) && sight.heroes.is_empty() {
-            self.stage = Stage::Lost;
-            self.recall = Recall::None;
-            self.cues = vec![(now_ms + RESET_AFTER_MS, Cue::Reset)];
-            orders.push(call(self.thorpe, &["Victory", "Intro_Idle"], HOLDS));
+        match self.lost_ms {
+            Some(_) if sight.all_dead => return orders,
+            Some(since_ms) => self.go_on(since_ms, now_ms, &mut orders),
+            None if sight.all_dead && self.stage != Stage::Waiting => {
+                self.lose(now_ms, &mut orders);
+                return orders;
+            }
+            None => {}
         }
         if self.stage == Stage::Fight {
             self.change_phase(sight, roll, &mut orders);
@@ -427,6 +430,49 @@ impl RelicFight {
             self.play(cue, sight, roll, &mut orders);
         }
         orders
+    }
+
+    /// all players are dead: a fight that was in its intro waits for one again
+    fn lose(&mut self, now_ms: u64, orders: &mut Vec<Order>) {
+        orders.push(call(self.thorpe, &["Victory", "Intro_Idle"], HOLDS));
+        if self.stage == Stage::Intro {
+            self.stage = Stage::Waiting;
+            self.cancel(&[Cue::Open, Cue::IntroOver]);
+            orders.push(Order::Immune {
+                mob: self.thorpe,
+                shown: true,
+            });
+            return;
+        }
+        self.lost_ms = Some(now_ms);
+        self.recall = Recall::None;
+        if matches!(self.stands, Stands::Dropped | Stands::Walks) || self.is_due(Cue::Drop) {
+            self.end_walk(now_ms);
+        }
+    }
+
+    /// a player stands in the arena again: all goes on from where it was at `since_ms`
+    fn go_on(&mut self, since_ms: u64, now_ms: u64, orders: &mut Vec<Order>) {
+        self.lost_ms = None;
+        for (at_ms, _) in &mut self.cues {
+            *at_ms += now_ms - since_ms;
+        }
+        orders.push(call(self.thorpe, &[], FREES));
+        if !self.is_due(Cue::Recall) {
+            self.at(now_ms + LATER_MS, Cue::Recall);
+        }
+    }
+
+    fn is_due(&self, cue: Cue) -> bool {
+        self.cues.iter().any(|(_, known)| *known == cue)
+    }
+
+    /// the relic of a recall that ends in the middle goes, and the next one comes
+    fn end_walk(&mut self, now_ms: u64) {
+        self.cancel(&[Cue::Drop, Cue::Shows, Cue::Walks]);
+        self.stands = Stands::Away;
+        self.at(now_ms + PHASE_GOES_MS, Cue::Destroy);
+        self.at(now_ms + PHASE_NEXT_MS, Cue::RelicComes);
     }
 
     /// what he brought is here
@@ -477,8 +523,7 @@ impl RelicFight {
             return;
         }
         if self.recall == Recall::Runs {
-            self.cancel(&[Cue::Drop, Cue::Shows, Cue::Walks]);
-            self.stands = Stands::Away;
+            self.end_walk(now_ms);
             for hero in sight.heroes.iter().filter(|hero| hero.bears) {
                 orders.push(Order::Give(hero.number, SPEAR_CLEAR));
             }
@@ -486,8 +531,6 @@ impl RelicFight {
                 self.manager
                     .map(|manager| Order::Trigger(manager, "SpearBearerCleanse")),
             );
-            self.at(now_ms + PHASE_GOES_MS, Cue::Destroy);
-            self.at(now_ms + PHASE_NEXT_MS, Cue::RelicComes);
             if self.borne {
                 self.at(self.phase_until_ms, Cue::FailNoVoice);
             }
@@ -690,7 +733,6 @@ impl RelicFight {
                 &["Attack_RelicRecall_Fail_NoVoice"],
                 WAITS_AND_FREES,
             )),
-            Cue::Reset => orders.push(Order::Reset),
         }
     }
 }
@@ -735,6 +777,7 @@ impl SimWorld {
         };
         let thorpe = fight.thorpe;
         let heroes = self.relic_heroes();
+        let all_dead = self.all_dead_around(RELIC_HOME.0);
         let brought = self.mobs.brought_creatures();
         let of_asset = |assets: &[[u8; 16]]| {
             let mut own = brought.iter().filter(|other| other.owner == thorpe);
@@ -745,17 +788,19 @@ impl SimWorld {
         let sight = Sight {
             now_ms,
             heroes: &heroes,
+            all_dead,
             thorpe: lives.map(|mob| mob.position),
             health_share: self.health_share(thorpe),
             waits: self.mobs.call_waits(thorpe),
             relic: of_asset(&[FIRST_RELIC_ASSET, RELIC_ASSET, BORNE_RELIC_ASSET]),
             manager: of_asset(&[MANAGER_ASSET]),
         };
-        let before = (fight.stage, fight.stands);
+        let before = (fight.stage, fight.lost_ms, fight.stands);
         let dice = &mut self.dice;
         orders.extend(fight.step(&sight, &mut |below| dice.below(below)));
-        if (fight.stage, fight.stands) != before {
-            tracing::info!(stage = ?fight.stage, relic = ?fight.stands, "relic fight");
+        if (fight.stage, fight.lost_ms, fight.stands) != before {
+            let lost = fight.lost_ms.is_some();
+            tracing::info!(stage = ?fight.stage, lost, relic = ?fight.stands, "relic fight");
         }
         self.relic_fights.fight = Some(fight);
         for order in orders {
@@ -763,7 +808,7 @@ impl SimWorld {
         }
     }
 
-    /// the living players of the arena
+    /// the players of the arena on their feet
     fn relic_heroes(&mut self) -> Vec<Hero> {
         let (spear, no_catch) = (lowercase_crc32(SPEAR), lowercase_crc32(NO_CATCH));
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
@@ -838,11 +883,6 @@ impl SimWorld {
                 tracing::info!(event, "relic fight event");
                 self.relic_fights.events.push((thorpe, event.to_owned()));
             }
-            Order::Reset => {
-                if let Some(run) = self.dungeon_run.as_mut() {
-                    run.reset_encounter_of(thorpe);
-                }
-            }
         }
     }
 
@@ -895,6 +935,8 @@ mod tests {
         fight: RelicFight,
         now_ms: u64,
         heroes: Vec<Hero>,
+        /// one more player is at death's door
+        downed: bool,
         thorpe: Option<Position>,
         health_share: f64,
         /// (number, asset) of what is here
@@ -910,6 +952,7 @@ mod tests {
                 fight,
                 now_ms: 0,
                 heroes: Vec::new(),
+                downed: false,
                 thorpe: Some(THORPE_AT),
                 health_share: 1.0,
                 brought: Vec::new(),
@@ -952,6 +995,7 @@ mod tests {
             let sight = Sight {
                 now_ms: self.now_ms,
                 heroes: &heroes,
+                all_dead: heroes.is_empty() && !self.downed,
                 thorpe: self.thorpe,
                 health_share: self.health_share,
                 waits: false,
@@ -1206,12 +1250,89 @@ mod tests {
     }
 
     #[test]
-    fn he_wins_when_all_players_are_dead_and_the_fight_starts_anew() {
+    fn he_wins_when_all_players_are_dead_and_goes_on_for_who_comes_back() {
+        const AWAY_MS: u64 = 60_000;
         let mut run = fight();
+        run.until_trigger("ActivateSpearMovement");
         run.heroes.clear();
         let won_ms = run.until_move("Victory");
-        let reset_ms = run.until("the reset", |order| *order == Order::Reset);
-        within(reset_ms - won_ms, (3_400, 3_400));
+        run.wait(AWAY_MS);
+        let played = run.since(won_ms + TICK_MS);
+        let others = played.filter(|order| !matches!(order, Order::Place(..)));
+        assert_eq!(others.count(), 0, "all stands still");
+        run.heroes = vec![hero(1, beside(20.0))];
+        run.until("he is free", |order| *order == call(THORPE_MOB, &[], FREES));
+        run.until("the next relic", |order| {
+            *order == Order::Bring(RELIC_ASSET, RELIC_HOME)
+        });
+        run.until_move("Attack_RelicRecallNoBearer");
+    }
+
+    #[test]
+    fn a_raid_that_dies_in_the_intro_gets_it_again() {
+        let mut run = Run::new();
+        run.heroes = vec![hero(1, beside(20.0))];
+        run.until_move("Intro");
+        run.heroes.clear();
+        run.until_move("Victory");
+        run.wait(INTRO_MS);
+        assert!(
+            !run.log
+                .iter()
+                .any(|(_, order)| *order == Order::Open(THORPE_MOB))
+        );
+        run.heroes = vec![hero(1, beside(20.0))];
+        run.until_move("Intro");
+        run.until("the event", |order| *order == Order::Event(INTRO_COMPLETE));
+    }
+
+    /// the spear goes with a bearer who falls (`RemoveOnDeathsDoor`), the fight does not
+    #[test]
+    fn a_player_at_deaths_door_loses_the_relic_and_not_the_fight() {
+        let mut run = borne();
+        run.heroes.clear();
+        run.downed = true;
+        run.until("the next relic", |order| {
+            matches!(order, Order::Bring(RELIC_ASSET, _))
+        });
+        assert!(!run.log.iter().any(|(_, order)| plays(order, "Victory")));
+        run.downed = false;
+        run.until_move("Victory");
+    }
+
+    /// the real script of the raid, the world's own tick and its own look at the players
+    #[test]
+    fn the_raid_loses_thorpe_with_its_last_death_not_with_its_last_fall() {
+        use crate::world::palatine_fight::tests::{
+            down_raider, kill_raider, put_raider, raid_with, tick_until,
+        };
+        use crate::world::tests::NOW;
+        const WHILE_MS: u64 = 5_000;
+        let mut world = raid_with("EncounterCh03Boss03");
+        let fight = |world: &SimWorld| {
+            let fight = world.relic_fights.fight.as_ref();
+            fight.map(|fight| (fight.stage, fight.lost_ms.is_some()))
+        };
+        let mut now_ms = tick_until(&mut world, NOW, "the fight", |world| fight(world).is_some());
+        assert_eq!(fight(&world), Some((Stage::Waiting, false)));
+        put_raider(&mut world, RELIC_HOME.0, now_ms);
+        now_ms = tick_until(&mut world, now_ms, "the fight itself", |world| {
+            fight(world) == Some((Stage::Fight, false))
+        });
+        down_raider(&mut world, now_ms);
+        let later_ms = now_ms + WHILE_MS;
+        now_ms = tick_until(&mut world, now_ms, "a while", |world| {
+            world.last_now_ms >= later_ms
+        });
+        assert_eq!(fight(&world), Some((Stage::Fight, false)), "only down");
+        kill_raider(&mut world, now_ms);
+        now_ms = tick_until(&mut world, now_ms, "the loss", |world| {
+            fight(world) == Some((Stage::Fight, true))
+        });
+        put_raider(&mut world, RELIC_HOME.0, now_ms);
+        tick_until(&mut world, now_ms, "the way on", |world| {
+            fight(world) == Some((Stage::Fight, false))
+        });
     }
 
     #[test]
