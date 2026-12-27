@@ -316,6 +316,10 @@
             {
               "check": "The carrier keeps a send window (2026-12-20, tests): data frames wait while the oldest datagram without an ack is 256 datagrams back, half of what one ack can name; system frames still go. Our own choice: no capture shows a retail window.",
               "proof": "tests"
+            },
+            {
+              "check": "The server names each received datagram in 3 acks, 16 ms apart, as the retail server does (2026-12-27, tests, not played); the gateway logs each loss warning with its counts. Whether this ends the network warning pop-up needs a live test.",
+              "proof": "tests"
             }
           ]
         },
@@ -863,6 +867,10 @@
             },
             {
               "check": "The gear up command gives only items that have a name in the game, and rolls their perks as a drop does (2026-12-26, tests, not played). Before, it could pick a mob's weapon, and jewellery came with no perk.",
+              "proof": "tests"
+            },
+            {
+              "check": "An admin teleport shows the loading screen, so the player does not fall through the ground (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -2087,6 +2095,10 @@
             {
               "check": "The own player's place goes out the way the client reads it: signed steps from its anchor, and the height at which the physics body stands (2026-12-26, tests; read in the client's decoder).",
               "proof": "tests"
+            },
+            {
+              "check": "The player's script keeps running when its target drops out of a record (2026-12-27, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -2326,6 +2338,10 @@
             },
             {
               "check": "A player swims by the water at the place where a step ends, from a depth of 1.40 m as in the client (2026-12-26, tests). In 1.22 million samples of retail captures the new rule swims on dry ground in none; the rule before it did in 96.",
+              "proof": "tests"
+            },
+            {
+              "check": "The swim and wade depths are the client's own levels (2026-12-27, tests, not played): no more pull backs at the water's edge.",
               "proof": "tests"
             }
           ]
@@ -2574,6 +2590,10 @@
             {
               "check": "The stamina price of a block (2026-12-25, tests): it is lower against a mob of a lower level (5 % for each level, at least half; 858 of 1,075 retail blocks fit), it takes the shield's own stability (152 of 156), and a second blocked hit within half a second costs 15 % less. Not known: why 26 of 96 such great sword blocks fit neither price.",
               "proof": "tests"
+            },
+            {
+              "check": "An area hit names a body part that the mob has (2026-12-27, tests, not played): the client draws the damage number at that part. Before, hammer area hits on a lion named the torso it does not have, and showed no number.",
+              "proof": "tests"
             }
           ]
         },
@@ -2804,8 +2824,8 @@
               "proof": "tests"
             },
             {
-              "check": "Part of the retail cooldown cut: Unknown.",
-              "proof": "none"
+              "check": "The rest of the retail cooldown cut is the cooldown perks of worn gear (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
               "check": "A shot that meets the top of a body is a head shot: crit damage and the `Headshot` flag, never `Crit` (retail: 346 head shots).",
@@ -3265,6 +3285,14 @@
             },
             {
               "check": "A mob's arrow aims at the middle of the player's body and hits the whole body down to the feet (2026-12-26, tests, not played). Before, arrows that came in a few centimetres low missed.",
+              "proof": "tests"
+            },
+            {
+              "check": "The splitting grenade of the blunderbuss bounces up to 4 times, goes off on a body, at its 1.5 s fuse or at a second press, and throws 3 small grenades that go off 1 s after they land (2026-12-27, tests, not played); the bounce matches 49 retail grenades.",
+              "proof": "tests"
+            },
+            {
+              "check": "The cooldown perks of worn gear cut the ability cooldowns as in the client (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -4335,6 +4363,14 @@
             {
               "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (built 2026-12-27, not played).",
               "proof": "code"
+            },
+            {
+              "check": "A mob in a fight that stands still sends its place every 66 ms, as on retail (2026-12-27, tests, not played). Before, it sent it every 333 ms, so the client drew it late and its hits looked like they came from far.",
+              "proof": "tests"
+            },
+            {
+              "check": "A pouncing gorilla, lion, raven or werewolf flies to the place it picked and faces it (2026-12-27, tests, not played): the path is the median of the retail leaps of each kind. Before, it jumped in place.",
+              "proof": "tests"
             }
           ]
         },
@@ -4508,8 +4544,8 @@
               "proof": "tests"
             },
             {
-              "check": "Not done: the armor of a new character takes off about 4.5 % more of a mob hit than on retail (starter kit of gear score 75; the cause per item is not known).",
-              "proof": "none"
+              "check": "A mob's hit loses the same armor share as on retail (2026-12-27, tests, not played): exact up to level 64.",
+              "proof": "tests"
             },
             {
               "check": "The lost presents of the winter event: while the schedule `EventWinter` is open (a remote config override or the game master line `!schedule EventWinter <hours>`), each territory's present group keeps its live count of presents at places picked among its retail places, a gathered present goes and another comes after 180 s, and all go when the schedule closes. Retail's own present of 2026-11-30 stood exactly on one of these places. Not done: the gather of a present and its item were not played, and the rare present groups (an encounter) are not built.",
@@ -4768,6 +4804,18 @@
             },
             {
               "check": "The tracked quest list holds at most 8 entries and at most 6 side quest pins, as the client's own list and auto-pin code (Inferred from the client code, 2026-12-11, tests): a character with 9 or more running quests no longer gets a list the client cannot read; main story pins are kept first.",
+              "proof": "tests"
+            },
+            {
+              "check": "Quests that the game gives with no NPC start by themselves at login, at a level up and when their achievement is set, and the rank 1 faction quest starts at the faction pick (2026-12-27, tests, not played). This gives the mount quest at level 20.",
+              "proof": "tests"
+            },
+            {
+              "check": "A won open world event pays its XP, loot and progress and writes its event log entry (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "The quest tracker lists the events the player stands in, so their goal text shows (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -5536,6 +5584,10 @@
             {
               "check": "Locked chests have their lid (2026-12-26, tests, not played): glyph chests, tombs, tarot chests and buried treasures get the lock that the server must place on them; it opens with its animation, is solid while it is closed, and closes again after its time. Before, such a chest was not there at all. The lock does not yet stop a player who opens the chest without the glyph.",
               "proof": "tests"
+            },
+            {
+              "check": "A used beast glyph lock turns off and its lore page appears beside it until the lock grows back (2026-12-27, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -6292,6 +6344,10 @@
             },
             {
               "check": "Old titles do not pop up again at a login or a sim change (2026-12-24, tests only). Before, each request for the title list also sent the unlock message with every unseen title, and the game showed a pop-up for each. Now a request gets the list alone, with the ten newest unseen titles at most marked as new. A title earned in play is told once, in that moment; that retail tells it in that moment is inferred.",
+              "proof": "tests"
+            },
+            {
+              "check": "The voice room list holds about 3 rooms, as on retail (2026-12-27, tests, not played); before, it held 4.",
               "proof": "tests"
             }
           ]
@@ -7789,6 +7845,7 @@
     }
   ],
   "nextSteps": [
+    "**Play check of the fix batch of 2026-12-27 (tests ran, not played).**\n\n- Mobs: lions hit only when they are close, damage taken at level 70, gorillas and lions land where they pounce.\n- Weapons: hammer Q and R damage numbers, ability cooldown timers, the splitting grenade.\n- Quests: the mount quest at level 20, the hunt reward, the event goal text, the glyph lock page.\n- Network: the network warning pop-up, rollbacks at the water's edge and after an admin teleport.",
     "**Play check of the big join of 2026-12-27 (tests ran, not played).** Programs and content tables are new and go together.\n\n- Mobs: they turn, walk and run in that order, hit only where the swing is, stay on bridges and on the ground, and go home or die when they can not get home.\n- Bosses: each one starts again after a wipe, calls its helpers one time, and its ground areas, beams and thrown shots hurt only where you see them.\n- Players: hold a hit without a jump back, dodge with a shield, step off ledges and small drops, swim in and out of water, drink and eat on a mount.\n- Dungeons and trials: gates, fog walls, kill pits and the downed state.",
     "**Light bots: play check of the code of 2026-12-27 (tests ran 2026-12-27, not played).** The bot presses the give up key at death's door, asks to respawn only after the server tells the death, drinks only with free hands, leaves a quest that killed it three times, goes round a wall it hit three times, keeps to one station when two are equally far, stops when it hops at one place for 30 s, and logs out with a report on Ctrl-C. New in instances: the summoning circle, the portal and the key chest of the Catacombs, the creature call of Outpost Rush, and the talk with Perseus in the gorgon raid. A setting, off by default, lets a bot leave the tutorial at once.\n\nNext: play the beach, the first town and the tour on the test server.",
     "**PvP reward track: live check.** Join a faction, earn PvP experience up to each stage, take one reward of each kind, rank up at the full track, then log out and in and go to another sim: the rank, the points and the drawn and taken rewards stay.",
@@ -8350,5 +8407,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-27",
-  "lastCommit": "3de6a72d"
+  "lastCommit": "7e64d01c"
 }
