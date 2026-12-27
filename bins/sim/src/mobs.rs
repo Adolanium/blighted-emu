@@ -5438,6 +5438,14 @@ mod tests {
         data.trees[0].root = Some(u32::try_from(data.nodes.len() - 1).expect("few nodes"));
     }
 
+    /// The action of the attack of the test tree.
+    fn attack_action(data: &nw_ai::data::AiData) -> usize {
+        let task = data
+            .name_id(crate::mob_ai::test_support::TEST_ATTACK_TASK)
+            .expect("the attack");
+        data.grids[0].action(task).expect("its action") as usize
+    }
+
     /// The first mob with no health left.
     fn fell(mobs: &mut Mobs) -> u64 {
         let entity = mob_entity(0);
@@ -5480,10 +5488,7 @@ mod tests {
     fn a_revive_stands_a_mob_up_from_the_door() {
         let mut mobs = door_mobs(|data| {
             reads_its_vitals_state(data);
-            let task = data
-                .name_id(crate::mob_ai::test_support::TEST_ATTACK_TASK)
-                .expect("the attack");
-            let action = data.grids[0].action(task).expect("its action") as usize;
+            let action = attack_action(data);
             data.cage_actions[action].revive = Some(nw_formats::mannequin::ReviveActivity {
                 after_s: Some(0.0),
                 health_share: REVIVE_SHARE,
@@ -5502,6 +5507,39 @@ mod tests {
         )]
         let wanted = (f64::from(mob.health.max()) * f64::from(REVIVE_SHARE)).round() as u32;
         assert_eq!(mob.health.current(), wanted);
+        // it dies later as any mob: the door again, then one death at its end
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, SKELETON_DOOR_MS));
+    }
+
+    /// The bloated corpses and the sprouts blow up at their door: the death of their move ends
+    /// it, before the door time.
+    #[test]
+    fn a_death_move_ends_the_door_one_time() {
+        let mut mobs = door_mobs(|data| {
+            reads_its_vitals_state(data);
+            let action = attack_action(data);
+            data.cage_actions[action].death = Some(DeathActivity {
+                after_s: Some(0.0),
+                clears_credit: false,
+            });
+        });
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        let player = player_at(SPAWN_X + 1.0);
+        let mut dying = Vec::new();
+        for now in (TICK_MS..SKELETON_DOOR_MS).step_by(TICK_MS as usize) {
+            tick(&mut mobs, &[player], now);
+            dying = mobs.take_own_deaths();
+            if !dying.is_empty() {
+                mobs.died(entity, now);
+                break;
+            }
+        }
+        assert_eq!(dying.first().map(|(mob, _)| *mob), Some(entity));
+        assert!(!mobs.at_door(entity));
+        run(&mut mobs, &[player], SKELETON_DOOR_MS, 2 * SKELETON_DOOR_MS);
+        assert!(mobs.take_own_deaths().is_empty(), "one death");
     }
 
     /// The player `distance_m` from the spawn at `bearing_deg` from the spawn's facing (+y),
