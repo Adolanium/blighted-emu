@@ -512,6 +512,8 @@ struct StatedSlot {
 #[derive(Debug, Clone, Copy)]
 struct PlacedBody {
     body: Body,
+    /// The world in the body's own space.
+    inverse: Affine,
     bounds: Bounds,
     /// The entity state it stands in; `None` when it stands in every state.
     stated: Option<StatedSlot>,
@@ -879,10 +881,7 @@ impl CollisionIndex {
 
     /// Whether `point` is inside the solid of `placed`.
     fn body_contains(&self, placed: &PlacedBody, point: Vec3) -> bool {
-        let Some(inverse) = invert(&placed.body.place) else {
-            return false;
-        };
-        let local = transform_point(&inverse, point);
+        let local = transform_point(&placed.inverse, point);
         let index = placed.body.geometry as usize;
         match self.shapes.geometries.get(index) {
             Some(Geometry::Mesh { points, triangles }) => {
@@ -946,13 +945,14 @@ impl CollisionIndex {
         let bodies: Vec<PlacedBody> = (0u32..)
             .zip(bodies)
             .filter_map(|(source, (body, entity, stated))| {
-                invert(&body.place)?;
+                let inverse = invert(&body.place)?;
                 let bounds = shapes
                     .local_bounds
                     .get(body.geometry as usize)?
                     .placed(&body.place);
                 Some(PlacedBody {
                     body,
+                    inverse,
                     bounds,
                     stated,
                     entity,
@@ -1193,18 +1193,36 @@ impl CollisionIndex {
     /// [`SEAM_REACH_M`] to a side and at most [`SEAM_DROP_M`] under the feet.
     pub fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
         let under = self.floor_body_at(x, y, z).map(|(floor, _)| floor);
-        under.or_else(|| {
-            let lowest = z - SEAM_DROP_M - FACE_TOLERANCE_M;
-            if !self.has_seam_side([x, y, z], lowest) {
-                return None;
-            }
-            SEAM_STEPS
-                .iter()
-                .filter_map(|(dx, dy)| self.floor_body_over([x + dx, y + dy, z], lowest))
-                .map(|(floor, _)| floor)
-                .filter(|floor| z - floor <= SEAM_DROP_M)
-                .reduce(f32::max)
-        })
+        under.or_else(|| self.seam_floor([x, y, z], f32::NEG_INFINITY))
+    }
+
+    /// [`Self::floor_at`] over a ground of the height `ground` that is itself a floor there: `None`
+    /// where the ground is the higher one. it looks no deeper than the ground, most rocks go far
+    /// down into it
+    pub fn floor_over(&self, [x, y, z]: Vec3, ground: f32) -> Option<f32> {
+        let lowest = ground - FACE_TOLERANCE_M;
+        let floor = match self.floor_body_over([x, y, z], lowest) {
+            Some((floor, _)) => Some(floor),
+            // a floor deep under the ground still is no crack
+            None => self
+                .seam_floor([x, y, z], lowest)
+                .filter(|_| self.floor_body_at(x, y, z).is_none()),
+        };
+        floor.filter(|floor| *floor > ground)
+    }
+
+    /// The crack rule of [`Self::floor_at`], no deeper than the height `lowest`.
+    fn seam_floor(&self, [x, y, z]: Vec3, lowest: f32) -> Option<f32> {
+        let lowest = lowest.max(z - SEAM_DROP_M - FACE_TOLERANCE_M);
+        if !self.has_seam_side([x, y, z], lowest) {
+            return None;
+        }
+        SEAM_STEPS
+            .iter()
+            .filter_map(|(dx, dy)| self.floor_body_over([x + dx, y + dy, z], lowest))
+            .map(|(floor, _)| floor)
+            .filter(|floor| z - floor <= SEAM_DROP_M)
+            .reduce(f32::max)
     }
 
     /// The floor right under feet at (`x`, `y`, `z`) ([`Self::floor_at`] without the crack
@@ -1374,13 +1392,13 @@ impl CollisionIndex {
         (top, tops): (f32, RestTops),
         min_up: f32,
     ) -> Option<f32> {
-        let inverse = invert(&placed.body.place)?;
+        let inverse = &placed.inverse;
         let index = placed.body.geometry as usize;
         let geometry = self.shapes.geometries.get(index)?;
         let mut best: Option<f32> = None;
         let mut touch = |corners: [Vec3; 3]| {
             let normal = world_normal(
-                &inverse,
+                inverse,
                 cross(sub(corners[1], corners[0]), sub(corners[2], corners[0])),
             );
             if normal[UP] < min_up {
@@ -1404,7 +1422,7 @@ impl CollisionIndex {
                     ],
                     max: [centre[0] + radius, centre[1] + radius, top + radius],
                 };
-                let local = column.placed(&inverse);
+                let local = column.placed(inverse);
                 walk_tree(
                     tree,
                     |bounds| bounds.meets(&local),
@@ -1529,10 +1547,7 @@ impl CollisionIndex {
                 let Some(Some(tree)) = self.shapes.trees.get(index) else {
                     return;
                 };
-                let Some(inverse) = invert(place) else {
-                    return;
-                };
-                let local = around.placed(&inverse);
+                let local = around.placed(&placed.inverse);
                 walk_tree(
                     tree,
                     |bounds| bounds.meets(&local),
@@ -1676,11 +1691,9 @@ impl CollisionIndex {
         faces: Faces,
         stop_up: Option<f32>,
     ) -> Vec<(f32, Vec3)> {
-        let Some(inverse) = invert(&placed.body.place) else {
-            return Vec::new();
-        };
-        let local_origin = transform_point(&inverse, origin);
-        let local_direction = transform_vector(&inverse, direction);
+        let inverse = &placed.inverse;
+        let local_origin = transform_point(inverse, origin);
+        let local_direction = transform_vector(inverse, direction);
         let index = placed.body.geometry as usize;
         let (Some(geometry), Some(tree)) = (
             self.shapes.geometries.get(index),
@@ -1692,7 +1705,7 @@ impl CollisionIndex {
         let limit = Cell::new(reach);
         let mut take = |hit: LocalHit| {
             if (0.0..=limit.get()).contains(&hit.t) {
-                let normal = world_normal(&inverse, hit.normal);
+                let normal = world_normal(inverse, hit.normal);
                 hits.push((hit.t, normal));
                 if stop_up.is_none_or(|min_up| normal[UP] >= min_up) {
                     limit.set(hit.t);
@@ -3612,6 +3625,44 @@ mod tests {
             index.floor_at(0.0, 0.0, 131.0),
             None,
             "a floor beside a hole far under the feet is no crack's side"
+        );
+    }
+
+    #[test]
+    fn a_floor_over_the_ground_is_the_floor_that_the_ground_does_not_hide() {
+        const HALF_M: f32 = 5.0;
+        let side = HALF_M + SEAM_REACH_M / 2.0;
+        let deck_at = |x: f32, top: f32| Body {
+            geometry: 0,
+            place: moved(x, 0.0, top),
+        };
+        // two decks with a crack between them, a deep one under the left half of the crack
+        let index = index(
+            vec![deck()],
+            vec![
+                deck_at(-side, 10.0),
+                deck_at(side, 10.0),
+                deck_at(-HALF_M, 4.0),
+            ],
+        );
+        let places = [-side, -0.01, 0.01, side, 3.0 * HALF_M];
+        for (x, z, ground) in places.into_iter().flat_map(|x| {
+            [3.0_f32, 9.9, 10.2, 10.6, 12.0]
+                .into_iter()
+                .flat_map(move |z| {
+                    [0.0_f32, 3.9, 4.0, 9.8, 10.0, 10.1].map(|ground| (x, z, ground))
+                })
+        }) {
+            let seen = index.floor_at(x, 0.0, z).filter(|floor| *floor > ground);
+            assert_eq!(
+                index.floor_over([x, 0.0, z], ground),
+                seen,
+                "x {x}, feet {z}, ground {ground}"
+            );
+        }
+        assert!(
+            index.floor_over([0.01, 0.0, 10.2], 0.0).is_some(),
+            "the crack"
         );
     }
 
