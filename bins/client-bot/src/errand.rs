@@ -229,6 +229,10 @@ const TOOL_WEAR_MS: u64 = 30_000;
 /// How long the result of a refining may take, ms: the craft plays, and its item and its points
 /// come 1.1 s after its call (Observed: 30 of 30 retail refinings).
 const REFINE_RESULT_MS: u64 = 20_000;
+/// Another place must be this much nearer than the one the bot goes to before the bot turns to it,
+/// m (our choice; live 2026-12-26 02:40:03 to 02:40:50 UTC: a bot turned to and fro between two
+/// stations, each 104 m off).
+const KEEPS_M: f32 = 30.0;
 /// Marks the key of a step beside the keys of the items.
 const STEP_KEY: char = '#';
 /// The bytes of a GDE id at the start of an object id.
@@ -488,6 +492,8 @@ pub struct Errands {
     camp_ms: Option<u64>,
     /// The object the bot is near and has not reached, and since when it is that near, ms.
     beside: Option<([f32; 3], u64)>,
+    /// The place of the object the bot goes to or is at, east and north, m.
+    bound: Option<[f32; 2]>,
     /// The place of the object the bot strikes, east and north, m.
     struck: Option<[f32; 2]>,
     /// The object the bot stands at and strikes, and since when, ms.
@@ -518,6 +524,7 @@ impl Errands {
             refined: BTreeSet::new(),
             camp_ms: None,
             beside: None,
+            bound: None,
             struck: None,
             striking: None,
             turned_down: BTreeMap::new(),
@@ -602,6 +609,7 @@ impl Errands {
         place: [f32; 3],
         reach_m: f32,
     ) -> bool {
+        self.bound = Some(flat(place));
         let away_m = distance(here, flat(place));
         let on_floor = world
             .own_place()
@@ -618,6 +626,40 @@ impl Errands {
         let known = self.beside.filter(|(known, _)| *known == place);
         let (_, since_ms) = *self.beside.insert(known.unwrap_or((place, now_ms)));
         now_ms.saturating_sub(since_ms) >= wait_ms
+    }
+
+    /// How far `place` is from `here` for a choice among places, m: the one the bot goes to already
+    /// counts as nearer ([`KEEPS_M`]).
+    fn way_m(&self, here: [f32; 2], place: [f32; 3]) -> f32 {
+        let place = flat(place);
+        let kept_m = if self.bound == Some(place) {
+            KEEPS_M
+        } else {
+            0.0
+        };
+        distance(here, place) - kept_m
+    }
+
+    /// The nearest station of `guide` of a kind that `wanted` takes, with the name of that kind
+    /// and the kind.
+    fn nearest_station<'g>(
+        &self,
+        guide: &'g QuestGuide,
+        here: [f32; 2],
+        wanted: impl Fn(&str) -> bool,
+    ) -> Option<(&'g GuideStation, &'g str, &'g str)> {
+        guide
+            .stations
+            .iter()
+            .filter_map(|station| {
+                let index = station.kinds.iter().position(|kind| wanted(kind))?;
+                let name = station.names.get(index)?.as_str();
+                Some((station, name, station.kinds[index].as_str()))
+            })
+            .min_by(|(a, ..), (b, ..)| {
+                self.way_m(here, a.object.place)
+                    .total_cmp(&self.way_m(here, b.object.place))
+            })
     }
 
     /// The walk to `object` and its use `how`: the interaction names the object, and its end
@@ -721,7 +763,7 @@ impl Errands {
             .map(|object| {
                 let place = flat(object.place);
                 let tried_m = f32::from(self.tries_at(place, scene.now_ms)) * TRY_COSTS_M;
-                let away = distance(scene.here, place) + tried_m;
+                let away = self.way_m(scene.here, object.place) + tried_m;
                 (far_from_task(object), away, object)
             })
             .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
@@ -1011,8 +1053,8 @@ impl Errands {
                         .is_none_or(|faction| faction == scene.world.faction())
             })
             .min_by(|a, b| {
-                distance(scene.here, flat(a.object.place))
-                    .total_cmp(&distance(scene.here, flat(b.object.place)))
+                self.way_m(scene.here, a.object.place)
+                    .total_cmp(&self.way_m(scene.here, b.object.place))
             })
             .ok_or_else(|| format!("the level has no {kind:?}"))?;
         // A player talks with a keeper before its screen comes.
@@ -1102,8 +1144,8 @@ impl Errands {
             .iter()
             .filter(|house| house.cost <= coins && house.standing <= cheapest.standing)
             .min_by(|a, b| {
-                distance(scene.here, flat(a.object.place))
-                    .total_cmp(&distance(scene.here, flat(b.object.place)))
+                self.way_m(scene.here, a.object.place)
+                    .total_cmp(&self.way_m(scene.here, b.object.place))
             })
             .ok_or_else(|| {
                 format!(
@@ -1187,9 +1229,9 @@ impl Errands {
     /// The way to the nearest station of type `station` and its use, with no craft.
     fn station(&mut self, scene: &Scene<'_>, station: &str) -> Result<QuestNext, String> {
         let guide = Arc::clone(&self.guide);
-        let (found, name, _) =
-            nearest_station(&guide, scene.here, |kind| station_type(kind) == station)
-                .ok_or_else(|| format!("the level has no {station} station"))?;
+        let (found, name, _) = self
+            .nearest_station(&guide, scene.here, |kind| station_type(kind) == station)
+            .ok_or_else(|| format!("the level has no {station} station"))?;
         let search = self.station_search(station);
         let mut next = self.use_object(scene, &found.object, station_use(name), vec![search])?;
         if let QuestNext::Play { choices, .. } = &mut next {
@@ -1259,7 +1301,8 @@ impl Errands {
         let seller = sellers
             .iter()
             .min_by(|a, b| {
-                distance(scene.here, flat(a.place)).total_cmp(&distance(scene.here, flat(b.place)))
+                self.way_m(scene.here, a.place)
+                    .total_cmp(&self.way_m(scene.here, b.place))
             })
             .ok_or_else(|| format!("no NPC sells {offer}"))?;
         self.use_object(
@@ -1615,7 +1658,7 @@ impl Errands {
                     .iter()
                     .map(|ingredient| ingredient.items.first().map(|item| lowercase_crc32(item)))
                     .collect::<Option<_>>()?;
-                let (station, name, _) = nearest_station(&guide, scene.here, |kind| {
+                let (station, name, _) = self.nearest_station(&guide, scene.here, |kind| {
                     recipe
                         .stations
                         .iter()
@@ -1789,7 +1832,8 @@ impl Errands {
             return Err(why);
         }
         let made_at = |kind: &str| recipe.stations.iter().any(|wanted| makes(kind, wanted));
-        let (station, name, kind) = nearest_station(&guide, scene.here, made_at)
+        let (station, name, kind) = self
+            .nearest_station(&guide, scene.here, made_at)
             .ok_or_else(|| format!("no station of recipe {} is in the level", recipe.id))?;
         if let Some(slot) = worn
             && distance(scene.here, flat(station.object.place)) <= USE_REACH_M
@@ -1988,26 +2032,6 @@ const fn station_use(name: &str) -> ObjectUse<'_> {
     }
 }
 
-/// The nearest station of `guide` of a kind that `wanted` takes, with the name of that kind and
-/// the kind.
-fn nearest_station(
-    guide: &QuestGuide,
-    here: [f32; 2],
-    wanted: impl Fn(&str) -> bool,
-) -> Option<(&GuideStation, &str, &str)> {
-    guide
-        .stations
-        .iter()
-        .filter_map(|station| {
-            let index = station.kinds.iter().position(|kind| wanted(kind))?;
-            let name = station.names.get(index)?.as_str();
-            Some((station, name, station.kinds[index].as_str()))
-        })
-        .min_by(|(a, ..), (b, ..)| {
-            distance(here, flat(a.object.place)).total_cmp(&distance(here, flat(b.object.place)))
-        })
-}
-
 /// The id an interaction names the object at `place` by, with the GDE id `id`: that of its card
 /// in view, or else the GDE id's little-endian bytes and 8 zero bytes; `None` with neither.
 pub fn object_raw_id(world: &World, id: Option<u64>, place: [f32; 3]) -> Option<[u8; RAW_ID_LEN]> {
@@ -2137,6 +2161,31 @@ mod tests {
 
     fn obtain(errands: &mut Errands, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
         errands.obtain(scene, INGOT, 2, &[], 0)
+    }
+
+    #[test]
+    fn a_bot_on_its_way_to_one_of_two_stations_does_not_turn_to_the_other() {
+        const OTHER_PLACE: [f32; 3] = [200.0, 50.0, 5.0];
+        let one = guide();
+        let mut other = one.stations[0].clone();
+        other.object.place = OTHER_PLACE;
+        let both = Arc::new(QuestGuide {
+            stations: vec![one.stations[0].clone(), other],
+            ..QuestGuide::clone(&one)
+        });
+        let mut errands = Errands::new(both, 1);
+        let world = World::default();
+        let middle = f32::midpoint(SMELTER_PLACE[0], OTHER_PLACE[0]);
+        let mut goes_to = |off_m: f32| {
+            let at = [middle + off_m, SMELTER_PLACE[1], SMELTER_PLACE[2]];
+            match errands.station(&scene(&world, at, 0), "smelting") {
+                Ok(QuestNext::Walk { to, .. }) => to.place,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(goes_to(-1.0), flat(SMELTER_PLACE));
+        assert_eq!(goes_to(1.0), flat(SMELTER_PLACE), "it keeps on");
+        assert_eq!(goes_to(KEEPS_M), flat(OTHER_PLACE), "far nearer");
     }
 
     /// Live 2026-12-26 00:37:45 UTC: a bot pulled nine times at two used bushes.
