@@ -7,7 +7,8 @@
 //! `2026-12-26-mob-trees-against-the-client.md`, section 8). That the developers took it out is
 //! Inferred, with one exception: their notes of 2024-02-14 name the mist spell of the Swamp Dryad
 //! Shamans. The goal of a run is another one here only where the retail runs end elsewhere than
-//! the tree says, in each half of the recordings (section 18).
+//! the tree says, in each half of the recordings (section 18), and so is the distance at which a mob
+//! runs and does not shoot.
 
 use nw_ai::classes::{Class, class_of};
 use nw_formats::objectstream::{
@@ -15,7 +16,7 @@ use nw_formats::objectstream::{
 };
 
 use crate::stand_in_trees::{
-    CHILDREN, NAME, field, field_mut, for_each_mut, holds_text, node_name, text,
+    CHILDREN, ENTRY_CONDITIONS, NAME, field, field_mut, for_each_mut, holds_text, node_name, text,
 };
 
 /// One change of a tree.
@@ -37,6 +38,15 @@ pub enum LaterChange {
         /// The range since.
         to_m: (f32, f32),
     },
+    /// The condition node `node` starts at another distance from the target, metres.
+    Limit {
+        /// The node.
+        node: &'static str,
+        /// The distance in Server.pak.
+        from_m: f32,
+        /// The distance since.
+        to_m: f32,
+    },
 }
 
 impl LaterChange {
@@ -44,11 +54,21 @@ impl LaterChange {
         Self::Removed { selector, task }
     }
 
+    /// The hunter's limit between a run and a shot, at the node on each side of it.
+    const fn shoots_from(node: &'static str) -> Self {
+        Self::Limit {
+            node,
+            from_m: 10.0,
+            to_m: 14.0,
+        }
+    }
+
     /// Makes the change under `tree`; the number of places it changed.
     fn apply(self, tree: &mut Element) -> usize {
         match self {
             Self::Removed { selector, task } => drop_choice(tree, selector, task),
             Self::Goal { node, from_m, to_m } => move_goal(tree, node, from_m, to_m),
+            Self::Limit { node, from_m, to_m } => move_limit(tree, node, from_m, to_m),
         }
     }
 }
@@ -71,11 +91,12 @@ const FAR_SWORD: &str = "Attack_Far_1H_Sword_03_CAGE_Task";
 const FLURRY: &str = "Attack_2H_Flurry_CAGE_Task";
 const MISTS: &str = "Shaman_Swamp_Summon_Mists_CAGE_Task";
 
+const COMPARED_WITH: &str = "RightOperand";
 const RANGE_MIN: &str = "RangeMinParam";
 const RANGE_MAX: &str = "RangeMaxParam";
 
 /// The changes, each with its tree's lower-case path.
-const LATER_CHANGES: [(&str, LaterChange); 8] = [
+const LATER_CHANGES: [(&str, LaterChange); 10] = [
     (
         DAMNED_SWORD,
         LaterChange::removed("ChooseAttack", CLOSE_SWORD),
@@ -113,6 +134,17 @@ const LATER_CHANGES: [(&str, LaterChange); 8] = [
             from_m: (4.5, 6.0),
             to_m: (10.0, 11.0),
         },
+    ),
+    // Observed: it shoots without a run up to 14 m (24 shots and 7 runs from 11 to 14 m, 6 and 20
+    // from 14 to 17 m, 9 of 16 recordings), and not only up to the 10 m of the tree. The measure
+    // gives back a known limit to within 1 m (plays with 10, 12, 13, 14 and 15 m).
+    (
+        UNDEAD_HUNTER,
+        LaterChange::shoots_from("FarDistanceCombatBehavior"),
+    ),
+    (
+        UNDEAD_HUNTER,
+        LaterChange::shoots_from("MidDistanceCombatBehavior"),
     ),
 ];
 
@@ -218,6 +250,25 @@ fn move_goal(tree: &mut Element, node: &str, from_m: (f32, f32), to_m: (f32, f32
     moved
 }
 
+/// Gives each entry condition of the nodes named `node` under `tree` that compares with `from_m`
+/// the distance `to_m`; the number of conditions.
+fn move_limit(tree: &mut Element, node: &str, from_m: f32, to_m: f32) -> usize {
+    let mut moved = 0;
+    for_each_mut(tree, &mut |element| {
+        if node_name(element) == Some(node)
+            && let Some(conditions) = field_mut(element, ENTRY_CONDITIONS)
+        {
+            for_each_float(conditions, COMPARED_WITH, &mut |distance| {
+                if *distance == from_m {
+                    *distance = to_m;
+                    moved += 1;
+                }
+            });
+        }
+    });
+    moved
+}
+
 /// The float of the parameter `name` of the node `element`; `None` too when more than one part of
 /// the node has such a parameter.
 fn number(element: &mut Element, name: &str) -> Option<f32> {
@@ -300,5 +351,29 @@ mod tests {
         });
         assert!(goals.contains(&(Some(10.0), Some(11.0))), "{goals:?}");
         assert!(!goals.contains(&(Some(4.5), Some(6.0))), "{goals:?}");
+    }
+
+    #[test]
+    fn the_hunter_shoots_from_farther_than_its_tree_says() {
+        const SIDES: [&str; 2] = ["FarDistanceCombatBehavior", "MidDistanceCombatBehavior"];
+        let mut entries = entries();
+        make_later_changes(&mut entries).expect("each change has its place");
+        let bytes = entries
+            .iter()
+            .find_map(|(path, bytes)| (path == UNDEAD_HUNTER).then_some(bytes))
+            .expect("its tree");
+        let mut root = parse_object_stream(bytes).expect("a tree");
+        for side in SIDES {
+            let mut limits = Vec::new();
+            for_each_mut(&mut root, &mut |element| {
+                if node_name(element) == Some(side)
+                    && let Some(conditions) = field_mut(element, ENTRY_CONDITIONS)
+                {
+                    for_each_float(conditions, COMPARED_WITH, &mut |m| limits.push(*m));
+                }
+            });
+            assert!(limits.contains(&14.0), "{side}: {limits:?}");
+            assert!(!limits.contains(&10.0), "{side}: {limits:?}");
+        }
     }
 }

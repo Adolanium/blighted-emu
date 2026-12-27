@@ -75,7 +75,7 @@ pub(crate) const NAME: &str = "Name";
 const ROOT: &str = "Root";
 pub(crate) const CHILDREN: &str = "Children";
 const CHILD: &str = "Child";
-const ENTRY_CONDITIONS: &str = "EntryConditions";
+pub(crate) const ENTRY_CONDITIONS: &str = "EntryConditions";
 const CONDITIONS: &str = "Conditions";
 const BASE_CLASS: &str = "BaseClass1";
 
