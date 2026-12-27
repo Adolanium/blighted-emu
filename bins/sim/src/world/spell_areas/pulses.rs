@@ -286,6 +286,7 @@ impl SimWorld {
         area.spell.slice_life_ms = Some(life_ms.unwrap_or(u64::MAX).min(later(gone_ms)));
         let gone_ms = now_ms.saturating_add(gone_ms);
         area.ends_ms = area.ends_ms.min(gone_ms);
+        area.thing_ends_ms = area.thing_ends_ms.min(gone_ms);
         if let Some(number) = area.entity {
             self.keep_spell_entity(number, gone_ms);
         }

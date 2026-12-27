@@ -212,6 +212,7 @@ impl SimWorld {
             area.entity = if matches!(buff, BuffArea::Beam(_)) {
                 self.show_beam(area, now_ms)
             } else {
+                area.thing_ends_ms = self.thing_ends_ms(area, now_ms);
                 self.spawn_spell_entity(area, now_ms)
                     .map(|spawned| spawned.number)
             };

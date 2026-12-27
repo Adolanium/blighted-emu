@@ -303,8 +303,12 @@ pub(super) struct SpellArea {
     pulsed: Option<(u64, Rigid)>,
     /// It goes as its mob dies ([`nw_content::combat::SpellPlace::ends_with_caster`]).
     ends_with_caster: bool,
-    /// it goes as the reset of its mob ends: an endless one that a clip of its tree cast, and the
-    /// shots of such a rain. One of a buff or a mutation stays
+    /// it goes as the reset of its mob ends: one that a move cast, and what comes out of that. One
+    /// of a buff or a mutation stays.
+    ///
+    /// Observed (retail): five thorns of Typhon, whose row is 7.0 s, went in the instant its card
+    /// went for a new fight (954 at 1265.35 s, 1018 at 309.998 s). Unknown: what a small mob that
+    /// walks home leaves; no recording marks that moment
     ends_with_reset: bool,
     /// the mob or object whose tree made it ([`tree_things`])
     made_by: Option<u64>,
@@ -316,6 +320,8 @@ pub(super) struct SpellArea {
     trailing: trail::Trailing,
     /// when each of [`SpellRow::casts`] is due, ms after its start; empty until the first pass
     casts_due_ms: Vec<u64>,
+    /// when its thing goes by itself, once it came ([`SimWorld::thing_ends_ms`]); 0 before
+    thing_ends_ms: u64,
 }
 
 impl SpellArea {
@@ -443,6 +449,7 @@ impl SpellArea {
             given: effect_volumes::GiftRuns::default(),
             trailing: trail::Trailing::default(),
             casts_due_ms: Vec::new(),
+            thing_ends_ms: 0,
         }
     }
 
@@ -480,9 +487,21 @@ impl SpellArea {
         self.rain.is_some() && self.ends_ms == u64::MAX
     }
 
-    /// whether it is a rain or an area with volumes that has no end of its own
-    fn is_endless(&self) -> bool {
-        self.buff.is_none() && (self.rains_on() || self.beats_without_end())
+    /// until when it stands: its own end, or that of the thing of a mob
+    fn stands_until_ms(&self) -> u64 {
+        match self.caster {
+            AreaCaster::Player { .. } => self.ends_ms,
+            AreaCaster::Mob { .. } | AreaCaster::GameMode => self.ends_ms.max(self.thing_ends_ms),
+        }
+    }
+
+    /// whether it goes in the instant that its mob dies.
+    ///
+    /// Observed (retail): the things of 45 spells with `EndOnCasterDeath` went in that instant, and
+    /// 7 of 7 without it stood to their own end. Not seen there: the blade of the heiress at a wipe,
+    /// the thorns of Typhon at its death
+    fn goes_with_its_mob(&self) -> bool {
+        self.ends_with_caster || self.thing_ends_ms == u64::MAX || self.beats_without_end()
     }
 
     /// The area opened by a shot that stuck to `holder`.
@@ -751,8 +770,8 @@ impl SimWorld {
     }
 
     /// what the fights of the mobs whose reset ended left goes: the things of their trees and
-    /// their endless areas, those of the mobs and things they made too. their own things are whole
-    /// again
+    /// the areas that their moves cast, with their beams and effects, those of the mobs and things
+    /// they made too. their own things are whole again
     fn end_reset_fights(&mut self, now_ms: u64) {
         for mob in self.mobs.take_reset() {
             self.renew_own_things(mob);
@@ -761,6 +780,7 @@ impl SimWorld {
                     && mobs.comes_from(area.source, mob)
             };
             self.end_mob_areas(of_fight, now_ms);
+            self.end_thrown_of(mob, now_ms);
             self.end_signals_of(mob, now_ms);
         }
     }
@@ -802,7 +822,7 @@ impl SimWorld {
             };
             let target = cast.target.filter(|_| spell.place.on_target);
             let area = SpellArea {
-                ends_with_reset: area.is_endless(),
+                ends_with_reset: true,
                 ..area
             };
             if area.rains_on() {
@@ -810,6 +830,7 @@ impl SimWorld {
                 // its first hit may not have come yet
                 let before = |_: &Mobs, old: &SpellArea| {
                     old.ends_with_reset
+                        && old.rains_on()
                         && old.source == mob
                         && old.spell.id == area.spell.id
                         && old.starts_ms < now_ms
@@ -978,12 +999,13 @@ impl SimWorld {
             }
             let mob_gone = matches!(area.caster, AreaCaster::Mob { .. })
                 && !self.mob_or_thing_stands(area.source);
-            if mob_gone && (area.ends_with_caster || area.beats_without_end()) {
+            if mob_gone && area.goes_with_its_mob() {
                 self.end_mob_area(&area, now_ms);
                 continue;
             }
             if !area.shown {
                 area.shown = true;
+                area.thing_ends_ms = self.thing_ends_ms(&area, now_ms);
                 if let Some(spawned) = self.spawn_spell_entity(&area, now_ms) {
                     area.entity = Some(spawned.number);
                     evicted.extend(spawned.evicted);
@@ -1021,7 +1043,11 @@ impl SimWorld {
                     self.clear_area(&area, &[], &area.foes_in);
                 }
             }
-            if !area.ended || now_ms < area.blasts_end_ms() || !area.pulses_over(now_ms) {
+            if !area.ended
+                || now_ms < area.stands_until_ms()
+                || now_ms < area.blasts_end_ms()
+                || !area.pulses_over(now_ms)
+            {
                 open.push(area);
                 continue;
             }
@@ -1081,6 +1107,7 @@ impl SimWorld {
         for area in &mut self.spell_areas {
             if area.entity.is_some_and(|entity| evicted.contains(&entity)) {
                 area.ends_ms = area.ends_ms.min(now_ms);
+                area.thing_ends_ms = area.thing_ends_ms.min(now_ms);
             }
         }
         for (number, until_ms) in &mut self.spell_entities {
@@ -1355,6 +1382,50 @@ impl SimWorld {
         self.end_evicted_instances(&tombs, now_ms);
     }
 
+    /// when the thing of `area`, which comes at `now_ms`, goes by itself: at the end of its area
+    /// ([`SpellRow::lasting_ms`]), else when its slice says so, else with its mob (`u64::MAX`). The
+    /// area of a mob stands as long: the spells, the beams and the things that come out of it have
+    /// their place from that.
+    ///
+    /// Observed (retail, the things of 60 spells of mobs): of those with `Duration` -1 the ball of
+    /// the siren went at the 23.0 s of its slice, and what no timer ends stood with its caster: the
+    /// disk of Horus up to 161 s, the summoner of Thorpe's ogres 30.6 s (943, 950).
+    ///
+    /// Inferred: a thing that hangs on somebody and has no end goes with its first pass, as before
+    fn thing_ends_ms(&self, area: &SpellArea, now_ms: u64) -> u64 {
+        let row = &area.spell;
+        let slice = self
+            .content
+            .spell_slices
+            .of(area.parent, lowercase_crc32(&row.id));
+        let Some(slice) = slice else {
+            return area.ends_ms;
+        };
+        let loads = &slice.signals.loads;
+        let is_timed = row.timed_ms().is_some();
+        let endless = matches!(area.caster, AreaCaster::Mob { .. })
+            && row.has_no_time()
+            && row.slice_life_ms.is_none()
+            && loads.gone_ms.is_none()
+            && area.ends_with_caster
+            && !row.attach_to_owner;
+        if endless {
+            return u64::MAX;
+        }
+        // its spawners bring on their own clock, and what does not stay goes with it
+        let brings_ms = if is_timed {
+            loads.brings_until_ms()
+        } else {
+            loads.held_ms()
+        };
+        let brings_ms = Some(brings_ms).filter(|brings_ms| *brings_ms > 0);
+        let brings = brings_ms.map(|brings_ms| now_ms.saturating_add(brings_ms));
+        // with no `Duration` it goes when its slice removes itself, after its area too
+        let own_ms = row.slice_life_ms.filter(|_| !is_timed);
+        let own = own_ms.map(|own_ms| area.starts_ms.saturating_add(own_ms));
+        area.ends_ms.max(brings.max(own).unwrap_or_default())
+    }
+
     /// Spawns the spell entity of `area`, when its spell has a slice that the server can fill
     /// and its caster is here; a player's entity of a typed slice is tracked as an ability
     /// instance ([`SimWorld::track_ability_instance`]).
@@ -1371,15 +1442,7 @@ impl SimWorld {
         };
         let born = states.first().cloned();
         states.extend(rest_states(&slice)?);
-        // with no `Duration`, the slice goes when it removes itself, after its area too
-        let own_ms = area.spell.slice_life_ms;
-        let own_ms = own_ms.filter(|_| area.spell.timed_ms().is_none());
-        let gone_ms = area
-            .ends_ms
-            .max(area.starts_ms.saturating_add(own_ms.unwrap_or_default()));
-        // its spawners bring on their own clock, and what does not stay goes with it
-        let held_ms = slice.signals.loads.held_ms();
-        let gone_ms = gone_ms.max(now_ms.saturating_add(held_ms));
+        let gone_ms = area.ends_ms.max(area.thing_ends_ms);
         let until_ms = if gone_ms > area.starts_ms {
             gone_ms
         } else {
@@ -1955,7 +2018,7 @@ pub(super) mod tests {
     const TARGET: u64 = 7;
 
     /// a clip of the tree of `mob` casts `spell` at `now_ms`
-    pub(super) fn tree_cast(world: &mut SimWorld, mob: u64, spell: &str, now_ms: u64) {
+    pub(in crate::world) fn tree_cast(world: &mut SimWorld, mob: u64, spell: &str, now_ms: u64) {
         let cast = SpellCast {
             spell: spell.to_owned(),
             target: None,

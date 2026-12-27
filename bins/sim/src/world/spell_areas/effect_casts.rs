@@ -93,7 +93,10 @@ impl SimWorld {
             area.held_by(AreaHolder::Target(mob))
         };
         self.open_spell_area(if !lasts {
-            area
+            SpellArea {
+                ends_with_reset: true,
+                ..area
+            }
         } else if owner == mob && spell.row.has_volumes() && spell.row.status_effects.is_empty() {
             SpellArea {
                 buff: Some(BuffArea::Pulses(Pulses { effect: effect.crc })),

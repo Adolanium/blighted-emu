@@ -180,8 +180,13 @@ impl SignalDeeds {
     /// how long its slice has to stand for these: until it goes, else until the last thing
     /// came out
     pub fn held_ms(&self) -> u64 {
-        let last_ms = self.spawns.iter().map(|spawn| spawn.at_ms + 1).max();
-        self.gone_ms.or(last_ms).unwrap_or_default()
+        self.gone_ms.unwrap_or_else(|| self.brings_until_ms())
+    }
+
+    /// until when things come out
+    pub fn brings_until_ms(&self) -> u64 {
+        let ends_ms = self.spawns.iter().map(|spawn| spawn.at_ms + 1);
+        ends_ms.max().unwrap_or_default()
     }
 }
 

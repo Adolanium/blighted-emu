@@ -1283,15 +1283,17 @@ fn timer_member(component: u64, state: DelayedEventState) -> BundleMember {
 
 #[cfg(test)]
 mod tests {
-    use nw_content::player_abilities::{PulseBase, PulseShape, PulseTargets};
+    use nw_content::combat::SpellPlace;
+    use nw_content::player_abilities::{PulseBase, PulseShape, PulseTargets, SpellRow};
     use nw_content::player_attacks::ShapeKind;
+    use nw_content::spell_slices::SpellSlices;
     use nw_content::town_props::TownProps;
     use nw_messages::encounter_state::STATUS_NOT_STARTED;
     use nw_world::dungeon_scripts::Encounter;
 
     use super::super::dungeon_script::EVENT_TRIGGER;
     use super::super::encounter_roots::tests as roots;
-    use super::super::spell_areas::tests::{MOB_AT, world_of};
+    use super::super::spell_areas::tests::{MOB_AT, bomb, mob_spell, tree_cast, world_of};
     use super::super::tests::{NOW, join, looks_with_body, test_spawn};
     use super::*;
     use crate::combat::AttackOutcome;
@@ -1427,6 +1429,65 @@ mod tests {
         world.run_slice_signals(NOW + 3_000 + TICK_MS);
         assert!(world.signal_things.is_empty());
         assert!(!both.iter().any(|own| world.encounter_objects.stands(*own)));
+    }
+
+    /// what a thing of a spell brings by itself comes out where that stands, also when its row has no
+    /// time
+    #[test]
+    fn a_spell_without_a_time_stands_until_all_that_it_brings_came() {
+        const COMES_MS: [u64; 2] = [50, 400];
+        let mut spawns = [spawn(TRAP, 2, COMES_MS[0]), spawn(SHIELD, 3, COMES_MS[1])];
+        for own in &mut spawns {
+            own["stays"] = true.into();
+        }
+        let row = SpellRow {
+            duration_ms: None,
+            ..bomb("Enemy")
+        };
+        let id = row.id.clone();
+        let mut source = test_source();
+        source
+            .mob_spells
+            .push(mob_spell(row, false, SpellPlace::default()));
+        let mut world = world_of(source, test_spawn(MOB_AT.x));
+        let none = serde_json::json!({});
+        let kinds = [(STAGE, none.clone()), (TRAP, none.clone()), (SHIELD, none)];
+        let table = serde_json::json!({ "props": props_of(&kinds) }).to_string();
+        let table = TownProps::parse(&table).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+        let slices = serde_json::json!({ "spells": [{
+            "spell": lowercase_crc32(&id),
+            "asset": asset(9),
+            "spell_component": null,
+            "ownership_component": null,
+            "position_component": 3,
+            "members": [],
+            "signals": { "loads": { "spawns": spawns } },
+            "unfilled": [],
+        }]});
+        Arc::make_mut(&mut world.content).spell_slices =
+            SpellSlices::parse(&slices.to_string()).expect("slices");
+        tree_cast(&mut world, mob_entity(0), &id, NOW);
+
+        let mut came: Vec<(u64, String)> = Vec::new();
+        for since_ms in (0..=1_000).step_by(usize::try_from(TICK_MS).expect("a tick")) {
+            world.tick_spell_areas(NOW + since_ms);
+            world.run_slice_signals(NOW + since_ms);
+            for thing in &world.signal_things {
+                let Some(slice) = world.encounter_objects.slice_of(thing.number) else {
+                    continue;
+                };
+                if came.iter().all(|(_, before)| before != slice) {
+                    let away_m = thing.place.0.horizontal_distance(MOB_AT);
+                    assert!((away_m - 1.0).abs() < 0.01, "{slice}: {away_m}");
+                    came.push((since_ms, slice.to_owned()));
+                }
+            }
+        }
+        let due = COMES_MS.map(|at_ms| at_ms.next_multiple_of(TICK_MS));
+        let expected = [(due[0], TRAP.to_owned()), (due[1], SHIELD.to_owned())];
+        assert_eq!(came, expected);
+        assert!(world.spell_areas.is_empty(), "it brought all");
     }
 
     /// retail (`evil_knight_fire_champion_magmaball_spawner`, 1782922201141 and 1792321105151):

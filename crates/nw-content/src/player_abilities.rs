@@ -852,6 +852,11 @@ impl SpellRow {
             .filter(|duration| *duration > 0)
     }
 
+    /// whether its row says that it has no end (`Duration` -1)
+    pub fn has_no_time(&self) -> bool {
+        self.duration_ms.is_some_and(|duration_ms| duration_ms < 0)
+    }
+
     /// How long its area lasts: a `Duration` above 0, at most until its slice removes itself;
     /// else, when it does not fly, as long as its slice keeps it
     /// ([`SpellRow::slice_lasting_ms`]); else one pass (`None`). Observed (retail, the entities

@@ -100,6 +100,7 @@ impl SimWorld {
         area.rain = Some(left);
         if gone {
             area.ends_ms = now_ms;
+            area.thing_ends_ms = now_ms;
             if let Some(number) = area.entity {
                 self.keep_spell_entity(number, now_ms);
             }
@@ -426,15 +427,13 @@ mod tests {
         assert!(world.spell_areas.iter().any(|area| area.spell.id == RAIN));
     }
 
+    /// retail (954 and 1018): the thorns of Typhon, 7.0 s by their row, went as its fight started anew
     #[test]
-    fn a_short_rain_of_a_fight_runs_to_its_end_after_a_reset() {
+    fn a_short_rain_of_a_fight_goes_with_the_reset_too() {
         let mut world = raining_in_fight(2_000, rain(Some(3), true));
         world.tick_spell_areas(NOW);
         reset_at(&mut world, 0);
-        let (shots, _, gone) = run(&mut world, 2_600);
-        let thrown = [84, 584, 1_084].map(tick);
-        assert_eq!(shots, thrown);
-        assert_eq!(gone, Some(thrown[2]));
+        assert_eq!(run(&mut world, 2_600), (vec![], vec![], Some(0)));
     }
 
     #[test]

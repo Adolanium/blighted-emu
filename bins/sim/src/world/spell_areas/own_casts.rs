@@ -23,7 +23,8 @@ fn yaw_of(rotation: Quat) -> f32 {
 impl SimWorld {
     /// the thing of `area` casts what is due at `now_ms`
     pub(super) fn own_cast_pass(&mut self, area: &mut SpellArea, now_ms: u64) {
-        if area.spell.casts.is_empty() || area.ended {
+        let gone = area.ended && now_ms >= area.stands_until_ms();
+        if area.spell.casts.is_empty() || gone {
             return;
         }
         let since_ms = now_ms.saturating_sub(area.starts_ms);
@@ -69,7 +70,11 @@ impl SimWorld {
         let yaw = yaw_of(thing.rotation);
         let at = beside(Position { x, y, z }, yaw, spell.place.offset_m);
         if let Some(own) = self.mob_spell_area(area.source, &spell, None, (at, now_ms)) {
-            self.open_spell_area(SpellArea { yaw, ..own });
+            self.open_spell_area(SpellArea {
+                yaw,
+                ends_with_reset: area.ends_with_reset,
+                ..own
+            });
         }
     }
 }
@@ -79,10 +84,11 @@ mod tests {
     use nw_content::combat::SpellPlace;
     use nw_content::player_abilities::{CastNear, PulseShape};
     use nw_content::player_attacks::ShapeKind;
+    use nw_content::spell_slices::SpellSlices;
     use nw_formats::rigid::Rigid;
 
     use super::super::mob_buff_areas::tests::{kill, mob, mob_at, off, spell};
-    use super::super::tests::{MOB_AT, mob_spell, world_of};
+    use super::super::tests::{MOB_AT, mob_spell, tree_cast, world_of};
     use super::*;
     use crate::combat::test_support::test_source;
     use crate::config::TICK_MS;
@@ -95,6 +101,8 @@ mod tests {
     const UP_M: f32 = 1.0;
     const CLOSE_M: f32 = 0.01;
     const PLAYER: u64 = 1;
+    const SUN: &str = "Anubian_Lotus_Scarab_Ancient_Sun_Multi";
+    const SUN_ASSET: &str = "bd3d3fac76e95624a76f6f67cd4140b0";
 
     /// the thorns of `typhon_spell_risingthorn_cast`
     fn thorns() -> SliceCast {
@@ -110,6 +118,15 @@ mod tests {
 
     /// a world with the thing that casts `cast`; `moves` hangs it on its mob
     fn world(cast: SliceCast, moves: bool) -> SimWorld {
+        world_of_thing(SpellRow {
+            attach_to_owner: moves,
+            casts: vec![cast],
+            ..spell(THING, None, THING_MS, &[])
+        })
+    }
+
+    /// a world whose mob cast `thing` by a move, with a slice for it
+    fn world_of_thing(thing: SpellRow) -> SimWorld {
         let place = SpellPlace {
             ends_with_caster: true,
             ..SpellPlace::default()
@@ -117,15 +134,36 @@ mod tests {
         let mut source = test_source();
         let small = spell(THORNS, Some(2.7), THORNS_MS, &[]);
         source.mob_spells.push(mob_spell(small, false, place));
+        let id = thing.id.clone();
+        source.mob_spells.push(mob_spell(thing, false, place));
         let mut world = world_of(source, test_spawn(MOB_AT.x));
-        let thing = SpellRow {
-            attach_to_owner: moves,
-            casts: vec![cast],
-            ..spell(THING, None, THING_MS, &[])
-        };
-        let thing = mob_spell(thing, false, place);
-        world.cast_mob_spell(mob(), &thing, None, (mob_at(&world), NOW));
+        let slices = serde_json::json!({ "spells": [{
+            "spell": lowercase_crc32(&id),
+            "asset": SUN_ASSET,
+            "spell_component": null,
+            "ownership_component": null,
+            "position_component": 3,
+            "members": [],
+            "unfilled": [],
+        }]});
+        std::sync::Arc::make_mut(&mut world.content).spell_slices =
+            SpellSlices::parse(&slices.to_string()).expect("slices");
+        tree_cast(&mut world, mob(), &id, NOW);
         world
+    }
+
+    /// the sun that the scarab hangs up: its row has `Duration` -1, and only its break ends its slice.
+    /// it looks for a player in 20 m, 1.4 s after it came and each 7.0 s, until 21.5 s
+    fn sun() -> SpellRow {
+        SpellRow {
+            casts: vec![SliceCast {
+                from_ms: 1_400,
+                until_ms: Some(21_500),
+                every_ms: Some(7_000),
+                ..thorns()
+            }],
+            ..spell(SUN, Some(25.0), -1, &[])
+        }
     }
 
     /// when each spell of the thing opens until `until_ms`, ms after the thing, and where
@@ -184,6 +222,65 @@ mod tests {
         let mut world = world(sun(), false);
         join(&mut world, PLAYER, MOB_AT.x + REACH_M / 2.0);
         assert_eq!(opened(&mut world, 6_900).len(), 3);
+    }
+
+    /// Retail (962 and 967): 16 of 16 beams of the suns at 1.4, 8.4 and 15.4 s
+    #[test]
+    fn a_sun_without_a_time_shoots_all_its_beams_and_stands_as_its_scarab() {
+        const LATER_MS: u64 = 60_000;
+        let stands = |world: &SimWorld| {
+            let sun = world.spell_areas.iter().find(|area| area.spell.id == SUN);
+            let number = sun.and_then(|area| area.entity);
+            number.is_some_and(|number| world.has_spell_entity(number))
+        };
+        let shot = || {
+            let mut world = world_of_thing(sun());
+            let rounds = opened(&mut world, LATER_MS);
+            let rounds: Vec<u64> = rounds.iter().map(|(since_ms, _)| *since_ms).collect();
+            let retail = [1_400_u64, 8_400, 15_400];
+            assert_eq!(rounds.len(), retail.len(), "{rounds:?}");
+            for (ours, retail_ms) in rounds.iter().zip(retail) {
+                assert!(ours.abs_diff(retail_ms) <= 100, "{rounds:?}");
+            }
+            assert!(stands(&world));
+            world
+        };
+        let mut dead = shot();
+        kill(&mut dead);
+        dead.tick_spell_areas(NOW + LATER_MS + TICK_MS);
+        assert!(!stands(&dead));
+        assert!(dead.spell_entities.is_empty());
+
+        let mut over = shot();
+        over.mobs.end_reset(mob());
+        over.cast_mob_spells(NOW + LATER_MS + TICK_MS);
+        over.tick_spell_areas(NOW + LATER_MS + TICK_MS);
+        assert!(over.spell_areas.is_empty() && over.spell_entities.is_empty());
+    }
+
+    /// Retail (1010 and 1025): a blade of the heiress that nobody broke cast at 3.1 to 3.3 s and stood
+    /// 27.0 s, though its volume is off after 1.45 s
+    #[test]
+    fn a_blade_casts_after_its_volume_is_off_and_goes_with_its_slice() {
+        const BLADE: &str = "AI_LostHeiress_PurgingBlade_Destroyable";
+        const LIFE_MS: u64 = 27_000;
+        let mut world = world_of_thing(SpellRow {
+            slice_lasting_ms: Some(1_450),
+            slice_life_ms: Some(LIFE_MS),
+            casts: vec![SliceCast {
+                from_ms: 3_150,
+                until_ms: None,
+                every_ms: None,
+                ..thorns()
+            }],
+            ..spell(BLADE, Some(2.7), -1, &[])
+        });
+        let rounds = opened(&mut world, LIFE_MS - TICK_MS);
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert!((3_100..=3_300).contains(&rounds[0].0), "{rounds:?}");
+        assert_eq!(world.spell_areas.len(), 1, "it stands");
+        world.tick_spell_areas(NOW + LIFE_MS);
+        assert!(world.spell_areas.is_empty() && world.spell_entities.is_empty());
     }
 
     /// `AI_Thorpe_DomainOverlord_Cast` has `EndOnCasterDeath`
