@@ -239,7 +239,7 @@ pub struct BasicAttack {
     pub damage_row: String,
     /// When and how it hits.
     pub hit: AttackHit,
-    /// How long its fragment plays: its longest animation layer, ms; 0 when it has none.
+    /// How long its fragment plays: its first animation layer, ms; 0 when it has none.
     #[serde(default)]
     pub length_ms: u64,
     /// The start of its fragment's `CAGE-Named` `CanTransition` clip, ms: the action list's
@@ -580,7 +580,7 @@ pub struct HitReaction {
 /// A stance's entry of a reaction fragment: how long it holds the player.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReactionEntry {
-    /// Its longest animation layer, ms, a clip that a negative blend `ExitTime` chains after the
+    /// Its first animation layer, ms, a clip that a negative blend `ExitTime` chains after the
     /// clip before counted from that clip's end (the knockdowns' `unarmed_prn_idle_to_idle`:
     /// 2,467 ms, its `CanTransition` at 1,667 ms).
     pub length_ms: u64,

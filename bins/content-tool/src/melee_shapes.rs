@@ -240,17 +240,18 @@ impl Bodies {
         })
     }
 
-    /// The fragment's length: its longest animation layer, the last clip of each played to its
-    /// animation's end (a loop to its next clip only; an empty clip, which ends its layer, at
+    /// The fragment's length: its first animation layer, the last clip played to its
+    /// animation's end (a loop to its next clip only; an empty clip, which ends the layer, at
     /// its start); `None` when an animation's length is not known
     /// ([`Bodies::animation_length_s`]) or a chained clip has no start
-    /// ([`Fragment::awaits_clip_lengths`]).
+    /// ([`Fragment::awaits_clip_lengths`]). A later layer does not count: the client reads layer 0
+    /// alone (`FUN_146d86ce0`), and so does [`crate::ai_data::fragment_length`] for the creatures.
     pub fn fragment_length_s(&self, fragment: &Fragment) -> Option<f64> {
         if fragment.awaits_clip_lengths {
             return None;
         }
         let mut length: f64 = 0.0;
-        for clip in fragment.anim_layers.iter().flatten() {
+        for clip in fragment.anim_layers.first().into_iter().flatten() {
             let end = match clip.end_s {
                 Some(end) => end,
                 None if clip.looped || clip.name.is_empty() => clip.start_s,
@@ -1124,6 +1125,10 @@ mod tests {
         // 1 s / 1.25 - 0.25 s
         let length = bodies.fragment_length_s(&fragment).expect("length");
         assert!((length - 0.55).abs() < 1e-6);
+        // the hurt poses `r_R1_*` hold a hand on a later layer for longer
+        let mut two_layers = fragment.clone();
+        two_layers.anim_layers.push(vec![swing()]);
+        assert_eq!(bodies.fragment_length_s(&two_layers), Some(length));
         let untimed = Fragment {
             awaits_clip_lengths: true,
             ..fragment
