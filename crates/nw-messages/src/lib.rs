@@ -126,17 +126,18 @@ pub use afflictions::{
     MeterLine,
 };
 pub use alc::{
-    ALC_TYPE_INDEX, AlcChild, AlcPosture, AlcStamp, AlcState, CARRIED_SLAYER_LAYERS, CardPlace,
-    DATA_BITS_ACTIVE, DATA_BITS_THROTTLED, ENCUMBERED_QUANTIZATION, FRAG_TAGS_LEN, FirstTurn,
-    KnownStamp, LayerChange, LayerEntry, LookDir, MAX_STAMINA_SEGMENTS, MobAnimation, MobStep,
-    NORMAL_QUANTIZATION, OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OWN_SPEED, OwnMigration, OwnTurn,
-    POS_REL_CHILD, POS_REL_STEP_M, POS3_LEN, POS10_CHILD, PlayerExtras, RemoteMoveFlags,
+    ALC_TYPE_INDEX, AlcChild, AlcPosture, AlcStamp, AlcState, Anchor, CARRIED_SLAYER_LAYERS,
+    CardPlace, DATA_BITS_ACTIVE, DATA_BITS_THROTTLED, ENCUMBERED_QUANTIZATION, FRAG_TAGS_LEN,
+    FirstTurn, KnownStamp, LayerChange, LayerEntry, LookDir, MAX_STAMINA_SEGMENTS, MobAnimation,
+    MobStep, NORMAL_QUANTIZATION, OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OWN_SPEED, OwnMigration,
+    OwnTurn, POS_REL_CHILD, POS_REL_STEP_M, POS3_LEN, POS10_CHILD, PlayerExtras, RemoteMoveFlags,
     RemoteSequenceClock, RemoteStep, RemoteUpper, RemoteUpperClocks, SEQUENCE_TIME_REL_ZERO,
     SLAYER_LAYERS, SLOT0_CHILDREN, SLOT1_CHILDREN, SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY,
     SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT, STAMINA_SEGMENT_POINTS, ScopeEntry,
     SecondSlayerState, SequenceClock, SequenceTime, SlayerState, Slot0Fields, SlotChange,
     StepPlace, StepScope, TeleportStep, UPPER_SLOTS, UpperSequenceTimes, UpperSlots, offset_from,
-    offset_metres, stamina_segments, teleport_and_migration_id, with_floor_bit,
+    offset_from_metres, offset_metres, relative_metres, stamina_segments,
+    teleport_and_migration_id, with_floor_bit,
 };
 pub use appearance::{
     LOOK_CHOICES, PLAYER_APPEARANCE_TYPE_INDEX, PlayerAppearanceState, PlayerIconData, PlayerLook,

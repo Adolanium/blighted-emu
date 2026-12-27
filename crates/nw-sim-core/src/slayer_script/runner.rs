@@ -328,6 +328,7 @@ mod local_data_tests {
     use super::super::value::{BYTE, DWORD, QWORD, Value};
     use super::calls::{self, Start};
     use super::*;
+    use crate::WaterDepth;
     use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
 
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
@@ -887,6 +888,98 @@ mod local_data_tests {
     const SPRINT_START: u32 = 2793;
     /// The records before a key goes down.
     const REST: (u16, &[ClientKey]) = (5, &[]);
+
+    /// The client's own limits of the swim run in the script, feet under the water in metres: in
+    /// from 1.40 (`FUN_1421ad840`, `0x147fdfb34`), or from 1.20 (`0x14807fca0`) in a fall over a bed
+    /// at least 1.40 down; out over 1.30 (`FUN_1421ad980`, `0x147f410f0`). Within 0.05
+    /// (`0x147f410a4`) of a limit over the bed the client's record flag (`FUN_1448a9260`) decides.
+    #[test]
+    fn the_script_swims_by_the_client_s_own_limits() {
+        const SWIM: u32 = 5;
+        const SURFACE_M: f32 = 20.0;
+        /// The bed is out of the ledge band.
+        const DEEP_M: f32 = 6.0;
+        const FALL_MPS: f32 = 4.0;
+        const FRAME_US: u64 = 33_333;
+        /// The records at each depth: more than a start of a state takes.
+        const HELD: u16 = 20;
+        // whether each record at each depth of `depths` swims, all in one play. a bed at
+        // `bed_depth`, or at the feet
+        let swims = |depths: &[f32], bed_depth: Option<f32>| -> Vec<Vec<bool>> {
+            let gear = PlayerGear::default();
+            let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+            let controls = ClientControls::new(InputDevice::Keys);
+            let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
+            let mut counter = 0;
+            depths
+                .iter()
+                .map(|depth| {
+                    let over_bed_m = bed_depth.map_or(0.0, |bed| bed - depth);
+                    let one_record = |_| {
+                        counter += 1;
+                        let record = InputRecord::frame(
+                            counter, FRAME_S, [0.0; 2], camera, &controls, &controls,
+                        );
+                        let facts = RunnerFacts {
+                            control: CONTROL_FREE,
+                            body: PlayerBody {
+                                state_number: counter,
+                                // the swim ends only after a while
+                                time_anchor_us: BODY.time_anchor_us + u64::from(counter) * FRAME_US,
+                                place: [0.0, 0.0, SURFACE_M - depth],
+                                data_bits: with_floor_bit(DATA_BITS_ACTIVE, bed_depth.is_none()),
+                                water_depth: WaterDepth::of(*depth).wire(),
+                                ground_distance_m: over_bed_m,
+                                water_height_m: Some(SURFACE_M),
+                                fall_mps: if bed_depth.is_some() { FALL_MPS } else { 0.0 },
+                                ..BODY
+                            },
+                            gear: &gear,
+                            state: Scene::default().state,
+                            spell_place: None,
+                            gathering: GatheringWork::default(),
+                            cooldowns: PlayerCooldowns::default(),
+                            buses: PlayerBuses::default(),
+                            status_effects: Vec::new(),
+                            hit: None,
+                            builder: nw_messages::BUILDER_IDLE,
+                            round_trip: Duration::ZERO,
+                        };
+                        let step = runner.step(&record, FRAME_S, facts).unwrap();
+                        step.layers[0].state == Some(SWIM)
+                    };
+                    (0..HELD).map(one_record).collect()
+                })
+                .collect()
+        };
+        let ends: Vec<_> = swims(&[1.20, 1.30, 1.46, 1.41, 1.36, 1.24], None)
+            .iter()
+            .map(|records| records.last().copied())
+            .collect();
+        assert_eq!(
+            ends,
+            [false, false, true, true, true, false].map(Some),
+            "a wader on the bed, in and out"
+        );
+        // less than 1.30 m down the swim ends again, as in retail's own states of such a fall
+        let starts = |depths: &[f32], bed_depth| -> Vec<bool> {
+            let records = swims(depths, Some(bed_depth));
+            records
+                .iter()
+                .map(|records| records.contains(&true))
+                .collect()
+        };
+        assert_eq!(
+            starts(&[-1.0, 1.15, 1.21], DEEP_M),
+            [false, false, true],
+            "a fall into deep water"
+        );
+        assert_eq!(
+            starts(&[-1.0, 1.21], 1.25),
+            [false, false],
+            "a fall into 1.25 m of water"
+        );
+    }
 
     /// The record flag of a camera that is locked on a target (the ctx's entry `0x1150`,
     /// `FUN_144896610`), whose place row 3 of the record then has.

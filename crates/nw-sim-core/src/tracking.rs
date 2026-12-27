@@ -70,6 +70,11 @@ impl TrackedBody {
         self.character.set_fall(fall_mps);
     }
 
+    /// Whether its script plays the swim ([`Character::set_script_swims`]).
+    pub const fn set_script_swims(&mut self, swims: bool) {
+        self.character.set_script_swims(swims);
+    }
+
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.character.equip_load()

@@ -2367,6 +2367,29 @@ mod tests {
     }
 
     #[test]
+    fn water_defaults_match_content_build_and_allow_a_single_level() {
+        let water_levels = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("water command");
+            let Command::Water { levels } = cli.command else {
+                panic!("expected water");
+            };
+            levels
+        };
+        let levels = water_levels(&["content-tool", "water"]);
+        assert_eq!(levels, build_levels(spec_of(Step::Water)));
+        let names: std::collections::BTreeSet<_> = levels.iter().map(String::as_str).collect();
+        assert_eq!(names.len(), levels.len());
+        assert_eq!(names.len(), 17);
+        assert!(names.contains(TUTORIAL_LEVEL));
+        assert!(names.contains(OPEN_WORLD_LEVEL));
+        assert!(names.contains("nw_dungeon_greatcleave_00"));
+        assert_eq!(
+            water_levels(&["content-tool", "water", "ftue_v2"]),
+            ["ftue_v2"]
+        );
+    }
+
+    #[test]
     fn the_content_folder_follows_nw_content_dir_with_the_layout_default() {
         let content_dir = argument("content_dir");
         assert_eq!(

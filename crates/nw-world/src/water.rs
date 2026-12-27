@@ -7,13 +7,14 @@
 //! The nodes are in breadth-first order: node 0 is the whole region, a node whose height is
 //! [`INNER_NODE_HEIGHT`] has four children, the next four unused nodes, low x and low y first
 //! (child `q` covers x half `q & 1` and y half `q >> 1`). Any other node is a leaf with one
-//! water surface for its whole square, water where its flags are not 0 (the flags' first byte:
-//! sea `0x0a`, lake or river `0x07`, pond `0x04`). Retail: every sea leaf holds the level's ocean level (open world
+//! surface and floor for its whole square. The flags' first byte gives the water kind for fishing
+//! (sea `0x0a`, lake or river `0x07`, pond `0x04`). Retail: every sea leaf holds the level's ocean level (open world
 //! 40.0, 350,020 leaves; tutorial 20.0, 8,899 leaves); the own state's water depth followed the
 //! leaf heights of the lakes of an open-world capture and of the tutorial sea.
 //!
 //! The file is the shared header of `nw_content::container` with magic `NWWA`, then a postcard
-//! body of one [`WaterMap`]. `content-tool water` writes it.
+//! body of one [`WaterMap`]. `content-tool water` writes version 2 with the literal floor of
+//! each leaf. Version 1 can still be loaded, with no lower limit on the depth.
 
 use std::path::Path;
 
@@ -26,15 +27,66 @@ use serde::{Deserialize, Serialize};
 /// First 4 bytes of every water file.
 pub const WATER_MAGIC: [u8; 4] = *b"NWWA";
 /// Current water file format version.
-pub const WATER_FORMAT_VERSION: u16 = 1;
+pub const WATER_FORMAT_VERSION: u16 = 2;
 /// Version of the record types. Raise it when a type in this module changes.
-pub const WATER_SCHEMA_VERSION: u32 = 1;
+pub const WATER_SCHEMA_VERSION: u32 = 2;
 /// Header fields of the water file.
 pub const WATER_CONTAINER: ContainerSpec = ContainerSpec {
     magic: WATER_MAGIC,
     format_version: WATER_FORMAT_VERSION,
     schema_hash: WATER_SCHEMA_VERSION,
 };
+
+const WATER_V1: ContainerSpec = ContainerSpec {
+    magic: WATER_MAGIC,
+    format_version: 1,
+    schema_hash: 1,
+};
+
+// Postcard encodes fields in declaration order. A default on the new field would
+// instead consume the next field in each v1 node.
+#[derive(Deserialize)]
+struct MapV1 {
+    level: String,
+    region_size_m: f32,
+    regions: Vec<RegionV1>,
+}
+
+#[derive(Deserialize)]
+struct RegionV1 {
+    x: u32,
+    y: u32,
+    nodes: Vec<(f32, u32)>,
+    first_child: Vec<u32>,
+}
+
+impl From<MapV1> for WaterMap {
+    fn from(old: MapV1) -> Self {
+        Self {
+            level: old.level,
+            region_size_m: old.region_size_m,
+            regions: old
+                .regions
+                .into_iter()
+                .map(|region| WaterRegion {
+                    x: region.x,
+                    y: region.y,
+                    nodes: region
+                        .nodes
+                        .into_iter()
+                        .map(|(height, flags)| WaterNode {
+                            height,
+                            floor_height: f32::NEG_INFINITY,
+                            flags,
+                        })
+                        .collect(),
+                    first_child: region.first_child,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The shift of a leaf's stored flags (the file's four big-endian bytes) down to their first
 /// byte, the water's kind: a sea leaf stores `0x0a00_0000` (`content-tool water`), and the kind
 /// bits (fishable `1 << 1`, fresh `1 << 2`, salt `1 << 3`, `nw_content::fishing::WaterType`)
@@ -55,14 +107,16 @@ const Y_HALF_SHIFT: u32 = 1;
 pub struct WaterNode {
     /// The water surface of a leaf, m; [`INNER_NODE_HEIGHT`] for a node with children.
     pub height: f32,
-    /// The water's kind (the file's big-endian `flags`); 0 where a leaf holds no water.
+    /// Inclusive lower bound in metres. A v1 map uses negative infinity for its absent floor.
+    pub floor_height: f32,
+    /// Fishing kind (the file's big-endian `flags`). Zero means no kind.
     pub flags: u32,
 }
 
 impl WaterNode {
     /// Whether the node has children.
     fn is_inner(self) -> bool {
-        self.height >= INNER_NODE_HEIGHT && self.flags == 0
+        self.height.to_bits() == INNER_NODE_HEIGHT.to_bits()
     }
 }
 
@@ -111,8 +165,13 @@ impl WaterRegion {
         let mut index = 0_usize;
         loop {
             let node = *self.nodes.get(index)?;
-            if !node.is_inner() {
+            // The saved index also preserves the original v1 tree topology.
+            let first = *self.first_child.get(index)?;
+            if first == 0 {
                 return Some(node);
+            }
+            if usize::try_from(first).ok()? <= index {
+                return None;
             }
             side /= 2.0;
             let east = x >= left + side;
@@ -124,7 +183,7 @@ impl WaterRegion {
                 bottom += side;
             }
             let quadrant = u32::from(east) * X_HALF + (u32::from(north) << Y_HALF_SHIFT);
-            index = usize::try_from(*self.first_child.get(index)? + quadrant).ok()?;
+            index = usize::try_from(first.checked_add(quadrant)?).ok()?;
         }
     }
 }
@@ -147,6 +206,20 @@ impl WaterMap {
         self.water_leaf(x, y).map(|leaf| leaf.height)
     }
 
+    /// Surface used for character depth at a given elevation. Above the surface the
+    /// caller clamps depth to zero. Below the floor there is no water from this leaf.
+    /// Client 25810808 at 0x146a0f0b8 reads the two heights without the fishing flags.
+    pub fn surface_at_height(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+        if !z.is_finite() {
+            return None;
+        }
+        let leaf = self.leaf_at(x, y)?;
+        if leaf.floor_height == f32::NEG_INFINITY {
+            return (leaf.flags != 0).then_some(leaf.height);
+        }
+        (leaf.height > leaf.floor_height && z >= leaf.floor_height).then_some(leaf.height)
+    }
+
     /// The water flags at (`x`, `y`) where water is there (sea `0x0a`, lake or river `0x07`,
     /// pond `0x04`): the first byte of the leaf's stored flags ([`KIND_SHIFT`]); `None` on dry
     /// land and outside every region with a water tree.
@@ -155,12 +228,16 @@ impl WaterMap {
     }
 
     /// The leaf at (`x`, `y`) when it holds water.
+    fn water_leaf(&self, x: f32, y: f32) -> Option<WaterNode> {
+        self.leaf_at(x, y).filter(|leaf| leaf.flags != 0)
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "region indices of a level are a few dozen, checked not negative"
     )]
-    fn water_leaf(&self, x: f32, y: f32) -> Option<WaterNode> {
+    fn leaf_at(&self, x: f32, y: f32) -> Option<WaterNode> {
         let size = self.region_size_m;
         if !x.is_finite() || !y.is_finite() || size <= 0.0 {
             return None;
@@ -174,8 +251,7 @@ impl WaterMap {
             .regions
             .iter()
             .find(|region| region.x == index_x && region.y == index_y)?;
-        let leaf = region.leaf_at(x - region_x * size, y - region_y * size, size)?;
-        (leaf.flags != 0).then_some(leaf)
+        region.leaf_at(x - region_x * size, y - region_y * size, size)
     }
 
     /// Encodes the water map with its header.
@@ -185,7 +261,12 @@ impl WaterMap {
 
     /// Checks the header, then decodes the water map.
     pub fn from_bytes(bytes: &[u8], expected_build: &str) -> Result<Self, ContainerError> {
-        decode_value(&WATER_CONTAINER, bytes, expected_build)
+        match decode_value(&WATER_CONTAINER, bytes, expected_build) {
+            Err(ContainerError::UnsupportedVersion { found: 1 }) => {
+                decode_value::<MapV1>(&WATER_V1, bytes, expected_build).map(Self::from)
+            }
+            result => result,
+        }
     }
 
     /// Writes the water file to `path`, creating parent folders.
@@ -221,12 +302,17 @@ mod tests {
     const fn inner() -> WaterNode {
         WaterNode {
             height: INNER_NODE_HEIGHT,
+            floor_height: INNER_NODE_HEIGHT,
             flags: 0,
         }
     }
 
     const fn leaf(height: f32, flags: u32) -> WaterNode {
-        WaterNode { height, flags }
+        WaterNode {
+            height,
+            floor_height: 0.0,
+            flags,
+        }
     }
 
     /// Region (0, 0): the south-west quarter split again (sea, pond, dry, sea), the other
@@ -264,6 +350,54 @@ mod tests {
         assert_eq!(map.surface_at(700.0, 700.0), Some(SEA_M));
         assert_eq!(map.surface_at(1100.0, 100.0), None, "no region");
         assert_eq!(map.surface_at(-1.0, 100.0), None);
+    }
+
+    #[test]
+    fn character_depth_uses_the_water_column_even_without_a_fishing_kind() {
+        let mut map = map();
+        assert_eq!(map.surface_at_height(100.0, 100.0, -0.01), None);
+        assert_eq!(map.surface_at_height(100.0, 100.0, 0.0), Some(SEA_M));
+        assert_eq!(
+            map.surface_at_height(100.0, 100.0, SEA_M + 1.0),
+            Some(SEA_M)
+        );
+        assert_eq!(map.surface_at_height(100.0, 300.0, 0.0), None);
+        assert_eq!(map.surface_at_height(100.0, 100.0, f32::NAN), None);
+        map.regions[0].nodes[6] = WaterNode {
+            height: POND_M,
+            floor_height: 20.5,
+            flags: 0,
+        };
+        assert_eq!(map.surface_at_height(300.0, 100.0, 20.49), None);
+        assert_eq!(map.surface_at_height(300.0, 100.0, 20.5), Some(POND_M));
+        assert_eq!(map.flags_at(300.0, 100.0), None);
+    }
+
+    #[test]
+    fn v1_keeps_dry_leaves_and_unbounded_depth_after_migration() {
+        let nodes = vec![
+            (INNER_NODE_HEIGHT, DRY),
+            (SEA_M, SEA),
+            (0.0, DRY),
+            (POND_M, POND),
+            (SEA_M, SEA),
+        ];
+        let regions = vec![(0u32, 0u32, nodes, vec![1u32, 0, 0, 0, 0])];
+        let bytes =
+            encode_value(&WATER_V1, BUILD, &("ftue_v2", REGION_M, regions)).expect("encode v1");
+        let old = WaterMap::from_bytes(&bytes, BUILD).expect("decode v1");
+        assert!(WaterMap::from_bytes(&bytes, "1").is_err());
+        assert_eq!(old.surface_at_height(100.0, 100.0, -1.0), Some(SEA_M));
+        assert_eq!(old.surface_at_height(700.0, 100.0, -1.0), None);
+        assert_eq!(old.flags_at(100.0, 700.0), Some(POND_KIND));
+        let mut damaged = bytes;
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(WaterMap::from_bytes(&damaged, BUILD).is_err());
+        let upgraded = old.to_bytes(BUILD).expect("encode v2");
+        assert_eq!(
+            WaterMap::from_bytes(&upgraded, BUILD).expect("decode v2"),
+            old
+        );
     }
 
     #[test]

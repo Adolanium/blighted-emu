@@ -9,9 +9,9 @@
 //! them, else its terrain's.
 //!
 //! A mob's level ground ([`LevelGround::with_marks`]) stands on the solids of the mobs' `AI`
-//! filter and knows the level designers' navigation marks: a mob does not stand inside a solid,
-//! on a floor a mark takes away, or in water deeper than a swimming body's feet (Inferred: no
-//! mob of the AI data swims, and a body this deep swims, [`SWIM_DEPTH_M`]).
+//! filter and knows the level designers' navigation marks: a mob does not stand inside a solid
+//! or on a floor a mark takes away. Deep water is a wall only for a kind that does not swim
+//! ([`crate::walk_map::SizedGround`]).
 
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use nw_world::collision_index::{
 use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
 
-use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
+use crate::character::STEP_UP_M;
 use crate::movement::{
     CapsuleContact, ContactSolid, FLOOR_RAY_ABOVE_M, FLOOR_RAY_M, FloorPlane, Ground, Position,
 };
@@ -100,8 +100,8 @@ impl<T: Ground> LevelGround<T> {
         }
     }
 
-    /// The same ground as a mob's: with the navigation marks of `marks`, and its solids and
-    /// water closed to a standing mob ([`Ground::no_stand`]).
+    /// The same ground as a mob's: with the navigation marks of `marks`, and its solids
+    /// closed to a standing mob ([`Ground::no_stand`]).
     #[must_use]
     pub fn with_marks(self, marks: Arc<NavMarkIndex>) -> Self {
         Self {
@@ -348,6 +348,13 @@ impl<T: Ground> Ground for LevelGround<T> {
         )
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.water.as_ref().map_or_else(
+            || self.terrain.water_at_feet(at, sea_level_m),
+            |water| water.surface_at_height(at.x, at.y, at.z),
+        )
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.water.as_ref().map_or_else(
             || self.terrain.water_flags(x, y),
@@ -362,8 +369,7 @@ impl<T: Ground> Ground for LevelGround<T> {
     }
 
     /// A mob's ground only ([`Self::with_marks`]): the knee (a step above the feet) inside a
-    /// solid, a mark under the feet, or the feet deeper under the water map's surface than a
-    /// swimming body's.
+    /// solid, or a mark under the feet.
     fn no_stand(&self, feet: Position) -> bool {
         let Some(marks) = &self.marks else {
             return self.terrain.no_stand(feet);
@@ -372,11 +378,6 @@ impl<T: Ground> Ground for LevelGround<T> {
         self.collision
             .contains([feet.x, feet.y, feet.z + STEP_UP_M])
             || marks.takes_floor(at)
-            || self
-                .water
-                .as_ref()
-                .and_then(|water| water.surface_at(feet.x, feet.y))
-                .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
             || self.terrain.no_stand(feet)
     }
 }
@@ -689,6 +690,7 @@ mod tests {
         const SEA_M: f32 = 40.0;
         let lake = WaterNode {
             height: LAKE_M,
+            floor_height: LAKE_M - 2.0,
             flags: LAKE,
         };
         let water = Arc::new(WaterMap {
@@ -702,6 +704,66 @@ mod tests {
         assert_eq!(ground.water_surface(10.0, 1.0, SEA_M), None, "dry");
         let shown = LevelGround::new(&ground, Arc::new(CollisionIndex::default()));
         assert_eq!(shown.water_surface(1.0, 1.0, SEA_M), Some(LAKE_M));
+        let boundary = Position {
+            x: 1.0,
+            y: 1.0,
+            z: LAKE_M - 2.0,
+        };
+        let below = Position {
+            z: boundary.z.next_down(),
+            ..boundary
+        };
+        assert_eq!(shown.water_at_feet(boundary, SEA_M), Some(LAKE_M));
+        assert_eq!(shown.water_at_feet(below, SEA_M), None);
+        assert_eq!(crate::character::swim_height_at(&shown, below, SEA_M), None);
+        assert_eq!(
+            crate::Footing::of(&shown, below, SEA_M).water,
+            crate::footing::WaterDepth::None
+        );
+        assert_eq!(
+            crate::Footing::of(&shown, boundary, SEA_M).water,
+            crate::footing::WaterDepth::Shallow
+        );
+    }
+
+    // retail spiders and rats live at 180 m under a column from 215.9 to 216.9 m
+    #[test]
+    fn a_mob_that_does_not_swim_stands_under_the_floor_of_the_water_and_not_in_it() {
+        use crate::character::SWIM_DEPTH_M;
+        use crate::walk_map::{KindBody, MOB_BODY, SizedGround};
+        use nw_world::water::{WaterNode, WaterRegion};
+        const REGION_M: f32 = 4.0;
+        const LAKE_M: f32 = 216.9;
+        const BED_M: f32 = LAKE_M - 5.0;
+        const CAVE_M: f32 = 180.3;
+        const LAKE: u32 = 0x07;
+        let lake = WaterNode {
+            height: LAKE_M,
+            floor_height: BED_M,
+            flags: LAKE,
+        };
+        let water = Arc::new(WaterMap {
+            level: "newworld_vitaeeterna".to_owned(),
+            region_size_m: REGION_M,
+            regions: vec![WaterRegion::from_nodes(0, 0, vec![lake]).expect("one leaf")],
+        });
+        let mob = ship()
+            .with_water(water)
+            .with_marks(Arc::new(NavMarkIndex::default()));
+        let closed_for = |swims, z| {
+            let body = KindBody {
+                swims,
+                ..MOB_BODY.radius_m.into()
+            };
+            SizedGround::new(&mob, body).no_stand(Position { x: 1.0, y: 1.0, z })
+        };
+        let closed = |z| closed_for(false, z);
+        assert!(!closed(CAVE_M), "in the cave");
+        assert!(!closed(BED_M.next_down()), "just under the bed");
+        assert!(closed(BED_M), "on the bed");
+        assert!(closed(LAKE_M - SWIM_DEPTH_M - TOLERANCE), "deep");
+        assert!(!closed(LAKE_M - SWIM_DEPTH_M + TOLERANCE), "wading");
+        assert!(!closed_for(true, BED_M), "a kind that swims is on the bed");
     }
 
     /// Live 2026-12-12 (sim records 21023 to 21040, client trace): strafing at a table's edge

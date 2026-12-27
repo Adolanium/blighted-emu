@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(mobs.target(focus), Some(PLAYER));
         assert!(mobs.living_minions().is_empty(), "it is no helper");
         assert!(mobs.brought_creatures().is_empty());
-        assert_eq!(mobs.bodies_facing(focus, at, None).count(), 0);
+        assert_eq!(mobs.bodies_facing(focus, at, None, 0).count(), 0);
     }
 
     /// retail: the focus went 0 and 16 ms after the health of the mammoth was 0 (937, 971)

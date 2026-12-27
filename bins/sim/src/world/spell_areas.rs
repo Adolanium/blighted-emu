@@ -11,8 +11,9 @@
 //! spell entity: the card of the slice, the spell state (the spell, the area's centre, the
 //! caster's turn and id), the caster's ownership and the entity's position when the slice holds
 //! them, and the slice's other states, each on the slice's own component number. Every player
-//! near sees it (Sacred Ground's circle). It goes when the area ends, and no sooner than
-//! [`SPELL_ENTITY_MIN_MS`]. A slice with a state the server cannot fill spawns no entity.
+//! near sees it (Sacred Ground's circle). It goes when the area ends; with no `Duration`, when
+//! its slice removes itself; with neither, after [`ONE_PASS_ENTITY_MS`]. A slice with a state the
+//! server cannot fill spawns no entity.
 //!
 //! A creature's `CAGE-CastSpell` clip casts its spell row the same way
 //! ([`SimWorld::cast_mob_spells`]): its enemies are the players, its friends the mobs (its self
@@ -66,6 +67,7 @@ use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
+use crate::mobs::Mobs;
 use mob_buff_areas::BuffArea;
 use pulses::Inside;
 use rain::Rain;
@@ -74,9 +76,9 @@ pub(super) use thrown::ThrownSpell;
 /// The radius of a spell row without one: its target only (Inferred: a point spell hits what is
 /// on the point).
 const POINT_RADIUS_M: f32 = 1.0;
-/// A spell entity stays at least this long, so that the entity of a one-pass spell shows
-/// (Inferred: when retail takes an impact's entity away is Unknown).
-const SPELL_ENTITY_MIN_MS: u64 = 1_000;
+/// The entity of a one-pass spell that nothing times stays this long, so that it shows
+/// (Inferred: when retail takes it away is Unknown).
+const ONE_PASS_ENTITY_MS: u64 = 1_000;
 /// Names the ids this server makes for spell entities.
 pub(super) const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
 /// The slices of the siphon spells: the tethers (`VoidGauntlet_DrainingTether` and
@@ -301,6 +303,9 @@ pub(super) struct SpellArea {
     pulsed: Option<(u64, Rigid)>,
     /// It goes as its mob dies ([`nw_content::combat::SpellPlace::ends_with_caster`]).
     ends_with_caster: bool,
+    /// it goes as the reset of its mob ends: an endless one that a clip of its tree cast, and the
+    /// shots of such a rain. One of a buff or a mutation stays
+    ends_with_reset: bool,
     /// the mob or object whose tree made it ([`tree_things`])
     made_by: Option<u64>,
     /// the mob and its effect that it goes with ([`effect_casts`])
@@ -432,6 +437,7 @@ impl SpellArea {
             inside: Vec::new(),
             pulsed: None,
             ends_with_caster: false,
+            ends_with_reset: false,
             made_by: None,
             while_effect: None,
             given: effect_volumes::GiftRuns::default(),
@@ -460,8 +466,23 @@ impl SpellArea {
     }
 
     /// whether it leaves a trail and has no end of its own
-    fn is_endless(&self) -> bool {
+    fn trails_on(&self) -> bool {
         self.spell.trail.is_some() && self.ends_ms == u64::MAX
+    }
+
+    /// whether its volumes stand for as long as its caster lives
+    fn beats_without_end(&self) -> bool {
+        self.spell.has_volumes() && self.pulses_end_ms().is_none()
+    }
+
+    /// whether it is a rain that has no end of its own
+    fn rains_on(&self) -> bool {
+        self.rain.is_some() && self.ends_ms == u64::MAX
+    }
+
+    /// whether it is a rain or an area with volumes that has no end of its own
+    fn is_endless(&self) -> bool {
+        self.buff.is_none() && (self.rains_on() || self.beats_without_end())
     }
 
     /// The area opened by a shot that stuck to `holder`.
@@ -723,8 +744,25 @@ impl SimWorld {
     /// out (Observed: 21 of the 765 names of the creature clips have none). A spell that opens on
     /// the mob opens once, however many targets the cast has.
     pub(super) fn cast_mob_spells(&mut self, now_ms: u64) {
+        // before the casts: the next fight's stay
+        self.end_reset_fights(now_ms);
         let casts = self.mobs.take_casts();
         self.open_mob_casts(casts, now_ms);
+    }
+
+    /// what the fights of the mobs whose reset ended left goes: the things of their trees and
+    /// their endless areas, those of the mobs and things they made too. their own things are whole
+    /// again
+    fn end_reset_fights(&mut self, now_ms: u64) {
+        for mob in self.mobs.take_reset() {
+            self.renew_own_things(mob);
+            let of_fight = |mobs: &Mobs, area: &SpellArea| {
+                (area.made_by.is_some() || area.ends_with_reset)
+                    && mobs.comes_from(area.source, mob)
+            };
+            self.end_mob_areas(of_fight, now_ms);
+            self.end_signals_of(mob, now_ms);
+        }
     }
 
     /// Opens the areas of `casts` (mob, cast) of one tick.
@@ -757,12 +795,27 @@ impl SimWorld {
             };
             let area = SpellArea {
                 trailing: trail::Trailing {
-                    of_move: self.mobs.move_start_of(mob).filter(|_| area.is_endless()),
+                    of_move: self.mobs.move_start_of(mob).filter(|_| area.trails_on()),
                     ..trail::Trailing::default()
                 },
                 ..area
             };
             let target = cast.target.filter(|_| spell.place.on_target);
+            let area = SpellArea {
+                ends_with_reset: area.is_endless(),
+                ..area
+            };
+            if area.rains_on() {
+                // a tree casts it again for its next target: it goes on once. A beat area stays,
+                // its first hit may not have come yet
+                let before = |_: &Mobs, old: &SpellArea| {
+                    old.ends_with_reset
+                        && old.source == mob
+                        && old.spell.id == area.spell.id
+                        && old.starts_ms < now_ms
+                };
+                self.end_mob_areas(before, now_ms);
+            }
             self.open_spell_area(match target {
                 Some((target, _)) => area.held_by(AreaHolder::Target(target)),
                 None => area,
@@ -784,7 +837,7 @@ impl SimWorld {
             return;
         };
         let stands = |open: &SpellArea| {
-            open.is_endless() && open.source == mob && open.spell.id == area.spell.id
+            open.trails_on() && open.source == mob && open.spell.id == area.spell.id
         };
         if !self.spell_areas.iter().any(stands) {
             self.open_spell_area(area);
@@ -925,8 +978,7 @@ impl SimWorld {
             }
             let mob_gone = matches!(area.caster, AreaCaster::Mob { .. })
                 && !self.mob_or_thing_stands(area.source);
-            let goes_on = area.pulses_end_ms().is_none() && area.spell.has_volumes();
-            if mob_gone && (area.ends_with_caster || goes_on) {
+            if mob_gone && (area.ends_with_caster || area.beats_without_end()) {
                 self.end_mob_area(&area, now_ms);
                 continue;
             }
@@ -1002,7 +1054,18 @@ impl SimWorld {
         results
     }
 
-    /// The mob of `area` is dead: the area and its effects go.
+    /// the areas of mobs that `ends` picks go
+    fn end_mob_areas(&mut self, ends: impl Fn(&Mobs, &SpellArea) -> bool, now_ms: u64) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_areas)
+            .into_iter()
+            .partition(|area| ends(&self.mobs, area));
+        self.spell_areas = kept;
+        for area in &gone {
+            self.end_mob_area(area, now_ms);
+        }
+    }
+
+    /// The mob of `area` is dead or its fight is over: the area and its effects go.
     fn end_mob_area(&mut self, area: &SpellArea, now_ms: u64) {
         self.end_gifts(area, now_ms);
         self.clear_area(area, &area.mobs_in, &area.players_in);
@@ -1308,17 +1371,20 @@ impl SimWorld {
         };
         let born = states.first().cloned();
         states.extend(rest_states(&slice)?);
-        let until_ms = area
+        // with no `Duration`, the slice goes when it removes itself, after its area too
+        let own_ms = area.spell.slice_life_ms;
+        let own_ms = own_ms.filter(|_| area.spell.timed_ms().is_none());
+        let gone_ms = area
             .ends_ms
-            .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
-        // a mob's spell without a time of its own shows as long as its slice
-        let own_ms = area.spell.slice_life_ms.filter(|_| {
-            area.spell.lasting_ms().is_none() && matches!(area.caster, AreaCaster::Mob { .. })
-        });
-        let until_ms = until_ms.max(area.starts_ms.saturating_add(own_ms.unwrap_or_default()));
+            .max(area.starts_ms.saturating_add(own_ms.unwrap_or_default()));
         // its spawners bring on their own clock, and what does not stay goes with it
         let held_ms = slice.signals.loads.held_ms();
-        let until_ms = until_ms.max(now_ms.saturating_add(held_ms));
+        let gone_ms = gone_ms.max(now_ms.saturating_add(held_ms));
+        let until_ms = if gone_ms > area.starts_ms {
+            gone_ms
+        } else {
+            area.starts_ms.saturating_add(ONE_PASS_ENTITY_MS)
+        };
         // the end of its volumes or its trail takes it down
         let until_ms = if area.stands_open() {
             u64::MAX
@@ -1888,6 +1954,19 @@ pub(super) mod tests {
     const NOW: u64 = 5_000;
     const TARGET: u64 = 7;
 
+    /// a clip of the tree of `mob` casts `spell` at `now_ms`
+    pub(super) fn tree_cast(world: &mut SimWorld, mob: u64, spell: &str, now_ms: u64) {
+        let cast = SpellCast {
+            spell: spell.to_owned(),
+            target: None,
+            aim: false,
+            throw: ThrowAim::default(),
+            weapon: None,
+            table: None,
+        };
+        world.open_mob_casts(vec![(mob, cast)], now_ms);
+    }
+
     fn cast(aim: bool) -> SpellCast {
         SpellCast {
             spell: "Dryad_Bomb".to_owned(),
@@ -1954,14 +2033,14 @@ pub(super) mod tests {
         use std::sync::Arc;
 
         use crate::combat::test_support::{test_data_of, test_scripts};
-        use crate::world::tests::{table, world_with_spawns};
-        let mut world = world_with_spawns(vec![spawn]);
-        world.combat = crate::config::tests::committed().combat_settings(
+        use crate::world::tests::{MANY, MAX_PLAYERS, settings, table, world_with_combat};
+        let combat = crate::config::tests::committed().combat_settings(
             Arc::new(test_data_of(source)),
-            Arc::from([]),
+            Arc::from([spawn]),
             ai,
             test_scripts(),
         );
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         world.mobs.wake(crate::mobs::mob_entity(0));
         world
@@ -2186,6 +2265,56 @@ pub(super) mod tests {
         assert_eq!(xs, [MOVED_X, stick.x], "{xs:?}");
     }
 
+    #[test]
+    fn a_spell_entity_goes_at_its_duration_else_with_its_slice_else_after_a_moment() {
+        use std::sync::Arc;
+
+        use crate::world::tests::{join, table, test_spawn, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const SHORT_MS: u64 = 100;
+        const LIFE_MS: u64 = 4_000;
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 1053025101,
+            "asset": "5720f3107c614f0dbd68b341eab508b2",
+            "spell_component": 1,
+            "ownership_component": null,
+            "position_component": null,
+            "members": [],
+            "unfilled": [],
+            "cards": 1
+        }]}"#;
+        let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, PLAYER, MOB_AT.x);
+        Arc::make_mut(&mut world.content).spell_slices =
+            nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+        for (duration_ms, slice_life_ms, goes_ms) in [
+            (i64::try_from(SHORT_MS).expect("ms"), None, SHORT_MS),
+            (-1, Some(LIFE_MS), LIFE_MS),
+            (-1, None, ONE_PASS_ENTITY_MS),
+        ] {
+            let spell = SpellRow {
+                id: "VoidGauntlet_DrainingTether".to_owned(),
+                duration_ms: Some(duration_ms),
+                slice_life_ms,
+                ..bomb("Enemy")
+            };
+            world.spell_entities.clear();
+            let area = SpellArea::of(
+                AreaCaster::GameMode,
+                PLAYER,
+                &spell,
+                (MOB_AT, 0.0),
+                NOW,
+                0.0,
+            );
+            world.open_spell_area(area);
+            world.tick_spell_areas(NOW);
+            let until: Vec<u64> = world.spell_entities.iter().map(|(_, at)| *at).collect();
+            assert_eq!(until, [NOW + goes_ms], "{duration_ms} {slice_life_ms:?}");
+        }
+    }
+
     /// Retail (1,267 ledgers, 1,462 2909s): a tether's entity (`VoidGauntlet_DrainingTether`)
     /// comes with a 2909 to each player near that ties what its shot stuck to (first) and its
     /// caster (second). Before, the server sent none and others saw no tether.
@@ -2388,7 +2517,7 @@ pub(super) mod tests {
         use crate::combat::test_support::test_source;
         use crate::mobs::mob_entity;
         use crate::world::tests::test_spawn;
-        for (ranged, away_m) in [(true, TARGET_X), (false, REACH_M)] {
+        for ranged in [true, false] {
             let mut source = test_source();
             let spell = mob_spell(bomb("Enemy"), ranged, SpellPlace::default());
             source.mob_spells.push(spell);
@@ -2399,8 +2528,12 @@ pub(super) mod tests {
                 panic!("one area");
             };
             assert_eq!(area.starts_ms, NOW);
-            let along_m = area.centre.x - mob_at.x;
-            assert!((along_m - away_m).abs() < 1e-3, "{along_m} m");
+            let (_, target_at) = cast(true).target.expect("a target");
+            let away_m = mob_at.horizontal_distance(target_at);
+            assert!(away_m > REACH_M, "out of its reach");
+            let wanted_m = if ranged { away_m } else { REACH_M };
+            let placed_m = mob_at.horizontal_distance(area.centre);
+            assert!((placed_m - wanted_m).abs() < 1e-3, "{placed_m} m");
         }
     }
 

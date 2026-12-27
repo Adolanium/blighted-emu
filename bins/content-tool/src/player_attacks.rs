@@ -2010,7 +2010,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
-    let mut pulse_slices: HashMap<String, Element> = HashMap::new();
+    let mut spell_roots: HashMap<String, Element> = HashMap::new();
     let mut volume_filters: HashMap<String, Vec<String>> = HashMap::new();
     let mut filters = CollisionFilters::default();
     source.for_each_entry(
@@ -2220,7 +2220,7 @@ mod tests {
   <Blend ExitTime="0.2"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="CanAttack_Heavy"/><NewAction value="Attack_Start_Charge_C2"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Attack_Primary>
  <Attack_Primary_Strike2><Fragment Tags="1H_Melee+Sword"><AnimLayer>
-  <Blend ExitTime="0" StartTime="0.5" Duration="0.2"/><Animation name="swing" speed="2"/>
+  <Blend ExitTime="0" StartTime="0.25" Duration="0.2"/><Animation name="swing" speed="2"/>
  </AnimLayer><ProcLayer>
   <Blend ExitTime="0.1"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="CanAttack_Heavy"/><NewAction value="Attack_Start_Charge"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Attack_Primary_Strike2>
@@ -2498,7 +2498,7 @@ mod tests {
         assert_eq!(second.action, "Attack_Start_Charge_C2");
         let light_2 = second.light.as_ref().expect("second light");
         assert_eq!(light_2.action, "Attack_Primary_C2");
-        // (1 s - 0.5 s) / 2.
+        // 1 s / 2 - 0.25 s
         assert_eq!(light_2.length_ms, 250);
         assert_eq!(light_2.can_transition_ms, None, "no CanTransition marker");
         let AttackHit::Melee { shapes } = &light_2.hit else {
@@ -3417,7 +3417,12 @@ mod tests {
             rows.area_spell_prefabs,
             BTreeSet::from([AREA.to_owned(), BLAST.to_owned(), SELF_DESTRUCT.to_owned()])
         );
-        assert_eq!(rows.spell_prefabs.len(), 6, "the volumes of all are read");
+        let read = tables.spell_data[0].rows.len() + tree_thing_rows().len();
+        assert_eq!(
+            rows.spell_prefabs.len(),
+            read,
+            "the volumes of all are read"
+        );
     }
 
     #[test]

@@ -180,6 +180,12 @@ pub trait Ground {
         Some(sea_level_m)
     }
 
+    /// Surface over a body's feet, excluding water above a cave or a lower floor.
+    /// Grounds without a lower water boundary use the same surface at every height.
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.water_surface(at.x, at.y, sea_level_m)
+    }
+
     /// The flags of the water at (`_x`, `_y`) when water is there: the kind bits of the level's
     /// water map ([`nw_world::water::WaterMap::flags_at`]: sea `0x0a`, lake or river `0x07`,
     /// pond `0x04`). `None` where the implementation knows no water map.
@@ -193,9 +199,9 @@ pub trait Ground {
         false
     }
 
-    /// Whether a mob may not stand with its feet at `_feet`: inside a solid, on a floor that a
-    /// level designer's navigation mark takes away, or in water deeper than a body wades. Never
-    /// where the implementation knows only the terrain.
+    /// Whether a mob may not stand with its feet at `_feet`: inside a solid, or on a floor that a
+    /// level designer's navigation mark takes away. Never where the implementation knows only the
+    /// terrain. The water is a matter of its kind ([`crate::walk_map::SizedGround`]).
     fn no_stand(&self, _feet: Position) -> bool {
         false
     }
@@ -287,6 +293,10 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).water_surface(x, y, sea_level_m)
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        (**self).water_at_feet(at, sea_level_m)
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         (**self).water_flags(x, y)
     }
@@ -376,6 +386,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
         (**self).water_surface(x, y, sea_level_m)
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        (**self).water_at_feet(at, sea_level_m)
     }
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
@@ -596,7 +610,13 @@ impl MoveLimits {
         let floor = ground
             .floor_at(position.x, position.y, from)
             .unwrap_or(terrain);
-        let z = crate::character::swim_floor_at(ground, position.x, position.y, sea_level_m)
+        let feet = Position {
+            z: floor,
+            ..position
+        };
+        let z = ground
+            .water_at_feet(feet, sea_level_m)
+            .map(crate::character::swim_floor)
             .map_or(floor, |swim| swim.max(floor));
         let arrived = Position { z, ..position };
         crate::character::out_of_solid(ground, arrived, CapsuleShape::Default, sea_level_m)
@@ -1108,6 +1128,65 @@ mod tests {
             stands,
             "a login stays in it"
         );
+    }
+
+    #[test]
+    fn every_wrapper_keeps_the_floor_of_the_water() {
+        use std::sync::Arc;
+
+        use nw_world::collision_index::CollisionIndex;
+
+        use crate::round_bottom::RoundBottom;
+        use crate::walk_map::{Body, OffMap, SizedGround, WalkMapGround};
+        use crate::{AmongCharacters, LevelGround};
+
+        const LAKE_M: f32 = GROUND_HEIGHT + 3.0;
+        const BODY: Body = Body {
+            radius_m: 0.5,
+            height_m: 1.8,
+            step_m: 0.3,
+            max_slope_deg: 50.0,
+        };
+        /// a lake over a cave
+        struct LakeOverCave;
+        impl Ground for LakeOverCave {
+            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                Flat.height_at(x, y)
+            }
+
+            fn water_surface(&self, _: f32, _: f32, _: f32) -> Option<f32> {
+                Some(LAKE_M)
+            }
+
+            fn water_at_feet(&self, at: Position, _: f32) -> Option<f32> {
+                (at.z >= GROUND_HEIGHT).then_some(LAKE_M)
+            }
+        }
+        fn check(name: &str, ground: &(impl Ground + ?Sized)) {
+            let water = |z| ground.water_at_feet(at(10.0, z), 0.0);
+            assert_eq!(water(GROUND_HEIGHT), Some(LAKE_M), "{name}: in the lake");
+            assert_eq!(water(GROUND_HEIGHT - BELOW), None, "{name}: in the cave");
+        }
+        let lake = &LakeOverCave;
+        check("a reference", &lake);
+        check("Arc", &Arc::new(LakeOverCave));
+        let no_solids = Arc::new(CollisionIndex::default());
+        check("LevelGround", &LevelGround::new(lake, no_solids));
+        for enabled in [false, true] {
+            check("WalkMapGround", &WalkMapGround::new(lake, BODY, enabled));
+        }
+        check("OffMap", &OffMap(lake));
+        check("SizedGround", &SizedGround::new(lake, BODY.radius_m));
+        check(
+            "RoundBottom",
+            &RoundBottom::new(lake, BODY.radius_m, BODY.step_m),
+        );
+        let among = AmongCharacters {
+            ground: lake,
+            characters: &[],
+            player_height_m: BODY.height_m,
+        };
+        check("AmongCharacters", &among);
     }
 
     #[test]

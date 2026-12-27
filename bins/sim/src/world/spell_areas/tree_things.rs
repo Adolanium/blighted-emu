@@ -16,19 +16,13 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 
 use super::{AreaHolder, SpellArea};
-use crate::mobs::{PlacedObject, SpawnMark, ThingOrder};
+use crate::mobs::{Mobs, PlacedObject, SpawnMark, ThingOrder};
 use crate::world::SimWorld;
 use crate::world::slice_signals::Bringer;
 
 impl SimWorld {
-    /// what the trees made this tick stands from `now_ms`. the things of the mobs whose reset
-    /// ended go, and their own ones are whole again
+    /// what the trees made this tick stands from `now_ms`
     pub(in crate::world) fn make_tree_things(&mut self, now_ms: u64) {
-        for mob in self.mobs.take_reset() {
-            self.renew_own_things(mob);
-            self.end_tree_things(|area| area.source == mob, now_ms);
-            self.end_signals_of(mob, now_ms);
-        }
         for order in self.mobs.take_thing_orders() {
             self.make_tree_thing(&order, now_ms);
         }
@@ -61,9 +55,10 @@ impl SimWorld {
         };
         let stays = spell.row.lasting_ms().is_none();
         if stays {
-            let old =
-                |area: &SpellArea| area.made_by == Some(order.by) && area.spell.id == spell.row.id;
-            self.end_tree_things(old, now_ms);
+            let old = |_: &Mobs, area: &SpellArea| {
+                area.made_by == Some(order.by) && area.spell.id == spell.row.id
+            };
+            self.end_mob_areas(old, now_ms);
         }
         self.open_spell_area(SpellArea {
             yaw: order.yaw_rad,
@@ -95,33 +90,22 @@ impl SimWorld {
 
     /// the areas that the thing `by` made go
     pub(in crate::world) fn end_areas_by(&mut self, by: u64, now_ms: u64) {
-        self.end_tree_things(|area| area.made_by == Some(by), now_ms);
+        self.end_mob_areas(|_, area| area.made_by == Some(by), now_ms);
     }
 
     /// the areas that the thing `by` made with the hits of `mob` go
     pub(in crate::world) fn end_areas_of(&mut self, by: u64, mob: u64, now_ms: u64) {
-        let is_it = |area: &SpellArea| area.made_by == Some(by) && area.source == mob;
-        self.end_tree_things(is_it, now_ms);
+        let is_it = |_: &Mobs, area: &SpellArea| area.made_by == Some(by) && area.source == mob;
+        self.end_mob_areas(is_it, now_ms);
     }
 
     /// the damage volume of `entity` in the slice of the thing `by` goes off
     pub(in crate::world) fn end_volume_by(&mut self, by: u64, entity: u64, now_ms: u64) {
-        let is_it = |area: &SpellArea| {
+        let is_it = |_: &Mobs, area: &SpellArea| {
             let mut volumes = area.spell.pulses.iter();
             area.made_by == Some(by) && volumes.any(|volume| volume.entity == Some(entity))
         };
-        self.end_tree_things(is_it, now_ms);
-    }
-
-    /// the things of trees that `ends` picks go
-    fn end_tree_things(&mut self, ends: impl Fn(&SpellArea) -> bool, now_ms: u64) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_areas)
-            .into_iter()
-            .partition(|area| area.made_by.is_some() && ends(area));
-        self.spell_areas = kept;
-        for area in &gone {
-            self.end_mob_area(area, now_ms);
-        }
+        self.end_mob_areas(is_it, now_ms);
     }
 
     /// the effects that the walking thing `number` of `area` starts with cast their spells on it: the
@@ -423,7 +407,8 @@ mod tests {
         let second = made(&mut world, MANAGER, naga, NOW + 1);
         run(&mut world, NOW + 2);
         assert_eq!(world.mobs.objects_of(naga), [second], "one at a time");
-        world.end_tree_things(|area| area.source == naga, NOW + 3);
+        world.mobs.end_reset(naga);
+        world.cast_mob_spells(NOW + 3);
         run(&mut world, NOW + 3);
         assert!(world.mobs.objects_of(naga).is_empty(), "her reset ended");
 

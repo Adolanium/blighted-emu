@@ -13,7 +13,7 @@
 //! - Up and down follow the floor under the body (the terrain and the level's structures:
 //!   [`crate::LevelGround`]). It runs off an edge and falls, and a floor too high to step onto is
 //!   an obstacle.
-//! - Water holds a swimmer at its depth ([`Ground::water_surface`]). No jump of a mount starts in
+//! - Water holds a swimmer at its depth ([`Ground::water_at_feet`]). No jump of a mount starts in
 //!   water as deep as the wade (`playeractions_traversal.actionlist`: `Not IfWaterDepth
 //!   GreaterThanOrEqual Shallow`).
 //! - The posture the script asks for gives the size of the capsule ([`CapsuleShape`]).
@@ -115,6 +115,10 @@ const MAX_FALL_MPS: f32 = 100.0;
 /// How far below the sea a swimming body's feet are, m (Observed: the retail own place at 18.59 m
 /// in the tutorial sea of level 20, every record of the swim to shore).
 pub const SWIM_DEPTH_M: f32 = 1.41;
+/// Swim entry in FUN_1421ad840 (`0x147fdfb34`). The animation can lift the root to this depth
+/// each record while the feet rest one centimetre deeper. The other limits are the script's alone
+/// ([`Character::set_script_swims`]).
+const SWIM_ENTRY_DEPTH_M: f32 = 1.40;
 
 /// The feet of a body on a floor at least this deep under the water's surface wade, m
 /// (Observed: the own state's water depth went from very shallow to shallow at feet depths of
@@ -606,8 +610,13 @@ pub struct Character {
     /// a climb took it through the level, and it was not free of the level's solids since: they
     /// push it out ([`PushOut`])
     in_level_by_climb: bool,
-    /// It swims: it ended the record before at the swim depth.
+    /// It swims: it ended the record before at the swim depth, or in the water with a script that
+    /// swims.
     swimming: bool,
+    /// Its script swims ([`Character::set_script_swims`]). A handoff does not carry it: the sim
+    /// sets it before each record.
+    #[serde(skip)]
+    script_swims: bool,
     posture: Posture,
     /// Its equip load category. A handoff does not carry it: the sim sets it from the gear
     /// before each record.
@@ -627,15 +636,29 @@ pub fn swim_floor(sea_level_m: f32) -> f32 {
     sea_level_m - SWIM_DEPTH_M
 }
 
-/// The height of a swimming body's feet at (`x`, `y`) of `ground`, with the sea at
-/// `sea_level_m`, when water is there (the local surface: a lake's, a river's, the sea's).
-pub fn swim_floor_at(
+/// The swim height if the feet at this position are deep enough to swim.
+/// Keep a rising bank or the lower boundary of the water under the feet
+/// when the last centimetre to the resting height would cross it.
+pub fn swim_height_at(
     ground: &(impl Ground + ?Sized),
-    x: f32,
-    y: f32,
+    at: Position,
     sea_level_m: f32,
 ) -> Option<f32> {
-    ground.water_surface(x, y, sea_level_m).map(swim_floor)
+    let surface = ground.water_at_feet(at, sea_level_m)?;
+    if at.z > surface - SWIM_ENTRY_DEPTH_M {
+        return None;
+    }
+    let rest = swim_floor(surface);
+    if at.z > rest {
+        let resting = Position { z: rest, ..at };
+        if ground.water_at_feet(resting, sea_level_m).is_none() {
+            return Some(at.z);
+        }
+        if let Some(floor) = ground.floor_at(at.x, at.y, at.z) {
+            return Some(rest.max(floor.min(at.z)));
+        }
+    }
+    Some(rest)
 }
 
 /// Wraps an angle in radians into `(-PI, PI]`.
@@ -1723,10 +1746,10 @@ pub fn landing_place(
     });
     places.find_map(|(x, y)| {
         let floor = ground.floor_at(x, y, asked.z + LANDING_ABOVE_M)?;
-        let dry = ground
-            .water_surface(x, y, sea_level_m)
-            .is_none_or(|surface| floor >= surface);
         let feet = Position { x, y, z: floor };
+        let dry = ground
+            .water_at_feet(feet, sea_level_m)
+            .is_none_or(|surface| floor >= surface);
         (dry && stands_free(ground, feet)).then_some(feet)
     })
 }
@@ -1811,6 +1834,7 @@ impl Character {
             supported: true,
             in_level_by_climb: false,
             swimming: false,
+            script_swims: false,
             posture: Posture::Stand,
             equip_load: EquipLoad::Normal,
             halt_arc: None,
@@ -1868,7 +1892,8 @@ impl Character {
         }
     }
 
-    /// Whether it swims: it ended the last record at the swim depth.
+    /// Whether it swims: it ended the last record at the swim depth, or in the water with a script
+    /// that swims.
     pub const fn is_swimming(&self) -> bool {
         self.swimming
     }
@@ -1955,6 +1980,13 @@ impl Character {
         self.script_fall_mps = fall_mps;
     }
 
+    /// Whether its script plays the swim in this record. The script runs the client's own limits:
+    /// in at 1.40 m under the water, at 1.20 m (`0x14807fca0`) while the fall plays over a bed 1.40 m
+    /// down (`FUN_1421ad840`), out over 1.30 m (`0x147f410f0`, `FUN_1421ad980`)
+    pub const fn set_script_swims(&mut self, swims: bool) {
+        self.script_swims = swims;
+    }
+
     /// Puts it at `at` with all its motion kept: the place a handoff's giver gave for the body
     /// it carried ([`crate::TrackedBody::go_on_as`]).
     pub const fn go_on_at(&mut self, at: Position) {
@@ -1990,7 +2022,7 @@ impl Character {
 
     /// Moves it by one input record of its script, by `step`, over the walls and floors of
     /// `ground` with the sea at `sea_level_m` (the water of `ground` where it knows its water:
-    /// [`Ground::water_surface`]). `input`'s jump says that the script plays a jump. Gives its
+    /// [`Ground::water_at_feet`]). `input`'s jump says that the script plays a jump. Gives its
     /// motion on the ground plane.
     ///
     /// The body stands where its capsule's round bottom rests on the floors of `ground`
@@ -2011,9 +2043,7 @@ impl Character {
             intent
         };
         self.body_yaw = Some(step.yaw);
-        let surface = ground.water_surface(self.position.x, self.position.y, sea_level_m);
-        // Where no water is, no floor of water holds the body.
-        let swim = surface.map_or(f32::NEG_INFINITY, swim_floor);
+        let surface = ground.water_at_feet(self.position, sea_level_m);
         let wading = self.is_wading(surface);
         self.update_mount_pace(ground, surface, dt_s);
         self.change_posture(intent, wading);
@@ -2069,7 +2099,21 @@ impl Character {
         if rides {
             self.script_fall_mps = 0.0;
         }
-        if let Some(step) = height_step {
+        // A swimmer follows the water across the bed. Never extend the old plane
+        // onto a dry bank or treat a new, higher water surface as a step up.
+        let swim = if self.swimming {
+            swim_height_at(ground, next, sea_level_m)
+                .map_or(f32::NEG_INFINITY, |height| height.min(next.z))
+        } else {
+            f32::NEG_INFINITY
+        };
+        let floating = height_step.filter(|_| {
+            self.swims_by_script(ground, next, sea_level_m)
+                && swim_height_at(ground, next, sea_level_m).is_none()
+        });
+        if let Some(step) = floating {
+            self.float(&mut next, step, dt_s, ground);
+        } else if let Some(step) = height_step {
             self.script_height(&mut next, (step, intent.jump), dt_s, ground, swim);
         } else if let Some(height_m) = (!halts && !self.swimming)
             .then(|| climbed_height(ground, start, next, dt_s))
@@ -2079,11 +2123,16 @@ impl Character {
         } else {
             self.walk(&mut next, distance, ground, (swim, (climbs, slide.stepped)));
         }
-        if next.z < swim {
-            next.z = swim;
+        // Slides, slope projection and root motion can all change the final water cell.
+        let rest = swim_height_at(ground, next, sea_level_m);
+        self.swimming = rest.is_some() || self.swims_by_script(ground, next, sea_level_m);
+        if self.swimming {
             self.vertical = Vertical::Grounded;
         }
-        self.swimming = next.z <= swim;
+        if let Some(height) = rest {
+            next.z = height;
+            self.script_fall_mps = 0.0;
+        }
         self.supported =
             self.swimming || leaves_supported(ground, (start, next), shape, self.supported);
         // a fall ends there. the client's landing came right after such a step (records 7677, 15437)
@@ -2345,10 +2394,10 @@ impl Character {
                 .is_some_and(|floor| floor < next.z);
         let (shape, takes_low_steps) = (self.capsule_shape(), self.supported);
         let holds_height = on_floor && !leaves_rim && (lifts || self.supported);
-        self.script_fall_mps = if holds_height || step.gravity <= 0.0 {
+        self.script_fall_mps = if holds_height {
             0.0
         } else {
-            (self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s).min(MAX_FALL_MPS)
+            self.fall_after(step.gravity, dt_s)
         };
         if on_floor && !lifts && !leaves_rim && !keeps_height {
             let rise_m = if step.gravity > 0.0 {
@@ -2428,6 +2477,48 @@ impl Character {
             (false, true) => Vertical::Jumping(rise_mps),
             (false, false) => Vertical::Falling(rise_mps),
         };
+    }
+
+    /// how fast it falls after `dt_s` with the share `gravity` of gravity, m/s
+    fn fall_after(&self, gravity: f32, dt_s: f32) -> f32 {
+        if gravity <= 0.0 {
+            0.0
+        } else {
+            (self.script_fall_mps + gravity * FALL_GRAVITY_MPS2 * dt_s).min(MAX_FALL_MPS)
+        }
+    }
+
+    /// whether its script swims and the feet are in the water at `at`
+    fn swims_by_script(
+        &self,
+        ground: &(impl Ground + ?Sized),
+        at: Position,
+        sea_level_m: f32,
+    ) -> bool {
+        self.script_swims
+            && self.mount.is_none()
+            && ground
+                .water_at_feet(at, sea_level_m)
+                .is_some_and(|surface| surface > at.z)
+    }
+
+    /// moves a swimmer over the swim depth up or down by its script alone: the swim asks for 0.08
+    /// of the way to 1.40 m under the water in each record (`FUN_142405410`). the bed holds it.
+    /// Observed (retail own states): a fall got the swim at 1.25 m and went down 0.016 m in 50 ms
+    fn float(
+        &mut self,
+        next: &mut Position,
+        step: ScriptedStep,
+        dt_s: f32,
+        ground: &(impl Ground + ?Sized),
+    ) {
+        let start = self.position;
+        self.script_fall_mps = self.fall_after(step.gravity, dt_s);
+        next.z += step.lift_m - self.script_fall_mps * dt_s;
+        if let Some(bed) = ground.floor_at(next.x, next.y, start.z) {
+            next.z = next.z.max(bed);
+        }
+        *next = keep_head_room(ground, start, *next, self.capsule_shape());
     }
 
     /// turns a scripted step to `next` along the slope under the middle, as long as before
@@ -3211,6 +3302,42 @@ mod tests {
             let mobs = [mob([-1.0, 0.0]), mob([1.0, off_m])];
             let [x, y] = stand(&mut Character::new(origin()), &mobs);
             assert!(x.hypot(y) <= first_push_m(1.0), "{off_m}: {x} {y}");
+        }
+    }
+
+    /// a bear comes down at the end of its slam and its long body is on the player that stood at its
+    /// upright one. it pushes the player out bit by bit, never in one step
+    #[test]
+    fn a_body_that_a_clip_puts_on_a_player_pushes_it_out_slowly() {
+        const RECORDS: usize = 60;
+        const LEFT_M: f32 = 0.03;
+        const RADIUS_M: f32 = 1.0;
+        const TOUCH_M: f32 = RADIUS_M + PLAYER_RADIUS_M;
+        const AHEAD_M: f32 = 0.55;
+        const HALF_LINE_M: f32 = 1.35;
+        for side_m in [0.0, 0.05] {
+            // it looks at the player, along x
+            let upright = CharacterBody {
+                radius_m: RADIUS_M,
+                ..mob([-TOUCH_M, -side_m])
+            };
+            let long = CharacterBody {
+                radius_m: RADIUS_M,
+                half_line_m: [HALF_LINE_M, 0.0],
+                ..mob([AHEAD_M - TOUCH_M, -side_m])
+            };
+            let mut character = Character::new(origin());
+            let [x, y] = step_among(&mut character, &[upright], [0.0; 2]);
+            assert!(x.hypot(y) < 1e-4, "{x} {y}");
+            let mut left_m = TOUCH_M - side_m;
+            for record in 0..RECORDS {
+                let [x, y] = step_among(&mut character, &[long], [0.0; 2]);
+                let most_m = left_m * PUSH_OUT_PER_S * DT;
+                assert!(x.hypot(y) <= most_m + 1e-4, "{record}: {x} {y}");
+                left_m -= y;
+            }
+            // right on its middle line no side is the nearest
+            assert!(side_m <= 0.0 || left_m < LEFT_M, "{left_m}");
         }
     }
 
@@ -4024,6 +4151,174 @@ mod tests {
             (true, TOP_M),
             "feet near the top land on it"
         );
+    }
+
+    #[test]
+    fn swimming_follows_the_endpoint_across_the_shore_and_root_lifts() {
+        const LEVEL: f32 = 1.51;
+        struct Shore;
+        impl Ground for Shore {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+
+            fn water_surface(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+                (x >= 0.0).then_some(LEVEL)
+            }
+        }
+        let mut body = Character::new(Position {
+            x: -0.1,
+            ..origin()
+        });
+        let mut tick = |dx, lift_m| {
+            let step = ScriptedStep {
+                move_m: [dx, 0.0],
+                yaw: 0.0,
+                lift_m,
+                gravity: 0.0,
+            };
+            body.step_scripted(input(0, 0), step, &Shore, SEA);
+            (body.is_swimming(), body.position())
+        };
+        let (swimming, entered) = tick(0.2, 0.0);
+        assert!(swimming && entered.x > 0.0);
+        for _ in 0..60 {
+            let (swimming, at) = tick(0.0, 0.009_99);
+            assert!(swimming);
+            assert!((at.z - swim_floor(LEVEL)).abs() < CLOSE);
+        }
+        let (swimming, left) = tick(-0.2, 0.0);
+        assert!(!swimming && left.x < 0.0);
+        assert!(
+            left.z.abs() < CLOSE,
+            "the previous lake must not hold the body"
+        );
+    }
+
+    #[test]
+    fn swim_entry_is_inclusive_and_keeps_a_shallow_bank() {
+        let entry = 2.0 - 1.40;
+        let at = Position {
+            z: entry,
+            ..origin()
+        };
+        assert_eq!(swim_height_at(&Flat, at, 2.0), Some(swim_floor(2.0)));
+        let higher = Position {
+            z: entry.next_up(),
+            ..at
+        };
+        assert_eq!(swim_height_at(&Flat, higher, 2.0), None);
+        assert_eq!(swim_height_at(&Flat, origin(), 1.405), Some(0.0));
+    }
+
+    /// The water of the pool over its flat bed, m.
+    const POOL_LEVEL: f32 = 5.0;
+
+    /// one record of a body `depth` m under the pool's water, its script in the swim or not, with
+    /// `lift_m` and `gravity`: the depth after it, and whether it swims
+    fn pool_record(
+        body: &mut Character,
+        script_swims: bool,
+        (lift_m, gravity): (f32, f32),
+    ) -> (f32, bool) {
+        let step = ScriptedStep {
+            move_m: [0.0; 2],
+            yaw: 0.0,
+            lift_m,
+            gravity,
+        };
+        body.set_script_swims(script_swims);
+        body.step_scripted(input(0, 0), step, &Flat, POOL_LEVEL);
+        (POOL_LEVEL - body.position().z, body.is_swimming())
+    }
+
+    fn body_at_depth(depth: f32) -> Character {
+        Character::new(Position {
+            z: POOL_LEVEL - depth,
+            ..origin()
+        })
+    }
+
+    /// a fall that gets the script's swim 1.25 m down stops there and sinks by the script alone, as
+    /// retail's did. the water does not pull it to the swim depth in one record
+    #[test]
+    fn a_fall_floats_where_its_script_starts_the_swim() {
+        const ENTRY_DEPTH: f32 = 1.25;
+        const FALL_MPS: f32 = 4.0;
+        const SINKS_M: f32 = -0.012;
+        let falling = || {
+            let mut body = body_at_depth(ENTRY_DEPTH);
+            body.vertical = Vertical::Falling(-FALL_MPS);
+            body.set_fall(FALL_MPS);
+            body
+        };
+        let mut body = falling();
+        let (sunk, swims) = pool_record(&mut body, true, (SINKS_M, 0.0));
+        assert!(swims);
+        assert!((sunk - (ENTRY_DEPTH - SINKS_M)).abs() < CLOSE, "{sunk}");
+        for _ in 0..2 {
+            assert!(!pool_record(&mut body, false, (0.0, 1.0)).1);
+        }
+        assert!(body.is_lifted(), "the script ended the swim: it falls on");
+        assert!(POOL_LEVEL - body.position().z > sunk);
+        let mut body = falling();
+        body.set_fall(0.0);
+        let (depth, swims) = pool_record(&mut body, false, (0.0, 1.0));
+        assert!(!swims, "the script still falls");
+        assert!(depth > ENTRY_DEPTH && body.is_lifted(), "{depth}");
+    }
+
+    /// a swimmer at rest that its clip lifts over 1.40 m goes on swimming in every record, and comes
+    /// back to its rest
+    #[test]
+    fn a_lift_at_rest_does_not_end_the_swim() {
+        const LIFT_M: f32 = 0.09;
+        const SPRING: f32 = 0.08;
+        const RECORDS: usize = 200;
+        let mut body = body_at_depth(SWIM_DEPTH_M);
+        let (rest, swims) = pool_record(&mut body, true, (0.0, 0.0));
+        assert!(swims && (rest - SWIM_DEPTH_M).abs() < CLOSE);
+        let (mut depth, swims) = pool_record(&mut body, true, (LIFT_M, 0.0));
+        assert!(swims && (depth - (SWIM_DEPTH_M - LIFT_M)).abs() < CLOSE);
+        for record in 0..RECORDS {
+            let lift_m = (depth - SWIM_ENTRY_DEPTH_M) * SPRING;
+            let (after, swims) = pool_record(&mut body, true, (lift_m, 0.0));
+            assert!(swims, "record {record}: {after}");
+            depth = after;
+        }
+        assert!((depth - SWIM_DEPTH_M).abs() <= SWIM_DEPTH_M - SWIM_ENTRY_DEPTH_M + CLOSE);
+    }
+
+    /// on a bed that goes down and up again the body swims from 1.40 m, and goes on over it until
+    /// its script ends the swim. dry ground ends it too
+    #[test]
+    fn a_wader_swims_from_the_entry_until_its_script_ends_it() {
+        let on_bed = |body: &mut Character, depth: f32, script_swims: bool| {
+            let step = ScriptedStep {
+                move_m: [0.0; 2],
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: if script_swims { 0.0 } else { 1.0 },
+            };
+            body.set_script_swims(script_swims);
+            body.step_scripted(input(0, 0), step, &Flat, depth);
+            body.is_swimming()
+        };
+        let mut body = Character::new(origin());
+        for (depth, script_swims, swims) in [
+            (1.20, false, false),
+            (1.30, false, false),
+            (1.41, false, true),
+            (1.41, true, true),
+            (1.35, true, true),
+            (1.31, true, true),
+            (1.29, false, false),
+            (1.20, false, false),
+            (-1.0, true, false),
+        ] {
+            assert_eq!(on_bed(&mut body, depth, script_swims), swims, "{depth} m");
+            assert!(body.position().z.abs() < CLOSE, "it stays on the bed");
+        }
     }
 
     #[test]
@@ -5568,6 +5863,10 @@ mod tests {
 
         fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
             self.ask(|g| g.water_surface(x, y, sea_level_m))
+        }
+
+        fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+            self.ask(|g| g.water_at_feet(at, sea_level_m))
         }
 
         fn water_flags(&self, x: f32, y: f32) -> Option<u32> {

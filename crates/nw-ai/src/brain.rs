@@ -3986,6 +3986,13 @@ mod tests {
         out.clear();
         mob.tick(&runtime, &world, &mut out);
         assert!(!mob.has_tag(chain), "cleared after it");
+        assert_eq!(
+            mob.fact(counter),
+            Some(Value::Int(2)),
+            "the end of the plan"
+        );
+        world.now += NEW_PLAN_MS;
+        mob.tick(&runtime, &world, &mut out);
         assert_eq!(mob.fact(counter), Some(Value::Int(4)), "the plan ran again");
         assert_eq!(mob.archetype(), 0);
         assert!(mob.tags().contains(&alerted));

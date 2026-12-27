@@ -1153,10 +1153,9 @@ pub struct AnimClip {
     /// When it starts: the sum of the layer's blend exit times up to it, seconds after the
     /// fragment starts.
     pub start_s: f64,
-    /// The point of the animation it starts at (the blend's `StartTime`), seconds (Observed fit:
-    /// `grtswrd_prim_c1` at 0.1448 s and 1.15 times as fast puts the greatsword's
-    /// 0.433-0.533 s damage window on the clip's horizontal swing, frames 19 to 23).
-    pub anim_start_s: f64,
+    /// The blend's `StartTime`: how much of its play it leaves out at its start, seconds at its own
+    /// speed ([`Self::anim_start_s`]).
+    pub start_time_s: f64,
     /// How fast it plays (`speed`, 1 when not written).
     pub speed: f64,
     /// Whether it loops (`flags` has `Loop`).
@@ -1185,9 +1184,20 @@ pub struct AnimClip {
 }
 
 impl AnimClip {
+    /// The point of the animation it starts at, seconds: its `StartTime` times its speed, and its
+    /// `StartTime` for a clip that stands still (Observed: client build 25810808 `FUN_146da8960`).
+    pub fn anim_start_s(&self) -> f64 {
+        if self.speed == 0.0 {
+            self.start_time_s
+        } else {
+            self.start_time_s * self.speed
+        }
+    }
+
     /// Where it ends when it plays its animation of `length_s` seconds to the end: its start
-    /// plus the rest of the animation from its `StartTime` at its speed, in f32 as the game
-    /// times clips (Observed: the elk's `POI_Graze` of three chained clips, 0.6 + 9.366667 +
+    /// plus the whole animation at its speed, less its `StartTime`, in f32 as the game times
+    /// clips (Observed: client build 25810808 `FUN_146d86ce0`, where a clip that stands still has
+    /// no length; and: the elk's `POI_Graze` of three chained clips, 0.6 + 9.366667 +
     /// 1.1 s in f32, is 11.066668 s, the database's own `ExitTime` after it and past tick 332,
     /// where 111 retail plays of the reindeer and 4 of the spring stag stopped (none at 331;
     /// `11-elysian-wilds-8330a50b70ad5744/09a_m2_findoakes-...` 354.229 s the first); the f64 sum,
@@ -1195,13 +1205,18 @@ impl AnimClip {
     pub fn natural_end_s(&self, length_s: f64) -> f64 {
         // Lengths and times of seconds, as the game holds them.
         #[allow(clippy::cast_possible_truncation, reason = "the game's f32 times")]
-        let (start, length, anim_start, speed) = (
+        let (start, length, start_time, speed) = (
             self.start_s as f32,
             length_s as f32,
-            self.anim_start_s as f32,
+            self.start_time_s as f32,
             self.speed as f32,
         );
-        f64::from(start + (length - anim_start).max(0.0) / speed)
+        let plays = if speed > 0.0 {
+            length / speed - start_time
+        } else {
+            0.0
+        };
+        f64::from(start + plays.max(0.0))
     }
 }
 
@@ -1265,7 +1280,7 @@ impl Fragment {
 
     /// Times the clips that start after the one before them ([`AnimClip::after_previous`]) and
     /// the clips an empty clip ends when they end ([`AnimClip::chained_end`]): such a clip ends
-    /// `(length - StartTime) / speed` after its start, the chained clip starts there, and the
+    /// `length / speed - StartTime` after its start, the chained clip starts there, and the
     /// later clips of its layer move with it (their exit times count from it). `length_s` gives
     /// an animation's length in seconds; `None` when it is not known. Without a length, or for
     /// a looping clip, the entry keeps [`Fragment::awaits_clip_lengths`] set. Timing twice
@@ -1394,7 +1409,7 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
                 clips.push(AnimClip {
                     name: name.to_owned(),
                     start_s: time_s,
-                    anim_start_s: blend
+                    start_time_s: blend
                         .map_or(0.0, |blend| number_or(blend, START_TIME_ATTRIBUTE, 0.0)),
                     speed: number_or(node, SPEED_ATTRIBUTE, DEFAULT_SPEED),
                     looped: node
@@ -5242,14 +5257,43 @@ mod tests {
             "only clips of weight 0: the first"
         );
         assert_eq!(
-            (main.anim_start_s, main.speed, main.looped),
+            (main.start_time_s, main.speed, main.looped),
             (0.144_800_01, 1.15, false)
         );
+        assert!((main.anim_start_s() - 0.144_800_01 * 1.15).abs() < 1e-9);
+        assert_eq!(main.natural_end_s(1.15), f64::from(1.0 - 0.144_8_f32));
+        let still = AnimClip {
+            speed: 0.0,
+            ..main.clone()
+        };
+        assert_eq!(still.anim_start_s(), still.start_time_s);
+        assert_eq!(still.natural_end_s(1.15), still.start_s);
         assert_eq!(main.end_s, Some(0.5));
         let idle = &entry.anim_layers[1][1];
         assert!(idle.looped && (idle.start_s - 0.5).abs() < 1e-9);
         assert_eq!(idle.end_s, Some(0.8), "the empty clip ends it");
         assert_eq!(entry.clips[0].layer, 1, "the second procedural layer");
+    }
+
+    #[test]
+    fn a_clip_starts_at_its_start_time_times_its_speed() {
+        // `player_warhammer.adb`, the Armor Breaker
+        const START_TIME_S: f64 = 0.982_999_98;
+        const SPEED: f64 = 1.1;
+        const LENGTH_S: f64 = 2.2;
+        let text = r#"<AnimDB><FragmentList><Ability_WarHammer_BlockBreaker>
+ <Fragment BlendOutDuration="0.2" Tags="2H_Melee+Warhammer"><AnimLayer>
+  <Blend ExitTime="0" StartTime="0.98299998" Duration="0.36715049" CurveType="0"/>
+  <Animation name="warham_special_c3" speed="1.1"/>
+ </AnimLayer></Fragment>
+</Ability_WarHammer_BlockBreaker></FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(text).expect("adb");
+        let clip = adb.fragments[0].main_animation().expect("the swing");
+        assert!((clip.anim_start_s() - START_TIME_S * SPEED).abs() < 1e-9);
+        let plays_s = clip.natural_end_s(LENGTH_S);
+        assert!((plays_s - (LENGTH_S / SPEED - START_TIME_S)).abs() < 1e-6);
+        let reached_s = clip.anim_start_s() + plays_s * SPEED;
+        assert!((reached_s - LENGTH_S).abs() < 1e-6, "it plays to its end");
     }
 
     #[test]

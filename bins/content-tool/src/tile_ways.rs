@@ -319,7 +319,7 @@ mod tests {
             false
         }
 
-        fn water_at(&self, _: f32, _: f32) -> Option<f32> {
+        fn water_at(&self, _: Vec3) -> Option<f32> {
             None
         }
 

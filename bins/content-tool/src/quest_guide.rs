@@ -1170,3 +1170,142 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "local-data"))]
+mod built_table_tests {
+    use nw_content::kill_types::{KillTypes, categories_of};
+    use nw_content::layout::repo_layout;
+
+    use super::*;
+
+    const KILL_TASK: &str = "TaskKillContribution";
+    const NO_QUEST: &str = "no objective reaches its tasks";
+    const NO_MISSION: &str = "no mission row hands out its objective";
+    /// the enemies that nothing spawns, and why that is right
+    const NEVER_SPAWNED: [(&str, &str); 11] = [
+        ("Player", "a player, no spawn"),
+        ("AncientGuardian_Spearman_Named_10WS04", NO_QUEST),
+        ("Damned_LongSwordsman_Commander_Named_07SM06a", NO_QUEST),
+        ("Destructible_Door_01_ELITE_05WC10", NO_QUEST),
+        ("Destructible_Door_02_ELITE_05WC10", NO_QUEST),
+        ("Destructible_Door_03_ELITE_05WC10", NO_QUEST),
+        ("Undead_Officer_Named_10WS09", NO_QUEST),
+        ("Withered_Swarmancer_Named_12MB05c", NO_QUEST),
+        ("Plainsblot", NO_MISSION),
+        ("Withered_Brute_Named_05", NO_MISSION),
+        (
+            "Ghost_Charred_16BS03b_Minion",
+            "its tomb event is not in our tables, the chests of the quest drop the item too",
+        ),
+    ];
+
+    /// the (vitals, spawner category) kinds by level folder and by game mode id, in lower case
+    fn kinds_by_place(layout: &ContentLayout) -> BTreeMap<String, BTreeSet<(u32, u32)>> {
+        let mut kinds: BTreeMap<String, BTreeSet<(u32, u32)>> = BTreeMap::new();
+        for level in layout.levels_with(WORLD).expect("the levels") {
+            let world = WorldFile::load(layout, &level).expect("the world file");
+            let spawns = world.vitals.iter();
+            kinds
+                .entry(level.to_lowercase())
+                .or_default()
+                .extend(spawns.map(|spawn| (spawn.vitals_id, spawn.category_id)));
+        }
+        let scripts = DungeonScripts::load(layout).expect("the scripts");
+        for (mode, script) in &scripts.game_modes {
+            let encounters = script.encounters.iter();
+            let slices = encounters
+                .flat_map(|encounter| &encounter.targets)
+                .flat_map(|target| &target.slices);
+            let mobs = slices.flat_map(|slice| slice.mobs().chain(slice.difficulty_mobs.values()));
+            kinds
+                .entry(mode.to_lowercase())
+                .or_default()
+                .extend(mobs.map(|mob| {
+                    (
+                        lowercase_crc32(&mob.vitals_id),
+                        lowercase_crc32(&mob.category_id),
+                    )
+                }));
+        }
+        kinds
+    }
+
+    /// whether one of the kinds of `places` counts as `enemy`
+    fn counts<'a>(
+        kill_types: &KillTypes,
+        enemy: &str,
+        places: impl Iterator<Item = &'a BTreeSet<(u32, u32)>>,
+    ) -> bool {
+        places
+            .flatten()
+            .any(|(vitals, category)| kill_types.spawn_counts(enemy, *vitals, *category))
+    }
+
+    /// a task of a game mode needs its enemy in that mode, each other task anywhere
+    #[test]
+    fn every_enemy_of_a_task_has_a_spawn_that_counts() {
+        let layout = repo_layout();
+        let tables = ContentBundle::load(&layout).expect("the bundle").tables;
+        let kill_types = KillTypes::from_tables(&tables);
+        let categories: BTreeSet<u32> = tables
+            .vitals_category_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| lowercase_crc32(&row.vitals_category_id))
+            .collect();
+        // an item task also names chests and plants there
+        let is_enemy = |name: &str| {
+            let id = lowercase_crc32(name);
+            kill_types.of(id).is_some() || categories.contains(&id)
+        };
+        let kinds = kinds_by_place(&layout);
+        let catalog = InstanceCatalog::from_tables(&tables);
+        let homes: HashMap<String, Vec<String>> = catalog
+            .modes()
+            .map(|mode| {
+                let folders = mode.maps().map(|map| map.folder.to_lowercase());
+                let id = mode.id.to_lowercase();
+                (id.clone(), folders.chain([id]).collect())
+            })
+            .collect();
+        let mut wanted: BTreeMap<(String, String), &str> = BTreeMap::new();
+        for row in tables.objective_tasks.iter().flat_map(|table| &table.rows) {
+            let killed = row
+                .kill_enemy_type
+                .iter()
+                .filter(|_| row.r#type.eq_ignore_ascii_case(KILL_TASK));
+            let mode = row.game_mode_id.as_deref().unwrap_or_default();
+            for enemy in killed
+                .chain(&row.item_drop_vc)
+                .flat_map(|cell| categories_of(cell))
+                .filter(|enemy| is_enemy(enemy))
+            {
+                wanted.insert((enemy.to_lowercase(), mode.to_lowercase()), &row.task_id);
+            }
+        }
+        assert!(!wanted.is_empty(), "no task names an enemy");
+        let never = |enemy: &str| {
+            NEVER_SPAWNED
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(enemy))
+        };
+        let lost: Vec<_> = wanted
+            .iter()
+            .filter(|((enemy, _), _)| !never(enemy))
+            .filter(|((enemy, mode), _)| match homes.get(mode) {
+                Some(homes) => {
+                    let places = homes.iter().filter_map(|home| kinds.get(home));
+                    !counts(&kill_types, enemy, places)
+                }
+                None => !counts(&kill_types, enemy, kinds.values()),
+            })
+            .collect();
+        assert!(lost.is_empty(), "no spawn counts for {lost:?}");
+        for (enemy, reason) in NEVER_SPAWNED {
+            assert!(
+                !counts(&kill_types, enemy, kinds.values()),
+                "{enemy} has a spawn now, it was on the list for: {reason}"
+            );
+        }
+    }
+}

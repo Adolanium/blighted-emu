@@ -735,9 +735,10 @@ mod tests {
     /// The boar's run: `RunToTarget` at most 7 m/s (slice `boar`; retail 6.96 m/s).
     const RUN_MAX_MPS: f32 = 7.0;
     const SPEED_SLACK_MPS: f32 = 0.05;
-    /// The gore is done 1,404 ms after its start (46 frames at 30 fps over speed 0.85, less its
-    /// 0.4 s completion offset); retail's next entries came 1,465 and 1,498 ms after it.
-    const GORE_DONE_MS: u64 = 1_404;
+    /// Retail's next entries came 1,465 and 1,498 ms after the start of a gore. The gore itself is
+    /// done at 1,404 ms (46 frames at 30 fps over speed 0.85, less its 0.4 s completion offset), so
+    /// they came 61 and 94 ms after its end.
+    const RETAIL_GORE_MS: [u64; 2] = [1_465, 1_498];
     /// The retail turns lasted 1,632 and 1,683 ms.
     const RETAIL_TURN_MS: [u64; 2] = [1_632, 1_683];
     const TURN: &str = "Combat_Turn";
@@ -781,7 +782,10 @@ mod tests {
                     assert!(after_run || start.distance_m <= CLOSE_BAND_M, "{start:?}");
                     if let Some(next) = next {
                         let lasted = next.time_ms - start.time_ms;
-                        assert!(lasted.abs_diff(GORE_DONE_MS) <= 2 * TICK_MS, "{lasted}");
+                        let near = RETAIL_GORE_MS
+                            .iter()
+                            .any(|retail| lasted.abs_diff(*retail) <= 2 * TICK_MS);
+                        assert!(near, "gore {lasted} ms");
                     }
                 }
                 if start.fragment == TURN

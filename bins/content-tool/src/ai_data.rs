@@ -201,6 +201,10 @@ const NAV_TURN_ACTION: &str = "m_turnActionName";
 const NAV_START_ACTION: &str = "m_startActionName";
 const NAV_START_RULE: &str = "m_navStartRule";
 const MAX_SLOPE: &str = "m_maxSlope";
+/// The `NavigationProfile` field of what the creature does on its way, and its value for a swim
+/// (`NavAbility` of the client: `WALK` 1, `SWIM` 2, `STEEP` 4).
+const NAV_ABILITIES: &str = "m_navAbilities";
+const NAV_ABILITY_SWIM: u32 = 2;
 /// The `StatusEffectsComponent` field of the effects the creature spawns with.
 const INITIAL_STATUS_EFFECTS: &str = "m_initialStatusEffects";
 /// The `AbilityComponent` field of the abilities the creature spawns with, and the id of one.
@@ -208,7 +212,7 @@ const INITIAL_ABILITIES: &str = "m_initialAbilities";
 const ABILITY_ID: &str = "m_abilityId";
 /// `NWTagComponentServerFacet` (the client's class table: `62E0BC1E-9FB2-489B-B575-C890CE0C300B`)
 /// and its field of the entity's networked tags.
-pub(crate) const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
+const NW_TAG_COMPONENT_TYPE: [u8; 16] = [
     0x62, 0xe0, 0xbc, 0x1e, 0x9f, 0xb2, 0x48, 0x9b, 0xb5, 0x75, 0xc8, 0x90, 0xce, 0x0c, 0x30, 0x0b,
 ];
 const NW_TAGS: &str = "Tags";
@@ -435,6 +439,8 @@ struct SliceAi {
     aggro_delay_override_s: Option<f32>,
     nav_configs: Vec<NavConfig>,
     max_slope_deg: Option<f32>,
+    /// Its navigation profile has no `SWIM`.
+    walks_only: bool,
     grid: Option<String>,
     animation_database: Option<String>,
     damage_table: Option<String>,
@@ -622,6 +628,12 @@ impl SliceAi {
             .filter_map(|component| text_leaf(child(component, BODY_FILTER)?))
             .collect();
         slice.max_slope_deg = float(decoder, root, MAX_SLOPE)?;
+        slice.walks_only = first(root, NAV_ABILITIES).is_some_and(|abilities| {
+            !abilities
+                .children
+                .iter()
+                .any(|ability| ability.as_u32() == Ok(NAV_ABILITY_SWIM))
+        });
         if let Some(effects) = first(root, INITIAL_STATUS_EFFECTS) {
             // Each entry holds the effect id as its one text value (Observed in the bear slice).
             slice.initial_effects = effects.children.iter().filter_map(text_leaf).collect();
@@ -2308,6 +2320,7 @@ pub fn build_ai_data(
             aggro_delay_override_s: slice.aggro_delay_override_s,
             nav_configs: slice.nav_configs.clone(),
             max_slope_deg: slice.max_slope_deg,
+            swims: !slice.walks_only,
             grid,
             animation_database: slice
                 .animation_database
@@ -3579,8 +3592,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fragment_length(&from_start, &known),
-            Ok(FragmentLength::Seconds(2.0)),
-            "0.5 s, then 0.75 s of the clip at half speed"
+            Ok(FragmentLength::Seconds(2.25)),
+            "0.5 s, then the 2 s of the slow clip less 0.25 s"
         );
         let outro = entry(
             r#"<Blend ExitTime="0"/><Animation name="loop" flags="Loop"/><Blend ExitTime="0.5"/><Animation name=""/><Blend ExitTime="1"/><Animation name=""/>"#,
@@ -4360,6 +4373,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// the facet that holds the tag `tag`, as a component of a slice has it
+    pub(crate) fn tag_facet(tag: &str) -> Element {
+        let tags = typed(NW_TAGS, Class::Node, Vec::new(), vec![text("element", tag)]);
+        Element {
+            type_id: NW_TAG_COMPONENT_TYPE,
+            ..typed("m_serverFacetPtr", Class::Node, Vec::new(), vec![tags])
+        }
+    }
+
     fn float(name: &str, value: f32) -> Element {
         typed(name, Class::Float, value.to_be_bytes().to_vec(), Vec::new())
     }
@@ -4502,6 +4524,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slice_whose_navigation_has_no_swim_walks_only() {
+        const WALK: u32 = 1;
+        const STEEP: u32 = 4;
+        let walks_only = |abilities: &[u32]| {
+            let list = abilities
+                .iter()
+                .map(|ability| {
+                    typed(
+                        "element",
+                        Class::Int,
+                        ability.to_be_bytes().to_vec(),
+                        Vec::new(),
+                    )
+                })
+                .collect();
+            let list = typed(NAV_ABILITIES, Class::Node, Vec::new(), list);
+            let root = typed("root", Class::Node, Vec::new(), vec![list]);
+            SliceAi::read(&root, &mut TreeDecoder::default(), "a creature")
+                .expect("slice")
+                .walks_only
+        };
+        assert!(walks_only(&[WALK]), "a rabbit");
+        assert!(!walks_only(&[WALK, NAV_ABILITY_SWIM, STEEP]), "a wolf");
+    }
+
+    #[test]
     fn a_slice_gives_its_tree_config_navigation_and_files() {
         let any = |value: Element| typed(CONFIG_VALUE, Class::Any, Vec::new(), vec![value]);
         let config = typed(
@@ -4586,20 +4634,7 @@ pub(crate) mod tests {
                         ],
                     )],
                 ),
-                Element {
-                    type_id: NW_TAG_COMPONENT_TYPE,
-                    ..typed(
-                        "m_serverFacetPtr",
-                        Class::Node,
-                        Vec::new(),
-                        vec![typed(
-                            NW_TAGS,
-                            Class::Node,
-                            Vec::new(),
-                            vec![text("element", "Buck")],
-                        )],
-                    )
-                },
+                tag_facet("Buck"),
                 typed(GRIT_USES_STAMINA, Class::Bool, vec![1], Vec::new()),
                 fx_lists(&[LARGE_STATUS_EFFECTS_FX]),
             ],

@@ -21,17 +21,18 @@ use nw_messages::list_delta::ReplicatedList;
 use nw_messages::position::Rotation;
 use nw_messages::temporary_affiliation::Affiliation;
 use nw_messages::{
-    AlcPosture, AlcStamp, AlcState, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup, BundleMember,
-    BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
+    AlcPosture, AlcStamp, AlcState, Anchor, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup,
+    BundleMember, BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, FirstTurn,
     GATHERABLE_CONTROLLER_TYPE_INDEX, GDE_METADATA_COMPONENT, GatherableControllerState,
     GdeMetadataReplicatedState, InputPosition, LOCAL_PLAYER_INTEREST, LookTargetingState,
-    MAX_BUNDLE_INDEXES, MemberState, MessageError, MobStep, OwnMigration, OwnTurn,
-    PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates, PositionInTheWorldReplicatedState,
-    RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle, SPAWN_MOVEMENT, SPAWN_STATE_ID,
-    SPAWN_STATE_MS, ServerMessage, StatusEffectsState, StepPlace, TeleportStep, VitalsData,
-    VitalsSlot0, VitalsState, WorldPosition, boss_phase_change, change_members, offset_from,
-    player_members, raw_id_of_entity, remote_player_members, teleport_and_migration_id,
+    MAX_BUNDLE_INDEXES, MemberState, MessageError, MobStep, NORMAL_QUANTIZATION, OwnMigration,
+    OwnTurn, PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates,
+    PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
+    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, ServerMessage, StatusEffectsState, StepPlace,
+    TeleportStep, VitalsData, VitalsSlot0, VitalsState, WorldPosition, boss_phase_change,
+    change_members, offset_from, offset_from_metres, player_members, raw_id_of_entity,
+    remote_player_members, teleport_and_migration_id,
 };
 use nw_sim_core::Position;
 use nw_sim_core::combat::first_vitals;
@@ -946,11 +947,14 @@ impl OwnClock {
 /// it got. Retail own states (movement study 2026-09-20, clean walking and running captures):
 /// every state of a moving own player carries its place, an offset from the own `pos10` while it
 /// is within reach and a new `pos10` when it is not; the state after a new `pos10` carries it again
-/// with the offset from it; the states of a player that does not move carry no place.
+/// with the offset from it; the states of a player that does not move carry no place. A state
+/// with a new half range starts a new `pos10`, and each state that carries the half range carries
+/// the `pos10` too (Observed, 10 retail changes of child 53, each at zero offset, 9 with a new
+/// `pos10`): such a state is read alike whether or not the client got the one before.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct OwnPlaces {
-    /// The own `pos10` the client has.
-    anchor: Option<InputPosition>,
+    /// The own `pos10` and half range the client has.
+    anchor: Option<Anchor>,
     /// The offset from `anchor` of the last place the client got.
     sent: Option<[u8; POS3_LEN]>,
     /// The last place was a new `pos10`: the next one carries it again.
@@ -958,35 +962,55 @@ pub(super) struct OwnPlaces {
 }
 
 impl OwnPlaces {
-    /// The place `at` for the next own state; `None` when the client has that place already.
-    pub(super) fn next(&mut self, at: InputPosition) -> Option<StepPlace> {
-        match StepPlace::of(self.anchor, at) {
-            StepPlace::Offset(offset) if self.sent == Some(offset) => None,
-            StepPlace::Offset(offset) => {
-                self.sent = Some(offset);
-                Some(match self.anchor.filter(|_| self.anchor_again) {
-                    Some(anchor) => {
-                        self.anchor_again = false;
-                        StepPlace::AnchorAgain { anchor, offset }
-                    }
-                    None => StepPlace::Offset(offset),
-                })
-            }
-            place => {
-                if let StepPlace::Anchor(new) = place {
-                    self.placed(new);
-                    self.anchor_again = true;
-                }
-                Some(place)
-            }
+    /// The place `xyz` for the next own state, which carries `half_range` when it goes; `None`
+    /// when the client has that place already.
+    pub(super) fn next(&mut self, xyz: [f32; 3], half_range: Option<f32>) -> Option<StepPlace> {
+        let [x, y, z] = xyz;
+        if !z.is_finite() {
+            return None;
         }
+        // Keep the absolute height limits even when we can send an offset.
+        let z = z.clamp(nw_messages::INPUT_Z_MIN, nw_messages::INPUT_Z_MAX);
+        let Some((anchor, offset)) = self
+            .anchor
+            .filter(|a| half_range.is_none_or(|new| new == a.half_range))
+            .and_then(|a| Some((a, offset_from_metres(a, [x, y, z])?)))
+        else {
+            let pos10 = InputPosition::from_metres(x, y, z)?;
+            let kept = self.anchor.map(|a| a.half_range);
+            self.placed(Anchor {
+                pos10,
+                half_range: half_range.or(kept).unwrap_or(NORMAL_QUANTIZATION),
+            });
+            self.anchor_again = true;
+            return Some(StepPlace::Anchor(pos10));
+        };
+        if half_range.is_none() && self.sent == Some(offset) {
+            return None;
+        }
+        self.sent = Some(offset);
+        Some(
+            if std::mem::take(&mut self.anchor_again) || half_range.is_some() {
+                StepPlace::AnchorAgain {
+                    anchor: anchor.pos10,
+                    offset,
+                }
+            } else {
+                StepPlace::Offset(offset)
+            },
+        )
     }
 
-    /// The client took `pos10` as its place (a new anchor, a spawn, a server move).
-    pub(super) fn placed(&mut self, pos10: InputPosition) {
-        self.anchor = Some(pos10);
-        self.sent = offset_from(pos10, pos10);
+    /// The client took `anchor` as its place (a new anchor, a spawn, a server move).
+    pub(super) fn placed(&mut self, anchor: Anchor) {
+        self.anchor = Some(anchor);
+        self.sent = offset_from(anchor, anchor.pos10);
         self.anchor_again = false;
+    }
+
+    /// The last place the client got, m.
+    fn held(&self) -> Option<[f32; 3]> {
+        Some(self.anchor?.moved(self.sent?))
     }
 }
 
@@ -1110,10 +1134,11 @@ pub(super) fn own_group(
         alc.state = own_step_state(position, tick, places)?;
     }
     if let Some(MemberState::Alc(alc)) = group.members.last().map(|alc| &alc.state)
-        && let Some(pos10) = alc.pos10
+        && alc.pos10.is_some()
         && (card.carded() || teleport.is_some())
+        && let Some(anchor) = alc.anchor(places.anchor)
     {
-        places.placed(pos10);
+        places.placed(anchor);
     }
     // Without the card, the changes (achievements, objectives, experience, gear, health) still
     // go out, before the position.
@@ -1137,9 +1162,14 @@ fn own_step_state(
     tick: OwnTick,
     places: &mut OwnPlaces,
 ) -> Result<MemberState, MessageError> {
-    let place = InputPosition::from_metres(position.x, position.y, position.z)
-        .filter(|_| tick.with_position)
-        .and_then(|at| places.next(at));
+    let half_range = tick.extras.quantization;
+    let xyz = if tick.with_position {
+        Some([position.x, position.y, position.z])
+    } else {
+        // a half range alone would move the place the client has
+        half_range.and_then(|_| places.held())
+    };
+    let place = xyz.and_then(|xyz| places.next(xyz, half_range));
     let (ground_distance, water_depth) = tick.footing;
     Ok(MemberState::Alc(
         AlcState::own_step(
@@ -1227,8 +1257,9 @@ mod tests {
     use nw_content::combat::CardStamina;
     use nw_messages::vitals::NO_CATEGORY_ID;
     use nw_messages::{
-        EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT, PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD,
-        PlayerLook, SPAWN_TELEPORT, SlotRead, TemporaryAffiliationState,
+        ENCUMBERED_QUANTIZATION, EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT,
+        PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD, PlayerLook, SPAWN_TELEPORT, SlotRead,
+        TemporaryAffiliationState,
     };
     use nw_reflect::Envelope;
     use uuid::Uuid;
@@ -1378,7 +1409,8 @@ mod tests {
         };
         assert_eq!(alc.pos10, InputPosition::from_metres(10.0, 20.0, 30.0));
         assert_eq!(
-            places.anchor, alc.pos10,
+            places.anchor,
+            alc.pos10.map(Anchor::normal),
             "the spawn's pos10 is the own anchor"
         );
         let later = own_group(
@@ -1405,7 +1437,7 @@ mod tests {
                 .any(|(child, _)| *child == POS_REL_CHILD),
             "the client has the place already: none goes"
         );
-        assert_eq!(places.anchor, alc.pos10);
+        assert_eq!(places.anchor, alc.pos10.map(Anchor::normal));
         let payload = BundlePayload {
             groups: vec![group.clone()],
         };
@@ -1414,18 +1446,64 @@ mod tests {
     }
 
     #[test]
+    fn own_offset_uses_the_physics_height_before_pos10_rounding() {
+        let anchor = InputPosition::from_metres(9584.184, 2293.7722, 42.867596).unwrap();
+        let mut places = OwnPlaces::default();
+        places.placed(Anchor::normal(anchor));
+        let at = [anchor.x + 0.25, anchor.y, anchor.z() - 0.007];
+        // A second pos10 round would lose this negative residual.
+        assert_eq!(
+            InputPosition::from_metres(at[0], at[1], at[2])
+                .unwrap()
+                .z_raw,
+            anchor.z_raw
+        );
+        let Some(StepPlace::Offset(offset)) = places.next(at, None) else {
+            panic!("relative place")
+        };
+        assert_eq!(offset[2], 127);
+        let [dx, dy, dz] = nw_messages::relative_metres(offset, NORMAL_QUANTIZATION);
+        assert!((anchor.x + dx - at[0]).abs() < 0.008);
+        assert!(dy.abs() < 0.008);
+        assert!((anchor.z() + dz - at[2]).abs() < 0.001);
+        assert_eq!(places.next(at, None), None);
+        assert_eq!(
+            places.next([anchor.x, anchor.y, anchor.z()], None),
+            Some(StepPlace::Offset([255; 3]))
+        );
+        assert_eq!(
+            places.next([anchor.x, anchor.y, anchor.z() - 0.007], None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_clamped_height_does_not_trigger_idle_corrections() {
+        for z in [
+            nw_messages::INPUT_Z_MIN - 1.0,
+            nw_messages::INPUT_Z_MAX + 1.0,
+        ] {
+            let mut places = OwnPlaces::default();
+            let at = [0.0, 0.0, z];
+            assert!(matches!(places.next(at, None), Some(StepPlace::Anchor(_))));
+            assert_eq!(places.next(at, None), None);
+            let before = places;
+            assert_eq!(places.next([1.0, 0.0, f32::INFINITY], None), None);
+            assert_eq!(places, before);
+        }
+    }
+
+    #[test]
     fn a_moving_own_player_gets_its_place_in_every_state_as_retail() {
         // Retail clean walking capture: a new place in every state of the walk, offsets from the
-        // own pos10 while within its 1.99 m reach; a new pos10 at zero offset when out of it
+        // own pos10 while within its 2 m reach; a new pos10 at zero offset when out of it
         // (state 61), the same pos10 again with the next offset (state 62), then offsets.
         let start = InputPosition::from_metres(4232.0, 9452.5, 342.6).expect("finite");
-        let east = |metres: f32| {
-            InputPosition::from_metres(start.x + metres, start.y, start.z()).expect("finite")
-        };
+        let east = |metres: f32| [start.x + metres, start.y, start.z()];
         let mut places = OwnPlaces::default();
-        places.placed(start);
+        places.placed(Anchor::normal(start));
         assert_eq!(
-            places.next(start),
+            places.next(east(0.0), None),
             None,
             "standing: the client has its place"
         );
@@ -1433,20 +1511,107 @@ mod tests {
         const STEP_M: f32 = 0.183;
         let mut kinds = Vec::new();
         for state in 1..=14_u8 {
-            let place = places.next(east(f32::from(state) * STEP_M)).expect("moved");
+            let place = places
+                .next(east(f32::from(state) * STEP_M), None)
+                .expect("moved");
             kinds.push(match place {
                 StepPlace::Offset(_) => 'o',
                 StepPlace::Anchor(_) => 'A',
                 StepPlace::AnchorAgain { anchor, .. } => {
-                    assert_eq!(Some(anchor), places.anchor, "the same pos10 again");
+                    assert_eq!(
+                        Some(anchor),
+                        places.anchor.map(|kept| kept.pos10),
+                        "the same pos10 again"
+                    );
                     'a'
                 }
             });
         }
-        // 1.99 m reach / 0.183 m: the 11th state is out of reach of the spawn's pos10.
+        // 2 m reach / 0.183 m: the 11th state is out of reach of the spawn's pos10.
         assert_eq!(kinds.iter().collect::<String>(), "ooooooooooAaoo");
         let last = east(14.0 * STEP_M);
-        assert_eq!(places.next(last), None, "stopped: no place");
+        assert_eq!(places.next(last, None), None, "stopped: no place");
+    }
+
+    /// the own states of a walk whose half range goes to `now` in the state `CHANGE` and the two
+    /// after it, as a client that starts from `before` reads them
+    fn a_client_follows_a_half_range_change(before: f32, now: f32, refused: bool) {
+        const STATES: u8 = 12;
+        const CHANGE: u8 = 4;
+        const STEP_M: f32 = 0.07;
+        let start = InputPosition::from_metres(4232.0, 9452.5, 342.6).expect("finite");
+        let mut places = OwnPlaces::default();
+        places.placed(Anchor {
+            pos10: start,
+            half_range: before,
+        });
+        let mut client = places.anchor;
+        let mut client_at = start;
+        for state in 1..=STATES {
+            let place = Position {
+                x: start.x + f32::from(state) * STEP_M,
+                y: start.y,
+                z: start.z(),
+            };
+            let carries = (CHANGE..CHANGE + 3).contains(&state);
+            let tick = OwnTick {
+                with_position: !(refused && carries),
+                extras: PlayerExtras {
+                    quantization: carries.then_some(now),
+                    ..PlayerExtras::NONE
+                },
+                ..STILL
+            };
+            let held = client_at;
+            let MemberState::Alc(alc) = own_step_state(place, tick, &mut places).expect("state")
+            else {
+                panic!("an own state");
+            };
+            if carries {
+                assert!(alc.pos10.is_some(), "state {state}: the pos10 goes too");
+            }
+            if state == CHANGE {
+                assert_eq!(alc.offset(), Some([u8::MAX; POS3_LEN]), "a new anchor");
+            }
+            client_at = alc.place(client).expect("a place");
+            client = alc.anchor(client);
+            assert_eq!(client, places.anchor, "state {state}");
+            let wanted = if tick.with_position { place.x } else { held.x };
+            assert!((client_at.x - wanted).abs() < 0.01, "state {state}");
+        }
+        assert_eq!(client.map(|anchor| anchor.half_range), Some(now));
+    }
+
+    #[test]
+    fn an_encumbered_own_player_is_placed_in_its_own_half_range() {
+        for (before, now) in [
+            (NORMAL_QUANTIZATION, ENCUMBERED_QUANTIZATION),
+            (ENCUMBERED_QUANTIZATION, NORMAL_QUANTIZATION),
+        ] {
+            for refused in [false, true] {
+                a_client_follows_a_half_range_change(before, now, refused);
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_own_player_gets_its_pos10_with_the_half_range() {
+        let start = InputPosition::from_metres(10.0, 20.0, 30.0).expect("finite");
+        let mut places = OwnPlaces::default();
+        places.placed(Anchor::normal(start));
+        let at = [start.x, start.y, start.z()];
+        let encumbered = Some(ENCUMBERED_QUANTIZATION);
+        assert_eq!(places.next(at, encumbered), Some(StepPlace::Anchor(start)));
+        assert_eq!(
+            places.next(at, encumbered),
+            Some(StepPlace::AnchorAgain {
+                anchor: start,
+                offset: [u8::MAX; POS3_LEN]
+            })
+        );
+        assert_eq!(places.next(at, None), None);
+        let far = [start.x + 0.3, start.y, start.z()];
+        assert!(matches!(places.next(far, None), Some(StepPlace::Anchor(_))));
     }
 
     /// The server time of the first own state (retail 845730262408 ms since 2000-01-01).

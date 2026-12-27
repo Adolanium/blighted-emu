@@ -81,7 +81,7 @@ impl Footing {
 
     /// The footing of a body whose feet are at `at` on `ground`, with the sea at `sea_level_m`:
     /// the floor under it is the ground's, not the water (retail: 193 swimming 7.57 m over the
-    /// seabed), and the water is the local water's ([`Ground::water_surface`]).
+    /// seabed), and the water is the local water's ([`Ground::water_at_feet`]).
     pub fn of(ground: &(impl Ground + ?Sized), at: Position, sea_level_m: f32) -> Self {
         let ground_distance = ground.floor_at(at.x, at.y, at.z).map_or(u8::MAX, |floor| {
             let metres = (at.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M);
@@ -95,7 +95,7 @@ impl Footing {
             byte
         });
         let water = ground
-            .water_surface(at.x, at.y, sea_level_m)
+            .water_at_feet(at, sea_level_m)
             .map_or(WaterDepth::None, |surface| WaterDepth::of(surface - at.z));
         Self {
             ground_distance,
