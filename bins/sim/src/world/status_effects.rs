@@ -1254,6 +1254,11 @@ impl StatusEffects {
         (ticks, stepped)
     }
 
+    /// Who applied the held effect `crc` last, by number.
+    pub(super) fn source_of(&self, crc: u32) -> Option<u64> {
+        self.index(crc).map(|index| self.held[index].source)
+    }
+
     /// Whether held effect `crc`, which the holder's script put on, is over in its input record
     /// `counter`. The client ends it by the number of the record too (`FUN_142a28a50`), so the pace
     /// of the records changes nothing.
@@ -2445,7 +2450,8 @@ impl SimWorld {
         );
     }
 
-    /// The effects of the mobs at `now_ms`: dead and gone mobs lose theirs; damage over time
+    /// The effects of the mobs at `now_ms`: dead and gone mobs lose theirs; one that came on a
+    /// mob and changes its health at once does so; damage over time
     /// lands as hits of the player that applied it, who gets a 2071 with the status-effect flag;
     /// a heal heals the mob.
     fn tick_mob_effects(&mut self, now_ms: u64) {
@@ -2458,16 +2464,27 @@ impl SimWorld {
         }
         let mobs = &self.mobs;
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
+        let mut at_once: Vec<(u64, (u64, f64))> = Vec::new();
         self.mob_effects.step_due(rules, server_ms, |mob, effects| {
             let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
                 return Stepped::Gone;
             };
+            let max = f64::from(alive.health.max());
+            for crc in effects.take_applied() {
+                let health = rules.get(crc).and_then(|rule| rule.health_at_once(max));
+                if let (Some(health), Some(source)) = (health, effects.source_of(crc)) {
+                    at_once.push((mob, (source, health)));
+                }
+            }
             let (ticks, stepped) = effects.step(rules, server_ms, alive.health.max().into());
             due.extend(ticks.into_iter().map(|tick| (mob, tick)));
             stepped
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
+        for (mob, change) in at_once {
+            self.change_mob_health(mob, change, now_ms);
+        }
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
         }
@@ -2957,6 +2974,45 @@ mod tests {
             message.triple,
             [source_at.x, source_at.y, source_at.z].map(f32::to_bits)
         );
+    }
+
+    /// retail (404): the first dead eye took 34 % of the 34,094 of the arm of the leviathan,
+    /// at once and one time
+    #[test]
+    fn an_instant_effect_on_a_mob_takes_its_health_one_time() {
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{NOW, join, test_spawn, world_with_spawns};
+        const EYE: &str = "AI_CorruptedLeviathan_EyeballDamage_Tentacle";
+        const SHARE: f64 = -0.34;
+        const NUMBER: u64 = 41;
+        const MOB_X: f32 = 3.0;
+        const STEP_MS: u64 = 100;
+        let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
+        join(&mut world, NUMBER, 0.0);
+        std::sync::Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    base_duration_s: Some(0.0),
+                    health_share: Some(SHARE),
+                    ..row(EYE)
+                }],
+                ..StatusEffectSource::default()
+            });
+        let mob = mob_entity(0);
+        let health = |world: &SimWorld| world.mobs.get(mob).expect("mob").health;
+        let max = health(&world).max();
+        let content = std::sync::Arc::clone(&world.content);
+        assert!(world.mob_effects.entry(mob).or_default().add_by_id(
+            &content.status_effects,
+            EYE,
+            1.0,
+            NUMBER,
+            NOW,
+        ));
+        world.tick_mob_effects(NOW);
+        world.tick_mob_effects(NOW + STEP_MS);
+        let taken = (f64::from(max) * -SHARE).round();
+        assert_eq!(f64::from(max - health(&world).current()), taken);
     }
 
     /// Retail (1,267 ledgers): the 608 of an instant effect on another player
