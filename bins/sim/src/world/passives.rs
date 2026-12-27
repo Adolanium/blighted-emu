@@ -1968,8 +1968,9 @@ impl SimWorld {
     }
 
     /// The abilities that mob `mob` holds by its slice ([`Mobs::own_abilities`]) or that its status
-    /// effects equip (`EquipAbility`) and that an event of `triggers` with player `other` (`None`: with no other side) fires at `now_ms`, by
-    /// `content`; the hit has the damage row `row` and `dealt` damage. Client data (build
+    /// effects equip (`EquipAbility`) and that an event of `triggers` and `cause` with player
+    /// `other` (`None`: with no other side) fires at `now_ms`, by `content`; the hit has the damage
+    /// row `row` and `dealt` damage. Client data (build
     /// 25810808): `VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`
     /// (`OnHitTaken`, `OtherApplyStatusEffect` `VoidGauntlet_EssenceRupture_Heal`): each hit on
     /// the ruptured mob heals its attacker. An event other than a hit the mob took fires the
@@ -1978,7 +1979,7 @@ impl SimWorld {
         &self,
         content: &'a PlayerContent,
         (mob, other): (u64, Option<Entity>),
-        triggers: &[Trigger],
+        (triggers, cause): (&[Trigger], EventCause),
         (row, dealt): (Option<RowKey>, bool),
         now_ms: u64,
     ) -> Vec<Fired<'a>> {
@@ -2023,7 +2024,7 @@ impl SimWorld {
             in_combat: true,
             plays: None,
             script: None,
-            cause: EventCause::default(),
+            cause,
         };
         let unfired = PassiveReady::default();
         fired(
@@ -2051,7 +2052,7 @@ impl SimWorld {
         HitMods::of(&self.fired_of_mob(
             &content,
             (mob, Some(attacker)),
-            &[Trigger::HitTaken],
+            (&[Trigger::HitTaken], EventCause::default()),
             (row, true),
             now_ms,
         ))
@@ -2082,7 +2083,7 @@ impl SimWorld {
         };
         self.run_of_mob(
             (mob, Some((attacker, number))),
-            &[Trigger::HitTaken],
+            (&[Trigger::HitTaken], EventCause::default()),
             ((row, amount), hit),
             now_ms,
         );
@@ -2113,10 +2114,28 @@ impl SimWorld {
         };
         self.run_of_mob(
             (mob, Some((target, number))),
-            &[Trigger::Hit],
+            (&[Trigger::Hit], EventCause::default()),
             ((row, amount), hit),
             now_ms,
         );
+    }
+
+    /// Runs the abilities of mob `mob` that the effects `applied`, that came on it, fire at `now_ms`.
+    pub(super) fn run_mob_applied(&mut self, mob: u64, applied: &[u32], now_ms: u64) {
+        let content = Arc::clone(&self.content);
+        let holders = self.mob_effects.event_holders(&content.status_effects);
+        if !holders.contains(&mob) {
+            return;
+        }
+        let no_hit = ((None, 0), Application::plain(mob));
+        for effect in applied {
+            let cause = EventCause {
+                applied: Some(*effect),
+                ..EventCause::default()
+            };
+            let event = (&[Trigger::StatusEffectApplied][..], cause);
+            self.run_of_mob((mob, None), event, no_hit, now_ms);
+        }
     }
 
     /// Runs the buff abilities of the mobs that a death or the first target of a fight fires at
@@ -2134,6 +2153,7 @@ impl SimWorld {
             let Some(dead) = self.mobs.get(mob).map(|state| state.health.is_dead()) else {
                 continue;
             };
+            let no_hit = ((None, 0), Application::plain(mob));
             let fights = !dead && self.mobs.target(mob).is_some();
             // most holders sleep: they need no entry
             let starts = if fights {
@@ -2152,18 +2172,18 @@ impl SimWorld {
             } else {
                 continue;
             };
-            let no_hit = ((None, 0), Application::plain(mob));
-            self.run_of_mob((mob, None), triggers, no_hit, now_ms);
+            let event = (triggers, EventCause::default());
+            self.run_of_mob((mob, None), event, no_hit, now_ms);
         }
     }
 
-    /// Runs what an event of `triggers` of mob `mob` with the player `other` (entity and number)
-    /// fires at `now_ms` ([`Self::fired_of_mob`]); the event's hit has a damage row and dealt an
+    /// Runs what an event (its triggers and cause) of mob `mob` with the player `other` (entity and
+    /// number) fires at `now_ms` ([`Self::fired_of_mob`]); the event's hit has a damage row and dealt an
     /// amount, and an effect on the player goes on as `hit`.
     fn run_of_mob(
         &mut self,
         (mob, other): (u64, Option<(Entity, u64)>),
-        triggers: &[Trigger],
+        event: (&[Trigger], EventCause),
         ((row, amount), hit): ((Option<RowKey>, u32), Application),
         now_ms: u64,
     ) {
@@ -2173,13 +2193,7 @@ impl SimWorld {
             Side::Holder => Some(mob),
             Side::Other => other.map(|(_, number)| number),
         };
-        let fired = self.fired_of_mob(
-            &content,
-            holder_and_other,
-            triggers,
-            (row, amount > 0),
-            now_ms,
-        );
+        let fired = self.fired_of_mob(&content, holder_and_other, event, (row, amount > 0), now_ms);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
         let data = Arc::clone(&self.combat.data);
@@ -2653,6 +2667,8 @@ pub(super) mod tests {
             rain: None,
             touch: None,
             thrown: None,
+            gifts: Vec::new(),
+            trail: None,
         }
     }
 
@@ -2764,11 +2780,6 @@ pub(super) mod tests {
             world.mob_effects[&mob_entity(0)].holds(lowercase_crc32(ELITE_BUFF)),
             "{ability}: the buff stays"
         );
-    }
-
-    #[test]
-    fn the_slime_buff_starts_nothing() {
-        starts_nothing_on_a_target("AI_Slime");
     }
 
     #[test]

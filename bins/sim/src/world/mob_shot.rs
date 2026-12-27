@@ -76,6 +76,7 @@ use super::hit_shape::{PLAYER_CAPSULE, SweptShape, turn};
 use super::mob_timeline::yaw_toward;
 use super::projectile::{AimLine, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
+use super::slice_signals::Bringer;
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
 use super::turrets::HeldHit;
 use crate::combat::AttackOutcome;
@@ -614,7 +615,7 @@ impl SimWorld {
                 .map(|_| shot.target);
             outcomes.extend(own_hit);
             if let Some((thing, yaw)) = &shot.lands
-                && !self.bring_thing(thing, (shot.aim, *yaw), shot.mob, now_ms)
+                && !self.bring_thing(thing, (shot.aim, *yaw), Bringer::mob(shot.mob), now_ms)
             {
                 // a creature, as the fiend of the swamp beast's egg
                 let Position { x, y, z } = shot.aim;

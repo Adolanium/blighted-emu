@@ -40,6 +40,7 @@ use std::sync::Arc;
 use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
 use nw_content::slice_signals::SliceSignals;
+use nw_content::spell_slices::SliceMark;
 use nw_content::town_props::{TownProp, TownProps};
 use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
 use nw_messages::encounter_state::{
@@ -61,7 +62,7 @@ use nw_sim_core::Position;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
-use crate::mobs::{Capsule, UPRIGHT, turned_off};
+use crate::mobs::{Capsule, SpawnMark, UPRIGHT, turned_off};
 use crate::player_content::{MobLook, lore_title_key};
 
 use super::camps::put_member;
@@ -1050,6 +1051,8 @@ struct ObjectKind {
     tag_off: Option<[f32; 3]>,
     /// what the signals of the trees do in its slice
     signals: Option<Arc<SliceSignals>>,
+    /// the places where its tree spawns
+    marks: Vec<SliceMark>,
 }
 
 /// A delayed event of a start object that starts when the object breaks.
@@ -1267,6 +1270,59 @@ const CATACOMBS_ACTIVE_TISSUE: &str =
 const CATACOMBS_UNSTABLE_TISSUE: &str =
     "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_unstable_tissue.dynamicslice";
 
+/// the mine of an acolyte and the tombstone of the cryptkeeper.
+///
+/// Observed: 51 to 108 health at level 45 to 75, and 2,449 at 60. they went 0.65 to 1.15 s and 0.53
+/// to 0.72 s after their health was 0
+const CORRUPTION_MINE: &str = "slices/characters/corruption_mine.dynamicslice";
+const TOMBSTONE: &str = "slices/characters/cryptkeeper_tombstone_minion.dynamicslice";
+/// their hit volume (`HitVolumes`): 0.5 m around a line from 0.5 to 1.5 m up
+const MINE_BODY: Capsule = Capsule {
+    radius_m: 0.5,
+    height_m: 2.0,
+    half_line_m: UPRIGHT,
+};
+/// the shields around a mage and a spriggan and the orb of the ice boss
+const ARCANE_SHIELD: &str = "slices/characters/auras/mage_arcane_shield.dynamicslice";
+const SPRIGGAN_SHIELD: &str = "slices/characters/sprigganshield.dynamicslice";
+const ARCANE_ORB: &str = "slices/characters/spellslices/torso_boss_arcane_orb.dynamicslice";
+/// their volume (`BossShield`): 2.5 m around a middle 1.25 m up
+const SHIELD_BODY: Capsule = Capsule {
+    radius_m: 2.5,
+    height_m: 3.75,
+    half_line_m: UPRIGHT,
+};
+/// the one of the orb (`TorsoBossOrb`): 2.5 m around its place
+const ORB_BODY: Capsule = Capsule {
+    height_m: 2.5,
+    ..SHIELD_BODY
+};
+/// the box of the jesters.
+///
+/// Observed: 116 health at level 80; 74 of 147 were broken
+const PRANKSTER: &str = "slices/characters/expeditions/isleofnight/jester_encounter/twinjesters_originalprankster.dynamicslice";
+/// 0.7 m to each side
+const PRANKSTER_BODY: Capsule = Capsule {
+    radius_m: 0.7,
+    ..OBJECT_BODY
+};
+/// the ice that the frozen halves of the dragon come from
+const FROZEN_SPAWNER: &str = "slices/characters/icedragon_frozenspawner.dynamicslice";
+const FROZEN_SPAWNER_2: &str = "slices/characters/icedragon_frozenspawner_v2.dynamicslice";
+/// 0.5 by 1.5 m to the sides and 2 m high, as a round body
+const FROZEN_SPAWNER_BODY: Capsule = Capsule {
+    radius_m: 1.0,
+    height_m: 2.0,
+    half_line_m: UPRIGHT,
+};
+/// the root of the mammoth of First Light. those of the open world have no body that a player hits
+const EARTH_ROOT: &str = "slices/characters/expeditions/firstlight/mammoth_earth_root.dynamicslice";
+const EARTH_ROOT_BODY: Capsule = Capsule {
+    radius_m: 1.3,
+    height_m: 3.65,
+    half_line_m: UPRIGHT,
+};
+
 /// a thing of a boss that players break, whose slice says what that does
 const fn broken_by_players(slice: &'static str, body: Capsule) -> DefendedKind {
     DefendedKind {
@@ -1283,7 +1339,7 @@ const fn broken_by_players(slice: &'static str, body: Capsule) -> DefendedKind {
 }
 
 /// The start objects that take hits and break.
-const DEFENDED_OBJECTS: [DefendedKind; 15] = [
+const DEFENDED_OBJECTS: [DefendedKind; 24] = [
     DefendedKind {
         slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
         vitals: &[1],
@@ -1380,6 +1436,15 @@ const DEFENDED_OBJECTS: [DefendedKind; 15] = [
     broken_by_players(CATACOMBS_ACTIVE_TISSUE, EYE_BODY),
     broken_by_players(CATACOMBS_UNSTABLE_TISSUE, EYE_BODY),
     broken_by_players(DOOM_MINE, OBJECT_BODY),
+    broken_by_players(CORRUPTION_MINE, MINE_BODY),
+    broken_by_players(TOMBSTONE, MINE_BODY),
+    broken_by_players(ARCANE_SHIELD, SHIELD_BODY),
+    broken_by_players(SPRIGGAN_SHIELD, SHIELD_BODY),
+    broken_by_players(ARCANE_ORB, ORB_BODY),
+    broken_by_players(PRANKSTER, PRANKSTER_BODY),
+    broken_by_players(FROZEN_SPAWNER, FROZEN_SPAWNER_BODY),
+    broken_by_players(FROZEN_SPAWNER_2, FROZEN_SPAWNER_BODY),
+    broken_by_players(EARTH_ROOT, EARTH_ROOT_BODY),
 ];
 
 /// How a start object that takes hits does so: its kind, and the first health, the level and
@@ -1877,6 +1942,7 @@ impl EncounterObjects {
                         nw_tags: row.nw_tags.clone(),
                         tag_off: row.tag_off,
                         signals: signals_of(row),
+                        marks: row.marks.clone(),
                     },
                 ))
             })
@@ -1923,6 +1989,15 @@ impl EncounterObjects {
             let tag_at = kind.tag_off.map_or(at, |off| turned_off(at, yaw_rad, off));
             (kind.asset, &kind.nw_tags[..], tag_at)
         })
+    }
+
+    /// where the tree of an object of slice `slice` at `place` spawns
+    pub(super) fn marks_of(&self, slice: &str, place: (Position, f32)) -> Vec<SpawnMark> {
+        let marks = self.kinds.get(slice).map_or(&[][..], |kind| &kind.marks);
+        marks
+            .iter()
+            .map(|mark| SpawnMark::of(mark, place))
+            .collect()
     }
 
     /// Where standing start object `number` is, with the vitals id and level of its card.
@@ -1985,6 +2060,7 @@ impl EncounterObjects {
                 nw_tags: Vec::new(),
                 tag_off: None,
                 signals: None,
+                marks: Vec::new(),
             },
         );
     }
@@ -2071,11 +2147,11 @@ impl EncounterObjects {
         }
     }
 
-    /// new object `number` stands at `level` with `health`.
+    /// new object `number` stands with the vitals row `vitals_id` at `level` with `health`.
     ///
     /// Observed (404): the eyes have the level of the arm that brings them, 70, where their own row
     /// says 48
-    pub(super) fn raise(&mut self, number: u64, level: u32, health: u32) {
+    pub(super) fn raise(&mut self, number: u64, (vitals_id, level): (u32, u32), health: u32) {
         let Some(object) = self.objects.get_mut(&number) else {
             return;
         };
@@ -2087,6 +2163,7 @@ impl EncounterObjects {
                 ..
             }) = &mut member.state
             {
+                first.vitals_id = Some(vitals_id);
                 first.vitals_level = Some(level);
                 first.health_amount = Some(amount);
                 first.health_max = first.health_max.map(|_| amount);
@@ -2096,6 +2173,7 @@ impl EncounterObjects {
         }
         if let Some(run) = &mut object.defended {
             (run.rules.level, run.rules.health, run.health) = (level, health, health);
+            run.rules.vitals_id = Some(vitals_id);
         }
     }
 
@@ -2312,6 +2390,11 @@ impl EncounterObjects {
             put_member(&mut object.changed, state);
         }
         object.version += 1;
+    }
+
+    /// the slice asset of object `number`
+    pub(super) fn asset_of(&self, number: u64) -> Option<[u8; 16]> {
+        Some(self.kinds.get(self.slice_of(number)?)?.asset)
     }
 
     /// what the signals do in the slice of object `number`
@@ -3734,13 +3817,17 @@ pub(in crate::world) mod tests {
     fn an_eye_hangs_at_its_joint_and_stays_dead_until_it_is_taken() {
         const LEVEL: u32 = 70;
         const HEALTH: u32 = 6_136;
+        const ROW: u32 = 77;
         const LATER_MS: u64 = 600_000;
         const ARM: u64 = 5;
         let mut objects = EncounterObjects::build(&eye_table(None, "{}"));
         let number = objects.spawn(EYE_SLICE, AT, 0.0).expect("spawned");
-        objects.raise(number, LEVEL, HEALTH);
+        objects.raise(number, (ROW, LEVEL), HEALTH);
         let raised = objects.vitals_source(number);
-        assert_eq!(raised.map(|(.., level)| level), Some(LEVEL));
+        assert_eq!(
+            raised.map(|(_, row, level)| (row, level)),
+            Some((ROW, LEVEL))
+        );
         let [x, y, z] = AT;
         let middle = |east_m: f32| Position {
             x: x + east_m,

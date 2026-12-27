@@ -60,8 +60,9 @@ use nw_ai::brain::{
 use nw_ai::data::{
     AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, CageAction, EffectActivity,
     FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
-    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_AREA, SPAWN_SLICE_CLIP, SPAWN_SLICE_COUNT,
-    SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SliceTriggerRef, markers_of,
+    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_AREA, SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP,
+    SPAWN_SLICE_CONDITION, SPAWN_SLICE_COUNT, SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS,
+    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -73,8 +74,9 @@ use nw_content::combat::{MobGuard, PLAIN_SCALE, StealthSenses};
 use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::passive_abilities::runs_on_mob_events;
 use nw_content::status_effects::Control;
-use nw_content::tree_things::is_brought_thing;
+use nw_content::tree_things::comes_as_a_thing;
 use nw_formats::mannequin::{PARAM_LIST_SEPARATOR, pak_path};
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
@@ -115,11 +117,20 @@ pub(crate) const IMMEDIATE_VICINITY_M: f32 = 3.8;
 /// the sight cone of a mob, up to 3.5 m from it): one at 0.5 to 3 m/s woke it 93 times of 95, as
 /// one at a run did.
 const HEARD_SPEED_MPS: f32 = 0.5;
+/// where a clip brings a slice to
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ComesTo {
+    /// a place in the slice of the creature
+    Place(BroughtPlace),
+    /// where its target stands as it comes (`target_pos`, both roots of the mammoth)
+    Target,
+}
+
 /// the place of the creature in itself
-const AT_ITSELF: BroughtPlace = BroughtPlace {
+const AT_ITSELF: ComesTo = ComesTo::Place(BroughtPlace {
     at: [0.0; 3],
     yaw_rad: 0.0,
-};
+});
 
 /// A player this fast makes the noise of a sprint, m/s. Inferred: the middle between the run of
 /// `playeractions_nav.actionlist` (4.0) and the sprint of `playeractions_sprint.actionlist` (5.5).
@@ -465,6 +476,10 @@ struct Names {
     spawn_on_clients: Option<NameId>,
     spawn_count: Option<NameId>,
     spawn_area: Option<NameId>,
+    spawn_ends: Option<NameId>,
+    spawn_target: Option<NameId>,
+    spawn_breaks: Option<NameId>,
+    spawn_condition: Option<NameId>,
     run_config: Option<NameId>,
     flee_config: Option<NameId>,
     reset: Option<NameId>,
@@ -600,6 +615,10 @@ impl MobAi {
             spawn_on_clients: name(SPAWN_SLICE_ON_CLIENTS),
             spawn_count: name(SPAWN_SLICE_COUNT),
             spawn_area: name(SPAWN_SLICE_AREA),
+            spawn_ends: name(SPAWN_SLICE_ENDS),
+            spawn_target: name(SPAWN_SLICE_TARGET),
+            spawn_breaks: name(SPAWN_SLICE_BREAKS),
+            spawn_condition: name(SPAWN_SLICE_CONDITION),
             run_config: name(RUN_CONFIG),
             flee_config: name(FLEE_CONFIG),
             reset: name(RESET_EFFECT),
@@ -1485,6 +1504,14 @@ struct Window {
     act: WindowAct,
 }
 
+/// a thing that a clip brings
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClipThing {
+    asset: [u8; ASSET_ID_LEN],
+    /// the move of the mob as a hit breaks the thing while the clip holds it
+    breaks: Option<NameId>,
+}
+
 /// What a [`Window`] does when it comes.
 #[derive(Debug, Clone, PartialEq)]
 enum WindowAct {
@@ -1505,10 +1532,16 @@ enum WindowAct {
     Cast(CastWindow),
     /// It calls an order to those it spawned.
     Call(u32),
-    /// it brings the thing of this slice asset to a place of its slice
-    Bring([u8; ASSET_ID_LEN], BroughtPlace),
+    /// it brings a thing to a place of its slice; `held`: that goes with the clip
+    Bring {
+        thing: ClipThing,
+        place: ComesTo,
+        held: bool,
+    },
+    /// the clip that holds a thing of this slice asset ends
+    LetGo([u8; ASSET_ID_LEN]),
     /// it brings a creature of this slice asset to a place of its slice
-    BringCreature([u8; ASSET_ID_LEN], BroughtPlace),
+    BringCreature([u8; ASSET_ID_LEN], ComesTo),
 }
 
 /// The parameters of a `CAGE-CastSpell` clip.
@@ -1700,6 +1733,8 @@ pub struct Thought {
     pub calls: Vec<u32>,
     /// what its clips brought and that is no creature
     pub things: Vec<BroughtThing>,
+    /// the slice asset of each thing whose clip ended, and that goes with it
+    pub let_go: Vec<[u8; ASSET_ID_LEN]>,
     /// the creatures that its clips brought
     pub creatures: Vec<BroughtThing>,
 }
@@ -1744,6 +1779,17 @@ pub struct BroughtThing {
     pub at: Position,
     /// radians
     pub yaw_rad: f32,
+}
+
+/// what the death of a mob does at a time of its `Death` action
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DeathDeed {
+    /// it runs a trigger of its slice
+    Trigger(SliceTriggerRef),
+    /// it brings a thing
+    Thing(BroughtThing),
+    /// it brings a creature
+    Creature(BroughtThing),
 }
 
 /// A fact a mob's tree sets on another mob's tree.
@@ -1919,6 +1965,10 @@ struct MindState {
     /// The turn of a facing task: its start, its end and its start yaw.
     turn: Option<(u64, u64, f32)>,
     windows: Vec<Window>,
+    /// the things that clips of its move hold
+    held_things: Vec<ClipThing>,
+    /// those whose clip or move ended since its last step
+    let_go: Vec<[u8; ASSET_ID_LEN]>,
     /// How many actions opened damage windows: the number of the swing of its windows.
     swings: u32,
     /// The swing of the action it plays.
@@ -3003,11 +3053,13 @@ impl MindState {
         self.status_changes.push((effect, on));
     }
 
-    /// The attack it plays ends: its damage windows, its homing clips and its root motion with
-    /// it.
+    /// The attack it plays ends: its damage windows, its homing clips, its root motion and the
+    /// things that its clips hold with it.
     fn end_attack(&mut self) {
         self.end_triggers(TriggerOf::Tree);
         self.windows.clear();
+        let held = self.held_things.drain(..);
+        self.let_go.extend(held.map(|thing| thing.asset));
         self.open_swing = None;
         self.collision_off_ms.clear();
         self.homing.clear();
@@ -3497,6 +3549,18 @@ impl MindState {
         Some(tags)
     }
 
+    /// what a clip of slice asset `asset` brings to `place` of the mob at `at`
+    fn brought(&self, at: Position, asset: [u8; ASSET_ID_LEN], place: ComesTo) -> BroughtThing {
+        let (at, yaw_rad) = match place {
+            ComesTo::Place(place) => (
+                turned_off(at, self.yaw, place.at.map(|along| along * self.scale)),
+                self.yaw + place.yaw_rad,
+            ),
+            ComesTo::Target => (self.target_at.unwrap_or(at), self.yaw),
+        };
+        BroughtThing { asset, at, yaw_rad }
+    }
+
     /// Fires the damage, ranged and spell windows of mob `entity` at `at` that are due at
     /// `now_ms`: each at every one of `acted_on`, else at its target. A damage window hits no
     /// ally: an action that acts on one (a leap to the middle of the arena) strikes the mob's
@@ -3540,21 +3604,22 @@ impl MindState {
             },
             placed,
         );
-        let brought = |asset, place: BroughtPlace, yaw: f32, scale: f32| BroughtThing {
-            asset,
-            at: turned_off(at, yaw, place.at.map(|along| along * scale)),
-            yaw_rad: yaw + place.yaw_rad,
-        };
         for window in due {
             match window.act {
                 WindowAct::Call(order) => thought.calls.push(order),
-                WindowAct::Bring(asset, place) => {
-                    let thing = brought(asset, place, self.yaw, self.scale);
-                    thought.things.push(thing);
+                WindowAct::Bring { thing, place, held } => {
+                    thought.things.push(self.brought(at, thing.asset, place));
+                    self.held_things.extend(held.then_some(thing));
+                }
+                WindowAct::LetGo(asset) => {
+                    let mut held = self.held_things.iter();
+                    if let Some(index) = held.position(|own| own.asset == asset) {
+                        self.held_things.remove(index);
+                        thought.let_go.push(asset);
+                    }
                 }
                 WindowAct::BringCreature(asset, place) => {
-                    let creature = brought(asset, place, self.yaw, self.scale);
-                    thought.creatures.push(creature);
+                    thought.creatures.push(self.brought(at, asset, place));
                 }
                 WindowAct::StrikeSelf(row) => thought
                     .self_hits
@@ -3900,14 +3965,7 @@ impl MindState {
                 },
             });
         }
-        // one written in both databases brings one, as a damage clip
-        let is_spawn = |window: &ProcWindow| Some(window.kind) == ai.names.spawn_clip;
-        let spawn_windows = if body.iter().any(is_spawn) {
-            body
-        } else {
-            weapon
-        };
-        self.open_spawns(ai, spawn_windows, now_ms);
+        self.open_spawns(ai, (body, weapon), now_ms);
         // A spell clip written in both databases is one cast, as a damage clip.
         let is_cast = |window: &&ProcWindow| Some(window.kind) == ai.names.cast_clip;
         let cast_windows = if body.iter().any(|window| is_cast(&window)) {
@@ -3947,21 +4005,33 @@ impl MindState {
         }
     }
 
-    /// the things and creatures that the clips `windows` bring, each at its time, for an action
-    /// that starts at `now_ms`; a clip for the clients alone brings none. `SpawnCount` of them
-    /// come, on the place that the clip names, else each on its own place of the slice until
-    /// none is left (Observed: the 3 fiends of Fulgoris stand on its one place, the 2 hounds of a
-    /// priest on 2 of its 4). a clip without the area spawner brings to the creature itself
-    /// (Observed: 53 shields of the invasion priest within 0.01 m)
-    fn open_spawns(&mut self, ai: &MobAi, windows: &[ProcWindow], now_ms: u64) {
+    /// the things and creatures that the clips of the body, or else of the weapon, bring, each at
+    /// its time, for an action that starts at `now_ms`; a clip for the clients alone brings none.
+    /// `SpawnCount` of them come, on the place that the clip names, else each on its own place of
+    /// the slice until none is left (Observed: the 3 fiends of Fulgoris stand on its one place, the
+    /// 2 hounds of a priest on 2 of its 4). a clip without the area spawner brings to the creature
+    /// itself (Observed: 53 shields of the invasion priest within 0.01 m). a thing of a clip with
+    /// `DespawnOnExit` goes with the clip, or with the move (Observed: the shield of the arcane
+    /// mage stood 2.55 to 2.60 s in a clip of 2.6 s, the spikes of the dryad 2.42 and 4.75 s in
+    /// clips of 2.40 and 4.75 s)
+    fn open_spawns(
+        &mut self,
+        ai: &MobAi,
+        (body, weapon): (&[ProcWindow], &[ProcWindow]),
+        now_ms: u64,
+    ) {
+        // one written in both databases brings one, as a damage clip
+        let is_spawn = |window: &ProcWindow| Some(window.kind) == ai.names.spawn_clip;
+        let windows = if body.iter().any(is_spawn) {
+            body
+        } else {
+            weapon
+        };
         let mut creatures = ai.data().brought_things.iter();
         let Some(own) = creatures.find(|own| own.archetype == self.archetype) else {
             return;
         };
-        let clips = windows
-            .iter()
-            .filter(|window| Some(window.kind) == ai.names.spawn_clip);
-        for clip in clips {
+        for clip in windows.iter().filter(|window| is_spawn(window)) {
             // Observed (recordings 901 and 1027): the dryad beast writes the call of its 5 fiends
             // as a clip of 2.3 to 6.63 s and the same clip again at 6.63 s, and 5 came, at 2.3 s
             let goes_on = windows.iter().any(|open| {
@@ -3989,11 +4059,10 @@ impl MindState {
                 );
                 continue;
             };
-            let act = if is_brought_thing(&pak_path(ai.name(*name))) {
-                WindowAct::Bring
-            } else {
-                WindowAct::BringCreature
-            };
+            let is_thing = comes_as_a_thing(&pak_path(ai.name(*name)));
+            let held = is_thing && text(ai.names.spawn_ends) == Some(PARAM_TRUE);
+            let breaks = param_of(clip, ai.names.spawn_breaks);
+            let breaks = breaks.filter(|move_name| !ai.name(*move_name).is_empty());
             let count = text(ai.names.spawn_count)
                 .and_then(|count| count.parse::<usize>().ok())
                 .unwrap_or(ONE_SPAWN);
@@ -4005,22 +4074,40 @@ impl MindState {
                 clippy::cast_sign_loss,
                 reason = "seconds of a fragment"
             )]
-            let at_ms = now_ms + (clip.start_s * MS_PER_S).round() as u64;
+            let at_ms = |at_s: f32| now_ms + (at_s * MS_PER_S).round() as u64;
             let at_itself = text(ai.names.spawn_area).is_some_and(|area| area != PARAM_TRUE);
-            let places = if at_itself {
+            let at_target = text(ai.names.spawn_target).is_some_and(|key| !key.is_empty());
+            let places = if at_target {
+                vec![ComesTo::Target; count]
+            } else if at_itself {
                 vec![AT_ITSELF; count]
             } else {
                 spawn_places(&own.places, named, count, &mut self.picks)
+                    .into_iter()
+                    .map(ComesTo::Place)
+                    .collect()
             };
             if places.is_empty() {
                 let (archetype, slice) = (self.archetype, ai.name(*name));
                 tracing::warn!(archetype, slice, ?named, count, "a move brings to no place");
             }
             for place in places {
+                let asset = *asset;
+                let act = if is_thing {
+                    let thing = ClipThing { asset, breaks };
+                    WindowAct::Bring { thing, place, held }
+                } else {
+                    WindowAct::BringCreature(asset, place)
+                };
                 self.windows.push(Window {
-                    at_ms,
-                    act: act(*asset, place),
+                    at_ms: at_ms(clip.start_s),
+                    act,
                 });
+                self.windows
+                    .extend(clip.end_s.filter(|_| held).map(|end_s| Window {
+                        at_ms: at_ms(end_s),
+                        act: WindowAct::LetGo(asset),
+                    }));
             }
         }
     }
@@ -4481,6 +4568,7 @@ impl TreeMind {
         {
             brain.set_fact(key, Value::Float(PLAYING_TASK_STATE));
         }
+        let (statuses, status_changes) = start_statuses(ai, archetype);
         Some(Self {
             brain,
             state: MindState {
@@ -4497,6 +4585,8 @@ impl TreeMind {
                 task_slot: None,
                 turn: None,
                 windows: Vec::new(),
+                held_things: Vec::new(),
+                let_go: Vec::new(),
                 swings: 0,
                 open_swing: None,
                 homing: Vec::new(),
@@ -4533,11 +4623,7 @@ impl TreeMind {
                 body: DEFAULT_MOB_BODY,
                 heard: Vec::new(),
                 reach: None,
-                // The slice's `m_initialStatusEffects` (`AI_Enable_Stagger`); the cards do
-                // not show them (Observed: no such effect on the heavies' and Seraphim's cards).
-                statuses: ai
-                    .arch(archetype)
-                    .map_or_else(Vec::new, |arch| arch.initial_effects.clone()),
+                statuses,
                 reaction_until_ms: None,
                 route,
                 next_tick_ms: 0,
@@ -4553,7 +4639,7 @@ impl TreeMind {
                 trackers: Vec::new(),
                 node_picks: Vec::new(),
                 aim: None,
-                status_changes: Vec::new(),
+                status_changes,
                 engine_runs: Vec::new(),
                 reaction_action: None,
                 engine_move: None,
@@ -5185,6 +5271,18 @@ impl TreeMind {
         });
         self.state.next_tick_ms = 0;
         true
+    }
+
+    /// a hit broke the thing of slice asset `asset` that a clip of its move holds: that goes as its
+    /// slice says, and the mob plays what the clip names. game data: the shield of the forest
+    /// spriggan names `Heal_Shield_Breakout`, 1.63 s
+    pub fn thing_broke(&mut self, ai: &MobAi, asset: &[u8; ASSET_ID_LEN]) {
+        let mut held = self.state.held_things.iter();
+        if let Some(index) = held.position(|own| own.asset == *asset)
+            && let Some(breaks) = self.state.held_things.remove(index).breaks
+        {
+            self.call_moves(ai, &[ai.name(breaks)], None, (false, true));
+        }
     }
 
     /// whether the newest call has not started
@@ -5931,6 +6029,7 @@ impl TreeMind {
         let state = &self.state;
         now_ms >= state.next_tick_ms
             || state.windows.iter().any(|window| now_ms >= window.at_ms)
+            || !state.let_go.is_empty()
             || state
                 .trigger_runs
                 .iter()
@@ -5959,7 +6058,10 @@ impl TreeMind {
             ..*around
         };
         let now_ms = around.now_ms;
-        let mut thought = Thought::default();
+        let mut thought = Thought {
+            let_go: std::mem::take(&mut self.state.let_go),
+            ..Thought::default()
+        };
         self.state.health_share = around.health_share;
         self.state.fit_to_map(around.ground);
         if self
@@ -6712,44 +6814,102 @@ impl TreeMind {
         named
     }
 
-    /// the triggers of its `Death` action, for a mob that dies at `now_ms`, each with when it runs:
-    /// at once, or with the first marker of the action that turns its branch on.
+    /// what its `Death` action does when it dies at `at` at `now_ms`, each with its time: the
+    /// triggers of its slice, at once or with the first marker of the action that turns their
+    /// branch on, and what its clips bring. a mob that plays its death already goes on with it.
     ///
     /// Observed (game data): `Reunion` of the brothers of Umberto and `Check_Death` of the jester
-    /// clones hang on `Death` alone
-    pub fn death_triggers(
-        &self,
+    /// clones hang on `Death` alone. Observed (retail): 14 clear areas of Medusa, each 3.0 s, 6 of
+    /// the hercyne broodmother and 9 orbs of the ice trial came with a death
+    pub fn death_deeds(
+        &mut self,
         ai: &MobAi,
+        at: Position,
         now_ms: u64,
         held: Option<&HeldEffects>,
-    ) -> Vec<(u64, SliceTriggerRef)> {
+    ) -> Vec<(u64, DeathDeed)> {
         let aliased = ai.aliased(self.state.archetype, ai.names.death);
         let Some((action, cage)) =
             aliased.and_then(|action| Some((action, ai.cage_action(action)?)))
         else {
             return Vec::new();
         };
-        let mut looks_ms = vec![now_ms];
-        looks_ms.extend(marker_starts_ms(ai, self.brain.tags(), cage, now_ms));
+        let plays = self.state.shown.filter(|shown| shown.action == action);
+        let started_ms = plays.map_or(now_ms, |shown| shown.started_ms);
+        let mut looks_ms = vec![started_ms];
+        looks_ms.extend(marker_starts_ms(ai, self.brain.tags(), cage, started_ms));
         looks_ms.sort_unstable();
-        let mut runs = Vec::new();
+        let mut deeds = Vec::new();
         for trigger in &cage.triggers {
             let holds = |at_ms: &u64| {
                 let dies = MarkedPlay {
                     action,
-                    started_ms: now_ms,
+                    started_ms,
                     from_ms: *at_ms,
                 };
                 self.with_plays(ai, *at_ms, held, (None, &[dies]), |mob| {
                     trigger.condition.holds_with(mob)
                 })
             };
-            if let Some(at_ms) = looks_ms.iter().copied().find(holds) {
+            let looks = looks_ms.iter().copied().find(holds);
+            if let Some(at_ms) = looks.filter(|at_ms| plays.is_none() || *at_ms > now_ms) {
                 let named = self.slice_triggers(ai, trigger.trigger);
-                runs.extend(named.into_iter().map(|named| (at_ms, named)));
+                deeds.extend(
+                    named
+                        .into_iter()
+                        .map(|own| (at_ms, DeathDeed::Trigger(own))),
+                );
             }
         }
-        runs
+        if plays.is_none() {
+            self.state.windows.clear();
+            let has_tag = |tag: NameId| self.brain.tags().contains(&tag);
+            let comes = |clip: &&ProcWindow| self.clip_holds(ai, clip, now_ms, held);
+            let windows = |variant: &'_ FragmentVariant| -> Vec<ProcWindow> {
+                variant.windows.iter().filter(&comes).cloned().collect()
+            };
+            let body = cage.variant(&has_tag).map(windows).unwrap_or_default();
+            let weapon = cage
+                .weapon_variant(&has_tag)
+                .map(windows)
+                .unwrap_or_default();
+            self.state.open_spawns(ai, (&body, &weapon), now_ms);
+        }
+        let state = &self.state;
+        deeds.extend(state.windows.iter().filter_map(|window| {
+            let deed = match window.act {
+                WindowAct::Bring { thing, place, .. } => {
+                    DeathDeed::Thing(state.brought(at, thing.asset, place))
+                }
+                WindowAct::BringCreature(asset, place) => {
+                    DeathDeed::Creature(state.brought(at, asset, place))
+                }
+                _ => return None,
+            };
+            Some((window.at_ms, deed))
+        }));
+        deeds
+    }
+
+    /// whether the named condition of the spawn clip `clip` holds. Observed (game data): only the
+    /// deaths of the admiral's world boss barrel have one, its fire or no fire
+    fn clip_holds(
+        &self,
+        ai: &MobAi,
+        clip: &ProcWindow,
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+    ) -> bool {
+        if Some(clip.kind) != ai.names.spawn_clip {
+            return true;
+        }
+        let name = param_of(clip, ai.names.spawn_condition);
+        let mut named = ai.data().clip_conditions.iter();
+        named
+            .find(|(own, _)| Some(*own) == name)
+            .is_none_or(|(_, condition)| {
+                self.with_cage(ai, now_ms, held, |mob| condition.holds_with(mob))
+            })
     }
 
     /// Logs the start of a leash reset of mob `entity` by tree node `node` (the live check of the
@@ -6833,6 +6993,23 @@ const STANDING: Steering = Steering {
     turn_rate_deg_s: 0.0,
     arrival_m: 0.0,
 };
+
+/// the effects of `m_initialStatusEffects` of a creature of `archetype`: those its mind alone
+/// keeps, and those that the sim puts on it, for a creature whose own abilities test them (the
+/// barrels of the admiral). the cards do not show the others (Observed: no `AI_Enable_Stagger` on
+/// the heavies' and Seraphim's cards)
+fn start_statuses(ai: &MobAi, archetype: u32) -> (Vec<NameId>, Vec<(NameId, bool)>) {
+    let Some(arch) = ai.arch(archetype) else {
+        return (Vec::new(), Vec::new());
+    };
+    let effects = arch.initial_effects.iter().copied();
+    let mut abilities = arch.abilities.iter();
+    if abilities.any(|ability| runs_on_mob_events(ai.name(*ability))) {
+        (Vec::new(), effects.map(|effect| (effect, true)).collect())
+    } else {
+        (effects.collect(), Vec::new())
+    }
+}
 
 /// The text value of parameter `name` of `window`.
 fn param_of(window: &ProcWindow, name: Option<NameId>) -> Option<NameId> {
@@ -10722,10 +10899,19 @@ mod tests {
             in_branch(triggers[2], CageCondition::Tag(lacks)),
         ];
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
-        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         assert_eq!(
-            mind.death_triggers(&ai, DIES_MS, None),
-            [(DIES_MS, triggers[0]), (DIES_MS + 750, triggers[1])]
+            mind.death_deeds(&ai, START, DIES_MS, None),
+            [
+                (DIES_MS, DeathDeed::Trigger(triggers[0])),
+                (DIES_MS + 750, DeathDeed::Trigger(triggers[1]))
+            ]
+        );
+        // a mob that killed itself with that move ran the first one with it
+        mind.state.show(&ai, 0, death, DIES_MS);
+        assert_eq!(
+            mind.death_deeds(&ai, START, DIES_MS + 500, None),
+            [(DIES_MS + 750, DeathDeed::Trigger(triggers[1]))]
         );
     }
 
@@ -12450,6 +12636,11 @@ mod tests {
         const AT_S: f32 = 2.533;
         const AT_MS: u64 = 2_533;
         const NEAR_M: f32 = 0.05;
+        const TARGET: Position = Position {
+            x: 880.0,
+            y: 850.0,
+            z: 230.0,
+        };
         const WEAK_POINT: [u8; ASSET_ID_LEN] = [3; ASSET_ID_LEN];
         let mut data = test_ai_data();
         let slice = name_in(
@@ -12457,7 +12648,7 @@ mod tests {
             "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_3.dynamicslice",
         );
         let other = name_in(&mut data, "slices/hound.dynamicslice");
-        let mut clip = |slice, place: &str, on_clients: &str| nw_ai::data::ProcWindow {
+        let mut clip = |slice, place: &str, on_clients: &str, target: &str| ProcWindow {
             kind: name_in(&mut data, SPAWN_SLICE_CLIP),
             start_s: AT_S,
             end_s: None,
@@ -12475,18 +12666,24 @@ mod tests {
                     name_in(&mut data, SPAWN_SLICE_AREA),
                     name_in(&mut data, if place == "-1" { "false" } else { PARAM_TRUE }),
                 ),
+                (
+                    name_in(&mut data, SPAWN_SLICE_TARGET),
+                    name_in(&mut data, target),
+                ),
             ],
             shapes: Vec::new(),
         };
         let clips = [
-            clip(slice, "1", "false"),
-            clip(slice, "0", "false"),
-            clip(slice, "2", "false"),
+            clip(slice, "1", "false", ""),
+            clip(slice, "0", "false", ""),
+            clip(slice, "2", "false", ""),
             // a creature, one that the clients make and one with no place
-            clip(other, "1", "false"),
-            clip(slice, "3", "true"),
-            clip(slice, "4", "false"),
-            clip(slice, "-1", "false"),
+            clip(other, "1", "false", ""),
+            clip(slice, "3", "true", ""),
+            clip(slice, "4", "false", ""),
+            clip(slice, "-1", "false", ""),
+            // `Focus_Eruption` of the mammoth
+            clip(slice, "-1", "false", "target_pos"),
         ];
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
         let action = data.grids[0].action(task).expect("its action");
@@ -12501,6 +12698,7 @@ mod tests {
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         let mut mind = TreeMind::new(&ai, 0, BOSS, YAW_RAD, 1, None).expect("a tree");
         mind.set_scale(SCALE);
+        mind.state.target_at = Some(TARGET);
         let cage = ai.cage_action(action).expect("the attack");
         mind.state.open_windows(&ai, &[], cage, 0, None, false);
         let mut things = |now_ms| {
@@ -12511,15 +12709,134 @@ mod tests {
         };
         assert_eq!(things(AT_MS - 1), []);
         let came = things(AT_MS);
-        assert_eq!(came.len(), RETAIL.len() + 1);
-        // the clip without the area spawner
-        let last = came.last().expect("a thing");
+        assert_eq!(came.len(), RETAIL.len() + 2);
+        // the one without the area spawner and the one at the target
+        let [.., last, root] = came[..] else {
+            panic!("{came:?}");
+        };
         assert_eq!((last.at, last.yaw_rad), (BOSS, YAW_RAD));
+        assert_eq!(root.at, TARGET);
         for (thing, [x, y, z]) in came.iter().zip(RETAIL) {
             assert_eq!((thing.asset, thing.yaw_rad), (WEAK_POINT, YAW_RAD));
             let off = [thing.at.x - x, thing.at.y - y, thing.at.z - z];
             assert!(off.iter().all(|m| m.abs() < NEAR_M), "{off:?}");
         }
+    }
+
+    /// `Mage_Arcane_Shield` holds its shield from 0.5 to 3.1 s (`DespawnOnExit`); the shields of
+    /// retail stood 2.55 to 2.60 s. one that a hit breaks goes as its slice says, and the mob plays
+    /// what the clip names
+    #[test]
+    fn a_thing_that_a_clip_holds_goes_with_it() {
+        const SHIELD: [u8; ASSET_ID_LEN] = [5; ASSET_ID_LEN];
+        const FROM_S: f32 = 0.5;
+        const FROM_MS: u64 = 500;
+        const TO_S: f32 = 3.1;
+        const RETAIL_MS: std::ops::RangeInclusive<u64> = 2_550..=2_600;
+        let mut data = test_ai_data();
+        let params = [
+            (
+                SPAWN_SLICE_PARAM,
+                "slices/characters/mage_arcane_shield.dynamicslice",
+            ),
+            (SPAWN_SLICE_AREA, "false"),
+            (SPAWN_SLICE_PLACE, "-1"),
+            (SPAWN_SLICE_ENDS, PARAM_TRUE),
+            (SPAWN_SLICE_BREAKS, TEST_ATTACK_TASK),
+        ]
+        .map(|(name, value)| (name_in(&mut data, name), name_in(&mut data, value)));
+        let clip = ProcWindow {
+            kind: name_in(&mut data, SPAWN_SLICE_CLIP),
+            start_s: FROM_S,
+            end_s: Some(TO_S),
+            params: params.to_vec(),
+            shapes: Vec::new(),
+        };
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action");
+        data.brought_things = vec![nw_ai::data::BroughtThings {
+            archetype: 0,
+            slices: vec![(params[0].1, SHIELD)],
+            places: Vec::new(),
+        }];
+        data.cage_actions[action as usize].variants[0].windows = vec![clip];
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let at = Position::default();
+        let holds = || {
+            let mut mind = TreeMind::new(&ai, 0, at, 0.0, 1, None).expect("a tree");
+            let cage = ai.cage_action(action).expect("the attack");
+            mind.state.open_windows(&ai, &[], cage, 0, None, false);
+            mind
+        };
+        let fires = |mind: &mut TreeMind, now_ms| {
+            let mut thought = Thought::default();
+            mind.state
+                .fire_windows(&ai, (0, at), now_ms, None, &mut thought);
+            (thought.things.len(), thought.let_go)
+        };
+        let mut mind = holds();
+        assert_eq!(fires(&mut mind, FROM_MS), (1, vec![]));
+        assert_eq!(fires(&mut mind, FROM_MS + RETAIL_MS.start()), (0, vec![]));
+        let ends = fires(&mut mind, FROM_MS + RETAIL_MS.end());
+        assert_eq!(ends, (0, vec![SHIELD]));
+        mind.state.end_attack();
+        assert!(mind.state.let_go.is_empty(), "one time");
+
+        let mut cut = holds();
+        fires(&mut cut, FROM_MS);
+        cut.state.end_attack();
+        assert_eq!(cut.state.let_go, [SHIELD], "with the move, too");
+
+        let mut broken = holds();
+        fires(&mut broken, FROM_MS);
+        broken.thing_broke(&ai, &[0; ASSET_ID_LEN]);
+        assert!(!broken.call_waits(), "another thing");
+        broken.thing_broke(&ai, &SHIELD);
+        assert!(broken.call_waits());
+        broken.state.end_attack();
+        assert!(broken.state.let_go.is_empty(), "its slice ends it");
+    }
+
+    /// Retail (930 and 952, 38 barrels of the admiral): one that burns leaves its fire as it dies, one
+    /// that does not leaves its powder
+    #[test]
+    fn a_clip_with_a_condition_brings_only_while_it_holds() {
+        const FIRE: &str = "WB_Admiral_Barrel_Fire";
+        const NO_FIRE: &str = "WB_Admiral_Barrel_NoFire";
+        const BURNS: &str = "AI_AdmiralBrute_WorldBoss_BarrelFireDamage";
+        let mut data = test_ai_data();
+        let mut clip = |condition: &str| ProcWindow {
+            kind: name_in(&mut data, SPAWN_SLICE_CLIP),
+            start_s: 0.0,
+            end_s: None,
+            params: vec![(
+                name_in(&mut data, SPAWN_SLICE_CONDITION),
+                name_in(&mut data, condition),
+            )],
+            shapes: Vec::new(),
+        };
+        let clips = [clip(FIRE), clip(NO_FIRE), clip("")];
+        let burns = CageCondition::StatusEffect(name_in(&mut data, BURNS));
+        data.clip_conditions = vec![
+            (name_in(&mut data, FIRE), burns.clone()),
+            (
+                name_in(&mut data, NO_FIRE),
+                CageCondition::Not(Box::new(burns)),
+            ),
+        ];
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mind = TreeMind::new(&ai, 0, Position::default(), 0.0, 1, None).expect("a tree");
+        let brings = |effects: &[&str]| {
+            let held = HeldEffects {
+                effects: effects.iter().map(|id| (*id).to_owned()).collect(),
+                ..HeldEffects::default()
+            };
+            clips
+                .each_ref()
+                .map(|clip| mind.clip_holds(&ai, clip, 0, Some(&held)))
+        };
+        assert_eq!(brings(&[BURNS]), [true, false, true]);
+        assert_eq!(brings(&[]), [false, true, true]);
     }
 
     /// retail: a damned priest's hound call (1.32 s, `SpawnCount` 2, no place named) brought 2

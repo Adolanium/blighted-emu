@@ -283,8 +283,11 @@ impl SimWorld {
             if self.fly(&mut thrown, &throw, now_ms) {
                 thrown.area.spell.thrown = Some(throw);
                 self.thrown_spells.push(thrown);
-            } else if thrown.area.spell.clear_on_end {
-                self.clear_area(&thrown.area, &[], &thrown.area.players_in);
+            } else {
+                self.end_gifts(&thrown.area, now_ms);
+                if thrown.area.spell.clear_on_end {
+                    self.clear_area(&thrown.area, &[], &thrown.area.players_in);
+                }
             }
         }
     }
@@ -334,6 +337,7 @@ impl SimWorld {
             return false;
         }
         self.pulse_pass(&mut thrown.area, now_ms);
+        self.gift_pass(&mut thrown.area, now_ms);
         if let Some((at, entity)) = level {
             if let Some(shot) = thrown.shot {
                 self.shot_entity_on_level(shot, entity, at, now_ms);

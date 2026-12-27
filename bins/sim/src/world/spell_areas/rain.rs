@@ -227,7 +227,7 @@ mod tests {
             shot: Box::new(SpellRow::of_shot(
                 SHOT.to_owned(),
                 Some(SHOT_LIFE_MS),
-                vec![hit(1_000, 2.0)],
+                (vec![hit(1_000, 2.0)], Vec::new()),
             )),
         }
     }
@@ -380,6 +380,7 @@ mod tests {
                     shape: PulseShape::Solid(ShapeKind::Sphere { radius_m: 1.3 }),
                     path: PulsePath::default(),
                     pulses: vec![hit(100, 1.5)],
+                    gifts: Vec::new(),
                     gone_ms: GONE_MS,
                 })),
                 ..spell(RAIN, None, i64::try_from(BALL_MS).expect("ms"), &[])

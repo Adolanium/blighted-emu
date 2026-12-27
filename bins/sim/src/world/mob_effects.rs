@@ -38,6 +38,8 @@ pub(super) struct MobEffects {
     looked: usize,
     /// The mobs that hold an ability of [`runs_on_mob_events`].
     event_holders: BTreeSet<u64>,
+    /// those whose slice gives them one, while they hold an effect
+    own_holders: BTreeSet<u64>,
     /// When a step has something to do for a mob (server ms, mob). A time that no longer holds
     /// costs one step that changes nothing.
     due: BTreeSet<(u64, u64)>,
@@ -65,8 +67,15 @@ impl MobEffects {
         Some(effects)
     }
 
+    /// the slice of `mob` gives it an ability of [`runs_on_mob_events`]
+    pub(super) fn holds_own_ability(&mut self, mob: u64) {
+        self.own_holders.insert(mob);
+        self.touch(mob);
+    }
+
     /// `mob` holds nothing any more.
     pub(super) fn remove(&mut self, mob: &u64) {
+        self.own_holders.remove(mob);
         if self.of.remove(mob).is_some() {
             self.touch(*mob);
         }
@@ -83,10 +92,8 @@ impl MobEffects {
         for mob in &self.touched[self.looked..] {
             let holds = self.of.get(mob).is_some_and(|effects| {
                 self.due.insert((AT_ONCE_MS, *mob));
-                effects
-                    .equip_abilities(rules)
-                    .into_iter()
-                    .any(runs_on_mob_events)
+                let mut equips = effects.equip_abilities(rules).into_iter();
+                self.own_holders.contains(mob) || equips.any(runs_on_mob_events)
             });
             if holds {
                 self.event_holders.insert(*mob);
@@ -97,7 +104,7 @@ impl MobEffects {
         self.looked = self.touched.len();
     }
 
-    /// The mobs that hold an effect whose ability an event of the mob fires.
+    /// The mobs that hold an effect, or are of a slice, whose ability an event of the mob fires.
     pub(super) fn event_holders(&mut self, rules: &StatusEffectRules) -> &BTreeSet<u64> {
         self.look(rules);
         &self.event_holders
@@ -241,11 +248,81 @@ mod tests {
             if dead.contains(&mob) {
                 return Stepped::Gone;
             }
-            let (ticks, stepped) = held.step(rules, now_ms, MAX_HEALTH);
+            let (ticks, _, stepped) = held.step(rules, now_ms, MAX_HEALTH);
             changes.extend(ticks.into_iter().map(|tick| (mob, tick)));
             stepped
         });
         changes
+    }
+
+    /// Retail (986, the whirl of the fire champion): the balls of a round come 0.2 s apart. and of the
+    /// gusts of the siren (930), the one whose change is at its end and the one whose change is at
+    /// the end of its ability never come. `DelayInitialTick` is a yes or a no in the client
+    /// (`FUN_1444b5570`), so the 0.1 of the rows delays by a whole beat
+    #[test]
+    fn the_effects_of_an_ability_give_theirs_at_their_beat() {
+        const SPIN: &str = "Test_Spin";
+        const ROUND: &str = "Test_Spin_Round";
+        const BEAT_S: f64 = 0.8;
+        const STEP_MS: u64 = 50;
+        // its time and its beat, s
+        const GIVEN: [(&str, f64, f64); 6] = [
+            ("F", 0.3, 0.2),
+            ("R", 0.5, 0.4),
+            ("B", 0.7, 0.6),
+            ("L", 0.9, 0.8),
+            ("at_its_end", 0.1, 0.1),
+            ("at_the_end_of_the_round", 1.5, 1.0),
+        ];
+        let ball = |id: &str| format!("Ball_{id}");
+        let mut rows = vec![
+            EffectSourceRow {
+                base_duration_s: Some(1.5),
+                tick_s: Some(BEAT_S),
+                on_tick: Some(ROUND.to_owned()),
+                ..effect_row(SPIN)
+            },
+            EffectSourceRow {
+                base_duration_s: Some(1.0),
+                equip_ability: Some("Test_Spin_Ability".to_owned()),
+                on_equip: Some(GIVEN.map(|(id, _, _)| id).join(",")),
+                ..effect_row(ROUND)
+            },
+        ];
+        for (id, lasts_s, beat_s) in GIVEN {
+            rows.push(EffectSourceRow {
+                base_duration_s: Some(lasts_s),
+                tick_s: Some(beat_s),
+                delay_s: Some(0.1),
+                on_tick: Some(ball(id)),
+                ..effect_row(id)
+            });
+            rows.push(EffectSourceRow {
+                base_duration_s: Some(0.05),
+                ..effect_row(&ball(id))
+            });
+        }
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: rows,
+            ..StatusEffectSource::default()
+        });
+        let balls = GIVEN.map(|(id, _, _)| (id, lowercase_crc32(&ball(id))));
+        let mut held = StatusEffects::default();
+        assert!(held.add_by_id(&rules, SPIN, PLAIN_POTENCY, ELITE, NOW_MS));
+        let mut thrown = Vec::new();
+        for now_ms in (NOW_MS..NOW_MS + LASTS_MS).step_by(STEP_MS as usize) {
+            let (_, applied, _) = held.step(&rules, now_ms, MAX_HEALTH);
+            let came = balls.iter().filter(|(_, crc)| applied.contains(crc));
+            thrown.extend(came.map(|(id, _)| (now_ms, *id)));
+        }
+        let (first_ms, _) = thrown[0];
+        let since: Vec<(u64, &str)> = thrown
+            .iter()
+            .map(|(at_ms, id)| (at_ms - first_ms, *id))
+            .collect();
+        let round = [(0, "F"), (200, "R"), (400, "B"), (600, "L")];
+        assert_eq!(since[..round.len()], round);
+        assert!(thrown.iter().all(|(_, id)| !id.starts_with("at_")));
     }
 
     #[test]
@@ -295,7 +372,7 @@ mod tests {
             effects.take_changed(&rules);
             effects.step_due(&rules, now_ms, |_, held| {
                 looks += 1;
-                held.step(&rules, now_ms, MAX_HEALTH).1
+                held.step(&rules, now_ms, MAX_HEALTH).2
             });
         }
         // One look at the new buffs, and one after the step that read their flag.
@@ -388,7 +465,7 @@ mod tests {
             }
             let mut control = Vec::new();
             all.retain(|mob, held| {
-                let (ticks, stepped) = held.step(&rules, now_ms, MAX_HEALTH);
+                let (ticks, _, stepped) = held.step(&rules, now_ms, MAX_HEALTH);
                 let stays = !dead.contains(mob) && stepped != Stepped::Gone;
                 if stays {
                     control.extend(ticks.into_iter().map(|tick| (*mob, tick)));

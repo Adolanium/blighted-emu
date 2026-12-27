@@ -10,14 +10,15 @@
 use std::sync::Arc;
 
 use nw_content::slice_signals::SliceSignals;
-use nw_content::spell_slices::{SliceMark, SpellSlice};
+use nw_content::spell_slices::SpellSlice;
 use nw_content::tree_things::tree_thing;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 
-use super::SpellArea;
-use crate::mobs::{PlacedObject, SpawnMark, ThingOrder, turned_off};
+use super::{AreaHolder, SpellArea};
+use crate::mobs::{PlacedObject, SpawnMark, ThingOrder};
 use crate::world::SimWorld;
+use crate::world::slice_signals::Bringer;
 
 impl SimWorld {
     /// what the trees made this tick stands from `now_ms`. the things of the mobs whose reset
@@ -31,13 +32,21 @@ impl SimWorld {
         for order in self.mobs.take_thing_orders() {
             self.make_tree_thing(&order, now_ms);
         }
+        for (mob, asset) in self.mobs.take_let_go() {
+            self.let_thing_go(mob, &asset, now_ms);
+        }
     }
 
     /// the thing of `order` stands from `now_ms`; a spell without a time of its own takes the place
     /// of the one before it
     fn make_tree_thing(&mut self, order: &ThingOrder, now_ms: u64) {
         let place = (order.at, order.yaw_rad);
-        if self.bring_thing(&order.asset, place, order.mob, now_ms) {
+        let bringer = Bringer {
+            owner: order.by,
+            alone: order.alone,
+            ..Bringer::mob(order.mob)
+        };
+        if self.bring_thing(&order.asset, place, bringer, now_ms) {
             return;
         }
         let row = tree_thing(&order.asset)
@@ -109,6 +118,38 @@ impl SimWorld {
         }
     }
 
+    /// the effects that the walking thing `number` of `area` starts with cast their spells on it: the
+    /// homing shot of the naga leaves her poison trail. they go with the thing
+    pub(super) fn cast_start_effects(
+        &mut self,
+        number: u64,
+        area: &SpellArea,
+        slice: &SpellSlice,
+        now_ms: u64,
+    ) {
+        let (content, combat) = (Arc::clone(&self.content), Arc::clone(&self.combat.data));
+        let spells = self
+            .mobs
+            .start_effects_of(&slice.asset)
+            .filter_map(|effect| {
+                let spell = content
+                    .status_effects
+                    .by_id(effect)?
+                    .cast_spell
+                    .as_deref()?;
+                combat.spell_by_id(spell)
+            });
+        for spell in spells.collect::<Vec<_>>() {
+            let place = (area.centre, now_ms);
+            if let Some(own) = self.mob_spell_area(area.source, spell, None, place) {
+                self.open_spell_area(SpellArea {
+                    made_by: Some(number),
+                    ..own.held_by(AreaHolder::Target(number))
+                });
+            }
+        }
+    }
+
     /// the trees take in the thing `number` of `area`, that the tree of `by` made: it thinks when
     /// its `slice` has a tree
     pub(super) fn tree_thing_joins(
@@ -118,11 +159,7 @@ impl SimWorld {
         area: &SpellArea,
         slice: &SpellSlice,
     ) {
-        let mark = |mark: &SliceMark| SpawnMark {
-            at: turned_off(area.centre, area.yaw, mark.at),
-            yaw_rad: area.yaw + mark.yaw_rad,
-            share: mark.share,
-        };
+        let place = (area.centre, area.yaw);
         self.mobs.add_object(&PlacedObject {
             entity: number,
             asset: slice.asset,
@@ -130,23 +167,30 @@ impl SimWorld {
             yaw_rad: area.yaw,
             tags: slice.nw_tags.clone(),
             owner: Some(by),
-            marks: slice.marks.iter().map(mark).collect(),
+            marks: slice
+                .marks
+                .iter()
+                .map(|mark| SpawnMark::of(mark, place))
+                .collect(),
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nw_ai::data::Creature;
     use nw_content::combat::SpellPlace;
-    use nw_content::player_abilities::SpellRow;
+    use nw_content::player_abilities::{SpellRow, SpellTrail};
     use nw_content::spell_slices::SpellSlices;
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
     use nw_content::tree_things::{TREE_THINGS, TreeThing};
 
-    use super::super::tests::{MOB_AT, bomb, mob_spell, world_of};
+    use super::super::tests::{MOB_AT, bomb, mob_spell, world_of, world_with_ai};
     use super::*;
-    use crate::combat::test_support::test_source;
-    use crate::mob_ai::test_support::TEST_MOB_TABLE;
-    use crate::mobs::mob_entity;
+    use crate::combat::test_support::{TEST_MOB, test_source};
+    use crate::mob_ai::test_support::{TEST_MOB_TABLE, test_ai_data, test_ai_with};
+    use crate::mobs::{mob_entity, turned_off};
+    use crate::world::passives::tests::effect_row;
     use crate::world::tests::{NOW, test_spawn};
 
     const MANAGER: TreeThing = TREE_THINGS[0];
@@ -202,6 +246,7 @@ mod tests {
             asset: thing.asset,
             at: MOB_AT,
             yaw_rad: std::f32::consts::FRAC_PI_2,
+            alone: false,
         };
         world.make_tree_thing(&order, now_ms);
         run(world, now_ms);
@@ -237,6 +282,131 @@ mod tests {
 
         run(&mut world, NOW + LATER_MS);
         assert_eq!(world.mobs.objects_of(naga), [manager]);
+    }
+
+    /// Retail (658): the six storms of Imhotep's sands walk by themselves, 15.0 s
+    #[test]
+    fn a_thing_that_walks_is_no_place_of_its_boss() {
+        const SANDS: TreeThing = TREE_THINGS[7];
+        const LIVES_MS: u64 = 15_000;
+        assert!(SANDS.walks && !MANAGER.walks && !POINT.walks);
+        let imhotep = mob_entity(0);
+        let mut world = naga_world();
+        let content = Arc::make_mut(&mut world.content);
+        content.spell_slices = SpellSlices::parse(
+            &serde_json::json!({ "spells": [{
+                "spell": lowercase_crc32(SANDS.spell),
+                "asset": hex::encode(SANDS.asset),
+                "spell_component": null,
+                "ownership_component": null,
+                "position_component": 3,
+                "members": [],
+                "walk": { "component": 5, "run": { "speed_mps": 2.0, "accel_mps2": 2.0 } },
+                "unfilled": [],
+            }]})
+            .to_string(),
+        )
+        .expect("slices");
+        let row = SpellRow {
+            id: SANDS.spell.to_owned(),
+            duration_ms: i64::try_from(LIVES_MS).ok(),
+            ..bomb("Friend")
+        };
+        let mut combat = test_source();
+        combat
+            .mob_spells
+            .push(mob_spell(row, false, SpellPlace::default()));
+        world.combat = world_of(combat, test_spawn(MOB_AT.x)).combat;
+        let storm = made(&mut world, SANDS, imhotep, NOW);
+        assert!(world.mobs.objects_of(imhotep).is_empty());
+        let (from, _) = world.spell_walker_at(storm).expect("it walks");
+        for after_ms in (0..LIVES_MS).step_by(50) {
+            run(&mut world, NOW + after_ms);
+        }
+        let (at, _) = world.spell_walker_at(storm).expect("it still walks");
+        assert!(at.horizontal_distance(from) > 1.0, "{at:?}");
+        run(&mut world, NOW + LIVES_MS);
+        assert!(world.spell_walker_at(storm).is_none());
+    }
+
+    /// Retail (972, six of six homing shots of the naga): the trail opens 16 ms after the shot, with
+    /// the shot as its caster
+    #[test]
+    fn the_homing_shot_of_the_naga_leaves_her_trail_and_takes_it_away() {
+        const HOMING: TreeThing = TREE_THINGS[5];
+        const TRAIL: &str = "AI_Naga_AngryEarth_Poison_Trail";
+        const POOL: &str = "AI_Naga_AngryEarth_Poison_Trail_Pool";
+        const LIVES_MS: u64 = 10_000;
+        let mut data = test_ai_data();
+        data.archetypes[0].initial_effects = vec![data.intern(TRAIL)];
+        data.creatures.push(Creature {
+            asset: HOMING.asset,
+            archetype: 0,
+        });
+        data.creatures.sort_by_key(|creature| creature.asset);
+        let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
+
+        let mut source = test_source();
+        let shot = SpellRow {
+            id: HOMING.spell.to_owned(),
+            duration_ms: i64::try_from(LIVES_MS).ok(),
+            ..bomb("Friend")
+        };
+        let trail = SpellRow {
+            id: TRAIL.to_owned(),
+            duration_ms: Some(-1),
+            trail: Some(Box::new(SpellTrail {
+                step_m: 3.0,
+                dropped: Box::new(SpellRow {
+                    id: POOL.to_owned(),
+                    ..bomb("Enemy")
+                }),
+            })),
+            ..bomb("Friend")
+        };
+        for row in [shot, trail] {
+            let row = mob_spell(row, false, SpellPlace::default());
+            source.mob_spells.push(row);
+        }
+        let mut world = world_with_ai(source, test_spawn(MOB_AT.x), ai);
+        let content = Arc::make_mut(&mut world.content);
+        content.spell_slices = SpellSlices::parse(
+            &serde_json::json!({ "spells": [{
+                "spell": lowercase_crc32(HOMING.spell),
+                "asset": hex::encode(HOMING.asset),
+                "spell_component": null,
+                "ownership_component": null,
+                "position_component": 3,
+                "members": [],
+                "walk": { "component": 5 },
+                "unfilled": [],
+            }]})
+            .to_string(),
+        )
+        .expect("slices");
+        content.status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                cast_spell: Some(TRAIL.to_owned()),
+                ..effect_row(TRAIL)
+            }],
+            ..StatusEffectSource::default()
+        });
+        let homing = made(&mut world, HOMING, mob_entity(0), NOW);
+        let of = |world: &SimWorld, id: &str| -> Vec<SpellArea> {
+            let areas = world.spell_areas.iter();
+            areas.filter(|area| area.spell.id == id).cloned().collect()
+        };
+        let trails = of(&world, TRAIL);
+        assert_eq!(trails.len(), 1);
+        assert_eq!(trails[0].holder, AreaHolder::Target(homing));
+        run(&mut world, NOW + 1);
+        assert_eq!(of(&world, POOL).len(), 1, "the first at its place");
+        for after_ms in (50..=LIVES_MS).step_by(50) {
+            run(&mut world, NOW + after_ms);
+        }
+        assert!(world.spell_walker_at(homing).is_none());
+        assert!(of(&world, TRAIL).is_empty());
+        assert!(!of(&world, POOL).is_empty(), "the pools stand on");
     }
 
     #[test]

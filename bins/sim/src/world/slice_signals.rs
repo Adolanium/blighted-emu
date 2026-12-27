@@ -42,7 +42,7 @@ use nw_world::effect_areas::AreaRules;
 
 use super::SimWorld;
 use super::camps::put_member;
-use super::effect_areas::{Inside, step};
+use super::effect_areas::{Giver, Inside, step};
 use super::encounter_roots::{DELAY_DONE, EncounterObjects, EncounterRoots, timeline_version};
 use super::gates::{LoopPlace, seconds_ms, timeline_member};
 use crate::mobs::turned_off;
@@ -62,6 +62,8 @@ pub(super) struct SignalThing {
     by: Option<u64>,
     /// it came out for `sender`, and goes with that
     of_mob: bool,
+    /// it goes on without `sender`, whose death brought it
+    alone: bool,
     /// the player whose hit broke it
     breaker: Option<u64>,
     /// what it still does
@@ -74,6 +76,31 @@ pub(super) struct SignalThing {
     met: Vec<Vec<u64>>,
     /// the bodies in each of its areas
     inside: Vec<Vec<Inside<u64>>>,
+}
+
+/// who a thing comes out for
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bringer {
+    pub(super) sender: u64,
+    /// the mob or the thing whose tree, clip or slice brings it: that calls it, and has no other on
+    /// its place while it stands
+    pub(super) owner: u64,
+    /// the thing that it goes with
+    pub(super) by: Option<u64>,
+    /// the death of `sender` brings it, so it goes on without that
+    pub(super) alone: bool,
+}
+
+impl Bringer {
+    /// a living mob
+    pub(super) const fn mob(sender: u64) -> Self {
+        Self {
+            sender,
+            owner: sender,
+            by: None,
+            alone: false,
+        }
+    }
 }
 
 /// what set something off
@@ -171,6 +198,7 @@ impl SignalThing {
             sender,
             by,
             of_mob: false,
+            alone: false,
             breaker: None,
             due: Vec::new(),
             plays: BTreeMap::new(),
@@ -504,14 +532,18 @@ impl SimWorld {
     }
 
     /// the hit of player `breaker` broke object `number` at `now_ms`; when its slice says what that
-    /// does, that starts.
+    /// does, that starts, and its own tree stops. the mob whose clip holds it plays its break.
     ///
     /// Observed (404, 6 of 6 eyes): the boss loses its health 37 ms after the eye, the arm 53 ms
     pub(super) fn signal_thing_broken(&mut self, number: u64, breaker: u64, now_ms: u64) {
+        let bringer = self.mobs.master_of(number);
+        if let Some(asset) = self.encounter_objects.asset_of(number) {
+            self.mobs.thing_broke(bringer, &asset);
+        }
         if !self.encounter_objects.breaks_as_its_slice_says(number) {
             return;
         }
-        let bringer = self.mobs.master_of(number);
+        self.mobs.stop_object(number);
         let Some(at) = self.signal_thing(number, bringer, now_ms) else {
             return;
         };
@@ -577,9 +609,9 @@ impl SimWorld {
         }
     }
 
-    /// whether the mob or object that sent the last signal of `thing` is still here
+    /// whether the mob or object that sent the last signal of `thing` is still here, or not needed
     fn sender_stands(&self, thing: &SignalThing) -> bool {
-        self.stands(self.mobs.master_of(thing.sender))
+        thing.alone || self.stands(self.mobs.master_of(thing.sender))
     }
 
     /// whether `number` is here, and lives when it is a mob
@@ -686,7 +718,7 @@ impl SimWorld {
                 }
                 Deed::Pulse(volume) => {
                     let caster = self.mobs.master_of(thing.sender);
-                    let dying = matches!(source, Source::Dying(_));
+                    let dying = thing.alone || matches!(source, Source::Dying(_));
                     if let Some(entity) = volume.entity {
                         self.end_volume_by(thing.number, entity, now_ms);
                     }
@@ -757,7 +789,12 @@ impl SimWorld {
             return;
         }
         let (at, yaw_rad) = thing.place;
-        let by = (!spawn.stays).then_some(thing.number);
+        let bringer = Bringer {
+            sender: thing.sender,
+            owner: thing.sender,
+            by: (!spawn.stays).then_some(thing.number),
+            alone: thing.alone,
+        };
         let slices: Vec<&SignalChoice> = spawn.choices().collect();
         let mut free = Vec::new();
         let mut creatures: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -772,7 +809,7 @@ impl SimWorld {
             let picked = weighted(|total| self.dice.below(total), &slices, |slice| slice.share);
             let picked = picked.map_or(&spawn.first, |picked| *picked);
             if self.encounter_objects.is_kind(&picked.slice) {
-                self.thing_comes(&picked.slice, (at, yaw_rad), (thing.sender, by), now_ms);
+                self.thing_comes(&picked.slice, (at, yaw_rad), bringer, now_ms);
                 continue;
             }
             let floor_m = self.mob_ground.floor_at(at.x, at.y, at.z);
@@ -785,35 +822,57 @@ impl SimWorld {
         }
     }
 
-    /// an object of slice `slice` comes out at `place` for mob `sender` and starts what it does by
-    /// itself; it goes with the thing `by`, when it has one
+    /// an object of slice `slice` comes out at `place` for `bringer` and starts what it does by
+    /// itself. the orders of its mob reach it, and what its tree spawns has the level of that
     fn thing_comes(
         &mut self,
         slice: &str,
         place: (Position, f32),
-        (sender, by): (u64, Option<u64>),
+        bringer: Bringer,
         now_ms: u64,
-    ) {
+    ) -> Option<u64> {
+        let Bringer {
+            sender,
+            owner,
+            by,
+            alone,
+        } = bringer;
         let (at, yaw_rad) = place;
         let stands = [at.x, at.y, at.z];
-        let Some(number) = self.spawn_tree_object(slice, stands, yaw_rad.to_degrees(), None) else {
-            return;
-        };
+        let owner = (!alone).then_some(owner);
+        let number = self.spawn_tree_object(slice, stands, yaw_rad.to_degrees(), owner)?;
         let signals = self.encounter_objects.signals_of(number);
         let signals = signals.unwrap_or_default();
         let mut thing = SignalThing::new(number, Arc::clone(&signals), place, (sender, by), now_ms);
-        thing.of_mob = true;
+        thing.of_mob = !alone;
+        thing.alone = alone;
         thing.start(Source::Loads, &signals.loads, now_ms);
         self.signal_things.push(thing);
+        Some(number)
     }
 
-    /// the thing of slice asset `asset` that a move, a shot or a tree of `mob` brings comes out at
-    /// `place`, unless the mob is dead; `false` for a slice that is none ([`is_brought_thing`])
+    /// the oldest thing of slice asset `asset` that `mob` brought goes: its clip ended
+    pub(super) fn let_thing_go(&mut self, mob: u64, asset: &[u8; 16], now_ms: u64) {
+        let is_it = |thing: &SignalThing| {
+            let own = self.encounter_objects.asset_of(thing.number);
+            let of_it = thing.of_mob && self.mobs.master_of(thing.sender) == mob;
+            of_it && thing.by.is_none() && own == Some(*asset)
+        };
+        if let Some(at) = self.signal_things.iter().position(is_it) {
+            let mut thing = self.signal_things.remove(at);
+            self.take_away(thing.number, now_ms);
+            self.end_signal_thing(&mut thing, now_ms);
+        }
+    }
+
+    /// the thing of slice asset `asset` that a move, a shot, a tree or the death of a mob brings
+    /// comes out at `place` for `bringer`, unless that is dead and has to live; `false` for a slice
+    /// that is none ([`is_brought_thing`])
     pub(super) fn bring_thing(
         &mut self,
         asset: &[u8; 16],
         place: (Position, f32),
-        mob: u64,
+        bringer: Bringer,
         now_ms: u64,
     ) -> bool {
         let slice = self.encounter_objects.slice_of_asset(asset);
@@ -821,8 +880,11 @@ impl SimWorld {
             return false;
         };
         let slice = slice.to_owned();
-        if self.stands(self.mobs.master_of(mob)) {
-            self.thing_comes(&slice, place, (mob, None), now_ms);
+        let mob = self.mobs.master_of(bringer.sender);
+        if (bringer.alone || self.stands(mob))
+            && let Some(number) = self.thing_comes(&slice, place, bringer, now_ms)
+        {
+            self.raise_to(mob, number);
         }
         true
     }
@@ -901,7 +963,10 @@ impl SimWorld {
             reapply_ms: area.reapply_ms,
         };
         let done = step(&mut thing.inside[index], present, rules, self.server_ms);
-        self.give_bodies((&area.effects, &area.removes), thing.breaker, &done);
+        let giver = Giver::Level {
+            breaker: thing.breaker,
+        };
+        self.give_bodies((&area.effects, &area.removes), giver, &done);
     }
 }
 
@@ -1485,6 +1550,46 @@ mod tests {
         );
     }
 
+    /// a boss brings three things. his clip lets the oldest go, and the tombstone of the cryptkeeper
+    /// that his death brings stands on after him, as in retail, until its slice ends it
+    #[test]
+    fn a_clip_lets_one_go_and_the_thing_of_a_death_stands_on() {
+        const SHIELD: &str = "slices/characters/mage_arcane_shield.dynamicslice";
+        const TOMBSTONE: &str = "slices/characters/cryptkeeper_tombstone_minion.dynamicslice";
+        const STANDS_MS: u64 = 6_000;
+        let (shield, tombstone) = ([1; 16], [2; 16]);
+        let goes = serde_json::json!({ "loads": { "gone_ms": STANDS_MS } });
+        let mut world = world_with(&[(SHIELD, serde_json::json!({})), (TOMBSTONE, goes)]);
+        let boss = mob_entity(0);
+        let comes = |world: &mut SimWorld, asset: &[u8; 16], bringer: Bringer| {
+            assert!(world.bring_thing(asset, (MOB_AT, 0.0), bringer, NOW));
+            world.signal_things.last().expect("a thing").number
+        };
+        let first = comes(&mut world, &shield, Bringer::mob(boss));
+        let second = comes(&mut world, &shield, Bringer::mob(boss));
+        let of_death = Bringer {
+            alone: true,
+            ..Bringer::mob(boss)
+        };
+        let grave = comes(&mut world, &tombstone, of_death);
+        assert_eq!(world.mobs.objects_of(boss), [first, second]);
+        world.let_thing_go(boss, &tombstone, NOW);
+        world.let_thing_go(boss, &shield, NOW);
+        let stand = |world: &SimWorld| {
+            [first, second, grave].map(|number| world.encounter_objects.stands(number))
+        };
+        assert_eq!(stand(&world), [false, true, true]);
+
+        let mob = world.mobs.get_mut(boss).expect("the boss");
+        mob.health.take(u32::MAX);
+        assert!(world.bring_thing(&shield, (MOB_AT, 0.0), Bringer::mob(boss), NOW));
+        world.run_slice_signals(NOW + STANDS_MS - 1);
+        assert_eq!(stand(&world), [false, false, true]);
+        assert_eq!(world.signal_things.len(), 1, "none comes for the dead");
+        world.run_slice_signals(NOW + STANDS_MS);
+        assert_eq!(stand(&world), [false; 3]);
+    }
+
     /// retail (952): each wave of the storm of the brute admiral was one of the four slices of its
     /// alias, and each of the four came
     #[test]
@@ -1524,11 +1629,12 @@ mod tests {
         let mut world = world_with(&[]);
         world.encounter_objects = EncounterObjects::build(&tissue_table(&signals.to_string()));
         let (mob, at) = (mob_entity(0), (MOB_AT, 0.0));
+        let bringer = Bringer::mob(mob);
         assert!(
-            !world.bring_thing(&[2; 16], at, mob, NOW),
+            !world.bring_thing(&[2; 16], at, bringer, NOW),
             "a creature or a spell"
         );
-        assert!(world.bring_thing(&TISSUE_ASSET, at, mob, NOW));
+        assert!(world.bring_thing(&TISSUE_ASSET, at, bringer, NOW));
         let number = world.signal_things[0].number;
         world.encounter_objects.hurt(number, u32::MAX, NOW);
         world.signal_thing_broken(number, PLAYER, NOW);
@@ -1539,7 +1645,7 @@ mod tests {
         assert!(!world.encounter_objects.stands(number));
         let state = world.mobs.get_mut(mob).expect("the mob");
         state.health.take(u32::MAX);
-        assert!(world.bring_thing(&TISSUE_ASSET, at, mob, NOW));
+        assert!(world.bring_thing(&TISSUE_ASSET, at, bringer, NOW));
         assert!(world.signal_things.is_empty());
     }
 

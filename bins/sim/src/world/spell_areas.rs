@@ -25,10 +25,13 @@
 //! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]), and the things
 //! that a tree makes are areas of its mob ([`tree_things`]).
 
+mod effect_casts;
+mod effect_volumes;
 mod mob_buff_areas;
 mod pulses;
 mod rain;
 mod thrown;
+mod trail;
 mod tree_things;
 
 use bevy_ecs::entity::Entity;
@@ -37,6 +40,7 @@ use nw_content::combat::MobSpell;
 use nw_content::player_abilities::{SpellBlast, SpellRow};
 use nw_content::spell_slices::{SliceHealth, SpellSlice};
 use nw_content::town_props::ASSET_ID_LEN;
+use nw_content::tree_things::tree_thing;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Quat, Rigid};
 use nw_messages::buildables::{NO_OWNER_KIND, OwnerIdentification};
@@ -298,6 +302,12 @@ pub(super) struct SpellArea {
     ends_with_caster: bool,
     /// the mob or object whose tree made it ([`tree_things`])
     made_by: Option<u64>,
+    /// the mob and its effect that it goes with ([`effect_casts`])
+    while_effect: Option<(u64, u32)>,
+    /// who stands in its volumes that give effects
+    given: effect_volumes::GiftRuns,
+    /// how far its trail is
+    trailing: trail::Trailing,
 }
 
 impl SpellArea {
@@ -385,12 +395,18 @@ impl SpellArea {
         starts_ms: u64,
         hit_amount: f64,
     ) -> Self {
+        let mut own = spell.clone();
+        if matches!(caster, AreaCaster::Player { .. }) {
+            // a player's spell gives by its row and the areas of `effect_areas`
+            own.gifts.clear();
+            own.trail = None;
+        }
         Self {
             caster,
             holder: AreaHolder::Caster,
             held_off_m: [0.0; 3],
             source,
-            spell: spell.clone(),
+            spell: own,
             parent: None,
             centre,
             starts_ms,
@@ -413,6 +429,9 @@ impl SpellArea {
             pulsed: None,
             ends_with_caster: false,
             made_by: None,
+            while_effect: None,
+            given: effect_volumes::GiftRuns::default(),
+            trailing: trail::Trailing::default(),
         }
     }
 
@@ -428,6 +447,16 @@ impl SpellArea {
             },
             ..self
         }
+    }
+
+    /// whether its spell entity stands until the area ends it: its volumes or its trail do
+    fn stands_open(&self) -> bool {
+        self.spell.has_volumes() || self.spell.trail.is_some()
+    }
+
+    /// whether it leaves a trail and has no end of its own
+    fn is_endless(&self) -> bool {
+        self.spell.trail.is_some() && self.ends_ms == u64::MAX
     }
 
     /// The area opened by a shot that stuck to `holder`.
@@ -505,9 +534,11 @@ impl SpellArea {
     }
 
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
-    /// areas of its slice ([`super::effect_areas`]); `None` before its start and from its end.
+    /// areas of its slice ([`super::effect_areas`]); `None` before its start, from its end, and for
+    /// one that gives them by itself ([`effect_volumes`]).
     pub(super) fn open_slice(&self, now_ms: u64) -> Option<(u64, &str, u64, Position)> {
-        (self.starts_ms <= now_ms && now_ms < self.ends_ms).then_some((
+        let is_open = self.starts_ms <= now_ms && now_ms < self.ends_ms;
+        (is_open && self.spell.gifts.is_empty()).then_some((
             self.source,
             self.spell.id.as_str(),
             self.starts_ms,
@@ -719,6 +750,13 @@ impl SimWorld {
             let Some(area) = self.mob_spell_area(mob, &spell, cast.table.as_deref(), place) else {
                 continue;
             };
+            let area = SpellArea {
+                trailing: trail::Trailing {
+                    of_move: self.mobs.move_start_of(mob).filter(|_| area.is_endless()),
+                    ..trail::Trailing::default()
+                },
+                ..area
+            };
             let target = cast.target.filter(|_| spell.place.on_target);
             self.open_spell_area(match target {
                 Some((target, _)) => area.held_by(AreaHolder::Target(target)),
@@ -737,7 +775,13 @@ impl SimWorld {
         table: Option<&str>,
         place: (Position, u64),
     ) {
-        if let Some(area) = self.mob_spell_area(mob, spell, table, place) {
+        let Some(area) = self.mob_spell_area(mob, spell, table, place) else {
+            return;
+        };
+        let stands = |open: &SpellArea| {
+            open.is_endless() && open.source == mob && open.spell.id == area.spell.id
+        };
+        if !self.spell_areas.iter().any(stands) {
             self.open_spell_area(area);
         }
     }
@@ -761,8 +805,11 @@ impl SimWorld {
         let area = SpellArea::of_mob(mob, table, &spell.row, (centre, yaw), starts_ms, hit_amount);
         // one that its death casts stays
         let ends = spell.place.ends_with_caster && self.mob_lives(mob);
+        // a trail without an end goes as far as its mob
+        let endless = spell.row.trail.is_some() && spell.row.lasting_ms().is_none();
         Some(SpellArea {
-            ends_with_caster: ends || area.ends_with_caster,
+            ends_with_caster: ends || endless || area.ends_with_caster,
+            ends_ms: if endless { u64::MAX } else { area.ends_ms },
             ..area
         })
     }
@@ -774,7 +821,10 @@ impl SimWorld {
     fn area_owner_at(&mut self, area: &SpellArea) -> Option<Position> {
         match area.holder {
             AreaHolder::Caster => {}
-            AreaHolder::Target(target) => return self.target_at(target),
+            AreaHolder::Target(target) => {
+                let walker = self.spell_walker_at(target);
+                return self.target_at(target).or(walker.map(|(at, _)| at));
+            }
             AreaHolder::Friend(bits) => {
                 return Some(
                     self.world
@@ -851,7 +901,15 @@ impl SimWorld {
                 continue;
             }
             if area.entity.is_some_and(|number| self.thing_broke(number)) {
+                self.end_gifts(&area, now_ms);
                 self.clear_area(&area, &area.mobs_in, &area.players_in);
+                continue;
+            }
+            if area
+                .while_effect
+                .is_some_and(|held_by| !self.mob_holds(held_by))
+            {
+                self.end_mob_area(&area, now_ms);
                 continue;
             }
             if area.buff.is_some() {
@@ -862,7 +920,7 @@ impl SimWorld {
             }
             let mob_gone =
                 matches!(area.caster, AreaCaster::Mob { .. }) && !self.mob_lives(area.source);
-            let goes_on = area.pulses_end_ms().is_none() && !area.spell.pulses.is_empty();
+            let goes_on = area.pulses_end_ms().is_none() && area.spell.has_volumes();
             if mob_gone && (area.ends_with_caster || goes_on) {
                 self.end_mob_area(&area, now_ms);
                 continue;
@@ -896,6 +954,8 @@ impl SimWorld {
             results.extend(self.blast_pass(&mut area, now_ms));
             self.touch_pass(&mut area, now_ms);
             results.extend(self.pulse_pass(&mut area, now_ms));
+            self.gift_pass(&mut area, now_ms);
+            self.trail_pass(&mut area, now_ms);
             if !area.ended && now_ms >= area.ends_ms {
                 area.ended = true;
                 if area.spell.lasting_ms().is_some() && area.spell.clear_on_end {
@@ -905,10 +965,15 @@ impl SimWorld {
             }
             if !area.ended || now_ms < area.blasts_end_ms() || !area.pulses_over(now_ms) {
                 open.push(area);
-            } else if let Some(number) = area.entity.filter(|_| !area.spell.pulses.is_empty()) {
+                continue;
+            }
+            self.end_gifts(&area, now_ms);
+            if let Some(number) = area.entity.filter(|_| area.stands_open()) {
                 self.keep_spell_entity(number, now_ms);
             }
         }
+        // the trails opened some
+        open.append(&mut self.spell_areas);
         self.spell_areas = open;
         results.extend(self.tick_placed_traps(now_ms));
         results.extend(self.tick_pylons(now_ms));
@@ -922,6 +987,7 @@ impl SimWorld {
             self.stations.remove_camp(number);
             self.spell_things.retain(|thing| thing.number() != number);
             self.drop_spell_walker(number);
+            self.end_areas_by(number, now_ms);
             let mut players = self.world.query::<&mut Player>();
             for mut player in players.iter_mut(&mut self.world) {
                 player.abilities.instances.gone(number);
@@ -932,6 +998,7 @@ impl SimWorld {
 
     /// The mob of `area` is dead: the area and its effects go.
     fn end_mob_area(&mut self, area: &SpellArea, now_ms: u64) {
+        self.end_gifts(area, now_ms);
         self.clear_area(area, &area.mobs_in, &area.players_in);
         if let Some(number) = area.entity {
             self.keep_spell_entity(number, now_ms);
@@ -1238,25 +1305,32 @@ impl SimWorld {
         let until_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
+        // a mob's spell without a time of its own shows as long as its slice
+        let own_ms = area.spell.slice_life_ms.filter(|_| {
+            area.spell.lasting_ms().is_none() && matches!(area.caster, AreaCaster::Mob { .. })
+        });
+        let until_ms = until_ms.max(area.starts_ms.saturating_add(own_ms.unwrap_or_default()));
         // its spawners bring on their own clock, and what does not stay goes with it
         let held_ms = slice.signals.loads.held_ms();
         let until_ms = until_ms.max(now_ms.saturating_add(held_ms));
-        // the end of its volumes with a beat takes it down
-        let until_ms = if area.spell.pulses.is_empty() {
-            until_ms
-        } else {
+        // the end of its volumes or its trail takes it down
+        let until_ms = if area.stands_open() {
             u64::MAX
+        } else {
+            until_ms
         };
         let spawned = self.place_spell_entity(area, &slice, states, until_ms)?;
         if let Some(health) = &slice.health {
             let caster = (area.caster.clone(), area.centre);
             self.add_spell_thing(caster, &spawned, (health, born));
         }
-        if let Some(by) = area.made_by {
+        let walks = tree_thing(&slice.asset).is_some_and(|thing| thing.walks);
+        if let Some(by) = area.made_by.filter(|_| !walks) {
             self.tree_thing_joins(spawned.number, by, area, &slice);
         } else if !area.spell.attach_to_owner {
             let place = (area.centre, area.yaw);
             self.add_spell_walker(spawned.number, &slice, place, now_ms);
+            self.cast_start_effects(spawned.number, area, &slice, now_ms);
         }
         if SIPHON_SLICES.contains(&slice.asset) {
             self.spawn_siphon(area, facet_of_raw_id(&spawned.raw_id));
@@ -1847,6 +1921,8 @@ pub(super) mod tests {
             rain: None,
             touch: None,
             thrown: None,
+            gifts: Vec::new(),
+            trail: None,
         }
     }
 

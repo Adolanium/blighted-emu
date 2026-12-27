@@ -10,6 +10,7 @@
 use nw_ai::data::{OwnLink, SliceTriggerRef};
 use nw_ai::value::NameId;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::spell_slices::SliceMark;
 use nw_content::tree_things::{PLACED_MARKS, tree_thing};
 use nw_sim_core::{Ground, Position, Seen, weighted};
 
@@ -47,6 +48,25 @@ pub struct ThingOrder {
     pub at: Position,
     /// radians
     pub yaw_rad: f32,
+    /// the death of `mob` brings it, so it goes on without that
+    pub alone: bool,
+}
+
+/// a thing of this slice asset that this mob brought
+pub type LetGo = (u64, [u8; ASSET_ID_LEN]);
+
+impl ThingOrder {
+    /// the order for what a clip brings; `mob` and `by` are its fields of the same name
+    pub(super) const fn of(thing: BroughtThing, (mob, by): (u64, u64), alone: bool) -> Self {
+        Self {
+            mob,
+            by,
+            asset: thing.asset,
+            at: thing.at,
+            yaw_rad: thing.yaw_rad,
+            alone,
+        }
+    }
 }
 
 /// a signal that a tree sent to a thing, which it found by its tag (`TriggerRemoteEntity`)
@@ -132,6 +152,8 @@ pub(super) struct Sent {
     /// its orders to those it spawned
     pub(super) calls: Vec<u32>,
     pub(super) things: Vec<BroughtThing>,
+    /// the slice asset of each thing whose clip ended
+    pub(super) let_go: Vec<[u8; ASSET_ID_LEN]>,
     pub(super) creatures: Vec<BroughtThing>,
 }
 
@@ -146,12 +168,22 @@ impl Sent {
             launches: std::mem::take(&mut thought.launches),
             calls: std::mem::take(&mut thought.calls),
             things: std::mem::take(&mut thought.things),
+            let_go: std::mem::take(&mut thought.let_go),
             creatures: std::mem::take(&mut thought.creatures),
         }
     }
 }
 
 impl SpawnMark {
+    /// `mark` of the slice of a thing at `at` that is turned `yaw_rad`
+    pub fn of(mark: &SliceMark, (at, yaw_rad): (Position, f32)) -> Self {
+        Self {
+            at: turned_off(at, yaw_rad, mark.at),
+            yaw_rad: yaw_rad + mark.yaw_rad,
+            share: mark.share,
+        }
+    }
+
     /// the rolls that pick it
     #[allow(
         clippy::cast_possible_truncation,
@@ -298,10 +330,20 @@ impl Mobs {
             .retain(|entity, _| *entity >= PLACED_MARK_ENTITY_BASE || stands(*entity));
     }
 
-    /// the mob that `entity` fights for: the one an object comes from, else itself
+    /// the mob that `entity` fights for: the one an object comes from, also by way of another
+    /// object, else itself
     pub fn master_of(&self, entity: u64) -> u64 {
-        let owner = self.objects.get(&entity).and_then(|object| object.owner);
-        owner.unwrap_or(entity)
+        let owner_of = |entity: &u64| self.objects.get(entity).and_then(|object| object.owner);
+        std::iter::successors(Some(entity), owner_of)
+            .last()
+            .unwrap_or(entity)
+    }
+
+    /// the tree of `object` stops: a hit broke it
+    pub fn stop_object(&mut self, object: u64) {
+        if let Some(object) = self.objects.get_mut(&object) {
+            object.mind = None;
+        }
     }
 
     /// The objects that the slice of mob `owner` spawned.
@@ -390,7 +432,8 @@ impl Mobs {
         (wake_m, now_ms): (f32, u64),
     ) {
         let mut done = Vec::new();
-        for (entity, object) in &mut self.objects {
+        let minds = self.objects.iter_mut();
+        for (entity, object) in minds.filter(|(_, object)| object.mind.is_some()) {
             let seen: Vec<Seen> = players
                 .near(object.at)
                 .filter(|(_, position)| position.horizontal_distance(object.at) <= wake_m)
@@ -440,20 +483,28 @@ impl Mobs {
             self.call(from, order);
         }
         let mob = self.master_of(from);
-        let brought = sent.things.into_iter().map(|thing| ThingOrder {
-            mob,
-            by: from,
-            asset: thing.asset,
-            at: thing.at,
-            yaw_rad: thing.yaw_rad,
-        });
-        self.thing_orders.extend(brought);
+        let brought = sent.things.into_iter();
+        self.thing_orders
+            .extend(brought.map(|thing| ThingOrder::of(thing, (mob, from), false)));
+        self.let_go
+            .extend(sent.let_go.into_iter().map(|asset| (mob, asset)));
         for creature in sent.creatures {
-            let at = creature.at;
-            let z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
-            let place = (Position { z, ..at }, creature.yaw_rad);
-            self.bring_out(from, creature.asset, vec![place], now_ms);
+            self.bring_creature(from, creature, ground, now_ms);
         }
+    }
+
+    /// `creature` comes out for `owner`, on the floor
+    pub(super) fn bring_creature(
+        &mut self,
+        owner: u64,
+        creature: BroughtThing,
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) {
+        let at = creature.at;
+        let z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
+        let place = (Position { z, ..at }, creature.yaw_rad);
+        self.bring_out(owner, creature.asset, vec![place], now_ms);
     }
 
     /// where each of what `owner` spawns with `summon` comes out, and its turn: on the marks of
@@ -775,6 +826,23 @@ mod tests {
         }
         assert!(mobs.take_thing_orders().is_empty());
         assert_eq!(mobs.living_minions().get(&mob_entity(0)), Some(&2));
+    }
+
+    /// Horus' doom manager brings his dooms: each is a thing of the manager and fights for him
+    #[test]
+    fn a_thing_of_a_thing_fights_for_the_mob() {
+        const DOOM: u64 = ENTITY + 1;
+        let mut mobs = mobs_with(cannon_data(), LookAssets::new(), 0.0);
+        let horus = mob_entity(0);
+        mobs.add_object(&cannon(Some(horus)));
+        mobs.add_object(&PlacedObject {
+            entity: DOOM,
+            ..cannon(Some(ENTITY))
+        });
+        assert_eq!(mobs.objects_of(horus), [ENTITY]);
+        assert_eq!(mobs.objects_of(ENTITY), [DOOM]);
+        assert_eq!(mobs.master_of(DOOM), horus);
+        assert_eq!(mobs.master_of(horus), horus);
     }
 
     /// the marks of the vent manager of Tempest's Heart from its place (`m_minionSpawnerEntity`),

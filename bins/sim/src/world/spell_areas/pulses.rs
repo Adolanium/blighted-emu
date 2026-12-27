@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The volumes of a spell's slice that hit at a beat ([`PulseVolume`]): the areas of the bosses, the
 //! spinning swords of a player, and the grave digger's siphon, which an effect of the mob casts
-//! (`CastSpell`): it hangs on the mob, turns with it and goes with the effect. The effects whose
-//! spells have no such volume cast nothing here.
+//! ([`super::effect_casts`]): it hangs on the mob, turns with it and goes with the effect.
 //!
 //! Observed (retail, 45 spells): a target is hit as soon as the volume is on and holds it, then at
 //! each beat of the volume; one that leaves and comes back starts anew. 33 siphons in 24
@@ -16,9 +15,8 @@
 //! `Rune_SpinningSwords_AttachedToPlayer` hit once, then each 0.7 s.
 
 use nw_content::player_abilities::{
-    PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+    GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
 };
-use nw_content::status_effects::StatusEffectRule;
 use nw_formats::rigid::Rigid;
 use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_world::territory_areas::polygon_holds;
@@ -36,7 +34,7 @@ const HALF: f32 = 0.5;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Pulses {
     /// The effect that casts the spell (CRC-32 of its lowercase id).
-    effect: u32,
+    pub(super) effect: u32,
 }
 
 /// A target in a volume with a beat.
@@ -101,8 +99,14 @@ fn in_prism((corners, height_m): (&[[f32; 2]], f32), frame: &Rigid, feet: Positi
     across.hypot(rise) <= PLAYER_RADIUS_M
 }
 
+/// whether a volume that comes on at `from_ms` of its spell came on since `was_ms`, the last tick
+/// (`None`: there was none), and until `until_ms`
+pub(super) fn came_on(from_ms: u64, was_ms: Option<u64>, until_ms: u64) -> bool {
+    from_ms <= until_ms && was_ms.is_none_or(|was_ms| from_ms > was_ms)
+}
+
 /// A volume from the last tick to this one, in the world.
-enum Placed<'a> {
+pub(super) enum Placed<'a> {
     Prism {
         ground: (&'a [[f32; 2]], f32),
         frame: Rigid,
@@ -112,7 +116,7 @@ enum Placed<'a> {
 
 impl<'a> Placed<'a> {
     /// `shape` that goes from `from` to `to`; `None` for one that its spell gave none.
-    fn of(shape: &'a PulseShape, from: Rigid, to: Rigid) -> Option<Self> {
+    pub(super) fn of(shape: &'a PulseShape, from: Rigid, to: Rigid) -> Option<Self> {
         match shape {
             PulseShape::OfItsSpell => None,
             PulseShape::Prism { corners, height_m } => Some(Self::Prism {
@@ -165,7 +169,7 @@ impl<'a> Placed<'a> {
 impl SpellArea {
     /// Its volumes with a beat end at `now_ms`.
     pub(super) fn pulses_over(&self, now_ms: u64) -> bool {
-        self.spell.pulses.is_empty() || self.pulses_end_ms().is_some_and(|end_ms| now_ms >= end_ms)
+        !self.spell.has_volumes() || self.pulses_end_ms().is_some_and(|end_ms| now_ms >= end_ms)
     }
 
     /// When its volumes with a beat end; `None` for as long as its caster lives. A player's end
@@ -190,48 +194,9 @@ impl SpellArea {
 }
 
 impl SimWorld {
-    /// Opens the spell that `effect` casts as it comes on mob `mob` at `now_ms`; one that is still
-    /// open stays as it is.
-    pub(in crate::world) fn cast_effect_spell(
-        &mut self,
-        mob: u64,
-        effect: &StatusEffectRule,
-        now_ms: u64,
-    ) {
-        let data = std::sync::Arc::clone(&self.combat.data);
-        let Some(spell) = effect
-            .cast_spell
-            .as_deref()
-            .and_then(|spell| data.spell_by_id(spell))
-            .filter(|spell| !spell.row.pulses.is_empty())
-        else {
-            return;
-        };
-        let open = |area: &SpellArea| {
-            area.source == mob
-                && matches!(&area.buff, Some(BuffArea::Pulses(own)) if own.effect == effect.crc)
-        };
-        if self.spell_areas.iter().any(open) {
-            return;
-        }
-        let Some(at) = self.mobs.get(mob).map(|state| state.position) else {
-            return;
-        };
-        let Some(area) = self.mob_spell_area(mob, spell, None, (at, now_ms)) else {
-            return;
-        };
-        self.open_spell_area(SpellArea {
-            buff: Some(BuffArea::Pulses(Pulses { effect: effect.crc })),
-            // The end of the effect ends it.
-            ends_ms: u64::MAX,
-            ..area
-        });
-    }
-
     /// Whether mob `mob` lives and holds the effect that casts `pulses`.
     pub(super) fn holds_pulses(&self, mob: u64, pulses: &Pulses) -> bool {
-        let held = self.mob_effects.get(&mob);
-        held.is_some_and(|held| held.holds(pulses.effect)) && self.mob_lives(mob)
+        self.mob_holds((mob, pulses.effect))
     }
 
     /// Whether mob `mob` is here and alive.
@@ -242,7 +207,7 @@ impl SimWorld {
     }
 
     /// Where `area` is and how it is turned now: one that hangs on its owner turns with it.
-    fn area_frame(&self, area: &SpellArea) -> Rigid {
+    pub(super) fn area_frame(&self, area: &SpellArea) -> Rigid {
         if let Some(rotation) = area.turn {
             let Position { x, y, z } = area.centre;
             return Rigid {
@@ -292,7 +257,10 @@ impl SimWorld {
             return;
         }
         let SliceTouch {
-            pulses, gone_ms, ..
+            pulses,
+            gifts,
+            gone_ms,
+            ..
         } = *touch;
         let later = |at_ms: u64| at_ms.saturating_add(since_ms);
         area.spell
@@ -301,6 +269,13 @@ impl SimWorld {
                 from_ms: later(volume.from_ms),
                 until_ms: volume.until_ms.map(later),
                 ..volume
+            }));
+        area.spell
+            .gifts
+            .extend(gifts.into_iter().map(|gift| GiftVolume {
+                from_ms: later(gift.from_ms),
+                until_ms: gift.until_ms.map(later),
+                ..gift
             }));
         let life_ms = area.spell.slice_life_ms;
         area.spell.slice_life_ms = Some(life_ms.unwrap_or(u64::MAX).min(later(gone_ms)));
@@ -329,13 +304,11 @@ impl SimWorld {
             let (was_ms, is_ms) = (since_ms(last_ms), since_ms(now_ms));
             // the volumes with one hit that came on since the last tick, one at the end too
             let until_ms = end_ms.map_or(is_ms, |end_ms| since_ms(end_ms).min(is_ms));
-            let comes_on = |volume: &PulseVolume| {
-                volume.from_ms <= until_ms && (last.is_none() || volume.from_ms > was_ms)
-            };
+            let last_tick_ms = last.is_some().then_some(was_ms);
             for (index, volume) in volumes.iter().enumerate() {
                 let hits_now = match volume.every_ms {
                     Some(_) => !over && volume.is_on(is_ms),
-                    None => comes_on(volume),
+                    None => came_on(volume.from_ms, last_tick_ms, until_ms),
                 };
                 let met = if hits_now {
                     let pose =
@@ -504,7 +477,7 @@ impl SimWorld {
 
     /// The targets of `hits` for `caster` that `placed` meets: its foes are the players for a mob,
     /// the mobs and its PvP foes for a player.
-    fn targets_met(
+    pub(super) fn targets_met(
         &mut self,
         caster: &AreaCaster,
         hits: &PulseTargets,

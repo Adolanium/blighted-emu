@@ -6113,6 +6113,8 @@ pub(super) mod tests {
                 rain: None,
                 touch: None,
                 thrown: None,
+                gifts: Vec::new(),
+                trail: None,
             },
             ranged: false,
             table: None,

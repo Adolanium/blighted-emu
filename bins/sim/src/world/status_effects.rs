@@ -21,7 +21,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::{EffectRepeat, PlayerStatusEffect};
 use nw_content::item_rules::Consumable;
-use nw_content::passive_abilities::{EffectMatch, Trigger};
+use nw_content::passive_abilities::{EffectMatch, Trigger, runs_on_mob_events};
 use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
 use nw_formats::mannequin::StatusTest;
@@ -227,6 +227,8 @@ struct Held {
     hits_taken: u32,
     /// What a save and a handoff keep of it: set for a used consumable's effect.
     kept: Option<Kept>,
+    /// the held effect whose ability gives it ([`StatusEffectRule::on_equip`])
+    given_by: Option<u32>,
 }
 
 impl Held {
@@ -393,6 +395,11 @@ pub(super) struct StatusEffects {
 impl StatusEffects {
     fn index(&self, crc: u32) -> Option<usize> {
         self.held.iter().position(|held| held.crc == crc)
+    }
+
+    /// Who applied the held effect `crc` last, by number.
+    pub(super) fn source_of(&self, crc: u32) -> Option<u64> {
+        self.index(crc).map(|index| self.held[index].source)
     }
 
     /// Whether it holds effect `crc`.
@@ -611,6 +618,7 @@ impl StatusEffects {
                 ends_record: ends_record(ends_ms),
                 hits_taken: 0,
                 kept: None,
+                given_by: None,
             }),
         }
         self.changed = true;
@@ -748,6 +756,7 @@ impl StatusEffects {
                 status_id: rule.id.clone(),
                 runs_offline: rule.runs_offline,
             }),
+            given_by: None,
         });
         self.changed = true;
         true
@@ -1231,27 +1240,72 @@ impl StatusEffects {
         changes
     }
 
+    /// Takes off, at server time `now_ms`, the effects of the abilities that their holder lost, and
+    /// those of an ability that are over, before their last change. Observed (retail, the second
+    /// spin of the siren, three rounds of each): four gusts 0.2 s apart in 1.1 s, those of `_B` to
+    /// `_E`; `_A` has its one change at its end (0.1 s), `_F` as its ability ends (1.0 s)
+    fn end_given(&mut self, now_ms: u64) {
+        let is_over = |held: &Held| held.over_ms().is_some_and(|over| over <= now_ms);
+        let stays: Vec<u32> = self
+            .held
+            .iter()
+            .filter(|held| !is_over(held))
+            .map(|held| held.crc)
+            .collect();
+        let count = self.held.len();
+        self.held.retain(|held| {
+            held.given_by
+                .is_none_or(|giver| stays.contains(&giver) && !is_over(held))
+        });
+        self.changed |= self.held.len() != count;
+    }
+
+    /// The effects that came on the mob since the last call, one per application, with those their
+    /// abilities give it at server time `now_ms` ([`StatusEffectRule::on_equip`]).
+    fn take_equipped(&mut self, rules: &StatusEffectRules, now_ms: u64) -> Vec<u32> {
+        let mut applied = self.take_applied();
+        let mut next = 0;
+        while let Some(&giver) = applied.get(next) {
+            let is_new = !applied[..next].contains(&giver);
+            next += 1;
+            let Some(rule) = rules.get(giver).filter(|_| is_new) else {
+                continue;
+            };
+            let Some(source) = self.source_of(giver) else {
+                continue;
+            };
+            for given in &rule.on_equip {
+                self.add(rules, *given, Application::plain(source), now_ms);
+                if let Some(index) = self.index(*given) {
+                    self.held[index].given_by = Some(giver);
+                }
+            }
+            applied.extend(self.take_applied());
+        }
+        applied
+    }
+
     /// One step of a living mob of `max_health` at server time `now_ms`: its vitals changes
-    /// ([`Self::tick`]) and what became of its effects.
+    /// ([`Self::tick`]), the effects that came on it since the last step, and what became of them.
     pub(super) fn step(
         &mut self,
         rules: &StatusEffectRules,
         now_ms: u64,
         max_health: f64,
-    ) -> (Vec<VitalsTick>, Stepped) {
+    ) -> (Vec<VitalsTick>, Vec<u32>, Stepped) {
         if self.held.is_empty() {
-            return (Vec::new(), Stepped::Gone);
+            return (Vec::new(), Vec::new(), Stepped::Gone);
         }
-        // No ability of a mob runs on an effect that was put on it.
-        self.take_applied();
+        self.end_given(now_ms);
         let ticks = self.tick(rules, now_ms, max_health);
+        let applied = self.take_equipped(rules, now_ms);
         // no state goes out for a mob, so only this reads its flag
         let stepped = if std::mem::take(&mut self.changed) {
             Stepped::Changed
         } else {
             Stepped::Same
         };
-        (ticks, stepped)
+        (ticks, applied, stepped)
     }
 
     /// Whether held effect `crc`, which the holder's script put on, is over in its input record
@@ -2237,9 +2291,8 @@ impl SimWorld {
     /// mob's (so that they change its damage and show to the clients), and ends those they took
     /// off; an effect that ends so adds its `OnEndStatusEffect` (Inferred from the stagger's
     /// `AI_Staggered_Tracker`, which `Reaction_Staggered` removes on exit and whose follow-up
-    /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered"). An effect
-    /// that comes on casts its spell at `now_ms` ([`SimWorld::cast_effect_spell`]).
-    pub(super) fn add_tree_statuses(&mut self, now_ms: u64) {
+    /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered").
+    pub(super) fn add_tree_statuses(&mut self) {
         let changes = self.mobs.take_status_changes();
         if changes.is_empty() {
             return;
@@ -2259,7 +2312,9 @@ impl SimWorld {
                     Application::plain(mob),
                     server_ms,
                 );
-                self.cast_effect_spell(mob, rule, now_ms);
+                if self.mobs.own_abilities(mob).any(runs_on_mob_events) {
+                    self.mob_effects.holds_own_ability(mob);
+                }
             } else if let Some(held) = self.mob_effects.get_mut(&mob) {
                 held.end(rules, rule.crc, mob, server_ms);
             }
@@ -2447,7 +2502,8 @@ impl SimWorld {
 
     /// The effects of the mobs at `now_ms`: dead and gone mobs lose theirs; damage over time
     /// lands as hits of the player that applied it, who gets a 2071 with the status-effect flag;
-    /// a heal heals the mob.
+    /// a heal heals the mob. An effect that came on a mob casts its spell
+    /// ([`SimWorld::cast_mob_effects`]) and fires its abilities ([`SimWorld::run_mob_applied`]).
     fn tick_mob_effects(&mut self, now_ms: u64) {
         self.run_mob_events(now_ms);
         let server_ms = self.server_ms;
@@ -2458,18 +2514,27 @@ impl SimWorld {
         }
         let mobs = &self.mobs;
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
+        let mut came: Vec<(u64, Vec<u32>)> = Vec::new();
         self.mob_effects.step_due(rules, server_ms, |mob, effects| {
             let Some(alive) = mobs.get(mob).filter(|mob| !mob.health.is_dead()) else {
                 return Stepped::Gone;
             };
-            let (ticks, stepped) = effects.step(rules, server_ms, alive.health.max().into());
+            let (ticks, applied, stepped) =
+                effects.step(rules, server_ms, alive.health.max().into());
             due.extend(ticks.into_iter().map(|tick| (mob, tick)));
+            if !applied.is_empty() {
+                came.push((mob, applied));
+            }
             stepped
         });
         let holders = &self.mob_effects;
         self.mob_passives.retain(|mob, _| holders.contains_key(mob));
         for (mob, tick) in due {
             self.mob_vitals_tick(mob, tick, now_ms);
+        }
+        for (mob, applied) in came {
+            self.cast_mob_effects(mob, &applied, now_ms);
+            self.run_mob_applied(mob, &applied, now_ms);
         }
     }
 

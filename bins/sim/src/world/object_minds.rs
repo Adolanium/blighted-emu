@@ -19,7 +19,7 @@ use crate::mobs::{OwnThing, PlacedObject};
 
 impl SimWorld {
     /// Spawns an encounter object of slice `slice` at `at`, turned `yaw_deg`, for mob `owner`
-    /// when its slice did it; the trees of the mobs take it in.
+    /// when that brought it; the trees of the mobs take it in.
     pub(super) fn spawn_tree_object(
         &mut self,
         slice: &str,
@@ -30,6 +30,9 @@ impl SimWorld {
         let entity = self.encounter_objects.spawn(slice, at, yaw_deg)?;
         let [x, y, z] = at;
         let yaw_rad = yaw_deg.to_radians();
+        let marks = self
+            .encounter_objects
+            .marks_of(slice, (Position { x, y, z }, yaw_rad));
         let look = self
             .encounter_objects
             .tree_look(slice, Position { x, y, z }, yaw_rad);
@@ -41,7 +44,7 @@ impl SimWorld {
                 yaw_rad,
                 tags: tags.to_vec(),
                 owner,
-                marks: Vec::new(),
+                marks,
             });
         }
         Some(entity)
@@ -159,13 +162,25 @@ impl SimWorld {
         self.stand_own_things(mob, &things, stand);
     }
 
-    /// `thing` with vitals has the level of `mob`, which brings it
-    fn raise_to(&mut self, mob: u64, thing: u64) {
+    /// new `thing` with vitals has the level of `mob`, which brings it, and the minion row of that
+    /// when its slice shows it.
+    ///
+    /// Observed (retail): the mines of the acolytes at 45, 50, 60, 70 and 75 have five rows; the
+    /// pylons of Isabella stood at 60 and 75, the tissues at 40 and 75, the roots of the mammoth at
+    /// 17 and 70, as their boss
+    pub(super) fn raise_to(&mut self, mob: u64, thing: u64) {
         let vitals = self.encounter_objects.vitals_source(thing);
-        let raised = vitals.zip(self.mobs.level(mob));
-        let Some(((_, vitals_id, own), level)) = raised.filter(|((.., own), to)| own != to) else {
+        let Some(((_, own_id, own), level)) = vitals.zip(self.mobs.level(mob)) else {
             return;
         };
+        let asset = self.encounter_objects.asset_of(thing);
+        let minion = asset
+            .zip(self.mobs.vitals_of(mob))
+            .and_then(|(asset, caster)| self.mobs.ai().summoned_vitals(&asset, caster));
+        let vitals_id = minion.unwrap_or(own_id);
+        if (vitals_id, level) == (own_id, own) {
+            return;
+        }
         if let Some(health) = self.mobs.full_health_of(vitals_id, level) {
             tracing::debug!(
                 thing,
@@ -174,7 +189,8 @@ impl SimWorld {
                 health,
                 "a mob's own thing takes its level"
             );
-            self.encounter_objects.raise(thing, level, health);
+            self.encounter_objects
+                .raise(thing, (vitals_id, level), health);
         }
     }
 

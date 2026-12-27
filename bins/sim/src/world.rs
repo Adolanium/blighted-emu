@@ -3692,7 +3692,7 @@ impl SimWorld {
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
         self.move_hung_things();
-        self.add_tree_statuses(now_ms);
+        self.add_tree_statuses();
         self.cast_mob_spells(now_ms);
         self.make_tree_things(now_ms);
         intents
