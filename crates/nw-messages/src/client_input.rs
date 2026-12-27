@@ -33,8 +33,8 @@
 
 use std::time::Duration;
 
-pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::ClientControls;
+pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::entity_ids::facet_of_raw_id;
 use crate::position::{height_from_raw, height_to_raw};
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
@@ -353,6 +353,9 @@ pub const OPEN_ARENA_MENU_KIND: u8 = 66;
 /// The interaction kind of the key a player puts in a key arena (`InteractionUIActions` value 68,
 /// `UseArenaItem`): the button of the `arenaentermenu`.
 pub const USE_ARENA_ITEM_KIND: u8 = 68;
+/// The interaction kind of an object that takes an item (`InteractionUIActions` value 53,
+/// `InteractWithItemCost`).
+pub const INTERACT_WITH_ITEM_COST_KIND: u8 = 53;
 /// The interaction kind of a rest at a camp (`InteractionUIActions` value 48,
 /// `ModifyStatusEffect`; its one option in the client's list is `RestAtCamp`). Observed:
 /// `everfall_war` 80.766 s and 209.711 s, `@TentT2_MasterName`.
@@ -547,6 +550,34 @@ impl Bit8 {
     /// Returns [`MessageError::CountTooLarge`] when `name` is longer than the decoder's longest
     /// string (`MAX_STRING`).
     pub fn of_interaction(request: InteractionRequest, name: &[u8]) -> Result<Self, MessageError> {
+        let shape = KindShape::of(request.kind);
+        let shape = InteractionShape {
+            second_kind: if shape.names_kind {
+                request.kind
+            } else {
+                NO_SECOND_KIND
+            },
+            step_15: shape.step_15,
+            action: InteractionAction {
+                item: 0,
+                count: 0,
+                action: shape.action_crc,
+            },
+        };
+        Self::of_shape(request, name, shape)
+    }
+
+    /// The long body of interaction `request` with the object named `name`, as
+    /// [`Bit8::of_interaction`] lays it out, for a kind whose fields the object sets: `shape`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bit8::of_interaction`].
+    pub fn of_shape(
+        request: InteractionRequest,
+        name: &[u8],
+        shape: InteractionShape,
+    ) -> Result<Self, MessageError> {
         const EMPTY: u64 = 0;
         let name_len = u64::try_from(name.len()).unwrap_or(u64::MAX);
         if name_len > MAX_STRING {
@@ -555,25 +586,19 @@ impl Bit8 {
                 limit: MAX_STRING,
             });
         }
-        let shape = KindShape::of(request.kind);
         let gatherable = request.gatherable.unwrap_or_default();
-        let second_kind = if shape.names_kind {
-            request.kind
-        } else {
-            NO_SECOND_KIND
-        };
         let mut writer = Writer::new();
         writer
             .bytes(&request.target)
             .u64(request.target_entity)
             .u64(request.interaction)
             .u8(request.kind)
-            .u8(second_kind)
+            .u8(shape.second_kind)
             .u64(request.target_entity)
             .u32(gatherable)
             .prefixed(EMPTY)?
             .bytes(&[0; LONG_AFTER_NAME_LEN])
-            .boolean(shape.names_kind)
+            .boolean(shape.second_kind == request.kind)
             .prefixed(name_len)?
             .bytes(name);
         for _ in 1..LONG_STRINGS_11_TO_14 {
@@ -583,8 +608,9 @@ impl Bit8 {
             .f32(shape.step_15)
             .boolean(false)
             .boolean(false)
-            .bytes(&[0; LONG_COUNTERS_BEFORE_ACTION])
-            .u32(shape.action_crc)
+            .u32(shape.action.item)
+            .u8(shape.action.count)
+            .u32(shape.action.action)
             .bytes(&[0; LONG_COUNTERS_AFTER_ACTION])
             .prefixed(EMPTY)?
             .u32(0)
@@ -723,6 +749,19 @@ pub struct InteractionAction {
     pub count: u8,
     /// The CRC-32 of the lowercase action name.
     pub action: u32,
+}
+
+/// The fields of a bit-8 body that the object sets for the kinds with no one retail shape
+/// ([`Bit8::of_shape`]): the nine retail uses of [`INTERACT_WITH_ITEM_COST_KIND`] have three.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractionShape {
+    /// The second kind (step 5). The flag of step 10 is set when it is the kind itself (Observed:
+    /// every retail body of the kinds 53 and 76).
+    pub second_kind: u8,
+    /// The `f32` of step 15. Its meaning is Unknown.
+    pub step_15: f32,
+    /// Steps 19 to 25.
+    pub action: InteractionAction,
 }
 
 /// One record (`FUN_142a25d90`). `None` means the field is not in the record.
@@ -2998,10 +3037,13 @@ mod tests {
         );
         const STONE_BEAR: u32 = 0xe861_084d;
         const ADD_STONE_BEAR: u32 = 0x2b33_9e09;
-        const USE_KIND: u8 = 53;
         const ONE: u8 = 1;
+        const CIRCLE_KIND: u8 = 76;
         let bit_8 = Bit8::Body(hex::decode(RETAIL).expect("hex"));
-        assert_eq!(bit_8.interaction().expect("a request").kind, USE_KIND);
+        assert_eq!(
+            bit_8.interaction().expect("a request").kind,
+            INTERACT_WITH_ITEM_COST_KIND
+        );
         assert_eq!(
             bit_8.interaction_name().as_deref(),
             Some(&b"@ui_outpost_rush_summoning_circle"[..])
@@ -3017,6 +3059,16 @@ mod tests {
         let Bit8::Body(body) = &bit_8 else {
             unreachable!("a body")
         };
+        let built = Bit8::of_shape(
+            bit_8.interaction().expect("a request"),
+            &bit_8.interaction_name().expect("a name"),
+            InteractionShape {
+                second_kind: CIRCLE_KIND,
+                step_15: 1.0,
+                action: bit_8.interaction_action().expect("an action"),
+            },
+        );
+        assert_eq!(built, Ok(Bit8::Body(with_facet_entity_again(body))));
         let cut = Bit8::Body(body[..NAME_LENGTH_AT].to_vec());
         assert_eq!(cut.interaction_action(), None, "too short for the action");
         assert_eq!(
