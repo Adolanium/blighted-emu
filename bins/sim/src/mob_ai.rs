@@ -59,9 +59,9 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectActivity, FragmentVariant,
-    Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach,
-    ProcWindow, SliceTriggerRef,
+    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectActivity, EffectRemoval,
+    FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
+    NavConfig, OutOfReach, ProcWindow, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -1856,10 +1856,10 @@ pub struct NearMob {
 /// instance's mutation), as its tree and its body read them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeldEffects {
-    /// The effect ids.
-    pub effects: Vec<String>,
-    /// Their `EffectCategories` (lower case).
-    pub categories: Vec<String>,
+    /// The effect ids, each with its stacks.
+    pub effects: Vec<(String, u32)>,
+    /// Their `EffectCategories` (lower case), each with the stacks of its effect.
+    pub categories: Vec<(String, u32)>,
     /// What they keep the mob from doing.
     pub control: Control,
     /// The sum of their `StaminaRate`: its guard's regen is `1 +` this times the plain one
@@ -1878,9 +1878,17 @@ pub struct HeldEffects {
 impl HeldEffects {
     /// Whether `effect` is among them.
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.effects
-            .iter()
-            .any(|held| held.eq_ignore_ascii_case(effect))
+        self.effect_stacks(effect) > 0
+    }
+
+    /// How many stacks of `effect` they are; 0 without it.
+    pub fn effect_stacks(&self, effect: &str) -> u32 {
+        stacks_in(&self.effects, effect)
+    }
+
+    /// How many stacks the effects of `category` have together.
+    pub fn category_stacks(&self, category: &str) -> u32 {
+        stacks_in(&self.categories, category)
     }
 
     /// The multiple of a mob's move speeds: one plus the held `MoveSpeedMod`s, at least 0
@@ -1889,6 +1897,23 @@ impl HeldEffects {
     pub fn speed_scale(held: Option<&Self>) -> f32 {
         held.map_or(1.0, |held| (1.0 + held.move_speed_mod).max(0.0))
     }
+}
+
+/// The stacks of `name` in `held`, in any letter case.
+fn stacks_in(held: &[(String, u32)], name: &str) -> u32 {
+    held.iter()
+        .filter(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|(_, stacks)| stacks)
+        .sum()
+}
+
+/// What a tree or a move of a mob does to a status effect on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectChange {
+    /// It puts the effect on: one more stack.
+    On,
+    /// It takes the effect off.
+    Off(EffectRemoval),
 }
 
 /// Those a mob's tree can act on in one step, the mob's own entity and the ground under them.
@@ -2081,7 +2106,7 @@ struct MindState {
     aim: Option<Aim>,
     /// The status effects its tree put on it (`true`) or took off it since the last
     /// [`TreeMind::take_status_changes`] (`StatusEffectDecorator`).
-    status_changes: Vec<(NameId, bool)>,
+    status_changes: Vec<(NameId, EffectChange)>,
     /// The death that a move gave it since the last [`TreeMind::take_death`].
     death: Option<DeathActivity>,
     /// The orders that its moves gave to those it called since the last
@@ -3042,13 +3067,13 @@ impl MindState {
         }
     }
 
-    /// An action puts status effect `effect` on the mob (`on`), for the world to hold, or takes
-    /// it off, also when its slice gave it (`AI_Enable_Stagger`).
-    fn change_effect(&mut self, effect: NameId, on: bool) {
-        if !on {
+    /// An action puts status effect `effect` on the mob, for the world to hold, or takes it off,
+    /// also when its slice gave it (`AI_Enable_Stagger`).
+    fn change_effect(&mut self, effect: NameId, change: EffectChange) {
+        if matches!(change, EffectChange::Off(_)) {
             self.statuses.retain(|known| *known != effect);
         }
-        self.status_changes.push((effect, on));
+        self.status_changes.push((effect, change));
     }
 
     /// The attack it plays ends at `now_ms`: its damage windows, its homing clips, its root motion
@@ -3255,6 +3280,17 @@ impl MindState {
         let far_m = self.vision(ai, false).map_or(0.0, |(_, distance)| distance);
         (at.horizontal_distance(from) < far_m)
             .then(|| ahead(at, yaw_toward(from, at), FLEE_AHEAD_M))
+    }
+
+    /// How many stacks of `effect` it holds: those of the world's effects `held`, or one that its
+    /// slice or its tree put on before the world held it.
+    fn effect_stacks(&self, ai: &MobAi, held: Option<&HeldEffects>, effect: &str) -> u32 {
+        let own = self
+            .statuses
+            .iter()
+            .any(|status| ai.name(*status).eq_ignore_ascii_case(effect));
+        held.map_or(0, |held| held.effect_stacks(effect))
+            .max(u32::from(own))
     }
 
     /// Whether the mob is in a leash reset (it walks home and sees no player).
@@ -4813,7 +4849,7 @@ impl TreeMind {
             || self.with_cage(ai, now_ms, held, |mob| {
                 ai.names
                     .enable_stagger
-                    .is_some_and(|effect| (mob.has_effect)(effect))
+                    .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
             })
     }
 
@@ -4890,8 +4926,10 @@ impl TreeMind {
         let free = self.with_cage(ai, now_ms, held, |mob| {
             names
                 .enable_stagger
-                .is_some_and(|effect| (mob.has_effect)(effect))
-                && !names.reset.is_some_and(|effect| (mob.has_effect)(effect))
+                .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
+                && !names
+                    .reset
+                    .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
                 && !names
                     .disable_stagger
                     .iter()
@@ -4975,14 +5013,9 @@ impl TreeMind {
             let elapsed_s = now_ms.saturating_sub(shown.started_ms) as f32 / MS_PER_SECOND_F32;
             data.sets_marker(cage, &has_tag, (elapsed_s, marker), (clip, param))
         };
-        let has_effect = |effect: NameId| {
-            let name = ai.name(effect);
-            self.state
-                .statuses
-                .iter()
-                .any(|status| ai.name(*status).eq_ignore_ascii_case(name))
-                || held.is_some_and(|held| held.has_effect(name))
-        };
+        let effect_stacks = |effect: NameId| self.state.effect_stacks(ai, held, ai.name(effect));
+        let has_category =
+            |category: NameId| held.is_some_and(|held| held.category_stacks(ai.name(category)) > 0);
         let playing = [
             self.state.shown.map(|shown| shown.action),
             self.state.reaction_action,
@@ -5010,7 +5043,8 @@ impl TreeMind {
         with(&MobCage {
             has_tag: &has_tag,
             has_marker: &has_marker,
-            has_effect: &has_effect,
+            effect_stacks: &effect_stacks,
+            has_category: &has_category,
             plays_fragment: &plays_fragment,
             holds_test: &holds_test,
             hit,
@@ -5300,7 +5334,7 @@ impl TreeMind {
 
     /// The move `action` of `of` starts: [`Self::follow_effects`] gives its status effects, its
     /// orders and its death. Observed (retail): the effects of a move that the engine starts come
-    /// on too (`AG_Heavy_Revive_State`, which only such a move gives, on 285 mobs of 117
+    /// on too (`AnubianGuardian_SolarSpirit_Buff`, which only such a move gives, on 292 mobs of 36
     /// recordings).
     fn start_effects(&mut self, ai: &MobAi, (of, action): (MoveOf, u32), now_ms: u64) {
         let Some(cage) = ai.cage_action(action).filter(|cage| cage.acts_on_own()) else {
@@ -5316,8 +5350,7 @@ impl TreeMind {
 
     /// The deaths of the moves that play come when they are due, and their status effect branches
     /// follow their conditions: one that comes on applies its changes on enter, one that goes off
-    /// those on exit. The world puts each effect on the mob or takes it off whole
-    /// (`OnlyRemoveOneStack` is not read). An order goes out as its branch comes on.
+    /// those on exit. An order goes out as its branch comes on.
     fn follow_effects(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
         if self.state.effect_runs.is_empty() {
             return;
@@ -5400,7 +5433,12 @@ impl TreeMind {
             };
             for (effect, on) in changes {
                 if !resets.contains(&Some(*effect)) {
-                    self.state.change_effect(*effect, *on);
+                    let change = if *on {
+                        EffectChange::On
+                    } else {
+                        EffectChange::Off(activity.removal)
+                    };
+                    self.state.change_effect(*effect, change);
                 }
             }
         }
@@ -5676,10 +5714,10 @@ impl TreeMind {
         }
     }
 
-    /// The status effects its tree put on it (`true`) or took off it since the last call, by
-    /// id: the sim holds them with the effects players put on it, so that they change its
-    /// damage and show to the clients.
-    pub fn take_status_changes(&mut self) -> Vec<(NameId, bool)> {
+    /// The status effects its tree put on it or took off it since the last call, by id: the sim
+    /// holds them with the effects players put on it, so that they change its damage and show to
+    /// the clients.
+    pub fn take_status_changes(&mut self) -> Vec<(NameId, EffectChange)> {
         std::mem::take(&mut self.state.status_changes)
     }
 
@@ -6798,7 +6836,12 @@ impl TreeMind {
     /// end of `ResetAI` heals (see [`Thought::healed`]).
     fn status_effect(&mut self, ai: &MobAi, effect: NameId, apply: bool, thought: &mut Thought) {
         let state = &mut self.state;
-        state.status_changes.push((effect, apply));
+        let change = if apply {
+            EffectChange::On
+        } else {
+            EffectChange::Off(EffectRemoval::WHOLE)
+        };
+        state.status_changes.push((effect, change));
         if apply {
             if !state.statuses.contains(&effect) {
                 state.statuses.push(effect);
@@ -7205,20 +7248,12 @@ impl World for View<'_> {
         })
     }
 
-    fn has_status_effect(&self, effect: &str) -> bool {
-        self.state
-            .statuses
-            .iter()
-            .any(|status| self.ai.name(*status) == effect)
-            || self.held.is_some_and(|held| held.has_effect(effect))
+    fn effect_stacks(&self, effect: &str) -> u32 {
+        self.state.effect_stacks(self.ai, self.held, effect)
     }
 
-    fn has_status_category(&self, category: &str) -> bool {
-        self.held.is_some_and(|held| {
-            held.categories
-                .iter()
-                .any(|held| held.eq_ignore_ascii_case(category))
-        })
+    fn category_stacks(&self, category: &str) -> u32 {
+        self.held.map_or(0, |held| held.category_stacks(category))
     }
 
     fn position(&self, of: PositionType) -> Option<[f32; 3]> {
@@ -7509,8 +7544,8 @@ pub mod test_support {
     use nw_ai::build::{Build, run_config};
     use nw_ai::data::{
         AiData, BlockActivity, BlockEffect, CageAction, CageCondition, Creature, EffectActivity,
-        FragmentLength, FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity,
-        TagCase, TagEffect, Vision,
+        EffectRemoval, FragmentLength, FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack,
+        TagActivity, TagCase, TagEffect, Vision,
     };
     use nw_ai::node::PositionType;
     use nw_ai::targeting::{
@@ -7990,7 +8025,7 @@ pub mod test_support {
                 grit,
                 CageAction {
                     activation: Some(CageCondition::All(vec![
-                        CageCondition::StatusEffect(enable),
+                        CageCondition::StatusEffect(enable, None),
                         CageCondition::Not(Box::new(playing.clone())),
                     ])),
                     deactivation: Some(playing),
@@ -8018,6 +8053,7 @@ pub mod test_support {
                         condition: CageCondition::True,
                         on_enter: vec![(tracker, true)],
                         on_exit: vec![(tracker, false)],
+                        removal: EffectRemoval::WHOLE,
                     }],
                     ..plain(stagger, fragment, FragmentLength::Seconds(TEST_STAGGER_S))
                 },
@@ -8138,6 +8174,7 @@ mod tests {
     use super::*;
     use crate::mobs::MobBody;
 
+    const TAKEN_OFF: EffectChange = EffectChange::Off(EffectRemoval::WHOLE);
     const GROUND_Z: f32 = 10.0;
     const START: Position = Position {
         x: 100.0,
@@ -11669,8 +11706,8 @@ mod tests {
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let held = HeldEffects {
-            effects: vec![STUN.to_owned()],
-            categories: vec!["stun".to_owned()],
+            effects: vec![(STUN.to_owned(), 1)],
+            categories: vec![("stun".to_owned(), 1)],
             control: Control {
                 stunned: true,
                 ..Control::default()
@@ -11679,17 +11716,17 @@ mod tests {
         };
         {
             let mut view = mind.state.view(&ai, START, 0, false);
-            assert!(!view.has_status_effect(STUN));
+            assert_eq!(view.effect_stacks(STUN), 0);
             view.held = Some(&held);
-            assert!(view.has_status_effect(STUN));
-            assert!(view.has_status_category("Stun"));
+            assert_eq!(view.effect_stacks(STUN), 1);
+            assert_eq!(view.category_stacks("Stun"), 1);
         }
         let mut thought = Thought::default();
         mind.status_effect(&ai, empower, true, &mut thought);
         mind.status_effect(&ai, empower, false, &mut thought);
         assert_eq!(
             mind.take_status_changes(),
-            [(empower, true), (empower, false)]
+            [(empower, EffectChange::On), (empower, TAKEN_OFF)]
         );
         assert!(mind.take_status_changes().is_empty());
     }
@@ -11819,7 +11856,7 @@ mod tests {
             mind.take_status_changes()
                 .into_iter()
                 .filter(|(effect, _)| Some(*effect) == tracker)
-                .map(|(_, on)| on)
+                .map(|(_, change)| change == EffectChange::On)
                 .collect()
         };
         let mut at = START;
@@ -12224,6 +12261,7 @@ mod tests {
             condition,
             on_enter: vec![(effect, true)],
             on_exit: vec![(effect, false)],
+            removal: EffectRemoval::WHOLE,
         })
         .to_vec();
         data.cage_actions.push(cage);
@@ -12248,7 +12286,7 @@ mod tests {
         mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), Some(own));
         assert_eq!(mind.shown().map(|shown| shown.action), Some(index));
-        assert_eq!(mind.take_status_changes(), [(effect, true)]);
+        assert_eq!(mind.take_status_changes(), [(effect, EffectChange::On)]);
         assert!(
             !mind.brain.tags().contains(&tag),
             "its tag comes on its end"
@@ -12261,7 +12299,7 @@ mod tests {
         assert_eq!(mind.engine_fragment(), Some(own), "to its fragment's end");
         mind.step(&ai, &mut at, &around(ENDS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), None);
-        assert_eq!(mind.take_status_changes(), [(effect, false)]);
+        assert_eq!(mind.take_status_changes(), [(effect, TAKEN_OFF)]);
         assert!(mind.brain.tags().contains(&tag));
         mind.step(&ai, &mut at, &around(LATER_MS, SHARE / 2.0));
         assert_eq!(mind.engine_fragment(), None, "its test held all the time");
@@ -12287,14 +12325,14 @@ mod tests {
         assert_eq!(mind.engine_fragment(), None, "stunned");
         mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), Some(own), "free again");
-        assert_eq!(mind.take_status_changes(), [(effect, true)]);
+        assert_eq!(mind.take_status_changes(), [(effect, EffectChange::On)]);
 
         // a move that plays goes on in a stun, with its markers
         mind.step(&ai, &mut at, &in_stun(STARTS_MS + 600));
         assert_eq!(mind.engine_fragment(), Some(own), "it plays on");
-        assert_eq!(mind.take_status_changes(), [(marked, true)]);
+        assert_eq!(mind.take_status_changes(), [(marked, EffectChange::On)]);
         mind.step(&ai, &mut at, &in_stun(STARTS_MS + 900));
-        assert_eq!(mind.take_status_changes(), [(marked, false)]);
+        assert_eq!(mind.take_status_changes(), [(marked, TAKEN_OFF)]);
     }
 
     /// The status effects of an attack that the tree plays (`frenzy` of the grunts, build
@@ -12332,6 +12370,7 @@ mod tests {
             condition,
             on_enter: vec![(effect, true)],
             on_exit: vec![(effect, false)],
+            removal: EffectRemoval::WHOLE,
         })
         .to_vec();
         let ai = test_ai_with(data, &[]);
@@ -12367,14 +12406,15 @@ mod tests {
             );
         }
         let started_ms = started_ms.expect("it attacks");
-        let order: Vec<(NameId, bool)> = changes.iter().map(|(_, change)| *change).collect();
+        let order: Vec<(NameId, EffectChange)> =
+            changes.iter().map(|(_, change)| *change).collect();
         assert_eq!(
             order,
             [
-                (frenzy, true),
-                (potion, true),
-                (potion, false),
-                (frenzy, false)
+                (frenzy, EffectChange::On),
+                (potion, EffectChange::On),
+                (potion, TAKEN_OFF),
+                (frenzy, TAKEN_OFF)
             ]
         );
         for ((at_ms, _), wanted_s) in
@@ -12478,6 +12518,94 @@ mod tests {
         assert_eq!(mind.take_death(), Some(death));
     }
 
+    /// The moves `Nearby2` to `Nearby4` of a Palatine guard, trimmed: each asks for a number of
+    /// stacks of one effect and gives its own effect meanwhile. Retail: 23, 23 and 21 guards held
+    /// the three.
+    #[test]
+    fn a_guard_gets_the_effect_of_the_stacks_it_holds() {
+        use nw_formats::mannequin::ValueCompare;
+        use std::collections::BTreeSet;
+
+        const NEARBY: &str = "AI_PalatineGuards_NearbyCheck";
+        const STEP_MS: u64 = 100;
+        let mut data = test_ai_data();
+        let mut name = |text: &str| {
+            data.names.push(text.to_owned());
+            u32::try_from(data.names.len() - 1).expect("name id")
+        };
+        let nearby = name(NEARBY);
+        let guards = [
+            (2, name("Fortify1")),
+            (3, name("Fortify2")),
+            (4, name("Fortify3")),
+        ];
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let attack = data.grids[0].action(task).expect("its action") as usize;
+        for (stacks, effect) in guards {
+            let mut cage = data.cage_actions[attack].clone();
+            let near = CageCondition::StatusEffect(nearby, Some((ValueCompare::Equal, stacks)));
+            cage.action = effect;
+            cage.completion = None;
+            cage.variants.clear();
+            cage.end_offset_s = None;
+            cage.activation = Some(near.clone());
+            cage.deactivation = Some(CageCondition::Not(Box::new(near)));
+            cage.effects = vec![EffectActivity {
+                condition: CageCondition::True,
+                on_enter: vec![(effect, true)],
+                on_exit: vec![(effect, false)],
+                removal: EffectRemoval::WHOLE,
+            }];
+            let index = u32::try_from(data.cage_actions.len()).expect("action index");
+            data.cage_actions.push(cage);
+            data.grids[0].actions.push((effect, index));
+        }
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut on = BTreeSet::new();
+        let [(_, two), (_, three), (_, four)] = guards;
+        for (step, (stacks, wanted)) in [
+            (1, None),
+            (2, Some(two)),
+            (3, Some(three)),
+            (4, Some(four)),
+            (2, Some(two)),
+            (1, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let held = HeldEffects {
+                effects: vec![(NEARBY.to_owned(), stacks)],
+                ..HeldEffects::default()
+            };
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms: step as u64 * STEP_MS,
+                    seen: &[],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: Some(&held),
+                    paths: None,
+                },
+            );
+            for (effect, change) in mind.take_status_changes() {
+                if change == EffectChange::On {
+                    on.insert(effect);
+                } else {
+                    on.remove(&effect);
+                }
+            }
+            assert_eq!(on, wanted.into_iter().collect(), "{stacks} stacks");
+        }
+    }
+
     /// An action that the engine starts by a status effect: `Catacombs_Despawn` kills its mob as
     /// it starts and never ends; `Weakpoint_Reaction` changes effects and ends with its fragment.
     #[test]
@@ -12501,20 +12629,21 @@ mod tests {
         cage.completion = None;
         cage.variants[0].length = FragmentLength::Seconds(LENGTH_S);
         cage.end_offset_s = Some(OFFSET_S);
-        cage.activation = Some(CageCondition::StatusEffect(wipe));
+        cage.activation = Some(CageCondition::StatusEffect(wipe, None));
         cage.deactivation = Some(CageCondition::Not(Box::new(CageCondition::True)));
         cage.death = Some(despawn);
         cage.effects = vec![EffectActivity {
             condition: CageCondition::True,
             on_enter: vec![(enters, true)],
             on_exit: vec![(leaves, true)],
+            removal: EffectRemoval::WHOLE,
         }];
         let index = u32::try_from(data.cage_actions.len()).expect("action index");
         data.cage_actions.push(cage);
         data.grids[0].actions.push((name, index));
         let ai = test_ai_with(data, &[]);
         let wiped = HeldEffects {
-            effects: vec![WIPE.to_owned()],
+            effects: vec![(WIPE.to_owned(), 1)],
             ..HeldEffects::default()
         };
         let ground = FlatGround(GROUND_Z);
@@ -12540,10 +12669,10 @@ mod tests {
         assert_eq!(step(0, None), (None, Vec::new()));
         assert_eq!(
             step(STARTS_MS, Some(&wiped)),
-            (Some(despawn), vec![(enters, true)])
+            (Some(despawn), vec![(enters, EffectChange::On)])
         );
         assert!(step(ENDS_MS - 1, None).1.is_empty(), "it plays");
-        assert_eq!(step(ENDS_MS, None).1, [(leaves, true)]);
+        assert_eq!(step(ENDS_MS, None).1, [(leaves, EffectChange::On)]);
     }
 
     /// The orders of a move go out once as it starts, but not those of a branch that does not hold
@@ -12640,6 +12769,7 @@ mod tests {
             condition: CageCondition::True,
             on_enter: vec![(sequence, true)],
             on_exit: Vec::new(),
+            removal: EffectRemoval::WHOLE,
         }];
         data.cage_actions.push(cage);
         let grid = data.archetypes[0].grid.expect("a grid") as usize;
@@ -12647,7 +12777,7 @@ mod tests {
         let ai = test_ai_with(data, &[]);
         let ground = FlatGround(GROUND_Z);
         let called = HeldEffects {
-            effects: vec![CALLED_EFFECT.to_owned()],
+            effects: vec![(CALLED_EFFECT.to_owned(), 1)],
             ..HeldEffects::default()
         };
         let seen = [Seen {
@@ -12677,7 +12807,7 @@ mod tests {
         mind.step(&ai, &mut at, &around(now_ms, Some(&called)));
         assert_eq!(shown(&mind), Some(index), "in the step of the call");
         assert!(!mind.attacking(), "its attack is cut");
-        assert_eq!(mind.take_status_changes(), [(sequence, true)]);
+        assert_eq!(mind.take_status_changes(), [(sequence, EffectChange::On)]);
         for _ in 0..20 {
             now_ms += STEP_MS;
             mind.step(&ai, &mut at, &around(now_ms, Some(&called)));

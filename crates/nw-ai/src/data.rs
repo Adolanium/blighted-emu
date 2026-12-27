@@ -13,7 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
-use nw_formats::mannequin::{DeathActivity, ValueCompare};
+use nw_formats::mannequin::{DeathActivity, StackTest, ValueCompare, holds_stacks};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 25;
+const SCHEMA_VERSION: u32 = 26;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,8 +306,10 @@ pub enum CageCondition {
     Tag(NameId),
     /// `<IfMannequinMarker>`.
     Marker(NameId),
-    /// `<IfHasStatusEffect StatusEffect>`.
-    StatusEffect(NameId),
+    /// `<IfHasStatusEffect StatusEffect>`, with its stack test ([`holds_stacks`]).
+    StatusEffect(NameId, Option<StackTest>),
+    /// `<IfHasStatusEffect StatusEffectCategory>`: an effect of that category.
+    StatusCategory(NameId),
     /// `<IfFragmentPlaying FragmentName>`: the mob plays that fragment (the stagger lists test
     /// `r_Stagger` with it).
     FragmentPlaying(NameId),
@@ -374,7 +376,8 @@ impl CageCondition {
         self.holds_with(&MobCage {
             has_tag,
             has_marker,
-            has_effect: &|_| false,
+            effect_stacks: &|_| 0,
+            has_category: &|_| false,
             plays_fragment: &|_| false,
             holds_test: &|_| false,
             hit,
@@ -403,7 +406,8 @@ impl CageCondition {
             Self::True => true,
             Self::Tag(tag) => (mob.has_tag)(*tag),
             Self::Marker(marker) => (mob.has_marker)(*marker),
-            Self::StatusEffect(effect) => (mob.has_effect)(*effect),
+            Self::StatusEffect(effect, test) => holds_stacks(*test, (mob.effect_stacks)(*effect)),
+            Self::StatusCategory(category) => (mob.has_category)(*category),
             Self::FragmentPlaying(fragment) => (mob.plays_fragment)(*fragment),
             Self::DamagedByAngle { min_deg, max_deg } => mob.hit_angle_deg.is_some_and(|angle| {
                 // The whole degrees are a few hundred at most.
@@ -472,14 +476,16 @@ pub fn markers_of(
 }
 
 /// What a mob's CAGE conditions read: its Mannequin tags, the markers its playing fragment sets
-/// now and its status effects (by `StatusID`).
+/// now and its status effects (by `StatusID` and category).
 pub struct MobCage<'a> {
     /// Whether it has the tag.
     pub has_tag: &'a dyn Fn(NameId) -> bool,
     /// Whether its fragment sets the marker now.
     pub has_marker: &'a dyn Fn(NameId) -> bool,
-    /// Whether it holds the status effect.
-    pub has_effect: &'a dyn Fn(NameId) -> bool,
+    /// How many stacks of the status effect it holds; 0 without the effect.
+    pub effect_stacks: &'a dyn Fn(NameId) -> u32,
+    /// Whether it holds a status effect of the category.
+    pub has_category: &'a dyn Fn(NameId) -> bool,
     /// Whether it plays the fragment now.
     pub plays_fragment: &'a dyn Fn(NameId) -> bool,
     /// Whether the test of that element name holds for it (a test with no variant of its own,
@@ -1072,6 +1078,25 @@ pub struct EffectActivity {
     pub on_enter: Vec<(NameId, bool)>,
     /// The changes on its end, in the same form.
     pub on_exit: Vec<(NameId, bool)>,
+    /// How its removals take an effect off.
+    pub removal: EffectRemoval,
+}
+
+/// How a removal takes an effect off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectRemoval {
+    /// `OnlyRemoveOneStack`: one stack comes off.
+    pub one_stack: bool,
+    /// `OnlyRemoveOwnedStatusEffects`: only an effect that the mob put on itself.
+    pub owned_only: bool,
+}
+
+impl EffectRemoval {
+    /// The whole effect comes off, whoever put it on.
+    pub const WHOLE: Self = Self {
+        one_stack: false,
+        owned_only: false,
+    };
 }
 
 /// A `ChangeActionFragment` case of a CAGE action: while its condition holds as the action
@@ -1628,10 +1653,13 @@ mod tests {
         const HEAVY_LEVEL: i32 = 3;
         const SET_KEY: KeyId = 9;
         const HALF: f32 = 0.5;
+        const STACKS: u32 = 3;
+        const ROOT: NameId = 10;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
-            has_effect: &|effect| effect == RESET_AI,
+            effect_stacks: &|effect| if effect == RESET_AI { STACKS } else { 0 },
+            has_category: &|category| category == ROOT,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
             holds_test: &|test| test == HAS_TARGET_TEST,
             hit: HitFacts {
@@ -1681,7 +1709,12 @@ mod tests {
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
             "another fragment plays not"
         );
-        assert!(CageCondition::StatusEffect(RESET_AI).holds_with(&mob));
+        let held = |effect, test| CageCondition::StatusEffect(effect, test).holds_with(&mob);
+        assert!(held(RESET_AI, None));
+        assert!(held(RESET_AI, Some((ValueCompare::Equal, 3))));
+        assert!(!held(RESET_AI, Some((ValueCompare::Equal, 2))));
+        assert!(!held(ROOT, None) && CageCondition::StatusCategory(ROOT).holds_with(&mob));
+        assert!(!CageCondition::StatusCategory(RESET_AI).holds_with(&mob));
         assert!(
             !CageCondition::Marker(DISABLE).holds(&|_| true),
             "no marker without a fragment"
@@ -1749,7 +1782,8 @@ mod tests {
             let (fragment, variants) = stagger.starting_fragment(&MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
                 hit: HitFacts::default(),

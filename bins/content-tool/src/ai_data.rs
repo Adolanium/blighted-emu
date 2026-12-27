@@ -32,10 +32,11 @@ use std::sync::Arc;
 
 use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
-    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EntityTrigger,
-    FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
-    OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
-    RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EffectRemoval,
+    EntityTrigger, FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid,
+    NavConfig, OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice,
+    RangedAttack, RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef,
+    Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -53,7 +54,7 @@ use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
     Condition, DeathActivity, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
-    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip,
+    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip, StackTest,
     StaminaActivities, StateCase, StatusEffectChange, StatusTest, TagActivity as NwTagActivity,
     TagChange, ValueCompare, parse_tree, same_condition_name,
 };
@@ -253,6 +254,14 @@ const OPERATOR_ATTRIBUTE: &str = "Operator";
 const RIGHT_OPERAND_ATTRIBUTE: &str = "RightOperand";
 /// What encloses the key's name in an operand (`%Phase2%false`: the key and its fall-back).
 const KEY_MARK: char = '%';
+/// the effects of the jesters' halls, which only ground areas for mobs give
+/// (`jester_hall_check.dynamicslice`, filter `AI`) and the effect areas file leaves out. with none
+/// of them on, each jester would play `Reaction_OOB` as it comes; retail: 1 of 18
+const UNGIVEN_EFFECTS: [&str; 3] = [
+    "AI_Jester_Hall_Check",
+    "AI_Jester_Church_Check",
+    "AI_Jester_Tree_Check",
+];
 /// Tests that the runtime answers by their element name: a living mob is not dead.
 const NAMED_TESTS: [&str; 2] = ["IfHasAttackTarget", "IfDead"];
 
@@ -1052,7 +1061,8 @@ fn end_offset_s(condition: &Condition, own: Option<&str>) -> Option<f32> {
 /// Whether the runtime answers every test of `condition`, the activation of a move that does
 /// not play yet. One it does not know would read as not holding, and behind a `<Not>` it would
 /// start the move at once: the tests of a hit (`IfDamaged`, `IfDeathsDoor`, `IfStaminaValue`,
-/// `IfActionStatus`), whose reactions the sim starts, and the stacks of a status effect.
+/// `IfActionStatus`), whose reactions the sim starts, and an effect that nothing here gives
+/// ([`UNGIVEN_EFFECTS`]).
 fn answers(condition: &Condition) -> bool {
     match condition {
         Condition::All(parts) | Condition::Any(parts) => parts.iter().all(answers),
@@ -1060,7 +1070,7 @@ fn answers(condition: &Condition) -> bool {
         Condition::True | Condition::Tag(_) | Condition::Marker(_) => true,
         // The move's own fragment does not play before it starts, whatever its time.
         Condition::FragmentPlaying { fragment, time } => fragment.is_none() || time.is_none(),
-        Condition::StatusEffect(test) => plain_effect(test).is_some(),
+        Condition::StatusEffect(test) => mob_status(test).is_some_and(|status| status.is_given()),
         Condition::Other(test) => reads_mob(test) || NAMED_TESTS.contains(&test.name.as_str()),
         _ => false,
     }
@@ -1081,22 +1091,39 @@ fn has_mob_test(condition: &Condition) -> bool {
     }
 }
 
-/// The effect a test asks for alone, with no category, stack, owner or prediction setting.
-fn plain_effect(test: &StatusTest) -> Option<&str> {
-    match test {
-        StatusTest {
-            effect: Some(effect),
-            category: None,
-            stack: None,
-            owned_only: false,
-            predicted: false,
-        } => Some(effect),
-        _ => None,
+/// what a status test of a mob asks for
+enum MobStatus<'a> {
+    /// an effect, with its stack test
+    Effect(&'a str, Option<StackTest>),
+    /// an effect of a category
+    Category(&'a str),
+}
+
+impl MobStatus<'_> {
+    fn is_given(&self) -> bool {
+        match self {
+            Self::Effect(effect, _) => !UNGIVEN_EFFECTS.contains(effect),
+            Self::Category(_) => true,
+        }
+    }
+}
+
+/// What `test` asks for; `None` with an owner or a prediction setting, which no mob's list has.
+/// Observed (client, `FUN_142c1de30`): it looks at the category only without an effect.
+fn mob_status(test: &StatusTest) -> Option<MobStatus<'_>> {
+    if test.owned_only || test.predicted {
+        return None;
+    }
+    match (&test.effect, &test.category) {
+        (Some(effect), _) => Some(MobStatus::Effect(effect, test.stack)),
+        (None, Some(category)) => Some(MobStatus::Category(category)),
+        (None, None) => None,
     }
 }
 
 /// Whether `effect` must be on (`true`) or off for `condition` to hold; `None` when it has no say
-/// alone. `holds`: the condition itself must hold, not fail.
+/// alone, as when a number of its stacks must not be there. `holds`: the condition itself must
+/// hold, not fail.
 fn demands(condition: &Condition, effect: &str, holds: bool) -> Option<bool> {
     let each = |parts: &[Condition], all: bool| {
         (all || parts.len() == 1)
@@ -1107,9 +1134,12 @@ fn demands(condition: &Condition, effect: &str, holds: bool) -> Option<bool> {
         Condition::All(parts) => each(parts, holds),
         Condition::Any(parts) => each(parts, !holds),
         Condition::Not(part) => demands(part, effect, !holds),
-        Condition::StatusEffect(test) => plain_effect(test)
-            .is_some_and(|tested| tested.eq_ignore_ascii_case(effect))
-            .then_some(holds),
+        Condition::StatusEffect(test) => match mob_status(test)? {
+            MobStatus::Effect(tested, stack) => {
+                (tested.eq_ignore_ascii_case(effect) && (holds || stack.is_none())).then_some(holds)
+            }
+            MobStatus::Category(_) => None,
+        },
         _ => None,
     }
 }
@@ -1162,6 +1192,10 @@ fn effect_activity(
         condition: cage_condition(decoder, condition),
         on_enter,
         on_exit,
+        removal: EffectRemoval {
+            one_stack: change.one_stack,
+            owned_only: change.owned_only,
+        },
     }
 }
 
@@ -1795,9 +1829,14 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         Condition::True => CageCondition::True,
         Condition::Tag(tag) => CageCondition::Tag(decoder.tag(tag)),
         Condition::Marker(marker) => CageCondition::Marker(decoder.intern(marker)),
-        Condition::StatusEffect(test) if let Some(effect) = plain_effect(test) => {
-            CageCondition::StatusEffect(decoder.intern(effect))
-        }
+        Condition::StatusEffect(test) if let Some(status) = mob_status(test) => match status {
+            MobStatus::Effect(effect, stack) => {
+                CageCondition::StatusEffect(decoder.intern(effect), stack)
+            }
+            MobStatus::Category(category) => {
+                CageCondition::StatusCategory(decoder.intern(category))
+            }
+        },
         Condition::FragmentPlaying {
             fragment: Some(fragment),
             time: None,
@@ -1814,8 +1853,7 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         }
         Condition::Other(test) if reads_mob(test) => mob_test(decoder, test)
             .unwrap_or_else(|| CageCondition::Other(decoder.intern(&test.name))),
-        // A mob reads tags, markers, named status effects, named playing fragments with no time,
-        // its stun, the power level of its hit, its health and its blackboard: every other test
+        // A mob reads tags, markers, status effects, named playing fragments with no time, its stun, the power level of its hit, its health and its blackboard: every other test
         // stays a test by its element name.
         other => CageCondition::Other(decoder.intern(other.test_element().unwrap_or_default())),
     }
@@ -3656,7 +3694,8 @@ pub(crate) mod tests {
             deactivation.holds_with(&nw_ai::data::MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|fragment| playing && fragment == stagger,
                 holds_test: &|_| false,
                 hit: nw_ai::data::HitFacts::default(),
@@ -3670,8 +3709,8 @@ pub(crate) mod tests {
     }
 
     /// The own moves of a list: retail `damned_reaction.actionlist` and
-    /// `lost_palatineguard_archer_combat.actionlist` (build 25810808), trimmed, a move that reads
-    /// the stacks of an effect (`twin_jesters_combat.actionlist`), and a hit's reaction.
+    /// `lost_palatineguard_archer_combat.actionlist` (build 25810808), trimmed, a move that asks
+    /// for an effect nothing gives (`twin_jesters_combat.actionlist`), and a hit's reaction.
     #[test]
     fn a_whole_body_move_that_starts_by_the_mobs_health_is_its_own_move() {
         const TABLE: &str =
@@ -3701,7 +3740,7 @@ pub(crate) mod tests {
             ),
             action(
                 "Out_Of_Bounds",
-                r#"<Not><IfHasStatusEffect StatusEffect="Hall_Check" Comparison="GreaterThanOrEqual" StackSize="1"/></Not>"#,
+                r#"<Not><IfHasStatusEffect StatusEffect="AI_Jester_Hall_Check" ComparisonType="GreaterThanOrEqual" StackSize="1"/></Not>"#,
                 host
             ),
             action("Hit", r#"<Not><IfDamaged/></Not>"#, host),
@@ -3720,6 +3759,7 @@ pub(crate) mod tests {
                 condition: CageCondition::True,
                 on_enter: vec![(absorb, true)],
                 on_exit: vec![(absorb, false)],
+                removal: EffectRemoval::WHOLE,
             }
         );
         let kneel = &parsed.actions[1];
@@ -3763,6 +3803,52 @@ pub(crate) mod tests {
                     Value::Float(90.0)
                 ),
             ]
+        );
+    }
+
+    /// `Nearby2` of `lost_palatineguard_swordsman_combat.actionlist` (build 25810808), a category
+    /// (`Root`), and one stack that comes off as `Attack_Whirlwind` of an upyr guardian ends.
+    #[test]
+    fn a_move_keeps_the_stacks_that_it_asks_for_and_takes_off() {
+        const TEXT: &str = r#"<ActionList><Actions><Action Name="Nearby2">
+  <ActivationCondition><IfHasStatusEffect StatusEffect="Nearby" ComparisonType="Equal" StackSize="2"/></ActivationCondition>
+  <DeactivationCondition><Not><IfHasStatusEffect StatusEffectCategory="Root"/></Not></DeactivationCondition>
+  <Activities><ModifyStatusEffects><Default OnlyRemoveOwnedStatusEffects="false" OnlyRemoveOneStack="true"><EffectsToRemoveOnExit><EffectId EffectId="Fortify"/></EffectsToRemoveOnExit></Default></ModifyStatusEffects></Activities>
+ </Action></Actions></ActionList>"#;
+        let parsed = list_actions(TEXT).expect("list");
+        let action = &parsed.actions[0];
+        let mut decoder = TreeDecoder::default();
+        let [nearby, root, fortify] =
+            ["Nearby", "Root", "Fortify"].map(|name| decoder.intern(name));
+        let starts = action.activation.as_ref().expect("an activation");
+        assert!(answers(starts));
+        let parts = |condition| match condition {
+            CageCondition::All(mut parts) if parts.len() == 1 => parts.remove(0),
+            other => other,
+        };
+        assert_eq!(
+            parts(cage_condition(&mut decoder, starts)),
+            CageCondition::StatusEffect(nearby, Some((ValueCompare::Equal, 2)))
+        );
+        let ends = action.deactivation.as_ref().expect("an end");
+        let CageCondition::Not(part) = parts(cage_condition(&mut decoder, ends)) else {
+            panic!("a not: {ends:?}");
+        };
+        assert_eq!(parts(*part), CageCondition::StatusCategory(root));
+        let [(condition, change)] = &action.effects[..] else {
+            panic!("one activity: {:?}", action.effects);
+        };
+        assert_eq!(
+            effect_activity(&mut decoder, condition, change),
+            EffectActivity {
+                condition: CageCondition::True,
+                on_enter: Vec::new(),
+                on_exit: vec![(fortify, false)],
+                removal: EffectRemoval {
+                    one_stack: true,
+                    owned_only: false,
+                },
+            }
         );
     }
 
@@ -3920,7 +4006,8 @@ pub(crate) mod tests {
             side.holds_with(&nw_ai::data::MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
                 hit: nw_ai::data::HitFacts::default(),

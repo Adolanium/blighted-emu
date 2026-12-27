@@ -1908,8 +1908,8 @@ pub struct StatusTest {
     pub effect: Option<String>,
     /// `StatusEffectCategory`: any effect of the category.
     pub category: Option<String>,
-    /// `StackSize` with its `ComparisonType`: the stack count compares so.
-    pub stack: Option<(ValueCompare, i32)>,
+    /// `ComparisonType` and `StackSize` ([`holds_stacks`]).
+    pub stack: Option<StackTest>,
     /// `OnlyCheckOwnedStatusEffects="true"`: only effects the character applied count.
     pub owned_only: bool,
     /// `CheckForPredictedStatusEffects="true"`: effects the client predicts count too. A server
@@ -1917,14 +1917,32 @@ pub struct StatusTest {
     pub predicted: bool,
 }
 
-impl StatusTest {
-    /// Whether `stacks` stacks of the effects it names pass it: they compare with its stack
-    /// size as it says, or, with no stack size, are more than none.
-    pub fn holds_stacks(&self, stacks: u32) -> bool {
-        self.stack.map_or(stacks > 0, |(compare, size)| {
-            compare.holds(i32::try_from(stacks).unwrap_or(i32::MAX), size)
+/// The `ComparisonType` and the `StackSize` of an `<IfHasStatusEffect>` test.
+pub type StackTest = (ValueCompare, i32);
+
+/// The stack test of an `<IfHasStatusEffect>`. Observed (client): its parser `FUN_142c1f2b0`
+/// leaves a comparison word it does not know at `Equal` (`GreatherThanOrEqual`, 13 times in the
+/// creature lists, and `GreaterThenOrEqual`, 9 times), and a `StackSize` of 0 is no stack test
+/// (`FUN_142c1de30`).
+fn stack_test(compare: Option<&str>, size: Option<&str>) -> Option<StackTest> {
+    let size = size?.trim().parse().ok().filter(|size| *size != 0)?;
+    let compare = compare
+        .and_then(ValueCompare::named)
+        .unwrap_or(ValueCompare::Equal);
+    Some((compare, size))
+}
+
+/// Whether `stacks` stacks of an effect pass the test `test`: no stack never does, and any does
+/// without a stack size. Observed (client, `FUN_142c1de30` and its machine code): the size stands
+/// left of the word, so `LessThanOrEqual` 1 holds for one stack and more, and
+/// `GreaterThanOrEqual` 1 for one stack alone. Observed (retail): the moves that ask for 2, 3 and
+/// 4 stacks of `AI_PalatineGuards_NearbyCheck` gave 23, 23 and 21 guards their own effects.
+#[must_use]
+pub fn holds_stacks(test: Option<StackTest>, stacks: u32) -> bool {
+    stacks > 0
+        && test.is_none_or(|(compare, size)| {
+            compare.holds(size, i32::try_from(stacks).unwrap_or(i32::MAX))
         })
-    }
 }
 
 /// An `<IfItemInSlot>` test.
@@ -2039,17 +2057,23 @@ pub enum ValueCompare {
 }
 
 impl ValueCompare {
-    /// The comparison a `Comparison` (or `ComparisonType`) value names; `GreaterThanOrEqual`, an
-    /// unknown one and none compare as at least.
+    /// The comparison a `Comparison` (or `ComparisonType`) value names; an unknown one and none
+    /// compare as at least.
     #[must_use]
     pub fn of(value: Option<&str>) -> Self {
-        match value {
-            Some(GREATER_THAN) => Self::Above,
-            Some(LESS_THAN) => Self::Below,
-            Some(LESS_THAN_OR_EQUAL) => Self::AtMost,
-            Some(EQUAL) => Self::Equal,
-            Some(GREATER_THAN_OR_EQUAL | _) | None => Self::AtLeast,
-        }
+        value.and_then(Self::named).unwrap_or(Self::AtLeast)
+    }
+
+    /// The comparison that `name` names.
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            GREATER_THAN => Self::Above,
+            GREATER_THAN_OR_EQUAL => Self::AtLeast,
+            LESS_THAN => Self::Below,
+            LESS_THAN_OR_EQUAL => Self::AtMost,
+            EQUAL => Self::Equal,
+            _ => return None,
+        })
     }
 
     /// Whether `value` compares with `limit` so.
@@ -2534,10 +2558,10 @@ impl Condition {
                 Self::StatusEffect(StatusTest {
                     effect: named(STATUS_EFFECT_ATTRIBUTE),
                     category: named(STATUS_CATEGORY_ATTRIBUTE),
-                    stack: node
-                        .attribute(STACK_SIZE_ATTRIBUTE)
-                        .and_then(|size| size.trim().parse().ok())
-                        .map(|size| (ValueCompare::of(node.attribute(COMPARISON_ATTRIBUTE)), size)),
+                    stack: stack_test(
+                        node.attribute(COMPARISON_ATTRIBUTE),
+                        node.attribute(STACK_SIZE_ATTRIBUTE),
+                    ),
                     owned_only: flag(OWNED_EFFECTS_ATTRIBUTE),
                     predicted: flag(PREDICTED_EFFECTS_ATTRIBUTE),
                 })
@@ -7750,6 +7774,28 @@ mod tests {
             })
         );
         assert!(ValueCompare::Above.holds(1, 0) && !ValueCompare::Above.holds(0, 0));
+    }
+
+    /// The stack tests of the creature lists (build 25810808): a misspelled word is `Equal`, and
+    /// the size stands left of the word.
+    #[test]
+    fn a_stack_test_puts_its_size_left_of_the_word() {
+        const MOST: u32 = 4;
+        let held = |compare, size| -> Vec<u32> {
+            let test = stack_test(Some(compare), Some(size));
+            (0..=MOST)
+                .filter(|stacks| holds_stacks(test, *stacks))
+                .collect()
+        };
+        assert_eq!(held("Equal", "2"), [2]);
+        assert_eq!(held("GreatherThanOrEqual", "2"), [2]);
+        assert_eq!(held("GreaterThenOrEqual", "4"), [4]);
+        assert_eq!(held("GreaterThanOrEqual", "1"), [1]);
+        assert_eq!(held("LessThanOrEqual", "1"), [1, 2, 3, 4]);
+        assert_eq!(held("GreaterThan", "0"), [1, 2, 3, 4], "0 is no stack test");
+        assert_eq!(held("Equal", "0"), [1, 2, 3, 4]);
+        assert_eq!(stack_test(None, None), None);
+        assert_eq!(stack_test(None, Some("2")), Some((ValueCompare::Equal, 2)));
     }
 
     /// A condition tests an element through its `All`, `Any` and `Not` parts (the gather's

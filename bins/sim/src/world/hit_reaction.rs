@@ -342,7 +342,7 @@ impl SimWorld {
         };
         let number = player.number;
         let held = player.status_effects.held_view(rules);
-        let has = |name: &str| held.categories.iter().any(|own| own == name);
+        let has = |name: &str| held.category_stacks(name) > 0;
         let (stunned, uninterruptible, frozen) = (
             has(category::STUN) || held.control.stunned,
             has(category::UNINTERRUPTIBLE),

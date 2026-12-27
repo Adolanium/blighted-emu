@@ -55,8 +55,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    BeamOrder, COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE,
-    Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
+    BeamOrder, COMBAT_LEASH_KEY, EffectChange, GritHit, GuardHit, HeldEffects, MobAi, NearMob,
+    PATH_ASK_LIFE, Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
 use crate::random_encounters::throw_succeeds;
@@ -1041,8 +1041,8 @@ pub struct Mobs {
     /// the dead players ([`Mobs::set_fallen`])
     dead: Vec<Seen>,
     /// The status effects the mobs' trees put on them (`true`) or took off since the last
-    /// [`Mobs::take_status_changes`]: (mob, effect id, put on).
-    status_changes: Vec<(u64, String, bool)>,
+    /// [`Mobs::take_status_changes`]: (mob, effect id, its change).
+    status_changes: Vec<(u64, String, EffectChange)>,
     /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
     casts: Vec<(u64, SpellCast)>,
     /// The mobs that a move of theirs killed since the last [`Mobs::take_own_deaths`].
@@ -1248,7 +1248,7 @@ struct Step {
     /// What it did to others and to its own slice.
     sent: Sent,
     /// The status effects its tree put on it or took off.
-    status_changes: Vec<(NameId, bool)>,
+    status_changes: Vec<(NameId, EffectChange)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
     /// The beams its tree switched.
@@ -2933,9 +2933,9 @@ impl Mobs {
                 self.reset.push(mob);
             }
             self.reach_others(mob, step.sent, ground, now_ms);
-            for (effect, on) in step.status_changes {
+            for (effect, change) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
-                self.status_changes.push((mob, effect, on));
+                self.status_changes.push((mob, effect, change));
             }
             self.self_hits
                 .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
@@ -3126,9 +3126,9 @@ impl Mobs {
         self.standing_by = mobs;
     }
 
-    /// The status effects the mobs' trees put on them (`true`) or took off since the last call:
-    /// (mob, effect id, put on).
-    pub fn take_status_changes(&mut self) -> Vec<(u64, String, bool)> {
+    /// The status effects the mobs' trees put on them or took off since the last call: (mob,
+    /// effect id, its change).
+    pub fn take_status_changes(&mut self) -> Vec<(u64, String, EffectChange)> {
         std::mem::take(&mut self.status_changes)
     }
 

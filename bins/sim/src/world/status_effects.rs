@@ -25,7 +25,7 @@ use nw_content::item_rules::Consumable;
 use nw_content::passive_abilities::{EffectMatch, Trigger};
 use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
-use nw_formats::mannequin::StatusTest;
+use nw_formats::mannequin::{StatusTest, holds_stacks};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::stat_multipliers::{
@@ -49,7 +49,7 @@ use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
 use super::{MAX_INPUT_CLOCK_LAG_MS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
-use crate::mob_ai::HeldEffects;
+use crate::mob_ai::{EffectChange, HeldEffects};
 use crate::objectives::Event;
 
 /// The effect of a hurt player out of combat (`BaseDuration` 180, `Health` 40 a second; retail
@@ -421,7 +421,7 @@ impl StatusEffects {
     /// It passes the status effect test `test` (`IfHasStatusEffect`) of the player whose
     /// number is `owner`: the stacks of the effects the test names (by id, else by category; a
     /// test with neither names none), of those the player applied when the test asks for its
-    /// own, compare with the test's stack size as it says, or are more than none.
+    /// own, pass its stack test ([`holds_stacks`]).
     pub(super) fn holds_test(
         &self,
         rules: &StatusEffectRules,
@@ -429,7 +429,8 @@ impl StatusEffects {
         owner: u64,
     ) -> bool {
         EffectMatch::of_test(test).is_some_and(|matched| {
-            test.holds_stacks(self.stacks_of(rules, &matched, test.owned_only.then_some(owner)))
+            let stacks = self.stacks_of(rules, &matched, test.owned_only.then_some(owner));
+            holds_stacks(test.stack, stacks)
         })
     }
 
@@ -1485,7 +1486,7 @@ impl StatusEffects {
         self.scale_of(rules, |rule| rule.health_rate)
     }
 
-    /// The held effects as a mob's tree and body read them: their ids, their categories, what
+    /// The held effects as a mob's tree and body read them: their ids, categories and stacks, what
     /// they keep it from doing, the sum of their `StaminaRate` (its guard's regen) and of their
     /// `MoveSpeedMod` (its speed).
     pub(super) fn held_view(&self, rules: &StatusEffectRules) -> HeldEffects {
@@ -1506,9 +1507,12 @@ impl StatusEffects {
             max_health_mod: self.sum_of(rules, |rule| rule.max_health_mod),
             ..HeldEffects::default()
         };
-        for rule in self.rules(rules) {
-            held.effects.push(rule.id.clone());
-            held.categories.extend(rule.categories.iter().cloned());
+        for (rule, stacks) in self.stacked_rules(rules) {
+            let stacks = u32::from(stacks);
+            held.effects.push((rule.id.clone(), stacks));
+            let categories = rule.categories.iter().cloned();
+            held.categories
+                .extend(categories.map(|category| (category, stacks)));
         }
         held
     }
@@ -2273,21 +2277,27 @@ impl SimWorld {
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
-        for (mob, effect, on) in changes {
+        for (mob, effect, change) in changes {
             let Some(rule) = rules.by_id(&effect) else {
                 tracing::debug!(mob, effect, "tree status effect without a row");
                 continue;
             };
-            if on {
-                self.mob_effects.entry(mob).or_default().add(
-                    rules,
-                    rule.crc,
-                    Application::plain(mob),
-                    server_ms,
-                );
-                self.cast_effect_spell(mob, rule, now_ms);
-            } else if let Some(held) = self.mob_effects.get_mut(&mob) {
-                held.end(rules, rule.crc, mob, server_ms);
+            match change {
+                EffectChange::On => {
+                    self.mob_effects.entry(mob).or_default().add(
+                        rules,
+                        rule.crc,
+                        Application::plain(mob),
+                        server_ms,
+                    );
+                    self.cast_effect_spell(mob, rule, now_ms);
+                }
+                EffectChange::Off(removal) => {
+                    if let Some(held) = self.mob_effects.get_mut(&mob) {
+                        let how = (removal.one_stack, removal.owned_only);
+                        held.take_off(rules, rule.crc, mob, how, server_ms);
+                    }
+                }
             }
         }
     }
@@ -3257,8 +3267,8 @@ mod tests {
             );
         }
         let held = mob.held_view(&rules);
-        assert!(held.effects.iter().any(|id| id == DISEASE));
-        assert!(held.categories.iter().any(|category| category == "disease"));
+        assert_eq!(held.effect_stacks(DISEASE), 1);
+        assert_eq!(held.category_stacks("Disease"), 1);
         assert!(!held.control.any());
     }
 
@@ -4026,6 +4036,8 @@ mod tests {
         }
         effects.take_off(&rules, buff, PLAYER, (true, false), START_MS);
         assert_eq!(effects.held[0].stacks, 1, "one stack off, the effect stays");
+        let own = |effects: &StatusEffects| effects.held_view(&rules).effects;
+        assert_eq!(own(&effects)[0].1, 1, "a mob's tree reads the stacks");
         effects.take_off(&rules, buff, OTHER, (false, true), START_MS);
         assert!(effects.holds(buff), "another holder's action leaves it");
         effects.take_off(&rules, buff, PLAYER, (true, true), START_MS);
