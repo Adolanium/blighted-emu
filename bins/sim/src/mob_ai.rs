@@ -71,8 +71,8 @@ use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
-    FLOOR_STEP_M, GOAL_REACH_M, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
-    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
+    FLOOR_STEP_M, GOAL_REACH_M, Leg, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan,
+    PathPool, WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
 };
 use nw_sim_core::{
     CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
@@ -1153,7 +1153,7 @@ pub(crate) fn floor_move(
     ground: &dyn Ground,
     from: Position,
     to: Position,
-    leg: Option<[Position; 2]>,
+    leg: Option<&mut Leg>,
     max_slope_deg: Option<f32>,
 ) -> Option<(Position, bool)> {
     let over_the_map = |to: Position| {
@@ -1161,7 +1161,7 @@ pub(crate) fn floor_move(
         // A line into a ring of the map ends beyond it, up to half a metre past the step: the mob
         // walks through the ring at its own speed.
         if from.horizontal_distance(end) > from.horizontal_distance(to) {
-            floor_line(&OffMap(ground), from, to, max_slope_deg).or(Some(end))
+            floor_line(&OffMap(ground), from, to, max_slope_deg)
         } else {
             Some(end)
         }
@@ -1188,14 +1188,16 @@ pub(crate) fn floor_move(
 /// shorter line can meet a closed cell that the whole one steps over: a bloated corpse at
 /// (10418.54, 3305.83) failed 67 steps of 0.33 and 0.36 m on its way (play of 2026-12-26).
 /// `None` for a step more than [`WAYPOINT_REACHED_M`] beside the leg (a mob begins a leg up to
-/// that far from its start), and when the leg is not free any more (a gate that closed).
+/// that far from its start), and when the leg is not free any more (a gate that closed). The mob
+/// looks at the whole leg one time ([`Leg::free`]) and at the solids before it on each step.
 fn step_on_leg(
     ground: &dyn Ground,
-    [start, end]: [Position; 2],
+    leg: &mut Leg,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
 ) -> Option<Position> {
+    let [start, end] = leg.ends;
     let flat = |at: Position| [at.x, at.y];
     let beside_m = |at| segments_apart_m(flat(at), flat(at), flat(start), flat(end));
     if beside_m(from).max(beside_m(to)) > WAYPOINT_REACHED_M {
@@ -1203,7 +1205,10 @@ fn step_on_leg(
     }
     // The short line first: a wall before the mob costs no look at the whole leg.
     let step = floor_line(&OffMap(ground), from, to, max_slope_deg)?;
-    floor_line(ground, start, end, max_slope_deg).map(|_| step)
+    let free = *leg
+        .free
+        .get_or_insert_with(|| floor_line(ground, start, end, max_slope_deg).is_some());
+    free.then_some(step)
 }
 
 /// Whether a mob at `from` reaches `to` over the floors: straight, or around one solid through a
@@ -2429,6 +2434,7 @@ impl MindState {
             held_by_radius: false,
             off_map: self.off_map,
             narrow: false,
+            leg_look: None,
         })
     }
 
@@ -3458,11 +3464,11 @@ impl MindState {
         let mut short_of_point = false;
         // The part of its way that it walks in this step, also when the step reaches the part's
         // end and the way goes on from there; a strafe looks at no way.
-        let leg = self
+        let mut leg = self
             .path
             .as_ref()
             .filter(|_| !matches!(motion.kind, MotionKind::Strafe { .. }))
-            .and_then(PathPlan::leg);
+            .and_then(|way| way.leg(*at));
         let outcome = match motion.kind {
             MotionKind::To(goal) => {
                 let arrived = steer_along(
@@ -3552,11 +3558,15 @@ impl MindState {
         {
             self.forget_other_goals(goal);
         }
-        let leg = leg.filter(|_| self.path.is_some());
-        let moved = floor_move(ground, *at, mover.position, leg, max_slope);
+        let leg_walked = leg.as_mut().filter(|_| self.path.is_some());
+        let moved = floor_move(ground, *at, mover.position, leg_walked, max_slope)
+            .map(|(on_floor, straight)| (stand_after_move(ground, on_floor), straight));
+        if let (Some(way), Some(leg)) = (&mut self.path, leg) {
+            way.keep_look(leg, moved.map_or(*at, |(stand, _)| stand));
+        }
         let outcome = match moved {
-            Some((on_floor, straight)) => {
-                *at = stand_after_move(ground, on_floor);
+            Some((stand, straight)) => {
+                *at = stand;
                 self.keep_trail(ai, *at);
                 // A step that the floor turned aside did not take the mob where its steering
                 // arrived, or near the point where its steering went: a move to its route's
@@ -4666,12 +4676,42 @@ impl TreeMind {
         self.state.stealth_senses = senses;
     }
 
+    /// A solid of the level turned: the next step looks at the whole leg of its way again.
+    pub fn look_at_way_again(&mut self) {
+        if let Some(way) = &mut self.state.path {
+            way.look_again();
+        }
+    }
+
     /// The players near it that are stealthed now.
     pub fn set_stealthed(&mut self, players: Vec<u64>) {
         self.state.stealthed = players;
     }
 
     /// The players it spares ([`Self::spare`]).
+    #[cfg(test)]
+    pub fn walk_a_looked_leg(&mut self, at: Position) {
+        let mut way = PathPlan::standing(at, at);
+        way.points = vec![at];
+        let leg = way.leg(at).expect("a leg");
+        way.keep_look(
+            Leg {
+                free: Some(true),
+                ..leg
+            },
+            at,
+        );
+        self.state.path = Some(way);
+    }
+
+    #[cfg(test)]
+    pub fn has_look_over_leg(&self) -> bool {
+        self.state
+            .path
+            .as_ref()
+            .is_some_and(|way| way.leg_look.is_some())
+    }
+
     #[cfg(test)]
     pub fn spared(&self) -> &[u64] {
         &self.state.spared
@@ -7674,6 +7714,7 @@ mod tests {
             held_by_radius: false,
             off_map: false,
             narrow: false,
+            leg_look: None,
         };
         let searched = find_path(&OPEN, START, goal, None, MOB_BODY.radius_m, false);
         assert_eq!(searched.as_ref(), Some(&way), "the search's way");
@@ -7753,12 +7794,12 @@ mod tests {
                 y: START.y + ASIDE_M,
                 ..east(BETWEEN_M)
             };
-            let leg = way.leg().expect("a way to walk");
+            let mut leg = way.leg(START).expect("a way to walk");
             let ahead = Position {
                 y: pushed.y,
                 ..east(BETWEEN_M + STEP_M)
             };
-            assert_eq!(step_on_leg(&WIDE, leg, pushed, ahead, None), None);
+            assert_eq!(step_on_leg(&WIDE, &mut leg, pushed, ahead, None), None);
             let (back, _) = walk(&WIDE, &way, pushed, to_goal, None, step_ms);
             assert!(
                 back.horizontal_distance(goal) <= WALK.arrival_m,
@@ -7787,6 +7828,105 @@ mod tests {
         };
         let (strafed, _) = walk(&OPEN, &way, START, strafe, Some(east(5.0)), CALM_MS);
         assert_eq!(strafed, START, "an old way opens no strip to a strafe");
+    }
+
+    /// The lane of `lane` that the walk map closes from `closed_from_m` on.
+    struct Shut<'a> {
+        lane: &'a Strips,
+        closed_from_m: f32,
+    }
+
+    impl Ground for Shut<'_> {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            self.lane.height_at(x, y)
+        }
+
+        fn blocked(&self, from: Position, to: Position) -> bool {
+            self.lane.blocked(from, to)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.closed_by_walk_map(feet)
+        }
+
+        fn closed_by_walk_map(&self, feet: Position) -> bool {
+            feet.x - START.x >= self.closed_from_m || self.lane.closed_by_walk_map(feet)
+        }
+    }
+
+    #[test]
+    fn a_mob_looks_at_a_leg_once_and_at_the_solids_on_each_step() {
+        const STEP_M: f32 = 0.3;
+        const LEG_M: f32 = 3.0;
+        let lane = |wall| Strips {
+            wall,
+            lane_half_m: 0.05,
+        };
+        let (open, walled) = (lane(false), lane(true));
+        let shut = Shut {
+            lane: &open,
+            closed_from_m: 1.5,
+        };
+        let new_leg = || Leg {
+            ends: [START, east(LEG_M)],
+            free: None,
+        };
+        let step = |ground: &dyn Ground, leg: &mut Leg| {
+            step_on_leg(ground, leg, START, east(STEP_M), None).is_some()
+        };
+        let into_wall = |leg: &mut Leg| {
+            step_on_leg(&walled, leg, east(STEP_M), east(2.0 * STEP_M), None).is_some()
+        };
+        let mut leg = new_leg();
+        assert!(step(&open, &mut leg), "a free leg");
+        assert_eq!(leg.free, Some(true));
+        assert!(step(&shut, &mut leg), "no second look at the whole leg");
+        assert!(!into_wall(&mut leg), "a gate that closed ahead stops it");
+        let mut closed = new_leg();
+        assert!(!step(&shut, &mut closed), "a leg that is closed further on");
+        assert!(!step(&open, &mut closed), "that answer stays too");
+        assert!(step(&open, &mut new_leg()), "a new way looks again");
+    }
+
+    /// The mob walks on its kept look up to the gate at most, and stops at once when it hears of
+    /// the gate ([`PathPlan::look_again`]).
+    #[test]
+    fn a_gate_that_closes_on_its_leg_stops_a_mob() {
+        const STEP_M: f32 = 0.07;
+        const STEPS: u8 = 60;
+        const CLOSES_AT_M: f32 = 0.21;
+        let lane = |wall| Strips {
+            wall,
+            lane_half_m: 0.05,
+        };
+        let (open, closed) = (lane(false), lane(true));
+        let goal = east(3.0);
+        let walk = |closes: bool, hears: bool| {
+            let mut way = PathPlan::standing(START, goal);
+            way.points = vec![goal];
+            let (mut at, mut is_closed) = (START, false);
+            for _ in 0..STEPS {
+                if closes && !is_closed && at.x - START.x >= CLOSES_AT_M {
+                    is_closed = true;
+                    if hears {
+                        way.look_again();
+                    }
+                }
+                let ground = if is_closed { &closed } else { &open };
+                let to = Position {
+                    x: (at.x + STEP_M).min(goal.x),
+                    ..at
+                };
+                let mut leg = way.leg(at).expect("a leg");
+                let moved = floor_move(ground, at, to, Some(&mut leg), None);
+                at = moved.map_or(at, |(end, _)| end);
+                way.keep_look(leg, at);
+            }
+            at.x - START.x
+        };
+        assert!(walk(false, false) > Strips::CLOSED_M[1].1, "no gate");
+        assert!(walk(true, false) < Strips::WALL_M, "not through the gate");
+        assert!(walk(true, true) < Strips::CLOSED_M[1].0, "it stops at once");
     }
 
     /// The first answer of `pool`, waited for up to a few seconds.
@@ -8211,6 +8351,7 @@ mod tests {
             held_by_radius: false,
             off_map: false,
             narrow: false,
+            leg_look: None,
         };
         // A move to a place at the end of a way that does not reach it: it fails.
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");

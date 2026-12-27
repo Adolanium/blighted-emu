@@ -2813,6 +2813,16 @@ impl Mobs {
             .extend(found.into_iter().map(|trigger| (target, trigger)));
     }
 
+    /// A solid of the level turned (a gate, a wall, a door): each mob looks at the whole leg of its
+    /// way again.
+    pub fn look_at_ways_again(&mut self) {
+        for mind in self.live.minds_mut() {
+            if let Mind::Tree(mind) = mind {
+                mind.look_at_way_again();
+            }
+        }
+    }
+
     /// The players that are stealthed now: a mob notices them from nearer
     /// ([`TreeMind::set_stealthed`]).
     pub fn set_stealthed(&mut self, players: Vec<u64>) {

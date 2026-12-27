@@ -410,6 +410,26 @@ pub struct PathPlan {
     /// It was found on the walk map of the plain body ([`MOB_BODY`]), as the mob's own wider
     /// body found no whole way ([`find_path`]): the mob walks it on that map.
     pub narrow: bool,
+    /// The look over the leg that the mob walks ([`Self::keep_look`]).
+    pub leg_look: Option<LegLook>,
+}
+
+/// A part of a way: from the place before the next one to the next one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leg {
+    /// Its start and its end.
+    pub ends: [Position; 2],
+    /// Whether a [`floor_line`] over the whole of it was free; `None` before the first look.
+    pub free: Option<bool>,
+}
+
+/// What a mob found on the leg that it walks, for its next steps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegLook {
+    /// Whether the leg was free ([`Leg::free`]).
+    pub free: bool,
+    /// Where the mob stood after its last step.
+    pub stood: Position,
 }
 
 impl PathPlan {
@@ -429,6 +449,7 @@ impl PathPlan {
             held_by_radius: from_goal_m + from_goal_m > MOB_SEARCH.radius_m,
             off_map: false,
             narrow: false,
+            leg_look: None,
         }
     }
 
@@ -437,9 +458,32 @@ impl PathPlan {
         self.points.get(self.next).copied()
     }
 
-    /// The part of the way that the mob walks: from the place before the next one to the next one;
-    /// `None` once the way is walked. The search found a free [`floor_line`] over it.
-    pub fn leg(&self) -> Option<[Position; 2]> {
+    /// The leg that the mob at `at` walks; `None` once the way is walked. It holds the last look
+    /// over it, unless something else moved the mob since (a push, a pull, a teleport).
+    pub fn leg(&self, at: Position) -> Option<Leg> {
+        let stays = |look: &LegLook| {
+            Position {
+                z: at.z,
+                ..look.stood
+            } == at
+        };
+        Some(Leg {
+            ends: self.leg_ends()?,
+            free: self.leg_look.filter(stays).map(|look| look.free),
+        })
+    }
+
+    /// Keeps the look over `leg` for the next step of the mob that stands at `stood` now, when it
+    /// is still on that leg: a look over a leg of 15 m costs 0.09 ms.
+    pub fn keep_look(&mut self, leg: Leg, stood: Position) {
+        self.leg_look = leg
+            .free
+            .filter(|_| self.leg_ends() == Some(leg.ends))
+            .map(|free| LegLook { free, stood });
+    }
+
+    /// The start and the end of the leg to the next place.
+    fn leg_ends(&self) -> Option<[Position; 2]> {
         let start = self
             .next
             .checked_sub(1)
@@ -452,6 +496,12 @@ impl PathPlan {
     /// The next place is reached.
     pub const fn advance(&mut self) {
         self.next += 1;
+        self.look_again();
+    }
+
+    /// The next step looks at the whole leg again: a solid of the level turned.
+    pub const fn look_again(&mut self) {
+        self.leg_look = None;
     }
 
     /// The way is walked.
@@ -820,6 +870,7 @@ fn plan(
         held_by_radius: false,
         off_map: false,
         narrow: false,
+        leg_look: None,
     }
 }
 
@@ -1340,6 +1391,31 @@ mod tests {
         assert_eq!(floor_line(&Cave, middle, wall, None), None);
         assert_eq!(floor_line(&Cave, wall, middle, None), Some(middle));
         assert!(floor_line(&Cave, middle, at(1.6, 0.0), None).is_some());
+    }
+
+    #[test]
+    fn a_look_over_a_leg_dies_with_the_leg_and_with_a_push() {
+        let way = PathPlan {
+            points: vec![at(3.0, 0.0), at(3.0, 3.0)],
+            complete: true,
+            ..PathPlan::standing(at(0.0, 0.0), at(3.0, 3.0))
+        };
+        for free in [true, false] {
+            let mut walked = way.clone();
+            let stood = at(1.0, 0.0);
+            let mut leg = walked.leg(at(0.0, 0.0)).expect("a leg");
+            assert_eq!(leg.free, None, "no look yet");
+            leg.free = Some(free);
+            walked.keep_look(leg, stood);
+            let kept = |way: &PathPlan, at| way.leg(at).expect("a leg").free;
+            assert_eq!(kept(&walked, stood), Some(free), "the next step");
+            assert_eq!(kept(&walked, at(1.0, 0.2)), None, "a push");
+            assert_eq!(kept(&way, stood), None, "a new way");
+            walked.advance();
+            assert_eq!(kept(&walked, stood), None, "the next leg");
+            walked.keep_look(leg, stood);
+            assert_eq!(kept(&walked, stood), None, "a look over the leg before");
+        }
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.
