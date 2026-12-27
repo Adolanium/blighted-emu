@@ -438,6 +438,18 @@ impl Fired<'_> {
     pub(super) fn share(&self) -> f64 {
         self.potency * self.scale
     }
+
+    /// one application per counted stack on the target, else one
+    fn applications(&self) -> u32 {
+        match self.ability.scale {
+            Scale::Effects {
+                side: Side::Other,
+                stacks: true,
+                ..
+            } => self.scale as u32,
+            _ => 1,
+        }
+    }
 }
 
 /// Where a hit met its target: on the head or the leg (a ranged shot), from behind.
@@ -1537,6 +1549,27 @@ impl SimWorld {
         Some(self.spell_damage_base(entity) * row.coefficient)
     }
 
+    /// hit of a self heal with a damage row and `UseHealScalingValue`: the row's share of the
+    /// heal base, as for a friend
+    fn own_row_heal(
+        &mut self,
+        (entity, number): (Entity, u64),
+        id: &str,
+        applied: &AppliedHit,
+    ) -> Option<f64> {
+        let AppliedHit::Row(row) = applied else {
+            return None;
+        };
+        let scales = self
+            .content
+            .status_effects
+            .by_id(id)
+            .is_some_and(|rule| rule.scales_with_healer);
+        let coefficient = self.combat.data.attack(row).filter(|_| scales)?.coefficient;
+        let base = self.spell_heal_base(entity) * coefficient;
+        Some(self.effect_heal(id, (number, base), number))
+    }
+
     /// Carries out `effect`, a [`Effect::Cleanse`] or a [`Effect::EffectTime`] of an ability of
     /// `giver`, on the effects of `on` (a mob of this sim or a player) at `now_ms`. The damage that
     /// the effects a cleanse burns up had left lands at once. Gives back how many effects a
@@ -1749,16 +1782,23 @@ impl SimWorld {
                         side: Side::Holder,
                         ids,
                     } => {
-                        let application = Application {
-                            potency,
-                            hit_amount,
-                            ..Application::plain(number)
-                        };
-                        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                            for id in ids {
-                                player
-                                    .status_effects
-                                    .add_named(rules, id, application, server_ms);
+                        for id in ids {
+                            let application = Application {
+                                potency,
+                                hit_amount: self
+                                    .own_row_heal((entity, number), id, &ability.applied_hit)
+                                    .unwrap_or(hit_amount),
+                                ..Application::plain(number)
+                            };
+                            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                                for _ in 0..fired.applications() {
+                                    player.status_effects.add_named(
+                                        rules,
+                                        id,
+                                        application,
+                                        server_ms,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1780,7 +1820,9 @@ impl SimWorld {
                                 ..given
                             };
                             if let Some(effects) = self.other_effects_mut(mob) {
-                                effects.add_named(rules, id, application, server_ms);
+                                for _ in 0..fired.applications() {
+                                    effects.add_named(rules, id, application, server_ms);
+                                }
                             }
                         }
                     }
