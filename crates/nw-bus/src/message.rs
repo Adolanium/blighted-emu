@@ -999,7 +999,7 @@ pub struct CarriedPvpTrack {
     /// The slots of the rewards taken, in the order taken.
     pub selected: Vec<u8>,
     /// The stored track did not read: it is left as it is, and no track is played.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub unread: bool,
 }
 
