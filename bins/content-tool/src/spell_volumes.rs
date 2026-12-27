@@ -703,7 +703,7 @@ mod tests {
         TIMELINE_LAYERS_NAME,
     };
 
-    use nw_world::level_script::DESTROY_GDE_TYPE;
+    use nw_world::level_script::{DESTROY_GDE_TYPE, DETECTION_VOLUME_TYPE};
 
     use super::*;
     use crate::slice_events::tests::{DELAY_S, delay, triggers};
@@ -775,7 +775,11 @@ mod tests {
             ],
         );
         let root = slice_of(vec![
-            (VOLUME, true, Vec::new()),
+            (
+                VOLUME,
+                true,
+                vec![component(DETECTION_VOLUME_TYPE, 4, Vec::new())],
+            ),
             (
                 ARM,
                 true,

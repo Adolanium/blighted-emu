@@ -1843,14 +1843,14 @@ pub(super) mod tests {
         use std::sync::Arc;
 
         use crate::combat::test_support::{test_data_of, test_scripts};
-        use crate::world::tests::{table, world_with_spawns};
-        let mut world = world_with_spawns(vec![spawn]);
-        world.combat = crate::config::tests::committed().combat_settings(
+        use crate::world::tests::{MANY, MAX_PLAYERS, settings, table, world_with_combat};
+        let combat = crate::config::tests::committed().combat_settings(
             Arc::new(test_data_of(source)),
-            Arc::from([]),
+            Arc::from([spawn]),
             crate::combat::tests::test_mob_ai(),
             test_scripts(),
         );
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         world.mobs.wake(crate::mobs::mob_entity(0));
         world
@@ -2277,7 +2277,7 @@ pub(super) mod tests {
         use crate::combat::test_support::test_source;
         use crate::mobs::mob_entity;
         use crate::world::tests::test_spawn;
-        for (ranged, away_m) in [(true, TARGET_X), (false, REACH_M)] {
+        for ranged in [true, false] {
             let mut source = test_source();
             let spell = mob_spell(bomb("Enemy"), ranged, SpellPlace::default());
             source.mob_spells.push(spell);
@@ -2288,8 +2288,12 @@ pub(super) mod tests {
                 panic!("one area");
             };
             assert_eq!(area.starts_ms, NOW);
-            let along_m = area.centre.x - mob_at.x;
-            assert!((along_m - away_m).abs() < 1e-3, "{along_m} m");
+            let (_, target_at) = cast(true).target.expect("a target");
+            let away_m = mob_at.horizontal_distance(target_at);
+            assert!(away_m > REACH_M, "out of its reach");
+            let wanted_m = if ranged { away_m } else { REACH_M };
+            let placed_m = mob_at.horizontal_distance(area.centre);
+            assert!((placed_m - wanted_m).abs() < 1e-3, "{placed_m} m");
         }
     }
 
