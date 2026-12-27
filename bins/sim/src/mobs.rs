@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nw_ai::data::{Beam, Launcher, SliceTriggerRef};
+use nw_ai::rng::Rng48;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::buff_buckets::SpawnerBuckets;
@@ -976,6 +977,8 @@ pub struct Mobs {
     spawn_buckets: Arc<SpawnBuckets>,
     /// Mobs made since the last [`Mobs::take_made`].
     made: Vec<u64>,
+    /// picks the entry of each new mob's spawn move ([`TreeMind::spawn`])
+    spawn_draws: Rng48,
     /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
     spawn_looks: Arc<SpawnLooks>,
     /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
@@ -1461,6 +1464,7 @@ impl Mobs {
             gm_held: BTreeSet::new(),
             spawn_buckets: Arc::default(),
             made: Vec::new(),
+            spawn_draws: Rng48::new(u64::from(combat.mob_id_block)),
             spawn_looks: Arc::default(),
             rolled_looks: FxHashMap::default(),
             area_groups: Vec::new(),
@@ -1664,7 +1668,12 @@ impl Mobs {
     }
 
     /// Lets the new mob `mob` of index `index` live.
-    fn enter(&mut self, index: u32, mob: Mob) {
+    fn enter(&mut self, index: u32, mut mob: Mob) {
+        if let Mind::Tree(mind) = &mut mob.mind {
+            mind.spawn(&self.ai, self.spawn_draws.unit());
+        }
+        // a new mob has no door of the one before it
+        self.doors.remove(&index);
         self.live.insert(index, mob);
         self.made.push(mob_entity(index));
     }
@@ -3230,6 +3239,9 @@ impl Mobs {
 
     /// The doors whose time is over end in the death of their mob, asleep or not.
     fn end_doors(&mut self, now_ms: u64) {
+        // a mob that left takes its door with it
+        let live = &self.live;
+        self.doors.retain(|index, _| live.get(index).is_some());
         let over = self.doors.iter().filter(|(_, until)| now_ms >= **until);
         let death = DeathActivity {
             after_s: None,
@@ -6648,6 +6660,7 @@ pub(crate) mod tests {
 mod retail_tests {
     mod called_beetle;
     mod comeback_replay;
+    mod deaths_door;
     mod mage_panthers;
 
     use std::time::{Duration, Instant};
@@ -6813,16 +6826,24 @@ mod retail_tests {
         kinds: &[(&str, [u8; ASSET_ID_LEN])],
         design_ai: Arc<[Option<SpawnAi>]>,
     ) -> Mobs {
+        typed_retail_mobs(spawns, kinds, design_ai, &MobType::PLAIN)
+    }
+
+    /// [`designed_retail_mobs`] whose vitals ids all have the rows `kind`
+    fn typed_retail_mobs(
+        spawns: Vec<VitalsSpawn>,
+        kinds: &[(&str, [u8; ASSET_ID_LEN])],
+        design_ai: Arc<[Option<SpawnAi>]>,
+        kind: &MobType,
+    ) -> Mobs {
         let looks: LookAssets = kinds
             .iter()
             .map(|(id, asset)| (lowercase_crc32(id), *asset))
             .collect();
         let mut source = test_source();
-        source.base_types.extend(
-            kinds
-                .iter()
-                .map(|(id, _)| ((*id).to_owned(), MobType::PLAIN)),
-        );
+        source
+            .base_types
+            .extend(kinds.iter().map(|(id, _)| ((*id).to_owned(), kind.clone())));
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
         let slice_vitals = SliceVitals::of(

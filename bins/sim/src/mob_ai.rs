@@ -237,6 +237,10 @@ const DEATH_ALIAS: &str = "Death";
 /// the tag fell one tick after `Berserk_Rage_On` set it, and that mob played `Berserk_Rage_On`
 /// again and again for 57 s.
 const HAS_ATTACK_TARGET_TEST: &str = "IfHasAttackTarget";
+/// the test of a move that a mob at death's door makes (`Revive` of `broken_reaction.actionlist`)
+const DEATHS_DOOR_TEST: &str = "IfDeathsDoor";
+/// the grid action a mob plays as it spawns
+const SPAWN_ACTION: &str = "Spawn";
 /// The blackboard key of the ring of a mob's place around its target, and the value a mob of
 /// this server holds: a place in the ring next to its target.
 ///
@@ -443,6 +447,8 @@ struct Names {
     named_clip: Option<NameId>,
     named_clip_name: Option<NameId>,
     has_attack_target: Option<NameId>,
+    deaths_door: Option<NameId>,
+    spawn: Option<NameId>,
     broken_guard: Option<NameId>,
     stagger: Option<NameId>,
     enable_stagger: Option<NameId>,
@@ -576,6 +582,8 @@ impl MobAi {
             named_clip: name(NAMED_CLIP),
             named_clip_name: name(NAMED_CLIP_NAME),
             has_attack_target: name(HAS_ATTACK_TARGET_TEST),
+            deaths_door: name(DEATHS_DOOR_TEST),
+            spawn: name(SPAWN_ACTION),
             broken_guard: name(BROKEN_GUARD_ACTION),
             stagger: name(STAGGER_ACTION),
             enable_stagger: name(ENABLE_STAGGER_EFFECT),
@@ -5033,7 +5041,14 @@ impl TreeMind {
                 .any(|cage| cage.fragment == fragment)
         };
         let has_target = self.state.target.is_some();
-        let holds_test = |test: NameId| has_target && Some(test) == ai.names.has_attack_target;
+        let at_door = ai
+            .data()
+            .key(VITALS_STATE_KEY)
+            .is_some_and(|key| self.brain.fact(key) == Some(Value::Int(VITALS_AT_DOOR)));
+        let holds_test = |test: NameId| {
+            has_target && Some(test) == ai.names.has_attack_target
+                || at_door && Some(test) == ai.names.deaths_door
+        };
         let hit = HitFacts {
             stunned: held.is_some_and(|held| held.control.stunned),
             power_level: None,
@@ -5720,6 +5735,58 @@ impl TreeMind {
     /// damage and show to the clients.
     pub fn take_status_changes(&mut self) -> Vec<(NameId, bool)> {
         std::mem::take(&mut self.state.status_changes)
+    }
+
+    /// The tags that the `Spawn` action of its grid sets as it spawns. The action plays one of
+    /// the entries that fit the mob, picked by `draw` (0 to 1), and that entry's markers hold:
+    /// a skeleton gets `CanRevive` with the entry that sets `EnableRevive`
+    /// (`skeleton_spawn.actionlist`).
+    pub fn spawn(&mut self, ai: &MobAi, draw: f32) {
+        let Some(action) = ai.named(self.state.archetype, ai.names.spawn) else {
+            return;
+        };
+        let Some(cage) = ai.cage_action(action) else {
+            return;
+        };
+        let tags = self.brain.tags().to_vec();
+        let options = cage.options(&|tag| tags.contains(&tag));
+        // A draw below 1 of a handful of entries.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss,
+            reason = "a draw below 1 of a handful of entries"
+        )]
+        let Some(entry) = options.get((draw * options.len() as f32) as usize) else {
+            return;
+        };
+        let named = ai.names.named_clip.zip(ai.names.named_clip_name);
+        let marked = |marker: NameId| {
+            named.is_some_and(|named| {
+                entry.markers(named).any(|window| {
+                    window.start_s <= 0.0 && ai.data().same_text(window.marker, marker)
+                })
+            })
+        };
+        let on: Vec<usize> = self.with_cage(ai, 0, None, |mob| {
+            let spawning = MobCage {
+                has_marker: &marked,
+                ..*mob
+            };
+            let holds = |index: &usize| cage.tags[*index].condition.holds_with(&spawning);
+            (0..cage.tags.len()).filter(holds).collect()
+        });
+        let at = self.state.spawn;
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        {
+            let view = self.state.view(ai, at, 0, passive);
+            for index in on {
+                self.brain
+                    .engine_activity(&ai.runtime, &view, (action, index), true, &mut out);
+            }
+        }
+        self.apply(ai, at, 0, out, &mut Thought::default(), Others::NONE);
     }
 
     /// The health share that a move revived it to since the last call.

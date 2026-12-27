@@ -253,8 +253,9 @@ const OPERATOR_ATTRIBUTE: &str = "Operator";
 const RIGHT_OPERAND_ATTRIBUTE: &str = "RightOperand";
 /// What encloses the key's name in an operand (`%Phase2%false`: the key and its fall-back).
 const KEY_MARK: char = '%';
-/// Tests that the runtime answers by their element name: a living mob is not dead.
-const NAMED_TESTS: [&str; 2] = ["IfHasAttackTarget", "IfDead"];
+/// Tests that the runtime answers by their element name: a living mob is not dead, and one at
+/// death's door knows it.
+const NAMED_TESTS: [&str; 3] = ["IfHasAttackTarget", "IfDead", "IfDeathsDoor"];
 
 /// Animation files by extension.
 const CAF_EXTENSION: &str = ".caf";
@@ -1054,7 +1055,7 @@ fn end_offset_s(condition: &Condition, own: Option<&str>) -> Option<f32> {
 
 /// Whether the runtime answers every test of `condition`, the activation of a move that does
 /// not play yet. One it does not know would read as not holding, and behind a `<Not>` it would
-/// start the move at once: the tests of a hit (`IfDamaged`, `IfDeathsDoor`, `IfStaminaValue`,
+/// start the move at once: the tests of a hit (`IfDamaged`, `IfStaminaValue`,
 /// `IfActionStatus`), whose reactions the sim starts, and the stacks of a status effect.
 fn answers(condition: &Condition) -> bool {
     match condition {
