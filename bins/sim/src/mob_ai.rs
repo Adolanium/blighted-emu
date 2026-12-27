@@ -1303,7 +1303,12 @@ fn steer_along(
             {
                 plan.advance();
             }
-            false
+            // On the last place of its way it is at its goal: without this it stood there for one
+            // think more, which with the wait for the next move was 0.66 s at a patrol's point
+            // (retail 0 to 0.37 s).
+            plan.complete
+                && plan.walked()
+                && mover.position.horizontal_distance(goal) <= steering.arrival_m
         }
         // A way off the walk map ends where the mob is back on the map: it goes on from there
         // over the map (`way_search::find_path`).
@@ -1313,12 +1318,7 @@ fn steer_along(
         }
         None => {
             mover.speed_mps = 0.0;
-            // On the last place of its way it is at its goal: without this it stood there for one
-            // think more, which with the wait for the next move was 0.66 s at a patrol's point
-            // (retail 0 to 0.37 s).
-            plan.complete
-                && plan.walked()
-                && mover.position.horizontal_distance(goal) <= steering.arrival_m
+            false
         }
     }
 }
@@ -8753,6 +8753,39 @@ mod tests {
         assert!(step(&open, &mut new_leg()), "a new way looks again");
     }
 
+    /// A mob that comes to the last place of its way, its goal, arrives in that step.
+    #[test]
+    fn a_mob_on_the_last_place_of_its_way_has_arrived() {
+        const ARRIVAL_M: f32 = 0.1;
+        const BEFORE_M: f32 = 0.4;
+        const DT_S: f32 = 0.363;
+        let steering = Steering {
+            max_speed_mps: 2.0,
+            min_speed_mps: 2.0,
+            acceleration_mps2: 10.0,
+            deceleration_mps2: 10.0,
+            turn_rate_deg_s: 720.0,
+            arrival_m: ARRIVAL_M,
+        };
+        let goal = east(3.0);
+        let arrives = |complete, goal_now| {
+            let mut mover = Mover {
+                position: east(3.0 - BEFORE_M),
+                yaw: 0.0,
+                speed_mps: 2.0,
+            };
+            let mut path = Some(PathPlan {
+                points: vec![goal],
+                complete,
+                ..PathPlan::standing(START, goal)
+            });
+            steer_along(&mut path, false, &mut mover, goal_now, &steering, DT_S)
+        };
+        assert!(arrives(true, goal), "at its goal");
+        assert!(!arrives(false, goal), "a partial way ends by its own rule");
+        assert!(!arrives(true, east(4.0)), "the goal went on");
+    }
+
     /// The mob walks on its kept look up to the gate at most, and stops at once when it hears of
     /// the gate ([`PathPlan::look_again`]).
     #[test]
@@ -8928,39 +8961,6 @@ mod tests {
 
     /// Game VM 2026-11-28: a full pool dropped 98 of 100 asks as too old, the mobs got no
     /// answer and each asked again every second.
-    /// A mob that comes to the last place of its way, its goal, arrives in that step.
-    #[test]
-    fn a_mob_on_the_last_place_of_its_way_has_arrived() {
-        const ARRIVAL_M: f32 = 0.1;
-        const BEFORE_M: f32 = 0.4;
-        const DT_S: f32 = 0.363;
-        let steering = Steering {
-            max_speed_mps: 2.0,
-            min_speed_mps: 2.0,
-            acceleration_mps2: 10.0,
-            deceleration_mps2: 10.0,
-            turn_rate_deg_s: 720.0,
-            arrival_m: ARRIVAL_M,
-        };
-        let goal = east(3.0);
-        let arrives = |complete, goal_now| {
-            let mut mover = Mover {
-                position: east(3.0 - BEFORE_M),
-                yaw: 0.0,
-                speed_mps: 2.0,
-            };
-            let mut path = Some(PathPlan {
-                points: vec![goal],
-                complete,
-                ..PathPlan::standing(START, goal)
-            });
-            steer_along(&mut path, false, &mut mover, goal_now, &steering, DT_S)
-        };
-        assert!(arrives(true, goal), "at its goal");
-        assert!(!arrives(false, goal), "a partial way ends by its own rule");
-        assert!(!arrives(true, east(4.0)), "the goal went on");
-    }
-
     #[test]
     fn way_searches_that_get_no_answer_come_less_and_less_often() {
         let (asks, misses) = walled_searches(std::time::Duration::ZERO);
@@ -9164,6 +9164,7 @@ mod tests {
             start: None,
         });
         let mut at = START;
+        let mut held_from_ms = None;
         for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
             let around = Surroundings {
                 now_ms,
@@ -9186,7 +9187,6 @@ mod tests {
             }
             if held_from_ms.is_some_and(|from_ms| now_ms < from_ms + HELD_MS) {
                 at = held_at;
-                assert_eq!(mind.state.no_way_to, Some(home), "its way ends short");
                 assert!(mind.state.path.is_some(), "it has a way at {now_ms} ms");
                 assert!(mind.state.motion.is_some(), "it ended at {now_ms} ms");
             }
@@ -9194,6 +9194,7 @@ mod tests {
                 break;
             }
         }
+        assert!(held_from_ms.is_some(), "its way ends short");
         assert!(mind.state.motion.is_none(), "it stands at the way's end");
         assert!(
             at.horizontal_distance(home) <= PointRock::HALF_M + GOAL_REACH_M,
@@ -9549,7 +9550,6 @@ mod tests {
             let step_m = speed_mps * HEARING_SAMPLE_MS as f32 / MS_PER_S;
             // from beside the mob outwards, so that both places are near
             let first = mind.state.hears(hearing, START, &at(to_m - step_m), 0);
-        let mut held_from_ms = None;
             assert!(first.is_empty(), "the first look only places the player");
             !mind
                 .state
@@ -9575,7 +9575,6 @@ mod tests {
             hearing_m: -100.0,
         };
         let ai = test_ai(&[]);
-        assert!(held_from_ms.is_some(), "its way ends short");
         let ground = FlatGround(GROUND_Z);
         // the target of a mob that first sees the player `metres` away
         let target = |metres: f32, senses: Option<StealthSenses>, stealthed: Vec<u64>| {
