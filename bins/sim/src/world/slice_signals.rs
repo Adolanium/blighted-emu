@@ -3,8 +3,8 @@
 //! brings out the trap and the shield, the spawner of the magma balls throws them, the water of the
 //! leviathan rises.
 //!
-//! a thing joins the list with its first signal, or as a signal brings it out; what a slice does by
-//! itself runs only for the things that a signal brought out.
+//! a thing joins the list with its first signal, or as it comes out for a signal, a move, a shot, a
+//! spell or a tree; what a slice does by itself runs only for those that came out.
 //!
 //! Observed (retail):
 //! - the states of the delayed events and timelines go out as they start and end, but a root sends
@@ -13,11 +13,14 @@
 //!   (the shield and the core of Yonas, `ai_mammoth_force_plant`).
 //! - a gather starts the timeline of the shield of Yonas and stops it a tick later, at 0.03 s
 //!   (8 of 8), so nothing on its clips comes.
+//! - what came out for a mob goes as it dies, also what stays as its bringer goes: with the
+//!   sandworm (968, 1790445633530) went a pool of 26 s that lasts 60, an explosion and her targets.
 //!
 //! our choice:
 //! - a dead or gone sender brings nothing more and hits nobody, and what it did to the root of its
 //!   encounter ends with it and with its reset.
 //! - a body that stands in a volume as that comes on counts as one that steps in.
+//! - what came out for a mob goes at its reset too.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,11 +28,12 @@ use std::sync::Arc;
 use nw_content::dungeon_gates::StopPlace;
 use nw_content::player_abilities::PulseVolume;
 use nw_content::slice_signals::{
-    SignalDeeds, SignalSpawn, SignalTimeline, SignalTimer, SignalTurn, SliceSignals,
+    SignalChoice, SignalDeeds, SignalSpawn, SignalTimeline, SignalTimer, SignalTurn, SliceSignals,
 };
+use nw_content::tree_things::is_brought_thing;
 use nw_messages::timeline_state::TimelineState;
 use nw_messages::{BundleMember, DelayedEventState, MemberState, TriggerAddress};
-use nw_sim_core::Position;
+use nw_sim_core::{Position, weighted};
 use nw_world::effect_areas::AreaRules;
 
 use super::SimWorld;
@@ -50,8 +54,10 @@ pub(super) struct SignalThing {
     from_ms: u64,
     /// the mob or object whose tree sent the last signal
     sender: u64,
-    /// the thing that brought it out
+    /// the thing that it goes with
     by: Option<u64>,
+    /// it came out for `sender`, and goes with that
+    of_mob: bool,
     /// the player whose hit broke it
     breaker: Option<u64>,
     /// what it still does
@@ -125,8 +131,6 @@ struct Done {
     /// a hit opened
     hits: bool,
     gone: bool,
-    /// what came out
-    brought: Vec<SignalThing>,
 }
 
 impl SignalThing {
@@ -143,6 +147,7 @@ impl SignalThing {
             from_ms: now_ms,
             sender,
             by,
+            of_mob: false,
             breaker: None,
             due: Vec::new(),
             plays: BTreeMap::new(),
@@ -326,9 +331,9 @@ impl SimWorld {
         }
         self.send_triggers(&told);
         let mut kept = Vec::new();
-        let mut brought = Vec::new();
         for mut thing in std::mem::take(&mut self.signal_things) {
-            let orphan = thing.by.is_some_and(|by| self.signal_place(by).is_none());
+            let bringer_gone = thing.by.is_some_and(|by| self.signal_place(by).is_none());
+            let orphan = bringer_gone || (thing.of_mob && !self.sender_stands(&thing));
             let of_nobody = EncounterRoots::is_root(thing.number) && !self.sender_stands(&thing);
             let place = self.signal_place(thing.number);
             let Some(place) = place.filter(|_| !orphan && !of_nobody) else {
@@ -346,7 +351,6 @@ impl SimWorld {
                 self.run_deeds(&mut thing, &mut done, now_ms);
             }
             self.show_states(thing.number, std::mem::take(&mut done.states));
-            brought.append(&mut done.brought);
             if done.gone {
                 self.take_away(thing.number, now_ms);
                 self.end_signal_thing(&mut thing, now_ms);
@@ -355,19 +359,25 @@ impl SimWorld {
                 kept.push(thing);
             }
         }
-        kept.append(&mut brought);
+        // what came out meanwhile
+        kept.append(&mut self.signal_things);
         self.signal_things = kept;
     }
 
-    /// what the signals of mob `mob` did to the root of its encounter ends: it was reset
+    /// mob `mob` was reset: what its signals did to the root of its encounter ends, and what came
+    /// out for it goes
     pub(super) fn end_signals_of(&mut self, mob: u64, now_ms: u64) {
         let (mut ends, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.signal_things)
             .into_iter()
             .partition(|thing| {
-                EncounterRoots::is_root(thing.number) && self.mobs.master_of(thing.sender) == mob
+                let ends = thing.of_mob || EncounterRoots::is_root(thing.number);
+                ends && self.mobs.master_of(thing.sender) == mob
             });
         self.signal_things = kept;
         for thing in &mut ends {
+            if thing.of_mob {
+                self.take_away(thing.number, now_ms);
+            }
             self.end_signal_thing(thing, now_ms);
         }
     }
@@ -569,7 +579,7 @@ impl SimWorld {
                 }
                 Deed::Spawn { spawn, again } => {
                     let round_ms = spawn.lap.map(|lap| lap.every_ms).filter(|_| again);
-                    self.bring_spawn(thing, &spawn, &mut done.brought, now_ms);
+                    self.bring_spawn(thing, &spawn, now_ms);
                     if let Some(round_ms) = round_ms.filter(|round_ms| *round_ms > 0) {
                         let comes = Deed::Spawn { spawn, again };
                         thing.owe(source, at_ms.saturating_add(round_ms), comes);
@@ -635,21 +645,16 @@ impl SimWorld {
         }
     }
 
-    /// what `spawn` of `thing` names comes out, each at a free place; the objects among them join
-    /// `brought`
-    fn bring_spawn(
-        &mut self,
-        thing: &SignalThing,
-        spawn: &SignalSpawn,
-        brought: &mut Vec<SignalThing>,
-        now_ms: u64,
-    ) {
+    /// what `spawn` of `thing` names comes out, each at a free place
+    fn bring_spawn(&mut self, thing: &SignalThing, spawn: &SignalSpawn, now_ms: u64) {
         if spawn.places.is_empty() || !self.sender_stands(thing) {
             return;
         }
         let (at, yaw_rad) = thing.place;
+        let by = (!spawn.stays).then_some(thing.number);
+        let slices: Vec<&SignalChoice> = spawn.choices().collect();
         let mut free = Vec::new();
-        let mut creatures = Vec::new();
+        let mut creatures: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for _ in 0..spawn.count {
             if free.is_empty() {
                 free.clone_from(&spawn.places);
@@ -658,30 +663,80 @@ impl SimWorld {
             let place = free.swap_remove(self.dice.below(choices) as usize);
             let at = turned_off(at, yaw_rad, place.at);
             let yaw_rad = yaw_rad + place.yaw_rad;
-            if !self.encounter_objects.is_kind(&spawn.slice) {
-                let floor_m = self.mob_ground.floor_at(at.x, at.y, at.z);
-                let z = floor_m.unwrap_or(at.z);
-                creatures.push((Position { z, ..at }, yaw_rad));
+            let picked = weighted(|total| self.dice.below(total), &slices, |slice| slice.share);
+            let picked = picked.map_or(&spawn.first, |picked| *picked);
+            if self.encounter_objects.is_kind(&picked.slice) {
+                self.thing_comes(&picked.slice, (at, yaw_rad), (thing.sender, by), now_ms);
                 continue;
             }
-            let stands = [at.x, at.y, at.z];
-            let Some(number) =
-                self.spawn_tree_object(&spawn.slice, stands, yaw_rad.to_degrees(), None)
-            else {
-                continue;
-            };
-            let signals = self.encounter_objects.signals_of(number);
-            let signals = signals.unwrap_or_default();
-            let from = (thing.sender, Some(thing.number));
-            let mut own =
-                SignalThing::new(number, Arc::clone(&signals), (at, yaw_rad), from, now_ms);
-            own.start(Source::Loads, &signals.loads, now_ms);
-            brought.push(own);
+            let floor_m = self.mob_ground.floor_at(at.x, at.y, at.z);
+            let z = floor_m.unwrap_or(at.z);
+            let stands = (Position { z, ..at }, yaw_rad);
+            creatures.entry(picked.asset).or_default().push(stands);
         }
-        if !creatures.is_empty() {
-            self.mobs
-                .bring_out(thing.sender, spawn.asset, creatures, now_ms);
+        for (asset, places) in creatures {
+            self.mobs.bring_out(thing.sender, asset, places, now_ms);
         }
+    }
+
+    /// an object of slice `slice` comes out at `place` for mob `sender` and starts what it does by
+    /// itself; it goes with the thing `by`, when it has one
+    fn thing_comes(
+        &mut self,
+        slice: &str,
+        place: (Position, f32),
+        (sender, by): (u64, Option<u64>),
+        now_ms: u64,
+    ) {
+        let (at, yaw_rad) = place;
+        let stands = [at.x, at.y, at.z];
+        let Some(number) = self.spawn_tree_object(slice, stands, yaw_rad.to_degrees(), None) else {
+            return;
+        };
+        let signals = self.encounter_objects.signals_of(number);
+        let signals = signals.unwrap_or_default();
+        let mut thing = SignalThing::new(number, Arc::clone(&signals), place, (sender, by), now_ms);
+        thing.of_mob = true;
+        thing.start(Source::Loads, &signals.loads, now_ms);
+        self.signal_things.push(thing);
+    }
+
+    /// the thing of slice asset `asset` that a move, a shot or a tree of `mob` brings comes out at
+    /// `place`, unless the mob is dead; `false` for a slice that is none ([`is_brought_thing`])
+    pub(super) fn bring_thing(
+        &mut self,
+        asset: &[u8; 16],
+        place: (Position, f32),
+        mob: u64,
+        now_ms: u64,
+    ) -> bool {
+        let slice = self.encounter_objects.slice_of_asset(asset);
+        let Some(slice) = slice.filter(|slice| is_brought_thing(slice)) else {
+            return false;
+        };
+        let slice = slice.to_owned();
+        if self.signal_place(self.mobs.master_of(mob)).is_some() {
+            self.thing_comes(&slice, place, (mob, None), now_ms);
+        }
+        true
+    }
+
+    /// the thing `number` of a spell of `mob` starts at `place`; it does by itself what `signals`
+    /// of its slice say, when that brings something
+    pub(super) fn spell_thing_starts(
+        &mut self,
+        (number, signals): (u64, &SliceSignals),
+        place: (Position, f32),
+        mob: u64,
+        now_ms: u64,
+    ) {
+        if signals.loads.spawns.is_empty() {
+            return;
+        }
+        let signals = Arc::new(signals.clone());
+        let mut thing = SignalThing::new(number, Arc::clone(&signals), place, (mob, None), now_ms);
+        thing.start(Source::Loads, &signals.loads, now_ms);
+        self.signal_things.push(thing);
     }
 
     /// the watches of `thing` that are on see who steps in and out
@@ -1079,6 +1134,107 @@ mod tests {
             assert_eq!(health(&world), Some(left), "after eye {dead}");
         }
         assert!(world.mobs.get(arm).is_some_and(|mob| mob.health.is_dead()));
+    }
+
+    /// retail: a mine of the priest outlives its spawner (893), and with the sandworm went a pool
+    /// that its own spawner leaves behind (968, 1790445633530)
+    #[test]
+    fn what_stays_outlives_its_bringer_and_goes_with_its_mob() {
+        let mut stays = spawn(SHIELD, 3, 0);
+        stays["stays"] = true.into();
+        let deeds = serde_json::json!({ "spawns": [spawn(TRAP, 2, 0), stays] });
+        let stage = serde_json::json!({ "named": [named("Chomp", 4, &deeds)] });
+        let none = serde_json::json!({});
+        let left = |ends: fn(&mut SimWorld)| {
+            let mut world = world_with(&[
+                (STAGE, stage.clone()),
+                (TRAP, none.clone()),
+                (SHIELD, none.clone()),
+            ]);
+            let number = place(&mut world, STAGE);
+            signal(&mut world, number, "Chomp", NOW);
+            world.encounter_objects.remove(number);
+            world.run_slice_signals(NOW + TICK_MS);
+            let slices = |world: &SimWorld| -> Vec<String> {
+                let things = world.signal_things.iter();
+                things
+                    .filter_map(|thing| world.encounter_objects.slice_of(thing.number))
+                    .map(str::to_owned)
+                    .collect()
+            };
+            assert_eq!(slices(&world), [SHIELD]);
+            ends(&mut world);
+            world.run_slice_signals(NOW + 3 * TICK_MS);
+            slices(&world).len()
+        };
+        assert_eq!(left(|_| ()), 1);
+        let dies = |world: &mut SimWorld| {
+            let mob = world.mobs.get_mut(mob_entity(0)).expect("the mob");
+            mob.health.take(u32::MAX);
+        };
+        assert_eq!(left(dies), 0);
+        assert_eq!(
+            left(|world| world.end_signals_of(mob_entity(0), NOW + 2 * TICK_MS)),
+            0
+        );
+    }
+
+    /// retail (952): each wave of the storm of the brute admiral was one of the four slices of its
+    /// alias, and each of the four came
+    #[test]
+    fn a_spawner_of_an_alias_brings_one_of_its_slices_each_time() {
+        const WAVES: u64 = 60;
+        let mut wave = spawn(TRAP, 2, 0);
+        wave["share"] = 100.into();
+        wave["others"] = serde_json::json!([{ "slice": SHIELD, "asset": asset(3), "share": 100 }]);
+        let deeds = serde_json::json!({ "spawns": [wave] });
+        let storm = serde_json::json!({ "named": [named("North", 4, &deeds)] });
+        let none = serde_json::json!({});
+        let mut world = world_with(&[(STAGE, storm), (TRAP, none.clone()), (SHIELD, none)]);
+        let number = place(&mut world, STAGE);
+        for wave in 1..=WAVES {
+            signal(&mut world, number, "North", NOW + wave * TICK_MS);
+            assert_eq!(brought(&world, number).len() as u64, wave);
+        }
+        let came = brought(&world, number);
+        for slice in [TRAP, SHIELD] {
+            let is_it = |own: &&u64| world.encounter_objects.slice_of(**own) == Some(slice);
+            assert!(came.iter().any(|own| is_it(&own)), "{slice}");
+        }
+    }
+
+    /// retail (1006, slot 35): the last hit on the tissue was at 1792785532403, its delayed event 16
+    /// was done at 1792785533403, and it went at 1792785533419
+    #[test]
+    fn a_broken_tissue_goes_a_second_later_and_none_comes_for_the_dead() {
+        use super::super::encounter_roots::tests::{TISSUE_ASSET, tissue_table};
+        const DELAY: u64 = 16;
+        const DONE_MS: u64 = 1_000;
+        const GONE_MS: u64 = 1_016;
+        let signals = serde_json::json!({ "broken": {
+            "timers": [{ "component": 15, "runs_s": 0.0 }, { "component": DELAY, "runs_s": 1.0 }],
+            "gone_ms": DONE_MS,
+        }});
+        let mut world = world_with(&[]);
+        world.encounter_objects = EncounterObjects::build(&tissue_table(&signals.to_string()));
+        let (mob, at) = (mob_entity(0), (MOB_AT, 0.0));
+        assert!(
+            !world.bring_thing(&[2; 16], at, mob, NOW),
+            "a creature or a spell"
+        );
+        assert!(world.bring_thing(&TISSUE_ASSET, at, mob, NOW));
+        let number = world.signal_things[0].number;
+        world.encounter_objects.hurt(number, u32::MAX, NOW);
+        world.signal_thing_broken(number, PLAYER, NOW);
+        world.run_slice_signals(NOW + DONE_MS);
+        let done = Some(MemberState::DelayedEvent(DELAY_DONE));
+        assert_eq!(state(&world, number, DELAY), done);
+        world.run_slice_signals(NOW + GONE_MS);
+        assert!(!world.encounter_objects.stands(number));
+        let state = world.mobs.get_mut(mob).expect("the mob");
+        state.health.take(u32::MAX);
+        assert!(world.bring_thing(&TISSUE_ASSET, at, mob, NOW));
+        assert!(world.signal_things.is_empty());
     }
 
     /// retail (939 and 990): the caster spawner and the bridge of Commander Loth stand as objects

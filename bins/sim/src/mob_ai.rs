@@ -57,9 +57,10 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectActivity, FragmentVariant,
-    Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach,
-    ProcWindow, SliceTriggerRef,
+    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, CageAction, EffectActivity,
+    FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
+    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_CLIP, SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM,
+    SPAWN_SLICE_PLACE, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -92,7 +93,9 @@ use self::beams::BeamBones;
 pub use self::beams::{BeamAim, BeamOrder};
 use self::walk_start::{WalkStart, WalkStep};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mobs::{DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, body_centre, to_world};
+use crate::mobs::{
+    DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, body_centre, to_world, turned_off,
+};
 use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
@@ -442,6 +445,10 @@ struct Names {
     projectile_speed: Option<NameId>,
     no_vertical: Option<NameId>,
     target_offset: Option<NameId>,
+    spawn_clip: Option<NameId>,
+    spawn_slice: Option<NameId>,
+    spawn_place: Option<NameId>,
+    spawn_on_clients: Option<NameId>,
     run_config: Option<NameId>,
     flee_config: Option<NameId>,
     reset: Option<NameId>,
@@ -571,6 +578,10 @@ impl MobAi {
             projectile_speed: name(PROJECTILE_SPEED_PARAM),
             no_vertical: name(NO_VERTICAL_PARAM),
             target_offset: name(TARGET_OFFSET_PARAM),
+            spawn_clip: name(SPAWN_SLICE_CLIP),
+            spawn_slice: name(SPAWN_SLICE_PARAM),
+            spawn_place: name(SPAWN_SLICE_PLACE),
+            spawn_on_clients: name(SPAWN_SLICE_ON_CLIENTS),
             run_config: name(RUN_CONFIG),
             flee_config: name(FLEE_CONFIG),
             reset: name(RESET_EFFECT),
@@ -1476,6 +1487,8 @@ enum WindowAct {
     Cast(CastWindow),
     /// It calls an order to those it spawned.
     Call(u32),
+    /// it brings the thing of this slice asset to a place of its slice
+    Bring([u8; ASSET_ID_LEN], BroughtPlace),
 }
 
 /// The parameters of a `CAGE-CastSpell` clip.
@@ -1665,6 +1678,18 @@ pub struct Thought {
     /// The orders that its clips called ([`called_orders`]) and its tree gave (`AssignOrder`) to
     /// those it spawned, as CRC32.
     pub calls: Vec<u32>,
+    /// what its clips brought and that is no creature
+    pub things: Vec<BroughtThing>,
+}
+
+/// a thing that a clip of a mob brings
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroughtThing {
+    /// the asset of its slice
+    pub asset: [u8; ASSET_ID_LEN],
+    pub at: Position,
+    /// radians
+    pub yaw_rad: f32,
 }
 
 /// A fact a mob's tree sets on another mob's tree.
@@ -3287,13 +3312,14 @@ impl MindState {
         Some(tags)
     }
 
-    /// Fires the damage, ranged and spell windows of mob `entity` that are due at `now_ms`: each
-    /// at every one of `acted_on`, else at its target. A damage window hits no ally: an action
-    /// that acts on one (a leap to the middle of the arena) strikes the mob's target.
+    /// Fires the damage, ranged and spell windows of mob `entity` at `at` that are due at
+    /// `now_ms`: each at every one of `acted_on`, else at its target. A damage window hits no
+    /// ally: an action that acts on one (a leap to the middle of the arena) strikes the mob's
+    /// target.
     fn fire_windows(
         &mut self,
         ai: &MobAi,
-        entity: u64,
+        (entity, at): (u64, Position),
         now_ms: u64,
         acted_on: Option<&[ActedOn]>,
         thought: &mut Thought,
@@ -3332,6 +3358,11 @@ impl MindState {
         for window in due {
             match window.act {
                 WindowAct::Call(order) => thought.calls.push(order),
+                WindowAct::Bring(asset, place) => thought.things.push(BroughtThing {
+                    asset,
+                    at: turned_off(at, self.yaw, place.at.map(|along| along * self.scale)),
+                    yaw_rad: self.yaw + place.yaw_rad,
+                }),
                 WindowAct::StrikeSelf(row) => thought
                     .self_hits
                     .extend(table.clone().map(|table| (table, ai.name(row).to_owned()))),
@@ -3675,6 +3706,14 @@ impl MindState {
                 },
             });
         }
+        // one written in both databases brings one, as a damage clip
+        let is_spawn = |window: &ProcWindow| Some(window.kind) == ai.names.spawn_clip;
+        let spawn_windows = if body.iter().any(is_spawn) {
+            body
+        } else {
+            weapon
+        };
+        self.open_spawns(ai, spawn_windows, now_ms);
         // A spell clip written in both databases is one cast, as a damage clip.
         let is_cast = |window: &&ProcWindow| Some(window.kind) == ai.names.cast_clip;
         let cast_windows = if body.iter().any(|window| is_cast(&window)) {
@@ -3710,6 +3749,43 @@ impl MindState {
                         offset_m: offset_m.unwrap_or_default(),
                     },
                 }),
+            });
+        }
+    }
+
+    /// the things that the clips `windows` bring, each at its time, for an action that starts at
+    /// `now_ms`; a clip for the clients alone brings none
+    fn open_spawns(&mut self, ai: &MobAi, windows: &[ProcWindow], now_ms: u64) {
+        let mut creatures = ai.data().brought_things.iter();
+        let Some(own) = creatures.find(|own| own.archetype == self.archetype) else {
+            return;
+        };
+        let clips = windows
+            .iter()
+            .filter(|window| Some(window.kind) == ai.names.spawn_clip);
+        for clip in clips {
+            let text = |name| param_of(clip, name).map(|value| ai.name(value).trim());
+            let slice = param_of(clip, ai.names.spawn_slice);
+            let thing = own.slices.iter().find(|(name, _)| Some(*name) == slice);
+            let place = text(ai.names.spawn_place)
+                .and_then(|number| number.parse::<usize>().ok())
+                .and_then(|number| own.places.get(number));
+            let (Some((_, asset)), Some(place)) = (thing, place) else {
+                continue;
+            };
+            if text(ai.names.spawn_on_clients) == Some(PARAM_TRUE) {
+                continue;
+            }
+            // seconds of a fragment
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "seconds of a fragment"
+            )]
+            let at_ms = now_ms + (clip.start_s * MS_PER_S).round() as u64;
+            self.windows.push(Window {
+                at_ms,
+                act: WindowAct::Bring(*asset, *place),
             });
         }
     }
@@ -5529,8 +5605,13 @@ impl TreeMind {
         };
         self.state.drop_old_picks(now_ms);
         let acted_on = self.state.acted_on(ai, *at, now_ms, others);
-        self.state
-            .fire_windows(ai, around.entity, now_ms, acted_on.as_deref(), &mut thought);
+        self.state.fire_windows(
+            ai,
+            (around.entity, *at),
+            now_ms,
+            acted_on.as_deref(),
+            &mut thought,
+        );
         if now_ms < self.state.next_tick_ms {
             return thought;
         }
@@ -5555,8 +5636,13 @@ impl TreeMind {
                 .home_in(ai, at, target_at, around.seen, around.ground, now_ms, false);
             // A run that got to its target strikes now: the tree's next action starts in this
             // step and takes the windows of the run away.
-            self.state
-                .fire_windows(ai, around.entity, now_ms, acted_on.as_deref(), &mut thought);
+            self.state.fire_windows(
+                ai,
+                (around.entity, *at),
+                now_ms,
+                acted_on.as_deref(),
+                &mut thought,
+            );
         } else {
             self.state.speed_mps = 0.0;
             self.state
@@ -11588,6 +11674,94 @@ mod tests {
         assert_eq!(behind.state.reachable_ms, Some(FIRST_MS), "only its pick");
     }
 
+    /// retail (889, 1792084668329): the three weak points of the ice boss came out here, turned as
+    /// he is, 2.533 s into his move; his size is 0.8 of his slice, and the boss's own place is from
+    /// the first of them
+    #[test]
+    fn the_clips_of_a_move_bring_their_things_to_the_places_of_its_slice() {
+        const BOSS: Position = Position {
+            x: 876.93,
+            y: 868.95,
+            z: 236.73,
+        };
+        const SCALE: f32 = 0.8;
+        // the turn of each card, 0.983 and 0.185
+        const YAW_RAD: f32 = 2.7695;
+        const PLACES: [[f32; 3]; 4] = [
+            [3.0, 6.95, 25.57],
+            [11.0, 2.0, 28.0],
+            [-7.0, 6.0, 26.0],
+            [0.0, -7.0, 26.0],
+        ];
+        const RETAIL: [[f32; 3]; 3] = [
+            [868.14, 870.66, 259.15],
+            [872.67, 864.64, 257.19],
+            [880.39, 862.44, 257.55],
+        ];
+        const AT_S: f32 = 2.533;
+        const AT_MS: u64 = 2_533;
+        const NEAR_M: f32 = 0.05;
+        const WEAK_POINT: [u8; ASSET_ID_LEN] = [3; ASSET_ID_LEN];
+        let mut data = test_ai_data();
+        let slice = name_in(&mut data, "slices/weakpoint_3.dynamicslice");
+        let other = name_in(&mut data, "slices/hound.dynamicslice");
+        let mut clip = |slice, place: &str, on_clients: &str| nw_ai::data::ProcWindow {
+            kind: name_in(&mut data, SPAWN_SLICE_CLIP),
+            start_s: AT_S,
+            end_s: None,
+            params: vec![
+                (name_in(&mut data, SPAWN_SLICE_PARAM), slice),
+                (
+                    name_in(&mut data, SPAWN_SLICE_PLACE),
+                    name_in(&mut data, place),
+                ),
+                (
+                    name_in(&mut data, SPAWN_SLICE_ON_CLIENTS),
+                    name_in(&mut data, on_clients),
+                ),
+            ],
+            shapes: Vec::new(),
+        };
+        let clips = [
+            clip(slice, "1", "false"),
+            clip(slice, "0", "false"),
+            clip(slice, "2", "false"),
+            // a creature, one that the clients make and one with no place
+            clip(other, "1", "false"),
+            clip(slice, "3", "true"),
+            clip(slice, "4", "false"),
+        ];
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action");
+        data.cage_actions[action as usize].variants[0]
+            .windows
+            .extend(clips);
+        data.brought_things = vec![nw_ai::data::BroughtThings {
+            archetype: 0,
+            slices: vec![(slice, WEAK_POINT)],
+            places: PLACES.map(|at| BroughtPlace { at, yaw_rad: 0.0 }).to_vec(),
+        }];
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, BOSS, YAW_RAD, 1, None).expect("a tree");
+        mind.set_scale(SCALE);
+        let cage = ai.cage_action(action).expect("the attack");
+        mind.state.open_windows(&ai, &[], cage, 0, None, false);
+        let mut things = |now_ms| {
+            let mut thought = Thought::default();
+            mind.state
+                .fire_windows(&ai, (0, BOSS), now_ms, None, &mut thought);
+            thought.things
+        };
+        assert_eq!(things(AT_MS - 1), []);
+        let came = things(AT_MS);
+        assert_eq!(came.len(), RETAIL.len());
+        for (thing, [x, y, z]) in came.iter().zip(RETAIL) {
+            assert_eq!((thing.asset, thing.yaw_rad), (WEAK_POINT, YAW_RAD));
+            let off = [thing.at.x - x, thing.at.y - y, thing.at.z - z];
+            assert!(off.iter().all(|m| m.abs() < NEAR_M), "{off:?}");
+        }
+    }
+
     /// An Outpost Rush summon never takes a player of its own team, and drops one it held.
     #[test]
     fn a_spared_player_is_never_its_target() {
@@ -11699,7 +11873,8 @@ mod tests {
         let opens_ms = (TEST_HIT_S * super::MS_PER_SECOND_F32) as u64;
         let mut strike = |now_ms| {
             let mut thought = Thought::default();
-            mind.state.fire_windows(&ai, 0, now_ms, None, &mut thought);
+            mind.state
+                .fire_windows(&ai, (0, START), now_ms, None, &mut thought);
             (thought.self_hits, thought.hits.len())
         };
         assert_eq!(strike(opens_ms - 1), (Vec::new(), 0), "before its start");

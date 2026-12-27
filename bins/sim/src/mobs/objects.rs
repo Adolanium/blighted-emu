@@ -14,7 +14,9 @@ use nw_content::tree_things::{PLACED_MARKS, tree_thing};
 use nw_sim_core::{Ground, Position, Seen, weighted};
 
 use super::{Mobs, PlayerGrid, position_of, ring, seen_of};
-use crate::mob_ai::{MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind};
+use crate::mob_ai::{
+    BroughtThing, MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind,
+};
 
 /// the entity numbers of [`PLACED_MARKS`]
 const PLACED_MARK_ENTITY_BASE: u64 = 1 << 48;
@@ -33,7 +35,7 @@ pub struct SpawnMark {
     pub share: f32,
 }
 
-/// a thing that a tree makes and that is no creature
+/// a thing that a tree or a clip makes and that is no creature
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThingOrder {
     /// the mob it comes from: `by`, or the mob that spawned the object `by`
@@ -127,6 +129,7 @@ pub(super) struct Sent {
     pub(super) launches: Vec<Position>,
     /// its orders to those it spawned
     pub(super) calls: Vec<u32>,
+    pub(super) things: Vec<BroughtThing>,
 }
 
 impl Sent {
@@ -139,6 +142,7 @@ impl Sent {
             remote_facts: std::mem::take(&mut thought.remote_facts),
             launches: std::mem::take(&mut thought.launches),
             calls: std::mem::take(&mut thought.calls),
+            things: std::mem::take(&mut thought.things),
         }
     }
 }
@@ -432,6 +436,15 @@ impl Mobs {
         for order in sent.calls {
             self.call(from, order);
         }
+        let mob = self.master_of(from);
+        let brought = sent.things.into_iter().map(|thing| ThingOrder {
+            mob,
+            by: from,
+            asset: thing.asset,
+            at: thing.at,
+            yaw_rad: thing.yaw_rad,
+        });
+        self.thing_orders.extend(brought);
     }
 
     /// where each of what `owner` spawns with `summon` comes out, and its turn: on the marks of

@@ -104,6 +104,8 @@ pub(super) struct MobShot {
     entity: Option<u64>,
     /// What it spawns and hits with where it lands, and the yaw it flew along.
     impact: Option<(ProjectileImpact, f32)>,
+    /// the asset of the thing that stands where it lands, and that yaw
+    lands: Option<([u8; 16], f32)>,
 }
 
 /// How a lobbed throw flies ([`lob`]).
@@ -474,6 +476,7 @@ impl SimWorld {
             }
             _ => None,
         };
+        let lands = entity.as_ref().and_then(|entity| entity.lands);
         self.mob_shots.push(MobShot {
             mob: intent.mob,
             target: intent.target,
@@ -486,6 +489,7 @@ impl SimWorld {
             impact: entity
                 .and_then(|entity| entity.impact)
                 .map(|impact| (impact, yaw_toward(way.muzzle, aim))),
+            lands: lands.map(|thing| (thing, yaw_toward(way.muzzle, aim))),
         });
     }
 
@@ -609,6 +613,9 @@ impl SimWorld {
                 .filter(|outcome| matches!(outcome, AttackOutcome::Hit { .. }))
                 .map(|_| shot.target);
             outcomes.extend(own_hit);
+            if let Some((thing, yaw)) = &shot.lands {
+                self.bring_thing(thing, (shot.aim, *yaw), shot.mob, now_ms);
+            }
             if let Some((impact, yaw)) = &shot.impact {
                 outcomes.extend(self.land_impact(&shot, (impact, *yaw), spared, now_ms));
             }
@@ -1084,6 +1091,7 @@ pub(super) mod tests {
     use crate::combat::test_support::{TEST_MOB, test_player_attacks, test_source};
     use crate::config::tests::committed;
     use crate::mob_ai::test_support::{TEST_RANGED_PROFILE, test_ai_data, test_ai_with};
+    use crate::world::encounter_roots::EncounterObjects;
     use crate::world::tests::{MANY, MAX_PLAYERS, settings, world_with_combat};
 
     /// The grenadier's bomb row (coefficient 0) and its explosion's (coefficient 1), made-up
@@ -1197,6 +1205,7 @@ pub(super) mod tests {
                     delay_s: EXPLOSION_DELAY_S,
                 }],
             }),
+            lands: None,
         }
     }
 
@@ -1209,6 +1218,7 @@ pub(super) mod tests {
             stuck_lifetime_s: 2.5,
             ownership_component: None,
             impact: None,
+            lands: None,
         }
     }
 
@@ -1327,6 +1337,37 @@ pub(super) mod tests {
         assert_eq!(explosion_hits(None), (1, true), "one hit, the explosion's");
         assert_eq!(explosion_hits(Some(1.6)), (1, true), "within 2 m");
         assert_eq!(explosion_hits(Some(3.0)), (0, false), "beyond 2 m");
+    }
+
+    /// retail (548, 1790426828048): the unstable tissue of Fulgoris came out where his shot landed,
+    /// not before
+    #[test]
+    fn a_shot_brings_its_thing_where_it_lands() {
+        const TISSUE: &str = nw_content::tree_things::BROUGHT_THINGS[9];
+        const TISSUE_ASSET: [u8; 16] = [9; 16];
+        const NEAR_M: f32 = 0.05;
+        let shot = |data: &mut AiData| ProjectileEntity {
+            lands: Some(TISSUE_ASSET),
+            ..anchor(data)
+        };
+        let mut world = range_with(data_with(shot, Some(GRENADIER_ARC)));
+        let table = serde_json::json!({ "props": [{
+            "asset": hex(&TISSUE_ASSET),
+            "slice": TISSUE,
+            "members": [],
+        }]});
+        let table = nw_content::town_props::TownProps::parse(&table.to_string()).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+        world.mob_hits(vec![(bomb_throw(), None)], NOW);
+        let (aim, land_ms) = (world.mob_shots[0].aim, world.mob_shots[0].land_ms);
+        let stands = |world: &SimWorld| {
+            let mut near = world.encounter_objects.numbers_near(aim, NEAR_M);
+            near.next().is_some()
+        };
+        world.mob_shots_due(land_ms - 1);
+        assert!(!stands(&world));
+        world.mob_shots_due(land_ms);
+        assert!(stands(&world));
     }
 
     /// The bomb flies the lob's time, and its entity holds the card of its slice, the retail

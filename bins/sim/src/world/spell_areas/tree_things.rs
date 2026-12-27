@@ -32,9 +32,13 @@ impl SimWorld {
         }
     }
 
-    /// the thing of `order` stands from `now_ms`; one without a time of its own takes the place of
-    /// the one before it
+    /// the thing of `order` stands from `now_ms`; a spell without a time of its own takes the place
+    /// of the one before it
     fn make_tree_thing(&mut self, order: &ThingOrder, now_ms: u64) {
+        let place = (order.at, order.yaw_rad);
+        if self.bring_thing(&order.asset, place, order.mob, now_ms) {
+            return;
+        }
         let row = tree_thing(&order.asset)
             .and_then(|thing| self.combat.data.spell_by_id(thing.spell).cloned());
         let Some(spell) = row else {

@@ -1258,6 +1258,8 @@ impl SimWorld {
         if SIPHON_SLICES.contains(&slice.asset) {
             self.spawn_siphon(area, facet_of_raw_id(&spawned.raw_id));
         }
+        let (own, place) = ((spawned.number, &slice.signals), (area.centre, area.yaw));
+        self.spell_thing_starts(own, place, area.source, now_ms);
         Some(spawned)
     }
 

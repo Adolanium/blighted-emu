@@ -1143,7 +1143,7 @@ struct DefendedKind {
     /// Other things of the level have its vitals row too.
     shares_row: bool,
     /// Its delayed events that start at its break, in the order of their ends. Without one its
-    /// slice says what its break does, and it stays until who brought it goes.
+    /// slice says what its break does, and it stays until that ends it or who brought it goes.
     break_events: &'static [BreakEvent],
     /// Its body stays from its break until its card goes.
     solid_when_broken: bool,
@@ -1236,15 +1236,54 @@ const NEST_BREAK_EVENTS: &[BreakEvent] = &[
 /// Observed (404, 367, 744, 953 and 1028): a dead eye stays, shut, until its arm goes.
 const LEVIATHAN_EYE: &str =
     "slices/characters/spellslices/corrupted_leviathan/corruptedleviathan_eyeball.dynamicslice";
-/// the volume `Head` of its slice: a sphere of 1 m
+/// the hit volume of an eye (`Head`), a weak point and a tissue: 1 m around a middle 1 m up
 const EYE_BODY: Capsule = Capsule {
     radius_m: 1.0,
     height_m: 2.0,
     half_line_m: UPRIGHT,
 };
 
+/// the mine of the restless priest.
+///
+/// Observed (893): 3,238 health at level 45; it went 515 ms after the hit that broke it
+/// (1792949833275).
+const DOOM_MINE: &str = "slices/characters/spellslices/corrupted_priest_doom_mine.dynamicslice";
+/// the weak points of the ice boss.
+///
+/// Observed (889): the third kind has 16,298 health at level 67.
+const WEAK_POINT: &str = "slices/characters/spellslices/ice_torso_boss_weakpoint.dynamicslice";
+const WEAK_POINT_3: &str =
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_3.dynamicslice";
+const WEAK_POINT_4: &str =
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_4.dynamicslice";
+/// the tissues of Fulgoris.
+///
+/// Observed: 946 health at level 40, 10,433 at 75 in the catacombs. an active one went 1,016 ms
+/// after its break (1006 at 1792785532403), an unstable one 933 ms after (1790421242504).
+const ACTIVE_TISSUE: &str = "slices/characters/spellslices/fulgoris_active_tissue.dynamicslice";
+const UNSTABLE_TISSUE: &str = "slices/characters/spellslices/fulgoris_unstable_tissue.dynamicslice";
+const CATACOMBS_ACTIVE_TISSUE: &str =
+    "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_active_tissue.dynamicslice";
+const CATACOMBS_UNSTABLE_TISSUE: &str =
+    "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_unstable_tissue.dynamicslice";
+
+/// a thing of a boss that players break, whose slice says what that does
+const fn broken_by_players(slice: &'static str, body: Capsule) -> DefendedKind {
+    DefendedKind {
+        slice,
+        vitals: &[1],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
+        break_events: &[],
+        solid_when_broken: false,
+        foe: ObjectFoe::Players,
+        body,
+    }
+}
+
 /// The start objects that take hits and break.
-const DEFENDED_OBJECTS: [DefendedKind; 7] = [
+const DEFENDED_OBJECTS: [DefendedKind; 15] = [
     DefendedKind {
         slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
         vitals: &[1],
@@ -1332,17 +1371,15 @@ const DEFENDED_OBJECTS: [DefendedKind; 7] = [
         foe: ObjectFoe::Players,
         body: OBJECT_BODY,
     },
-    DefendedKind {
-        slice: LEVIATHAN_EYE,
-        vitals: &[1],
-        first_health: None,
-        done_at_card: &[],
-        shares_row: false,
-        break_events: &[],
-        solid_when_broken: false,
-        foe: ObjectFoe::Players,
-        body: EYE_BODY,
-    },
+    broken_by_players(LEVIATHAN_EYE, EYE_BODY),
+    broken_by_players(WEAK_POINT, EYE_BODY),
+    broken_by_players(WEAK_POINT_3, EYE_BODY),
+    broken_by_players(WEAK_POINT_4, EYE_BODY),
+    broken_by_players(ACTIVE_TISSUE, EYE_BODY),
+    broken_by_players(UNSTABLE_TISSUE, EYE_BODY),
+    broken_by_players(CATACOMBS_ACTIVE_TISSUE, EYE_BODY),
+    broken_by_players(CATACOMBS_UNSTABLE_TISSUE, EYE_BODY),
+    broken_by_players(DOOM_MINE, OBJECT_BODY),
 ];
 
 /// How a start object that takes hits does so: its kind, and the first health, the level and
@@ -2266,6 +2303,13 @@ impl EncounterObjects {
     pub(super) fn signals_of(&self, number: u64) -> Option<Arc<SliceSignals>> {
         let slice = self.slice_of(number)?;
         self.kinds.get(slice)?.signals.clone()
+    }
+
+    /// the slice of asset `asset`, when it is one of the objects
+    pub(super) fn slice_of_asset(&self, asset: &[u8; 16]) -> Option<&str> {
+        let mut kinds = self.kinds.iter();
+        let (slice, _) = kinds.find(|(_, kind)| kind.asset == *asset)?;
+        Some(slice)
     }
 
     /// what the signals do in the slice of asset `asset`
@@ -3617,6 +3661,20 @@ pub(in crate::world) mod tests {
     /// the table of the eye with `signals`; `vitals` as in [`barrel_table`]
     pub(in crate::world) fn eye_table(vitals: Option<(u32, u32)>, signals: &str) -> TownProps {
         defended_table((EYE_SLICE, EYE_ASSET), &EYE_MEMBERS, vitals, signals)
+    }
+
+    /// the asset of an active tissue of Fulgoris
+    pub(in crate::world) const TISSUE_ASSET: [u8; 16] = [
+        0x8b, 0x28, 0xd4, 0x32, 0xea, 0x1a, 0x51, 0xc7, 0x99, 0x85, 0xf3, 0x2b, 0x22, 0x3b, 0x4f,
+        0x8c,
+    ];
+
+    /// the table of the tissue with `signals`: the retail members of its break (1006, slot 35), and
+    /// the vitals of the eye
+    pub(in crate::world) fn tissue_table(signals: &str) -> TownProps {
+        let members = [EYE_MEMBERS[0], "0f83310103000000", "1083310103000000"];
+        let asset = hex::encode(TISSUE_ASSET);
+        defended_table((ACTIVE_TISSUE, &asset), &members, None, signals)
     }
 
     /// the table of one slice that takes hits, with its retail members
