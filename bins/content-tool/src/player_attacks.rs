@@ -539,7 +539,8 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
 }
 
 /// reads the timeline assets that the spell slices `slices` (by prefab) name from `source`, and
-/// gives the damage volumes of each slice that has some or that goes by itself
+/// gives what each does: the damage volumes of one with an explosion cast, and of every one when
+/// it removes itself
 ///
 /// # Errors
 ///
@@ -565,7 +566,12 @@ fn read_slice_pulses(
     )?;
     Ok(slices
         .iter()
-        .map(|(prefab, root)| (prefab.clone(), slice_pulses(root, &assets)))
+        .map(|(prefab, root)| {
+            let own = slice_pulses(root, &assets);
+            let hits = |entity: &ScriptEntity| entity.pulse.is_some() || !entity.bursts.is_empty();
+            let casts = slice_script(root).is_ok_and(|script| script.entities.iter().any(hits));
+            (prefab.clone(), if casts { own } else { own.life_only() })
+        })
         .filter(|(_, pulses)| *pulses != SlicePulses::default())
         .collect())
 }
@@ -1996,7 +2002,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
-    let mut pulse_slices: HashMap<String, Element> = HashMap::new();
+    let mut spell_roots: HashMap<String, Element> = HashMap::new();
     let mut volume_filters: HashMap<String, Vec<String>> = HashMap::new();
     let mut filters = CollisionFilters::default();
     source.for_each_entry(
@@ -2059,13 +2065,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     }
                     if let Some(prefab) = spell_slices.get(path) {
                         volume_filters.insert(prefab.clone(), slice_filters(&root));
-                        let hits = |entity: &ScriptEntity| {
-                            entity.pulse.is_some() || !entity.bursts.is_empty()
-                        };
-                        if slice_script(&root).is_ok_and(|script| script.entities.iter().any(hits))
-                        {
-                            pulse_slices.insert(prefab.clone(), root);
-                        }
+                        spell_roots.insert(prefab.clone(), root);
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -2113,7 +2113,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
-    sources.slice_pulses = read_slice_pulses(source, &pulse_slices)?;
+    sources.slice_pulses = read_slice_pulses(source, &spell_roots)?;
     sources.structure_slices = volume_filters
         .into_iter()
         .filter(|(_, own)| own.iter().any(|filter| filters.meets_structures(filter)))

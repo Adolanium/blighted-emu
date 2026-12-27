@@ -279,7 +279,7 @@ fn rain_of(row: &SpellData, sources: &AnimationSources) -> Option<SpellRain> {
             .map(Box::new),
         ..SpellRow::of_shot(
             id,
-            volumes.and_then(SlicePulses::stands_ms),
+            volumes.and_then(SlicePulses::life_ms),
             volumes.map_or_else(Vec::new, |volumes| volumes.for_spell(&own)),
         )
     };

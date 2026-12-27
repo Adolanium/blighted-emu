@@ -11,8 +11,9 @@
 //! spell entity: the card of the slice, the spell state (the spell, the area's centre, the
 //! caster's turn and id), the caster's ownership and the entity's position when the slice holds
 //! them, and the slice's other states, each on the slice's own component number. Every player
-//! near sees it (Sacred Ground's circle). It goes when the area ends, and no sooner than
-//! [`SPELL_ENTITY_MIN_MS`]. A slice with a state the server cannot fill spawns no entity.
+//! near sees it (Sacred Ground's circle). It goes when the area ends; with no `Duration`, when
+//! its slice removes itself; with neither, after [`ONE_PASS_ENTITY_MS`]. A slice with a state the
+//! server cannot fill spawns no entity.
 //!
 //! A creature's `CAGE-CastSpell` clip casts its spell row the same way
 //! ([`SimWorld::cast_mob_spells`]): its enemies are the players, its friends the mobs (its self
@@ -70,9 +71,9 @@ pub(super) use thrown::ThrownSpell;
 /// The radius of a spell row without one: its target only (Inferred: a point spell hits what is
 /// on the point).
 const POINT_RADIUS_M: f32 = 1.0;
-/// A spell entity stays at least this long, so that the entity of a one-pass spell shows
-/// (Inferred: when retail takes an impact's entity away is Unknown).
-const SPELL_ENTITY_MIN_MS: u64 = 1_000;
+/// The entity of a one-pass spell that nothing times stays this long, so that it shows
+/// (Inferred: when retail takes it away is Unknown).
+const ONE_PASS_ENTITY_MS: u64 = 1_000;
 /// Names the ids this server makes for spell entities.
 pub(super) const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
 /// The slices of the siphon spells: the tethers (`VoidGauntlet_DrainingTether` and
@@ -1294,9 +1295,17 @@ impl SimWorld {
         };
         let born = states.first().cloned();
         states.extend(rest_states(&slice)?);
-        let until_ms = area
+        // with no `Duration`, the slice goes when it removes itself, after its area too
+        let own_ms = area.spell.slice_life_ms;
+        let own_ms = own_ms.filter(|_| area.spell.timed_ms().is_none());
+        let gone_ms = area
             .ends_ms
-            .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
+            .max(area.starts_ms.saturating_add(own_ms.unwrap_or_default()));
+        let until_ms = if gone_ms > area.starts_ms {
+            gone_ms
+        } else {
+            area.starts_ms.saturating_add(ONE_PASS_ENTITY_MS)
+        };
         // the end of its volumes with a beat takes it down
         let until_ms = if area.spell.pulses.is_empty() {
             until_ms
@@ -2152,6 +2161,56 @@ pub(super) mod tests {
         world.tick_spell_areas(NOW + 1);
         let xs: Vec<f32> = world.spell_areas.iter().map(|area| area.centre.x).collect();
         assert_eq!(xs, [MOVED_X, stick.x], "{xs:?}");
+    }
+
+    #[test]
+    fn a_spell_entity_goes_at_its_duration_else_with_its_slice_else_after_a_moment() {
+        use std::sync::Arc;
+
+        use crate::world::tests::{join, table, test_spawn, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const SHORT_MS: u64 = 100;
+        const LIFE_MS: u64 = 4_000;
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 1053025101,
+            "asset": "5720f3107c614f0dbd68b341eab508b2",
+            "spell_component": 1,
+            "ownership_component": null,
+            "position_component": null,
+            "members": [],
+            "unfilled": [],
+            "cards": 1
+        }]}"#;
+        let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, PLAYER, MOB_AT.x);
+        Arc::make_mut(&mut world.content).spell_slices =
+            nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+        for (duration_ms, slice_life_ms, goes_ms) in [
+            (i64::try_from(SHORT_MS).expect("ms"), None, SHORT_MS),
+            (-1, Some(LIFE_MS), LIFE_MS),
+            (-1, None, ONE_PASS_ENTITY_MS),
+        ] {
+            let spell = SpellRow {
+                id: "VoidGauntlet_DrainingTether".to_owned(),
+                duration_ms: Some(duration_ms),
+                slice_life_ms,
+                ..bomb("Enemy")
+            };
+            world.spell_entities.clear();
+            let area = SpellArea::of(
+                AreaCaster::GameMode,
+                PLAYER,
+                &spell,
+                (MOB_AT, 0.0),
+                NOW,
+                0.0,
+            );
+            world.open_spell_area(area);
+            world.tick_spell_areas(NOW);
+            let until: Vec<u64> = world.spell_entities.iter().map(|(_, at)| *at).collect();
+            assert_eq!(until, [NOW + goes_ms], "{duration_ms} {slice_life_ms:?}");
+        }
     }
 
     /// Retail (1,267 ledgers, 1,462 2909s): a tether's entity (`VoidGauntlet_DrainingTether`)

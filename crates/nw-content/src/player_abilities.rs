@@ -121,8 +121,8 @@ pub struct SpellRow {
     /// The box its area is, when it stands ahead of its caster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_box: Option<AheadBox>,
-    /// when its slice goes by itself, ms: the end of its volumes with a beat
-    /// ([`SpellRow::pulses_end_ms`])
+    /// when its slice removes itself, ms: it ends its area ([`SpellRow::lasting_ms`]), its
+    /// entity and its volumes with a beat ([`SpellRow::pulses_end_ms`])
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_life_ms: Option<u64>,
     /// the volumes of its slice that hit at a beat, in slice order
@@ -699,14 +699,26 @@ impl SpellRow {
             })
     }
 
-    /// How long its area lasts: a `Duration` above 0; else, when it does not fly, as long as its
-    /// slice keeps it ([`SpellRow::slice_lasting_ms`]); else one pass (`None`). Observed in the
-    /// client data: `VoidGauntlet_NullChamber_AoE` (Oblivion, `Duration` -1) turns off its
-    /// detection volume 6 s after its slice starts and removes the slice at 7 s.
-    pub fn lasting_ms(&self) -> Option<u64> {
+    /// a `Duration` above 0, ms
+    pub fn timed_ms(&self) -> Option<u64> {
         self.duration_ms
             .and_then(|duration| u64::try_from(duration).ok())
             .filter(|duration| *duration > 0)
+    }
+
+    /// How long its area lasts: a `Duration` above 0, at most until its slice removes itself;
+    /// else, when it does not fly, as long as its slice keeps it
+    /// ([`SpellRow::slice_lasting_ms`]); else one pass (`None`). Observed (retail, the entities
+    /// of 34 spells): `AI_Staggered_Telegraph` went at 2.0 s (`Duration` 6.0, slice 2.0),
+    /// `AI_Fulgoris_Blight_Spew` at 10.0 s (1000, 10.0). Observed in the
+    /// client data: `VoidGauntlet_NullChamber_AoE` (Oblivion, `Duration` -1) turns off its
+    /// detection volume 6 s after its slice starts and removes the slice at 7 s.
+    pub fn lasting_ms(&self) -> Option<u64> {
+        self.timed_ms()
+            .map(|timed_ms| {
+                self.slice_life_ms
+                    .map_or(timed_ms, |life| life.min(timed_ms))
+            })
             .or(self.slice_lasting_ms.filter(|_| self.projectile.is_none()))
     }
 
@@ -1037,6 +1049,21 @@ mod tests {
         let turned = sunflower((20, 20.0, 0.0), 7);
         assert_eq!(away(turned.clone()).len(), 20);
         assert!((turned[1][0] - places[1][0]).abs() > NEAR_M, "it is turned");
+    }
+
+    #[test]
+    fn a_slice_that_removes_itself_first_ends_its_area() {
+        const DURATION_MS: u64 = 6_000;
+        const LIFE_MS: u64 = 2_000;
+        let lasting = |life_ms| {
+            SpellRow {
+                slice_life_ms: Some(life_ms),
+                ..spell_row(serde_json::json!({ "spell_id": "Cut", "duration": DURATION_MS }))
+            }
+            .lasting_ms()
+        };
+        assert_eq!(lasting(LIFE_MS), Some(LIFE_MS));
+        assert_eq!(lasting(DURATION_MS + LIFE_MS), Some(DURATION_MS));
     }
 
     #[test]

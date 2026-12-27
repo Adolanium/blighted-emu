@@ -152,19 +152,17 @@ struct TouchVolume {
 }
 
 impl SlicePulses {
-    /// whether it has no damage volume
-    pub(crate) fn is_empty(&self) -> bool {
-        self.volumes.is_empty()
-    }
-
-    /// how long the slice stands by itself, ms; `None` for one without a damage volume too
+    /// how long the slice stands by itself, ms
     pub(crate) fn life_ms(&self) -> Option<u64> {
-        self.life_ms.filter(|_| !self.is_empty())
+        self.life_ms
     }
 
-    /// the same, with or without a damage volume
-    pub(crate) fn stands_ms(&self) -> Option<u64> {
-        self.life_ms
+    /// its life alone, for a slice with no explosion cast
+    pub(crate) fn life_only(self) -> Self {
+        Self {
+            life_ms: self.life_ms,
+            ..Self::default()
+        }
     }
 
     /// what a player that steps into it sets off in a cast of the spell `row`
