@@ -178,7 +178,11 @@ fn volume_of(
 
 /// The mob of `entity` of `script` placed in `frame`: its vitals row at its place, when it is a
 /// spawner with one.
-fn scene_mob(script: &SliceScript, entity: &ScriptEntity, frame: &Transform) -> Option<SceneMob> {
+pub(crate) fn scene_mob(
+    script: &SliceScript,
+    entity: &ScriptEntity,
+    frame: &Transform,
+) -> Option<SceneMob> {
     entity.spawner.as_ref()?;
     let variant = entity.variant.as_ref()?;
     let place = frame.then(&script.placement_of(entity.id));
@@ -661,19 +665,15 @@ fn percent_of(weight: u32, whole: u32) -> f32 {
     percent
 }
 
-/// Gives each choice's mob that takes the level or the category postfix of its area those: the area
+/// Gives each of `mobs` that takes the level or the category postfix of its area those: the area
 /// of the spawn of `vitals` nearest to it.
-fn take_area_values(
-    encounters: &mut [RandomEncounter],
+pub(crate) fn take_area_values<'a>(
+    mobs: impl IntoIterator<Item = &'a mut SceneMob>,
     (levels, postfixes): (&AreaLevels, &AreaPostfixes),
     vitals: &[VitalsSpawn],
 ) {
-    let mobs = encounters
-        .iter_mut()
-        .flat_map(|encounter| &mut encounter.choices)
-        .flat_map(|choice| &mut choice.mobs)
-        .filter(|mob| mob.takes_area_level || mob.takes_area_postfix);
-    for mob in mobs {
+    let takes = |mob: &&mut SceneMob| mob.takes_area_level || mob.takes_area_postfix;
+    for mob in mobs.into_iter().filter(takes) {
         let areas = areas_near(vitals, &mob.position);
         if let Some(level) = levels.level(areas).filter(|_| mob.takes_area_level) {
             mob.level = level;
@@ -749,7 +749,9 @@ pub fn build_random_encounters(
             _ => report.skipped += 1,
         }
     }
-    take_area_values(&mut encounters, (&levels, &postfixes), &vitals);
+    let choices = encounters.iter_mut().flat_map(|master| &mut master.choices);
+    let mobs = choices.flat_map(|choice| &mut choice.mobs);
+    take_area_values(mobs, (&levels, &postfixes), &vitals);
     let mut placed: BTreeMap<String, Vec<Transform>> = BTreeMap::new();
     // A capital can name its slice without the slices folder (`placed_script`), so that only a
     // path that is there is its slice.
@@ -1460,7 +1462,7 @@ mod tests {
         }];
 
         take_area_values(
-            &mut encounters,
+            &mut encounters[0].choices[0].mobs,
             (
                 &AreaLevels::of([(AREA.into(), Some(63))]),
                 &AreaPostfixes::of([(AREA.into(), Some("_16BS08"))], [COYOTE_OF_AREA]),

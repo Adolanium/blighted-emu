@@ -1780,10 +1780,11 @@ fn print_level_doors(report: &LevelDoorsReport) {
 
 fn print_loot_locks(report: &LootLocksReport) {
     println!(
-        "{}: {} kinds of lock, {} locks, {} lock slices left out: {:?}",
+        "{}: {} kinds of lock, {} locks, {} guards of them, {} lock slices left out: {:?}",
         report.path.display(),
         report.kinds,
         report.locks,
+        report.guards,
         report.missing.len(),
         report.missing
     );
