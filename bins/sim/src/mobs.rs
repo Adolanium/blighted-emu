@@ -3418,7 +3418,7 @@ impl Mobs {
                 };
             }
             BrainAction::Home => {
-                mob.position = position_of(&personal.spawn);
+                mob.position = crate::mob_ai::placed(ground, position_of(&personal.spawn));
                 mob.health.refill();
             }
             BrainAction::None => {}
@@ -3863,7 +3863,7 @@ mod tests {
     use crate::combat::tests::test_combat;
     use crate::mob_ai::test_support::{
         TEST_ATTACK_S, TEST_COOLDOWN_S, TEST_GROUP_AGGRO_M, TEST_HIT_S, TEST_LEASH_M, TEST_MOB_ROW,
-        TEST_MOB_TABLE, TEST_REACH_M, TEST_SIGHT_M,
+        TEST_MOB_TABLE, TEST_REACH_M, TEST_SIGHT_M, buried,
     };
     use crate::mob_ai::{SliceVitals, resolve_ai};
 
@@ -6141,6 +6141,54 @@ mod tests {
             moved |= at.x > start_x + 1.0;
         }
         assert!(moved, "it chased up the slope");
+    }
+
+    #[test]
+    fn a_paced_mob_goes_home_onto_the_terrain_it_spawned_on() {
+        const PACE: Pace = Pace {
+            attack_factor: 1.0,
+            swing_gap_ms: (6_000, 7_000),
+            speed_mps: 5.5,
+            hit_delay_ms: 456,
+            attack: TEST_ATTACK,
+            gait: GAIT,
+            sight_m: 20.0,
+            hit_scale: 1.0,
+            capsule: DEFAULT_MOB_CAPSULE,
+            reach: None,
+            moves: &[],
+            phase_two: None,
+        };
+        // Its spawn place lies under the terrain, far over the floor.
+        const UNDER_M: f32 = 1.5;
+        const FLOOR_DOWN_M: f32 = 20.0;
+        const NEAR_X_M: f32 = 12.0;
+        const AWAY_X_M: f32 = -25.0;
+        const FIGHT_TICKS: u64 = 40;
+        const WALK_TICKS: u64 = 300;
+        let ground = buried(HEIGHT + UNDER_M, HEIGHT - FLOOR_DOWN_M);
+        let mut mobs = mobs(Vec::new());
+        let mob = mobs
+            .spawn_personal(
+                spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+                PLAYER,
+                false,
+                Some(PACE),
+                None,
+                0,
+            )
+            .expect("rows");
+        for tick_number in 0..FIGHT_TICKS + WALK_TICKS {
+            let x = if tick_number < FIGHT_TICKS {
+                NEAR_X_M
+            } else {
+                AWAY_X_M
+            };
+            mobs.tick(&[player_at(SPAWN_X + x)], tick_number * TICK_MS, &ground, 1);
+        }
+        let at = mobs.get_mut(mob).expect("mob").position;
+        assert!((at.x - SPAWN_X).abs() < NEAR_ZERO_M, "not home: {at:?}");
+        assert!((at.z - ground.terrain_m).abs() < 1e-3, "{at:?}");
     }
 
     #[test]

@@ -84,6 +84,7 @@ use nw_sim_core::way_search::{
 };
 use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
+use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
@@ -2312,40 +2313,56 @@ const FIT_TURNS_DEG: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 31
 /// A spawn whose floor is the terrain inside a rock put the mob's body in the rock, where it
 /// stayed until it walked; the walk map's own closed places were the only ones moved.
 pub(crate) fn placed(ground: &dyn Ground, at: Position) -> Position {
-    stand_near(
-        ground,
-        on_surface(ground, at).unwrap_or_else(|| on_floor(ground, at)),
+    on_surface(ground, at).map_or_else(
+        || placed_below(ground, at),
+        |surface| stand_near(ground, surface),
     )
 }
 
-/// the terrain over `at`; none through a solid or onto a closed spot
-fn open_surface(ground: &dyn Ground, at: Position) -> Option<Position> {
+/// [`placed`] on the floor under `at` only: a mob whose deck went does not go up onto the
+/// terrain over it, also not at a place near a closed one
+pub(crate) fn placed_below(ground: &dyn Ground, at: Position) -> Position {
+    let floor = on_floor(ground, at);
+    let top = floor.z + FLOOR_SEARCH_ABOVE_M;
+    stand_near_where(ground, floor, |place| place.z <= top)
+}
+
+/// the terrain over `at` when it is nearer than the floor below; none through a solid or onto
+/// a closed spot
+// retail: on terrain 1.37, 1.60, 1.75 m up; not on it with the floor 1.3 m down and the
+// terrain 1.42 m up, or the terrain 45 m up. Inferred over 1.75 m
+fn on_surface(ground: &dyn Ground, at: Position) -> Option<Position> {
+    let below = at.z - on_floor(ground, at).z;
     let terrain = ground
         .height_at(at.x, at.y)
-        .filter(|terrain| *terrain > at.z)?;
+        .filter(|terrain| *terrain > at.z && *terrain - at.z < below)?;
     let surface = Position { z: terrain, ..at };
     let is_open = !ground.no_stand(surface) && ground.first_solid(at, surface).is_none();
     is_open.then_some(surface)
 }
 
-/// [`open_surface`] when the terrain is nearer than the floor below
-// retail: on terrain 1.37, 1.60, 1.75 m up; not on it with the floor 1.3 m down and the
-// terrain 1.42 m up, or the terrain 45 m up. Inferred over 1.75 m
-fn on_surface(ground: &dyn Ground, at: Position) -> Option<Position> {
-    let below = at.z - on_floor(ground, at).z;
-    open_surface(ground, at).filter(|surface| surface.z - at.z < below)
-}
-
-/// a route point; a `lifted` spawner takes its points up too, or its mob can't reach them
+/// a route point goes up by the rule of its spawner, and only for a `lifted` one
 fn route_place(ground: &dyn Ground, point: Position, lifted: bool) -> Position {
-    let surface = lifted.then(|| open_surface(ground, point)).flatten();
-    stand_near(ground, surface.unwrap_or_else(|| on_floor(ground, point)))
+    if lifted {
+        placed(ground, point)
+    } else {
+        placed_below(ground, point)
+    }
 }
 
 /// `at`, or when no mob may stand there ([`Ground::no_stand`] of a body there,
 /// [`height_after_move`]), the nearest place within [`GOAL_REACH_M`] where one may, searched in
 /// rings of the walk map's cell; `at` when none is near.
 pub(crate) fn stand_near(ground: &dyn Ground, at: Position) -> Position {
+    stand_near_where(ground, at, |_| true)
+}
+
+/// [`stand_near`] among the places `is_wanted` takes
+fn stand_near_where(
+    ground: &dyn Ground,
+    at: Position,
+    is_wanted: impl Fn(&Position) -> bool,
+) -> Position {
     let stand = |place: Position| Position {
         z: height_after_move(ground, place),
         ..place
@@ -2369,7 +2386,7 @@ pub(crate) fn stand_near(ground: &dyn Ground, at: Position) -> Position {
                 .iter()
                 .map(move |degrees| stand(ahead(at, turned(0.0, *degrees), reach)))
         })
-        .find(|place| !ground.no_stand(*place))
+        .find(|place| is_wanted(place) && !ground.no_stand(*place))
         .unwrap_or(at)
 }
 
@@ -7286,10 +7303,12 @@ pub mod test_support {
     use nw_content::player_attacks::{Flight, ShapeKind, ShapePath};
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::rigid::Rigid;
+    use nw_sim_core::way_search::ON_FLOOR_M;
+    use nw_sim_core::{Ground, Position};
 
     use super::{
-        AiRates, COMBAT_LEASH_KEY, DAMAGE_CLIP, DAMAGE_ROW_PARAM, DEATH_ALIAS, LookAssets, MobAi,
-        REACTION_ALIAS, RUN_CONFIG,
+        AiRates, COMBAT_LEASH_KEY, DAMAGE_CLIP, DAMAGE_ROW_PARAM, DEATH_ALIAS,
+        FLOOR_SEARCH_ABOVE_M, LookAssets, MobAi, REACTION_ALIAS, RUN_CONFIG,
     };
     use crate::mob_homing::{
         HOMING_CLIP, MAX_ANGLE_PARAM, MOVE_TO_DISTANCE_PARAM, MOVE_TO_DURATION_PARAM,
@@ -7864,6 +7883,53 @@ pub mod test_support {
             .collect();
         MobAi::new(data, AiRates::default(), looks)
     }
+
+    /// a floor under the terrain, with a cave roof or a closed terrain spot
+    pub struct Buried {
+        /// the terrain height
+        pub terrain_m: f32,
+        /// the floor under the terrain
+        pub floor_m: f32,
+        /// the cave roof, when there is one
+        pub roof_m: Option<f32>,
+        /// whether the terrain spot is closed
+        pub shut: bool,
+    }
+
+    impl Ground for Buried {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(self.terrain_m)
+        }
+
+        fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
+            let reached = self.terrain_m <= z + FLOOR_SEARCH_ABOVE_M;
+            Some(if reached {
+                self.floor_m.max(self.terrain_m)
+            } else {
+                self.floor_m
+            })
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            self.roof_m
+                .filter(|roof| (from.z..to.z).contains(roof))
+                .map(|z| (Position { z, ..from }, None))
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.shut && (feet.z - self.terrain_m).abs() < ON_FLOOR_M
+        }
+    }
+
+    /// [`Buried`] with no roof and an open terrain spot
+    pub const fn buried(terrain_m: f32, floor_m: f32) -> Buried {
+        Buried {
+            terrain_m,
+            floor_m,
+            roof_m: None,
+            shut: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7877,12 +7943,11 @@ mod tests {
     use nw_sim_core::character::SPRINT_SPEED_MPS;
     use nw_sim_core::test_support::FlatGround;
     use nw_sim_core::way_search::{ON_FLOOR_M, find_path};
-    use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
-        TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in, test_ai,
-        test_ai_data, test_launcher,
+        Buried, TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, buried, nearest_ally_in,
+        test_ai, test_ai_data, test_launcher,
     };
     use super::*;
     use crate::mobs::MobBody;
@@ -8815,48 +8880,6 @@ mod tests {
         );
     }
 
-    /// a floor under the terrain, with a cave roof or a closed terrain spot
-    struct Buried {
-        terrain_m: f32,
-        floor_m: f32,
-        roof_m: Option<f32>,
-        shut: bool,
-    }
-
-    impl Ground for Buried {
-        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-            Some(self.terrain_m)
-        }
-
-        fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
-            let reached = self.terrain_m <= z + FLOOR_SEARCH_ABOVE_M;
-            Some(if reached {
-                self.floor_m.max(self.terrain_m)
-            } else {
-                self.floor_m
-            })
-        }
-
-        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
-            self.roof_m
-                .filter(|roof| (from.z..to.z).contains(roof))
-                .map(|z| (Position { z, ..from }, None))
-        }
-
-        fn no_stand(&self, feet: Position) -> bool {
-            self.shut && (feet.z - self.terrain_m).abs() < ON_FLOOR_M
-        }
-    }
-
-    const fn buried(terrain_m: f32, floor_m: f32) -> Buried {
-        Buried {
-            terrain_m,
-            floor_m,
-            roof_m: None,
-            shut: false,
-        }
-    }
-
     fn placed_height(ground: &Buried, spawner_m: f32) -> f32 {
         let spawner = Position {
             z: spawner_m,
@@ -8918,12 +8941,49 @@ mod tests {
     }
 
     #[test]
-    fn route_points_go_up_with_a_lifted_spawner_only() {
-        // the floor is nearer than the terrain at this point
-        let ground = buried(66.45, 63.73);
+    fn a_route_point_goes_up_by_the_rule_of_its_spawner() {
+        let near_terrain = buried(149.73, 146.57);
+        let point = Position { z: 148.36, ..START };
+        assert!((route_place(&near_terrain, point, true).z - 149.73).abs() < 1e-3);
+        assert!((route_place(&near_terrain, point, false).z - 146.57).abs() < 1e-3);
+        // a point nearer its floor stays on it, also for a lifted spawner
+        let near_floor = buried(66.45, 63.73);
         let point = Position { z: 65.03, ..START };
-        assert!((route_place(&ground, point, true).z - 66.45).abs() < 1e-3);
-        assert!((route_place(&ground, point, false).z - 63.73).abs() < 1e-3);
+        assert!((route_place(&near_floor, point, true).z - 63.73).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_floor_below_is_never_the_terrain_over_a_mob() {
+        let ground = buried(149.73, 146.57);
+        let under = Position { z: 148.36, ..START };
+        assert!((placed_below(&ground, under).z - 146.57).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_closed_floor_spot_does_not_send_a_mob_onto_the_terrain() {
+        /// a deck spot the walk map closes, with nothing but high terrain round it
+        struct DeckSpot;
+        const FLOOR_M: f32 = 10.0;
+        const TERRAIN_M: f32 = 20.0;
+        impl Ground for DeckSpot {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(TERRAIN_M)
+            }
+
+            fn floor_at(&self, x: f32, y: f32, _: f32) -> Option<f32> {
+                let is_spot = (x - START.x).hypot(y - START.y) < FIT_STEP_M / 2.0;
+                Some(if is_spot { FLOOR_M } else { TERRAIN_M })
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                (feet.z - FLOOR_M).abs() < ON_FLOOR_M
+            }
+        }
+        let at = Position {
+            z: FLOOR_M + 1.0,
+            ..START
+        };
+        assert!((placed_below(&DeckSpot, at).z - FLOOR_M).abs() < 1e-3);
     }
 
     #[test]
