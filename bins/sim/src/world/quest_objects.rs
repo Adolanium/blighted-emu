@@ -335,7 +335,7 @@ impl SimWorld {
     /// Player `number` (`entity`) reads the lore note of interaction `request` (kind 47, or kind 50
     /// when it is added to the journal unread: retail answers both the same), whose title the
     /// client names `name`: the read is accepted (3743 of its kind, status 1, with the title, as
-    /// retail) and the note's achievement ([`crate::player_content::LoreNote::achievement`]) is
+    /// retail) and the note's achievement ([`nw_content::lore::LoreNote::achievement`]) is
     /// set, an event of its quest; the first read also
     /// fires the achievement's game event. A title that is no
     /// `LoreData` title, or whose lore point is not within reach of the player, is refused
@@ -795,12 +795,13 @@ mod tests {
 
     use super::*;
     use crate::placed_points::PlacedPoints;
-    use crate::player_content::{LoreNote, LoreNotes, PlayerContent};
+    use crate::player_content::{LoreNotes, PlayerContent};
     use crate::world::gathering::tests::with_resets;
     use crate::world::level_flow::AchievementRules;
     use crate::world::tests::{
         NOW, SERVER_TIME, admit_at, connection, messages_for, world_with_spawns,
     };
+    use nw_content::lore::LoreNote;
 
     const PLAYER: u64 = 4;
 

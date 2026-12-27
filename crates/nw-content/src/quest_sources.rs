@@ -170,7 +170,7 @@ impl<'a> SourceIndex<'a> {
         for note in lore::notes(tables) {
             let placed = level.lore.iter().filter(|(id, _)| *id == note.id);
             let sources = placed.map(|(_, place)| GuideSource::Lore {
-                name: note.title.clone(),
+                name: note.name.clone(),
                 object: object_of_point(&objects_at, *place),
             });
             lore.entry(note.achievement.to_lowercase())

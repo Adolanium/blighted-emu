@@ -4298,7 +4298,8 @@ mod tests {
     use crate::login::WorldIds;
     use crate::objectives::{KillTypes, TaskBook, TaskRow};
     use crate::placed_points::PlacedPoints;
-    use crate::player_content::{LoreNote, LoreNotes, ObjectiveRow, PlayerContent, QuestBook};
+    use crate::player_content::{LoreNotes, ObjectiveRow, PlayerContent, QuestBook};
+    use nw_content::lore::LoreNote;
 
     const NPC: &str = "Walk_Npc";
     const CAMP: &str = "walk_camp";
