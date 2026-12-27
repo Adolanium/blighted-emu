@@ -27,6 +27,9 @@ pub struct SliceSignals {
     /// as a player has gathered it
     #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
     pub gathered: SignalDeeds,
+    /// as a hit breaks it
+    #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
+    pub broken: SignalDeeds,
     /// the volumes that do something as a body steps in or out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watches: Vec<SignalWatch>,
@@ -59,7 +62,7 @@ impl SliceSignals {
     pub fn all_deeds(&self) -> impl Iterator<Item = &SignalDeeds> {
         let named = self.named.iter().map(|signal| &signal.deeds);
         let watched = self.watches.iter().map(|watch| &watch.deeds);
-        [&self.loads, &self.gathering, &self.gathered]
+        [&self.loads, &self.gathering, &self.gathered, &self.broken]
             .into_iter()
             .chain(named)
             .chain(watched)

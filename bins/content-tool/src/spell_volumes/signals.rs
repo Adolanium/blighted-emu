@@ -19,7 +19,7 @@ use nw_formats::objectstream::Element;
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
 use nw_world::effect_areas::slice_areas;
 use nw_world::level_script::{SliceScript, SpawnerKind};
-use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER};
+use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER, VITALS};
 use nw_world::slice_components::{SlicePart, replicated_components};
 use nw_world::slice_data::GUID_LEN;
 use nw_world::slice_triggers::{TriggeredEntity, slice_triggers};
@@ -30,6 +30,7 @@ use super::{
 use crate::ai_data::launchers::metres;
 use crate::ai_data::nw_tags;
 use crate::collision::PakIndex;
+use crate::creature_animations::CHARACTER_COLLIDER_FILTER;
 use crate::dungeon_scripts::affine_of;
 use crate::effect_areas::EffectAreasBuildError;
 use crate::error::ToolError;
@@ -42,6 +43,11 @@ use crate::slice_states::TIMELINE;
 use crate::tutorial_entities::{entered, left};
 use crate::war_forts::Slice;
 use crate::world::stream_of;
+
+/// the category of every mob. a volume with the filter of a mob's body
+/// ([`CHARACTER_COLLIDER_FILTER`]) meets every character (`default.collisionfilters`); only the mobs
+/// are taken here, as retail showed it for the arm of the leviathan
+const EVERY_MOB: &str = "AI";
 
 /// the signals of slices, by pak path
 pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
@@ -124,7 +130,8 @@ fn signals_of(
         .iter()
         .map(|slice| {
             let reader = SignalReader {
-                slice: EventSlice::new(&slice.root, &slice.script, &assets.layers),
+                slice: EventSlice::new(&slice.root, &slice.script, &assets.layers)
+                    .waking_children(),
                 script: &slice.script,
                 assets: &assets,
                 spawners: spawns.of(&slice.path),
@@ -204,6 +211,7 @@ impl SignalReader<'_> {
             signals.gathering = after(self.gathering_starts());
             let states = gatherable_states(&self.slice, |_| true);
             signals.gathered = after(way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE));
+            signals.broken = after(self.breaks());
         }
         signals.areas = areas
             .into_iter()
@@ -267,7 +275,12 @@ impl SignalReader<'_> {
             poses: vec![place.then_local(&local)],
             ..PulsePath::default()
         };
-        let hits = targets_of(&entity.detection_filter);
+        let filter = &entity.detection_filter;
+        let hits = if filter.starts_with(CHARACTER_COLLIDER_FILTER) {
+            PulseTargets::Mobs(EVERY_MOB.to_owned())
+        } else {
+            targets_of(filter)
+        };
         (shape != PulseShape::OfItsSpell).then_some((hits, shape, path))
     }
 
@@ -277,6 +290,15 @@ impl SignalReader<'_> {
         parts
             .filter(|part| part.class == GATHERABLE_CONTROLLER)
             .filter_map(|part| event(part.field("m_gatheringStartEvent")?))
+            .collect()
+    }
+
+    /// what the vitals of the slice send as a hit breaks it
+    fn breaks(&self) -> Vec<Event> {
+        let parts = self.slice.entities.values().flat_map(|own| &own.parts);
+        parts
+            .filter(|part| part.class == VITALS)
+            .filter_map(|part| event(part.field("m_onDeathEvent")?))
             .collect()
     }
 
@@ -530,6 +552,7 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
         &mut signals.loads,
         &mut signals.gathering,
         &mut signals.gathered,
+        &mut signals.broken,
     ];
     for deeds in own.into_iter().chain(named).chain(watched) {
         deeds.turns.retain(|turn| there.contains(&turn.entity));
@@ -589,6 +612,11 @@ mod tests {
         )
     }
 
+    /// a component that does nothing: an entity without one is not read
+    fn holds_nothing() -> Element {
+        component([9; GUID_LEN], 0, Vec::new())
+    }
+
     /// a spawner that waits for its trigger, in the entity `entity`
     fn waits(entity: u64) -> (u64, Spawner) {
         let spawner = Spawner {
@@ -630,7 +658,7 @@ mod tests {
         spawners: &[SliceSpawner],
     ) -> SliceSignals {
         let reader = SignalReader {
-            slice: EventSlice::new(root, script, &assets.layers),
+            slice: EventSlice::new(root, script, &assets.layers).waking_children(),
             script,
             assets,
             spawners,
@@ -652,8 +680,8 @@ mod tests {
                     delay(9, "m_startDelayOnTrigger", Some(LATER)),
                 ],
             ),
-            (NOW, true, Vec::new()),
-            (LATER, true, Vec::new()),
+            (NOW, true, vec![holds_nothing()]),
+            (LATER, true, vec![holds_nothing()]),
         ]);
         let script = script_with(&root, vec![waits(NOW), waits(LATER)]);
         let spawners = [brings(NOW, &[2.0]), brings(LATER, &[3.0])];
@@ -703,7 +731,7 @@ mod tests {
                     timeline,
                 ],
             ),
-            (NOW, true, Vec::new()),
+            (NOW, true, vec![holds_nothing()]),
         ]);
         let script = script_with(&root, vec![waits(NOW)]);
         let assets = TimelineAssets {
@@ -746,7 +774,7 @@ mod tests {
     fn an_area_spawner_brings_as_many_as_it_keeps() {
         let root = slice_of(vec![
             (ROOT, true, vec![named("Drop", &[(NOW, TRIGGER)])]),
-            (NOW, true, Vec::new()),
+            (NOW, true, vec![holds_nothing()]),
         ]);
         let mut script = script_with(&root, vec![waits(NOW)]);
         let mut count = |live_count| {
@@ -767,6 +795,33 @@ mod tests {
         assert_eq!(count(5), 3, "no more than it has places");
     }
 
+    /// `corruptedleviathan_eyeball`: what the death event of its vitals sends is what a hit that
+    /// breaks it does
+    #[test]
+    fn a_death_event_is_what_a_break_does() {
+        let root = slice_of(vec![
+            (
+                ROOT,
+                true,
+                vec![component(
+                    VITALS,
+                    1,
+                    vec![triggers("m_onDeathEvent", LATER)],
+                )],
+            ),
+            (LATER, true, vec![delay(8, "m_startDelayOnTrigger", None)]),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let signals = read(&root, &script, &TimelineAssets::default(), &[]);
+        let timer = SignalTimer {
+            component: 8,
+            at_ms: 0,
+            runs_s: DELAY_S,
+        };
+        assert_eq!(signals.broken.timers, [timer]);
+        assert!(signals.loads.is_empty(), "not before it breaks");
+    }
+
     /// `yonascave_orb_interact`: it goes as a player steps out, once its volume is on. a watch that
     /// nothing turns on is left out
     #[test]
@@ -784,7 +839,7 @@ mod tests {
         let signals = |active: bool| {
             let root = slice_of(vec![
                 (ROOT, active, vec![leaves.clone()]),
-                (VOLUME, true, Vec::new()),
+                (VOLUME, true, vec![holds_nothing()]),
                 (GOES, true, vec![component(DESTROY_GDE_TYPE, 3, Vec::new())]),
             ]);
             let mut script = slice_script(&root).expect("script");

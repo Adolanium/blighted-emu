@@ -238,6 +238,8 @@ struct Causes {
     depth: usize,
     /// The lap of the looped timeline among them, seconds.
     lap_s: Option<f32>,
+    /// a clip of a timeline is among them
+    by_clip: bool,
 }
 
 /// A slice, and the layers of its timelines' assets by pak path.
@@ -246,6 +248,8 @@ pub(crate) struct EventSlice<'a> {
     pub(crate) entities: BTreeMap<u64, EventEntity<'a>>,
     children: HashMap<u64, Vec<u64>>,
     layers: &'a HashMap<String, Vec<TimelineLayer>>,
+    /// a recursive activate turns on the children that are off too
+    wakes_children: bool,
 }
 
 impl<'a> EventSlice<'a> {
@@ -273,6 +277,19 @@ impl<'a> EventSlice<'a> {
             entities,
             children,
             layers,
+            wakes_children: false,
+        }
+    }
+
+    /// the slice, in which a recursive activate of an event turns on the children that are off too.
+    ///
+    /// Observed (retail): the eye of the leviathan's arm turns `Damage Ctrl` on as it dies, whose
+    /// three areas are off in the slice, and the effects of all three came 37 to 53 ms later (6 of
+    /// 6 eyes). what a clip of a timeline turns on is not observed and keeps the old rule.
+    pub(crate) fn waking_children(self) -> Self {
+        Self {
+            wakes_children: true,
+            ..self
         }
     }
 
@@ -433,6 +450,7 @@ impl<'a> EventSlice<'a> {
                         lap_s: causes
                             .lap_s
                             .or((loops && length_s > 0.0).then_some(length_s)),
+                        by_clip: true,
                         ..causes.clone()
                     };
                     for (next, clip_s) in clips {
@@ -463,8 +481,9 @@ impl<'a> EventSlice<'a> {
             }
         }
         if recursive {
+            let wakes = self.wakes_children && !causes.by_clip;
             for child in self.children.get(&id).into_iter().flatten() {
-                if kind == ACTIVATE && !self.entities[child].active {
+                if kind == ACTIVATE && !wakes && !self.entities[child].active {
                     continue;
                 }
                 let next = Event {
@@ -745,6 +764,35 @@ pub(crate) mod tests {
             );
             assert_eq!(slice.stops(event(SECOND, kind)), [], "it does not loop");
         }
+    }
+
+    /// `corruptedleviathan_eyeball`: the areas under `Damage Ctrl` are off in the slice and come on
+    /// with it
+    #[test]
+    fn a_recursive_activate_wakes_the_children_that_are_off_when_asked() {
+        let parent = element("id", &FIRST.to_be_bytes(), Vec::new());
+        let under_first = component(TIMELINE, 0, vec![element("m_parentId", &[], vec![parent])]);
+        let root = slice_of(vec![
+            (FIRST, false, vec![component(TIMELINE, 0, Vec::new())]),
+            (SECOND, false, vec![under_first]),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let layers = HashMap::new();
+        let on = Event {
+            entity: FIRST,
+            kind: ACTIVATE,
+            recursive: true,
+            local_player_only: false,
+        };
+        let plain = EventSlice::new(&root, &script, &layers);
+        assert_eq!(plain.happens(on), [(reached(FIRST, ACTIVATE), 0.0)]);
+        assert_eq!(
+            plain.waking_children().happens(on),
+            [
+                (reached(FIRST, ACTIVATE), 0.0),
+                (reached(SECOND, ACTIVATE), 0.0),
+            ]
+        );
     }
 
     #[test]
