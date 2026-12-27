@@ -2853,6 +2853,8 @@ pub(crate) mod unit_tests {
                     phase: None,
                     time: None,
                     sets_tag: None,
+                    from_mark: None,
+                    at_random: false,
                 },
                 MeasuredAttack {
                     tasks: &["Attack_Of_Another_CAGE_Task"],
@@ -2862,6 +2864,8 @@ pub(crate) mod unit_tests {
                     phase: None,
                     time: None,
                     sets_tag: None,
+                    from_mark: None,
+                    at_random: false,
                 },
             ],
             chained: 0.0,
@@ -2940,6 +2944,8 @@ pub(crate) mod unit_tests {
             phase: None,
             time: Some(SWIPES),
             sets_tag: None,
+            from_mark: None,
+            at_random: false,
         };
         const FIGHT: MeasuredFight = MeasuredFight {
             tree: "warden",
@@ -3489,6 +3495,80 @@ pub(crate) mod unit_tests {
         let (leave, after_phase) = gated(after);
         assert_eq!(after_phase, Param::literal(Value::Int(2)));
         assert!(once(leave));
+    }
+
+    /// each node of the tree that a creature with the missing tree `path` and all of `tasks` gets
+    fn nodes_of_filled_tree(path: &str, tasks: &[&str], nav: &str) -> (AiData, Vec<NodeId>) {
+        let mut decoder = TreeDecoder::default();
+        let (grid, actions) = boss_grid(&mut decoder, tasks);
+        let mut boss = empty_archetype(&mut decoder, "boss", path, Some(0), &[]);
+        let nav = NavConfig {
+            kind: decoder.intern(nav),
+            ..boss.nav_configs[0].clone()
+        };
+        boss.nav_configs.push(nav);
+        let wipes = Wipes::default();
+        let filled = fill_missing_trees(
+            &mut decoder,
+            std::slice::from_mut(&mut boss),
+            &[grid],
+            &actions,
+            (&[], &wipes),
+        );
+        assert_eq!(filled.expect("the tree").filled, 1);
+        let built = format!("{path}#grid:boss");
+        let (_, root) = decoder.tree_by_path(&built).expect("its tree");
+        let root = root.expect("a root");
+        let trees = finished(decoder);
+        let mut found = Vec::new();
+        let mut open = vec![root];
+        while let Some(id) = open.pop() {
+            found.push(id);
+            open.extend(below(&trees, id));
+        }
+        (trees, found)
+    }
+
+    /// the wait and the leaps are of no use when the tree of the creature leaves them out
+    #[test]
+    fn the_trees_of_the_empress_and_of_the_heiress_hold_their_own_moves() {
+        const EMPRESS: &str = "sharedassets/ai/behaviortrees/dynasty_empress/soultrialversion/empress_solo_base_behavior.behaviortree";
+        const HEIRESS: &str = "sharedassets/ai/behaviortrees/palatines_and_heiress/lost_heiress_base_behavior.behaviortree";
+        const LEAP_NAV: &str = "DanceOfDeath";
+        const HITS: usize = 8;
+        let tasks_of = |path| {
+            let fight = measured_fight(path, |_| false).expect("its fight");
+            let picks = fight.attacks.iter().flat_map(|attack| attack.tasks);
+            let rounds = fight.rounds.iter().flat_map(|round| round.moves);
+            picks
+                .chain(rounds.flat_map(|step| step.tasks))
+                .copied()
+                .collect::<BTreeSet<&str>>()
+        };
+
+        let wait = interlude(EMPRESS).expect("her wait");
+        let mut tasks = tasks_of(EMPRESS);
+        tasks.extend([wait.enter, wait.hold, wait.leave]);
+        let tasks: Vec<&str> = tasks.into_iter().collect();
+        let (trees, nodes) = nodes_of_filled_tree(EMPRESS, &tasks, LEAP_NAV);
+        for task in [wait.enter, wait.hold, wait.leave] {
+            let plays = nodes.iter().filter(|id| {
+                let node = trees.node(**id);
+                trees.name(node.name) == task && matches!(node.kind, NodeKind::Cage(_))
+            });
+            assert_eq!(plays.count(), 1, "{task}");
+        }
+
+        let tasks: Vec<&str> = tasks_of(HEIRESS).into_iter().collect();
+        let (trees, nodes) = nodes_of_filled_tree(HEIRESS, &tasks, LEAP_NAV);
+        let leaps = nodes.iter().filter(|id| match &trees.node(**id).kind {
+            NodeKind::Navigation(run) => {
+                let nav = run.motion.nav_config;
+                nav.is_some_and(|nav| trees.name(nav) == LEAP_NAV)
+            }
+            _ => false,
+        });
+        assert_eq!(leaps.count(), HITS, "each with a pick of its own");
     }
 
     /// The raid boss `Lost_Thorpe`: his first recall comes about 9 s into the fight, not with its

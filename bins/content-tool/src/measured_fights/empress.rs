@@ -66,7 +66,8 @@ pub(super) const FIGHT: MeasuredFight = MeasuredFight {
             3.4,
             15.6,
         )
-        // the shot, the second part, holds `_loop_` in its name and is no run
+        // the shot, the second part, holds `_loop_` in its name and is no run. its clip has 2.07 s,
+        // and her next move starts 1.75 to 1.81 s after its start (187, 300, 534, 925, 1021)
         .stands(2.07),
         attack(&["Attack_Pearl_Sweep_R_CAGE_Task"], 0.12, 0.3, 5.1),
         attack(&["Attack_Dragon_Round_Solo_CAGE_Task"], 0.10, 0.0, 6.7),

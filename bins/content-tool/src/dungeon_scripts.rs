@@ -3258,7 +3258,7 @@ mod tests {
     };
     use nw_world::level_script::{
         EncounterManager, EncounterStage, GATHERABLE_ENTRY_NAME, ReplicatedComponent,
-        SELECTED_VARIANT_NAME, VARIATION_DATA_TYPE, VARIATION_TABLE_NAME,
+        SELECTED_VARIANT_NAME, SpawnDefinition, VARIATION_DATA_TYPE, VARIATION_TABLE_NAME,
     };
 
     use super::*;
@@ -4217,13 +4217,18 @@ mod tests {
     }
 
     /// game data: the mark `bossspawner_pg_dahut` holds a name and a tag, no creature. retail put
-    /// the Heiress of level 80 on it in six fights
+    /// the Heiress of level 80 on it in six fights, turned the same way in each: the encounter
+    /// keeps that way from its own turn, and not the turn of the place
     #[test]
     fn a_start_mark_of_a_raid_boss_brings_its_creature() {
         const MARK: &str =
             "slices/characters/expeditions/isleofnight/bossspawner_pg_dahut.dynamicslice";
         const HEIRESS: &str = "IoN_Lost_Heiress";
         const LEVEL: u32 = 80;
+        const LOOKS_DEG: f32 = -80.6;
+        const NEAR_DEG: f32 = 0.01;
+        const STAGE: u64 = 2;
+        const LOCATION: u64 = 3;
         let creature = BossMark::of(MARK).expect("a mark").creature();
         let mut source = Slices(HashMap::from([
             (
@@ -4232,31 +4237,67 @@ mod tests {
             ),
             (creature.path.clone(), creature_with_row(HEIRESS)),
         ]));
+        let quarter_turn = Transform {
+            basis: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ..Transform::default()
+        };
+        let spawn = SpawnDefinition {
+            slice: Some(AssetRef {
+                path: MARK.to_owned(),
+                guid: [9; ASSET_ID_LEN],
+            }),
+            count: 1,
+            locations: vec![LOCATION],
+            ..SpawnDefinition::default()
+        };
+        let script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: 1,
+                    manager: Some(EncounterManager {
+                        stages: vec![STAGE],
+                        ..EncounterManager::default()
+                    }),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: STAGE,
+                    stage: Some(EncounterStage {
+                        spawns: vec![spawn],
+                        ..EncounterStage::default()
+                    }),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: LOCATION,
+                    local: quarter_turn,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
         let levels = HashMap::from([(HEIRESS.to_lowercase(), LEVEL)]);
         let creatures = CreatureRows::from([(creature.guid, HashSet::new())]);
         let families = HashMap::new();
-        let mut report = DungeonScriptsReport::default();
-        let mut builder = EncounterBuilder::new(
-            &mut source,
-            MobSources {
-                levels: &levels,
-                families: &families,
-                creatures: &creatures,
-                variants: &NO_VARIANTS,
-                categories: &CATEGORIES,
-            },
-            &mut report,
-        );
-        let mark = AssetRef {
-            path: MARK.to_owned(),
-            guid: [9; ASSET_ID_LEN],
+        let mobs = MobSources {
+            levels: &levels,
+            families: &families,
+            creatures: &creatures,
+            variants: &NO_VARIANTS,
+            categories: &CATEGORIES,
         };
-        let spawned = builder.target_slice(&mark, 0).expect("the mark");
+        let mut report = DungeonScriptsReport::default();
+        let encounter = EncounterBuilder::new(&mut source, mobs, &mut report)
+            .encounter("Enc", ENCOUNTER, &script, quarter_turn)
+            .expect("an encounter");
+        let spawn = &encounter.stages[0].spawns[0];
+        let spawned = &encounter.targets[spawn.target].slices[0];
         assert_eq!(spawned.path, creature.path);
-        assert_eq!(
-            spawned.mob.map(|mob| (mob.vitals_id, mob.level)),
-            Some((HEIRESS.to_owned(), LEVEL))
-        );
+        let mob = spawned.mob.as_ref().expect("a mob");
+        assert_eq!((mob.vitals_id.as_str(), mob.level), (HEIRESS, LEVEL));
+        let [turn_deg] = spawn.turns_deg[..] else {
+            panic!("one place");
+        };
+        assert!((encounter.yaw_deg + turn_deg - LOOKS_DEG).abs() < NEAR_DEG);
     }
 
     /// A start object's gather is its selected variant's row when its variation table holds

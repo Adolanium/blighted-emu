@@ -19,7 +19,7 @@ use super::{MeasuredFight, MeasuredRound, RoundMove, attack};
 
 const DANCE_RUN: &str = "Attack_DanceOfDeath_Loop_CAGE_Task";
 const DANCE_HIT: &str = "Attack_DanceOfDeath_Delivery_CAGE_Task";
-/// her run in the dance: 190 m/s
+/// her run in the dance: `m_maxSpeed` 190 of this navigation config of `lost_heiress.dynamicslice`
 const DANCE_NAV: &str = "DanceOfDeath";
 
 /// from the start of her own fight, which is 16.6 s after the first `Attack_RiseAgain`

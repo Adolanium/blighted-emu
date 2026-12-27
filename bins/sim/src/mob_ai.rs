@@ -3868,14 +3868,20 @@ impl MindState {
                 continue;
             }
             let text = |name| param_of(clip, name).map(|value| ai.name(value).trim());
-            let slice = param_of(clip, ai.names.spawn_slice);
-            let Some((name, asset)) = own.slices.iter().find(|(name, _)| Some(*name) == slice)
-            else {
-                continue;
-            };
             if text(ai.names.spawn_on_clients) == Some(PARAM_TRUE) {
                 continue;
             }
+            let slice = param_of(clip, ai.names.spawn_slice);
+            let Some((name, asset)) = own.slices.iter().find(|(name, _)| Some(*name) == slice)
+            else {
+                let slice = slice.map(|slice| ai.name(slice));
+                tracing::warn!(
+                    archetype = self.archetype,
+                    slice,
+                    "a move brings no such slice"
+                );
+                continue;
+            };
             let act = if is_brought_thing(&pak_path(ai.name(*name))) {
                 WindowAct::Bring
             } else {
@@ -3893,7 +3899,12 @@ impl MindState {
                 reason = "seconds of a fragment"
             )]
             let at_ms = now_ms + (clip.start_s * MS_PER_S).round() as u64;
-            for place in spawn_places(&own.places, named, count, &mut self.picks) {
+            let places = spawn_places(&own.places, named, count, &mut self.picks);
+            if places.is_empty() {
+                let (archetype, slice) = (self.archetype, ai.name(*name));
+                tracing::warn!(archetype, slice, ?named, count, "a move brings to no place");
+            }
+            for place in places {
                 self.windows.push(Window {
                     at_ms,
                     act: act(*asset, place),
@@ -5000,7 +5011,12 @@ impl TreeMind {
     /// `waits` after the attack that plays. each ends with its fragment, a loop at the next call.
     /// after the last one the tree goes on when the call `frees` it, else the mob stands and waits
     /// for the next call. no names and `frees` ends the loop that plays. `false`: a name is not in
-    /// its grid
+    /// its grid.
+    ///
+    /// a mob that a call holds does not plan, so it neither runs nor walks home by its leash, and it
+    /// stands where it stood. its death ends the call, a script that stops frees its mobs, and an
+    /// encounter that starts again takes them away. a call comes through in a stun or a stagger
+    /// too: it stands for an order that retail's encounter gives
     pub fn call_moves(
         &mut self,
         ai: &MobAi,
@@ -5015,6 +5031,17 @@ impl TreeMind {
         let Some(moves) = moves else {
             return false;
         };
+        if let Some(late) = self.state.called.take()
+            && !late.moves.is_empty()
+        {
+            let names = late
+                .moves
+                .iter()
+                .filter_map(|action| ai.cage_action(*action));
+            let names: Vec<&str> = names.map(|cage| ai.name(cage.action)).collect();
+            let archetype = self.state.archetype;
+            tracing::info!(archetype, ?names, "a newer call: these moves never started");
+        }
         self.state.called = Some(Call {
             moves,
             at,
@@ -5043,6 +5070,15 @@ impl TreeMind {
         self.brain
             .running_leaves(data)
             .any(|leaf| !data.node(leaf).interruptable)
+    }
+
+    /// whether `cage`, a called move that has no length, is the loop that its call ends with
+    fn ends_its_call(&self, cage: &CageAction) -> bool {
+        let tags = self.brain.tags();
+        let variant = CageAction::variant_of(&cage.variants, &|tag| tags.contains(&tag));
+        let call = self.state.call.as_ref();
+        variant.is_some_and(|variant| variant.length == FragmentLength::Loops)
+            && call.is_some_and(|call| call.moves.is_empty() && !call.frees)
     }
 
     /// the newest call takes the place of the one that plays, and the next move of the call that
@@ -5083,13 +5119,23 @@ impl TreeMind {
         action: u32,
         thought: &mut Thought,
     ) {
+        let archetype = self.state.archetype;
         let Some(cage) = ai.cage_action(action) else {
+            tracing::warn!(archetype, action, "a move of its own has no data");
             return;
         };
         let length_ms = self.entry_length_ms(&cage.variants);
         let called = self.state.call.is_some();
         if !called && (length_ms.is_none() || cage.end_offset_s.is_none()) {
             return;
+        }
+        if length_ms.is_none() && !self.ends_its_call(cage) {
+            let name = ai.name(cage.action);
+            tracing::warn!(
+                archetype,
+                name,
+                "a called move without an end holds the mob"
+            );
         }
         let offset_s = cage.end_offset_s.unwrap_or_else(|| {
             let completion = cage.completion.as_ref();
@@ -12441,7 +12487,8 @@ mod tests {
         const RUN_TASK: &str = "Move_Combat_CAGE_Task";
         const RUN_SLOT: Slot = 1;
         const OWN_M: f32 = 1.0;
-        let runs = |picked_m: f32| {
+        const TICK_S: f32 = 0.033;
+        let run_to = |picked_m: Option<f32>| {
             let mut build = nw_ai::build::Build::default();
             let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
             let mut data = build.finish(run);
@@ -12473,14 +12520,28 @@ mod tests {
                 Others {
                     entity: 1,
                     seen: &[],
-                    mobs: &[tagged_mob(5, picked_m, place)],
+                    mobs: &picked_m
+                        .map(|picked_m| tagged_mob(5, picked_m, place))
+                        .into_iter()
+                        .collect::<Vec<_>>(),
                     ground: Some(&FlatGround(GROUND_Z)),
                 },
             );
-            mind.state.motion.is_some()
+            (ai, mind)
         };
+        let runs = |picked_m: f32| run_to(Some(picked_m)).1.state.motion.is_some();
         assert!(runs(12.0), "the picked one is far");
         assert!(!runs(OWN_M), "it stands at the picked one");
+
+        // the picked one died or left: the run fails, so that the tree goes on
+        let (ai, mut mind) = run_to(None);
+        assert!(mind.state.motion.is_some());
+        let ground = FlatGround(GROUND_Z);
+        let around = alone_with(0, &[], &ground);
+        let TreeMind { brain, state } = &mut mind;
+        let mut at = START;
+        state.move_and_turn(&ai, brain, &mut at, None, &around, TICK_S);
+        assert!(state.motion.is_none(), "nobody to run to");
     }
 
     /// A tree that only runs to its target, to a place 1 to 1.5 m behind it.

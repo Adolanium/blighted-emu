@@ -356,6 +356,7 @@ impl PalatineFight {
         match self.stage {
             Stage::Guards => {
                 self.down[index] = true;
+                // the shield guard alone can be stunned or staggered here: it kneels at once too
                 orders.push(call(guard, &["Kneeling_Start"], HOLDS));
                 orders.push(Order::Immune(guard, true));
                 if self.guards(false).is_empty() {
@@ -743,6 +744,7 @@ impl SimWorld {
         for mob in fight.cast.all() {
             self.health_floors.clear(mob);
             self.mobs.set_invulnerable(mob, None);
+            self.mobs.call_moves(mob, &[], None, FREES);
         }
         self.palatine_fights.last_attacker = None;
     }
@@ -1103,6 +1105,27 @@ mod tests {
         run.living.clear();
         run.wait(200_000);
         assert_eq!(run.orders.last().map(|(at_ms, _)| *at_ms), Some(end_ms));
+    }
+
+    /// a mob that a call holds does not plan, so nothing else would let it go
+    #[test]
+    fn a_script_that_stops_frees_its_mobs() {
+        use crate::combat::test_support::test_source;
+        use crate::combat::tests::test_mob_ai;
+        use crate::mobs::mob_entity;
+        use crate::world::spell_areas::tests::world_with_ai;
+        use crate::world::tests::test_spawn;
+        let mob = mob_entity(0);
+        let mut world = world_with_ai(test_source(), test_spawn(0.0), test_mob_ai());
+        let cast = Cast {
+            heiress: mob,
+            ..CAST
+        };
+        world.palatine_fights.fight = Some(PalatineFight::new(cast, T0).0);
+        assert!(!world.mobs.call_waits(mob));
+        world.end_palatine_fight();
+        assert!(world.palatine_fights.fight.is_none());
+        assert!(world.mobs.call_waits(mob), "the call that frees it");
     }
 
     #[test]
