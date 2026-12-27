@@ -20,13 +20,13 @@ use nw_ai::data::{AiData, BroughtPlace, BroughtThings, SPAWN_SLICE_CLIP, SPAWN_S
 use nw_ai::value::NameId;
 use nw_content::spell_slices::SliceMark;
 use nw_content::tree_things::{SPAWNED_BY_CODE, comes_as_a_thing, comes_of_a_shot};
-use nw_formats::mannequin::pak_path;
 use nw_formats::objectstream::Element;
-use nw_world::level_script::{LevelScriptError, ScriptEntity, slice_script};
+use nw_world::level_script::{LevelScriptError, ScriptEntity, pak_path, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
-use super::{AiDataReport, read_entries, slice_assets, slice_root};
+use super::{AiDataReport, SLICE_OVERRIDE_PARAM, read_entries, slice_assets, slice_root};
 use crate::error::ToolError;
+use crate::player_attacks::RANGED_CLIP;
 use crate::source::GameSource;
 use crate::spell_slices::spawn_marks;
 
@@ -76,14 +76,12 @@ fn creature_slices(data: &AiData) -> HashSet<String> {
 }
 
 /// the things and creatures that the clips of `data` name, by the text of the clip, with their pak
-/// path; `creatures` are the slices of the creatures
+/// path; `creatures` are the slices of the creatures. a ranged clip names a thing too when nothing
+/// of it flies: the wave of the wereraven
 fn named_things(data: &AiData, creatures: &HashSet<String>) -> BTreeMap<NameId, String> {
-    let (Some(clip), Some(param)) = (
-        data.name_id(SPAWN_SLICE_CLIP),
-        data.name_id(SPAWN_SLICE_PARAM),
-    ) else {
-        return BTreeMap::new();
-    };
+    let named_by = |clip, param| Some((data.name_id(clip)?, data.name_id(param)?));
+    let spawns = named_by(SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM);
+    let shots = named_by(RANGED_CLIP, SLICE_OVERRIDE_PARAM);
     let brought = |path: &str| {
         comes_as_a_thing(path) || creatures.contains(path) && !SPAWNED_BY_CODE.contains(&path)
     };
@@ -91,11 +89,17 @@ fn named_things(data: &AiData, creatures: &HashSet<String>) -> BTreeMap<NameId, 
         .iter()
         .flat_map(|action| action.variants.iter().chain(&action.weapon_variants))
         .flat_map(|variant| &variant.windows)
-        .filter(|window| window.kind == clip)
         .filter_map(|window| {
+            let of_kind = |(clip, _): &(NameId, NameId)| *clip == window.kind;
+            let shot = shots.filter(of_kind);
+            let (_, param) = spawns.filter(of_kind).or(shot)?;
             let (_, slice) = window.params.iter().find(|(name, _)| *name == param)?;
             let path = pak_path(data.name(*slice));
-            brought(&path).then_some((*slice, path))
+            let comes = match shot {
+                Some(_) => comes_as_a_thing(&path),
+                None => brought(&path),
+            };
+            comes.then_some((*slice, path))
         })
         .collect()
 }
@@ -286,6 +290,31 @@ mod tests {
         let path = "slices/characters/spellslices/ice_torso_boss_weakpoint.dynamicslice";
         let things = BTreeMap::from([(own, path.to_owned())]);
         assert_eq!(named_things(&build.data, &HashSet::new()), things);
+    }
+
+    /// the wave of the wereraven is the slice of a ranged clip; its feather flies, so it is no thing
+    #[test]
+    fn a_ranged_clip_names_a_thing_that_does_not_fly() {
+        const WAVE: &str = "slices\\Characters\\SpellSlices\\WereRaven_Wave_Pushback.dynamicslice";
+        const FEATHER: &str = "slices/characters/spellslices/wereraven_feather_shot.dynamicslice";
+        let mut build = Build::default();
+        let (clip, param) = (build.name(RANGED_CLIP), build.name(SLICE_OVERRIDE_PARAM));
+        let (wave, feather) = (build.name(WAVE), build.name(FEATHER));
+        let window = |slice| ProcWindow {
+            kind: clip,
+            start_s: 0.0,
+            end_s: None,
+            params: vec![(param, slice)],
+            shapes: Vec::new(),
+        };
+        let windows = vec![window(wave), window(feather)];
+        let length = FragmentLength::Seconds(1.0);
+        build.action("Attack_Wave", length, Vec::new(), windows);
+        let path = "slices/characters/spellslices/wereraven_wave_pushback.dynamicslice";
+        let things = BTreeMap::from([(wave, path.to_owned())]);
+        // a creature that is a shot is no thing either
+        let creatures = HashSet::from([FEATHER.to_owned()]);
+        assert_eq!(named_things(&build.data, &creatures), things);
     }
 
     /// `PRIEST_Summon_Hounds` names its hound with `UseAreaSpawner`, `IceDragon_Shatter` the

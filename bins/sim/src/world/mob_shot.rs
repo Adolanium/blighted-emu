@@ -137,12 +137,9 @@ fn lob(from: Position, to: Position, lob_m: f32, gravity_mps2: f32) -> Option<Lo
     })
 }
 
-/// The flight of a projectile a clip names no slice for: straight at the clip's
-/// `ProjectileSpeed`, the speed its aim leads with, until it passes the attack's range. Inferred:
-/// the ranged attack database's own flight fields are not named (`AI_Risen_Vomit_Ball` `Basic`:
-/// not a hit scan, range 100 m, radius 0.3 m, and unnamed speeds of 100). Without it the risen
-/// regurgitator's `AVOMIT` and `Attack_Throw` clips (`ProjectileSpeed` 15 and 30, no
-/// `SliceOverride`) fired nothing: "mob projectile flight missing" (live 2026-11-12 13:24:26).
+/// The flight of a shot whose clip names no slice and whose mob has no ammo for it: straight at the
+/// clip's `ProjectileSpeed`, the speed its aim leads with, until it passes the attack's range.
+/// Inferred: retail shows no such shot.
 fn straight_flight(speed_mps: f32, range_m: f32) -> Flight {
     Flight {
         base_speed_mps: speed_mps,
@@ -562,11 +559,15 @@ impl SimWorld {
             );
             return None;
         };
+        let ammo = strike.ranged.as_ref().and_then(|clip| clip.ammo.as_ref());
         let state = ProjectileState {
             velocity: Some(way.velocity),
             gravity_override: way.gravity_mps2,
             owner: Some(facet_entity(intent.mob)),
             ranged_attack: Some(stream.index),
+            thrown_weapon: ammo
+                .and_then(|item| self.content.kits.item(item))
+                .map(|item| item.item_index),
             damage_table: Some(lowercase_crc32(&strike.table)),
             damage_row: Some(row),
             ..ProjectileState::default()
@@ -1011,8 +1012,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A clip without a projectile slice flies at its own `ProjectileSpeed` (the risen
-    /// regurgitator's `AVOMIT`, live 2026-11-12: "mob projectile flight missing" and no shot).
+    /// a shot with no slice of its clip or of its ammo flies at its clip's `ProjectileSpeed`
     #[test]
     fn a_shot_without_a_slice_flies_at_its_clip_speed() {
         let mut world = range();
@@ -1344,6 +1344,35 @@ pub(super) mod tests {
         assert_eq!(explosion_hits(None), (1, true), "one hit, the explosion's");
         assert_eq!(explosion_hits(Some(1.6)), (1, true), "within 2 m");
         assert_eq!(explosion_hits(Some(3.0)), (0, false), "beyond 2 m");
+    }
+
+    /// retail: 1297 (`Arrow_AI`) under the arrows of the archers, nothing under a slice without ammo
+    #[test]
+    fn a_shot_sends_the_number_of_its_ammo() {
+        const ARROW: &str = "Arrow_AI";
+        let kits = crate::world::gear::tests::kits_with(&[(ARROW, "Ammo+Arrow")]);
+        let number = kits.item(ARROW).expect("the arrow").item_index;
+        let mut world = range_with(data_with(anchor, None));
+        world.content = Arc::new(crate::player_content::PlayerContent {
+            kits,
+            ..crate::player_content::PlayerContent::default()
+        });
+        for (ammo, wanted) in [(Some(ARROW), Some(number)), (None, None)] {
+            let mut shot = shot_at(Some(TEST_RANGED_ITEM));
+            let strike = shot.strike.as_mut().expect("a strike");
+            strike.ranged.as_mut().expect("a clip").ammo = ammo.map(str::to_owned);
+            world.mob_hits(vec![(shot, None)], NOW);
+            let flying = world.mob_shots.last().and_then(|shot| shot.entity);
+            let members = world.stations.members(flying.expect("an entity"));
+            let states = members.expect("its members").iter();
+            let sent: Vec<Option<u32>> = states
+                .filter_map(|member| match &member.state {
+                    MemberState::Projectile(state) => Some(state.thrown_weapon),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, [wanted]);
+        }
     }
 
     /// retail (548, 1790426828048): the unstable tissue of Fulgoris came out where his shot landed,

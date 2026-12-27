@@ -170,8 +170,6 @@ pub struct Archetype {
     /// mouth slot (a creature's natural weapon). Its weapon row gives a blocked hit's
     /// `BlockStaminaDamage` and the ranged profile its `CAGE-RangedAttack` clips fire from.
     pub weapon_item: Option<NameId>,
-    /// the ammo item of the slice paperdoll (slot 13): its damage factor counts for each shot
-    pub ammo_item: Option<NameId>,
     /// The Mannequin tags the creature always has (slice default tags and main-hand weapon
     /// tags, as the creature animation table).
     pub default_tags: Vec<NameId>,
@@ -1403,6 +1401,30 @@ pub struct BroughtPlace {
     pub yaw_rad: f32,
 }
 
+/// where a creature has the ammo of a shot
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AmmoPlace {
+    /// in its hand: the weapon that it throws (javelins, axes, the ball of a blight fiend)
+    Hand,
+    /// in the paperdoll slot of this `AmmoSlot`
+    Slot(NameId),
+}
+
+/// the ammo of a creature: a ranged clip shoots the slice of its ammo, `SliceOverride` replaces it
+/// (the client's own words: "Override AmmoSlot slice"). Observed (retail): the skeleton archer of
+/// recording 970 sent `basic_ai_arrow` and `arcane_ai_arrow`, no clip of it names one
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatureAmmo {
+    /// the slice of the creature
+    pub creature: NameId,
+    /// where it has the ammo
+    pub place: AmmoPlace,
+    /// the item
+    pub item: NameId,
+    /// `AmmoPrefabPath`: the projectile slice of the item (lower-case pak path)
+    pub slice: NameId,
+}
+
 /// The row ids of a damage table in sheet order: a row's index is its projectile state's
 /// `damageTableRowIndex` (Observed: `Drowned_Miner_Bomb` is row 0 of `FTUEDamageTableMiner`,
 /// sent by newchar-retail-2026-09-18 at 802.637 s).
@@ -1446,12 +1468,15 @@ pub struct AiData {
     pub creatures: Vec<Creature>,
     /// Every attack of the ranged attack database.
     pub ranged_attacks: Vec<RangedAttack>,
-    /// The projectiles of the slices the creatures' ranged clips name.
+    /// The projectiles of the slices the creatures' ranged clips and their ammo name.
     pub projectile_slices: Vec<ProjectileSlice>,
     /// The stream place and arc of every attack of the ranged attack database.
     pub ranged_attack_streams: Vec<RangedAttackStream>,
-    /// The replicated entities of the projectile slices the creatures' ranged clips name.
+    /// The replicated entities of the projectile slices the creatures' ranged clips and their ammo
+    /// name.
     pub projectile_entities: Vec<ProjectileEntity>,
+    /// the ammo of the creatures, sorted by creature and place
+    pub ammo: Vec<CreatureAmmo>,
     /// The rows of the archetypes' damage tables.
     pub damage_table_rows: Vec<DamageTableRows>,
     /// The targeting profiles that the trees and the archetypes name.
@@ -1613,6 +1638,13 @@ impl AiData {
         self.projectile_entities
             .iter()
             .find(|known| self.name(known.slice) == slice)
+    }
+
+    /// the ammo that the creature of slice `creature` has at `place`
+    pub fn ammo_of(&self, creature: NameId, place: AmmoPlace) -> Option<&CreatureAmmo> {
+        let known = |ammo: &CreatureAmmo| (ammo.creature, ammo.place);
+        let at = self.ammo.binary_search_by_key(&(creature, place), known);
+        self.ammo.get(at.ok()?)
     }
 
     /// The index of row `row` in the damage table of unique id `table` (any case).
@@ -2042,7 +2074,6 @@ mod tests {
                 damage_table: None,
                 damage_table_id: None,
                 weapon_item: None,
-                ammo_item: None,
                 default_tags: Vec::new(),
                 nw_tags: Vec::new(),
                 triggers: Vec::new(),

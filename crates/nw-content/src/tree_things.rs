@@ -218,7 +218,7 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 /// - the mines of the acolytes, the tombstone of the cryptkeeper, the pylons of Isabella and the
 ///   spawners of the gorilla have a tree of their own. of 140 mines some went with full health,
 ///   two at one time: a mine blows up by itself when a player comes near.
-pub const BROUGHT_THINGS: [&str; 89] = [
+pub const BROUGHT_THINGS: [&str; 90] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -308,6 +308,7 @@ pub const BROUGHT_THINGS: [&str; 89] = [
     "slices/dungeon/raid_monarchbluff/encounter3_thorpe/ion_lost_thorpe_souldominion2.dynamicslice",
     "slices/encounters/msq/ai_ww_medea_jewelio.dynamicslice",
     "slices/test/vfx/vfx_veg_bend_5m.dynamicslice",
+    "slices/characters/spellslices/wereraven_wave_pushback.dynamicslice",
 ];
 
 /// the creatures that a shot brings where it lands: the pedestal of the empress's pearl and the

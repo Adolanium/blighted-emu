@@ -32,12 +32,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nw_ai::data::{
-    AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
-    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EntityTrigger,
-    FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
-    OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
-    RangedAttackStream, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SliceTriggerRef, TagActivity,
-    TagCase, TagEffect, TreeRef, Vision,
+    AiData, AmmoPlace, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction,
+    CageCondition, Completion, Creature, CreatureAmmo, DamageTableRows, DelayedEvent,
+    EffectActivity, EntityTrigger, FacingLength, FacingMode, FragmentCase, FragmentLength,
+    FragmentVariant, Grid, NavConfig, OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact,
+    ProjectileSlice, RangedAttack, RangedAttackStream, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION,
+    SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -47,7 +47,7 @@ use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
-use nw_content::tree_things::{BROUGHT_THINGS, TREE_THINGS, TreeThing};
+use nw_content::tree_things::{BROUGHT_THINGS, TREE_THINGS, TreeThing, comes_as_a_thing};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::caf::Caf;
@@ -66,14 +66,14 @@ use nw_oodle::KrakenDecompressor;
 use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
-    PROJECTILE_COMPONENT_TYPE, asset as level_asset,
+    PROJECTILE_COMPONENT_TYPE, asset as level_asset, pak_path,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
 use crate::creature_animations::{
-    ammo_item, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
+    ammo_items, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
 use crate::fight_report::{FightGap, RemovedMoves, fight_gap};
@@ -81,8 +81,8 @@ use crate::later_tree_changes::{LaterChangeError, make_later_changes};
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
 use crate::player_attacks::{
-    RANGED_ATTACK_DATABASE, RANGED_CLIP, ranged_attack_entries, ranged_attacks, root_motion,
-    slice_flight,
+    RANGED_ATTACK_DATABASE, RANGED_CLIP, ammo_slice, ranged_attack_entries, ranged_attacks,
+    root_motion, slice_flight,
 };
 use crate::source::GameSource;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
@@ -397,6 +397,8 @@ pub struct AiDataReport {
     pub shape_faults: BTreeMap<String, usize>,
     /// Attacks of the ranged attack database.
     pub ranged_attacks: usize,
+    /// the ammo items of the creatures that have a projectile slice
+    pub ammo: usize,
     /// Projectile slices the ranged clips name, with a flight.
     pub projectile_slices: usize,
     /// Projectile slices the ranged clips name, with a replicated entity.
@@ -432,7 +434,8 @@ struct SliceAi {
     animation_database: Option<String>,
     damage_table: Option<String>,
     weapon: Option<String>,
-    ammo: Option<String>,
+    /// its ammo items, each with the `AmmoSlot` that takes it
+    ammo: Vec<(&'static str, String)>,
     /// Its character definition.
     character: Option<String>,
     /// The slice's `TriggerEntityComponent`s: name, child (main `Id` XOR owner `Id`), component.
@@ -2000,7 +2003,7 @@ pub fn build_ai_data(
                     continue;
                 }
                 slice.weapon = weapon_item(&root);
-                slice.ammo = ammo_item(&root);
+                slice.ammo = ammo_items(&root);
                 slice.character = slice_character(&root);
                 match slice_beams(&root) {
                     Ok(beams) => slice.beams = beams,
@@ -2313,7 +2316,6 @@ pub fn build_ai_data(
                 .and_then(|table| tables.get(table))
                 .map(|sheet| decoder.intern(&sheet.unique_id)),
             weapon_item: slice.weapon.as_ref().map(|item| decoder.intern(item)),
-            ammo_item: slice.ammo.as_ref().map(|item| decoder.intern(item)),
             default_tags: row_tags.into_iter().map(|tag| decoder.tag(tag)).collect(),
             nw_tags: slice
                 .nw_tags
@@ -2388,7 +2390,9 @@ pub fn build_ai_data(
         }
         spawns_of.push(spawns);
     }
-    let shots = ranged_shots(source, &mut decoder, &builder.actions, &mut report)?;
+    let ammo = creature_ammo(&mut decoder, content, &slices);
+    report.ammo = ammo.len();
+    let shots = ranged_shots(source, &mut decoder, (&builder.actions, &ammo), &mut report)?;
     let names = ShotNames {
         tables: content,
         attacks: &shots.attacks,
@@ -2570,6 +2574,7 @@ pub fn build_ai_data(
         projectile_slices: shots.flights,
         ranged_attack_streams: shots.streams,
         projectile_entities: shots.entities,
+        ammo,
         damage_table_rows,
         targeting_profiles,
         brought_things: Vec::new(),
@@ -2835,14 +2840,44 @@ fn slice_assets(
         .collect())
 }
 
+/// the ammo of the creatures `slices` that has a projectile slice (`AmmoItemDefinitions`): the
+/// weapon in the hand when it is one, and the items of the ammo slots
+fn creature_ammo(
+    decoder: &mut TreeDecoder,
+    content: &Tables,
+    slices: &BTreeMap<String, SliceAi>,
+) -> Vec<CreatureAmmo> {
+    let mut all = Vec::new();
+    for (path, slice) in slices {
+        let hand = slice.weapon.iter().map(|item| (None, item));
+        let slots = slice.ammo.iter().map(|(slot, item)| (Some(*slot), item));
+        for (slot, item) in hand.chain(slots) {
+            let Some(projectile) = ammo_slice(content, item) else {
+                continue;
+            };
+            all.push(CreatureAmmo {
+                creature: decoder.intern(path),
+                place: match slot {
+                    Some(slot) => AmmoPlace::Slot(decoder.intern(slot)),
+                    None => AmmoPlace::Hand,
+                },
+                item: decoder.intern(item),
+                slice: decoder.intern(&projectile),
+            });
+        }
+    }
+    all.sort_by_key(|ammo| (ammo.creature, ammo.place));
+    all
+}
+
 /// Every attack of the ranged attack database, and the flight and replicated entity of each
-/// projectile slice that a `CAGE-RangedAttack` clip of `actions` names (`SliceOverride`). A slice
-/// that is missing, has no projectile component or is not in the asset catalog, and an impact
-/// slice that is missing, go to the report's skipped files.
+/// projectile slice that a `CAGE-RangedAttack` clip of `actions` names (`SliceOverride`) or that
+/// comes with the `ammo` of a creature. A slice that is missing, has no projectile component or is
+/// not in the asset catalog, and an impact slice that is missing, go to the report's skipped files.
 fn ranged_shots(
     source: &GameSource,
     decoder: &mut TreeDecoder,
-    actions: &[CageAction],
+    (actions, ammo): (&[CageAction], &[CreatureAmmo]),
     report: &mut AiDataReport,
 ) -> Result<RangedShots, ToolError> {
     let ranged_clip = decoder.intern(RANGED_CLIP);
@@ -2857,9 +2892,10 @@ fn ranged_shots(
                 .params
                 .iter()
                 .find(|(name, _)| *name == slice_param)
-                .map(|(_, slice)| decoder.name(*slice).to_lowercase())
+                .map(|(_, slice)| pak_path(decoder.name(*slice).trim()))
         })
-        .filter(|slice| !slice.is_empty())
+        .chain(ammo.iter().map(|ammo| decoder.name(ammo.slice).to_owned()))
+        .filter(|slice| !slice.is_empty() && !comes_as_a_thing(slice))
         .collect();
     let wanted: HashSet<String> = slice_paths
         .iter()

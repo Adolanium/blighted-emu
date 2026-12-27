@@ -58,11 +58,12 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, CageAction, EffectActivity,
-    FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
-    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_AREA, SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP,
-    SPAWN_SLICE_CONDITION, SPAWN_SLICE_COUNT, SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS,
-    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
+    AiData, AmmoPlace, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, BroughtThings,
+    CageAction, EffectActivity, FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP,
+    NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_AREA,
+    SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SPAWN_SLICE_COUNT,
+    SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE,
+    SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -318,6 +319,11 @@ const DAMAGE_SELF_PARAM: &str = "DamageSelf";
 const RANGED_CLIP: &str = "CAGE-RangedAttack";
 const RANGED_ATTACK_PARAM: &str = "RangedAttackName";
 const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
+/// whether the clip takes ammo from a slot, whether from the slot of the weapon in the hand, and
+/// the other slot (the client's `CAGE-RangedAttack`, `FUN_14256ccc0`)
+const USE_AMMO_PARAM: &str = "UseAmmo";
+const USE_HELD_AMMO_PARAM: &str = "UseActiveWeaponSlotAmmo";
+const AMMO_SLOT_PARAM: &str = "AmmoSlot";
 const LEAD_TARGET_PARAM: &str = "AILeadTarget";
 const LEAD_MAX_ANGLE_PARAM: &str = "AILeadTargetMaxAngle";
 /// A spell clip and its parameters (Observed: 2,667 `CAGE-CastSpell` clips of the creature
@@ -462,6 +468,9 @@ struct Names {
     ranged_clip: Option<NameId>,
     ranged_attack: Option<NameId>,
     slice_override: Option<NameId>,
+    use_ammo: Option<NameId>,
+    use_held_ammo: Option<NameId>,
+    ammo_slot: Option<NameId>,
     lead_target: Option<NameId>,
     lead_max_angle: Option<NameId>,
     cast_clip: Option<NameId>,
@@ -601,6 +610,9 @@ impl MobAi {
             ranged_clip: name(RANGED_CLIP),
             ranged_attack: name(RANGED_ATTACK_PARAM),
             slice_override: name(SLICE_OVERRIDE_PARAM),
+            use_ammo: name(USE_AMMO_PARAM),
+            use_held_ammo: name(USE_HELD_AMMO_PARAM),
+            ammo_slot: name(AMMO_SLOT_PARAM),
             lead_target: name(LEAD_TARGET_PARAM),
             lead_max_angle: name(LEAD_MAX_ANGLE_PARAM),
             cast_clip: name(CAST_CLIP),
@@ -1587,6 +1599,7 @@ pub struct SpellCast {
 struct RangedWindow {
     attack: NameId,
     slice: Option<NameId>,
+    ammo: Option<AmmoPlace>,
     lead: bool,
     lead_max_rad: f32,
     speed_mps: Option<f32>,
@@ -1606,10 +1619,11 @@ fn list_of(text: &str) -> Option<[f32; 3]> {
 pub struct RangedClip {
     /// `RangedAttackName`: the attack of the main-hand weapon's ranged profile.
     pub attack: String,
-    /// `SliceOverride`: the projectile slice (lower-case pak path); `None` when the clip names
-    /// none.
+    /// `SliceOverride`: the projectile slice (lower-case pak path), else the slice of its ammo;
+    /// `None` when neither names one.
     pub slice: Option<String>,
-    /// the creature's ammo item, whose damage factor the shot takes
+    /// the ammo item of the clip ([`ammo_place`]), whose damage factor the shot takes and whose
+    /// number its projectile sends
     pub ammo: Option<String>,
     /// `AILeadTarget`: it aims where the target will be when it gets there.
     pub lead: bool,
@@ -3668,6 +3682,9 @@ impl MindState {
                         );
                         continue;
                     };
+                    let ammo = ranged
+                        .and_then(|ranged| ranged.ammo)
+                        .and_then(|place| ai.data().ammo_of(arch.slice, place));
                     let strike = Strike {
                         table: table.clone(),
                         row: ai.name(row).to_owned(),
@@ -3675,8 +3692,11 @@ impl MindState {
                         shape,
                         ranged: ranged.map(|ranged| RangedClip {
                             attack: ai.name(ranged.attack).to_owned(),
-                            slice: ranged.slice.map(|slice| ai.name(slice).to_lowercase()),
-                            ammo: arch.ammo_item.map(|item| ai.name(item).to_owned()),
+                            slice: ranged
+                                .slice
+                                .or(ammo.map(|ammo| ammo.slice))
+                                .map(|slice| pak_path(ai.name(slice).trim())),
+                            ammo: ammo.map(|ammo| ai.name(ammo.item).to_owned()),
                             lead: ranged.lead,
                             lead_max_rad: ranged.lead_max_rad,
                             speed_mps: ranged.speed_mps,
@@ -3945,6 +3965,24 @@ impl MindState {
                 reason = "seconds of a fragment"
             )]
             let at_ms = now_ms + (window.start_s * MS_PER_S).round() as u64;
+            let slice = param_of(window, ai.names.slice_override)
+                .filter(|slice| !ai.name(*slice).trim().is_empty());
+            // nothing flies, the slice comes at the mob. Observed (retail): 20 waves of wereravens
+            // within 0.3 m of the middle line of their mob
+            if let Some(asset) = slice.and_then(|slice| self.brought_slice(ai, slice)) {
+                self.windows.push(Window {
+                    at_ms,
+                    act: WindowAct::Bring {
+                        thing: ClipThing {
+                            asset,
+                            breaks: None,
+                        },
+                        place: AT_ITSELF,
+                        held: false,
+                    },
+                });
+                continue;
+            }
             self.windows.push(Window {
                 at_ms,
                 act: WindowAct::Strike {
@@ -3952,8 +3990,8 @@ impl MindState {
                     shape: None,
                     ranged: Some(RangedWindow {
                         attack,
-                        slice: param_of(window, ai.names.slice_override)
-                            .filter(|slice| !ai.name(*slice).trim().is_empty()),
+                        slice,
+                        ammo: ammo_place(ai, window),
                         lead: text(ai.names.lead_target) == Some(PARAM_TRUE),
                         lead_max_rad: text(ai.names.lead_max_angle)
                             .and_then(|degrees| degrees.parse::<f32>().ok())
@@ -4008,6 +4046,18 @@ impl MindState {
         }
     }
 
+    /// what the clips of this creature bring
+    fn brings<'ai>(&self, ai: &'ai MobAi) -> Option<&'ai BroughtThings> {
+        let mut creatures = ai.data().brought_things.iter();
+        creatures.find(|own| own.archetype == self.archetype)
+    }
+
+    /// the asset of the slice of clip text `slice`, when it is one that this creature brings
+    fn brought_slice(&self, ai: &MobAi, slice: NameId) -> Option<[u8; ASSET_ID_LEN]> {
+        let mut slices = self.brings(ai)?.slices.iter();
+        slices.find(|(name, _)| *name == slice).map(|own| own.1)
+    }
+
     /// the things and creatures that the clips of the body, or else of the weapon, bring, each at
     /// its time, for an action that starts at `now_ms`; a clip for the clients alone brings none.
     /// `SpawnCount` of them come, on the place that the clip names, else each on its own place of
@@ -4030,8 +4080,7 @@ impl MindState {
         } else {
             weapon
         };
-        let mut creatures = ai.data().brought_things.iter();
-        let Some(own) = creatures.find(|own| own.archetype == self.archetype) else {
+        let Some(own) = self.brings(ai) else {
             return;
         };
         for clip in windows.iter().filter(|window| is_spawn(window)) {
@@ -7026,6 +7075,23 @@ fn param_of(window: &ProcWindow, name: Option<NameId>) -> Option<NameId> {
         .map(|(_, value)| *value)
 }
 
+/// where the ranged clip `window` takes its ammo from. one that uses ammo takes its `AmmoSlot`; one
+/// that does not and names no slice throws the weapon in the hand. Observed (retail, the item number
+/// in the state of the projectile): the slot's arrow of archers, also under the legion's own arrow
+/// slice; 67, 94 and 135 of the axe, the javelin and the ball in the hand; none for a clip with its
+/// own slice and no ammo, nor for the fists of the anubian brute, which use the held weapon's slot
+fn ammo_place(ai: &MobAi, window: &ProcWindow) -> Option<AmmoPlace> {
+    let text = |name| param_of(window, name).map_or("", |value| ai.name(value).trim());
+    if text(ai.names.use_ammo) != PARAM_TRUE {
+        return text(ai.names.slice_override)
+            .is_empty()
+            .then_some(AmmoPlace::Hand);
+    }
+    param_of(window, ai.names.ammo_slot)
+        .filter(|_| text(ai.names.use_held_ammo) != PARAM_TRUE)
+        .map(AmmoPlace::Slot)
+}
+
 /// The `m_strafeActionParams` fields of a slice's navigation config that a strafe node leaves
 /// unset (Observed: the undead pistoleer's `Strafe_Close` sets `IdealDistanceMin` 2.5 and
 /// `IdealDistanceMax` 5.5 and no `LateralMovementFrequency`; its slice's `Strafe` config holds
@@ -8281,7 +8347,7 @@ pub mod test_support {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_ai::data::{CageCondition, EntityTrigger, FragmentLength, ProcWindow};
+    use nw_ai::data::{CageCondition, CreatureAmmo, EntityTrigger, FragmentLength, ProcWindow};
     use nw_ai::node::{ActionTarget, AssetRef, Gates, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
@@ -13014,6 +13080,125 @@ mod tests {
             .filter(|window| matches!(window.act, WindowAct::Strike { .. }))
             .count();
         assert_eq!(strikes, 1);
+    }
+
+    const ARROW_SLOT: &str = "PaperdollSlotTypes::ARROW_AMMO_SLOT";
+    const QUICK_SLOT: &str = "PaperdollSlotTypes::QUICK_SLOT_1";
+    const ARROW: &str = "slices/items/weapons/ai/basic_ai_arrow.dynamicslice";
+    const ARCANE_ARROW: &str = "slices/items/weapons/ai/arcane_ai_arrow.dynamicslice";
+    const AXE: &str = "slices/items/weapons/ai/broken_thrown_axe.dynamicslice";
+
+    /// the test creature with an arrow in its quiver, one in a quick slot and an axe in its hand,
+    /// whose attack has one ranged clip with `params`
+    fn with_ranged_clip(params: &[(&str, &str)]) -> (AiData, u32) {
+        let mut data = test_ai_data();
+        let creature = data.archetypes[0].slice;
+        let slots = [ARROW_SLOT, QUICK_SLOT].map(|slot| AmmoPlace::Slot(name_in(&mut data, slot)));
+        let carried = [
+            (AmmoPlace::Hand, "Thrown_Axe_AI", AXE),
+            (slots[0], "Arrow_AI", ARROW),
+            (slots[1], "Arcane_AI_Arrow", ARCANE_ARROW),
+        ];
+        data.ammo = carried
+            .map(|(place, item, slice)| CreatureAmmo {
+                creature,
+                place,
+                item: name_in(&mut data, item),
+                slice: name_in(&mut data, slice),
+            })
+            .to_vec();
+        data.ammo.sort_by_key(|ammo| (ammo.creature, ammo.place));
+        let every = [
+            (super::RANGED_ATTACK_PARAM, TEST_RANGED_ATTACK),
+            (super::DAMAGE_ROW_PARAM, TEST_MOB_ROW),
+        ];
+        let clip = ProcWindow {
+            kind: name_in(&mut data, super::RANGED_CLIP),
+            start_s: 0.0,
+            end_s: None,
+            params: every
+                .iter()
+                .chain(params)
+                .map(|(name, value)| (name_in(&mut data, name), name_in(&mut data, value)))
+                .collect(),
+            shapes: Vec::new(),
+        };
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action");
+        data.cage_actions[action as usize].variants[0].windows = vec![clip];
+        (data, action)
+    }
+
+    /// what the test creature of `data` does as `action` starts, with a target
+    fn thought_of(data: AiData, action: u32) -> Thought {
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.target = Some(7);
+        mind.state.target_at = Some(east(8.0));
+        let cage = ai.cage_action(action).expect("the attack");
+        mind.state.open_windows(&ai, &[], cage, 0, None, false);
+        let mut thought = Thought::default();
+        mind.state
+            .fire_windows(&ai, (0, START), 0, None, &mut thought);
+        thought
+    }
+
+    /// retail: the skeleton archer (970) shot its arrow and its arcane arrow, each with the clip of
+    /// that slot; the legion's own arrow slice still sent 1297 (`Arrow_AI`); the anubian brute, which
+    /// uses the slot of its weapon, sent no number
+    #[test]
+    fn a_shot_takes_the_ammo_that_its_clip_names() {
+        const OWN: &str = "slices\\Characters\\Legion_Arrow.dynamicslice";
+        const OWN_PATH: &str = "slices/characters/legion_arrow.dynamicslice";
+        let uses = (super::USE_AMMO_PARAM, PARAM_TRUE);
+        let slot = |name| (super::AMMO_SLOT_PARAM, name);
+        let own = (SLICE_OVERRIDE_PARAM, OWN);
+        let of_weapon = (super::USE_HELD_AMMO_PARAM, PARAM_TRUE);
+        for (params, slice, ammo) in [
+            (vec![uses, slot(ARROW_SLOT)], ARROW, Some("Arrow_AI")),
+            (
+                vec![uses, slot(QUICK_SLOT)],
+                ARCANE_ARROW,
+                Some("Arcane_AI_Arrow"),
+            ),
+            (
+                vec![uses, slot(ARROW_SLOT), own],
+                OWN_PATH,
+                Some("Arrow_AI"),
+            ),
+            (vec![slot(ARROW_SLOT)], AXE, Some("Thrown_Axe_AI")),
+            (vec![slot(ARROW_SLOT), own], OWN_PATH, None),
+            (vec![uses, of_weapon, slot(ARROW_SLOT), own], OWN_PATH, None),
+        ] {
+            let (data, action) = with_ranged_clip(&params);
+            let thought = thought_of(data, action);
+            let [hit] = &thought.hits[..] else {
+                panic!("one shot of {params:?}: {:?}", thought.hits);
+            };
+            let clip = hit.strike.ranged.as_ref().expect("a ranged clip");
+            assert_eq!(clip.slice.as_deref(), Some(slice), "{params:?}");
+            assert_eq!(clip.ammo.as_deref(), ammo, "{params:?}");
+        }
+    }
+
+    /// retail (852, 884 and 677): the wave of a wereraven came out on its middle line, and nothing
+    /// flew
+    #[test]
+    fn a_ranged_clip_of_a_thing_brings_it_and_shoots_nothing() {
+        const WAVE: &str = "slices/Characters/SpellSlices/WereRaven_Wave_Pushback.dynamicslice";
+        const WAVE_ASSET: [u8; ASSET_ID_LEN] = [4; ASSET_ID_LEN];
+        let (mut data, action) = with_ranged_clip(&[(SLICE_OVERRIDE_PARAM, WAVE)]);
+        data.brought_things = vec![BroughtThings {
+            archetype: 0,
+            slices: vec![(name_in(&mut data, WAVE), WAVE_ASSET)],
+            places: Vec::new(),
+        }];
+        let thought = thought_of(data, action);
+        assert!(thought.hits.is_empty(), "{:?}", thought.hits);
+        let [wave] = &thought.things[..] else {
+            panic!("one wave: {:?}", thought.things);
+        };
+        assert_eq!((wave.asset, wave.at), (WAVE_ASSET, START));
     }
 
     /// a clip that damages itself hits its mob, target or not, and nobody else

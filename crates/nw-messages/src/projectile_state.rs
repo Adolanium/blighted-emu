@@ -52,10 +52,11 @@ pub struct ProjectileState {
     pub ranged_attack: Option<u64>,
     /// Child 12, `weaponEffectCRC`: CRC-32 of the weapon's damage effect name.
     pub weapon_effect: Option<u32>,
-    /// child 13: the weapon that a mob throws, as its row in the item sheet of the AI. Observed
-    /// (retail): 222 (`DryadSiren_Spear`), 310 (`Ghastly_Villager_Hatchet_1H_ThrowingAxe`) and 337
-    /// (`Hercyne_Wolf_Typhon_Weapon`), the only mobs seen whose weapon throws itself. the member
-    /// table names it `ammoIdCRC`, and none of its 168 values is the CRC of an ammo
+    /// child 13: the weapon that a mob throws or its ammo, as the client's number of the item.
+    /// Observed (retail): 222 (`DryadSiren_Spear`), 310 (`Ghastly_Villager_Hatchet_1H_ThrowingAxe`),
+    /// 337 (`Hercyne_Wolf_Typhon_Weapon`), 67, 94 and 135 (an axe, a javelin and a ball of vomit)
+    /// and 1297 (`Arrow_AI`: row 654 of the sheet after 643 items). the member table names it
+    /// `ammoIdCRC`, and none of its values is the CRC of an ammo
     pub thrown_weapon: Option<u32>,
     /// Child 14, `damageTableId`: CRC-32 of the lowercase damage table name.
     pub damage_table: Option<u32>,
