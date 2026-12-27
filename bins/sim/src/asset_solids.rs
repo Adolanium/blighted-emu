@@ -20,9 +20,9 @@
 //! level are such slices too ([`crate::world`] gates): the instance sim spawns each where its
 //! level script's spawner places it, and while it stands its solids stand in every player's
 //! ground there and in the mobs' ([`nw_sim_core::StandingSolids`]), those of its `Healthy` or
-//! `Depleted` entity by its gatherable state ([`nw_world::collision::SliceState`]; level-collision note section 5.2: retail players stood
-//! on the Shattered Mountain throne bridge at 1,345 own places while its entity was healthy, on
-//! the Amrine light bridge at 116 while it was depleted).
+//! `Depleted` entity by its gatherable state ([`nw_world::collision::SliceState`]; level-collision
+//! note section 5.2: retail players stood on the Shattered Mountain throne bridge at 1,345 own
+//! places while its entity was healthy, on the Amrine light bridge at 116 while it was depleted).
 
 use std::sync::Arc;
 
