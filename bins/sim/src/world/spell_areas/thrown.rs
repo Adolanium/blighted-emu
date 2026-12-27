@@ -516,8 +516,12 @@ mod tests {
         }
     }
 
+    /// `AttachToOwner` 1, as `AI_GhastlyHatchet_StickyHatchetBoom`
     fn burst() -> SpellRow {
-        spell(SECOND, Some(3.0), 2_000, &[])
+        SpellRow {
+            attach_to_owner: true,
+            ..spell(SECOND, Some(3.0), 2_000, &[])
+        }
     }
 
     fn thrown_row(id: &str, throw: SpellThrow) -> SpellRow {
