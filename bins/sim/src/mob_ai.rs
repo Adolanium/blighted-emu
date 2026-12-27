@@ -1199,7 +1199,7 @@ pub(crate) fn floor_move(
         // A line into a ring of the map ends beyond it, up to half a metre past the step: the mob
         // walks through the ring at its own speed.
         if from.horizontal_distance(end) > from.horizontal_distance(to) {
-            floor_line(&OffMap(ground), from, to, max_slope_deg)
+            floor_line(&OffMap(ground), from, to, max_slope_deg).or(Some(end))
         } else {
             Some(end)
         }
