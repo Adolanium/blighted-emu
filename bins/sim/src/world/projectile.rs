@@ -202,6 +202,9 @@ pub(super) enum ShotEnd {
     Free,
 }
 
+/// Where a shot leaves its shooter, and along what line.
+type ShotLine = (Position, AimLine);
+
 /// What a projectile flies to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FlightEnd {
@@ -211,7 +214,7 @@ enum FlightEnd {
         target: u64,
         /// The shot, and where it left and along what line.
         shot: Shot,
-        line: (Position, AimLine),
+        line: ShotLine,
         /// It passes the top of the body: the head of one without hit volumes.
         on_head: bool,
     },
@@ -451,7 +454,7 @@ pub(super) fn first_on_line(
 /// [`HEAD_SHARE`] of the body.
 fn meets_head(
     shot: &Shot,
-    (from, aim): (Position, AimLine),
+    (from, aim): ShotLine,
     target: u64,
     bodies: &[(u64, Position, Capsule)],
 ) -> bool {
@@ -476,7 +479,7 @@ impl SimWorld {
     pub(super) fn met_part(
         &self,
         attacker: &ConnectionRef,
-        (shot, (from, aim)): (&Shot, (Position, AimLine)),
+        (shot, (from, aim)): (&Shot, ShotLine),
         target: u64,
         now_ms: u64,
     ) -> Option<(bool, Option<MetVolume>)> {
@@ -529,7 +532,7 @@ impl SimWorld {
         &mut self,
         attacker: &ConnectionRef,
         (shot, hit): (Shot, ShotHit<'_>),
-        (position, aim): (Position, AimLine),
+        (position, aim): ShotLine,
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> (Vec<Result<AttackOutcome, AttackRefusal>>, ShotEnd) {
@@ -627,7 +630,7 @@ impl SimWorld {
     pub(super) fn shot_stop(
         &self,
         shot: &Shot,
-        (position, aim): (Position, AimLine),
+        (position, aim): ShotLine,
         met: Option<(u64, f32)>,
         places: &[(u64, Position, Capsule)],
     ) -> ShotEnd {
@@ -683,7 +686,7 @@ impl SimWorld {
         attacker: &ConnectionRef,
         shot: &Shot,
         hit: &ShotHit<'_>,
-        origin: (Position, AimLine),
+        origin: ShotLine,
         now_ms: u64,
     ) -> Option<u64> {
         shot.flight?;
@@ -698,7 +701,7 @@ impl SimWorld {
         attacker: &ConnectionRef,
         (shot, hit): (Shot, ShotHit<'_>),
         (target, entity): (u64, Option<u64>),
-        (line, places): ((Position, AimLine), &[(u64, Position, Capsule)]),
+        (line, places): (ShotLine, &[(u64, Position, Capsule)]),
         flight_s: f32,
         now_ms: u64,
     ) {
@@ -795,7 +798,7 @@ impl SimWorld {
         shot: &Shot,
         (from, aim): (Position, Aim),
         bodies: &[(u64, Position, Capsule)],
-    ) -> Option<(Position, AimLine)> {
+    ) -> Option<ShotLine> {
         let Some(launch) = shot.launch() else {
             return self
                 .shot_aim(shot, (from, aim), bodies)
@@ -832,7 +835,7 @@ impl SimWorld {
         &self,
         shot: &Shot,
         from: Position,
-        (camera, look): (Position, AimLine),
+        (camera, look): ShotLine,
         bodies: &[(u64, Position, Capsule)],
     ) -> Position {
         let ahead = point_on(camera, look, 1.0);

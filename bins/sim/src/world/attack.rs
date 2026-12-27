@@ -9005,7 +9005,7 @@ pub(super) mod tests {
                         y: 0.0,
                         z: 0.0,
                     },
-                    super::projectile::AimLine {
+                    crate::world::projectile::AimLine {
                         yaw: 0.0,
                         pitch: 0.0,
                     },
