@@ -2452,9 +2452,14 @@ pub(super) mod tests {
         (world, foes)
     }
 
-    /// The effect area of the slice of the spell `bomb`: a ball at `ahead_m` before the slice's
+    /// The effect area of the slice of spell `spell`: a ball at `ahead_m` before the slice's
     /// middle that gives [`GROUND_EFFECT`].
-    fn with_ground(world: &mut SimWorld, ahead_m: f32, targets: AreaTargets, plays: AreaPlay) {
+    pub(in crate::world) fn with_ground(
+        world: &mut SimWorld,
+        (spell, ahead_m): (&str, f32),
+        targets: AreaTargets,
+        plays: AreaPlay,
+    ) {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
         use nw_world::effect_areas::{AreaRules, EffectArea};
@@ -2487,14 +2492,14 @@ pub(super) mod tests {
             targets,
             plays: Some(plays),
         };
-        let spell = bomb("All").id.to_lowercase();
-        content.effect_areas.spells.insert(spell, vec![ground]);
+        let areas = &mut content.effect_areas.spells;
+        areas.insert(spell.to_lowercase(), vec![ground]);
     }
 
     const GROUND_EFFECT: &str = "Env_Lava_DoT";
 
     /// how many times `entity` got [`GROUND_EFFECT`]
-    fn on_ground(world: &SimWorld, entity: Entity) -> Option<u8> {
+    pub(in crate::world) fn on_ground(world: &SimWorld, entity: Entity) -> Option<u8> {
         let player = world.world.get::<Player>(entity).expect("player");
         player
             .status_effects
@@ -2518,10 +2523,10 @@ pub(super) mod tests {
             (AreaTargets::Foes, false, [true, true]),
         ] {
             let (mut world, players) = two_foes();
-            with_ground(&mut world, 0.0, targets, AreaPlay::default());
+            let row = bomb("All");
+            with_ground(&mut world, (&row.id, 0.0), targets, AreaPlay::default());
             for entity in players {
                 let at = stands_at(&world, entity);
-                let row = bomb("All");
                 let mut area = SpellArea::of_game_mode(TARGET, &row, at, world.server_ms, 10_000);
                 if by_player {
                     area.caster = AreaCaster::Player {
@@ -2549,10 +2554,10 @@ pub(super) mod tests {
             until_ms: Some(UNTIL_MS),
             path: None,
         };
-        with_ground(&mut world, AHEAD_M, AreaTargets::All, plays);
+        let row = bomb("All");
+        with_ground(&mut world, (&row.id, AHEAD_M), AreaTargets::All, plays);
         let at = stands_at(&world, entity);
         let start_ms = world.server_ms;
-        let row = bomb("All");
         // a quarter turn to the left takes "ahead" to the west: the player is there
         let east = Position {
             x: at.x + AHEAD_M,

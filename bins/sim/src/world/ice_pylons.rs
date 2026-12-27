@@ -18,9 +18,11 @@
 //! message, then each second for 1.1 s). The pylon `b25b6250…` lost health to the mobs of an
 //! expedition.
 //!
+//! Its frost ring is an effect area of its slice for friends ([`super::effect_areas`]).
+//! **Observed** (three shared retail captures): a player got the frost at another player's pylon.
+//!
 //! **Inferred**: it shoots at the nearest enemy it sees; a pylon without health goes as one whose
-//! time is over; the frost ring is for the owner (its effect's category `FrostBuff` is read only
-//! by the ability `IceConjurorPass5`, on the player who holds the effect).
+//! time is over, and its frost ends then.
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -42,10 +44,8 @@ use super::abilities::{Caster, ahead_of};
 use super::attack::amount_of;
 use super::camp_raids::delayed_event;
 use super::camps::put_member;
-use super::hit_shape::PLAYER_CAPSULE;
 use super::projectile::muzzle_of;
 use super::spell_areas::{SpawnedEntity, SpellArea, born_vitals};
-use super::status_effects::SpellGiver;
 use super::{Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -76,8 +76,6 @@ const SHOT_FLIGHT: Flight = Flight {
 };
 /// The spell of its burst.
 const BURST_SPELL: &str = "IceMagic_Spell_PylonBurst";
-/// The effect on its owner in its frost ring.
-const FROST_EFFECT: &str = "IceMagic_Frost";
 
 /// How far it sees its targets.
 const SIGHT_M: f32 = 20.0;
@@ -190,8 +188,6 @@ struct PylonKind {
     vitals_id: u32,
     /// It is whole again [`HEALS_AFTER_MS`] after its last hit.
     heals: bool,
-    /// The radius of its frost ring.
-    frost_m: f32,
     end_timers: &'static [Timer],
     work: WorkTimers,
 }
@@ -216,7 +212,6 @@ const PYLON_KINDS: [PylonKind; 4] = [
         health_share: 0.2,
         vitals_id: VITALS_ID,
         heals: false,
-        frost_m: 1.0,
         end_timers: END_TIMERS,
         work: WORK_TIMERS,
     },
@@ -226,7 +221,6 @@ const PYLON_KINDS: [PylonKind; 4] = [
         health_share: 0.2,
         vitals_id: VITALS_ID,
         heals: true,
-        frost_m: 1.0,
         end_timers: END_TIMERS,
         work: WORK_TIMERS,
     },
@@ -236,7 +230,6 @@ const PYLON_KINDS: [PylonKind; 4] = [
         health_share: 0.2,
         vitals_id: VITALS_ID,
         heals: true,
-        frost_m: 1.0,
         end_timers: END_TIMERS,
         work: WORK_TIMERS,
     },
@@ -246,7 +239,6 @@ const PYLON_KINDS: [PylonKind; 4] = [
         health_share: 0.4,
         vitals_id: ULTIMATE_VITALS_ID,
         heals: true,
-        frost_m: 5.0,
         end_timers: ULTIMATE_END_TIMERS,
         work: WorkTimers {
             marker: 23,
@@ -333,8 +325,8 @@ pub(super) struct IcePylon {
     bursts: bool,
     /// When it was last hit, while it can heal.
     hit_ms: Option<u64>,
-    /// Its owner holds its frost.
-    frosts: bool,
+    /// its spell, whose slice holds its frost ring
+    area: SpellArea,
     /// The timers that run (component, end), and those that ran to an end before.
     running: Vec<(u8, u64)>,
     completed: Vec<u8>,
@@ -344,6 +336,11 @@ impl IcePylon {
     /// It stands and works.
     fn stands(&self) -> bool {
         !self.leaves
+    }
+
+    /// its spell while it stands, for the effect areas of its slice
+    pub(super) fn open_area(&self) -> Option<&SpellArea> {
+        self.stands().then_some(&self.area)
     }
 }
 
@@ -437,7 +434,7 @@ impl SimWorld {
             fast_until_ms: now_ms,
             bursts: false,
             hit_ms: None,
-            frosts: false,
+            area,
             running: vec![(
                 kind.work.charge,
                 now_ms.saturating_add(nearest_ms(f64::from(CHARGE_S))),
@@ -540,7 +537,6 @@ impl SimWorld {
         pylon.ends_ms = now_ms;
         self.start_timers(pylon, pylon.kind.end_timers.iter().copied(), now_ms);
         self.keep_spell_entity(pylon.number, now_ms.saturating_add(LEAVES_MS));
-        self.set_frost(pylon, false);
         self.tell_owner(pylon.owner, DEATH_MESSAGE);
         tracing::debug!(
             player = pylon.owner_number,
@@ -550,21 +546,6 @@ impl SimWorld {
         );
     }
 
-    /// The owner of `pylon` holds its frost, or not.
-    fn set_frost(&mut self, pylon: &mut IcePylon, frosts: bool) {
-        if pylon.frosts == frosts {
-            return;
-        }
-        pylon.frosts = frosts;
-        let effects = [FROST_EFFECT.to_owned()];
-        if frosts {
-            let source = SpellGiver::plain(pylon.owner_number, f64::default());
-            self.spell_effects_on_player(pylon.owner, &effects, source, true);
-        } else {
-            self.clear_spell_effects_on_player(pylon.owner, &effects);
-        }
-    }
-
     /// Runs the pylons at `now_ms`; gives their hits.
     pub(super) fn tick_pylons(&mut self, now_ms: u64) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let mut results = Vec::new();
@@ -572,7 +553,6 @@ impl SimWorld {
             // the entity went: its time was over, or a newer pylon took its slot
             if !self.has_spell_entity(pylon.number) {
                 if pylon.stands() {
-                    self.set_frost(&mut pylon, false);
                     self.tell_owner(pylon.owner, DEATH_MESSAGE);
                 }
                 continue;
@@ -596,9 +576,6 @@ impl SimWorld {
                     self.pylon_burst(&pylon, &owner, now_ms);
                 }
                 results.extend(self.pylon_shot(&mut pylon, &owner, now_ms));
-                let reach_m = pylon.kind.frost_m + PLAYER_CAPSULE.radius_m;
-                let near = owner.from().horizontal_distance(pylon.at) <= reach_m;
-                self.set_frost(&mut pylon, near);
                 self.heal_pylon(&mut pylon, now_ms);
             }
             self.ice_pylons.push(pylon);
@@ -999,6 +976,37 @@ mod tests {
         world.tick_pylons(sooner_ms);
         let next_ms = world.ice_pylons[0].next_shot_ms;
         assert_eq!(next_ms, sooner_ms + DODGE_SHOT_GAP_MS);
+    }
+
+    /// a friend in the frost ring holds the frost as the owner does, until the pylon goes
+    #[test]
+    fn a_pylon_s_ground_takes_its_owner_and_a_friend() {
+        use nw_world::effect_areas::{AreaPlay, AreaTargets};
+
+        use super::super::spell_areas::tests::{on_ground, with_ground};
+        const FRIEND: u64 = 3;
+        const FRIEND_X: f32 = 0.5;
+        // the ball lies over the owner, 2 m behind the pylon
+        const OWNER_AHEAD_M: f32 = -2.0;
+        let (mut world, owner, foe) = pylon_world();
+        join(&mut world, FRIEND, FRIEND_X);
+        let friend = world.player_by_number(FRIEND).expect("friend");
+        let ground = (REGEN, OWNER_AHEAD_M);
+        with_ground(
+            &mut world,
+            ground,
+            AreaTargets::Friends,
+            AreaPlay::default(),
+        );
+        world.server_ms = NOW;
+        let held = |world: &SimWorld| {
+            [owner, friend, foe].map(|entity| on_ground(world, entity).is_some())
+        };
+        world.tick_effect_areas();
+        assert_eq!(held(&world), [true, true, false]);
+        world.tell_pylons(owner, lowercase_crc32(DESTROY_MESSAGE), NOW);
+        world.tick_effect_areas();
+        assert_eq!(held(&world), [false; 3]);
     }
 
     /// The burst message starts the two half turns of the burst: a burst each 2 s.

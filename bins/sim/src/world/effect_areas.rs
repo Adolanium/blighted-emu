@@ -55,6 +55,7 @@ use nw_world::collision::Affine;
 use nw_world::collision_index::{Bounds, BoxGrid};
 use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
+use super::ice_pylons::IcePylon;
 use super::status_effects::Application;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::player_content::PlayerContent;
@@ -369,10 +370,11 @@ impl SimWorld {
         }
     }
 
-    /// the spell areas open at `now_ms` whose slice has effect areas
+    /// the spell areas and the ice pylons open at `now_ms` whose slice has effect areas
     fn open_spells(&self, now_ms: u64) -> Vec<OpenSpell> {
         let mut open: Vec<OpenSpell> = Vec::new();
-        for spell_area in &self.spell_areas {
+        let pylons = self.ice_pylons.iter().filter_map(IcePylon::open_area);
+        for spell_area in self.spell_areas.iter().chain(pylons) {
             let Some((source, spell, starts_ms, _)) = spell_area.open_slice(now_ms) else {
                 continue;
             };
