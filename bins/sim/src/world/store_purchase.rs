@@ -112,6 +112,9 @@ pub enum GrantKind {
         /// The header of the 6420 call.
         call: FacetHeader,
     },
+    /// Gives the account the entitlement of a reward track reward, for nothing: no store call of
+    /// the client, so it gets only its new entitlement state.
+    Reward,
     /// Spends one status effect token (5818); the player then holds `effect`.
     StatusEffectToken {
         /// The `StatusID` the token starts.
@@ -154,6 +157,8 @@ pub enum GrantAnswer {
     Mount(Result<Purchase, DbError>),
     /// The token pack purchase.
     Token(Result<Purchase<AccountConsumable>, DbError>),
+    /// The entitlement of a reward track reward.
+    Reward(Result<Purchase, DbError>),
     /// The token use of a barber change: the tokens left, or `None` when the account held none.
     Barber(Result<Option<AccountConsumable>, DbError>),
     /// The use of a status effect token: the tokens left, or `None` when the account held none.
@@ -205,6 +210,9 @@ impl StoreGrant {
         let price = i64::from(self.price);
         let answer = match &self.kind {
             GrantKind::Mount => GrantAnswer::Mount(
+                buy_entitlement(global, self.account, &self.entitlement, price).await,
+            ),
+            GrantKind::Reward => GrantAnswer::Reward(
                 buy_entitlement(global, self.account, &self.entitlement, price).await,
             ),
             GrantKind::Token { amount } => GrantAnswer::Token(
@@ -580,6 +588,10 @@ impl SimWorld {
                 self.store_granted(grant, answer);
                 false
             }
+            GrantAnswer::Reward(answer) => {
+                self.reward_entitlement_given(grant, answer);
+                false
+            }
             GrantAnswer::Token(answer) => {
                 self.token_granted(grant, answer);
                 false
@@ -593,6 +605,52 @@ impl SimWorld {
                 self.marks_given(grant, answer);
                 false
             }
+        }
+    }
+
+    /// The account of player `number` gets `entitlement` of a reward track reward: the loop
+    /// writes it in the global database ([`Self::reward_entitlement_given`]).
+    pub(super) fn grant_reward_entitlement(&mut self, number: u64, entitlement: String) {
+        let Some(account) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map(|player| player.account)
+        else {
+            return;
+        };
+        let grant = StoreGrant {
+            number,
+            account,
+            entitlement,
+            price: NO_PRICE,
+            kind: GrantKind::Reward,
+            header: FacetHeader::of(component::ENTITLEMENT, number),
+            request: [0; RAW_ID_LEN],
+            transaction: self.next_transaction(),
+        };
+        self.economy.grants.push(grant);
+    }
+
+    /// The loop saved the reward entitlement of `grant` (`answer`): the player, if it is still on
+    /// this sim, holds it and its client gets the entitlement state again.
+    fn reward_entitlement_given(&mut self, grant: &StoreGrant, answer: Result<Purchase, DbError>) {
+        let wallet = match answer {
+            Ok(
+                Purchase::Bought { wallet, .. }
+                | Purchase::AlreadyHeld { wallet, .. }
+                | Purchase::TooPoor { wallet },
+            ) => wallet,
+            Err(error) => {
+                tracing::error!(%error, account = %grant.account, entitlement = grant.entitlement, "reward entitlement not given");
+                return;
+            }
+        };
+        if let Some(mut player) = self
+            .player_by_number(grant.number)
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+        {
+            player.entitlements.insert(grant.entitlement.clone());
+            player.wallet_changed(wallet);
         }
     }
 

@@ -3541,6 +3541,8 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 unavailable_missions: goal.unavailable_missions.clone(),
             })
             .collect(),
+        // Plain data: it always becomes JSON.
+        pvp_track: serde_json::to_value(&progression.pvp_track).unwrap_or_default(),
     }
 }
 

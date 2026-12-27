@@ -44,6 +44,7 @@ mod player_raids;
 mod position;
 mod privacy;
 mod progression;
+mod pvp_track;
 mod quests;
 mod recipe_cooldowns;
 mod rested;

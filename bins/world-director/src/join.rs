@@ -959,7 +959,19 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 unavailable_missions: goal.unavailable_missions,
             })
             .collect(),
+        pvp_track: player_pvp_track(saved.pvp_track),
     }
+}
+
+/// The PvP track `saved` as a sim keeps it; the default for a character without one.
+fn player_pvp_track(saved: serde_json::Value) -> nw_bus::CarriedPvpTrack {
+    if saved.is_null() {
+        return nw_bus::CarriedPvpTrack::default();
+    }
+    serde_json::from_value(saved).unwrap_or_else(|error| {
+        tracing::error!(%error, "PvP track not read");
+        nw_bus::CarriedPvpTrack::default()
+    })
 }
 
 /// The shop purchases `saved` as a sim keeps them.
@@ -1540,6 +1552,7 @@ mod tests {
                 mission_seed: 2_261_767_683,
                 unavailable_missions: vec![0xc37e_fe60],
             }],
+            pvp_track: serde_json::json!({ "rank": 156, "rewards": [], "selected": [1, 3] }),
         };
         assert_eq!(
             player_progression(saved, SAVED_NS + AWAY_NS),
@@ -1677,6 +1690,11 @@ mod tests {
                     mission_seed: 2_261_767_683,
                     unavailable_missions: vec![0xc37e_fe60],
                 }],
+                pvp_track: nw_bus::CarriedPvpTrack {
+                    rank: 156,
+                    rewards: Vec::new(),
+                    selected: vec![1, 3],
+                },
             }
         );
     }

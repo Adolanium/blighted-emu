@@ -1694,15 +1694,10 @@ impl SimWorld {
                 header,
                 entitlement,
             } => self.claim_entitlement(entity, *header, *entitlement),
-            StoreCall::PurchaseReward { item, cost, .. } => {
-                // The reward track state of every player is empty: no reward is offered.
-                count_call("reward_track_purchase", false);
-                tracing::info!(item, cost, "reward track purchase refused: no track here");
-            }
-            StoreCall::ResetRewardTrack { .. } => {
-                count_call("reward_track_reset", false);
-                tracing::info!("reward track reset refused: no track here");
-            }
+            StoreCall::PurchaseReward {
+                slot, item, cost, ..
+            } => self.take_track_reward(entity, *slot, *item, *cost),
+            StoreCall::ResetRewardTrack { .. } => self.pvp_rank_up(entity),
             StoreCall::AppearanceChange(request) => self.barber_change(entity, request),
             StoreCall::TokenDebit { entitlement, .. } => self.token_debit(entity, entitlement),
         }

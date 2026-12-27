@@ -187,6 +187,7 @@ mod points;
 mod progression;
 mod projectile;
 mod puzzles;
+mod pvp_track;
 mod quest_cooldowns;
 mod quest_credit;
 mod quest_objects;
@@ -1343,6 +1344,8 @@ struct Player {
     rested: rested::RestedPool,
     /// Its town board state of each territory ([`community_goals`]).
     community_goals: Vec<nw_bus::CarriedCommunityGoal>,
+    /// Its PvP reward track ([`pvp_track`]).
+    pvp_track: pvp_track::PvpTrack,
     /// Its coins, and whether they changed since the last bundle.
     coins: u64,
     coins_changed: bool,
@@ -1641,6 +1644,7 @@ impl Player {
             away_ns: 0,
             held_weapon_option: self.gear.as_ref().map(Gear::active),
             community_goals: self.community_goals.clone(),
+            pvp_track: self.pvp_track.carried(self.masteries.pvp_rank()),
         }
     }
 
@@ -3665,6 +3669,7 @@ impl SimWorld {
         groups.play(PlayGroup::Abilities);
         self.tick_meta_achievements();
         self.tick_seasons();
+        self.tick_pvp_track();
         self.send_owed_inventories();
         self.tick_travel(now_ms);
         self.tick_phasing();
@@ -6397,6 +6402,11 @@ impl SimWorld {
                         arrival.progression.away_ns,
                     ),
                     community_goals: arrival.progression.community_goals.clone(),
+                    pvp_track: pvp_track::PvpTrack::arrive(
+                        &arrival.progression.pvp_track,
+                        &self.content.kits,
+                        arrival.character,
+                    ),
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
@@ -6410,6 +6420,7 @@ impl SimWorld {
                         &self.content.progression,
                         arrival.mastery_versions,
                     )
+                    .with_pvp_rank(arrival.progression.pvp_track.rank)
                     .with_points(
                         &arrival.progression.weapon_points,
                         &self.content.progression,

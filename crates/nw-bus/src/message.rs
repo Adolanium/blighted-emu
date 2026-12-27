@@ -983,6 +983,43 @@ pub struct PlayerProgression {
     /// migration 0090), in the order they came.
     #[serde(default)]
     pub community_goals: Vec<CarriedCommunityGoal>,
+    /// Its PvP rank and reward track (world migration 0095).
+    #[serde(default)]
+    pub pvp_track: CarriedPvpTrack,
+}
+
+/// A player's PvP rank and reward track (world migration 0095), as a join, a handoff and a save
+/// carry it. The points of the rank are the `PvP_XP` progression of its masteries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedPvpTrack {
+    /// The PvP rank.
+    pub rank: u16,
+    /// The rewards drawn for this track; a reward's place is its slot.
+    pub rewards: Vec<CarriedTrackReward>,
+    /// The slots of the rewards taken, in the order taken.
+    pub selected: Vec<u8>,
+}
+
+/// One drawn reward of the PvP track.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedTrackReward {
+    /// Its `RewardId`.
+    pub reward: String,
+    /// Its stage, from 1.
+    pub stage: u8,
+    /// The item rolled when it was drawn (`RollOnPresent`).
+    pub item: Option<CarriedTrackItem>,
+}
+
+/// The rolled item of a drawn reward.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedTrackItem {
+    /// The item id.
+    pub item: String,
+    /// How many.
+    pub quantity: u32,
+    /// Its rolled gear score and perks; `None` for an item that rolls none.
+    pub values: Option<ItemState>,
 }
 
 /// A player's town board state of one territory (world migration 0090), as a join, a handoff and
@@ -2748,6 +2785,22 @@ mod tests {
                 mission_seed: u32::MAX,
                 unavailable_missions: vec![u32::MAX, 1],
             }],
+            pvp_track: CarriedPvpTrack {
+                rank: u16::MAX,
+                rewards: vec![CarriedTrackReward {
+                    reward: "LB_BasicArmorFilter".to_owned(),
+                    stage: 3,
+                    item: Some(CarriedTrackItem {
+                        item: "MadeUpHelm".to_owned(),
+                        quantity: u32::MAX,
+                        values: Some(ItemState {
+                            gear_score: Some(u32::MAX),
+                            ..ItemState::default()
+                        }),
+                    }),
+                }],
+                selected: vec![u8::MAX],
+            },
         }
     }
 

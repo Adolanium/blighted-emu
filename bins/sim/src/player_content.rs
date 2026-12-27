@@ -1431,6 +1431,8 @@ pub struct PlayerContent {
     pub meta_achievements: MetaAchievementRules,
     /// The live season's pass: reward track, journey, activity card and tracked stats.
     pub seasons: nw_content::seasons::SeasonCatalog,
+    /// The PvP reward track; empty until the content gives it.
+    pub pvp_track: nw_content::pvp_track::PvpTrackCatalog,
     /// The lowercase ids of the items that `javelin.disabled-item-classes` disables.
     pub disabled_items: HashSet<String>,
     /// The artifact objective that equipping each artifact starts.
@@ -2372,6 +2374,7 @@ impl PlayerContent {
             afflictions: nw_content::afflictions::AfflictionRules::of_tables(tables),
             meta_achievements: MetaAchievementRules::from_tables(tables),
             seasons: nw_content::seasons::SeasonCatalog::from_tables(tables),
+            pvp_track: nw_content::pvp_track::PvpTrackCatalog::from_tables(tables),
             disabled_items: disabled_items(
                 tables
                     .master_item_definitions

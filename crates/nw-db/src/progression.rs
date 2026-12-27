@@ -36,6 +36,7 @@ use crate::notifications::{
     SavedNotifications, character_notifications, save_character_notifications,
 };
 use crate::position::SaveOutcome;
+use crate::pvp_track::{character_pvp_track, save_character_pvp_track};
 use crate::recipe_cooldowns::{
     SavedRecipeCooldown, character_recipe_cooldowns, save_character_recipe_cooldowns,
 };
@@ -124,6 +125,9 @@ pub struct SavedProgression {
     pub rested: SavedRested,
     /// The town board state of each territory, in the order they came (world migration 0090).
     pub community_goals: Vec<SavedCommunityGoal>,
+    /// The PvP rank and reward track as the sim carries it; JSON null for none (world
+    /// migration 0095).
+    pub pvp_track: serde_json::Value,
 }
 
 type ProgressionRow = (bool, i64, i64, Vec<i32>);
@@ -217,6 +221,7 @@ pub async fn character_progression(
     let rested = character_rested(world, character_id).await?;
     let loot_tracker = character_loot_tracker(world, character_id).await?;
     let community_goals = character_community_goals(world, character_id).await?;
+    let pvp_track = character_pvp_track(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -280,6 +285,7 @@ pub async fn character_progression(
         log_out_state,
         rested,
         community_goals,
+        pvp_track,
     }))
 }
 
@@ -471,6 +477,7 @@ pub(crate) async fn save_progression_in(
     save_character_rested(transaction, character_id, &progression.rested).await?;
     save_character_loot_tracker(transaction, character_id, &progression.loot_tracker).await?;
     save_character_community_goals(transaction, character_id, &progression.community_goals).await?;
+    save_character_pvp_track(transaction, character_id, &progression.pvp_track).await?;
     Ok(SaveOutcome::Saved)
 }
 
@@ -681,6 +688,7 @@ mod infra_tests {
                     unavailable_missions: vec![0xece0_b45c],
                 },
             ],
+            pvp_track: serde_json::json!({ "rank": 156, "rewards": [], "selected": [1, 3] }),
         }
     }
 
