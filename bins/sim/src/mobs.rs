@@ -414,7 +414,7 @@ impl Capsule {
 
 /// The body of a mob whose creature the creature table has no capsule of: the legionnaire's,
 /// risen's and swarmer's `CharacterComponent` capsule (collision note, section 2); its height
-/// for every mob (the creature table keeps the radius only).
+/// for every mob but in the contact with a player ([`MobBody::heights_m`]).
 pub const DEFAULT_MOB_CAPSULE: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.8,
@@ -434,9 +434,8 @@ pub struct MobBody {
     /// Half its capsule's middle line on the ground plane: right, forward ([`UPRIGHT`] for an
     /// upright capsule).
     pub half_line_m: [f32; 2],
-    /// its lowest and its highest point above its place, for the contact with a player. `None`: the
-    /// table does not keep them for a creature's own body, it goes from its place to the height of
-    /// [`DEFAULT_MOB_CAPSULE`]
+    /// its lowest and its highest point above its place, for the contact with a player. `None`: not
+    /// in the creature table, it goes from its place to the height of [`DEFAULT_MOB_CAPSULE`]
     pub heights_m: Option<[f32; 2]>,
 }
 
@@ -2257,11 +2256,9 @@ impl Mobs {
     }
 
     /// The bodies of mob `entity` at `place` facing `yaw` that a player meets who sees it as it
-    /// was at `at_ms`: its capsule, at the heights of a named body ([`MobBody::heights_m`]: a player
-    /// walks free under an echidna in its pounce), and the balls that push a player off
-    /// ([`MobBodies::repulsors`]). A ball is as wide at each of its
-    /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob
-    /// of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
+    /// was at `at_ms`: its capsule at its heights ([`MobBody::heights_m`]: a player walks free under
+    /// an echidna in its pounce), and the balls that push a player off
+    /// ([`MobBodies::repulsors`]). A mob of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
     pub fn bodies_facing(
         &self,
         entity: u64,
@@ -2276,7 +2273,10 @@ impl Mobs {
             let body = self
                 .capsule_at(entity, yaw, at_ms)
                 .body_at(self.centre_at(entity, place, yaw, at_ms));
-            let Some(heights_m) = self.body(entity, at_ms).heights_m else {
+            let paced = spawn_index(entity)
+                .and_then(|index| self.personal.get(&index)?.pace)
+                .is_some();
+            let Some(heights_m) = self.body(entity, at_ms).heights_m.filter(|_| !paced) else {
                 return body;
             };
             let scale = self.model_scale(entity);
@@ -7640,7 +7640,7 @@ mod retail_tests {
             ..DEFAULT_MOB_BODY
         };
         const POUNCE_MS: u64 = 2_000;
-        const PLAYER_HEIGHT_M: f32 = 1.8;
+        const PLAYER_HEIGHT_M: f32 = 1.62;
         let mut mobs = retail_mobs(
             vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
             &[(ID, asset(ASSET))],
@@ -7674,7 +7674,12 @@ mod retail_tests {
             );
             assert!((met.radius_m - body.radius_m * scale).abs() < 1e-4);
             assert!((met.x - middle.x).hypot(met.y - middle.y) < 1e-4);
-            assert_eq!(met.spans(place.z, place.z + PLAYER_HEIGHT_M), on_ground);
+            let stop = met.stop_m(
+                nw_sim_core::character::PLAYER_RADIUS_M,
+                place.z,
+                place.z + PLAYER_HEIGHT_M,
+            );
+            assert_eq!(stop.is_some(), on_ground);
         };
         meets(&mobs, CLIP_MS, OWN, true);
         let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {

@@ -282,6 +282,10 @@ pub struct CreatureRow {
     /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The lowest and the highest point of that capsule above the creature's place, mm; `None` for a
+    /// body with no `m_height`, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_heights_mm: Option<[i32; 2]>,
     /// The bodies that its `ChangeCharacterCollider` clips put in the place of that capsule
     /// (`m_characterColliderConfigs`): a bear on two legs, a staggered mammoth. Empty in an older
     /// table, which has the first of them as the capsule itself.
@@ -342,6 +346,7 @@ pub struct CreatureAnimation {
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
+    collider_heights_mm: Option<[i32; 2]>,
     named_bodies: Vec<NamedBody>,
     repulsors: Vec<Repulsor>,
     hit_volumes: Vec<HitVolume>,
@@ -375,6 +380,12 @@ impl CreatureAnimation {
     /// [`CreatureRow::collider_line_mm`]): zero for an upright one.
     pub fn collider_half_line_m(&self) -> [f32; 2] {
         ground_m(self.collider_line_mm)
+    }
+
+    /// The lowest and the highest point of that capsule above the creature's place, m
+    /// ([`CreatureRow::collider_heights_mm`]).
+    pub fn collider_heights_m(&self) -> Option<[f32; 2]> {
+        self.collider_heights_mm.map(metres)
     }
 
     /// The bodies that its clips put in the place of that capsule
@@ -549,6 +560,7 @@ impl CreatureAnimations {
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
+                        collider_heights_mm: row.collider_heights_mm,
                         named_bodies: row.named_bodies,
                         repulsors: row.repulsors,
                         hit_volumes: row.hit_volumes,
@@ -692,6 +704,7 @@ mod tests {
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
+            collider_heights_mm: Some([0, 1_400]),
             named_bodies: vec![staggered_body()],
             repulsors: vec![BOAR_REPULSOR],
             hit_volumes: Vec::new(),
@@ -732,6 +745,7 @@ mod tests {
         assert_eq!(boar.collider_radius_m(), Some(0.5));
         assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
         assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
+        assert_eq!(boar.collider_heights_m(), Some([0.0, 1.4]));
         let [staggered] = boar.named_bodies() else {
             panic!("one named body");
         };
@@ -764,6 +778,7 @@ mod tests {
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
         assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
         assert_eq!(row.collider_half_line_m(), [0.0, 0.0], "nor a lying line");
+        assert_eq!(row.collider_heights_m(), None, "nor its heights");
         assert_eq!(row.named_bodies(), [], "nor a named body");
         assert_eq!(row.repulsors(), [], "nor a repulsor");
     }

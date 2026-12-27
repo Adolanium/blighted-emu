@@ -378,6 +378,8 @@ pub struct SliceMannequin {
     pub collider_offset_mm: Option<[i32; 2]>,
     /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The lowest and the highest point of its body's capsule, mm ([`collider_heights_mm`]).
+    pub collider_heights_mm: Option<[i32; 2]>,
     /// The bodies that its clips put in its body's place ([`named_bodies`]).
     pub named_bodies: Vec<NamedBody>,
     /// The balls that push a player off its body ([`repulsors`]).
@@ -476,6 +478,7 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         collider_radius_mm: body.and_then(collider_radius_mm),
         collider_offset_mm: body.and_then(collider_offset_mm),
         collider_line_mm: body.and_then(collider_line_mm),
+        collider_heights_mm: body.and_then(collider_heights_mm),
         named_bodies: body.map(named_bodies).unwrap_or_default(),
         repulsors: repulsors(&all),
         skin_gatherable: skin_gatherable(&all),
@@ -1409,6 +1412,7 @@ pub fn build_rows(
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,
+            collider_heights_mm: mannequin.collider_heights_mm,
             named_bodies: mannequin.named_bodies.clone(),
             repulsors: mannequin.repulsors.clone(),
             hit_volumes: mannequin
@@ -2526,6 +2530,7 @@ mod install_tests {
         assert_eq!(wolf.collider_radius_mm, Some(700));
         assert_eq!(wolf.collider_offset_mm, Some([0, 100]));
         assert_eq!(wolf.collider_line_mm, Some([0, 450]));
+        assert_eq!(wolf.collider_heights_mm, Some([0, 1_400]));
         assert_eq!(wolf.named_bodies, []);
         assert_eq!(mannequin(SAILOR).collider_line_mm, None);
     }
@@ -2546,6 +2551,7 @@ mod install_tests {
         assert_eq!(mammoth.collider_radius_mm, Some(1_100));
         assert_eq!(mammoth.collider_offset_mm, None);
         assert_eq!(mammoth.collider_line_mm, Some([0, 1_000]));
+        assert_eq!(mammoth.collider_heights_mm, Some([-500, 1_700]));
         assert_eq!(
             mammoth.named_bodies,
             [NamedBody {
