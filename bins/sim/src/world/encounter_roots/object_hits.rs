@@ -29,7 +29,7 @@ use nw_messages::{BundleMember, MemberState, ServerMessage};
 use nw_sim_core::{MobAttack, Position};
 
 use crate::combat::{AttackOutcome, AttackRefusal};
-use crate::mobs::Capsule;
+use crate::mobs::{Capsule, row_attack};
 use crate::objectives::Event;
 use crate::world::SimWorld;
 use crate::world::attack::{Pace, SpreadReach, amount_of};
@@ -189,6 +189,17 @@ impl SimWorld {
         }
         let (at, vitals_id, level) = self.encounter_objects.vitals_source(source)?;
         Some((self.mobs.attack_of(vitals_id, level)?, at))
+    }
+
+    /// the attack and the place of an object without vitals, whose hit has the base damage
+    /// `base_damage` of its own (`galleon_explosion`)
+    pub(in crate::world) fn thing_hit_source(
+        &self,
+        thing: u64,
+        base_damage: f64,
+    ) -> Option<(MobAttack, Position)> {
+        let at = self.encounter_objects.place_of(thing)?;
+        Some((row_attack(base_damage), at))
     }
 
     /// The facet entity of `entity`: a start object's by its card, any other's by its number.

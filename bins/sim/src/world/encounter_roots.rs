@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
-use nw_content::slice_signals::SliceSignals;
+use nw_content::slice_signals::{SliceSignals, StageSignals};
 use nw_content::spell_slices::SliceMark;
 use nw_content::town_props::{TownProp, TownProps};
 use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
@@ -87,6 +87,9 @@ use object_scripts::ScriptRun;
 pub(super) const ENCOUNTER_ROOT_ENTITY_BASE: u64 = 1 << 43;
 /// The entity numbers of the encounters' start objects start here.
 pub(super) const ENCOUNTER_OBJECT_ENTITY_BASE: u64 = 1 << 44;
+/// two objects of a slice this near each other are one, metres: the same entity of their encounter
+/// placed twice, but for the rounding
+const SAME_PLACE_M: f32 = 0.1;
 /// Names the ids this server makes for start objects.
 const OBJECT_NAMESPACE: u64 = 0x656e_636f_626a_6563;
 /// Names the ids this server makes for encounter roots.
@@ -134,6 +137,19 @@ struct Root {
     marks: Vec<u64>,
     /// what the signals of the trees do in its slice
     signals: Option<Arc<SliceSignals>>,
+    /// what its slice brings for the stages of its encounter
+    brings: Option<Arc<StageSignals>>,
+}
+
+/// what a step of its encounter did to a root
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootStep {
+    /// it shows from now on
+    Came,
+    /// it stands, and its encounter waits to start again
+    Anew,
+    /// neither
+    Same,
 }
 
 /// The objective of an encounter's root (encounter objectives note): the task tree of the
@@ -717,6 +733,9 @@ impl EncounterRoots {
                 yaw_rad,
                 marks: Vec::new(),
                 signals: row.and_then(|row| signals_of(row)),
+                brings: row
+                    .filter(|row| !row.stages.is_empty())
+                    .map(|row| Arc::new(row.stages.clone())),
             });
         }
         roots
@@ -728,22 +747,27 @@ impl EncounterRoots {
     }
 
     /// Encounter `encounter` is `manager` and its stages `stages`, and this sim owns it
-    /// (`owned`); a change goes to the players who see its root. whether the root shows from now on
+    /// (`owned`); a change goes to the players who see its root
     pub(super) fn set(
         &mut self,
         encounter: usize,
         owned: bool,
         manager: u32,
         stages: &[u32],
-    ) -> bool {
+    ) -> RootStep {
         let Some(root) = self
             .by_encounter
             .get(&encounter)
             .and_then(|index| self.roots.get_mut(*index))
         else {
-            return false;
+            return RootStep::Same;
         };
-        let came = owned && !root.shown;
+        let waits_again = root.manager != STATUS_NOT_STARTED && manager == STATUS_NOT_STARTED;
+        let step = match (owned, root.shown) {
+            (true, false) => RootStep::Came,
+            (true, true) if waits_again => RootStep::Anew,
+            _ => RootStep::Same,
+        };
         let mut changed = root.shown != owned || root.manager != manager;
         root.shown = owned;
         root.manager = manager;
@@ -753,7 +777,14 @@ impl EncounterRoots {
         if changed {
             root.version += 1;
         }
-        came
+        step
+    }
+
+    /// the root of encounter `encounter`, while it shows, and what its slice brings for the stages
+    pub(super) fn stages_of(&self, encounter: usize) -> Option<(u64, Arc<StageSignals>)> {
+        let index = *self.by_encounter.get(&encounter)?;
+        let number = ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(index).ok()?;
+        Some((number, self.shown(number)?.brings.clone()?))
     }
 
     /// the root of encounter `encounter`, the place and the turn of its tags, and the tags, which
@@ -2669,6 +2700,16 @@ impl EncounterObjects {
             .map(|(number, _)| *number)
     }
 
+    /// whether an object of slice `slice` stands at `at`
+    pub(super) fn stands_at(&self, slice: &str, at: Position) -> bool {
+        self.objects.values().any(|object| {
+            let up_m = (object.position.z - at.z).abs();
+            object.slice == slice
+                && up_m <= SAME_PLACE_M
+                && object.position.horizontal_distance(at) <= SAME_PLACE_M
+        })
+    }
+
     /// Where start object `number` stands.
     pub(super) fn place_of(&self, number: u64) -> Option<Position> {
         self.objects.get(&number).map(|object| object.position)
@@ -2759,6 +2800,20 @@ pub(in crate::world) mod tests {
             members.join(",")
         ))
         .expect("table")
+    }
+
+    /// a table whose row has `fields` too
+    pub(in crate::world) fn table_with(fields: &[(&str, serde_json::Value)]) -> TownProps {
+        let mut row = serde_json::json!({
+            "asset": "6e".repeat(16),
+            "slice": SLICE,
+            "members": MEMBERS,
+        });
+        for (name, value) in fields {
+            row[*name] = value.clone();
+        }
+        let file = serde_json::json!({ "props": [row] });
+        TownProps::parse(&file.to_string()).expect("table")
     }
 
     pub(in crate::world) fn encounter(stages: usize) -> Encounter {
@@ -2877,15 +2932,10 @@ pub(in crate::world) mod tests {
     #[test]
     fn the_tag_of_a_root_stands_where_its_slice_has_it_while_the_root_shows() {
         const TAG: &str = "CenterTarget";
-        let mut file: serde_json::Value = serde_json::from_str(&format!(
-            r#"{{"props": [{{"asset": "{}", "slice": "{SLICE}"}}]}}"#,
-            "6e".repeat(16)
-        ))
-        .expect("a row");
-        file["props"][0]["members"] = serde_json::json!(MEMBERS);
-        file["props"][0]["nw_tags"] = serde_json::json!([TAG]);
-        file["props"][0]["tag_off"] = serde_json::json!([0.0, 8.0, 10.0]);
-        let table = TownProps::parse(&file.to_string()).expect("table");
+        let table = table_with(&[
+            ("nw_tags", serde_json::json!([TAG])),
+            ("tag_off", serde_json::json!([0.0, 8.0, 10.0])),
+        ]);
         let turned = Encounter {
             yaw_deg: 90.0,
             ..encounter(STAGES)
@@ -2903,11 +2953,16 @@ pub(in crate::world) mod tests {
         );
         assert!(!roots.is_tree_place(number), "not shown yet");
         let stages = [STATUS_NOT_STARTED; STAGES];
-        assert!(roots.set(0, true, STATUS_NOT_STARTED, &stages), "it came");
-        assert!(roots.is_tree_place(number));
-        assert!(!roots.set(0, true, STATUS_IN_PROGRESS, &stages), "it stood");
-        assert!(!roots.set(0, false, STATUS_NOT_STARTED, &stages), "it went");
-        assert!(!roots.is_tree_place(number));
+        let mut step = |shown, manager| {
+            let step = roots.set(0, shown, manager, &stages);
+            assert_eq!(roots.is_tree_place(number), shown);
+            step
+        };
+        assert_eq!(step(true, STATUS_NOT_STARTED), RootStep::Came);
+        assert_eq!(step(true, STATUS_IN_PROGRESS), RootStep::Same);
+        assert_eq!(step(true, STATUS_NOT_STARTED), RootStep::Anew);
+        assert_eq!(step(true, STATUS_NOT_STARTED), RootStep::Same);
+        assert_eq!(step(false, STATUS_NOT_STARTED), RootStep::Same, "it went");
     }
 
     /// The minor grove's objectives component (the mined member's component number).

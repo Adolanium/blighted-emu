@@ -109,7 +109,7 @@ mod key_arena;
 pub(super) use key_arena::holds as in_volume;
 
 use super::day_night::holds;
-use super::encounter_roots::EncounterObjects;
+use super::encounter_roots::{EncounterObjects, RootStep};
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::{Body, Player, SimWorld, Vitals};
@@ -4545,11 +4545,15 @@ impl SimWorld {
         for (index, owned) in owned.iter().enumerate() {
             if let Some((manager, stages)) = run.client_status(index) {
                 let shown = *owned && run.chosen(index) && run.stands(index);
-                if self.encounter_roots.set(index, shown, manager, &stages) {
-                    self.add_root_tags(index);
-                    self.stand_marks(index, &run.script.encounters[index].marks);
-                } else if !shown {
-                    self.take_marks(index);
+                match self.encounter_roots.set(index, shown, manager, &stages) {
+                    RootStep::Came => {
+                        self.add_root_tags(index);
+                        self.stand_marks(index, &run.script.encounters[index].marks);
+                        self.start_stages(index, now_ms);
+                    }
+                    RootStep::Anew => self.start_stages(index, now_ms),
+                    RootStep::Same if !shown => self.take_marks(index),
+                    RootStep::Same => {}
                 }
                 if let Some(difficulty) = run.script.encounters[index].difficulty {
                     self.encounter_roots.set_difficulty(index, difficulty);
@@ -4571,6 +4575,7 @@ impl SimWorld {
                 .map_or(&[][..], |known| known.components.as_slice());
             self.encounter_roots
                 .entity_event(index, components, event, now_ms);
+            self.stage_sends(index, entity, event, now_ms);
         }
         self.encounter_roots.tick(now_ms);
     }

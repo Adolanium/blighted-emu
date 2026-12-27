@@ -918,8 +918,8 @@ impl SimWorld {
                 }
                 continue;
             }
-            let mob_gone =
-                matches!(area.caster, AreaCaster::Mob { .. }) && !self.mob_lives(area.source);
+            let mob_gone = matches!(area.caster, AreaCaster::Mob { .. })
+                && !self.mob_or_thing_stands(area.source);
             let goes_on = area.pulses_end_ms().is_none() && area.spell.has_volumes();
             if mob_gone && (area.ends_with_caster || goes_on) {
                 self.end_mob_area(&area, now_ms);

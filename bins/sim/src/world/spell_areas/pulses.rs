@@ -206,6 +206,11 @@ impl SimWorld {
             .is_some_and(|state| !state.health.is_dead())
     }
 
+    /// whether mob `source` lives, or the object `source` stands, which hits by itself
+    pub(super) fn mob_or_thing_stands(&self, source: u64) -> bool {
+        self.mob_lives(source) || self.encounter_objects.stands(source)
+    }
+
     /// Where `area` is and how it is turned now: one that hangs on its owner turns with it.
     pub(super) fn area_frame(&self, area: &SpellArea) -> Rigid {
         if let Some(rotation) = area.turn {
@@ -444,7 +449,7 @@ impl SimWorld {
 
     /// `volume` of the slice of `thing`, which stands at `place`, comes on at `now_ms` for the mob
     /// `caster`, whose hits it gives; it moves with him when he is the thing, and ends with him when
-    /// `with_caster`
+    /// `with_caster`. a thing that a stage brought is its own caster and stands still
     pub(in crate::world) fn open_thing_pulse(
         &mut self,
         (caster, thing): (u64, u64),
@@ -463,7 +468,7 @@ impl SimWorld {
             // one hit needs no time
             slice_life_ms: lasting_ms.or(volume.every_ms.is_none().then_some(0)),
             pulses: vec![volume],
-            attach_to_owner: caster == thing,
+            attach_to_owner: caster == thing && self.mobs.get(thing).is_some(),
             ..SpellRow::default()
         };
         self.open_spell_area(SpellArea {

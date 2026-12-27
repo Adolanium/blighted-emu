@@ -3266,7 +3266,7 @@ impl SimWorld {
                 .and_then(|entity| self.world.get::<Body>(entity))
                 .map(|body| body.motion.position())
                 .or_else(|| self.ghost(attacker).map(|(_, ghost)| ghost.position))
-                .or_else(|| self.hit_source(attacker).map(|(_, at)| at)),
+                .or_else(|| self.encounter_objects.place_of(attacker)),
         }
     }
 
@@ -4362,8 +4362,10 @@ impl SimWorld {
         style: &MobHitStyle,
         armor: &ArmorShares,
     ) -> Option<(u32, Position)> {
-        let (mut attack, at) = self.hit_source(intent.mob)?;
         let own_damage = intent.strike.as_ref().and_then(|strike| strike.base_damage);
+        let (mut attack, at) = self
+            .hit_source(intent.mob)
+            .or_else(|| self.thing_hit_source(intent.mob, own_damage?.into()))?;
         if let Some(base_damage) = own_damage {
             attack.base_damage = f64::from(base_damage);
         }

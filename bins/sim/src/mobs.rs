@@ -142,6 +142,15 @@ pub const ROW_CARRIES_ATTACK: f64 = 1.0;
 /// The multiple of a mob's base hit before any mutation changes it.
 const PLAIN_DAMAGE_MOD: f64 = 1.0;
 
+/// the attack of base damage `base_damage` whose multiple the row of its hit carries
+pub(crate) const fn row_attack(base_damage: f64) -> MobAttack {
+    MobAttack {
+        base_damage,
+        damage_mod: PLAIN_DAMAGE_MOD,
+        factor: ROW_CARRIES_ATTACK,
+    }
+}
+
 /// The first index of the mobs a sim makes beside its level spawns (summons, personal, event and
 /// GM mobs): above the spawns of every level (our engineering limit; the open world has about
 /// 100,000), so that the level spawns keep the same index on every sim.
@@ -1679,11 +1688,8 @@ impl Mobs {
     /// that hits: an explosive barrel), or `None` without its rows.
     pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
         let (kind, level) = self.rows_of(vitals_id, level).ok()?;
-        Some(MobAttack {
-            base_damage: mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod),
-            damage_mod: PLAIN_DAMAGE_MOD,
-            factor: ROW_CARRIES_ATTACK,
-        })
+        let damage = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
+        Some(row_attack(damage))
     }
 
     /// The attack of a gimmick/structure object (such as an explosive barrel) at `level`:
@@ -1694,11 +1700,7 @@ impl Mobs {
         let (kind, level) = self.rows_of(vitals_id, level).ok()?;
         let typed = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
         let plain = mob_base_hit(level.base_damage, PLAIN_DAMAGE_MOD, PLAIN_DAMAGE_MOD);
-        Some(MobAttack {
-            base_damage: typed.max(plain),
-            damage_mod: PLAIN_DAMAGE_MOD,
-            factor: ROW_CARRIES_ATTACK,
-        })
+        Some(row_attack(typed.max(plain)))
     }
 
     /// The mob of spawn `index` (`spawn`, shown with `asset`), or `None` without its rows.
