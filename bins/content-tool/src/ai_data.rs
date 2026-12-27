@@ -62,7 +62,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
 use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
-use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, STUNNED_TEST};
+use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, DAMAGED_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
     PROJECTILE_COMPONENT_TYPE, SPARES_DOWNED, asset as level_asset,
@@ -1173,6 +1173,37 @@ fn is_own_move(action: &ListAction) -> bool {
             .is_some()
 }
 
+/// Whether `action` is a move that a hit starts and that kills ([`CageAction::hit_move`]). Its tests
+/// must ask for a hit, and it ends with its fragment.
+fn is_hit_move(action: &ListAction) -> bool {
+    action.body == BodyUse::Whole
+        && action.tasks.is_empty()
+        && action.death.is_some()
+        && testing(action.activation.as_ref()).is_some_and(needs_hit)
+        && action
+            .deactivation
+            .as_ref()
+            .and_then(|condition| end_offset_s(condition, Some(&action.fragment)))
+            .is_some()
+}
+
+/// Whether `condition` holds only on a hit.
+fn needs_hit(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) => parts.iter().any(needs_hit),
+        Condition::Any(parts) => !parts.is_empty() && parts.iter().all(needs_hit),
+        Condition::DamagedByAngle { .. } => true,
+        Condition::Other(test) => asks_any_hit(test),
+        _ => false,
+    }
+}
+
+/// Whether `test` is an `<IfDamaged>` that asks nothing of the hit: each of its settings is off.
+fn asks_any_hit(test: &EngineTest) -> bool {
+    let mut settings = test.attributes.iter();
+    test.name == DAMAGED_TEST && settings.all(|(_, value)| value.is_empty() || value == "false")
+}
+
 /// The status effect activity `change` in the branch `condition`, with its names interned.
 fn effect_activity(
     decoder: &mut TreeDecoder,
@@ -1848,6 +1879,7 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
             max_deg: *max_deg,
         },
         Condition::Other(test) if test.name == STUNNED_TEST => CageCondition::Stunned,
+        Condition::Other(test) if asks_any_hit(test) => CageCondition::Damaged,
         Condition::Other(test) if let Some((compare, level)) = damaged_power(test) => {
             CageCondition::DamagedByPower { compare, level }
         }
@@ -3050,7 +3082,7 @@ impl<'a> CageBuilder<'a> {
                 // names; no knight of `Evil_Knights_Combat.actionlist` but the flamekeeper, whose
                 // grid alone names it, plays `Flamekeeper_Phase_2_Transition` at two thirds of
                 // its health.
-                if cage.own_move && !named {
+                if (cage.own_move || cage.hit_move) && !named {
                     continue;
                 }
                 let name = cage.action;
@@ -3130,6 +3162,7 @@ impl<'a> CageBuilder<'a> {
             })
             .collect();
         let own_move = is_own_move(action);
+        let hit_move = is_hit_move(action);
         CageAction {
             list,
             action: decoder.intern(&action.name),
@@ -3164,11 +3197,12 @@ impl<'a> CageBuilder<'a> {
             deactivation: testing(action.deactivation.as_ref())
                 .map(|condition| cage_condition(decoder, condition)),
             end_offset_s: action.deactivation.as_ref().and_then(|condition| {
-                let own = own_move.then_some(action.fragment.as_str());
+                let own = (own_move || hit_move).then_some(action.fragment.as_str());
                 end_offset_s(condition, own)
             }),
             own_move,
             gives_way: own_move && action.body == BodyUse::Free,
+            hit_move,
             death: action.death,
             // a branch with a test that the runtime does not know gives no order
             orders: action
@@ -3931,6 +3965,57 @@ pub(crate) mod tests {
         let kinds = tree_nodes(&data.nodes, &data.child_ids, root);
         assert_eq!(plan_facts(&kinds), BTreeSet::from([cage]));
         assert_eq!(tree_tasks(&kinds, &data.archetypes[0]).len(), 1);
+    }
+
+    /// `ExplosiveReaction` of `bomber_reaction.actionlist` (build 25810808), trimmed: a hit starts
+    /// it and it kills. Without its `Death`, or with a test of a named hit volume alone, it is one
+    /// of the reactions that the sim picks.
+    #[test]
+    fn a_move_that_a_hit_starts_and_that_kills_is_a_hit_move() {
+        const PLAIN: &str = r#"<IfDamaged RequireDamageWasBlocked="false" RequireHitVolumeName="" RequireRanged="false"/>"#;
+        const ON_BACK: &str = r#"<IfDamaged RequireHitVolumeName="Back" RequireRanged="true"/>"#;
+        const DEATH: &str = r#"<Death><Default TriggerOption="OnEnter" SkipDeathsDoor="true" ClearContributors="false"/></Death>"#;
+        let action = |hit: &str, death: &str| {
+            format!(
+                r#"<Action Name="ExplosiveReaction" FragmentName="r_Explosive_B" ServerStarted="true">
+  <ActivationCondition><And>{hit}<IfMannequinTag TagName="LitFuse"/><Not><IfGritValue RequireGritActive="true" ComparisonValue="0" ComparisonType="GreaterThan"/></Not></And></ActivationCondition>
+  <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.3"/></DeactivationCondition>
+  <Activities><SetReactionFragment><Default ReactionTablePath="CAGE/EmptyReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment>{death}</Activities>
+ </Action>"#
+            )
+        };
+        let text = format!(
+            "<ActionList><Actions>{}{}{}</Actions></ActionList>",
+            action(PLAIN, DEATH),
+            action(PLAIN, ""),
+            action(ON_BACK, DEATH)
+        );
+        let parsed = list_actions(&text).expect("list");
+        let moves: Vec<(bool, bool)> = parsed
+            .actions
+            .iter()
+            .map(|action| (is_hit_move(action), is_own_move(action)))
+            .collect();
+        assert_eq!(moves, [(true, false), (false, false), (false, false)]);
+        let mut decoder = TreeDecoder::default();
+        let lit = decoder.tag("LitFuse");
+        let test = parsed.actions[0].activation.as_ref().expect("its tests");
+        let test = cage_condition(&mut decoder, test);
+        let starts = |hit_angle_deg| {
+            test.holds_with(&nw_ai::data::MobCage {
+                has_tag: &|tag| tag == lit,
+                has_marker: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
+                plays_fragment: &|_| false,
+                holds_test: &|_| false,
+                hit: nw_ai::data::HitFacts::default(),
+                health_share: None,
+                holds_fact: &|_| false,
+                hit_angle_deg,
+            })
+        };
+        assert!(starts(Some(0.0)) && !starts(None), "only on a hit");
     }
 
     /// A cut of `evil_knights_longsword.grid` and `evil_knights_combat.actionlist` (build

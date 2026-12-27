@@ -152,6 +152,7 @@ impl Build {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            hit_move: false,
             death: None,
             orders: Vec::new(),
             effects: Vec::new(),

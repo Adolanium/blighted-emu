@@ -1047,6 +1047,8 @@ pub struct Mobs {
     casts: Vec<(u64, SpellCast)>,
     /// The mobs that a move of theirs killed since the last [`Mobs::take_own_deaths`].
     own_deaths: Vec<(u64, DeathActivity)>,
+    /// The dead mobs whose fall waits for the move that plays ([`TreeMind::plays_last_move`]).
+    dying: Vec<u32>,
     /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
     /// table, row))
     self_hits: Vec<(u64, (String, String))>,
@@ -1480,6 +1482,7 @@ impl Mobs {
             casts: Vec::new(),
             self_hits: Vec::new(),
             own_deaths: Vec::new(),
+            dying: Vec::new(),
             beam_orders: Vec::new(),
             launch_orders: Vec::new(),
             thing_orders: Vec::new(),
@@ -2961,6 +2964,7 @@ impl Mobs {
             }
         }
         self.step_objects(&player_grid, &near, ground, (wake_m, now_ms));
+        self.step_dying(ground, now_ms);
         clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
         clock.mob(MobPart::Aggro);
@@ -2969,6 +2973,32 @@ impl Mobs {
         }
         clock.mob(MobPart::Chase);
         intents
+    }
+
+    /// The moves that the falls of dead mobs wait for go on ([`TreeMind::step_last_move`]).
+    fn step_dying(&mut self, ground: &(dyn Ground + Sync), now_ms: u64) {
+        let ai = Arc::clone(&self.ai);
+        let mut dying = std::mem::take(&mut self.dying);
+        dying.retain(|index| {
+            let mob = self.live.get_mut(index);
+            let Some(mob) = mob.filter(|mob| mob.dead_since_ms.is_some()) else {
+                return false;
+            };
+            let Mind::Tree(mind) = &mut mob.mind else {
+                return false;
+            };
+            let entity = mob_entity(*index);
+            let casts = mind.step_last_move(&ai, (entity, &mut mob.position), ground, now_ms);
+            self.casts
+                .extend(casts.into_iter().map(|cast| (entity, cast)));
+            mind.plays_last_move()
+        });
+        self.dying = dying;
+    }
+
+    /// Whether mob `entity` is dead and its fall waits for the move that plays.
+    pub fn plays_last_move(&self, entity: u64) -> bool {
+        self.tree(entity).is_some_and(TreeMind::plays_last_move)
     }
 
     /// The awake living tree mobs, and the tagged objects.
@@ -3667,6 +3697,9 @@ impl Mobs {
                 Mind::Tree(mind) => {
                     mind.died(&ai, at, now_ms);
                     orders = mind.take_orders();
+                    if mind.plays_last_move() {
+                        self.dying.push(index);
+                    }
                 }
                 Mind::Chase(brain) => brain.died(),
                 Mind::Still => {}

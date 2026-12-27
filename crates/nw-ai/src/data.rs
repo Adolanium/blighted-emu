@@ -313,6 +313,8 @@ pub enum CageCondition {
     /// `<IfFragmentPlaying FragmentName>`: the mob plays that fragment (the stagger lists test
     /// `r_Stagger` with it).
     FragmentPlaying(NameId),
+    /// `<IfDamaged>` that asks nothing of the hit.
+    Damaged,
     /// `<IfDamagedByAngle Min Max>`: the last hit came from between these whole degrees of the
     /// mob's facing (0 ahead, positive to its right).
     DamagedByAngle {
@@ -409,6 +411,7 @@ impl CageCondition {
             Self::StatusEffect(effect, test) => holds_stacks(*test, (mob.effect_stacks)(*effect)),
             Self::StatusCategory(category) => (mob.has_category)(*category),
             Self::FragmentPlaying(fragment) => (mob.plays_fragment)(*fragment),
+            Self::Damaged => mob.hit_angle_deg.is_some(),
             Self::DamagedByAngle { min_deg, max_deg } => mob.hit_angle_deg.is_some_and(|angle| {
                 // The whole degrees are a few hundred at most.
                 #[allow(clippy::cast_precision_loss, reason = "whole degrees")]
@@ -1045,6 +1048,10 @@ pub struct CageAction {
     /// the tree takes its place at once. Observed (retail, 35 `Meatbag_Consume_Intro`): the next
     /// action came 0.01 to 0.23 s later in 33 of them.
     pub gives_way: bool,
+    /// It starts on a hit and kills the mob: no other move that a hit starts has a `Death`
+    /// activity (the reactions, which the sim picks by the hit). Observed (retail, 96 plays of
+    /// `ExplosiveReaction`): a bomber with its fuse lit blows up on a hit from behind.
+    pub hit_move: bool,
     /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
     /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
     pub death: Option<DeathActivity>,
@@ -1845,6 +1852,7 @@ mod tests {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            hit_move: false,
             death: None,
             orders: Vec::new(),
             effects: Vec::new(),

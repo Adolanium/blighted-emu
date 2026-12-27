@@ -7,7 +7,7 @@ use nw_formats::mannequin::{EngineTest, ValueCompare};
 /// `IfDamaged` and its settings as the client reads them (Observed: the reader `FUN_142c09c90`
 /// reads these nine names, any case; the lists' `FailifDamageSettoNoReaction` and
 /// `RequireRangedAttack` are names it does not read, so they change nothing).
-const DAMAGED_TEST: &str = "IfDamaged";
+pub const DAMAGED_TEST: &str = "IfDamaged";
 const REQUIRE_BLOCKED_ATTRIBUTE: &str = "RequireDamageWasBlocked";
 const REQUIRE_CRITICAL_ATTRIBUTE: &str = "RequireCriticalHit";
 const REQUIRE_DEPLETED_ATTRIBUTE: &str = "RequireDamageDepletedStamina";

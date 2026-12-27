@@ -332,10 +332,12 @@ impl SimWorld {
                 .mobs
                 .target(entity)
                 .and_then(|target| facts.positions.get(&target).copied());
+            // it falls, and leaves the fight, when its last move is over
+            let last_move = self.mobs.plays_last_move(entity);
             let pose = MobPose {
                 position,
-                fighting: self.mobs.fighting(entity).unwrap_or(false),
-                dead: state.health == 0,
+                fighting: last_move || self.mobs.fighting(entity).unwrap_or(false),
+                dead: state.health == 0 && !last_move,
                 target,
                 phase_two: self.mobs.phase_two(entity).is_some(),
                 tree: tree_pose(
@@ -428,7 +430,7 @@ fn tree_pose(
         facing: mind.turned().then_some(mind.yaw()),
         stood_up: mobs.stood_up(entity),
         turn_rad: mind.shown().and_then(|shown| shown.turn_rad),
-        stunned: mind.plays_stun(),
+        ends_reaction: mind.plays_stun() || mind.plays_last_move(),
     })
 }
 

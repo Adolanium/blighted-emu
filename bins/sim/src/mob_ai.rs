@@ -237,6 +237,8 @@ const DEATH_ALIAS: &str = "Death";
 /// the tag fell one tick after `Berserk_Rage_On` set it, and that mob played `Berserk_Rage_On`
 /// again and again for 57 s.
 const HAS_ATTACK_TARGET_TEST: &str = "IfHasAttackTarget";
+/// The test that starts a fall.
+const DEAD_TEST: &str = "IfDead";
 /// The blackboard key of the ring of a mob's place around its target, and the value a mob of
 /// this server holds: a place in the ring next to its target.
 ///
@@ -434,6 +436,8 @@ struct Names {
     named_clip: Option<NameId>,
     named_clip_name: Option<NameId>,
     has_attack_target: Option<NameId>,
+    /// [`DEAD_TEST`].
+    dead_test: Option<NameId>,
     broken_guard: Option<NameId>,
     stagger: Option<NameId>,
     enable_stagger: Option<NameId>,
@@ -551,6 +555,8 @@ pub struct MobAi {
     /// For each archetype, the moves of its own of its grid ([`CageAction::own_move`]), in the
     /// grid's order.
     own_moves: Vec<Vec<u32>>,
+    /// For each archetype, the moves of its grid that a hit starts ([`CageAction::hit_move`]).
+    hit_moves: Vec<Vec<u32>>,
 }
 
 impl MobAi {
@@ -563,6 +569,7 @@ impl MobAi {
         let names = Names {
             reaction: name(REACTION_ALIAS),
             death: name(DEATH_ALIAS),
+            dead_test: name(DEAD_TEST),
             named_clip: name(NAMED_CLIP),
             named_clip_name: name(NAMED_CLIP_NAME),
             has_attack_target: name(HAS_ATTACK_TARGET_TEST),
@@ -618,12 +625,14 @@ impl MobAi {
                 *radius = Some(radius.map_or(kind, |known| known.min(kind)));
             }
         }
-        let own_moves = runtime
-            .data()
-            .archetypes
-            .iter()
-            .map(|arch| own_moves_of(runtime.data(), arch))
-            .collect();
+        let moves_by_kind = |is_one: fn(&CageAction) -> bool| -> Vec<Vec<u32>> {
+            let archetypes = runtime.data().archetypes.iter();
+            archetypes
+                .map(|arch| grid_moves(runtime.data(), arch, is_one))
+                .collect()
+        };
+        let own_moves = moves_by_kind(|cage| cage.own_move);
+        let hit_moves = moves_by_kind(|cage| cage.hit_move);
         Self {
             runtime,
             names,
@@ -638,6 +647,7 @@ impl MobAi {
                 .map(|radius| radius.unwrap_or(MOB_BODY.radius_m))
                 .collect(),
             own_moves,
+            hit_moves,
         }
     }
 
@@ -811,7 +821,18 @@ impl MobAi {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The action of archetype `archetype`'s grid whose alias is `alias`.
+    /// The moves that a hit starts ([`CageAction::hit_move`]) of archetype `archetype`.
+    fn hit_moves(&self, archetype: u32) -> &[u32] {
+        self.hit_moves
+            .get(archetype as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The action of archetype `archetype`'s grid whose alias is `alias`: the first by its name.
+    ///
+    /// Observed (retail): a kind with `Death_KillMinions` alone under the alias `Death` played it
+    /// in 245 of 245 deaths, one with `Death_FB` alone that in 6,122 of 6,122, and one with more
+    /// than one played `Death` in 4,183 of 4,183.
     fn aliased(&self, archetype: u32, alias: Option<NameId>) -> Option<u32> {
         let data = self.data();
         let alias = alias?;
@@ -2120,8 +2141,11 @@ struct MindState {
     /// with its fragment: the stagger (the fragment its `ChangeActionFragment` chose by the side
     /// of the hit, [`TreeMind::stagger`]) or a move of its own ([`TreeMind::start_own_move`]).
     engine_move: Option<(Shown, NameId)>,
-    /// The move of its own that plays ([`CageAction::own_move`]).
+    /// The move of its own, or that a hit started, that plays ([`CageAction::own_move`],
+    /// [`CageAction::hit_move`]).
     own_move: Option<u32>,
+    /// It is dead and its fall waits for the move that plays ([`TreeMind::death_waits`]).
+    last_move: bool,
     /// The moves with status effect activities that play.
     effect_runs: Vec<EffectRun>,
     /// Its own moves that played and whose tests have held since.
@@ -3074,6 +3098,15 @@ impl MindState {
             self.statuses.retain(|known| *known != effect);
         }
         self.status_changes.push((effect, change));
+    }
+
+    /// The move that a dead mob plays is over: it falls.
+    fn end_last_move(&mut self, now_ms: u64) {
+        self.last_move = false;
+        self.engine_move = None;
+        self.end_attack(now_ms);
+        self.shown = None;
+        self.own_move = None;
     }
 
     /// The attack it plays ends at `now_ms`: its damage windows, its homing clips, its root motion
@@ -4651,6 +4684,7 @@ impl TreeMind {
                 reaction_action: None,
                 engine_move: None,
                 own_move: None,
+                last_move: false,
                 effect_runs: Vec::new(),
                 own_moves_done: Vec::new(),
                 health_share: 1.0,
@@ -4843,9 +4877,10 @@ impl TreeMind {
     /// a full-body reaction on it, also not the one that staggers it or a later one during the
     /// stagger (Observed: 173 of 174 retail hits that started `Reaction_Staggered` started no
     /// `Reaction`; 63 of 67 later ones did not). Nor does one while it plays a move of its own:
-    /// the reaction table of that move is empty ([`CageAction::own_move`]).
+    /// the reaction table of that move is empty ([`CageAction::own_move`]). Nor on a dead one.
     pub fn holds_stagger(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
         self.state.own_move.is_some()
+            || self.state.last_move
             || self.with_cage(ai, now_ms, held, |mob| {
                 ai.names
                     .enable_stagger
@@ -4858,7 +4893,8 @@ impl TreeMind {
     /// on, its stamina loses [`MobGuard::grit_loss`] of it (Observed: 3,427 of 40,765 own
     /// direct hits of the ledgers lowered a mob's child 44, on the slices that hold
     /// `AI_Enable_Stagger`), and a hit that leaves none starts its stagger
-    /// ([`Self::stagger`]). `None`: it has no stamina, or its grit is off.
+    /// ([`Self::stagger`]). `None`: it has no stamina, or its grit is off; a hit may then start a
+    /// move ([`CageAction::hit_move`]).
     pub fn grit_hit(
         &mut self,
         ai: &MobAi,
@@ -4867,7 +4903,10 @@ impl TreeMind {
         stagger: f32,
         held: Option<&HeldEffects>,
     ) -> Option<GritHit> {
-        if self.state.guard.is_none() || !self.grit_on(ai, now_ms, held) {
+        if !self.grit_on(ai, now_ms, held) {
+            if let Some(from) = from {
+                self.start_hit_move(ai, (at, from), now_ms, held);
+            }
             return None;
         }
         let reduction = held.map_or(0.0, |held| held.stagger_reduction);
@@ -4882,6 +4921,37 @@ impl TreeMind {
             return Some(GritHit::Held);
         }
         Some(GritHit::Staggered)
+    }
+
+    /// The hit from `from` starts the first move of the mob at `at` that it can start
+    /// ([`CageAction::hit_move`]) at `now_ms`, with the effects `held`; a stun and a move of its
+    /// own hold it back. Observed (retail): also the hit that kills it (its health was 0 before the
+    /// move in 37 of 96 plays).
+    fn start_hit_move(
+        &mut self,
+        ai: &MobAi,
+        (at, from): (Position, Position),
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+    ) {
+        let moves = ai.hit_moves(self.state.archetype);
+        let stunned = held.is_some_and(|held| !held.control.may_fight());
+        if moves.is_empty() || stunned || self.state.own_move.is_some() {
+            return;
+        }
+        let side = self.hit_angle_deg(at, from);
+        let started = self.with_cage_hit(ai, now_ms, held, Some(side), |mob| {
+            moves.iter().copied().find(|action| {
+                ai.cage_action(*action)
+                    .and_then(|cage| cage.activation.as_ref())
+                    .is_some_and(|condition| condition.holds_with(mob))
+            })
+        });
+        if let Some(action) = started {
+            // none of these moves runs a trigger
+            self.start_own_move(ai, at, now_ms, action, &mut Thought::default());
+            self.follow_effects(ai, now_ms, held);
+        }
     }
 
     /// The side a hit from `from` comes from for the mob at `at`, in degrees from its facing
@@ -5995,9 +6065,67 @@ impl TreeMind {
         self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
     }
 
-    /// The mob died at `at`: the engine's `Death` action cancels the plan.
+    /// Whether the fall `death` of the mob waits for the end of the fragment that plays: its
+    /// activation holds for a dead mob, but not while that fragment plays (`Death` of
+    /// `bomber_reaction.actionlist`: `r_Explosive_B`, `Spell_Bomber_Self_Destruct`). Observed
+    /// (retail): in none of 95 plays of its own blast did a bomber fall, and after 96 of 96
+    /// `ExplosiveReaction` it fell 1.30 to 1.46 s after the start of the move.
+    fn death_waits(&self, ai: &MobAi, death: &CageAction, now_ms: u64) -> bool {
+        let (Some(activation), Some(shown)) = (&death.activation, self.shown()) else {
+            return false;
+        };
+        let fragment = self
+            .engine_fragment()
+            .or_else(|| Some(ai.cage_action(shown.action)?.fragment));
+        self.with_cage(ai, now_ms, None, |mob| {
+            let holds_while = |playing: Option<NameId>| {
+                activation.holds_with(&MobCage {
+                    holds_test: &|test| Some(test) == ai.names.dead_test,
+                    plays_fragment: &|name| Some(name) == playing,
+                    ..*mob
+                })
+            };
+            holds_while(None) && !holds_while(fragment)
+        })
+    }
+
+    /// Whether it is dead and its fall waits for the move that plays.
+    pub const fn plays_last_move(&self) -> bool {
+        self.state.last_move
+    }
+
+    /// The move that the fall of dead mob `entity` waits for goes on at `now_ms` over `ground`: its
+    /// animation moves the body at `at` and its clips cast. A hit's move ends with its fragment; an
+    /// action of the tree stays, as no tree runs to end it. Observed (retail): a bomber went 1.4 to
+    /// 5.5 m in its `ExplosiveReaction`, most of it dead.
+    pub fn step_last_move(
+        &mut self,
+        ai: &MobAi,
+        (entity, at): (u64, &mut Position),
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) -> Vec<SpellCast> {
+        let mut thought = Thought::default();
+        let ground = SizedGround::new(ground, self.state.kind_body);
+        self.state
+            .fire_windows(ai, entity, now_ms, None, &mut thought);
+        self.state
+            .home_in(ai, at, None, &[], &ground, now_ms, false);
+        let over = |until: u64| now_ms >= until;
+        if self.state.own_move.is_some() && self.state.reaction_until_ms.is_none_or(over) {
+            self.state.end_last_move(now_ms);
+        }
+        thought.casts
+    }
+
+    /// The mob died at `at`: the engine's `Death` action cancels the plan. The move that plays goes
+    /// on when the fall waits for it ([`Self::death_waits`]).
     pub fn died(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
-        if let Some(action) = ai.aliased(self.state.archetype, ai.names.death) {
+        let death = ai.aliased(self.state.archetype, ai.names.death);
+        self.state.last_move = death
+            .and_then(|action| ai.cage_action(action))
+            .is_some_and(|death| self.death_waits(ai, death, now_ms));
+        if let Some(action) = death {
             self.give_orders(ai, action, now_ms, None);
             let passive = self.passive(ai);
             let mut out = Vec::new();
@@ -6007,10 +6135,9 @@ impl TreeMind {
         }
         let state = &mut self.state;
         state.stop_moving();
-        state.engine_move = None;
-        state.end_attack(now_ms);
-        state.shown = None;
-        state.own_move = None;
+        if !state.last_move {
+            state.end_last_move(now_ms);
+        }
         state.effect_runs.clear();
         state.engine_runs.clear();
         state.blocking = false;
@@ -6859,18 +6986,14 @@ impl TreeMind {
     }
 }
 
-/// The moves of its own ([`CageAction::own_move`]) of the grid of `arch`, in the grid's order.
-fn own_moves_of(data: &AiData, arch: &Archetype) -> Vec<u32> {
+/// The moves of the grid of `arch` that `is_one` picks, in the grid's order.
+fn grid_moves(data: &AiData, arch: &Archetype, is_one: fn(&CageAction) -> bool) -> Vec<u32> {
     arch.grid
         .and_then(|grid| data.grids.get(grid as usize))
         .into_iter()
         .flat_map(|grid| &grid.actions)
         .map(|(_, action)| *action)
-        .filter(|action| {
-            data.cage_actions
-                .get(*action as usize)
-                .is_some_and(|cage| cage.own_move)
-        })
+        .filter(|action| data.cage_actions.get(*action as usize).is_some_and(is_one))
         .collect()
 }
 
@@ -7896,6 +8019,7 @@ pub mod test_support {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            hit_move: false,
             death: None,
             orders: Vec::new(),
             effects: Vec::new(),
@@ -8011,6 +8135,7 @@ pub mod test_support {
             end_offset_s: None,
             own_move: false,
             gives_way: false,
+            hit_move: false,
             death: None,
             orders: Vec::new(),
             effects: Vec::new(),
@@ -12682,24 +12807,31 @@ mod tests {
         const ON_START: u32 = 1;
         const WITH_MINIONS: u32 = 2;
         const ON_DEATH: u32 = 3;
+        const ON_HIT: u32 = 4;
+        const REACTION_MS: u64 = 400;
+        const HIT_POWER: u32 = 1;
         const STEP_MS: u64 = 33;
         const LONG_ENOUGH_MS: u64 = 2_500;
         let mut data = test_ai_data();
-        let [minions, death] =
-            ["HasSummonedMinion", DEATH_ALIAS].map(|name| name_in(&mut data, name));
+        let [minions, death, reaction] =
+            ["HasSummonedMinion", DEATH_ALIAS, REACTION_ALIAS].map(|name| name_in(&mut data, name));
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
         let action = data.grids[0].action(task).expect("its action") as usize;
         data.cage_actions[action].orders = vec![
             (CageCondition::True, ON_START),
             (CageCondition::Tag(minions), WITH_MINIONS),
         ];
-        let mut dies = data.cage_actions[action].clone();
-        dies.action = death;
-        dies.orders = vec![(CageCondition::True, ON_DEATH)];
-        let index = u32::try_from(data.cage_actions.len()).expect("action index");
-        data.cage_actions.push(dies);
-        data.grids[0].actions.push((death, index));
-        data.grids[0].aliases = vec![(death, death)];
+        for (name, order) in [(death, ON_DEATH), (reaction, ON_HIT)] {
+            let mut gives = data.cage_actions[action].clone();
+            gives.action = name;
+            gives.orders = vec![(CageCondition::True, order)];
+            let index = u32::try_from(data.cage_actions.len()).expect("action index");
+            data.cage_actions.push(gives);
+            data.grids[0].actions.retain(|(known, _)| *known != name);
+            data.grids[0].actions.push((name, index));
+        }
+        data.grids[0].aliases = vec![(reaction, reaction), (death, death)];
+        data.grids[0].aliases.sort_unstable();
         let ai = test_ai_with(data, &[]);
         let ground = FlatGround(GROUND_Z);
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
@@ -12728,8 +12860,169 @@ mod tests {
             given.extend(orders);
         }
         assert_eq!(given, [ON_START]);
-        mind.died(&ai, at, LONG_ENOUGH_MS);
+        // the reaction to a hit has its orders too (`isabella_reaction.actionlist`)
+        mind.react(&ai, at, LONG_ENOUGH_MS, (REACTION_MS, HIT_POWER));
+        mind.follow_effects(&ai, LONG_ENOUGH_MS, None);
+        assert_eq!(mind.take_orders(), [ON_HIT]);
+        mind.died(&ai, at, LONG_ENOUGH_MS + REACTION_MS);
         assert_eq!(mind.take_orders(), [ON_DEATH]);
+    }
+
+    /// `ExplosiveReaction` and `Death` of `bomber_reaction.actionlist` (build 25810808), with the
+    /// clip that casts its blast at 0.5 s. Retail: 96 of 96 plays, 1.30 to 1.46 s long, then the
+    /// fall.
+    #[test]
+    fn a_bomber_hit_from_behind_blows_up_and_then_falls() {
+        const LENGTH_S: f32 = 1.666_666_6;
+        const EXIT_OFFSET_S: f32 = 0.3;
+        const ENDS_MS: u64 = 1_367;
+        const BLAST_S: f32 = 0.5;
+        const BLAST_MS: u64 = 500;
+        const DIES_MS: u64 = 33;
+        const FORWARD_M: f32 = 3.0;
+        const STAGGER: f32 = 20.0;
+        const BLAST: &str = "Undead_BloatedCorpse_SelfDestruct";
+        let mut data = test_ai_data();
+        let [reaction, fragment, lit, fall, dead] = [
+            "ExplosiveReaction",
+            "r_Explosive_B",
+            "LitFuse",
+            DEATH_ALIAS,
+            super::DEAD_TEST,
+        ]
+        .map(|name| name_in(&mut data, name));
+        let [clip, param, blast] =
+            [super::CAST_CLIP, super::SPELL_NAME_PARAM, BLAST].map(|name| name_in(&mut data, name));
+        let any_side = |sides: [(i32, i32); 2]| {
+            let side = |(min_deg, max_deg)| CageCondition::DamagedByAngle { min_deg, max_deg };
+            CageCondition::Any(sides.map(side).to_vec())
+        };
+        let mut explodes = data.cage_actions[0].clone();
+        explodes.action = reaction;
+        explodes.fragment = fragment;
+        explodes.fragment_cases = Vec::new();
+        explodes.hit_move = true;
+        explodes.motion_multiplier = Some(1.0);
+        explodes.end_offset_s = Some(EXIT_OFFSET_S);
+        explodes.death = Some(DeathActivity {
+            after_s: Some(0.0),
+            clears_credit: false,
+        });
+        explodes.activation = Some(CageCondition::All(vec![
+            CageCondition::Damaged,
+            any_side([(135, 180), (-180, -135)]),
+            CageCondition::Tag(lit),
+        ]));
+        explodes.variants = vec![FragmentVariant {
+            tags: Vec::new(),
+            frag_tags: Vec::new(),
+            length: FragmentLength::Seconds(LENGTH_S),
+            windows: vec![ProcWindow {
+                kind: clip,
+                start_s: BLAST_S,
+                end_s: None,
+                params: vec![(param, blast)],
+                shapes: Vec::new(),
+            }],
+            root_motion: Some(nw_content::player_attacks::AttackMotion {
+                step_ms: 1_000.0,
+                offsets: vec![[0.0, 0.0], [0.0, FORWARD_M]],
+                inherit_velocity: false,
+                inherit_max_mps: None,
+                decel_mps2: [0.0; 2],
+            }),
+        }];
+        let mut falls = data.cage_actions[0].clone();
+        falls.action = fall;
+        falls.activation = Some(CageCondition::All(vec![
+            CageCondition::Other(dead),
+            CageCondition::Not(Box::new(CageCondition::FragmentPlaying(fragment))),
+        ]));
+        let first = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.cage_actions.extend([explodes, falls]);
+        data.grids[0].actions = vec![(fall, first + 1), (reaction, first)];
+        data.grids[0].aliases = vec![(fall, fall)];
+        let unlit = test_ai_with(data.clone(), &[]);
+        data.archetypes[0].default_tags = vec![lit];
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let beside = |north_m: f32| Position {
+            y: START.y + north_m,
+            ..START
+        };
+        let (ahead, behind) = (beside(2.0), beside(-2.0));
+        let hit = |ai: &MobAi, mind: &mut TreeMind, from| {
+            mind.grit_hit(ai, (START, Some(from)), 0, STAGGER, None);
+            mind.engine_fragment()
+        };
+        let bomber = |ai: &MobAi| TreeMind::new(ai, 0, START, 0.0, 1, None).expect("a tree");
+
+        let not_lit = hit(&unlit, &mut bomber(&unlit), behind);
+        assert_eq!(not_lit, None, "its fuse is not lit");
+        let mut mind = bomber(&ai);
+        assert_eq!(hit(&ai, &mut mind, ahead), None, "from ahead");
+        assert_eq!(hit(&ai, &mut mind, behind), Some(fragment));
+        let death = mind.take_death().expect("the move kills it");
+        assert!(!death.clears_credit, "the player gets it");
+        mind.died(&ai, START, DIES_MS);
+        assert!(mind.plays_last_move());
+        assert_eq!(mind.shown().map(|shown| shown.action), Some(first));
+        let mut at = START;
+        let mut step = |mind: &mut TreeMind, now_ms| {
+            let casts = mind.step_last_move(&ai, (1, &mut at), &ground, now_ms);
+            let spells: Vec<String> = casts.into_iter().map(|cast| cast.spell).collect();
+            (spells, at)
+        };
+        assert_eq!(step(&mut mind, BLAST_MS - 1).0, Vec::<String>::new());
+        let (spells, blast_at) = step(&mut mind, BLAST_MS);
+        assert_eq!(spells, [BLAST]);
+        assert!(blast_at.y > START.y + 1.0, "its fall goes on: {blast_at:?}");
+        step(&mut mind, ENDS_MS - 1);
+        assert!(mind.plays_last_move());
+        step(&mut mind, ENDS_MS);
+        assert!(!mind.plays_last_move(), "now it falls");
+        assert_eq!(mind.shown(), None);
+
+        // a hit that kills it starts the move too; without a move it falls at once
+        let mut mind = bomber(&ai);
+        hit(&ai, &mut mind, behind);
+        mind.died(&ai, START, 0);
+        assert!(mind.plays_last_move());
+        let mut mind = bomber(&ai);
+        mind.died(&ai, START, 0);
+        assert!(!mind.plays_last_move());
+    }
+
+    /// `corrupted_legion_general_crassus_boss` has the alias `Death` on `Death_KillMinions` alone,
+    /// other kinds have it on two moves. Retail: the first dies with its own in 245 of 245 deaths,
+    /// the others with `Death` in 4,183 of 4,183.
+    #[test]
+    fn a_mob_dies_with_the_first_move_that_has_the_alias() {
+        const KILL_MINIONS: u32 = 7;
+        const MOVES: [&str; 2] = [DEATH_ALIAS, "Death_KillMinions"];
+        for (aliased, orders) in [(&MOVES[..], vec![]), (&MOVES[1..], vec![KILL_MINIONS])] {
+            let mut data = test_ai_data();
+            let [death, kill_minions] = MOVES.map(|name| name_in(&mut data, name));
+            assert!(death < kill_minions, "in the order of the grid");
+            let first = u32::try_from(data.cage_actions.len()).expect("action index");
+            let mut plain = data.cage_actions[0].clone();
+            plain.orders = Vec::new();
+            let calls = nw_ai::data::CageAction {
+                orders: vec![(CageCondition::True, KILL_MINIONS)],
+                ..plain.clone()
+            };
+            data.cage_actions.extend([plain, calls]);
+            data.grids[0].actions = vec![(death, first), (kill_minions, first + 1)];
+            let names = [death, kill_minions].into_iter();
+            data.grids[0].aliases = names
+                .filter(|name| aliased.contains(&data.names[*name as usize].as_str()))
+                .map(|name| (name, death))
+                .collect();
+            let ai = test_ai_with(data, &[]);
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.died(&ai, START, 0);
+            assert_eq!(mind.take_orders(), orders, "{aliased:?}");
+        }
     }
 
     /// `Meatbag_Consume_Intro` of build 25810808. Retail: the call of a vampire cuts the attack

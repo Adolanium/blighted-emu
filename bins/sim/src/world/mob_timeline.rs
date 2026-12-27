@@ -430,8 +430,9 @@ pub(super) struct TreePose {
     pub(super) stood_up: bool,
     /// How far its action turns it, radians (`DesiredFacing`); `None`: it is no turn.
     pub(super) turn_rad: Option<f32>,
-    /// It plays its stun, which took the body from the reaction to the hit.
-    pub(super) stunned: bool,
+    /// It plays its stun, or the move that its fall waits for: each takes the body from the
+    /// reaction to a hit.
+    pub(super) ends_reaction: bool,
 }
 
 /// One fragment of a creature: its fragment and action numbers and the last byte of its entry.
@@ -1657,7 +1658,7 @@ impl MobTrack {
         } else {
             timeline.fall = None;
         }
-        if pose.tree.is_some_and(|tree| tree.stunned) {
+        if pose.tree.is_some_and(|tree| tree.ends_reaction) {
             timeline.reaction = None;
             timeline.speed_switch = None;
         }
@@ -2806,7 +2807,7 @@ mod tests {
                 facing,
                 stood_up: false,
                 turn_rad: None,
-                stunned: false,
+                ends_reaction: false,
             }),
             ..pose(1.0, true)
         }
