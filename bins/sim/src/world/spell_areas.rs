@@ -440,10 +440,14 @@ impl SpellArea {
         !self.spell.pulses.is_empty() && self.pulses_end_ms().is_none()
     }
 
+    /// whether it is a rain that has no end of its own
+    fn rains_on(&self) -> bool {
+        self.rain.is_some() && self.ends_ms == u64::MAX
+    }
+
     /// whether it is a rain or an area with a beat that has no end of its own
     fn is_endless(&self) -> bool {
-        let rains_on = self.rain.is_some() && self.ends_ms == u64::MAX;
-        self.buff.is_none() && (rains_on || self.beats_without_end())
+        self.buff.is_none() && (self.rains_on() || self.beats_without_end())
     }
 
     /// The area opened by a shot that stuck to `holder`.
@@ -754,8 +758,9 @@ impl SimWorld {
                 ends_with_reset: area.is_endless(),
                 ..area
             };
-            if area.ends_with_reset {
-                // a tree casts it again for its next target: it goes on once
+            if area.rains_on() {
+                // a tree casts it again for its next target: it goes on once. A beat area stays,
+                // its first hit may not have come yet
                 let before = |_: &Mobs, old: &SpellArea| {
                     old.ends_with_reset
                         && old.source == mob

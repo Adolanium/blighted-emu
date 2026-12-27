@@ -380,6 +380,30 @@ mod tests {
         assert_eq!(rains(&world), [(mob(), AGAIN_MS)]);
     }
 
+    /// `AI_MammothBoss_Eruption_*` has a beat and no end of its own, and hits at 2.0 s
+    #[test]
+    fn an_eruption_cast_again_before_its_hit_leaves_the_first_one() {
+        const HIT_MS: u64 = 2_000;
+        const AGAIN_MS: u64 = 1_000;
+        let eruption = SpellRow {
+            pulses: vec![hit(HIT_MS, 2.0)],
+            ..spell(RAIN, None, -1, &[])
+        };
+        let mut world = caster_of(eruption);
+        let at = mob_at(&world);
+        stand(&mut world, at);
+        tree_cast(&mut world, mob(), RAIN, NOW);
+        let mut hits = Vec::new();
+        for at_ms in (0..=4_000).step_by(usize::try_from(TICK_MS).expect("a tick")) {
+            if at_ms == tick(AGAIN_MS) {
+                tree_cast(&mut world, mob(), RAIN, NOW + at_ms);
+            }
+            world.tick_spell_areas(NOW + at_ms);
+            hits.extend(world.take_spell_area_mob_hits().iter().map(|_| at_ms));
+        }
+        assert_eq!(hits, [HIT_MS, tick(AGAIN_MS) + HIT_MS].map(tick));
+    }
+
     #[test]
     fn an_endless_rain_of_a_helper_ends_with_the_reset_of_its_boss() {
         const HELPER: u32 = 1;
