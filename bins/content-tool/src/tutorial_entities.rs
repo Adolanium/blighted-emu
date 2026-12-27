@@ -71,7 +71,7 @@ const FTUE_ISLAND: ComponentClass = uuid(0xb81f_c7b9_aeda_482e_80b6_3cee_5d74_8a
 /// (`m_entitiesToTrigger`).
 const TRIGGER_LIST: ComponentClass = uuid(0x25fe_653b_f9e1_493a_b760_4dbf_3ade_560f);
 /// The event lists of a [`VOLUME_EVENTS`] component for a target that comes in.
-pub(crate) const ENTER_EVENTS: [&str; 2] = ["m_eventsOnFirstEnter", "m_eventsOnEnter"];
+const ENTER_EVENTS: [&str; 2] = ["m_eventsOnFirstEnter", "m_eventsOnEnter"];
 /// The start of an island's body: slot 0, its first four children.
 const ISLAND_HEAD: [u8; 2] = [0x01, 0x0f];
 /// The end of an island's body: region x 0, y 0, and size 2048 (Inferred: the tutorial's one
@@ -118,6 +118,20 @@ pub enum TutorialEntitiesError {
 }
 
 type Result<T> = std::result::Result<T, TutorialEntitiesError>;
+
+/// The volume that `part` watches, and what it sends as a target comes in; `None` when it is no
+/// [`VOLUME_EVENTS`] component or names no volume.
+pub(crate) fn entered(part: &SlicePart<'_>) -> Option<(u64, Vec<Event>)> {
+    if part.class != VOLUME_EVENTS {
+        return None;
+    }
+    let lists = ENTER_EVENTS.iter().filter_map(|name| part.field(name));
+    let sent = lists
+        .flat_map(|list| &list.children)
+        .filter_map(|entry| event(field(entry, "m_event")?))
+        .collect();
+    Some((part.entity_ref("m_detectionVolumeEntity")?, sent))
+}
 
 /// A slice to spawn: the entity of the spawning slice that it stands at, and what it is.
 #[derive(Clone)]
@@ -364,15 +378,11 @@ impl SliceReader<'_> {
 
     /// What a detection volume's events do as the player comes in.
     fn volume(&self, part: &SlicePart<'_>) -> Result<Option<(Cause, Vec<TimedStep>)>> {
-        let volume = part.entity_ref("m_detectionVolumeEntity");
-        let Some(area) = volume.and_then(|volume| self.area(volume)) else {
+        let entered =
+            entered(part).and_then(|(volume, sent)| self.area(volume).map(|area| (area, sent)));
+        let Some((area, sent)) = entered else {
             return Ok(None);
         };
-        let lists = ENTER_EVENTS.iter().filter_map(|name| part.field(name));
-        let sent = lists
-            .flat_map(|list| &list.children)
-            .filter_map(|entry| field(entry, "m_event"))
-            .filter_map(event);
         let cause = Cause::Entered {
             area,
             component: part.number("m_replicationIndex").map(u64::from),
