@@ -1094,7 +1094,7 @@ pub(super) mod tests {
     fn a_head_shot_is_a_shot_on_the_head_of_the_creature() {
         use std::sync::Arc;
 
-        use nw_content::creature_animations::HitVolume;
+        use nw_content::creature_animations::{HitVolume, VolumeForm};
 
         use crate::combat::test_support::TEST_MOB;
         use crate::mob_ai::test_support::test_ai_data;
@@ -1107,6 +1107,7 @@ pub(super) mod tests {
             from_mm: [0, 0, height_mm],
             to_mm: [0, 0, height_mm],
             radius_mm: 200,
+            form: VolumeForm::Round,
             headshot,
             legshot: false,
         };

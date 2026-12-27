@@ -18581,7 +18581,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_swing_lands_on_a_hit_volume_beyond_the_capsule() {
-        use nw_content::creature_animations::{HitVolume, Repulsor};
+        use nw_content::creature_animations::{HitVolume, Repulsor, VolumeForm};
         use nw_content::player_attacks::ShapeKind;
         use nw_formats::rigid::Rigid;
 
@@ -18604,6 +18604,7 @@ pub(crate) mod tests {
             from_mm: HEAD_MM[0],
             to_mm: HEAD_MM[1],
             radius_mm: HEAD_RADIUS_MM,
+            form: VolumeForm::Round,
             headshot: true,
             legshot: false,
         };

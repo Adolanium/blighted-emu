@@ -90,7 +90,9 @@ fn volumes_of(entities: &SliceEntities, skeleton: &Skeleton) -> Vec<HitVolume> {
     entities
         .components()
         .filter_map(|(entity, component)| {
-            let volume = placed_volume(&hit_volume_in(component)?, skeleton)?;
+            let volume = placed_volume(&hit_volume_in(component)?, skeleton);
+            // the bot's ray knows round shapes only
+            (volume.form == VolumeForm::Round).then_some(())?;
             Some(HitVolume {
                 child: top ^ entity,
                 component: entities.id_of(component)?,

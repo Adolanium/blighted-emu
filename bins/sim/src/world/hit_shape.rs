@@ -20,11 +20,12 @@
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use nw_content::creature_animations::HitVolume;
+use nw_content::creature_animations::{HitVolume, VolumeForm, point_m};
 use nw_content::player_attacks::ShapeKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{
-    Rigid, Vec3, ZERO, add, cross, dot, length, quat_about_z, quat_conjugate, rotate, scale, sub,
+    Quat, Rigid, Vec3, ZERO, add, cross, dot, length, quat_about_z, quat_conjugate, rotate, scale,
+    sub,
 };
 use nw_sim_core::Position;
 
@@ -75,12 +76,44 @@ pub(super) struct MetVolume {
     pub(super) legshot: bool,
 }
 
-/// One hit volume of a body in world space: a capsule, a sphere when its ends are one point.
+/// What a placed hit volume is around its core segment ([`VolumeForm`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PlacedForm {
+    /// a radius all round, m
+    Round(f32),
+    /// a radius across the segment, m, flat at both ends
+    Cylinder(f32),
+    /// the three edges from its middle to its faces
+    Box([Vec3; 3]),
+}
+
+impl PlacedForm {
+    /// The form of `volume` at model scale `scale`, in its root space turned by `turn`.
+    fn of(volume: &HitVolume, scale: f32, turn: Quat) -> Self {
+        match volume.form {
+            VolumeForm::Round => Self::Round(volume.radius_m(scale)),
+            VolumeForm::Cylinder => Self::Cylinder(volume.radius_m(scale)),
+            VolumeForm::Box { half_axes_mm } => {
+                Self::Box(half_axes_mm.map(|edge| rotate(turn, point_m(edge, scale))))
+            }
+        }
+    }
+
+    /// the farthest it goes from its core segment, m
+    fn reach_m(self) -> f32 {
+        match self {
+            Self::Round(radius_m) | Self::Cylinder(radius_m) => radius_m,
+            Self::Box(edges) => edges.map(|edge| dot(edge, edge)).iter().sum::<f32>().sqrt(),
+        }
+    }
+}
+
+/// One hit volume of a body in world space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PlacedVolume {
     met: MetVolume,
     ends: [Vec3; 2],
-    radius_m: f32,
+    form: PlacedForm,
 }
 
 /// The hit volumes `volumes` (root space) of a body at `at` facing `facing` at model scale
@@ -102,7 +135,7 @@ pub(super) fn placed_volumes(
                 legshot: volume.legshot,
             },
             ends: volume.segment_m(scale).map(|end| frame.apply(end)),
-            radius_m: volume.radius_m(scale),
+            form: PlacedForm::of(volume, scale, frame.rotation),
         })
         .collect()
 }
@@ -112,8 +145,8 @@ pub(super) fn volumes_reach_m(volumes: &[HitVolume], size: f32) -> f32 {
     volumes
         .iter()
         .flat_map(|volume| {
-            let radius_m = volume.radius_m(size);
-            volume.segment_m(size).map(|end| length(end) + radius_m)
+            let around_m = PlacedForm::of(volume, size, Rigid::IDENTITY.rotation).reach_m();
+            volume.segment_m(size).map(|end| length(end) + around_m)
         })
         .fold(0.0, f32::max)
 }
@@ -129,14 +162,49 @@ fn segment_support(ends: [Vec3; 2], direction: Vec3) -> Vec3 {
 }
 
 impl PlacedVolume {
+    /// The farthest point along `direction` of its core: the volume without its round radius.
+    fn support(&self, direction: Vec3) -> Vec3 {
+        let end = segment_support(self.ends, direction);
+        match self.form {
+            PlacedForm::Round(_) => end,
+            PlacedForm::Cylinder(radius_m) => {
+                let [from, to] = self.ends;
+                let axis = sub(to, from);
+                let along = dot(direction, axis) / dot(axis, axis).max(f32::MIN_POSITIVE);
+                let across = sub(direction, scale(axis, along));
+                let out_m = length(across);
+                if out_m > 0.0 {
+                    add(end, scale(across, radius_m / out_m))
+                } else {
+                    end
+                }
+            }
+            PlacedForm::Box(edges) => edges.iter().fold(end, |point, &edge| {
+                if dot(edge, direction) < 0.0 {
+                    sub(point, edge)
+                } else {
+                    add(point, edge)
+                }
+            }),
+        }
+    }
+
+    /// the round radius around its core, m
+    const fn round_m(&self) -> f32 {
+        match self.form {
+            PlacedForm::Round(radius_m) => radius_m,
+            PlacedForm::Cylinder(_) | PlacedForm::Box(_) => 0.0,
+        }
+    }
+
     /// How far its surface is from the segment `ends`; below 0 when they meet, by its radius.
     pub(super) fn gap_to_segment(&self, ends: [Vec3; 2]) -> f32 {
         gjk_distance(|direction| {
             sub(
                 segment_support(ends, direction),
-                segment_support(self.ends, scale(direction, -1.0)),
+                self.support(scale(direction, -1.0)),
             )
-        }) - self.radius_m
+        }) - self.round_m()
     }
 }
 
@@ -345,10 +413,10 @@ impl SweptShape {
         gjk_distance(|direction| {
             sub(
                 self.support(direction),
-                segment_support(volume.ends, scale(direction, -1.0)),
+                volume.support(scale(direction, -1.0)),
             )
         }) - round_radius(self.shape)
-            - volume.radius_m
+            - volume.round_m()
     }
 
     /// Whether the hit box `hit` touches the shape anywhere between its two poses.
@@ -600,6 +668,7 @@ mod tests {
             from_mm: place_mm,
             to_mm: place_mm,
             radius_mm,
+            form: VolumeForm::Round,
             headshot,
             legshot: false,
         };
@@ -665,6 +734,44 @@ mod tests {
         assert_eq!(nearest_volume(&[], |volume| swing.gap_to(volume)), None);
     }
 
+    #[test]
+    fn a_box_and_a_cylinder_are_flat_where_a_capsule_is_round() {
+        const HALF_MM: i32 = 500;
+        const RADIUS_MM: u32 = 500;
+        const PAST_M: f32 = 0.1;
+        const TOLERANCE_M: f32 = 1e-3;
+        let part = |name: &str, to_mm, radius_mm, form| HitVolume {
+            name: name.to_owned(),
+            from_mm: [0; 3],
+            to_mm,
+            radius_mm,
+            form,
+            headshot: false,
+            legshot: false,
+        };
+        let half_axes_mm = [[HALF_MM, 0, 0], [0, HALF_MM, 0], [0, 0, HALF_MM]];
+        let parts = [
+            part("Box", [0; 3], 0, VolumeForm::Box { half_axes_mm }),
+            part("Can", [0, 0, 2 * HALF_MM], RADIUS_MM, VolumeForm::Cylinder),
+        ];
+        let [boxed, can] = <[PlacedVolume; 2]>::try_from(placed_volumes(&parts, ORIGIN, 0.0, 1.0))
+            .expect("two volumes");
+        let gap = |volume: &PlacedVolume, [x, y, z]: Vec3| {
+            let point = [ORIGIN.x + x, ORIGIN.y + y, ORIGIN.z + z];
+            volume.gap_to_segment([point, point])
+        };
+        let face = HALF_MM as f32 / 1_000.0;
+        let near = |found: f32, want: f32| assert!((found - want).abs() < TOLERANCE_M, "{found}");
+        near(
+            gap(&boxed, [face + PAST_M, face + PAST_M, 0.0]),
+            PAST_M * std::f32::consts::SQRT_2,
+        );
+        near(gap(&boxed, [0.0, 0.0, -face - PAST_M]), PAST_M);
+        near(gap(&can, [0.0, 0.0, -PAST_M]), PAST_M);
+        near(gap(&can, [face + PAST_M, 0.0, face]), PAST_M);
+        assert!(volumes_reach_m(&parts[..1], 1.0) >= face * 3.0_f32.sqrt() - TOLERANCE_M);
+    }
+
     /// a swing that meets a hit volume is never beyond the body, whatever its shape and its poses,
     /// at a cow's tail and at the head of a big boss 12 m from its place
     #[test]
@@ -691,6 +798,7 @@ mod tests {
             from_mm,
             to_mm,
             radius_mm,
+            form: VolumeForm::Round,
             headshot: false,
             legshot: false,
         };
