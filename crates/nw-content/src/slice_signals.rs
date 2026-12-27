@@ -114,6 +114,13 @@ impl SignalDeeds {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// how long its slice has to stand for these: until it goes, else until the last thing
+    /// came out
+    pub fn held_ms(&self) -> u64 {
+        let last_ms = self.spawns.iter().map(|spawn| spawn.at_ms + 1).max();
+        self.gone_ms.or(last_ms).unwrap_or_default()
+    }
 }
 
 /// a delayed event that starts to run
@@ -284,4 +291,40 @@ pub struct SignalArea {
     /// where it is
     #[serde(default)]
     pub path: PulsePath,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the walls of the frozen ghost come 0.05 to 0.4 s after their spawner, and the spawner of
+    /// the burn ground has a measured end
+    #[test]
+    fn a_spawner_stands_until_it_goes_or_its_last_thing_came() {
+        let spawn = |at_ms| SignalSpawn {
+            at_ms,
+            first: SignalChoice {
+                slice: "a".to_owned(),
+                asset: [1; ASSET_ID_LEN],
+                share: 0,
+            },
+            others: Vec::new(),
+            stays: false,
+            count: 1,
+            places: Vec::new(),
+            lap: None,
+        };
+        let walls = SignalDeeds {
+            spawns: vec![spawn(50), spawn(400), spawn(200)],
+            ..SignalDeeds::default()
+        };
+        assert_eq!(walls.held_ms(), 401);
+        let burn = SignalDeeds {
+            gone_ms: Some(8_200),
+            spawns: vec![spawn(1_500)],
+            ..SignalDeeds::default()
+        };
+        assert_eq!(burn.held_ms(), 8_200);
+        assert_eq!(SignalDeeds::default().held_ms(), 0);
+    }
 }

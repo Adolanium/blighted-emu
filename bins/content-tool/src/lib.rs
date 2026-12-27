@@ -75,6 +75,7 @@ pub mod slice_states;
 pub mod source;
 pub mod spawner_buckets;
 pub mod spell_slices;
+mod spell_spawns;
 pub mod spell_throws;
 mod spell_volumes;
 pub mod stand_in_trees;
