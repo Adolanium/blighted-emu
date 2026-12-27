@@ -842,9 +842,10 @@ pub(crate) fn rigid_of(place: &Affine) -> Rigid {
 
 #[cfg(test)]
 mod tests {
+    use nw_world::effect_areas::PrismOutline;
     use nw_world::level_script::{
-        CLIP_END_NAME, CLIP_START_NAME, DamageBurst, DamagePulse, HitStops, PrismOutline,
-        TIMELINE_CLIPS_NAME, TIMELINE_LAYERS_NAME,
+        CLIP_END_NAME, CLIP_START_NAME, DamageBurst, DamagePulse, HitStops, TIMELINE_CLIPS_NAME,
+        TIMELINE_LAYERS_NAME,
     };
 
     use nw_world::level_script::{DESTROY_GDE_TYPE, DETECTION_VOLUME_TYPE};

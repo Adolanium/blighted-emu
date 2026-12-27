@@ -59,7 +59,7 @@ use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey
 use nw_formats::objectstream::Element;
 use nw_formats::pak::PakError;
 use nw_world::catacomb_tiles::{CatacombTiles, CatacombTilesError};
-use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
+use nw_world::collision::{Affine, compose, place_of};
 use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
 use nw_world::effect_areas::{
     AreaPlay, AreaTurn, CreatureSlice, EffectArea, EffectAreas, EffectAreasError, ScriptArea,
@@ -910,7 +910,7 @@ pub fn build_effect_areas(
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_world::collision::Geometry;
+    use nw_world::collision::{Geometry, IDENTITY_AFFINE};
     use nw_world::level_script::AREA_STATUS_EFFECT_TYPE;
 
     use super::*;

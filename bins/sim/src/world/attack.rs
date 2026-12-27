@@ -6775,7 +6775,7 @@ pub(super) mod tests {
         let mut world = fight();
         let style = MobHitStyle::of_area(&crate::combat::test_support::test_source().attacks[0]);
         shield_player(&mut world, 1, Shields::one(true));
-        let mut hit = |world: &mut SimWorld| world.area_hit(1, mob(), HEALTH, Some(&style), NOW);
+        let hit = |world: &mut SimWorld| world.area_hit(1, mob(), HEALTH, Some(&style), NOW);
         assert_eq!(hit(&mut world), None);
         shield_player(&mut world, 1, Shields::NONE);
         assert!(hit(&mut world).is_some());

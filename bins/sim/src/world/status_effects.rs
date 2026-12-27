@@ -3818,7 +3818,7 @@ mod tests {
         assert!(staggered.stagger_reduction.abs() < f32::EPSILON);
         mob.end(&rules, crc(&rules, TRACKER), MOB, START_MS);
         let after = mob.held_view(&rules);
-        assert_eq!(after.effects, [RESIST]);
+        assert_eq!(after.effects, [(RESIST.to_owned(), 1)]);
         assert!((after.stamina_rate - 5.0).abs() < f32::EPSILON);
         assert!((after.stagger_reduction - 0.5).abs() < f32::EPSILON);
     }

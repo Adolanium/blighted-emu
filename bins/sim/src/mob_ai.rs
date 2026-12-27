@@ -59,9 +59,9 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectActivity, EffectRemoval,
-    FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
-    NavConfig, OutOfReach, ProcWindow, SliceTriggerRef,
+    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectRemoval, FragmentVariant,
+    Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach,
+    ProcWindow, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -8366,7 +8366,7 @@ pub mod test_support {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_ai::data::{CageCondition, FragmentLength};
+    use nw_ai::data::{CageCondition, EffectActivity, FragmentLength};
     use nw_ai::node::{ActionTarget, AssetRef, Gates, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
@@ -8392,6 +8392,7 @@ mod tests {
         z: GROUND_Z,
     };
     const TEST_MOB: &str = "Test_Mob";
+    const PLAYER: u64 = 7;
 
     #[test]
     fn a_summon_has_its_caster_s_minion_row_when_the_slice_shows_it() {
@@ -11127,7 +11128,6 @@ mod tests {
     /// The cyclops's tree switches its eye beam on at its target, and off without an aim.
     #[test]
     fn a_beam_node_orders_its_beam_at_the_mobs_target() {
-        const PLAYER: u64 = 7;
         const AFTER_TARGET: i64 = 6;
         let mut data = test_ai_data();
         let beam = name_in(&mut data, "EyeBeam");
@@ -11831,7 +11831,6 @@ mod tests {
         const CALL_S: f32 = 0.3;
         const FIRE_ORDER: u32 = 370_240_638;
         const LONG_ENOUGH_MS: u64 = 5_000;
-        const PLAYER: u64 = 7;
         let mut data = test_ai_data();
         let order_name = name_in(&mut data, EngineKey::AiOrder.name());
         data.keys.push(order_name);

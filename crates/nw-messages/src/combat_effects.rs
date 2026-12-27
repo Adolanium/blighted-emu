@@ -302,7 +302,7 @@ impl CombatEffectMsg {
             },
             DISPLAY_IMMUNE_TEXT_TYPE_INDEX => Self::DisplayImmuneText {
                 header,
-                attacker: reader.u64()?,
+                target: reader.u64()?,
             },
             PROJECTILE_SERVER_SPAWN_TYPE_INDEX => Self::ProjectileServerSpawn { header },
             AUTO_SPELL_CAST_TYPE_INDEX => Self::AutoSpellCast { header },

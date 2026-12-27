@@ -2142,10 +2142,10 @@ impl SimWorld {
         (row, amount): (Option<RowKey>, u32),
         now_ms: u64,
     ) {
-        let (Some(base), Some(number)) = (
-            self.mob_plain_hit(mob),
-            self.world.get::<Player>(target).map(|player| player.number),
-        ) else {
+        if self.world.get::<Player>(target).is_none() {
+            return;
+        }
+        let Some(base) = self.mob_plain_hit(mob) else {
             return;
         };
         let hit = Application {

@@ -259,10 +259,10 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_messages::client_input::REVIVE_PLAYER_KIND;
+    use nw_sim_core::Seen;
 
     use super::super::attack::Life;
     use super::*;
-    use crate::mob_ai::Seen;
     use crate::world::tests::{
         connection, join, named_killers, test_spawn, world, world_with_spawns,
     };

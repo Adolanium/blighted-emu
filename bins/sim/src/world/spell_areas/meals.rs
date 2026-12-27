@@ -80,6 +80,7 @@ mod tests {
     const GREEN_POWER: &str = "AI_Upyr_ConsumedGreenMeatbag";
     const GREEN_TICK: &str = "AI_Upyr_ConsumedGreenMeatbag_Tick";
     const PURPLE_TICK: &str = "AI_Upyr_ConsumedPurpleMeatbag_Tick";
+    const HERO: &str = "Legion_Signifer_HeroOfLegion";
     const ARC_DAMAGE: &str = "AI_Upyr_Meatbag_Arc_Damage";
     const ARC_RING: &str = "AI_Upyr_Meatbag_Arc_Range";
     const RING: &str = "AI_Upyr_Consumed_Purple_Arc_Range";
@@ -148,7 +149,7 @@ mod tests {
         }
     }
 
-    /// `Legion_Signifer_HeroOfLegion`: a chain of one for friends and enemies.
+    /// [`HERO`]: a chain of one for friends and enemies.
     fn hero_spell() -> MobSpell {
         let hero = own_spell(HERO, "All", &[HERO]);
         MobSpell {

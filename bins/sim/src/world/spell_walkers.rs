@@ -81,7 +81,7 @@ impl SpellWalker {
                 facing: Some(self.yaw),
                 stood_up: false,
                 turn_rad: None,
-                stunned: false,
+                ends_reaction: false,
             }),
         }
     }
