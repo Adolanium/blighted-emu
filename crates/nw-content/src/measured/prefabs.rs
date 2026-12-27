@@ -1142,12 +1142,14 @@ pub fn measured_side(slice: &str, vitals: &str) -> Option<MeasuredSide> {
         .then_some(row.side)
 }
 
-/// The spell slices that carry the side of the boss that casts them ([`MeasuredSide::Boss`]);
-/// sorted. Observed: the temporary affiliation on the cards of each; their slices name no group.
+/// The slices of spells and of the things of trees that carry the side of the boss that makes them
+/// ([`MeasuredSide::Boss`]); sorted. Observed: the temporary affiliation on the cards of each; their slices name no group.
 pub const MEASURED_SPELL_SIDES: &[&str] = &[
     "slices/characters/spellslices/ai_inquisitor_seraphim_torrent_meteorspawner.dynamicslice",
     "slices/characters/spellslices/anubiangoliaths/ai_horus_goliath_sun_disk.dynamicslice",
     "slices/characters/spellslices/bog_monster_swarm.dynamicslice",
+    "slices/characters/spellslices/naga_corrupted/ai_naga_corrupted_corruptionvent.dynamicslice",
+    "slices/characters/spellslices/naga_corrupted/naga_corrupted_ventmanager.dynamicslice",
 ];
 
 /// The boss slices whose first card says whether their marker (name and health bar) shows; sorted
