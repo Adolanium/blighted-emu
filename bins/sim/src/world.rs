@@ -18588,6 +18588,7 @@ pub(crate) mod tests {
         /// The head ends 1.768 m ahead.
         const REACHED_M: f32 = 2.0;
         const MISSED_M: f32 = 2.2;
+        const CAPSULE_AHEAD_M: f32 = 0.5;
         let cow = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
         let head = HitVolume {
             name: "Head".to_owned(),
@@ -18620,12 +18621,30 @@ pub(crate) mod tests {
         };
         let capsule = world.mobs.capsule(mob);
         assert!(!swing(REACHED_M).touches(at, capsule), "past the capsule");
-        for (bodies, lands) in [(bodies, [false; 2]), (with_balls, [true, false])] {
+        // a capsule beside the root moves no hit volume
+        let ahead = crate::mobs::MobBodies::new(
+            [],
+            [(
+                cow,
+                crate::mobs::MobBody {
+                    offset_m: [0.0, CAPSULE_AHEAD_M],
+                    ..crate::mobs::DEFAULT_MOB_BODY
+                },
+            )],
+        )
+        .with_hit_volumes(volumes())
+        .with_repulsors(crate::mobs::ByLook::new([], [(cow, [BALL][..].into())]));
+        for (bodies, lands) in [
+            (bodies, [false; 2]),
+            (with_balls, [true, false]),
+            (ahead, [true, false]),
+        ] {
             world.mobs.set_bodies(Arc::new(bodies));
+            let centre = world.mobs.body_centre(mob, at);
             assert_eq!(
                 [REACHED_M, MISSED_M].map(|ahead_m| world.swing_meets_volume(
                     mob,
-                    at,
+                    centre,
                     &swing(ahead_m)
                 )),
                 lands

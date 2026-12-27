@@ -2707,35 +2707,43 @@ impl SimWorld {
         }
     }
 
-    /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
-    /// ([`nearest_volume`]); `None` for a mob without hit volumes.
+    /// The hit volume of mob `mob` with the middle of its body at `centre` that `gap` finds
+    /// nearest ([`nearest_volume`]); `None` for a mob without hit volumes.
     pub(super) fn met_volume(
         &self,
         mob: u64,
-        at: Position,
+        centre: Position,
         gap: impl Fn(&PlacedVolume) -> f32,
     ) -> Option<MetVolume> {
-        nearest_volume(&self.volumes_at(mob, at), gap)
+        nearest_volume(&self.volumes_at(mob, centre), gap)
     }
 
-    /// The hit volumes of mob `mob` standing at `at`, in world space; none for a mob without.
-    fn volumes_at(&self, mob: u64, at: Position) -> Vec<PlacedVolume> {
+    /// The hit volumes of mob `mob` with the middle of its body at `centre`, in world space; none
+    /// for a mob without. They stand around the creature's root, not around its capsule: a
+    /// mammoth's capsule is 2.5 m before its root.
+    fn volumes_at(&self, mob: u64, centre: Position) -> Vec<PlacedVolume> {
+        let root = self.mobs.root_of_centre(mob, centre);
         self.mobs
             .hit_volumes(mob)
-            .map(|(volumes, facing, scale)| placed_volumes(volumes, at, facing, scale))
+            .map(|(volumes, facing, scale)| placed_volumes(volumes, root, facing, scale))
             .unwrap_or_default()
     }
 
-    /// Whether the swing `shape` meets a hit volume of mob `mob` standing at `at`, for a mob whose
-    /// balls push a player off ([`crate::mobs::Mobs::has_repulsors`]): they hold the player
-    /// farther out than its capsule reaches (a cow's 2.2 m before it), so a swing at its head
-    /// missed. Observed: the client swings at the filter `PlayerMeleeAttackFilter`
-    /// (`FUN_14482b130`, `FUN_144860cd0`), which meets hit volumes and no character's capsule
-    /// (`default.collisionfilters`).
-    pub(super) fn swing_meets_volume(&self, mob: u64, at: Position, shape: &SweptShape) -> bool {
+    /// Whether the swing `shape` meets a hit volume of mob `mob` with the middle of its body at
+    /// `centre`, for a mob whose balls push a player off ([`crate::mobs::Mobs::has_repulsors`]):
+    /// they hold the player farther out than its capsule reaches (a cow's 2.2 m before it), so a
+    /// swing at its head missed. Observed: the client swings at the filter
+    /// `PlayerMeleeAttackFilter` (`FUN_14482b130`, `FUN_144860cd0`), which meets hit volumes and
+    /// no character's capsule (`default.collisionfilters`).
+    pub(super) fn swing_meets_volume(
+        &self,
+        mob: u64,
+        centre: Position,
+        shape: &SweptShape,
+    ) -> bool {
         self.mobs.has_repulsors(mob)
             && self
-                .volumes_at(mob, at)
+                .volumes_at(mob, centre)
                 .iter()
                 .any(|volume| shape.gap_to(volume) <= 0.0)
     }
@@ -2745,7 +2753,7 @@ impl SimWorld {
     pub(super) fn volume_at(&self, number: u64, at: Position) -> Option<MetVolume> {
         let (stands, _) = self.mobs.places(number)?;
         let point = [at.x, at.y, at.z];
-        self.met_volume(number, stands, |volume| {
+        self.met_volume(number, self.mobs.body_centre(number, stands), |volume| {
             volume.gap_to_segment([point, point])
         })
     }

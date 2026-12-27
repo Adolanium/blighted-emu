@@ -2118,16 +2118,31 @@ impl Mobs {
     /// [`Self::body_centre`] of mob `entity` at `place` facing `yaw` (`None`: Unknown, its
     /// place).
     pub fn centre_facing(&self, entity: u64, place: Position, yaw: Option<f32>) -> Position {
-        let Some(yaw) = yaw else {
-            return place;
-        };
+        yaw.map_or(place, |yaw| {
+            body_centre(place, yaw, self.centre_offset_m(entity))
+        })
+    }
+
+    /// The place of mob `entity`, its creature's root, whose body has its middle at `centre`: the
+    /// inverse of [`Self::body_centre`].
+    pub fn root_of_centre(&self, entity: u64, centre: Position) -> Position {
+        self.facing(entity).map_or(centre, |yaw| {
+            body_centre(
+                centre,
+                yaw,
+                self.centre_offset_m(entity).map(|metres| -metres),
+            )
+        })
+    }
+
+    /// How far (right, forward) the middle of the body of mob `entity` is from its place, at its
+    /// model's scale.
+    fn centre_offset_m(&self, entity: u64) -> [f32; 2] {
         let scale = self.model_scale(entity);
-        let offset_m = self
-            .bodies
+        self.bodies
             .body(self.vitals_of(entity), self.asset(entity))
             .offset_m
-            .map(|metres| metres * scale);
-        body_centre(place, yaw, offset_m)
+            .map(|metres| metres * scale)
     }
 
     /// Whether mob `entity` has balls that push a player off ([`MobBodies::repulsors`]).
@@ -7361,6 +7376,8 @@ mod retail_tests {
             "{middle:?}"
         );
         assert_eq!(middle, body_centre(place, yaw, [0.0, AHEAD_M * scale]));
+        let root = mobs.root_of_centre(mob, middle);
+        assert!(root.horizontal_distance(place) < 1e-4, "{root:?}");
     }
 
     #[test]
