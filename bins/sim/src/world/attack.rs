@@ -7107,6 +7107,46 @@ pub(super) mod tests {
         }
     }
 
+    /// Retail's hits of a `NoReaction` row have the flag `08` alone (270 of 270 with no grit on) and
+    /// `10` too when grit holds them (13). They cut a flinch and its count, and leave a stagger alone.
+    #[test]
+    fn a_hit_of_a_no_reaction_row_cuts_a_flinch() {
+        const ROW_FLAGS: u8 = 0x08;
+        const HELD_FLAGS: u8 = 0x18;
+        const LANDS: u64 = 4;
+        const NEXT: u64 = 6;
+        const STUN: u32 = 20;
+        let mut source = crate::combat::test_support::test_source();
+        let row = &mut source.attacks[0];
+        row.impact.no_reaction = true;
+        let quiet = Blow {
+            row: Some(RowKey::of(&row.table, &row.damage_id)),
+            ..counted(0, 0)
+        };
+        let data = Arc::new(crate::world::hit_reaction::test_support::with_reactions(
+            test_data_of(source),
+        ));
+        let count = |first: Blow| {
+            let mut world = reacting_fight();
+            world.combat.data = Arc::clone(&data);
+            let next = counted(0, 0);
+            let hits = [(0, first, None), (LANDS, quiet, None), (NEXT, next, None)];
+            count_after(&mut world, &hits)
+        };
+        assert_eq!(count(counted(0, 0)), 1.0, "the flinch is cut");
+        assert_eq!(count(counted(2, STUN)), 3.0, "the stagger goes on");
+        for (grit, flags) in [(false, ROW_FLAGS), (true, HELD_FLAGS)] {
+            let mut world = reacting_fight();
+            world.combat.data = Arc::clone(&data);
+            let entity = world.player_by_number(1).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.grit = grit;
+            count_after(&mut world, &[(0, quiet, None)]);
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.script.hit.as_ref().expect("the hit").flags(), flags);
+        }
+    }
+
     /// The records after a hit in which retail has its count at 0 again: a flinch 16 (4,963 of
     /// 6,541), a held block 19, a stagger its `HitStun`, a knockdown the record after its marker at
     /// 50. A hit in the record of the end still adds to the count, one 2 records later does not.

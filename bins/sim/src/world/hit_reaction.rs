@@ -164,29 +164,39 @@ impl Grit {
 /// its update. 2 records later a new hit starts at its own cell (24 of 30).
 /// A hit that grit holds starts no reaction: with none on, nothing keeps the count and it is 0 in the
 /// next record (29 of 42 that did not kill, 5 more in their own); one that plays goes on and keeps
-/// it (a flinch with 3 records or more to go ended at once in 2 of 70).
+/// it (a flinch with 3 records or more to go ended at once in 2 of 70). A hit of a `NoReaction` row
+/// starts the light reaction with no clip, which cuts a flinch that plays (62 of 76), but no stagger.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct ReactionCount {
     count: f32,
-    /// When the last reaction ends: the last time a hit adds to the count.
-    until_ms: u64,
+    /// When the last flinch ends. A hit adds to the count until this and [`Self::stagger_until_ms`]
+    /// are over.
+    flinch_until_ms: u64,
+    /// When the last full-body reaction ends.
+    stagger_until_ms: u64,
 }
 
 impl ReactionCount {
     /// No hit since the last dodge.
     pub(super) const NONE: Self = Self {
         count: 0.0,
-        until_ms: 0,
+        flinch_until_ms: 0,
+        stagger_until_ms: 0,
     };
 
-    /// The reaction of the last hit goes on until `until_ms`.
-    fn lasts_until(&mut self, until_ms: u64) {
-        self.until_ms = self.until_ms.max(until_ms);
+    /// The flinch of the last hit goes on until `until_ms`.
+    fn flinches_until(&mut self, until_ms: u64) {
+        self.flinch_until_ms = self.flinch_until_ms.max(until_ms);
+    }
+
+    /// The full-body reaction of the last hit goes on until `until_ms`.
+    fn staggers_until(&mut self, until_ms: u64) {
+        self.stagger_until_ms = self.stagger_until_ms.max(until_ms);
     }
 
     /// The count that a hit at `now_ms` adds to.
     fn at(self, now_ms: u64) -> f32 {
-        if now_ms <= self.until_ms {
+        if now_ms <= self.flinch_until_ms.max(self.stagger_until_ms) {
             self.count
         } else {
             0.0
@@ -210,7 +220,8 @@ struct HitFacts {
     blocked: bool,
     /// The block took the last stamina.
     depleted: bool,
-    /// It plays no reaction (flag `08`): grit holds it, or the script says so.
+    /// It plays no reaction (flag `08`): grit holds it, its row has `NoReaction`, or the script
+    /// says so.
     no_reaction: bool,
     /// Grit is on with a value above 0.
     grit_holds: bool,
@@ -273,6 +284,12 @@ impl CageWorld for HitAnswers<'_> {
 }
 
 impl HitFacts {
+    /// Whether it starts the light reaction with no clip, which cuts a flinch that plays
+    /// (`FUN_142178e50`).
+    fn cuts_flinch(self) -> bool {
+        self.no_reaction && !self.grit_holds && !self.uninterruptible
+    }
+
     /// The full-body action a hit of `power_level` starts; `None`: none (an upper-body shake
     /// or nothing).
     fn action(self, power_level: u32) -> Option<ReactionAction> {
@@ -384,7 +401,9 @@ impl SimWorld {
         let grit_left = grit_on.then(|| vitals.grit.take(blow.stagger, now_ms));
         let grit_value = vitals.grit.value_at(now_ms);
         let grit_holds = grit_left.is_some_and(|left| left > 0.0);
-        let no_reaction = grit_holds || reactions_off;
+        let impact_row = blow.row.and_then(|row| Some((row, data.impact(row)?)));
+        let row_reacts = impact_row.is_none_or(|(_, impact)| !impact.no_reaction);
+        let no_reaction = grit_holds || reactions_off || !row_reacts;
         // The script runner's damage tests read every hit ([`Damage`]): its side in degrees
         // clockwise of the facing (`IfDamagedByAngle`: `damaged_right` is 45 to 135), its grit
         // (`m_setNoReactionWhenActive`: grit that holds plays no reaction). The sim marks no head
@@ -418,15 +437,16 @@ impl SimWorld {
         let breakout = vitals.reaction_count.at(now_ms) + blow.breakout;
         vitals.reaction_count.count = breakout;
         if no_reaction {
-            // no reaction starts: the script hears the hit in the next record and drops the count
-            vitals
-                .reaction_count
-                .lasts_until(now_ms + u64::from(INPUT_RECORD_MS));
+            // no reaction plays: the script hears the hit in the next record and drops the count
+            let count = &mut vitals.reaction_count;
+            if hit.cuts_flinch() {
+                count.flinch_until_ms = 0;
+            }
+            count.flinches_until(now_ms + u64::from(INPUT_RECORD_MS));
         }
         // The row of the reaction table: the first whose power level and tests hold, each test
         // with the runner's answer ([`HitAnswers`]).
         let row = {
-            let impact_row = blow.row.and_then(|row| Some((row, data.impact(row)?)));
             let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                 return;
             };
@@ -524,7 +544,7 @@ impl SimWorld {
             // `UpperBodyReaction`: it plays its whole fragment
             let end_after_ms = entry.length_ms;
             if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
-                vitals.reaction_count.lasts_until(now_ms + end_after_ms);
+                vitals.reaction_count.flinches_until(now_ms + end_after_ms);
             }
             tracing::debug!(
                 player = number,
@@ -543,7 +563,7 @@ impl SimWorld {
             return;
         };
         // the count goes on a record longer than the reaction on the wire
-        vitals.reaction_count.lasts_until(now_ms + stun_ms);
+        vitals.reaction_count.staggers_until(now_ms + stun_ms);
         tracing::debug!(
             player = number,
             fragment = row.fragment,

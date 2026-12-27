@@ -1088,6 +1088,8 @@ pub struct ImpactRow {
     pub blocked: Impact,
     /// A crit's.
     pub crit: Impact,
+    /// `NoReaction`: a player plays no reaction to it.
+    pub no_reaction: bool,
 }
 
 /// How a hit moves and stuns its target.
@@ -1155,6 +1157,7 @@ impl ImpactRow {
                 row.crit_impact_decay_rate,
                 row.crit_hit_stun,
             ),
+            no_reaction: row.no_reaction == Some(true),
         }
     }
 
@@ -2764,6 +2767,7 @@ mod tests {
             hit: along(hit),
             blocked: along(blocked),
             crit: along(crit),
+            no_reaction: false,
         };
         let brute = row(-5.0, 0.0, -5.0);
         assert!((brute.of_hit(false, true).pull_m() - 5.0).abs() < 1e-9);
@@ -2771,6 +2775,21 @@ mod tests {
         let wind_chill = row(15.0, 12.0, 15.0);
         assert!(wind_chill.of_hit(false, false).pull_m().abs() < 1e-9);
         assert_eq!(wind_chill.of_hit(true, false), along(12.0), "a push");
+    }
+
+    /// Build 25810808: 684 of 4,924 damage rows have `NoReaction`, as `Undead_GraveDigger_Siphon`.
+    #[test]
+    fn an_impact_knows_a_row_with_no_reaction() {
+        let no_reaction = |cell: Option<bool>| {
+            let row: DamageData = serde_json::from_value(serde_json::json!({
+                "damage_id": "Undead_GraveDigger_Siphon",
+                "no_reaction": cell,
+            }))
+            .expect("a row");
+            ImpactRow::of_row(0, &row).no_reaction
+        };
+        assert!(no_reaction(Some(true)));
+        assert!(!no_reaction(Some(false)) && !no_reaction(None));
     }
 
     #[test]
