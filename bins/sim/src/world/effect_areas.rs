@@ -1076,7 +1076,9 @@ mod tests {
             let recap = messages_to(&world.take_messages(), PLAYER)
                 .into_iter()
                 .find_map(|message| match message {
-                    ServerMessage::DeathRecap(recap) => Some((recap.killer_name, recap.tail)),
+                    ServerMessage::DeathRecap(recap) => {
+                        Some((recap.killer_name, recap.killing_effect))
+                    }
                     _ => None,
                 });
             let named = skips.then(|| (Vec::new(), lowercase_crc32(PIT)));

@@ -38,10 +38,12 @@ use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::appearance::PlayerIconData;
 use nw_messages::paperdoll::slot;
+use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AdjustFxScriptsMsg, CombatEffectMsg, DamageDealtMsg, DamageItem, DeathRecapMsg, FacetHeader,
-    HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, ServerMessage,
+    HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, PlayerLook, ServerMessage,
     SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
 };
 use nw_sim_core::tick::nearest_ms;
@@ -49,12 +51,14 @@ use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
     mob_hit, player_hit, structure_armor_share, weapon_damage_scale,
 };
+use uuid::Uuid;
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY};
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
 use super::encounter_roots::EncounterObjects;
-use super::gear::{ItemReason, unix_ns};
+use super::game_event_log::PVP_XP;
+use super::gear::{Gear, ItemReason, KillingWeapon, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, SwingMoment,
@@ -129,6 +133,7 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
 
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
+const MS_PER_SECOND: u64 = 1000;
 /// the armor of a fort structure (`PhysicalArmorRatingOverride` and `ElementalArmorRatingOverride`
 /// of every `SiegeWeapon` row of `VitalsData`)
 const STRUCTURE_ARMOR: f64 = 1_162.0;
@@ -218,9 +223,23 @@ pub(super) struct Vitals {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Killer {
     pub(super) number: u64,
-    /// The name of a player: it can be on another sim, or gone, when the player that it put down
-    /// dies.
-    player: Option<GhostName>,
+    /// What the recap shows of a player.
+    player: Option<PlayerKiller>,
+}
+
+/// What a death recap shows of the player who killed, taken at the hit: it can be on another sim,
+/// or gone, when the player that it put down dies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PlayerKiller {
+    name: GhostName,
+    /// `None` for one that was handed on and is not seen.
+    character: Option<Uuid>,
+    icon: PlayerIconData,
+    /// Its company; `None` too for a player of another sim, whose copy does not name it.
+    company: Option<[u8; RAW_ID_LEN]>,
+    /// `None` too for a player of another sim.
+    weapon: Option<KillingWeapon>,
+    pvp_rank: u16,
 }
 
 /// A player's life: at death's door it has no health but is not dead yet.
@@ -2475,11 +2494,12 @@ impl SimWorld {
         };
         vitals.health.refill();
         vitals.dead_since_ms = None;
-        let number = self
+        let mut player = self
             .world
-            .get::<Player>(entity)
-            .map(|player| player.number)
+            .get_mut::<Player>(entity)
             .ok_or(RespawnRefusal::NotInWorld)?;
+        player.lives_since_ms = Some(self.server_ms);
+        let number = player.number;
         let died_at = self
             .world
             .get::<Body>(entity)
@@ -3197,9 +3217,12 @@ impl SimWorld {
         let row = style.row;
         let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
+        // the recap of a kill names the company: its look comes from the database
+        if let Some(foe) = self.player_by_number(attacker) {
+            self.ask_company_looks(&[foe]);
+        }
         let skips_door = style.effect.is_some_and(|effect| effect.skips_deaths_door);
         let goes_down = !skips_door && self.goes_down(entity, attacker);
-        let killer = self.killer_of(target, attacker);
         let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         let max_health = amount_of(vitals.health.max());
         let finishes = vitals.downed();
@@ -3215,6 +3238,10 @@ impl SimWorld {
             return None;
         }
         let downs = damage == Damage::Killed && !finishes && goes_down;
+        let killer = (damage == Damage::Killed)
+            .then(|| self.killer_of(target, attacker))
+            .flatten();
+        let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         if downs {
             vitals.open_deaths_door(killer, now_ms);
             tracing::debug!(player = target, attacker, "player at death's door");
@@ -3275,24 +3302,47 @@ impl SimWorld {
     fn killer_of(&mut self, target: u64, attacker: u64) -> Option<Killer> {
         (attacker != target).then(|| Killer {
             number: attacker,
-            player: self.player_name(attacker),
+            player: self.player_killer(attacker),
         })
     }
 
-    /// The name of player `number`, of this sim or seen from another one; an empty one when it was
-    /// handed on and is not seen; `None` when it is no player.
-    fn player_name(&mut self, number: u64) -> Option<GhostName> {
+    /// What a recap shows of player `number`, of this sim or seen from another one; nothing but
+    /// that it is a player when it was handed on and is not seen; `None` when it is no player.
+    fn player_killer(&mut self, number: u64) -> Option<PlayerKiller> {
         if spawn_index(number).is_some() {
             return None;
         }
         if let Some(entity) = self.player_by_number(number) {
             let player = self.world.get::<Player>(entity)?;
-            return Some(GhostName::of(&player.name));
+            let pvp = self.content.progression.categorical(PVP_XP);
+            return Some(PlayerKiller {
+                name: GhostName::of(&player.name),
+                character: Some(player.character),
+                icon: player
+                    .look
+                    .as_ref()
+                    .map_or_else(PlayerIconData::default, PlayerIconData::of),
+                company: player.social.company(),
+                weapon: player.gear.as_ref().and_then(Gear::killing_weapon),
+                pvp_rank: pvp.map_or(0, |pvp| pvp.rank_of(player.masteries.experience(pvp)).0),
+            });
         }
-        let seen = self
-            .ghost(number)
-            .and_then(|(_, ghost)| Some(ghost.player.as_ref()?.name));
-        seen.or_else(|| self.player_elsewhere(number).map(|_| GhostName::default()))
+        let seen = self.ghost(number).and_then(|(_, ghost)| {
+            let player = ghost.player.as_ref()?;
+            let look = player.look.map(PlayerLook::of_choices);
+            Some(PlayerKiller {
+                name: player.name,
+                character: Some(player.character),
+                icon: look
+                    .as_ref()
+                    .map_or_else(PlayerIconData::default, PlayerIconData::of),
+                ..PlayerKiller::default()
+            })
+        });
+        seen.or_else(|| {
+            self.player_elsewhere(number)
+                .map(|_| PlayerKiller::default())
+        })
     }
 
     /// Whether player `entity` killed by `attacker` goes down to death's door first: the sim's
@@ -3372,26 +3422,70 @@ impl SimWorld {
         if let Some(departure) = self.departure(entity) {
             self.deaths.push(departure);
         }
-        let recap = DeathRecapMsg {
-            killer_name: self.killer_name(killer),
-            tail: effect.unwrap_or_default(),
-            ..DeathRecapMsg::of(target)
-        };
+        let recap = self.death_recap((entity, target), (killer, effect));
         self.send_reliable(connection, &ServerMessage::DeathRecap(recap));
         self.arena_death(target, attacker);
     }
 
-    /// The name of `killer` in a death recap. Observed (retail, 299 recaps): a mob's text tag, a
-    /// player's name, none for a death without one. A player's recap also flags it as a player and
-    /// names its character, company and weapon; the client then asks a social service for the rest,
-    /// which is not here, and shows a name alone at once.
-    fn killer_name(&self, killer: Option<Killer>) -> Vec<u8> {
-        let Some(Killer { number, player }) = killer else {
-            return Vec::new();
+    /// The death recap of player `target` (`entity`), who died by `killer`, of the damage of
+    /// `effect`. Observed (retail, 299 recaps): a mob gives its text tag only; no killer gives no
+    /// name; a player (8 recaps) gives its name, character, icon, company, `PvP_XP` rank and the
+    /// weapon in its hand, and its client then asks for the player (4150 and 6676, both answered
+    /// here). The time it lived is in whole seconds; its best time is never less. Not known here:
+    /// the best time of the lives before, so this life's goes out.
+    fn death_recap(
+        &self,
+        (entity, target): (Entity, u64),
+        (killer, effect): (Option<Killer>, Option<u32>),
+    ) -> DeathRecapMsg {
+        let since = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.lives_since_ms);
+        let lived_ms = since.map_or(0, |since| self.server_ms.saturating_sub(since));
+        // Days in seconds: f32 holds them.
+        let lived_s = (lived_ms / MS_PER_SECOND) as f32;
+        let recap = DeathRecapMsg {
+            seconds_since_revive: lived_s,
+            best_survival_seconds: lived_s,
+            killing_effect: effect.unwrap_or_default(),
+            ..DeathRecapMsg::of(target)
         };
-        if let Some(name) = player {
-            return name.as_str().into();
+        let Some(killer) = killer else {
+            return recap;
+        };
+        let Some(player) = killer.player else {
+            return DeathRecapMsg {
+                killer_name: self.mob_name(killer.number),
+                ..recap
+            };
+        };
+        let company = player.company.and_then(|id| self.company_look(id));
+        let (guild_name, guild_crest) = company
+            .map_or((recap.guild_name, recap.guild_crest), |look| {
+                (look.name, look.crest)
+            });
+        DeathRecapMsg {
+            killer_name: player.name.as_str().into(),
+            // the client shows the player's screen only with a character
+            by_player: player.character.is_some(),
+            killer_character: player
+                .character
+                .map(|character| character.hyphenated().to_string().into_bytes())
+                .unwrap_or_default(),
+            guild_name,
+            guild_crest,
+            icon: player.icon,
+            killer_pvp_rank: u32::from(player.pvp_rank),
+            weapon: player
+                .weapon
+                .map_or(recap.weapon, |weapon| weapon.descriptor()),
+            ..recap
         }
+    }
+
+    /// The text tag of mob `number` in a death recap; empty for anything without one.
+    fn mob_name(&self, number: u64) -> Vec<u8> {
         let name = self.mobs.vitals_of(number).and_then(|vitals| {
             let category = self.mobs.category_of(number);
             self.content.kill_types.name_of(vitals, category)
@@ -9561,6 +9655,96 @@ pub(super) mod tests {
             Some(&ServerMessage::DeathRecap(DeathRecapMsg::of(1)))
         );
         assert!(matches!(messages[0], ServerMessage::OnDamage(_)));
+    }
+
+    /// Retail (8 recaps of a player's kill): its character, icon, company, PvP rank and the weapon
+    /// in its hand at the hit, also when it has another one at the death.
+    #[test]
+    fn the_recap_of_a_player_s_kill_shows_the_killer() {
+        use crate::world::company_looks::tests::{join_company, listing};
+        use nw_content::deaths_door::DeathsDoorRules;
+        use nw_content::progression::{Progression, ProgressionSource};
+        use nw_messages::LOOK_CHOICES;
+        const KILLER: u64 = 2;
+        const COMPANY: Uuid = Uuid::from_u128(0xc0_ffee);
+        const COMPANY_NAME: &str = "Test Company";
+        const TOP_RANK: i64 = 3;
+        const RANK_XP: u32 = 100;
+        const RANK: u32 = 2;
+        const DOOR_MS: u64 = 120_000;
+        const LOOK: PlayerLook = PlayerLook::of_choices([3; LOOK_CHOICES]);
+        let mut world = fight();
+        join(&mut world, KILLER, MOB_X + 3.0);
+        let pvp = ProgressionSource {
+            id: PVP_XP.to_owned(),
+            max_level: TOP_RANK,
+            auto_rank_up: true,
+            ranks: (0..=TOP_RANK)
+                .map(|rank| (rank, i64::from(RANK_XP)))
+                .collect(),
+        };
+        let progression = Progression::default().with_progressions([pvp]);
+        let content = Arc::make_mut(&mut world.content);
+        content.progression = progression.clone();
+        content.deaths_door = DeathsDoorRules::new((DOOR_MS, 0), &[], None);
+        let killer = world.player_by_number(KILLER).expect("killer");
+        join_company(&mut world, killer, COMPANY);
+        let mut player = world.world.get_mut::<Player>(killer).expect("killer");
+        let gear = gear::tests::gear_with_staff();
+        let weapon = gear.killing_weapon().expect("a weapon").descriptor();
+        player.gear = Some(gear);
+        player.look = Some(LOOK);
+        let pvp = progression.categorical(PVP_XP).expect("the PvP ranks");
+        player.masteries.gain(pvp, RANK_XP * RANK);
+        let (name, character) = (player.name.clone(), player.character);
+
+        world.apply_hit(1, KILLER, LETHAL, 0, NOW);
+        let dead = world.player_by_number(1).expect("player");
+        assert!(world.world.get::<Vitals>(dead).expect("vitals").downed());
+        assert_eq!(world.take_company_reads(), [COMPANY], "asked at the hit");
+        world.companies_read(&[listing(COMPANY, COMPANY_NAME)]);
+        let mut player = world.world.get_mut::<Player>(killer).expect("killer");
+        player.gear = None;
+        world.take_messages();
+        assert!(world.give_up_deaths_door(dead, 1, NOW + 1));
+
+        let look = world.company_look(*COMPANY.as_bytes()).expect("read");
+        let recap = DeathRecapMsg {
+            killer_name: name.into_bytes(),
+            killer_character: character.hyphenated().to_string().into_bytes(),
+            guild_name: COMPANY_NAME.into(),
+            guild_crest: look.crest,
+            icon: PlayerIconData::of(&LOOK),
+            by_player: true,
+            killer_pvp_rank: RANK,
+            weapon,
+            ..DeathRecapMsg::of(1)
+        };
+        let messages = messages_to(&world.take_messages(), 1);
+        assert_eq!(messages.last(), Some(&ServerMessage::DeathRecap(recap)));
+    }
+
+    /// Retail: whole seconds since the last respawn; a revive at death's door does not start them
+    /// again (56 of 56).
+    #[test]
+    fn the_recap_counts_the_life_from_the_respawn_not_from_a_revive() {
+        const LIVED_S: u16 = 90;
+        const PART_MS: u64 = 700;
+        let mut world = dead_fight();
+        let respawned_ms = NOW + MIN_RESPAWN_MS;
+        world.set_server_time(respawned_ms, SERVER_TIME);
+        world
+            .request_respawn(&connection(1), None, respawned_ms)
+            .expect("respawn");
+        let entity = world.player_by_number(1).expect("player");
+        let lived_ms = u64::from(LIVED_S) * MS_PER_SECOND + PART_MS;
+        world.set_server_time(respawned_ms + lived_ms, SERVER_TIME + lived_ms);
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.open_deaths_door(None, respawned_ms + PART_MS);
+        vitals.rise();
+        let recap = world.death_recap((entity, 1), (None, None));
+        assert_eq!(recap.seconds_since_revive, f32::from(LIVED_S));
+        assert!(recap.best_survival_seconds >= recap.seconds_since_revive);
     }
 
     /// A fight whose player died at `NOW`.

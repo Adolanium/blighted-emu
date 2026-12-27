@@ -413,7 +413,9 @@ mod tests {
     use nw_bus::{Ghost, HandoffOffer, Point};
     use nw_content::deaths_door::DeathsDoorRules;
     use nw_formats::objectstream::lowercase_crc32;
+    use nw_messages::ServerMessage;
     use nw_sim_core::test_support::NoGround;
+    use uuid::Uuid;
 
     use super::*;
     use crate::combat::test_support::TEST_MOB;
@@ -425,7 +427,7 @@ mod tests {
     use crate::world::attack::{PLAYER_KILL_EVENT, Vitals};
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, connection, join,
-        named_killers, settings, slot, table, test_spawn, tick,
+        messages_to, named_killers, settings, slot, table, test_spawn, tick,
     };
     use crate::world::{Player, replica};
 
@@ -645,7 +647,17 @@ mod tests {
         named_killers(&mut world, FOE);
         let foe = world.player_by_number(FOE).expect("foe");
         assert!(world.give_up_deaths_door(foe, FOE, NOW + 1));
-        assert_eq!(named_killers(&mut world, FOE), [replica::tests::NAME]);
+        let recap = messages_to(&world.take_messages(), FOE)
+            .into_iter()
+            .find_map(|message| match message {
+                ServerMessage::DeathRecap(recap) => Some(recap),
+                _ => None,
+            })
+            .expect("a recap");
+        let character = Uuid::from_bytes(replica::tests::source().character).to_string();
+        assert_eq!(recap.killer_name, replica::tests::NAME.as_bytes());
+        assert_eq!(recap.killer_character, character.as_bytes());
+        assert!(recap.by_player);
     }
 
     /// A player who got up again has no killer: what kills it next does not count for the first.

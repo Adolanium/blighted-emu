@@ -1304,6 +1304,9 @@ struct Player {
     public_states: PublicStates,
     /// Server time of the first own state, the start of the own clock.
     own_spawned_ms: Option<u64>,
+    /// Server time of its last respawn or arrival. A revive does not count (retail, 56 of 56
+    /// revives at death's door).
+    lives_since_ms: Option<u64>,
     /// Moves of the player by the server so far.
     teleports: u8,
     /// Sim changes of the player since its first own state.
@@ -2736,6 +2739,7 @@ impl SimWorld {
             player.mount.go_on_from(motion.mount);
             if let Some(own) = motion.own {
                 player.own_spawned_ms = Some(own.spawn_ms);
+                player.lives_since_ms = Some(own.lives_since_ms);
                 player.state_number = own
                     .number
                     .map(|(number, since_ms)| StateNumber { number, since_ms });
@@ -6342,6 +6346,7 @@ impl SimWorld {
                         PublicStates::default()
                     }),
                     own_spawned_ms: None,
+                    lives_since_ms: None,
                     teleports: 0,
                     migrations: 0,
                     encumbered: false,
@@ -7014,6 +7019,7 @@ impl Neighbourhood<'_> {
                     player.own_extras = replica::ExtrasEcho::after_card(OWN_MIGRATION_EXTRAS);
                 } else {
                     player.own_spawned_ms = Some(self.server_time);
+                    player.lives_since_ms = Some(self.server_time);
                     player.slayer.spawned();
                     player.own_extras = replica::ExtrasEcho::after_card(OWN_SPAWN_EXTRAS);
                 }
@@ -7993,6 +7999,7 @@ fn handoff_offer(
             mount: player.mount.carried_motion(),
             own: player.own_spawned_ms.map(|spawn_ms| OwnStream {
                 spawn_ms,
+                lives_since_ms: player.lives_since_ms.unwrap_or(spawn_ms),
                 number: player
                     .state_number
                     .map(|state| (state.number, state.since_ms)),
@@ -17678,6 +17685,7 @@ pub(crate) mod tests {
         if let Some(motion) = offer.motion.as_mut() {
             motion.own = Some(OwnStream {
                 spawn_ms: SERVER_TIME,
+                lives_since_ms: SERVER_TIME,
                 number: None,
                 teleports: 0,
                 migrations: 0,

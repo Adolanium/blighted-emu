@@ -780,6 +780,8 @@ pub struct OwnStream {
     /// The server time of the client's first own state (ms since 2000-01-01): the own clock
     /// starts there.
     pub spawn_ms: u64,
+    /// The server time of its last respawn or arrival, for the time it lived in a death recap.
+    pub lives_since_ms: u64,
     /// The number of the newest own state and the server time of the first state with it, when
     /// the client numbers its input records.
     pub number: Option<(u16, u64)>,
@@ -3091,6 +3093,7 @@ mod tests {
                 },
                 own: Some(OwnStream {
                     spawn_ms: 850_000_000_000,
+                    lives_since_ms: 850_000_030_000,
                     number: Some((25_951, 850_000_060_000)),
                     teleports: 3,
                     migrations: 17,

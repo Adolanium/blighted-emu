@@ -11,9 +11,13 @@ use nw_content::artifacts::ArtifactKind;
 use nw_content::carry_bonus::CarryBonuses;
 use nw_content::starter::{EquipSlot, KitItem, StarterKits};
 use nw_formats::mannequin::AmmoLoad;
+use nw_formats::objectstream::lowercase_crc32;
 
 use crate::config::StartTool;
-use nw_messages::items::{SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED};
+use nw_messages::item_descriptor::ItemDescriptor;
+use nw_messages::items::{
+    PERK_SLOTS, SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED,
+};
 use nw_messages::paperdoll::slot;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -226,6 +230,29 @@ struct Stack {
     artifact: Option<ArtifactKind>,
     /// Equipping this item binds it to its wearer (`MasterItemDefinitions.BindOnEquip`).
     bind_on_equip: bool,
+}
+
+/// The weapon a player killed with. Copied at the hit: the killer can change it before a downed
+/// player dies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KillingWeapon {
+    /// CRC-32 of the lowercase item id.
+    item: u32,
+    gear_score: u16,
+    /// CRC-32 of each lowercase perk id, 0 for an empty slot.
+    perks: [u32; PERK_SLOTS],
+}
+
+impl KillingWeapon {
+    /// It as the recap's descriptor: one item with its perks.
+    pub(super) fn descriptor(&self) -> ItemDescriptor {
+        let perks = self.perks.into_iter().filter(|perk| *perk != 0);
+        ItemDescriptor {
+            gear_score: self.gear_score,
+            perks: perks.collect(),
+            ..ItemDescriptor::of(self.item, 1)
+        }
+    }
 }
 
 /// Why an equip request was refused.
@@ -729,10 +756,31 @@ impl Gear {
     /// worn main-hand item of the lowest option slot (Inferred: retail's first island hits are
     /// the slot 24 weapon's).
     pub(super) fn main_weapon(&self) -> Option<(&str, u32)> {
+        let stack = self.held_stack()?;
+        Some((stack.item_id.as_str(), stack.item.gear_score))
+    }
+
+    /// The weapon in the hand as a death recap shows it.
+    pub(super) fn killing_weapon(&self) -> Option<KillingWeapon> {
+        let stack = self.held_stack()?;
+        let mut perks = [0; PERK_SLOTS];
+        for (slot, perk) in perks.iter_mut().zip(&stack.perks) {
+            *slot = lowercase_crc32(perk);
+        }
+        Some(KillingWeapon {
+            item: lowercase_crc32(&stack.item_id),
+            gear_score: u16::try_from(stack.item.gear_score).unwrap_or(u16::MAX),
+            perks,
+        })
+    }
+
+    /// The item of the option slot in the hand ([`Self::held_option`]).
+    fn held_stack(&self) -> Option<&Stack> {
         let held = self.held_option()?;
-        self.main_hand()
+        let mut stacks = self.main_hand();
+        stacks
             .find(|(slot_id, _)| *slot_id == held)
-            .map(|(_, stack)| (stack.item_id.as_str(), stack.item.gear_score))
+            .map(|(_, stack)| stack)
     }
 
     /// The main-hand option slot in the hand: the drawn one when it holds a weapon, else the
@@ -2010,6 +2058,29 @@ pub(crate) mod tests {
         )
         .expect("staff");
         gear
+    }
+
+    /// Retail (a player's kill in a shared retail capture): the item, its gear score and the
+    /// CRC-32 of each perk, quantity 1.
+    #[test]
+    fn a_killing_weapon_has_its_perks_and_gear_score() {
+        const SCORE: u32 = 800;
+        const PERKS: [&str; 2] = ["PerkID_Weapon_Test", "PerkID_Gem_Test"];
+        let mut gear = gear_with_staff();
+        let held = gear.held_option().expect("a weapon");
+        let stack = gear
+            .worn
+            .iter_mut()
+            .find(|(slot_id, _)| *slot_id == held)
+            .and_then(|(_, stack)| stack.as_mut())
+            .expect("worn");
+        stack.item.gear_score = SCORE;
+        stack.perks = PERKS.map(str::to_owned).to_vec();
+        let item = lowercase_crc32(&stack.item_id);
+        let shown = gear.killing_weapon().expect("a weapon").descriptor();
+        assert_eq!((shown.item_crc, shown.quantity), (item, 1));
+        assert_eq!(u32::from(shown.gear_score), SCORE);
+        assert_eq!(shown.perks, PERKS.map(lowercase_crc32));
     }
 
     #[test]
