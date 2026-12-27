@@ -1191,6 +1191,20 @@ impl StatusEffectRules {
     }
 }
 
+/// `BaseDuration` is 0 or not set.
+fn is_instant(row: &EffectSourceRow) -> bool {
+    row.base_duration_s
+        .is_none_or(|seconds| seconds.abs() < f64::EPSILON)
+}
+
+/// an instant share of one hit with a `DurationMax` pays once, at its first change
+fn one_payment_s(row: &EffectSourceRow) -> Option<f64> {
+    let once = is_instant(row)
+        && row.hit_share.is_some_and(|share| share != 0.0)
+        && row.duration_max_s.is_some();
+    once.then(|| row.delay_s.unwrap_or(0.0).max(0.0))
+}
+
 /// The rule of `row`, the effect of CRC-32 `crc` and wire key `key`.
 fn rule(
     row: &EffectSourceRow,
@@ -1211,10 +1225,8 @@ fn rule(
         id: row.status_id.clone(),
         crc,
         key,
-        duration_ms: positive_ms(row.base_duration_s),
-        instant: row
-            .base_duration_s
-            .is_none_or(|seconds| seconds.abs() < f64::EPSILON),
+        duration_ms: positive_ms(row.base_duration_s).or_else(|| one_payment_s(row).map(ms)),
+        instant: is_instant(row),
         duration_max_ms: positive_ms(row.duration_max_s),
         // a rate that rounds to 0 ms would tick forever
         tick_ms: positive_ms(row.tick_s).filter(|ms| *ms > 0),
@@ -1440,6 +1452,26 @@ mod tests {
         assert!(instant("Sanctuary"), "no BaseDuration");
         assert!(!instant("AI_Bleed_9"), "timed");
         assert!(!instant("EquipLoad_CCDurReduction_Heavy"), "-1: no end");
+    }
+
+    #[test]
+    fn a_share_of_one_hit_with_a_most_duration_is_paid_once() {
+        const DISEASE: &str = "Status_Conqueror_Flail_DiseaseConsumption";
+        const DELAY_MS: u64 = 1_000;
+        let mut source = source();
+        // The retail row (`javelindata_statuseffects_conquerersitems`).
+        let disease = EffectSourceRow {
+            duration_max_s: Some(1.0),
+            delay_s: Some(1.0),
+            tick_s: Some(1.0),
+            hit_share: Some(-0.3),
+            ..row(DISEASE)
+        };
+        source.effects.push(disease);
+        let rules = StatusEffectRules::build(source);
+        let rule = rules.by_id(DISEASE).expect("rule");
+        assert_eq!(rule.duration_ms, Some(DELAY_MS), "over at its first change");
+        assert!(rule.instant);
     }
 
     #[test]
