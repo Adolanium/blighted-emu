@@ -3326,11 +3326,11 @@
               "proof": "tests"
             },
             {
-              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (2026-12-27, written, not built and not tested). An effect that no hit gave takes no armor, as on retail.",
+              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (2026-12-27, written, not built and not tested). An effect that no hit gave takes no armor, as on retail. It stays right when the creature is gone, and thorns give back a share of the player's own hit.",
               "proof": "code"
             },
             {
-              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start of a level stays off.",
+              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm.",
               "proof": "code"
             },
             {
@@ -3476,7 +3476,11 @@
               "proof": "code"
             },
             {
-              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (2026-12-27, written, not built and not tested). Retail: 143 of 150 deaths. Not done: the weapon, the effect, the company and the rank in the recap.",
+              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (2026-12-27, written, not built and not tested). Retail: 143 of 150 deaths.",
+              "proof": "code"
+            },
+            {
+              "check": "The death recap of a player who was killed by a player shows the name, the company and its crest, the icon, the PvP rank and the weapon with its perks, and how long the player lived since the last respawn (2026-12-27, written, not built and not tested). Not done: the best survival time is not saved, and a killer in the area of another server shows no company, weapon or rank. The PvP rank is always 0 until the PvP track gives ranks.",
               "proof": "code"
             },
             {
@@ -6425,6 +6429,10 @@
               "proof": "tests"
             },
             {
+              "check": "Things that a creature's spell puts down in a mutated run, such as the cores of the corrupted naga, keep their plain health, as in two retail runs (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
               "check": "An expedition player whose connection ends keeps its place in the run's lists with the active bit off, and gets the bit back when it comes again, as retail does with the player's online state (2026-11-13, tests only).",
               "proof": "tests"
             },
@@ -6654,6 +6662,18 @@
             },
             {
               "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (2026-12-27, written, not built and not tested). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss.",
+              "proof": "code"
+            },
+            {
+              "check": "No timed stage of an instance is won or lost while all its players are dead (2026-12-27, written, not built and not tested). This is our choice: no recording shows it.",
+              "proof": "code"
+            },
+            {
+              "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (2026-12-27, written, not built and not tested).",
               "proof": "code"
             }
           ]
@@ -8301,5 +8321,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-27",
-  "lastCommit": "46b7c641"
+  "lastCommit": "50200263"
 }
