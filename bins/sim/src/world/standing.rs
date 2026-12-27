@@ -333,12 +333,7 @@ impl SimWorld {
         if areas.is_empty() {
             return Vec::new();
         }
-        let friends = if ground.friends {
-            self.friend_places(holder.entity)
-        } else {
-            Vec::new()
-        };
-        friends
+        self.friend_places(holder.entity)
             .into_iter()
             .map(|(friend, at, _)| (Entity::from_bits(friend), at))
             .chain([(holder.entity, holder.at)])
