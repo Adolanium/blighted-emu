@@ -984,7 +984,15 @@ impl SimWorld {
         component: u64,
         state: impl FnOnce(u64) -> TimelineState,
     ) {
-        let number = thing.number;
+        let shown = timeline_version(self.members_of_thing(thing.number));
+        let version = shown.max(timeline_version(&done.states)) + 1;
+        if let Some(member) = timeline_member(component, &state(version)) {
+            put_member(&mut done.states, member);
+        }
+    }
+
+    /// the states that the clients have of `number`; none for a mob
+    pub(super) fn members_of_thing(&self, number: u64) -> &[BundleMember] {
         let members = if EncounterRoots::is_root(number) {
             self.encounter_roots.members(number)
         } else if EncounterObjects::is_object(number) {
@@ -992,15 +1000,11 @@ impl SimWorld {
         } else {
             self.stations.members(number)
         };
-        let shown = timeline_version(members.unwrap_or_default());
-        let version = shown.max(timeline_version(&done.states)) + 1;
-        if let Some(member) = timeline_member(component, &state(version)) {
-            put_member(&mut done.states, member);
-        }
+        members.unwrap_or_default()
     }
 
     /// the clients get the new `states` of `number`; a mob shows none
-    fn show_states(&mut self, number: u64, states: Vec<BundleMember>) {
+    pub(super) fn show_states(&mut self, number: u64, states: Vec<BundleMember>) {
         if states.is_empty() {
             return;
         }

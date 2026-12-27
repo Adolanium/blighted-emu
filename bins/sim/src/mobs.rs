@@ -999,7 +999,8 @@ pub struct Mobs {
     /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
     /// table, row))
     self_hits: Vec<(u64, (String, String))>,
-    /// The beams the mobs' trees switched since the last [`Mobs::take_beam_orders`].
+    /// The beams the trees of the mobs and the objects switched since the last
+    /// [`Mobs::take_beam_orders`].
     beam_orders: Vec<(u64, BeamOrder)>,
     /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
     launch_orders: Vec<(u64, Position)>,
@@ -1215,8 +1216,6 @@ struct Step {
     status_changes: Vec<(NameId, bool)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
-    /// The beams its tree switched.
-    beams: Vec<BeamOrder>,
     /// its reset ended
     reset: bool,
 }
@@ -1320,7 +1319,6 @@ impl TickView<'_> {
             status_changes: Vec::new(),
             casts: Vec::new(),
             self_hits: Vec::new(),
-            beams: Vec::new(),
             reset: false,
         };
         if let Mind::Tree(mind) = &mob.mind
@@ -1386,7 +1384,6 @@ impl TickView<'_> {
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
         step.self_hits = thought.self_hits;
-        step.beams = thought.beams;
         step.hits = thought
             .hits
             .into_iter()
@@ -3047,8 +3044,6 @@ impl Mobs {
                 .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
-            self.beam_orders
-                .extend(step.beams.into_iter().map(|order| (mob, order)));
             intents.extend(step.hits);
             if let Some(target) = step.acquired {
                 acquired.push((step.index, target));
@@ -3247,7 +3242,7 @@ impl Mobs {
         std::mem::take(&mut self.status_changes)
     }
 
-    /// The beams the mobs' trees switched since the last call: (mob, order).
+    /// The beams the trees switched since the last call: (mob or object, order).
     pub fn take_beam_orders(&mut self) -> Vec<(u64, BeamOrder)> {
         std::mem::take(&mut self.beam_orders)
     }
@@ -3280,10 +3275,9 @@ impl Mobs {
             .as_ref()
     }
 
-    /// The beam `name` of the slice of mob `entity`, when it runs a tree.
+    /// The beam `name` of the slice of mob or object `entity`, when it runs a tree.
     pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
-        let arch = self.ai.arch(self.tree(entity)?.archetype())?;
-        arch.beams.iter().find(|beam| beam.name == name)
+        self.beams(entity).iter().find(|beam| beam.name == name)
     }
 
     /// the hits of mobs on themselves since the last call: (mob, (damage table, row))

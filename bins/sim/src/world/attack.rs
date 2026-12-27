@@ -638,6 +638,8 @@ pub(super) struct MobHitStyle {
     forced: bool,
     /// A beam's hit: it names no place of its attacker ([`super::mob_beams`]).
     beam: bool,
+    /// the thing of the mob that it names as its attacker, in place of the mob
+    pub(super) thing: Option<u64>,
 }
 
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
@@ -689,6 +691,7 @@ impl MobHitStyle {
         breakout: 0.0,
         forced: false,
         beam: false,
+        thing: None,
     };
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
@@ -1317,6 +1320,7 @@ impl SimWorld {
             row: Some(row_key),
             ranged: false,
             beam: false,
+            thing: None,
             blockable: row.blockable,
             category: row.category,
             power_level: mods.power_level.unwrap_or(row.power_level),
@@ -3154,10 +3158,11 @@ impl SimWorld {
             attacker_at,
             items,
         };
-        self.send_reliable(
-            connection.clone(),
-            &ServerMessage::OnDamage(OnDamageMsg::melee(target, &melee)),
-        );
+        let mut told = OnDamageMsg::melee(target, &melee);
+        if let Some(thing) = style.thing {
+            told.u64_c = self.facet_of(thing);
+        }
+        self.send_reliable(connection.clone(), &ServerMessage::OnDamage(told));
         if damage == Damage::Hurt || downs {
             return Some(AttackOutcome::Hit { target, amount });
         }
@@ -3787,6 +3792,7 @@ impl SimWorld {
                 breakout: row.stun_breakout as f32,
                 forced: row.forced,
                 beam: strike.beam_block.is_some(),
+                thing: None,
             };
         }
         let mob = intent.mob;
@@ -3827,6 +3833,7 @@ impl SimWorld {
             breakout: row.stun_breakout as f32,
             forced: row.forced,
             beam: false,
+            thing: None,
         }
     }
 

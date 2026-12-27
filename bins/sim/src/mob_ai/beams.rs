@@ -26,7 +26,8 @@ pub struct BeamOrder {
 /// How a beam that goes on aims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeamAim {
-    /// `AimMode`: 1 the target, 2 straight ahead, 5 along its bone, 6 a walk after the target.
+    /// `AimMode`: 1 the target, 2 straight ahead, 3 a walk along a line, 5 along its bone, 6 a walk
+    /// after the target, 7 a circle.
     pub mode: u32,
     /// The mob or player it aims at.
     pub target: Option<u64>,

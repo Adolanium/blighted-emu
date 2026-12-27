@@ -234,6 +234,8 @@ pub(super) struct RowHit<'a> {
     pub beam_block: Option<f32>,
     /// A block does not stop it, whatever its row says.
     pub unblockable: bool,
+    /// the thing of the mob that the hit names in its place
+    pub thing: Option<u64>,
 }
 
 impl<'a> RowHit<'a> {
@@ -245,6 +247,7 @@ impl<'a> RowHit<'a> {
             base_damage: None,
             beam_block: None,
             unblockable: false,
+            thing: None,
         }
     }
 
@@ -834,6 +837,7 @@ impl SimWorld {
         let defender = self.player_by_number(target);
         let (amount, mut style, _) = self.mob_intent_hit(&intent, None, defender)?;
         style.blockable &= !row.unblockable;
+        style.thing = row.thing;
         self.land_mob_hit(target, mob, amount, style, now_ms)
     }
 

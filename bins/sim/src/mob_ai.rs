@@ -11060,6 +11060,7 @@ mod tests {
             length_m: 100.0,
             radius_m: 0.25,
             speed_mps: 4.0,
+            line_m: [[0.0; 2]; 2],
             delay_ms: 0,
             stopped_by_walls: true,
             hit: None,

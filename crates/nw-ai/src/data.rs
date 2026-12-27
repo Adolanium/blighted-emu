@@ -846,8 +846,11 @@ pub struct Beam {
     pub length_m: f32,
     /// `m_radius`.
     pub radius_m: f32,
-    /// `m_beamSpeed`: how fast the end of a beam that follows its target walks.
+    /// `m_beamSpeed`: how fast its end walks after its target or along its line.
     pub speed_mps: f32,
+    /// `m_lineStartPointOffset` and `m_lineDestinationPointOffset`: where its end walks from and
+    /// to, metres to the side and along the way from the caster to the beam.
+    pub line_m: [[f32; 2]; 2],
     /// `m_startDelayMs`.
     pub delay_ms: u32,
     /// Its collision filter meets the walls and the ground.

@@ -7,7 +7,7 @@
 //! the thing tagged `YonasCore`, and the core's tree shoots at three things tagged
 //! `MagicLocation`. So these stay objects: no hit, no kill and no corpse comes from them.
 
-use nw_ai::data::{OwnLink, SliceTriggerRef};
+use nw_ai::data::{Beam, BeamSource, OwnLink, SliceTriggerRef};
 use nw_ai::value::NameId;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::spell_slices::SliceMark;
@@ -16,7 +16,7 @@ use nw_sim_core::{Ground, Position, Seen, weighted};
 
 use super::{Mobs, PlayerGrid, position_of, ring, seen_of};
 use crate::mob_ai::{
-    BroughtThing, MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind,
+    BeamOrder, BroughtThing, MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind,
 };
 
 /// the entity numbers of [`PLACED_MARKS`]
@@ -157,6 +157,8 @@ pub(super) struct Sent {
     /// the slice asset of each thing whose clip ended
     pub(super) let_go: Vec<[u8; ASSET_ID_LEN]>,
     pub(super) creatures: Vec<BroughtThing>,
+    /// the beams that it switched
+    pub(super) beams: Vec<BeamOrder>,
 }
 
 impl Sent {
@@ -172,6 +174,7 @@ impl Sent {
             things: std::mem::take(&mut thought.things),
             let_go: std::mem::take(&mut thought.let_go),
             creatures: std::mem::take(&mut thought.creatures),
+            beams: std::mem::take(&mut thought.beams),
         }
     }
 }
@@ -482,6 +485,8 @@ impl Mobs {
         }
         self.launch_orders
             .extend(sent.launches.into_iter().map(|at| (from, at)));
+        self.beam_orders
+            .extend(sent.beams.into_iter().map(|order| (from, order)));
         for order in sent.calls {
             self.call(from, order);
         }
@@ -603,6 +608,39 @@ impl Mobs {
             Some(object) => object.mind.as_ref(),
             None => self.tree(entity),
         }
+    }
+
+    /// whether object `entity` stands and has a tree
+    pub fn thinks(&self, entity: u64) -> bool {
+        let object = self.objects.get(&entity);
+        object.is_some_and(|object| object.mind.is_some())
+    }
+
+    /// whether a thing of slice `asset` has a tree and beams for it
+    pub fn shoots_beams(&self, asset: &[u8; ASSET_ID_LEN]) -> bool {
+        self.ai.archetype_of(asset).is_some_and(|archetype| {
+            let arch = self.ai.arch(archetype);
+            self.ai.has_tree(archetype) && arch.is_some_and(|arch| !arch.beams.is_empty())
+        })
+    }
+
+    /// the beams of the slice of mob or object `entity`, when it runs a tree
+    pub fn beams(&self, entity: u64) -> &[Beam] {
+        let arch = self
+            .mind(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()));
+        arch.map_or(&[][..], |arch| arch.beams.as_slice())
+    }
+
+    /// where `beam` of mob or object `entity` starts at `now_ms`, in its own space
+    pub fn beam_source(&self, entity: u64, beam: &Beam, now_ms: u64) -> Option<BeamSource> {
+        Some(self.mind(entity)?.beam_source(beam, now_ms))
+    }
+
+    /// whom the beams of mob or object `entity` aim at: its own target, else the one of its mob
+    pub fn aims_at(&self, entity: u64) -> Option<u64> {
+        let own = self.mind(entity).and_then(TreeMind::target);
+        own.or_else(|| self.target(self.master_of(entity)))
     }
 }
 

@@ -1331,9 +1331,13 @@ impl SimWorld {
             self.add_spell_thing(caster, &spawned, (health, born));
         }
         let walks = tree_thing(&slice.asset).is_some_and(|thing| thing.walks);
-        if let Some(by) = area.made_by.filter(|_| !walks) {
+        let maker = area.made_by.filter(|_| !walks);
+        let shoots =
+            matches!(area.caster, AreaCaster::Mob { .. }) && self.mobs.shoots_beams(&slice.asset);
+        if let Some(by) = maker.or_else(|| shoots.then_some(area.source)) {
             self.tree_thing_joins(spawned.number, by, area, &slice);
-        } else if !area.spell.attach_to_owner {
+        }
+        if maker.is_none() && !area.spell.attach_to_owner {
             let place = (area.centre, area.yaw);
             self.add_spell_walker(spawned.number, &slice, place, now_ms);
             self.cast_start_effects(spawned.number, area, &slice, now_ms);
@@ -1757,7 +1761,10 @@ impl SimWorld {
         now_ms: u64,
     ) {
         let effects = area.spell.status_effects.clone();
-        let own_row_beats = area.pulses_own_row();
+        let own_row_beats = area.pulses_own_row()
+            || area
+                .entity
+                .is_some_and(|thing| !self.mobs.beams(thing).is_empty());
         for player in inside {
             let Some(number) = self
                 .world
@@ -1769,7 +1776,7 @@ impl SimWorld {
             let first = !area.hit.contains(&number);
             if first {
                 area.hit.push(number);
-                // a volume with a beat gives that hit
+                // a volume with a beat gives that hit, or the beam of its thing
                 let row = area.spell.damage_row.as_deref().filter(|_| !own_row_beats);
                 let hurt = match row.zip(table) {
                     Some((row, table)) => {
