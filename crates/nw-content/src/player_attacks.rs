@@ -252,7 +252,7 @@ pub struct BasicAttack {
     /// that reads the character's state or they say different hits, in file order (a clip without
     /// a condition is a `True` case): it hits as the first whose condition holds as it starts,
     /// and not at all when none holds ([`BasicAttack::pick_case`]); its own row, hit and shot are
-    /// the first case's. A script's shot takes the case of the row it names
+    /// the first case's. A script's shot takes the case of the shot and the row it names
     /// ([`crate::script_hits::ScriptHits::shot`]). Empty: it always hits as its row and hit say.
     /// Observed (`player_bow.adb`, build 25810808):
     /// `Ability_Bow_ExplosiveArrow` casts `Spell_Ability_Bow_Explosive_Base` on
@@ -294,6 +294,9 @@ pub struct HitCase {
     /// Its shot's flat index in the ranged attack database ([`BasicAttack::ranged_attack`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranged_attack: Option<u64>,
+    /// that shot's name in the database, which a script's shot names; empty for a spell's
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shot_name: String,
     /// The flying spell of its cast clip ([`BasicAttack::spell`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell: Option<Box<SpellRow>>,
@@ -374,14 +377,20 @@ impl BasicAttack {
         if self.hit_cases.is_empty() {
             return true;
         }
-        let Some(case) = self.hit_cases.iter().find(|case| holds(&case.condition)) else {
+        let case = self.hit_cases.iter().find(|case| holds(&case.condition));
+        let Some(case) = case.cloned() else {
             return false;
         };
-        self.damage_row = case.damage_row.clone();
-        self.hit = case.hit.clone();
-        self.ranged_attack = case.ranged_attack;
-        self.spell.clone_from(&case.spell);
+        self.take_case(case);
         true
+    }
+
+    /// it hits as `case`
+    pub(crate) fn take_case(&mut self, case: HitCase) {
+        self.damage_row = case.damage_row;
+        self.hit = case.hit;
+        self.ranged_attack = case.ranged_attack;
+        self.spell = case.spell;
     }
 }
 
@@ -914,6 +923,7 @@ mod tests {
             damage_row: row.to_owned(),
             hit: SHOT,
             ranged_attack: Some(shot),
+            shot_name: String::new(),
             spell: None,
         };
         let mut attack = melee("Bow_SpreadShot");

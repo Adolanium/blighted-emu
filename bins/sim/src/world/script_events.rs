@@ -593,11 +593,10 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let entity = batch.entity;
-        let Some(attack) = batch
-            .layers
-            .iter()
-            .find_map(|layer| data.script_hits().shot(played(slayer, layer)?, shot.row))
-        else {
+        let Some(attack) = batch.layers.iter().find_map(|layer| {
+            let played = played(slayer, layer)?;
+            data.script_hits().shot(played, shot.name, shot.row)
+        }) else {
             tracing::warn!(
                 attacker = ?connection,
                 name = shot.name,
