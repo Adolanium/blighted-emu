@@ -310,9 +310,24 @@ pub(super) struct SpellArea {
     owned_by: Option<u64>,
     /// it stands while this player holds this effect ([`player_casts`])
     while_held: Option<(Entity, u32)>,
+    /// its number for the effect areas of its slice; 0 before it has one
+    ground: u64,
 }
 
 impl SpellArea {
+    /// gives it the next number after `given`, unless it has one
+    pub(super) const fn number_ground(&mut self, given: &mut u64) {
+        if self.ground == 0 {
+            *given += 1;
+            self.ground = *given;
+        }
+    }
+
+    /// its number, which no other area of this sim has
+    pub(super) const fn ground(&self) -> u64 {
+        self.ground
+    }
+
     /// The area of `spell` of `caster` at `centre`, from `starts_ms`; `hit_amount` is the hit
     /// of the spell.
     pub(super) fn new(
@@ -429,6 +444,7 @@ impl SpellArea {
             links: None,
             owned_by: None,
             while_held: None,
+            ground: 0,
         }
     }
 
@@ -2578,6 +2594,45 @@ pub(super) mod tests {
             world.tick_effect_areas();
             assert_eq!(on_ground(&world, entity), on, "{since_ms} ms");
         }
+    }
+
+    /// the ground of the second of two equal areas goes on with its delay when the first is gone
+    #[test]
+    fn a_spells_ground_keeps_its_time_when_an_equal_one_ends() {
+        const DELAY_MS: u64 = 500;
+        const FIRST_GONE_MS: u64 = 400;
+        const AWAY_M: f32 = 50.0;
+        let (mut world, [entity, _]) = two_foes();
+        let row = bomb("All");
+        with_ground(
+            &mut world,
+            (&row.id, 0.0),
+            AreaTargets::All,
+            AreaPlay::default(),
+        );
+        let content = std::sync::Arc::make_mut(&mut world.content);
+        let grounds = &mut content.effect_areas.spells;
+        for ground in grounds.values_mut().flatten() {
+            ground.rules.initial_delay_ms = DELAY_MS;
+        }
+        let at = stands_at(&world, entity);
+        let away = Position {
+            x: at.x + AWAY_M,
+            ..at
+        };
+        let start_ms = world.server_ms;
+        for centre in [away, at] {
+            let area = SpellArea::of_game_mode(TARGET, &row, centre, start_ms, 10_000);
+            world.open_spell_area(area);
+        }
+        world.tick_effect_areas();
+        world.spell_areas.remove(0);
+        world.server_ms = start_ms + FIRST_GONE_MS;
+        world.tick_effect_areas();
+        assert_eq!(on_ground(&world, entity), None);
+        world.server_ms = start_ms + DELAY_MS;
+        world.tick_effect_areas();
+        assert_eq!(on_ground(&world, entity), Some(1));
     }
 
     /// A bear trap holds a PvP foe of its player that steps on it, as it holds a mob.

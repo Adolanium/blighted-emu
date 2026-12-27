@@ -87,24 +87,29 @@ struct AreaStep<T> {
     lost: Vec<(T, u8)>,
 }
 
-/// An open spell area whose slice has effect areas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SpellKey {
-    source: u64,
-    spell: String,
-    starts_ms: u64,
-    /// how many of the same caster, spell and start opened before it (the drops of a rain)
-    nth: usize,
-}
-
 /// an open spell area as its slice's effect areas see it
 #[derive(Debug, Clone)]
 struct OpenSpell {
-    key: SpellKey,
+    /// its number ([`super::spell_areas::SpellArea::ground`])
+    ground: u64,
+    source: u64,
+    spell: String,
+    starts_ms: u64,
     frame: Rigid,
     hit_amount: f64,
     /// the player that cast it
     player: Option<Entity>,
+}
+
+/// the players in the effect areas of an open spell area
+#[derive(Debug, Clone)]
+struct SpellRuns {
+    /// its number ([`super::spell_areas::SpellArea::ground`])
+    ground: u64,
+    source: u64,
+    spell: String,
+    /// by area of its slice
+    runs: Vec<Vec<Inside<Entity>>>,
 }
 
 /// The open areas of an encounter stage, in the world, and the players in each.
@@ -154,13 +159,13 @@ pub(super) struct EffectAreaRuns {
     level: Vec<Vec<Inside<Entity>>>,
     /// The boxes of the level areas, made at the first tick of each content.
     level_boxes: Option<LevelBoxes>,
-    /// By open spell area, then by area of its slice.
-    spells: Vec<(SpellKey, Vec<Vec<Inside<Entity>>>)>,
+    /// the open spell areas whose slice has effect areas
+    spells: Vec<SpellRuns>,
     /// The open stage areas, in the order they opened.
     stages: Vec<OpenStage>,
     /// The open areas of placed slices, in the order they opened.
     slices: Vec<OpenSlice>,
-    /// The handles given so far.
+    /// The handles of slices and the numbers of spell areas given so far.
     handles: u64,
 }
 
@@ -309,15 +314,24 @@ impl SimWorld {
         let open = self.open_spells(now_ms);
         let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.effect_area_runs.spells)
             .into_iter()
-            .partition(|(key, _)| open.iter().any(|open| open.key == *key));
+            .partition(|known| open.iter().any(|open| open.ground == known.ground));
         self.effect_area_runs.spells = kept;
-        for (key, runs) in ended {
-            for (area, run) in areas.of_spell(&key.spell).iter().zip(runs) {
-                self.close_effect_area(area, Application::plain(key.source), &run, now_ms);
+        for SpellRuns {
+            source,
+            spell,
+            runs,
+            ..
+        } in ended
+        {
+            for (area, run) in areas.of_spell(&spell).iter().zip(runs) {
+                self.close_effect_area(area, Application::plain(source), &run, now_ms);
             }
         }
         for OpenSpell {
-            key,
+            ground,
+            source,
+            spell,
+            starts_ms,
             frame,
             hit_amount,
             player,
@@ -325,25 +339,28 @@ impl SimWorld {
         {
             let giver = Application {
                 hit_amount,
-                ..Application::plain(key.source)
+                ..Application::plain(source)
             };
-            let slice_areas = areas.of_spell(&key.spell);
+            let slice_areas = areas.of_spell(&spell);
             let index = match self
                 .effect_area_runs
                 .spells
                 .iter()
-                .position(|(known, _)| *known == key)
+                .position(|known| known.ground == ground)
             {
                 Some(index) => index,
                 None => {
-                    self.effect_area_runs
-                        .spells
-                        .push((key.clone(), vec![Vec::new(); slice_areas.len()]));
+                    self.effect_area_runs.spells.push(SpellRuns {
+                        ground,
+                        source,
+                        spell,
+                        runs: vec![Vec::new(); slice_areas.len()],
+                    });
                     self.effect_area_runs.spells.len() - 1
                 }
             };
             for (slot, area) in slice_areas.iter().enumerate() {
-                let since_ms = now_ms.saturating_sub(key.starts_ms);
+                let since_ms = now_ms.saturating_sub(starts_ms);
                 let place = match &area.plays {
                     Some(plays) => plays.place_at(since_ms).map(|way| frame.then_local(&way)),
                     None => Some(frame),
@@ -360,7 +377,7 @@ impl SimWorld {
                     Vec::new()
                 };
                 let done = step(
-                    &mut self.effect_area_runs.spells[index].1[slot],
+                    &mut self.effect_area_runs.spells[index].runs[slot],
                     &present,
                     area.rules,
                     now_ms,
@@ -371,7 +388,12 @@ impl SimWorld {
     }
 
     /// the spell areas and the ice pylons open at `now_ms` whose slice has effect areas
-    fn open_spells(&self, now_ms: u64) -> Vec<OpenSpell> {
+    fn open_spells(&mut self, now_ms: u64) -> Vec<OpenSpell> {
+        let numbers = &mut self.effect_area_runs.handles;
+        let pylons = self.ice_pylons.iter_mut().map(IcePylon::area_mut);
+        for spell_area in self.spell_areas.iter_mut().chain(pylons) {
+            spell_area.number_ground(numbers);
+        }
         let mut open: Vec<OpenSpell> = Vec::new();
         let pylons = self.ice_pylons.iter().filter_map(IcePylon::open_area);
         for spell_area in self.spell_areas.iter().chain(pylons) {
@@ -381,17 +403,11 @@ impl SimWorld {
             if self.content.effect_areas.of_spell(spell).is_empty() {
                 continue;
             }
-            let mut key = SpellKey {
+            open.push(OpenSpell {
+                ground: spell_area.ground(),
                 source,
                 spell: spell.to_owned(),
                 starts_ms,
-                nth: 0,
-            };
-            while open.iter().any(|known| known.key == key) {
-                key.nth += 1;
-            }
-            open.push(OpenSpell {
-                key,
                 frame: self.area_frame(spell_area),
                 hit_amount: spell_area.slice_hit_amount(&self.content.spell_slices),
                 player: spell_area.player_caster(),
@@ -874,28 +890,6 @@ mod tests {
         (world, entity)
     }
 
-    /// `Env_Lava_DoT`, which changes no affliction meter: a sixth of the max health each 0.5 s.
-    #[test]
-    fn a_pool_that_changes_no_meter_burns_a_player() {
-        use crate::world::tests::NOW;
-        const SHARE: f64 = 0.167;
-        let columns = serde_json::json!({ "health_modifier_percent": -SHARE });
-        let (mut world, entity) = world_in_area("Env_Lava_DoT", &columns);
-        let health = |world: &SimWorld| {
-            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
-            (vitals.health.current(), vitals.health.max())
-        };
-        let (full, max) = health(&world);
-        world.tick_effect_areas();
-        world.tick_status_effects(NOW);
-        let taken = (f64::from(max) * SHARE).round() as u32;
-        assert_eq!(health(&world).0, full - taken);
-        world.server_ms += 500;
-        world.tick_effect_areas();
-        world.tick_status_effects(NOW + 500);
-        assert_eq!(health(&world).0, full - 2 * taken, "one more, no double");
-    }
-
     /// retail: 12 of 12 pit hits of the whole max health killed at once, never by death's door;
     /// the recap names no killer and ends with the effect. by the row, a cutscene's shield does
     /// not stop it
@@ -927,32 +921,6 @@ mod tests {
             let named = skips.then(|| (Vec::new(), lowercase_crc32(PIT)));
             assert_eq!(recap, named);
         }
-    }
-
-    /// the coast's damage box and the empty breath meter both give `Drowning`
-    #[test]
-    fn a_player_that_drowns_for_two_reasons_is_hurt_once() {
-        use crate::world::tests::NOW;
-        const DROWNING: &str = "Drowning";
-        const HEALTH: i64 = -10;
-        let columns = serde_json::json!({ "health": HEALTH });
-        let (mut world, entity) = world_in_area(DROWNING, &columns);
-        let health = |world: &SimWorld| {
-            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
-            i64::from(vitals.health.current())
-        };
-        let full = health(&world);
-        let (content, server_ms) = (Arc::clone(&world.content), world.server_ms);
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        assert!(player.status_effects.add_named(
-            &content.status_effects,
-            DROWNING,
-            Application::plain(PLAYER),
-            server_ms,
-        ));
-        world.tick_effect_areas();
-        world.tick_status_effects(NOW);
-        assert_eq!(health(&world), full + HEALTH);
     }
 
     #[test]

@@ -338,6 +338,10 @@ impl IcePylon {
         !self.leaves
     }
 
+    pub(super) const fn area_mut(&mut self) -> &mut SpellArea {
+        &mut self.area
+    }
+
     /// its spell while it stands, for the effect areas of its slice
     pub(super) fn open_area(&self) -> Option<&SpellArea> {
         self.stands().then_some(&self.area)
