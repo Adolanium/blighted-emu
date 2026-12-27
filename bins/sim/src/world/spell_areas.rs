@@ -1225,7 +1225,9 @@ impl SimWorld {
     /// the first `health` of the thing of `area`: a share of its caster's most health, or that of
     /// its row at its level. Observed (1,150 retail cards of mobs' things): it has the level of its
     /// row, and its caster's when that one stands above the level of its own row
-    /// (`AI_Evil_Knight_Fire_Champion_Eruption`: 481,440 at 66, 652,110 at 75)
+    /// (`AI_Evil_Knight_Fire_Champion_Eruption`: 481,440 at 66, 652,110 at 75). A mutated run does
+    /// not change it (two retail runs: a naga of twice its health, all its cores of the plain
+    /// 36,344)
     fn born_health(&self, area: &SpellArea, health: &SliceHealth) -> Option<BundleMember> {
         let most = match &area.caster {
             AreaCaster::Player { entity, .. } => self.world.get::<Vitals>(*entity)?.health.max(),
@@ -1244,7 +1246,7 @@ impl SimWorld {
             let level = self.thing_level(area, level);
             slot.vitals_level = Some(level);
             if let Some(full) = self.mobs.full_health_of(row, level) {
-                set_most_health(slot, amount_of(self.mutated_health(row, full)));
+                set_most_health(slot, amount_of(full));
             }
         }
         Some(member)
@@ -2075,6 +2077,8 @@ pub(super) mod tests {
             };
             let mut world = world_of(source.clone(), spawn);
             Arc::make_mut(&mut world.content).spell_slices = slices.clone();
+            // a mutated run gives its mob more health and leaves the thing alone
+            world.mobs.mutate(mob_entity(0), 1.0, 1.0);
             let spell = mob_spell(bomb("Enemy"), false, SpellPlace::default());
             world.cast_mob_spell(mob_entity(0), &spell, None, (MOB_AT, NOW));
             world.tick_spell_areas(NOW);

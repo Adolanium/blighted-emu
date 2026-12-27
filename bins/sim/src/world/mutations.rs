@@ -28,7 +28,6 @@ use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceMode;
 use nw_content::mutations::{MutationCatalog, MutationContext, MutationWeek};
 use nw_messages::items::{FIRST_VERSION, FullList};
-use nw_messages::stat_multipliers::{multiplied, stat_multiplier};
 use nw_messages::{
     ActivateResponse, BundleGroup, MessageError, MutationSchedulerState, MutationSetEntry,
 };
@@ -274,18 +273,6 @@ impl SimWorld {
                 .effects
                 .extend(change.effects.into_iter().map(|effect| (entity, effect)));
         }
-    }
-
-    /// the full `health` of a thing of vitals row `vitals_id`, scaled as a mob's of its creature type
-    pub(super) fn mutated_health(&self, vitals_id: u32, health: u32) -> u32 {
-        let Some(context) = self.instance_mutation() else {
-            return health;
-        };
-        let creature = self.content.kill_rewards.creature_type(vitals_id);
-        let mutations = &self.content.mutations;
-        // the health takes no roll
-        let change = mutations.mob_mutation(context, creature, &mut |_| 0);
-        multiplied(health, stat_multiplier(1.0 + change.health_share))
     }
 
     /// Queues `effects` of the mutation for the status effect runtime (a curse's explosion,
