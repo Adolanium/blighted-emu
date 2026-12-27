@@ -623,7 +623,7 @@ fn radius_mm(metres: f32) -> u32 {
 pub(crate) fn placed_volume(volume: &SliceHitVolume, skeleton: &Skeleton) -> HitVolume {
     let joint = skeleton
         .joint(&volume.bone)
-        .map_or(Rigid::IDENTITY, |index| skeleton.joints[index].bind_model);
+        .map_or(Rigid::IDENTITY, |index| skeleton.bind_from_root(index));
     let place = joint.apply(volume.offset);
     let (from, to, radius_m, form) = match volume.shape {
         SliceShape::Round {
@@ -1936,6 +1936,7 @@ pub(crate) mod tests {
         use nw_formats::rigid::{Rigid, quat_about_z};
         use nw_formats::skeleton::Joint;
         const SPINE_HEIGHT_M: f32 = 1.0;
+        const ROOT_SHIFT_M: f32 = -0.65;
         let spine = Rigid {
             rotation: quat_about_z(std::f32::consts::FRAC_PI_2),
             translation: [0.0, 0.0, SPINE_HEIGHT_M],
@@ -1978,6 +1979,22 @@ pub(crate) mod tests {
                 legshot: false,
             },
             "the joint turns the offset and the axis a quarter turn to the left"
+        );
+        let shifted = |bind: Rigid| Rigid {
+            translation: [0.0, ROOT_SHIFT_M, 0.0],
+            ..Rigid::IDENTITY
+        }
+        .then_local(&bind);
+        let off_the_origin = Skeleton {
+            joints: vec![
+                joint("Bip01", None, shifted(Rigid::IDENTITY)),
+                joint("Spine1", Some(0), shifted(spine)),
+            ],
+        };
+        assert_eq!(
+            placed_volume(&volume, &off_the_origin),
+            placed_volume(&volume, &skeleton),
+            "a volume stands from the root"
         );
         let shaped = |shape| {
             let volume = SliceHitVolume {

@@ -277,7 +277,7 @@ impl<'a> Builder<'a> {
             for (&joint, column) in joints.iter().zip(&mut columns) {
                 let delta = from_root
                     .then_local(&pose[joint])
-                    .then_local(&skeleton.joints[joint].bind_model.inverse());
+                    .then_local(&skeleton.bind_from_root(joint).inverse());
                 column.extend(sample_values(&delta));
             }
         }
