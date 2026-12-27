@@ -20,10 +20,11 @@ use crate::mobs::{PlacedObject, SpawnMark, ThingOrder, turned_off};
 use crate::world::SimWorld;
 
 impl SimWorld {
-    /// what the trees made this tick stands from `now_ms`, and the things of the mobs whose reset
-    /// ended go
+    /// what the trees made this tick stands from `now_ms`. the things of the mobs whose reset
+    /// ended go, and their own ones are whole again
     pub(in crate::world) fn make_tree_things(&mut self, now_ms: u64) {
         for mob in self.mobs.take_reset() {
+            self.renew_own_things(mob);
             self.end_tree_things(|area| area.source == mob, now_ms);
             self.end_signals_of(mob, now_ms);
         }

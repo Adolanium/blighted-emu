@@ -1937,6 +1937,8 @@ pub struct SimWorld {
     mob_beams: mob_beams::MobBeams,
     /// what hangs on the joints of the mobs, by mob ([`mob_links`])
     mob_links: HashMap<u64, mob_links::MobLinks>,
+    /// the objects that stand for what the slice of each mob sets up, in the order of the slice
+    own_things: HashMap<u64, Vec<Option<u64>>>,
     /// The shots of the machines ([`launchers`]).
     launches: launchers::Launches,
     /// Swings that a tutorial script started, for the next tick.
@@ -2215,6 +2217,7 @@ impl SimWorld {
             mob_shots: Vec::new(),
             mob_beams: mob_beams::MobBeams::default(),
             mob_links: HashMap::new(),
+            own_things: HashMap::new(),
             launches: launchers::Launches::default(),
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),

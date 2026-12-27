@@ -2109,6 +2109,13 @@ impl EncounterObjects {
         }
     }
 
+    /// whether a hit changed object `number`
+    pub(super) fn was_hurt(&self, number: u64) -> bool {
+        let object = self.objects.get(&number);
+        let run = object.and_then(|object| object.defended);
+        run.is_some_and(|run| run.hit || run.broken_at_ms.is_some())
+    }
+
     /// whether the slice of object `number` says what its break does
     pub(super) fn breaks_as_its_slice_says(&self, number: u64) -> bool {
         self.objects

@@ -15,7 +15,7 @@ use nw_world::dungeon_scripts::StandingMark;
 use super::SimWorld;
 use super::encounter_roots::Hang;
 use super::mob_links::MobLinks;
-use crate::mobs::PlacedObject;
+use crate::mobs::{OwnThing, PlacedObject};
 
 impl SimWorld {
     /// Spawns an encounter object of slice `slice` at `at`, turned `yaw_deg`, for mob `owner`
@@ -83,37 +83,80 @@ impl SimWorld {
     /// the level of the arm; a vent and its target come 0 to 165 ms after the fire naga (581).
     pub(super) fn set_up_own_things(&mut self, mob: u64) {
         let things = self.mobs.own_things(mob);
-        let joints = things.iter().filter_map(|own| own.link);
-        let joints = joints.map(|link| link.index as usize + 1).max();
-        let mut links: MobLinks = vec![None; joints.unwrap_or_default()];
-        for own in things {
-            let place = [own.at.x, own.at.y, own.at.z];
-            let yaw_deg = own.yaw_rad.to_degrees();
-            let thing = self.spawn_tree_object(&own.slice, place, yaw_deg, Some(mob));
-            tracing::debug!(mob, slice = own.slice, ?thing, "a mob's own thing");
-            let Some(thing) = thing else {
-                continue;
+        let stand = things
+            .iter()
+            .map(|own| self.set_up_own_thing(mob, own))
+            .collect();
+        self.stand_own_things(mob, &things, stand);
+    }
+
+    /// `own` of the slice of `mob` stands or hangs on it: its number
+    fn set_up_own_thing(&mut self, mob: u64, own: &OwnThing) -> Option<u64> {
+        let place = [own.at.x, own.at.y, own.at.z];
+        let yaw_deg = own.yaw_rad.to_degrees();
+        let thing = self.spawn_tree_object(&own.slice, place, yaw_deg, Some(mob));
+        tracing::debug!(mob, slice = own.slice, ?thing, "a mob's own thing");
+        let thing = thing?;
+        if let Some(scale) = own.scale {
+            self.encounter_objects.set_scale(thing, scale);
+        }
+        self.raise_to(mob, thing);
+        if let Some(link) = own.link {
+            let hang = Hang {
+                bringer: mob,
+                off: link.body,
             };
-            if let Some(scale) = own.scale {
-                self.encounter_objects.set_scale(thing, scale);
-            }
-            self.raise_to(mob, thing);
-            if let Some(link) = own.link {
-                let hang = Hang {
-                    bringer: mob,
-                    off: link.body,
-                };
-                let at = self.mobs.point_of(mob, hang.off).unwrap_or(own.at);
-                self.encounter_objects.hang(thing, hang, at);
-                let card = self.encounter_objects.card_id_of(thing);
-                links[link.index as usize] = card.map(|(id, _)| id);
-            }
+            let at = self.mobs.point_of(mob, hang.off).unwrap_or(own.at);
+            self.encounter_objects.hang(thing, hang, at);
         }
-        if links.is_empty() {
-            self.mob_links.remove(&mob);
-        } else {
-            self.mob_links.insert(mob, links);
+        Some(thing)
+    }
+
+    /// the own things `things` of `mob` are the objects `stand` now, and its joints name them
+    fn stand_own_things(&mut self, mob: u64, things: &[OwnThing], stand: Vec<Option<u64>>) {
+        let hung = things.iter().zip(&stand);
+        let hung: Vec<(usize, Option<u64>)> = hung
+            .filter_map(|(own, thing)| Some((own.link?.index as usize, *thing)))
+            .collect();
+        let old = self.mob_links.remove(&mob);
+        if let Some(last) = hung.iter().map(|(joint, _)| *joint).max() {
+            let mut ids = vec![None; last + 1];
+            for (joint, thing) in hung {
+                let card = thing.and_then(|thing| self.encounter_objects.card_id_of(thing));
+                ids[joint] = card.map(|(id, _)| id);
+            }
+            let changes = old.map_or(0, |old| old.changes + 1);
+            self.mob_links.insert(mob, MobLinks { ids, changes });
         }
+        if !stand.is_empty() {
+            self.own_things.insert(mob, stand);
+        }
+    }
+
+    /// mob `mob` was reset: new ones take the place of its own things that a hit or a signal
+    /// changed.
+    ///
+    /// Observed (953, a wipe): both arms of the leviathan went with all their eyes, one of them
+    /// dead, and 19.7 s later new arms came with six new, whole eyes. our choice: a mob that walks
+    /// home stays itself, and so do its things that nothing changed
+    pub(super) fn renew_own_things(&mut self, mob: u64) {
+        let things = self.mobs.own_things(mob);
+        let mut stand = self.own_things.get(&mob).cloned().unwrap_or_default();
+        let is_changed =
+            |thing: &u64| self.encounter_objects.was_hurt(*thing) || self.has_signal_thing(*thing);
+        let changed: Vec<usize> = (0..stand.len().min(things.len()))
+            .filter(|at| stand[*at].as_ref().is_some_and(is_changed))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        for at in changed {
+            if let Some(old) = stand[at] {
+                self.encounter_objects.remove(old);
+            }
+            stand[at] = self.set_up_own_thing(mob, &things[at]);
+        }
+        self.stand_own_things(mob, &things, stand);
     }
 
     /// `thing` with vitals has the level of `mob`, which brings it
@@ -145,6 +188,7 @@ impl SimWorld {
     /// what the slice of mob `mob` set up goes with it
     pub(super) fn take_own_things_of(&mut self, mob: u64) {
         self.mob_links.remove(&mob);
+        self.own_things.remove(&mob);
         for entity in self.mobs.objects_of(mob) {
             self.encounter_objects.remove(entity);
         }
@@ -160,5 +204,87 @@ impl SimWorld {
                 || shown.iter().any(|(number, _)| *number == entity)
                     && !things.iter().any(|thing| thing.is_broken(entity))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nw_ai::data::{OwnLauncher, OwnLink};
+
+    use super::super::encounter_roots::EncounterObjects;
+    use super::super::encounter_roots::tests::{EYE_SLICE, eye_table};
+    use super::super::spell_areas::tests::{MOB_AT, world_with_ai};
+    use super::super::tests::{NOW, test_spawn};
+    use super::*;
+    use crate::combat::test_support::{TEST_MOB, test_source};
+    use crate::mob_ai::test_support::{test_ai_data, test_ai_with};
+    use crate::mobs::mob_entity;
+
+    const PLAYER: u64 = 7;
+    const EYES: u32 = 3;
+
+    /// a world with an arm of the leviathan that has its three eyes
+    fn arm_world() -> SimWorld {
+        let mut data = test_ai_data();
+        let slice = data.intern(EYE_SLICE);
+        let eye = |index| OwnLauncher {
+            slice,
+            at: [0.0; 3],
+            yaw_rad: 0.0,
+            scale: None,
+            link: Some(OwnLink {
+                index,
+                body: [0.0, 1.0, 3.5],
+            }),
+        };
+        data.archetypes[0].own_launchers = (0..EYES).map(eye).collect();
+        let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
+        let mut world = world_with_ai(test_source(), test_spawn(MOB_AT.x), ai);
+        world.encounter_objects = EncounterObjects::build(&eye_table(None, "{}"));
+        world.set_up_own_things(mob_entity(0));
+        world
+    }
+
+    /// the eyes of the arm, by joint
+    fn eyes(world: &SimWorld) -> Vec<u64> {
+        let stand = &world.own_things[&mob_entity(0)];
+        stand.iter().map(|eye| eye.expect("an eye")).collect()
+    }
+
+    /// retail (953): one eye of the right arm was dead and the others whole as the group died; in the
+    /// next try six new eyes had their whole health, 2,674
+    #[test]
+    fn broken_and_hurt_eyes_are_whole_after_the_reset_and_a_whole_one_stays() {
+        let arm = mob_entity(0);
+        let mut world = arm_world();
+        let before = eyes(&world);
+        let [broken, hurt, whole] = before[..] else {
+            panic!("three eyes: {before:?}");
+        };
+        world.encounter_objects.hurt(broken, u32::MAX, NOW);
+        world.signal_thing_broken(broken, PLAYER, NOW);
+        world.encounter_objects.hurt(hurt, 1, NOW);
+        world.renew_own_things(arm);
+
+        let after = eyes(&world);
+        assert_eq!(after[2], whole, "nothing changed it");
+        for (new, old) in after[..2].iter().zip([broken, hurt]) {
+            assert_ne!(*new, old);
+            assert!(!world.encounter_objects.stands(old));
+            assert!(world.encounter_objects.is_player_target(*new));
+            assert!(!world.encounter_objects.was_hurt(*new));
+        }
+        let links = &world.mob_links[&arm];
+        let cards = after
+            .iter()
+            .map(|eye| world.encounter_objects.card_id_of(*eye).map(|(id, _)| id));
+        assert_eq!(links.ids, cards.collect::<Vec<_>>());
+        assert_eq!(links.changes, 1);
+
+        world.renew_own_things(arm);
+        assert_eq!(eyes(&world), after, "a second reset finds them whole");
+        assert_eq!(world.mob_links[&arm].changes, 1);
     }
 }

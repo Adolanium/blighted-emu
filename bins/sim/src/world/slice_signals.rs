@@ -18,7 +18,8 @@
 //!
 //! our choice:
 //! - a dead or gone sender brings nothing more and hits nobody, and what it did to the root of its
-//!   encounter ends with it and with its reset.
+//!   encounter ends with it and with its reset. on a thing that stays, only what a player set off
+//!   goes on then: its break and its gather.
 //! - a body that stands in a volume as that comes on counts as one that steps in.
 //! - what came out for a mob goes at its reset too.
 
@@ -64,8 +65,8 @@ pub(super) struct SignalThing {
     due: Vec<Due>,
     /// where its timelines are, by component
     plays: BTreeMap<u64, LoopPlace>,
-    /// since when its volumes are on, by entity
-    on: BTreeMap<u64, u64>,
+    /// its volumes that are on, by entity
+    on: BTreeMap<u64, SwitchedOn>,
     /// the bodies in each of its watches
     met: Vec<Vec<u64>>,
     /// the bodies in each of its areas
@@ -87,6 +88,20 @@ enum Source {
     Gathered,
     /// a hit broke it
     Broken,
+}
+
+impl Source {
+    /// whether a player did it, so it goes on without the mob
+    const fn is_of_player(self) -> bool {
+        matches!(self, Self::Gathering | Self::Gathered | Self::Broken)
+    }
+}
+
+/// a volume that is on
+#[derive(Debug, Clone, Copy)]
+struct SwitchedOn {
+    since_ms: u64,
+    source: Source,
 }
 
 /// something that a thing does later
@@ -301,9 +316,15 @@ impl SignalThing {
         });
     }
 
-    /// the volume of `entity` comes on at `at_ms`; one that is on stays so
-    fn turn_on(&mut self, entity: u64, at_ms: u64) {
-        self.on.entry(entity).or_insert(at_ms);
+    /// the volume of `entity` comes on at `at_ms` for `source`; one that is on stays so
+    fn turn_on(&mut self, entity: u64, source: Source, at_ms: u64) {
+        let on = self.on.entry(entity).or_insert(SwitchedOn {
+            since_ms: at_ms,
+            source,
+        });
+        if source.is_of_player() {
+            on.source = source;
+        }
     }
 }
 
@@ -344,6 +365,9 @@ impl SimWorld {
                 continue;
             };
             thing.place = place;
+            if !self.sender_stands(&thing) && !self.goes_on_alone(&mut thing) {
+                continue;
+            }
             let mut done = Done::default();
             self.run_deeds(&mut thing, &mut done, now_ms);
             if !done.gone {
@@ -364,22 +388,49 @@ impl SimWorld {
         self.signal_things = kept;
     }
 
-    /// mob `mob` was reset: what its signals did to the root of its encounter ends, and what came
-    /// out for it goes
+    /// mob `mob` was reset: what its signals set off ends, on itself too, and what came out for it
+    /// goes
     pub(super) fn end_signals_of(&mut self, mob: u64, now_ms: u64) {
-        let (mut ends, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.signal_things)
+        let (ends, mut kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.signal_things)
             .into_iter()
-            .partition(|thing| {
-                let ends = thing.of_mob || EncounterRoots::is_root(thing.number);
-                ends && self.mobs.master_of(thing.sender) == mob
-            });
-        self.signal_things = kept;
-        for thing in &mut ends {
+            .partition(|thing| self.mobs.master_of(thing.sender) == mob);
+        for mut thing in ends {
             if thing.of_mob {
                 self.take_away(thing.number, now_ms);
+            } else if !EncounterRoots::is_root(thing.number) {
+                self.end_areas_by(thing.number, now_ms);
+                if self.goes_on_alone(&mut thing) {
+                    kept.push(thing);
+                }
+                continue;
             }
-            self.end_signal_thing(thing, now_ms);
+            self.end_signal_thing(&mut thing, now_ms);
         }
+        self.signal_things = kept;
+    }
+
+    /// what the mob set off on `thing` ends; whether something still goes on there: what a player
+    /// did, or the end of the thing itself. its hits end with the mob
+    fn goes_on_alone(&mut self, thing: &mut SignalThing) -> bool {
+        thing
+            .due
+            .retain(|due| due.source.is_of_player() || matches!(due.deed, Deed::Gone));
+        let on = thing.on.iter();
+        let ends: Vec<u64> = on
+            .filter(|(_, on)| !on.source.is_of_player())
+            .map(|(entity, _)| *entity)
+            .collect();
+        for entity in ends {
+            thing.on.remove(&entity);
+            self.close_signal_areas(thing, entity);
+        }
+        !(thing.due.is_empty() && thing.on.is_empty())
+    }
+
+    /// whether a signal worked on the thing `number`, or it did something by itself
+    pub(super) fn has_signal_thing(&self, number: u64) -> bool {
+        let mut things = self.signal_things.iter();
+        things.any(|thing| thing.number == number)
     }
 
     /// a player starts to gather the object `number` at `now_ms`
@@ -450,7 +501,7 @@ impl SimWorld {
         turns.sort_by_key(|turn| turn.at_ms);
         for turn in turns {
             if turn.on {
-                thing.turn_on(turn.entity, now_ms);
+                thing.turn_on(turn.entity, Source::Loads, now_ms);
             } else {
                 thing.on.remove(&turn.entity);
             }
@@ -572,7 +623,7 @@ impl SimWorld {
                         });
                     }
                 }
-                Deed::Turn(turn) if turn.on => thing.turn_on(turn.entity, at_ms),
+                Deed::Turn(turn) if turn.on => thing.turn_on(turn.entity, source, at_ms),
                 Deed::Turn(turn) => {
                     thing.on.remove(&turn.entity);
                     self.close_signal_areas(thing, turn.entity);
@@ -743,11 +794,11 @@ impl SimWorld {
     fn step_watches(&mut self, thing: &mut SignalThing, now_ms: u64) {
         let signals = Arc::clone(&thing.signals);
         for (index, watch) in signals.watches.iter().enumerate() {
-            let Some(on_ms) = thing.on.get(&watch.entity) else {
+            let Some(on) = thing.on.get(&watch.entity) else {
                 thing.met[index].clear();
                 continue;
             };
-            let on_ms = now_ms.saturating_sub(*on_ms);
+            let on_ms = now_ms.saturating_sub(on.since_ms);
             let volume = (&watch.shape, &watch.path);
             let now = self.bodies_met(volume, &watch.hits, thing.place, on_ms);
             let before = std::mem::replace(&mut thing.met[index], now.clone());
@@ -766,10 +817,10 @@ impl SimWorld {
     fn step_signal_areas(&mut self, thing: &mut SignalThing) {
         let signals = Arc::clone(&thing.signals);
         for (index, area) in signals.areas.iter().enumerate() {
-            let Some(on_ms) = thing.on.get(&area.entity) else {
+            let Some(on) = thing.on.get(&area.entity) else {
                 continue;
             };
-            let on_ms = self.last_now_ms.saturating_sub(*on_ms);
+            let on_ms = self.last_now_ms.saturating_sub(on.since_ms);
             let volume = (&area.shape, &area.path);
             let present = self.bodies_met(volume, &area.hits, thing.place, on_ms);
             self.step_signal_area(thing, index, &present);
@@ -1134,6 +1185,77 @@ mod tests {
             assert_eq!(health(&world), Some(left), "after eye {dead}");
         }
         assert!(world.mobs.get(arm).is_some_and(|mob| mob.health.is_dead()));
+    }
+
+    /// a boss has an own thing whose water a signal turned on. it holds nobody once he is dead or
+    /// reset, and what the break of the thing does still ends as its slice says
+    #[test]
+    fn an_area_on_a_boss_s_own_thing_ends_with_him_and_a_break_goes_on() {
+        const WATER: u64 = 11;
+        const BLAST: u64 = 12;
+        const BREAK_MS: u64 = 500;
+        let area = |entity: u64| {
+            serde_json::json!({
+                "entity": entity,
+                "effects": ["AI_CorruptedLeviathan_IchorDrown"],
+                "remove_on_exit": true,
+                "reapply_ms": 250,
+                "hits": PulseTargets::Players,
+                "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: 50.0 }),
+            })
+        };
+        let rises = serde_json::json!({
+            "turns": [{ "entity": WATER, "on": true }],
+            "spawns": [spawn(TRAP, 2, 5_000)],
+        });
+        let signals = serde_json::json!({
+            "named": [named("Rise", 4, &rises)],
+            "broken": { "turns": [
+                { "entity": BLAST, "on": true },
+                { "entity": BLAST, "at_ms": BREAK_MS, "on": false },
+            ]},
+            "areas": [area(WATER), area(BLAST)],
+        });
+        let boss = mob_entity(0);
+        let dies = |world: &mut SimWorld| {
+            let mob = world.mobs.get_mut(boss).expect("the boss");
+            mob.health.take(u32::MAX);
+        };
+        let resets = |world: &mut SimWorld| world.end_signals_of(boss, NOW + 2 * TICK_MS);
+        let ends: [&dyn Fn(&mut SimWorld); 2] = [&dies, &resets];
+        for end in ends {
+            for breaks in [false, true] {
+                let mut world =
+                    world_with(&[(STAGE, signals.clone()), (TRAP, serde_json::json!({}))]);
+                join(&mut world, PLAYER, MOB_AT.x);
+                let at = [MOB_AT.x, MOB_AT.y, MOB_AT.z];
+                let number = world
+                    .spawn_tree_object(STAGE, at, 0.0, Some(boss))
+                    .expect("his thing");
+                signal(&mut world, number, "Rise", NOW);
+                let held = |world: &SimWorld| -> Vec<usize> {
+                    let thing = world.signal_things.iter().find(|own| own.number == number);
+                    thing.map_or(Vec::new(), |own| own.inside.iter().map(Vec::len).collect())
+                };
+                assert_eq!(held(&world), [1, 0]);
+                if breaks {
+                    let thing = &mut world.signal_things[0];
+                    let own = Arc::clone(&thing.signals);
+                    thing.start(Source::Broken, &own.broken, NOW + TICK_MS);
+                    world.run_slice_signals(NOW + TICK_MS);
+                    assert_eq!(held(&world), [1, 1]);
+                }
+                end(&mut world);
+                world.run_slice_signals(NOW + 3 * TICK_MS);
+                let left: &[usize] = if breaks { &[0, 1] } else { &[] };
+                assert_eq!(held(&world), left);
+                world.run_slice_signals(NOW + TICK_MS + BREAK_MS);
+                world.run_slice_signals(NOW + 6_000);
+                assert!(brought(&world, number).is_empty(), "the trap was still due");
+                assert_eq!(held(&world).iter().sum::<usize>(), 0);
+                assert!(world.encounter_objects.stands(number), "his thing stays");
+            }
+        }
     }
 
     /// retail: a mine of the priest outlives its spawner (893), and with the sandworm went a pool

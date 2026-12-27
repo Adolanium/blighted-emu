@@ -1849,6 +1849,15 @@ pub(super) mod tests {
 
     /// A world with the tables `source` and the mob of `spawn`, awake.
     pub(in crate::world) fn world_of(source: CombatSource, spawn: VitalsSpawn) -> SimWorld {
+        world_with_ai(source, spawn, crate::combat::tests::test_mob_ai())
+    }
+
+    /// [`world_of`] whose mob thinks with `ai`.
+    pub(in crate::world) fn world_with_ai(
+        source: CombatSource,
+        spawn: VitalsSpawn,
+        ai: std::sync::Arc<crate::mob_ai::MobAi>,
+    ) -> SimWorld {
         use std::sync::Arc;
 
         use crate::combat::test_support::{test_data_of, test_scripts};
@@ -1857,7 +1866,7 @@ pub(super) mod tests {
         world.combat = crate::config::tests::committed().combat_settings(
             Arc::new(test_data_of(source)),
             Arc::from([]),
-            crate::combat::tests::test_mob_ai(),
+            ai,
             test_scripts(),
         );
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
