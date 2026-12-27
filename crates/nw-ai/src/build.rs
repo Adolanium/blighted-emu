@@ -405,6 +405,7 @@ impl Build {
             aggro_delay_override_s: None,
             nav_configs: Vec::new(),
             max_slope_deg: None,
+            swims: true,
             grid: Some(0),
             animation_database: None,
             damage_table: None,

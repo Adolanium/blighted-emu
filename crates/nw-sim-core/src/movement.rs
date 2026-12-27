@@ -175,9 +175,9 @@ pub trait Ground {
         false
     }
 
-    /// Whether a mob may not stand with its feet at `_feet`: inside a solid, on a floor that a
-    /// level designer's navigation mark takes away, or in water deeper than a body wades. Never
-    /// where the implementation knows only the terrain.
+    /// Whether a mob may not stand with its feet at `_feet`: inside a solid, or on a floor that a
+    /// level designer's navigation mark takes away. Never where the implementation knows only the
+    /// terrain. The water is a matter of its kind ([`crate::walk_map::SizedGround`]).
     fn no_stand(&self, _feet: Position) -> bool {
         false
     }

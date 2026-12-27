@@ -1411,6 +1411,7 @@ mod unit_tests {
                 },
             ],
             max_slope_deg: None,
+            swims: true,
             grid,
             animation_database: None,
             damage_table: None,

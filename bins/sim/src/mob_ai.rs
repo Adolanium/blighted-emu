@@ -65,7 +65,7 @@ use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::steering::StrafeFacing;
-use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
+use nw_sim_core::walk_map::{KindBody, MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_REACH_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
     WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
@@ -573,12 +573,17 @@ impl MobAi {
         }
     }
 
-    /// The body radius of the walk map of a mob of archetype `archetype`, m.
-    pub fn body_radius_m(&self, archetype: u32) -> f32 {
-        self.body_radii
+    /// The body that a mob of archetype `archetype` has on its ground.
+    pub fn kind_body(&self, archetype: u32) -> KindBody {
+        let radius_m = self
+            .body_radii
             .get(archetype as usize)
             .copied()
-            .unwrap_or(MOB_BODY.radius_m)
+            .unwrap_or(MOB_BODY.radius_m);
+        KindBody {
+            radius_m,
+            swims: self.arch(archetype).is_none_or(|arch| arch.swims),
+        }
     }
 
     /// How far a mob of archetype `archetype` and vitals `CreatureType` `creature_type` chases
@@ -1633,8 +1638,8 @@ pub struct TreeMind {
 #[derive(Debug, Clone)]
 struct MindState {
     archetype: u32,
-    /// The body radius of its walk map ([`MobAi::body_radius_m`]).
-    body_radius_m: f32,
+    /// Its body on the ground ([`MobAi::kind_body`]).
+    kind_body: KindBody,
     spawn: Position,
     yaw: f32,
     /// Its facing is its own: it turned or moved since its spawn.
@@ -1901,8 +1906,9 @@ pub(crate) fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
 }
 
 /// A level spawn place or route point `at` on the floor under it ([`on_floor`]), or when a mob
-/// may not stand there ([`Ground::no_stand`]: in a rock, on a navigation mark, in deep water, or
-/// off the walk map), the nearest place within [`GOAL_REACH_M`] where it may ([`stand_near`]).
+/// may not stand there ([`Ground::no_stand`]: in a rock, on a navigation mark, off the walk map,
+/// or in deep water when it does not swim), the nearest place within [`GOAL_REACH_M`] where it may
+/// ([`stand_near`]).
 /// A spawn whose floor is the terrain inside a rock put the mob's body in the rock, where it
 /// stayed until it walked; the walk map's own closed places were the only ones moved.
 pub(crate) fn placed(ground: &dyn Ground, at: Position) -> Position {
@@ -2097,7 +2103,7 @@ impl MindState {
                 from,
                 to,
                 max_slope,
-                self.body_radius_m,
+                self.kind_body,
                 self.off_map,
             ));
         };
@@ -2107,7 +2113,7 @@ impl MindState {
                 from,
                 to,
                 max_slope,
-                self.body_radius_m,
+                self.kind_body,
                 self.off_map,
             ),
             asked_ms: around.now_ms,
@@ -3464,7 +3470,7 @@ impl TreeMind {
             brain,
             state: MindState {
                 archetype,
-                body_radius_m: ai.body_radius_m(archetype),
+                kind_body: ai.kind_body(archetype),
                 spawn,
                 yaw,
                 turned: false,
@@ -4373,8 +4379,8 @@ impl TreeMind {
     /// One step at `around.now_ms` of the mob at `at`: it perceives, its damage windows hit,
     /// and when its tick is due it moves, turns and its tree thinks.
     pub fn step(&mut self, ai: &MobAi, at: &mut Position, around: &Surroundings<'_>) -> Thought {
-        // It walks the walk map of its kind's body.
-        let sized = SizedGround::new(around.ground, self.state.body_radius_m);
+        // It walks the ground of its kind's body.
+        let sized = SizedGround::new(around.ground, self.state.kind_body);
         let around = &Surroundings {
             ground: &sized,
             ..*around
@@ -9514,6 +9520,49 @@ mod tests {
             None,
             "through the wall"
         );
+    }
+
+    #[test]
+    fn only_a_mob_that_swims_lives_and_fights_in_deep_water() {
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 15_000;
+        const SHORE_M: f32 = 8.0;
+        const DEEP_M: f32 = 5.0;
+        const PREY_M: f32 = 14.0;
+        const HOME_M: f32 = SHORE_M + 0.4;
+        /// flat ground under a lake east of [`SHORE_M`]
+        struct Lake;
+        impl Ground for Lake {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn water_surface(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+                (x - START.x > SHORE_M).then_some(GROUND_Z + DEEP_M)
+            }
+        }
+        let seen = [Seen {
+            entity: 7,
+            position: east(PREY_M),
+            facing: None,
+        }];
+        for swims in [true, false] {
+            let mut data = test_support::test_ai_data();
+            data.archetypes[0].swims = swims;
+            let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let (mut at, mut farthest_m) = (START, 0.0f32);
+            for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+                mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &Lake));
+                farthest_m = farthest_m.max(at.x - START.x);
+            }
+            assert_eq!(farthest_m > SHORE_M, swims, "{farthest_m}");
+
+            let mut mind = TreeMind::new(&ai, 0, east(HOME_M), 0.0, 1, None).expect("a tree");
+            mind.step(&ai, &mut east(HOME_M), &alone_with(0, &[], &Lake));
+            let home = mind.state.spawn;
+            assert_eq!(home == east(HOME_M), swims, "{home:?}");
+        }
     }
 
     /// Ground without height data anywhere.
