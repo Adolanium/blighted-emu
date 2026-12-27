@@ -82,6 +82,7 @@ pub mod player_script;
 pub mod player_slayer;
 pub mod poi_tags;
 pub mod progression;
+pub mod pvp_track;
 pub mod quest_guide;
 mod quest_sources;
 pub mod quick_courses;

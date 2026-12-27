@@ -934,6 +934,13 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
             .collect();
         (table.unique_id.to_lowercase(), rows)
     });
+    // The PvP rank table (`PvPRankData`): the progression holds the points of the rank, past its
+    // cap too (`AllowOverflow`; Observed: retail held 12,207 of 10,000). The rank is the reward
+    // track's to raise ([`crate::pvp_track`]), so the points have no cap here.
+    let pvp_points = (
+        crate::pvp_track::PVP_RANK_TABLE.to_lowercase(),
+        vec![(0, i64::from(u32::MAX))],
+    );
     let rank_tables: HashMap<String, Vec<(i64, i64)>> = tables
         .categorical_progression_rank_data
         .iter()
@@ -951,6 +958,7 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
             (table.unique_id.to_lowercase(), rows)
         })
         .chain(season_levels)
+        .chain([pvp_points])
         .collect();
     tables
         .categorical_progression_data

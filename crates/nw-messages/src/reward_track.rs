@@ -9,6 +9,8 @@ use crate::wire::{MessageError, Reader, Writer};
 
 /// Type index of `MB::RewardTrackComponentReplicatedState`.
 pub const REWARD_TRACK_TYPE_INDEX: u64 = 4913;
+/// The player component that holds it.
+pub const REWARD_TRACK_COMPONENT: u64 = 34;
 
 /// The slots of the class; every retail body uses the last one.
 const SLOTS: u8 = 3;
