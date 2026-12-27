@@ -300,10 +300,10 @@ impl Runtime {
                 let name = data.key_name(KeyId::try_from(key).unwrap_or(KeyId::MAX));
                 if let Some(engine) = EngineKey::of(name) {
                     KeySource::Engine(engine)
-                } else if let Some(category) = name.strip_prefix(STATUS_CATEGORY_PREFIX) {
-                    name_id(category).map_or(KeySource::Tree, KeySource::StatusCategory)
-                } else if let Some(effect) = name.strip_prefix(STATUS_EFFECT_PREFIX) {
-                    name_id(effect).map_or(KeySource::Tree, KeySource::StatusEffect)
+                } else if name.starts_with(STATUS_CATEGORY_PREFIX) {
+                    KeySource::StatusCategory
+                } else if name.starts_with(STATUS_EFFECT_PREFIX) {
+                    KeySource::StatusEffect
                 } else {
                     KeySource::Tree
                 }
@@ -866,6 +866,13 @@ struct Board<'a, W: World> {
     facts: &'a [(KeyId, Value)],
 }
 
+impl<W: World> Board<'_, W> {
+    /// The rest of the name of `key` after `prefix`: no other entry of the names has to hold it.
+    fn after(&self, prefix: &str, key: KeyId) -> &str {
+        &self.rt.data().key_name(key)[prefix.len()..]
+    }
+}
+
 impl<W: World> Blackboard for Board<'_, W> {
     fn value(&self, key: KeyId) -> Option<Value> {
         if let Some((_, value)) = self.facts.iter().find(|(known, _)| *known == key) {
@@ -874,12 +881,13 @@ impl<W: World> Blackboard for Board<'_, W> {
         let from_world = match self.rt.source(key) {
             KeySource::Tree => None,
             KeySource::Engine(engine) => self.world.engine_value(engine),
-            KeySource::StatusEffect(effect) => Some(Value::Bool(
-                self.world.has_status_effect(self.rt.data().name(effect)),
-            )),
-            KeySource::StatusCategory(category) => Some(Value::Bool(
+            KeySource::StatusEffect => Some(Value::Bool(
                 self.world
-                    .has_status_category(self.rt.data().name(category)),
+                    .has_status_effect(self.after(STATUS_EFFECT_PREFIX, key)),
+            )),
+            KeySource::StatusCategory => Some(Value::Bool(
+                self.world
+                    .has_status_category(self.after(STATUS_CATEGORY_PREFIX, key)),
             )),
         };
         from_world.or_else(|| self.arch.config_value(key))
@@ -4218,7 +4226,6 @@ mod tests {
         let rooted = build.gate("SE_Root_Effect", CompareOp::Equal, 1.0, gore);
         let idle = build.idle("Idle");
         let root = build.selector(&[rooted, idle]);
-        build.name("Root_Effect");
         let data = build.finish(root);
         let mut world = TestWorld::default();
         assert_eq!(run(&data, &mut brain(&data), &mut world, 0), ["Idle"]);
