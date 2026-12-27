@@ -430,6 +430,12 @@ impl TreeDecoder {
         self.nodes.get(usize::try_from(id).ok()?)
     }
 
+    /// the ids of `children`
+    pub fn ids_of(&self, children: Children) -> &[NodeId] {
+        let first = children.first as usize;
+        &self.child_ids[first..first + children.count as usize]
+    }
+
     /// Interns `ids` in the shared child-id table and returns its slice descriptor.
     ///
     /// # Errors

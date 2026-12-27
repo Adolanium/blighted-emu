@@ -79,7 +79,7 @@ pub struct SpellSliceRow {
     pub parent: Option<u32>,
     /// The slice asset's id (hex).
     pub asset: String,
-    /// the component of its spell state; none for the shot of a rain
+    /// the component of its spell state; many things of spells have none, as the shot of a rain
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_component: Option<u64>,
     /// The component of the caster's ownership.
@@ -218,7 +218,7 @@ pub struct SliceHealth {
 pub struct SpellSlice {
     /// The slice asset's id.
     pub asset: [u8; ASSET_ID_LEN],
-    /// the component of its spell state; none for the shot of a rain
+    /// the component of its spell state; many things of spells have none, as the shot of a rain
     pub spell_component: Option<u64>,
     /// The component of the caster's ownership, when its spawn group holds one.
     pub ownership_component: Option<u64>,

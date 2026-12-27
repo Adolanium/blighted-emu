@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! the damage volumes of the spell slices ([`PulseVolume`]): when each comes on and goes off, its shape, and where its timelines move it.
+//! the volumes of the spell slices that hurt ([`PulseVolume`]) or give status effects
+//! ([`GiftVolume`]): when each comes on and goes off, its shape, and where its timelines move it.
 //!
 //! Observed (build 25810808): 98 slices of 103 spells hold volumes with a beat, 85 or more slices
 //! volumes that hit one time. a delayed event or a clip of a
@@ -18,9 +19,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use nw_content::generated::SpellData;
 use nw_content::player_abilities::{
-    PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+    GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
 };
 use nw_content::player_attacks::ShapeKind;
+use nw_content::slice_signals::SignalArea;
 use nw_formats::objectstream::Element;
 use nw_formats::rigid::{
     Quat, Rigid, Vec3, cross, dot, length, lerp, quat_from_rows, quat_normalize, scale, sub,
@@ -29,6 +31,7 @@ use nw_formats::rnr::Affine;
 use nw_world::camps::VITALS;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
+use nw_world::effect_areas::{SliceArea, slice_areas};
 use nw_world::level_script::timeline_asset_layers;
 use nw_world::level_script::{
     ScriptEntity, SliceScript, TimelineLayer, Transform, VolumeDamage, slice_script,
@@ -56,15 +59,55 @@ const THING_FILTER: &str = "IceGauntlet_Entomb";
 /// the filter that takes players and the mobs of [`DAMNED_CATEGORY`] (a burning powder barrel)
 const DAMNED_FILTER: &str = "DamnedTarget";
 const DAMNED_CATEGORY: &str = "Lost";
+/// the category of every mob
+const EVERY_MOB: &str = "AI";
+/// the filters that take players and every mob
+const BODY_FILTERS: [&str; 3] = [
+    "CharacterDamageableTarget",
+    "CharacterTarget",
+    "ExplosionCast",
+];
+/// the `TargetTypes` of a spell for the friends of its caster
+const FRIENDS: &str = "Friend";
 /// the filters that take the mobs of one category, and that category
-const MOB_FILTERS: [(&str, &str); 7] = [
-    ("AIAggroShareCast", "AI"),
-    ("AICast", "AI"),
+const MOB_FILTERS: [(&str, &str); 26] = [
+    ("AI", EVERY_MOB),
+    ("AIAggroShareCast", EVERY_MOB),
+    ("AICast", EVERY_MOB),
+    // it takes structures too
+    ("AIDamageableStructureCast", EVERY_MOB),
     ("AncientGuardianAggroCast", "AncientGuardian"),
+    ("AncientGuardianAlly", "AncientGuardian"),
     ("AngryEarthAggroShareCast", "AngryEarth"),
+    ("AngryEarthAlly", "AngryEarth"),
     ("CorruptedAggroShareCast", "Corrupted"),
+    ("CorruptedAlly", "Corrupted"),
+    ("DamnedAggroShareCast", "Corrupted"),
+    ("DryadAlly", "Dryad"),
+    ("EncounterElementOne_Cast", "EncounterElementOne"),
+    ("EncounterElementThree_Cast", "EncounterElementThree"),
+    ("EncounterElementTwo_Cast", "EncounterElementTwo"),
     ("HercyneAggroShareCast", "Hercyne"),
+    ("HercyneAlly", "Hercyne"),
+    ("HumanAggroShareCast", "Human"),
+    ("HumanAlly", "Human"),
     ("LostAggroShareCast", "Lost"),
+    ("LostAlly", "Lost"),
+    ("OnlyPredatorTarget", "Predator"),
+    ("PredatorAggroShareCast", "Predator"),
+    ("PredatorAlly", "Predator"),
+    ("PreyAggroShareCast", "Prey"),
+    ("WildlifeAggroCast", "Wildlife"),
+];
+/// the filters that take no player and no family of mobs, and the category that they take. the
+/// obelisk of the brute boss is the one creature of the first, the powder barrels are of the third
+const STRUCTURE_FILTERS: [(&str, &str); 6] = [
+    ("AIBossSpell", "WarAttackersRestriction"),
+    ("AIBossSpellCast", "WarAttackersRestriction"),
+    ("Damageable_ByAll_NotTraversable", "Damageable"),
+    ("DamageableStructureCast", "DamageableStructure"),
+    ("Structure", "Structure"),
+    ("StructureOnlyCast", "Structure"),
 ];
 
 /// the category of the mobs that a body with the collision filter `filter` counts among
@@ -131,11 +174,21 @@ pub struct SliceVolume {
     source_row: bool,
 }
 
-/// what the damage volumes of a spell slice do
+/// a volume of a slice that gives status effects
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceGift {
+    /// its collision filter says who takes them ([`takers_of`])
+    filter: String,
+    volume: GiftVolume,
+}
+
+/// what the volumes of a spell slice do
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SlicePulses {
-    /// in slice order
+    /// those that hurt, in slice order
     volumes: Vec<SliceVolume>,
+    /// those that give status effects, in slice order
+    gifts: Vec<SliceGift>,
     /// how long the slice stands by itself, ms
     life_ms: Option<u64>,
     /// one of its detection volumes takes players
@@ -152,23 +205,19 @@ struct TouchVolume {
     path: PulsePath,
     /// the volumes that the touch turns on, their times from the touch
     volumes: Vec<SliceVolume>,
+    gifts: Vec<SliceGift>,
     gone_ms: u64,
 }
 
 impl SlicePulses {
-    /// whether it has no damage volume
-    pub(crate) fn is_empty(&self) -> bool {
-        self.volumes.is_empty()
-    }
-
-    /// how long the slice stands by itself, ms; `None` for one without a damage volume too
-    pub(crate) fn life_ms(&self) -> Option<u64> {
-        self.life_ms.filter(|_| !self.is_empty())
-    }
-
-    /// the same, with or without a damage volume
-    pub(crate) fn stands_ms(&self) -> Option<u64> {
+    /// how long the slice stands by itself, ms
+    pub(crate) const fn life_ms(&self) -> Option<u64> {
         self.life_ms
+    }
+
+    /// its volumes that give effects in a cast of the spell `row`
+    pub(crate) fn gifts(&self, row: &SpellData) -> Vec<GiftVolume> {
+        gifts_for(&self.gifts, row)
     }
 
     /// what a player that steps into it sets off in a cast of the spell `row`
@@ -178,6 +227,7 @@ impl SlicePulses {
             shape: own.shape.clone(),
             path: own.path.clone(),
             pulses: volumes_for(&own.volumes, row),
+            gifts: gifts_for(&own.gifts, row),
             gone_ms: own.gone_ms,
         })
     }
@@ -216,30 +266,97 @@ fn volumes_for(volumes: &[SliceVolume], row: &SpellData) -> Vec<PulseVolume> {
         .collect()
 }
 
-/// what the damage volumes of the slice `root` do
-pub(crate) fn slice_pulses(root: &Element, assets: &TimelineAssets) -> SlicePulses {
-    let Ok(script) = slice_script(root) else {
-        return SlicePulses::default();
+/// `gifts` in a cast of the spell `row`
+fn gifts_for(gifts: &[SliceGift], row: &SpellData) -> Vec<GiftVolume> {
+    let for_friends = row.target_types.as_deref() == Some(FRIENDS);
+    let taken = gifts.iter().flat_map(|own| {
+        let takers = takers_of(&own.filter, for_friends).into_iter();
+        takers.map(|hits| {
+            let mut volume = own.volume.clone();
+            volume.area.hits = hits;
+            volume
+        })
+    });
+    taken.filter_map(|volume| volume.for_spell(row)).collect()
+}
+
+/// who gets the effects of a volume with the collision filter `filter`, in the slice of a spell for
+/// friends when `for_friends`: the filter alone says it (client code, `FUN_143fe7660`).
+///
+/// Inferred: one without a filter takes everybody (the reforge of the grunt master is for his
+/// grunts), but a spell for friends no player
+fn takers_of(filter: &str, for_friends: bool) -> Vec<PulseTargets> {
+    let mobs = PulseTargets::Mobs(EVERY_MOB.to_owned());
+    if filter.is_empty() && for_friends {
+        vec![mobs]
+    } else if filter.is_empty() || BODY_FILTERS.contains(&filter) {
+        vec![PulseTargets::Players, mobs]
+    } else {
+        let others = also_taken(filter).into_iter();
+        std::iter::once(targets_of(filter)).chain(others).collect()
+    }
+}
+
+/// whether the slice `root` has a volume that hurts or gives effects, or goes by itself
+///
+/// # Errors
+///
+/// gives why it does not read
+pub(crate) fn acts_by_itself(root: &Element) -> Result<bool, String> {
+    let script = slice_script(root).map_err(|fault| fault.to_string())?;
+    let areas = slice_areas(root).map_err(|fault| fault.to_string())?;
+    let acts = |entity: &ScriptEntity| {
+        entity.pulse.is_some() || !entity.bursts.is_empty() || entity.destroys_slice
     };
+    Ok(!areas.is_empty() || script.entities.iter().any(acts))
+}
+
+/// what the volumes of the slice `root` do, and the entity and the effects of each that gives
+/// effects but that nothing of the slice turns on
+///
+/// # Errors
+///
+/// gives why the slice does not read
+pub(crate) fn slice_pulses(
+    root: &Element,
+    assets: &TimelineAssets,
+) -> Result<(SlicePulses, Vec<String>), String> {
+    let script = slice_script(root).map_err(|fault| fault.to_string())?;
+    let areas = slice_areas(root).map_err(|fault| fault.to_string())?;
     let slice = EventSlice::new(root, &script, &assets.layers);
     let played = Played::of(&slice, &script, assets);
-    let touches = |entity: &ScriptEntity| touch_of(&slice, &played, entity);
+    let touches = |entity: &ScriptEntity| touch_of((&slice, &areas), &played, entity);
     let mut detectors = script.entities.iter().filter(|entity| entity.detects);
-    SlicePulses {
+    let touch = script.entities.iter().find_map(touches);
+    let gifts = played.gifts(&areas);
+    let of_touch = touch.iter().flat_map(|touch| &touch.gifts);
+    let on: BTreeSet<u64> = gifts
+        .iter()
+        .chain(of_touch)
+        .map(|gift| gift.volume.area.entity)
+        .collect();
+    let off = areas.iter().filter(|area| !on.contains(&area.entity));
+    let off = off
+        .map(|area| format!("nothing turns on {} {:?}", area.entity, area.effects))
+        .collect();
+    let pulses = SlicePulses {
         volumes: played.volumes(),
+        gifts,
         life_ms: played.removed_s.map(whole_ms),
         takes_players: detectors.any(|entity| {
             let hits = targets_of(&entity.detection_filter);
             matches!(hits, PulseTargets::Players | PulseTargets::Foes) && touches(entity).is_none()
         }),
-        touch: script.entities.iter().find_map(touches),
-    }
+        touch,
+    };
+    Ok((pulses, off))
 }
 
-/// what the detection volume of `entity` in `slice`, which plays as `played`, sets off as a player
-/// steps in; `None` for one that takes no player or does not end the slice
+/// what the detection volume of `entity` in `slice` with the effect volumes `areas`, which plays as
+/// `played`, sets off as a player steps in; `None` for one that takes no player or does not end the
+/// slice
 fn touch_of(
-    slice: &EventSlice<'_>,
+    (slice, areas): (&EventSlice<'_>, &[SliceArea]),
     played: &Played<'_>,
     entity: &ScriptEntity,
 ) -> Option<TouchVolume> {
@@ -269,6 +386,7 @@ fn touch_of(
         shape,
         path: played.path(entity.id, &local, (from_ms, until_ms)),
         volumes: after.volumes(),
+        gifts: after.gifts(areas),
         gone_ms: whole_ms(gone_s),
     })
 }
@@ -350,6 +468,42 @@ impl<'a> Played<'a> {
                 beats.chain(self.bursts(entity))
             })
             .collect()
+    }
+
+    /// those of `areas` that something turns on, in slice order: each while its own entity and that
+    /// of its volume are on
+    fn gifts(&self, areas: &[SliceArea]) -> Vec<SliceGift> {
+        let on = |area: &SliceArea| {
+            let detector = self.script.entity(area.detection_entity)?;
+            let (own_ms, own_until_ms) = self.on_ms(area.entity)?;
+            let (from_ms, until_ms) = self.on_ms(detector.id)?;
+            let from_ms = from_ms.max(own_ms);
+            let until_ms = until_ms.into_iter().chain(own_until_ms).min();
+            if until_ms.is_some_and(|until_ms| until_ms <= from_ms) {
+                return None;
+            }
+            let (shape, local) = shape_of(detector);
+            let area = SignalArea {
+                entity: area.entity,
+                effects: area.effects.clone(),
+                removes: area.removes.clone(),
+                remove_on_exit: area.rules.remove_on_exit,
+                initial_delay_ms: area.rules.initial_delay_ms,
+                reapply_ms: area.rules.reapply_ms,
+                hits: PulseTargets::Players,
+                shape,
+                path: self.path(detector.id, &local, (from_ms, until_ms)),
+            };
+            Some(SliceGift {
+                filter: detector.detection_filter.clone(),
+                volume: GiftVolume {
+                    from_ms,
+                    until_ms,
+                    area,
+                },
+            })
+        };
+        areas.iter().filter_map(on).collect()
     }
 
     /// when the entity `id` comes on and goes off, ms; `None` for one that nothing turns on
@@ -583,7 +737,8 @@ fn whole_ms(at_s: f32) -> u64 {
 
 /// who the collision filter `filter` takes
 fn targets_of(filter: &str) -> PulseTargets {
-    if let Some((_, category)) = MOB_FILTERS.iter().find(|(name, _)| *name == filter) {
+    let mut one_category = MOB_FILTERS.iter().chain(&STRUCTURE_FILTERS);
+    if let Some((_, category)) = one_category.find(|(name, _)| *name == filter) {
         PulseTargets::Mobs((*category).to_owned())
     } else if filter.is_empty() || PLAYER_FILTERS.contains(&filter) {
         PulseTargets::Players
@@ -720,6 +875,7 @@ mod tests {
         TIMELINE_LAYERS_NAME,
     };
 
+    use nw_world::effect_areas::AreaRules;
     use nw_world::level_script::DESTROY_GDE_TYPE;
 
     use super::*;
@@ -817,7 +973,7 @@ mod tests {
                 shape: Some(Geometry::Sphere { radius: RADIUS_M }),
                 ..ScriptEntity::default()
             };
-            touch_of(&slice, &played, &own)
+            touch_of((&slice, &[]), &played, &own)
         };
         let own = touch(PLAYER_FILTERS[0]).expect("a touch");
         assert_eq!((own.from_ms, own.gone_ms), (0, whole_ms(DELAY_S)));
@@ -865,6 +1021,61 @@ mod tests {
         assert_eq!(times(switched.clone(), None), Some((1_500, Some(2_000))));
         assert_eq!(times(switched, Some(1.75)), Some((1_500, Some(1_750))));
         assert_eq!(times(vec![on], Some(1.0)), None, "its slice is gone");
+    }
+
+    /// the area lies on its own entity or on the one above it, and gives only while both are on
+    #[test]
+    fn an_effect_volume_gives_while_it_and_its_area_are_on() {
+        let script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    pulse: None,
+                    ..volume()
+                },
+                ScriptEntity {
+                    id: ARM,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        let area = SliceArea {
+            entity: ARM,
+            detection_entity: VOLUME,
+            effects: vec!["Test_Gas".to_owned()],
+            removes: Vec::new(),
+            rules: AreaRules {
+                remove_on_exit: true,
+                initial_delay_ms: 500,
+                reapply_ms: 500,
+            },
+            active: true,
+            prism: None,
+        };
+        let gifts = |happens: Vec<Timed>| {
+            let played = Played {
+                script: &script,
+                happens,
+                movers: Vec::new(),
+                removed_s: None,
+                vitals: false,
+            };
+            played.gifts(std::slice::from_ref(&area))
+        };
+        let of_area = |kind: u32| Happening::Reached { entity: ARM, kind };
+        let on = [(reached(ACTIVATE), 1.0), (of_area(ACTIVATE), 1.5)];
+        assert!(gifts(on[..1].to_vec()).is_empty(), "its area is off");
+        let [gift] = &gifts(on.to_vec())[..] else {
+            panic!("one volume");
+        };
+        assert_eq!((gift.volume.from_ms, gift.volume.until_ms), (1_500, None));
+        let own = &gift.volume.area;
+        assert_eq!((own.initial_delay_ms, own.reapply_ms), (500, 500));
+        let sphere = ShapeKind::Sphere { radius_m: RADIUS_M };
+        assert_eq!(own.shape, PulseShape::Solid(sphere));
+        let off = [on[0], on[1], (of_area(DEACTIVATE), 2.0)];
+        assert_eq!(gifts(off.to_vec())[0].volume.until_ms, Some(2_000));
+        let before = [on[0], (reached(DEACTIVATE), 1.25), on[1]];
+        assert!(gifts(before.to_vec()).is_empty(), "never both");
     }
 
     #[test]
@@ -1064,13 +1275,38 @@ mod tests {
 
     #[test]
     fn a_volume_takes_whom_its_filter_takes() {
+        const SOLID_BODY: &str = "Structure";
         for filter in ["", "OnlyPlayerTarget", "DamageablePlayer"] {
             assert_eq!(targets_of(filter), PulseTargets::Players, "{filter}");
         }
+        // `default.collisionfilters` (build 25810808): the category that each one meets
+        for (filter, category) in [
+            ("AngryEarthAggroShareCast", "AngryEarth"),
+            ("OnlyPredatorTarget", "Predator"),
+            ("PredatorAggroShareCast", "Predator"),
+            ("PreyAggroShareCast", "Prey"),
+            ("AIBossSpell", "WarAttackersRestriction"),
+            ("StructureOnlyCast", "Structure"),
+        ] {
+            let taken = PulseTargets::Mobs(category.to_owned());
+            assert_eq!(targets_of(filter), taken, "{filter}");
+        }
         assert_eq!(
-            targets_of("AngryEarthAggroShareCast"),
-            PulseTargets::Mobs("AngryEarth".to_owned())
+            mob_category(SOLID_BODY),
+            None,
+            "a wall is no body that a hit meets"
         );
+        for (filter, category) in MOB_FILTERS.iter().chain(&STRUCTURE_FILTERS) {
+            let taken = PulseTargets::Mobs((*category).to_owned());
+            assert_eq!(takers_of(filter, false), [taken], "{filter}");
+        }
+        let every_mob = PulseTargets::Mobs(EVERY_MOB.to_owned());
+        let all = [PulseTargets::Players, every_mob.clone()];
+        for filter in BODY_FILTERS.into_iter().chain([""]) {
+            assert_eq!(takers_of(filter, false), all, "{filter}");
+        }
+        assert_eq!(takers_of("", true), [every_mob]);
+        assert_eq!(takers_of("OnlyPlayerTarget", true), [PulseTargets::Players]);
         assert_eq!(targets_of("CharacterTarget"), PulseTargets::Foes);
         assert_eq!(targets_of("IceGauntlet_Entomb"), PulseTargets::Things);
         assert_eq!(also_taken("CharacterTarget"), None);

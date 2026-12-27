@@ -34,7 +34,7 @@ use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::service_table;
 use nw_content::town_props::{CreatureSignals, TownPropRow, TownPropsFile};
-use nw_content::tree_things::BROUGHT_THINGS;
+use nw_content::tree_things::{BROUGHT_THINGS, is_brought_thing};
 use nw_content::variation_rows::VariationRows;
 use nw_formats::asset_catalog::SLICES_FOLDER;
 use nw_formats::objectstream::lowercase_crc32;
@@ -67,6 +67,7 @@ use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
 };
+use crate::spell_slices::spawn_marks;
 use crate::spell_spawns::brought_by_spells;
 use crate::spell_volumes::signals::{
     SignalsBySlice, brought_out, creature_signals, tagged_signals, whole_signals,
@@ -248,6 +249,14 @@ pub fn build_encounter_slices(
             file.props.push(TownPropRow {
                 asset: hex::encode(asset),
                 signals: signals.remove(&path).unwrap_or_default(),
+                marks: if is_brought_thing(&path) {
+                    spawn_marks(&slice.root).map_err(|source| ToolError::SliceScript {
+                        path: path.clone(),
+                        source,
+                    })?
+                } else {
+                    Vec::new()
+                },
                 slice: Some(path),
                 members: members
                     .iter()

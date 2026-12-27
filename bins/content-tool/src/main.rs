@@ -1027,11 +1027,11 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let report = build_spell_slices(&paks()?, &tables, layout)?;
             println!(
-                "{}: {} rows of {} slices ({} without a spell component, missing {:?})",
+                "{}: {} rows of {} slices (shots that no spell throws {:?}, missing {:?})",
                 report.path.display(),
                 report.rows,
                 report.slices,
-                report.without_spell,
+                report.not_thrown,
                 report.missing
             );
             vec![FileRef::build(SPELL_SLICES)]
@@ -1918,6 +1918,14 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
             println!("    {}: {}", why.reason(), tasks.join(", "));
         }
     }
+    println!(
+        "creatures whose slice brings more after a signal: {}",
+        report.later_spawns.len()
+    );
+    for (slice, later) in &report.later_spawns {
+        let later: Vec<&str> = later.iter().map(String::as_str).collect();
+        println!("  {slice}: {}", later.join(", "));
+    }
     for (gap, slices) in &report.fight_gaps {
         let what = match gap {
             FightGap::NoTree => "HAS NO TREE",
@@ -1961,7 +1969,7 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
         report.ranged_attacks, report.projectile_slices, report.projectile_entities
     );
     println!("files not used: {}", report.skipped.len());
-    for (file, reason) in report.skipped.iter().take(SHOWN_AI_GAPS) {
+    for (file, reason) in &report.skipped {
         println!("  {file}: {reason}");
     }
 }

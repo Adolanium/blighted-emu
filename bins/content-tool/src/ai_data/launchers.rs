@@ -19,8 +19,8 @@ use nw_content::Tables;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::effect_areas::slice_areas;
 use nw_world::level_script::{
-    AREA_SPAWNER_TYPE, AssetRef, NETWORK_POSITION_TYPE, POINT_SPAWNER_TYPE, PREFAB_SPAWNER_TYPE,
-    SliceScript, asset, slice_script,
+    AREA_SPAWNER_TYPE, AssetRef, LevelScriptError, NETWORK_POSITION_TYPE, POINT_SPAWNER_TYPE,
+    PREFAB_SPAWNER_TYPE, SliceScript, asset, slice_script,
 };
 use nw_world::prefab_slices::{ALC, DELAYED_EVENT, PROJECTILE_SPAWNER};
 use nw_world::slice_components::{SlicePart, replicated_components, slice_parts};
@@ -65,6 +65,16 @@ pub(super) struct OwnSpawn {
     pub(super) hook: Option<Hook>,
 }
 
+/// what the slice of a creature brings by itself
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct OwnSpawns {
+    /// what comes with the creature
+    pub(super) at_load: Vec<OwnSpawn>,
+    /// the slices of the spawners that are off as it comes: a trigger, a timeline or a delay of its
+    /// slice turns them on ([`nw_content::slice_signals`])
+    pub(super) later: BTreeSet<String>,
+}
+
 /// A joint of a creature with a slice on it (`TransformLinkComponent`).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Hook {
@@ -81,26 +91,34 @@ pub(super) struct Hook {
 /// Observed (retail): the fire naga has a vent and its target with her from her card on (581, 655,
 /// 917, 956 and 997), and three eyes come 34 to 82 ms after each arm of the leviathan (404, 367,
 /// 744, 953 and 1028).
-pub(super) fn own_spawns(root: &Element) -> Vec<OwnSpawn> {
+///
+/// # Errors
+///
+/// Returns [`LevelScriptError`] when a slice with one of these does not read.
+pub(super) fn own_spawns(root: &Element) -> Result<OwnSpawns, LevelScriptError> {
     let makers = [AREA_SPAWNER_TYPE, PREFAB_SPAWNER_TYPE, TRANSFORM_LINK];
     if makers
         .iter()
         .all(|class| components_of(root, class).is_empty())
     {
-        return Vec::new();
+        return Ok(OwnSpawns::default());
     }
-    let Ok(script) = slice_script(root) else {
-        return Vec::new();
-    };
-    slice_parts(root)
-        .iter()
-        .filter(|part| on_at_load(&script, part.entity_id))
-        .flat_map(|part| match part.class {
+    let script = slice_script(root)?;
+    let mut own = OwnSpawns::default();
+    for part in &slice_parts(root) {
+        let spawns = match part.class {
             AREA_SPAWNER_TYPE | PREFAB_SPAWNER_TYPE => spawned(&script, part).unwrap_or_default(),
             TRANSFORM_LINK if part.flag("m_spawnChildrenOnInitialize") => hanging(part),
             _ => Vec::new(),
-        })
-        .collect()
+        };
+        if on_at_load(&script, part.entity_id) {
+            own.at_load.extend(spawns);
+        } else {
+            let paths = spawns.into_iter().map(|spawn| spawn.slice.path);
+            own.later.extend(paths);
+        }
+    }
+    Ok(own)
 }
 
 /// whether the entity `id` of `script`, and each one above it, is on as the slice comes
@@ -588,18 +606,19 @@ mod tests {
 
     /// the slice of a creature with `spawner` in an entity of its own; that and the one above it
     /// are on or off
-    fn creature(root_on: bool, on: bool, spawner: Element) -> Vec<OwnSpawn> {
+    fn creature(root_on: bool, on: bool, spawner: Element) -> OwnSpawns {
         const AT: [f32; 3] = [-2.36, 2.36, -1.7];
         own_spawns(&slice_of(vec![
             (ROOT, root_on, vec![component([8; GUID_LEN], 0, Vec::new())]),
             (SPAWNER, on, vec![stands(ROOT, AT, TARGET_SCALE), spawner]),
         ]))
+        .expect("a slice")
     }
 
     /// the fire naga (581, 655, 917): the target of her vent has 0.83 of its size, 0.667 of her 1.25
     #[test]
     fn a_spawner_that_starts_with_the_creature_brings_its_thing_in_the_size_of_its_place() {
-        let spawns = creature(true, true, prefab_spawner(true));
+        let spawns = creature(true, true, prefab_spawner(true)).at_load;
         let [vent] = spawns.as_slice() else {
             panic!("one thing: {spawns:?}");
         };
@@ -615,9 +634,14 @@ mod tests {
 
     #[test]
     fn a_spawner_that_waits_or_is_off_brings_nothing_with_the_creature() {
-        assert!(creature(true, true, prefab_spawner(false)).is_empty());
-        assert!(creature(true, false, prefab_spawner(true)).is_empty());
-        assert!(creature(false, true, prefab_spawner(true)).is_empty());
+        let later = |root_on, on, comes_on| {
+            let own = creature(root_on, on, prefab_spawner(comes_on));
+            assert_eq!(own.at_load, []);
+            own.later.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(later(true, true, false), [""; 0]);
+        assert_eq!(later(true, false, true), [VENT]);
+        assert_eq!(later(false, true, true), [VENT]);
     }
 
     /// the arms of the leviathan (404): the slices of the joints in their order
@@ -642,6 +666,8 @@ mod tests {
                 true,
                 vec![component(TRANSFORM_LINK, 22, fields)],
             )]))
+            .expect("a slice")
+            .at_load
         };
         let hooks: Vec<_> = link(true).into_iter().map(|spawn| spawn.hook).collect();
         let hook = |(attachment, index): (&str, u32)| {

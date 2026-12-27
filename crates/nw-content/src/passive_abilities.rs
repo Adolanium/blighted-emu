@@ -271,21 +271,33 @@ pub enum Trigger {
 /// landed hit, its first target, its death.
 ///
 /// This list is the one place that keeps the other rows of the AI tables with these events off.
-/// About 3,240 spawns can hold one of three buffs whose name shows, as on retail, and whose
-/// ability does nothing yet:
-/// - `AI_Slime` (`AI_Slime_Buff`): the reach of its slime is not measured.
+/// Some spawns can hold one of two buffs whose name shows, as on retail, and whose ability does
+/// nothing yet:
 /// - `AI_ProjectileShield` (`AI_ProjectileShield_Buff`): no server code stops a shot at a shield.
 /// - `AI_PillarGoat_Knockback` (`AI_PillarGoat_Buff`): no server code pushes a player off it.
 ///
 /// The rest (`AI_Turret`, the `Mut_*` rows and others) is not proven against retail.
-pub const MOB_EVENT_ABILITIES: [&str; 7] = [
+///
+/// The powder barrels of the admiral: a hit of fire, or the blast of another barrel, sets one on
+/// fire, and its death casts by the effect it holds. Observed (retail recordings 930 and 952, 38
+/// barrels): a burning one loses 2,487 of its 9,948 health each second and leaves
+/// `admiralbrute_blackpowder_barreldeathfire` as it dies; one that dies with no fire leaves
+/// `admiralbrute_blackpowder_area`.
+pub const MOB_EVENT_ABILITIES: [&str; 14] = [
     "AI_PoisonOnHit",
     "AI_SelfDestruct_OnDeath",
     "AI_SelfDestruct_Corruption_OnDeath",
     "AI_Corruption_Pool",
     "AI_Frost_Aura",
     "AI_RotatingBeam",
+    "AI_Slime",
     "AI_Gravedigger_SiphonLifeSteal",
+    "AI_AdmiralBrute_BarrelFireDamage",
+    "AI_AdmiralBrute_BarrelFireDamageBoss",
+    "AI_AdmiralBrute_BarrelDeath",
+    "AI_AdmiralBrute_BarrelDeath_NoFire",
+    "AI_AdmiralBrute_WorldBoss_BarrelFireDamage",
+    "AI_AdmiralBrute_WorldBoss_BarrelFireDamageBoss",
 ];
 
 /// Whether ability `id` is one of [`MOB_EVENT_ABILITIES`].
@@ -2536,6 +2548,7 @@ mod tests {
                 "AI_RotatingBeam",
                 Trigger::TargetSet,
             ),
+            ("AI_Slime", "on_target_set", "AI_Slime", Trigger::TargetSet),
             (
                 "AI_SelfDestruct_OnDeath",
                 "on_has_died",
@@ -2560,11 +2573,10 @@ mod tests {
             assert_eq!(ability.effects, [Effect::CastSpell(spell.to_owned())]);
             assert!(ability.fires(), "{id}");
         }
-        for id in ["AI_Slime", "AI_ProjectileShield", "AI_PillarGoat_Knockback"] {
+        for id in ["AI_ProjectileShield", "AI_PillarGoat_Knockback"] {
             assert!(!runs_on_mob_events(id), "{id}: its effect is not built");
         }
         for (id, event) in [
-            ("AI_Slime", "on_target_set"),
             ("AI_ProjectileShield", "on_target_set"),
             ("AI_Turret", "on_target_set"),
             ("AI_Geyser", "on_target_set"),

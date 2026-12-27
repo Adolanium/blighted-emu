@@ -3,10 +3,13 @@
 //! spell casts: the vent manager of the corrupted naga of Tempest's Heart, its vents and the point
 //! its core comes out at. The sim runs one as a spell area of the mob whose tree made it, so each
 //! has a spell row here. The ids of the rows are ours: the slices have no spell component, so no
-//! client gets them.
+//! client gets them. the sands of Imhotep have a row of the game.
 //!
 //! Observed (recording 1029, three fights): one manager stands for a whole fight; a vent stands
-//! 6.57 s and the point 6.0 s.
+//! 6.57 s and the point 6.0 s. the doom manager of Horus (962) had one id and one place for the
+//! whole fight, and 0.4 to 1.1 s after each end of his outro four dooms came. the sands of Imhotep
+//! (658) walked 5 to 14 m in 3 to 15 s. the homing shots of the angry earth naga (972, 1012, 868 and
+//! 955, 14 of them) walk too, and the poison trail behind each has the shot as its caster.
 
 use std::sync::LazyLock;
 
@@ -27,29 +30,73 @@ pub struct TreeThing {
     pub slice: &'static str,
     /// it has a tree of its own
     pub thinks: bool,
+    /// its tree walks it
+    pub walks: bool,
 }
 
 /// the things
-pub const TREE_THINGS: [TreeThing; 3] = [
+pub const TREE_THINGS: [TreeThing; 8] = [
     TreeThing {
         asset: 0x0d77_97ca_d7aa_5e21_b5bc_911d_fca1_a842_u128.to_be_bytes(),
         spell: "Tree_Naga_Corrupted_VentManager",
         slice: "slices/characters/spellslices/naga_corrupted/naga_corrupted_ventmanager.dynamicslice",
         thinks: true,
+        walks: false,
     },
     TreeThing {
         asset: 0x7095_254e_7ee4_529d_9ac8_c4ac_ddba_997e_u128.to_be_bytes(),
         spell: "Tree_Naga_Corrupted_CorruptionVent",
         slice: "slices/characters/spellslices/naga_corrupted/ai_naga_corrupted_corruptionvent.dynamicslice",
         thinks: false,
+        walks: false,
     },
     TreeThing {
         asset: 0xad67_ea4d_fad4_597d_909c_6b25_f037_ee7a_u128.to_be_bytes(),
         spell: "Tree_Naga_Corrupted_CoreSpawnPoint",
         slice: "slices/characters/spellslices/naga_corrupted/ai_naga_corrupted_corespawnpoint.dynamicslice",
         thinks: false,
+        walks: false,
+    },
+    TreeThing {
+        asset: 0xe50d_7112_87f6_5997_a97d_b206_da12_964a_u128.to_be_bytes(),
+        spell: "Tree_AnubianGuardian_Horus_DoomManager",
+        slice: "slices/characters/spellslices/anubiangoliaths/anubianguardian_horus_doommanager.dynamicslice",
+        thinks: true,
+        walks: false,
+    },
+    TreeThing {
+        asset: 0xcfca_8d28_eec0_59d8_b398_d8b8_2a21_4c21_u128.to_be_bytes(),
+        spell: "Tree_SulfurElemental_Swarm",
+        slice: SULFUR_SWARM,
+        thinks: true,
+        walks: true,
+    },
+    TreeThing {
+        asset: 0x7a79_c9ce_3929_5251_9c7a_d3f9_ddaa_ce97_u128.to_be_bytes(),
+        spell: "Tree_Naga_AngryEarth_Homing",
+        slice: "slices/characters/simple/naga_angryearth_homing_projectile.dynamicslice",
+        thinks: true,
+        walks: true,
+    },
+    TreeThing {
+        asset: 0x0411_e358_b751_592b_b6d8_10a6_40c2_e2da_u128.to_be_bytes(),
+        spell: "Tree_Naga_AngryEarth_WorldBoss_Homing",
+        slice: "slices/characters/worldboss/angryearthnaga/naga_angryearth_worldboss_homing_projectile.dynamicslice",
+        thinks: true,
+        walks: true,
+    },
+    TreeThing {
+        asset: 0xc2f1_dfc9_bbce_5448_9763_b08d_693e_5045_u128.to_be_bytes(),
+        spell: "AI_Imhotep_Sands_Of_Fury",
+        slice: "slices/characters/spellslices/imhotep/ai_imhotep_sands_of_fury.dynamicslice",
+        thinks: true,
+        walks: true,
     },
 ];
+
+/// the cloud of the sulfur elemental
+const SULFUR_SWARM: &str =
+    "slices/characters/spellslices/sulfur_elemental_entity_swarm.dynamicslice";
 
 /// the thing of slice asset `asset`
 pub fn tree_thing(asset: &[u8; ASSET_ID_LEN]) -> Option<&'static TreeThing> {
@@ -61,18 +108,33 @@ pub fn is_tree_thing_slice(path: &str) -> bool {
     TREE_THINGS.iter().any(|thing| thing.slice == path)
 }
 
-/// the spell row of each thing, in the order of [`TREE_THINGS`].
+/// whether a clip or a tree brings `path` as a thing, and not as a creature
+pub fn comes_as_a_thing(path: &str) -> bool {
+    is_brought_thing(path) || is_tree_thing_slice(path)
+}
+
+/// the spell row of each thing that has none in the game, in the order of [`TREE_THINGS`].
 ///
 /// The vent gives `AI_Naga_Corrupted_Active_Vent` to each AI within 50 m while it stands (its
-/// `Apply_StatusEffect_To_Naga`), and its damage volume is in its slice. The manager has no time of
-/// its own.
+/// `Apply_StatusEffect_To_Naga`), and its damage volume is in its slice. The managers have no time of
+/// their own. the numbers of the swarm are those of its slice, and so is the time of the homing
+/// shots (`Destroy_Delay`, 10.0 s).
 ///
 /// # Panics
 ///
 /// When a row above does not fit [`SpellData`]: the rows are part of the program.
 pub fn tree_thing_rows() -> &'static [SpellData] {
     static ROWS: LazyLock<Vec<SpellData>> = LazyLock::new(|| {
-        let [manager, vent, point] = TREE_THINGS;
+        let [
+            manager,
+            vent,
+            point,
+            dooms,
+            swarm,
+            homing,
+            world_boss_homing,
+            _,
+        ] = TREE_THINGS;
         let prefab = |thing: TreeThing| {
             let path = thing.slice.strip_prefix("slices/");
             path.and_then(|path| path.strip_suffix(".dynamicslice"))
@@ -100,6 +162,34 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
                 "end_on_caster_death": true,
                 "duration": 6_000,
             },
+            {
+                "spell_id": dooms.spell,
+                "spell_prefab_path": prefab(dooms),
+                "end_on_caster_death": true,
+            },
+            {
+                "spell_id": swarm.spell,
+                "spell_prefab_path": prefab(swarm),
+                "end_on_caster_death": true,
+                "duration": 15_000,
+                "radius": 1.0,
+                "target_types": "Enemy",
+                "status_effects": "AI_SulfurElemental_SulfurSwarm",
+                "clear_on_exit": "TRUE",
+                "clear_on_end": true,
+            },
+            {
+                "spell_id": homing.spell,
+                "spell_prefab_path": prefab(homing),
+                "end_on_caster_death": true,
+                "duration": 10_000,
+            },
+            {
+                "spell_id": world_boss_homing.spell,
+                "spell_prefab_path": prefab(world_boss_homing),
+                "end_on_caster_death": true,
+                "duration": 10_000,
+            },
         ]);
         serde_json::from_value(rows).expect("the rows of the tree things fit SpellData")
     });
@@ -122,10 +212,13 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 /// - the fire champion: 1,223 pictures of his fireball where it hit, each 2.0 s.
 /// - Isabella: 868 mounds where her shattering ball landed, each 1.5 s.
 /// - the slices that a `SpawnSlice` clip names and that are no creature, as the blast of the
-///   sandworm's emerge (968, 13.5 s into the move). the two homing projectiles stay out: nothing
-///   moves them here. a slice that nothing of its own takes away again stays out too.
+///   sandworm's emerge (968, 13.5 s into the move). a slice that nothing of its own takes away
+///   again stays out. the homing shots of the naga walk, so they are among [`TREE_THINGS`].
 /// - what more the shots name where they land: the ice blast, Morgaine's pool and the worm pellet.
-pub const BROUGHT_THINGS: [&str; 44] = [
+/// - the mines of the acolytes, the tombstone of the cryptkeeper, the pylons of Isabella and the
+///   spawners of the gorilla have a tree of their own. of 140 mines some went with full health,
+///   two at one time: a mine blows up by itself when a player comes near.
+pub const BROUGHT_THINGS: [&str; 89] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -161,7 +254,6 @@ pub const BROUGHT_THINGS: [&str; 44] = [
     "slices/characters/spellslices/invasion_priest_shield.dynamicslice",
     "slices/characters/spellslices/mammoth/ai_mammoth_tectonic_stomp_vfx.dynamicslice",
     "slices/characters/spellslices/naga_fire/firenaga_projection_intro.dynamicslice",
-    "slices/characters/spellslices/sulfur_elemental_entity_swarm.dynamicslice",
     "slices/characters/spellslices/twin_jesters/twinjesters_ai_destroyinterludeclones.dynamicslice",
     "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_area.dynamicslice",
     "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_cannon_leap.dynamicslice",
@@ -170,6 +262,52 @@ pub const BROUGHT_THINGS: [&str; 44] = [
     "slices/test/vfx/vfx_veg_bend_2m.dynamicslice",
     "slices/test/vfx/vfx_veg_bend_pullin_01.dynamicslice",
     "slices/test/vfx/vfx_veg_push_2m.dynamicslice",
+    "slices/characters/auras/mage_arcane_shield.dynamicslice",
+    "slices/characters/corruption_mine.dynamicslice",
+    "slices/characters/cryptkeeper_tombstone_minion.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_elementalspawner_fire.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_elementalspawner_ice.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_elementalspawner_lightning.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_elementalspawner_nature.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_riftio_fire.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_riftio_ice.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_riftio_lightning.dynamicslice",
+    "slices/characters/expeditions/firstlight/gorilla_boss_riftio_nature.dynamicslice",
+    "slices/characters/expeditions/firstlight/mammoth_earth_root.dynamicslice",
+    "slices/characters/expeditions/isleofnight/jester_encounter/twinjesters_originalprankster.dynamicslice",
+    "slices/characters/expeditions/shattermtn/isabella_corruption_storm_pylon.dynamicslice",
+    "slices/characters/expeditions/shattermtn/isabella_corruption_storm_pylon_02.dynamicslice",
+    "slices/characters/expeditions/shattermtn/isabella_corruption_storm_pylon_03.dynamicslice",
+    "slices/characters/icedragon_frozenspawner.dynamicslice",
+    "slices/characters/icedragon_frozenspawner_v2.dynamicslice",
+    "slices/characters/namedcharacters/medusa_gaze_blocker.dynamicslice",
+    "slices/characters/spellslices/anubiangoliaths/ai_horus_boss_divinedoom.dynamicslice",
+    "slices/characters/spellslices/anubiangoliaths/horus_teleport_outro.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_1.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_2a.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_3a.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_4.dynamicslice",
+    "slices/characters/spellslices/dryad_earthspikespawner_5.dynamicslice",
+    "slices/characters/spellslices/flamekeeper_boss/ai_evil_knight_flamekeeper_raging_flame_entities_var_1.dynamicslice",
+    "slices/characters/spellslices/flamekeeper_boss/flamekeeper_raging_flame_entities_var_3.dynamicslice",
+    "slices/characters/spellslices/flamekeeper_boss/flamekeeper_raging_flame_entities_var_4.dynamicslice",
+    "slices/characters/spellslices/flamekeeper_boss/flamekeeper_raging_flame_entities_var_5.dynamicslice",
+    "slices/characters/spellslices/flamekeeper_boss/flamekeeper_raging_flame_entities_var_6.dynamicslice",
+    "slices/characters/spellslices/mammoth/open_world_mammoth_earth_root.dynamicslice",
+    "slices/characters/spellslices/mammoth/open_world_mammoth_earth_root_02.dynamicslice",
+    "slices/characters/spellslices/mammoth/open_world_mammoth_earth_root_03.dynamicslice",
+    "slices/characters/spellslices/mammoth/open_world_mammoth_earth_root_04.dynamicslice",
+    "slices/characters/spellslices/naga_ancientguardian_pool_despawn.dynamicslice",
+    "slices/characters/spellslices/torso_boss_arcane_orb.dynamicslice",
+    "slices/characters/spellslices/torso_boss_arcane_slap_shockwave.dynamicslice",
+    "slices/characters/sprigganshield.dynamicslice",
+    "slices/characters/springstag_spawnblessedwater.dynamicslice",
+    "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_barreldeathfire.dynamicslice",
+    "slices/characters/worldboss/wingedisabella/winged_isabella_worldboss_corruption_storm_pylon.dynamicslice",
+    "slices/dungeon/raid_monarchbluff/encounter2_heiressandpg/palatine_deathtotem.dynamicslice",
+    "slices/dungeon/raid_monarchbluff/encounter3_thorpe/ion_lost_thorpe_souldominion2.dynamicslice",
+    "slices/encounters/msq/ai_ww_medea_jewelio.dynamicslice",
+    "slices/test/vfx/vfx_veg_bend_5m.dynamicslice",
 ];
 
 /// the creatures that a shot brings where it lands: the pedestal of the empress's pearl and the
@@ -261,13 +399,18 @@ mod tests {
     #[test]
     fn each_thing_has_its_row() {
         let rows = tree_thing_rows();
-        assert_eq!(rows.len(), TREE_THINGS.len());
-        for (thing, row) in TREE_THINGS.iter().zip(rows) {
+        let (ours, of_game) = TREE_THINGS.split_at(rows.len());
+        assert!(
+            of_game
+                .iter()
+                .all(|thing| thing.spell == "AI_Imhotep_Sands_Of_Fury")
+        );
+        for (thing, row) in ours.iter().zip(rows) {
             assert_eq!(row.spell_id, thing.spell);
             let prefab = row.spell_prefab_path.as_deref().expect("a prefab");
             assert_eq!(format!("slices/{prefab}.dynamicslice"), thing.slice);
             assert_eq!(tree_thing(&thing.asset), Some(thing));
-            assert!(is_tree_thing_slice(thing.slice));
+            assert!(comes_as_a_thing(thing.slice) && !is_brought_thing(thing.slice));
         }
         assert_eq!(tree_thing(&[0; ASSET_ID_LEN]), None);
     }

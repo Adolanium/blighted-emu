@@ -26,7 +26,7 @@ use crate::Tables;
 use crate::character_points::ATTRIBUTE_COUNT;
 use crate::generated::{AbilityData, StatusEffectData};
 use crate::mutations::non_empty;
-use crate::passive_abilities::Compare;
+use crate::passive_abilities::{Compare, list_of};
 
 /// Separates the entries of a list cell (`EffectCategories`, `AddStatusEffects`, mods).
 const LIST_SEPARATOR: char = '+';
@@ -318,7 +318,7 @@ pub struct StatusEffectRule {
     pub duration_max_ms: Option<u64>,
     /// `TickRate`: the time between two of its vitals changes; `None`: it does not tick.
     pub tick_ms: Option<u64>,
-    /// `DelayInitialTick`: the first change comes this long after the application.
+    /// How long after the application the first change comes ([`first_tick_s`]).
     pub first_tick_ms: u64,
     /// `StackMax`, at least 1.
     pub stack_max: u8,
@@ -429,9 +429,14 @@ pub struct StatusEffectRule {
     /// `EquipAbility`: the ability its holder holds while it holds the effect
     /// (`VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`).
     pub equip_ability: Option<String>,
+    /// `OnEquipStatusEffect` of that ability: the effects a mob holds with it.
+    /// a player's come with its own abilities
+    pub on_equip: Vec<u32>,
     /// `CastSpell`: the spell its holder casts as it gets the effect
     /// (`AI_GraveDigger_SiphonSpell` casts `AI_GraveDigger_Siphon`).
     pub cast_spell: Option<String>,
+    /// `TargetOwnsSpell`: that spell is the holder's, else that of who gave the effect
+    pub target_owns_spell: bool,
     /// The `MOD*` columns: the points added to each attribute, in
     /// [`crate::character_points::ATTRIBUTE_NAMES`] order (the `Food*` meals 10 to 24).
     pub attribute_mods: [i64; ATTRIBUTE_COUNT],
@@ -663,7 +668,7 @@ pub struct EffectSourceRow {
     pub duration_max_s: Option<f64>,
     /// `TickRate`, seconds.
     pub tick_s: Option<f64>,
-    /// `DelayInitialTick`, seconds.
+    /// `DelayInitialTick` ([`first_tick_s`]).
     pub delay_s: Option<f64>,
     /// `StackMax`.
     pub stack_max: Option<i64>,
@@ -747,8 +752,12 @@ pub struct EffectSourceRow {
     pub equipped_block_stamina: Option<f64>,
     /// `EquipAbility`.
     pub equip_ability: Option<String>,
+    /// `OnEquipStatusEffect` of the `AbilityData` row its `EquipAbility` names.
+    pub on_equip: Option<String>,
     /// `CastSpell`.
     pub cast_spell: Option<String>,
+    /// `TargetOwnsSpell`.
+    pub target_owns_spell: bool,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
     pub attribute_mods: [Option<i64>; ATTRIBUTE_COUNT],
     /// `CritChanceModifier`.
@@ -942,6 +951,8 @@ impl EffectSourceRow {
             equipped_damage: None,
             equipped_block_stamina: None,
             equip_ability: row.equip_ability.as_deref().and_then(non_empty),
+            on_equip: None,
+            target_owns_spell: row.target_owns_spell == Some(true),
             cast_spell: row.cast_spell.as_deref().and_then(non_empty),
             attribute_mods: [
                 row.mod_constitution,
@@ -1031,6 +1042,15 @@ impl StatusEffectSource {
                 .filter_map(|row| Some((row.ability_id.to_lowercase(), cell(row)?)))
                 .collect()
         };
+        let on_equips: HashMap<String, String> = tables
+            .ability_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                let given = non_empty(row.on_equip_status_effect.as_deref()?)?;
+                Some((row.ability_id.to_lowercase(), given))
+            })
+            .collect();
         let equipped_damages = eventless(|row| row.base_damage);
         let equipped_block_staminas = eventless(|row| row.block_damage);
         Self {
@@ -1047,6 +1067,7 @@ impl StatusEffectSource {
                         ability.as_ref().and_then(|id| cells.get(id)).copied()
                     };
                     EffectSourceRow {
+                        on_equip: ability.as_ref().and_then(|id| on_equips.get(id)).cloned(),
                         stagger_reduction: of_ability(&stagger_reductions),
                         equipped_damage: of_ability(&equipped_damages),
                         equipped_block_stamina: of_ability(&equipped_block_staminas),
@@ -1198,6 +1219,15 @@ impl StatusEffectRules {
     }
 }
 
+/// When the first change of an effect with a change each `tick_s` comes, s: at once, or with
+/// `DelayInitialTick` set (`delay`) after one `TickRate`, whatever its number. The client reads the
+/// column as a yes or no (`FUN_1444b5570`). Observed (retail, 30 whirls of the fire champion): the
+/// balls of `AI_Evil_Knight_Fire_Champion_Spin_F`, `_R`, `_B` and `_L` (0.3 to 0.9 s long, a
+/// `TickRate` of 0.2 to 0.8, all with a 1 here) come 0.2 s apart
+pub fn first_tick_s(delay: Option<f64>, tick_s: Option<f64>) -> Option<f64> {
+    tick_s.filter(|_| delay.is_some_and(|delay| delay != 0.0))
+}
+
 /// The rule of `row`, the effect of CRC-32 `crc` and wire key `key`.
 fn rule(
     row: &EffectSourceRow,
@@ -1225,7 +1255,7 @@ fn rule(
         duration_max_ms: positive_ms(row.duration_max_s),
         // a rate that rounds to 0 ms would tick forever
         tick_ms: positive_ms(row.tick_s).filter(|ms| *ms > 0),
-        first_tick_ms: positive_ms(row.delay_s).unwrap_or(0),
+        first_tick_ms: positive_ms(first_tick_s(row.delay_s, row.tick_s)).unwrap_or(0),
         stack_max: row
             .stack_max
             .and_then(|max| u8::try_from(max).ok())
@@ -1278,7 +1308,13 @@ fn rule(
         equipped_damage: row.equipped_damage.unwrap_or(0.0),
         equipped_block_stamina: row.equipped_block_stamina.unwrap_or(0.0),
         equip_ability: row.equip_ability.clone(),
+        on_equip: list_of(row.on_equip.as_deref())
+            .iter()
+            .map(|id| lowercase_crc32(id))
+            .filter(|given| *given != crc)
+            .collect(),
         cast_spell: row.cast_spell.clone(),
+        target_owns_spell: row.target_owns_spell,
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),
         crit_damage: row.crit_damage.unwrap_or(0.0),

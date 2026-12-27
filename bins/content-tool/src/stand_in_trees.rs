@@ -32,7 +32,7 @@ use nw_ai::node::{
     NavRayCast, NavigationParams, Node, NodeId, NodeKind, SelectionMethod, StrafeParams,
     TargetLimits, TrackerParams,
 };
-use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
+use nw_ai::value::{CompareOp, Condition, ConditionGroup, KeyId, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
 use crate::fight_report::{Removal, RemovedMoves, strikes};
@@ -459,6 +459,26 @@ const SWARM_TREE: &str = "sharedassets/ai/behaviortrees/ghost/plague_swarm_base.
 /// `quest_28005-SQ-The-Heartless-Seraph`, unix ms 1792434556147): 5.7 to 6.7 m/s
 const TORRENT_MPS: f32 = 6.0;
 
+/// the tree of the archer that the baroness's memory brings; `Server.pak` lacks it
+const MEMORY_ARCHER_TREE: &str =
+    "sharedassets/ai/behaviortrees/upyr/upyr_baroness_archermemory_basebehavior.behaviortree";
+/// its one move. Observed (five archers of the recordings 818 and 938): it plays this once and
+/// nothing else, 0.06 to 0.65 s after its card
+const MEMORY_ARCHER_TASK: &str = "Archer_Upyr_Baroness_Memory_CAGE_Task";
+
+/// the tree of the barrels of the admiral's world boss; `Server.pak` lacks it
+const WORLD_BARREL_TREE: &str = "sharedassets/ai/behaviortrees/brute/admiral_brute_worldboss/undead_admiral_brute_worldboss_barrel_combatbehavior.behaviortree";
+/// the tree of his barrels in the dungeon: it sets itself on fire after 5 s without a target, or
+/// after 60 s. the grid of the world boss barrel has the two tasks of this tree and no other
+const BARREL_TREE: &str = "sharedassets/ai/behaviortrees/brute/admiral_brute/undead_admiral_brute_barrel_combatbehavior.behaviortree";
+/// the fire of a barrel in the dungeon, and of one of the world boss
+const BARREL_FIRES: [&str; 2] = [
+    "AI_AdmiralBrute_BarrelFireDamage",
+    "AI_AdmiralBrute_WorldBoss_BarrelFireDamage",
+];
+/// what comes before a status effect in the key that a tree reads it by
+const STATUS_KEY_PREFIX: &str = "SE_";
+
 /// Standard `Server.pak` sub-trees reused by grid-built stand-in trees.
 const BASEAI_STUN: &str = "sharedassets/ai/behaviortrees/baseai/stun.behaviortree";
 const BASEAI_DISTANCE_LEASH: &str =
@@ -609,7 +629,10 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 ///    ([`measured_fight`]), `Server.pak`'s `baseai/` sub-trees and its own grid actions.
 /// 3. Binds known sibling trees from `Server.pak` ([`SIBLING_TREES`]).
 /// 4. Gives the seraph's torrent the walk of a ghost's swarm at its own speed ([`TORRENT_TREE`]).
-/// 5. For any remaining archetype whose grid holds at least one valid attack action for its
+/// 5. Gives the archer of the baroness's memory its one move ([`MEMORY_ARCHER_TREE`]).
+/// 6. Gives the barrels of the admiral's world boss the tree of his others
+///    ([`WORLD_BARREL_TREE`]).
+/// 7. For any remaining archetype whose grid holds at least one valid attack action for its
 ///    default tags, builds a stand-in tree from `Server.pak`'s `baseai/` sub-trees and the
 ///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
 ///    creature families; `damage_tables`: the rows of each slice damage table).
@@ -684,9 +707,19 @@ pub(crate) fn fill_missing_trees(
             filled += usize::from(archetype.trees[0].tree.is_some());
             continue;
         }
+        if first_path == WORLD_BARREL_TREE {
+            archetype.trees[0].tree = world_barrel_tree(decoder)?;
+            filled += usize::from(archetype.trees[0].tree.is_some());
+            continue;
+        }
         let Some(grid) = grid else {
             continue;
         };
+        if first_path == MEMORY_ARCHER_TREE {
+            archetype.trees[0].tree = memory_archer_tree(decoder, archetype, (grid, actions))?;
+            filled += usize::from(archetype.trees[0].tree.is_some());
+            continue;
+        }
         let table_rows = archetype
             .damage_table_id
             .and_then(|table| rows_of_table.get(&table));
@@ -772,6 +805,92 @@ fn torrent_tree(decoder: &mut TreeDecoder) -> Result<Option<u32>, DecodeError> {
     nav.motion.sets_max_speed = true;
     let root = decoder.intern_node(walk)?;
     decoder.add_built_tree(TORRENT_TREE, root, 1).map(Some)
+}
+
+/// the tree of a barrel of the admiral's world boss: [`BARREL_TREE`] with its own fire; `None`
+/// without that tree
+fn world_barrel_tree(decoder: &mut TreeDecoder) -> Result<Option<u32>, DecodeError> {
+    let Some((_, Some(root))) = decoder.tree_by_path(BARREL_TREE) else {
+        return Ok(None);
+    };
+    let effects = BARREL_FIRES.map(|fire| decoder.intern(fire));
+    let keys = BARREL_FIRES.map(|fire| decoder.key(&format!("{STATUS_KEY_PREFIX}{fire}")));
+    let root = with_effect(decoder, root, effects, keys)?;
+    decoder.add_built_tree(WORLD_BARREL_TREE, root, 1).map(Some)
+}
+
+/// the node `id` with the second of `effects`, and the second of `keys` that reads it, in the place
+/// of the first ones, in it and in what hangs under it
+fn with_effect(
+    decoder: &mut TreeDecoder,
+    id: NodeId,
+    effects: [NameId; 2],
+    keys: [KeyId; 2],
+) -> Result<NodeId, DecodeError> {
+    let Some(mut node) = decoder.node_of(id).cloned() else {
+        return Ok(id);
+    };
+    let child = match &mut node.kind {
+        NodeKind::Selector(children) | NodeKind::Sequencer(children) => {
+            let own = decoder.ids_of(*children).to_vec();
+            let own: Result<Vec<NodeId>, DecodeError> = own
+                .into_iter()
+                .map(|child| with_effect(decoder, child, effects, keys))
+                .collect();
+            *children = decoder.intern_children(own?)?;
+            None
+        }
+        NodeKind::BlackboardCondition { child, gates } => {
+            let groups = [
+                &mut gates.entry,
+                &mut gates.continuation,
+                &mut gates.interrupt,
+            ];
+            for condition in groups.into_iter().flat_map(|group| &mut group.conditions) {
+                for side in [&mut condition.left, &mut condition.right] {
+                    if side.key == Some(keys[0]) {
+                        side.key = Some(keys[1]);
+                    }
+                }
+            }
+            child.as_mut()
+        }
+        NodeKind::StatusEffect { child, effect, .. } => {
+            if *effect == effects[0] {
+                *effect = effects[1];
+            }
+            child.as_mut()
+        }
+        NodeKind::Timer { child, .. } => child.as_mut(),
+        _ => None,
+    };
+    if let Some(child) = child {
+        *child = with_effect(decoder, *child, effects, keys)?;
+    }
+    decoder.intern_node(node)
+}
+
+/// the tree of the archer of the baroness's memory: its move, for as long as it stands; `None`
+/// when `archetype` cannot play that
+fn memory_archer_tree(
+    decoder: &mut TreeDecoder,
+    archetype: &Archetype,
+    grid: (&Grid, &[CageAction]),
+) -> Result<Option<u32>, DecodeError> {
+    let tasks = playable_tasks(decoder, archetype, grid, &[MEMORY_ARCHER_TASK]);
+    let Some(task) = tasks.and_then(|tasks| tasks.first().copied()) else {
+        return Ok(None);
+    };
+    let empty = decoder.intern("");
+    let root = decoder.intern_node(Node {
+        name: task,
+        utility: 0.0,
+        interruptable: false,
+        kind: NodeKind::Cage(Box::new(cage_params(task, true, empty))),
+    })?;
+    decoder
+        .add_built_tree(MEMORY_ARCHER_TREE, root, 1)
+        .map(Some)
 }
 
 /// Attack tasks discovered from one archetype's grid for its default tags.
@@ -3675,6 +3794,53 @@ pub(crate) mod unit_tests {
             Param::literal(Value::Float(TORRENT_MPS))
         );
         assert!(own.motion.sets_max_speed);
+    }
+
+    #[test]
+    fn the_archer_of_a_memory_only_shoots() {
+        let mut decoder = TreeDecoder::default();
+        let actions = ["Memory", "Melee"].map(|name| {
+            make_action(
+                &mut decoder,
+                "swamp/dryad_archer.actionlist",
+                name,
+                WINDOW_DAMAGE,
+                &["Bow"],
+            )
+        });
+        let shot = decoder.intern(MEMORY_ARCHER_TASK);
+        let melee = decoder.intern("Attack_Melee_CAGE_Task");
+        let mut tasks = vec![(shot, 0), (melee, 1)];
+        tasks.sort_by_key(|(task, _)| *task);
+        let grid = Grid {
+            path: decoder.intern("swamp/dryad_archer.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let mut archetypes = vec![empty_archetype(
+            &mut decoder,
+            "slices/characters/swamp_dryad_archer_upyr_minion.dynamicslice",
+            MEMORY_ARCHER_TREE,
+            Some(0),
+            &["Bow"],
+        )];
+        fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &[grid],
+            &actions,
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
+        let (index, root) = decoder.tree_by_path(MEMORY_ARCHER_TREE).expect("its tree");
+        assert_eq!(archetypes[0].trees[0].tree, Some(index));
+        let root = decoder.node_of(root.expect("a root")).expect("a node");
+        let NodeKind::Cage(cage) = &root.kind else {
+            panic!("a move");
+        };
+        assert_eq!(cage.task, Param::literal(Value::Text(shot)));
     }
 
     /// The Lost Legacy boss's instance tree is not in `Server.pak`; he runs his base tree, which

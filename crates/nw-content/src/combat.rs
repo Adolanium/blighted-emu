@@ -1293,12 +1293,22 @@ pub struct SpellPlace {
     /// `EndOnCasterDeath`. Observed (retail): 200 of 201 areas with it went within 0.3 s of the
     /// death of their caster, 36 of 742 without it
     pub ends_with_caster: bool,
+    /// `UseStatusEffectDuration` with a `Duration` of -1: it stands as long as the effect that casts
+    /// it. Observed (retail): 237 `Dungeon_BrimstoneSands00_SunTurretAlert` stood 0.05 to 1 s, 30
+    /// `AI_Broodmother_MushroomInfection_Spread` 3 to 28 s
+    pub lasts_as_effect: bool,
+    /// it goes from target to target (`Chain`)
+    pub jumps: bool,
 }
 
 /// the `CastingTypes` of an area that opens where it is cast
 const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
+/// the `CastingTypes` of a spell that goes from target to target
+const CHAIN_CAST: &str = "Chain";
+/// the `Duration` of a spell without an end of its own, ms
+const ENDLESS_MS: i64 = -1;
 
 impl SpellPlace {
     fn of(row: &SpellData) -> Self {
@@ -1325,6 +1335,9 @@ impl SpellPlace {
             offset_m,
             on_target: row.use_direct_target_as_attach_owner == Some(true),
             ends_with_caster: row.end_on_caster_death == Some(true),
+            lasts_as_effect: row.use_status_effect_duration == Some(true)
+                && row.duration == Some(ENDLESS_MS),
+            jumps: casts(CHAIN_CAST),
         }
     }
 }
@@ -2452,8 +2465,8 @@ impl CombatData {
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
     /// it, and each the damage volumes of its slice ([`SpellRow::pulses`], and the damage row that
     /// it hits with beside them), whether it meets a fort's structures
-    /// ([`SpellRow::structures`]), its rain, its touch and how it is thrown; the rest of it stays
-    /// as its `SpellData` row makes it.
+    /// ([`SpellRow::structures`]), its rain, its trail, its touch, the effects that its slice gives and
+    /// how it is thrown; the rest of it stays as its `SpellData` row makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
@@ -2468,6 +2481,8 @@ impl CombatData {
                     spell.row.damage_row.clone_from(&row.damage_row);
                 }
                 spell.row.pulses.clone_from(&row.pulses);
+                spell.row.gifts.clone_from(&row.gifts);
+                spell.row.trail.clone_from(&row.trail);
                 spell.row.slice_life_ms = row.slice_life_ms;
                 spell.row.structures = row.structures;
                 spell.row.rain.clone_from(&row.rain);
@@ -3254,9 +3269,10 @@ mod tests {
     #[test]
     fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
         use crate::player_abilities::{
-            PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch, SpellBlast,
-            SpellProjectile,
+            GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+            SpellBlast, SpellProjectile, SpellTrail,
         };
+        use crate::slice_signals::SignalArea;
         use crate::spell_throws::{SpellThrow, ThrowStart};
         const BLAST: &str = "AI_Explosion";
         let named = |id: &str| {
@@ -3288,11 +3304,31 @@ mod tests {
             path: PulsePath::default(),
             entity: None,
         };
+        let gift = GiftVolume {
+            from_ms: 0,
+            until_ms: None,
+            area: SignalArea {
+                entity: 1,
+                effects: vec!["AI_SulfurBurn".to_owned()],
+                removes: Vec::new(),
+                remove_on_exit: false,
+                initial_delay_ms: 500,
+                reapply_ms: 500,
+                hits: PulseTargets::Players,
+                shape: pulse.shape.clone(),
+                path: PulsePath::default(),
+            },
+        };
+        let trail = SpellTrail {
+            step_m: 3.0,
+            dropped: Box::new(named("AI_Slime_Spawn").row),
+        };
         let touch = Box::new(SliceTouch {
             from_ms: 0,
             shape: PulseShape::OfItsSpell,
             path: PulsePath::default(),
             pulses: Vec::new(),
+            gifts: Vec::new(),
             gone_ms: 500,
         });
         let projectile = SpellProjectile {
@@ -3335,6 +3371,8 @@ mod tests {
                 .map(|id| SpellRow {
                     blasts: vec![volume.clone()],
                     pulses: vec![pulse.clone()],
+                    gifts: vec![gift.clone()],
+                    trail: Some(Box::new(trail.clone())),
                     structures: true,
                     touch: Some(touch.clone()),
                     projectile: Some(projectile),
@@ -3349,6 +3387,8 @@ mod tests {
         assert_eq!(blasts(MOB_SPELL), []);
         let spell = data.spell_by_id(MOB_SPELL).expect("spell");
         assert_eq!(spell.row.pulses, [pulse]);
+        assert_eq!(spell.row.gifts, [gift]);
+        assert_eq!(spell.row.trail.as_deref(), Some(&trail));
         assert!(spell.row.structures);
         assert_eq!(spell.row.touch, Some(touch));
         assert_eq!(spell.row.thrown.as_deref(), Some(&thrown));

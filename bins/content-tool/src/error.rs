@@ -186,6 +186,14 @@ pub enum ToolError {
     /// No slice of this alias asset is in the catalog.
     #[error("{0}: none of its slices is in the asset catalog")]
     AliasWithoutSlices(String),
+    /// The entities of a slice do not read.
+    #[error("{path}: {source}")]
+    SliceScript {
+        /// The slice.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
     /// The named triggers of a slice do not read.
     #[error("{path}: {source}")]
     SliceTriggers {

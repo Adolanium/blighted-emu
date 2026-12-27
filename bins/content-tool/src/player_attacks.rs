@@ -62,7 +62,9 @@ use crate::melee_shapes::{
 use crate::player_abilities::{AbilityRows, TRANSITION_CLIP};
 use crate::source::{GameSource, SourceError};
 use crate::spell_throws::{ThrownSources, is_of_a_mob, slice_split, thrown_attacks};
-use crate::spell_volumes::{SlicePulses, TimelineAssets, slice_pulses, timeline_paths};
+use crate::spell_volumes::{
+    SlicePulses, TimelineAssets, acts_by_itself, slice_pulses, timeline_paths,
+};
 
 /// The root motion multiplier where no row of an attack's motion sets one.
 const DEFAULT_MOTION_MULTIPLIER: f32 = 1.0;
@@ -270,9 +272,11 @@ pub struct AnimationSources {
     pub slice_lastings: HashMap<String, u64>,
     /// The damage volumes of the spell slices, by lowercase prefab path ([`slice_blasts`]).
     pub slice_blasts: HashMap<String, Vec<SpellBlast>>,
-    /// What the damage volumes of the spell slices do, by lowercase prefab path
+    /// What the volumes of the spell slices do, by lowercase prefab path
     /// ([`read_slice_pulses`]).
     pub slice_pulses: HashMap<String, SlicePulses>,
+    /// the volumes of the spell slices that are left out, by prefab path, and why
+    pub volume_faults: Vec<(String, String)>,
     /// the spell slices whose volume meets the structures of a fort, by lowercase prefab path
     pub structure_slices: BTreeSet<String>,
     /// how the mobs throw their spells
@@ -539,7 +543,8 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
 }
 
 /// reads the timeline assets that the spell slices `slices` (by prefab) name from `source`, and
-/// gives the damage volumes of each slice that has some or that goes by itself
+/// gives what the volumes of each slice do, or when it goes by itself; those left out go into
+/// `faults`
 ///
 /// # Errors
 ///
@@ -547,6 +552,7 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
 fn read_slice_pulses(
     source: &GameSource,
     slices: &HashMap<String, Element>,
+    faults: &mut Vec<(String, String)>,
 ) -> Result<HashMap<String, SlicePulses>, ToolError> {
     let paths: HashMap<String, String> = slices
         .values()
@@ -563,11 +569,18 @@ fn read_slice_pulses(
             Ok::<(), ToolError>(())
         },
     )?;
-    Ok(slices
-        .iter()
-        .map(|(prefab, root)| (prefab.clone(), slice_pulses(root, &assets)))
-        .filter(|(_, pulses)| *pulses != SlicePulses::default())
-        .collect())
+    let mut read = HashMap::new();
+    for (prefab, root) in slices {
+        let (pulses, left_out) = match slice_pulses(root, &assets) {
+            Ok((pulses, left_out)) => (Some(pulses), left_out),
+            Err(why) => (None, vec![why]),
+        };
+        faults.extend(left_out.into_iter().map(|why| (prefab.clone(), why)));
+        if let Some(pulses) = pulses.filter(|pulses| *pulses != SlicePulses::default()) {
+            read.insert(prefab.clone(), pulses);
+        }
+    }
+    Ok(read)
 }
 
 /// The damage volumes of the spell slice `script`, in stream order: each explosion cast of an
@@ -1989,6 +2002,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         slice_lastings: HashMap::new(),
         slice_blasts: HashMap::new(),
         slice_pulses: HashMap::new(),
+        volume_faults: Vec::new(),
         structure_slices: BTreeSet::new(),
         thrown: ThrownSources::default(),
         input_files: HashMap::new(),
@@ -2059,12 +2073,12 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     }
                     if let Some(prefab) = spell_slices.get(path) {
                         volume_filters.insert(prefab.clone(), slice_filters(&root));
-                        let hits = |entity: &ScriptEntity| {
-                            entity.pulse.is_some() || !entity.bursts.is_empty()
-                        };
-                        if slice_script(&root).is_ok_and(|script| script.entities.iter().any(hits))
-                        {
-                            pulse_slices.insert(prefab.clone(), root);
+                        match acts_by_itself(&root) {
+                            Ok(true) => {
+                                pulse_slices.insert(prefab.clone(), root);
+                            }
+                            Ok(false) => {}
+                            Err(why) => sources.volume_faults.push((prefab.clone(), why)),
                         }
                     }
                 }
@@ -2113,7 +2127,8 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
-    sources.slice_pulses = read_slice_pulses(source, &pulse_slices)?;
+    sources.slice_pulses = read_slice_pulses(source, &pulse_slices, &mut sources.volume_faults)?;
+    sources.volume_faults.sort();
     sources.structure_slices = volume_filters
         .into_iter()
         .filter(|(_, own)| own.iter().any(|filter| filters.meets_structures(filter)))
@@ -2287,6 +2302,7 @@ mod tests {
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
+            volume_faults: Vec::new(),
             structure_slices: BTreeSet::new(),
             thrown: ThrownSources::default(),
             input_files: HashMap::new(),
@@ -2586,6 +2602,7 @@ mod tests {
             slice_lastings: HashMap::new(),
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
+            volume_faults: Vec::new(),
             structure_slices: BTreeSet::new(),
             thrown: ThrownSources::default(),
             input_files: HashMap::new(),
@@ -2840,6 +2857,8 @@ mod tests {
             rain: None,
             touch: None,
             thrown: None,
+            gifts: Vec::new(),
+            trail: None,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {

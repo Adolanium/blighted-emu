@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! what the moves and the shots of the creatures bring out: things
-//! ([`nw_content::tree_things::BROUGHT_THINGS`]) and the creatures of an area spawner clip.
+//! ([`nw_content::tree_things::BROUGHT_THINGS`]) and creatures.
 //!
 //! a `SpawnSlice` clip names the slice and the number of one of the places of the creature's own
-//! area spawner, which names no slice. a shot turns a spawner of its slice on where it lands
+//! area spawner, which names no slice. without one (`UseAreaSpawner`) it comes at the creature, as
+//! the halves of the ice dragon. a shot turns a spawner of its slice on where it lands
 //! (`m_onProjectileCollisionEvent`), or names it as what comes of a hit (`m_spawnOnHitAsset`).
 //!
 //! Observed (retail):
@@ -15,26 +16,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use nw_ai::data::{
-    AiData, BroughtPlace, BroughtThings, SPAWN_SLICE_AREA, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM,
-};
+use nw_ai::data::{AiData, BroughtPlace, BroughtThings, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM};
 use nw_ai::value::NameId;
 use nw_content::spell_slices::SliceMark;
-use nw_content::tree_things::{SPAWNED_BY_CODE, comes_of_a_shot, is_brought_thing};
+use nw_content::tree_things::{SPAWNED_BY_CODE, comes_as_a_thing, comes_of_a_shot};
 use nw_formats::mannequin::pak_path;
 use nw_formats::objectstream::Element;
-use nw_world::level_script::{ScriptEntity, slice_script};
+use nw_world::level_script::{LevelScriptError, ScriptEntity, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
 use super::{AiDataReport, read_entries, slice_assets, slice_root};
 use crate::error::ToolError;
-use crate::minions::PARAM_ON;
 use crate::source::GameSource;
 use crate::spell_slices::spawn_marks;
 
 /// the thing that the shot of slice `root` brings where it lands
-pub(super) fn landing_thing(root: &Element) -> Option<[u8; 16]> {
-    let script = slice_script(root).ok()?;
+pub(super) fn landing_thing(root: &Element) -> Result<Option<[u8; 16]>, LevelScriptError> {
+    let script = slice_script(root)?;
     let brought = |own: &ScriptEntity| {
         let slice = own.spawner.as_ref()?.slice.as_ref()?;
         comes_of_a_shot(&pak_path(&slice.path)).then_some(slice.guid)
@@ -47,33 +45,26 @@ pub(super) fn landing_thing(root: &Element) -> Option<[u8; 16]> {
     // else the landing reaches it another way: by a trigger (the ice blast), by a delay in
     // between (Morgaine's potion) or with no entity named (the ball of Isabella)
     let waits = |own: &&ScriptEntity| own.spawner.as_ref().is_some_and(|own| own.on_trigger);
-    turned_on.or_else(|| script.entities.iter().filter(waits).find_map(brought))
+    Ok(turned_on.or_else(|| script.entities.iter().filter(waits).find_map(brought)))
 }
 
 /// the thing that the slice `root` of a shot's impact brings as it comes: the pellet of the
 /// sandworm
-pub(super) fn comes_with(root: &Element) -> Option<[u8; 16]> {
-    let script = slice_script(root).ok()?;
+pub(super) fn comes_with(root: &Element) -> Result<Option<[u8; 16]>, LevelScriptError> {
+    let script = slice_script(root)?;
     let mut spawners = script
         .entities
         .iter()
         .filter_map(|own| own.spawner.as_ref());
-    spawners.find_map(|own| {
+    Ok(spawners.find_map(|own| {
         let slice = own.slice.as_ref().filter(|_| own.on_initialize)?;
         comes_of_a_shot(&pak_path(&slice.path)).then_some(slice.guid)
-    })
+    }))
 }
 
 /// the thing of the slice `path` of asset `guid` that a shot names as what comes of its hit
 pub(super) fn hit_thing(path: &str, guid: [u8; 16]) -> Option<[u8; 16]> {
     comes_of_a_shot(&pak_path(path)).then_some(guid)
-}
-
-/// whether a clip with `params` is one of the area spawner of its creature
-fn of_area_spawner(data: &AiData, params: &[(NameId, NameId)]) -> bool {
-    params
-        .iter()
-        .any(|(name, value)| data.name(*name) == SPAWN_SLICE_AREA && data.name(*value) == PARAM_ON)
 }
 
 /// the pak paths of the slices of the creatures of `data`
@@ -93,9 +84,8 @@ fn named_things(data: &AiData, creatures: &HashSet<String>) -> BTreeMap<NameId, 
     ) else {
         return BTreeMap::new();
     };
-    let brought = |path: &str, area: bool| {
-        is_brought_thing(path)
-            || area && creatures.contains(path) && !SPAWNED_BY_CODE.contains(&path)
+    let brought = |path: &str| {
+        comes_as_a_thing(path) || creatures.contains(path) && !SPAWNED_BY_CODE.contains(&path)
     };
     data.cage_actions
         .iter()
@@ -105,7 +95,7 @@ fn named_things(data: &AiData, creatures: &HashSet<String>) -> BTreeMap<NameId, 
         .filter_map(|window| {
             let (_, slice) = window.params.iter().find(|(name, _)| *name == param)?;
             let path = pak_path(data.name(*slice));
-            brought(&path, of_area_spawner(data, &window.params)).then_some((*slice, path))
+            brought(&path).then_some((*slice, path))
         })
         .collect()
 }
@@ -156,14 +146,14 @@ pub(super) fn brought_things(
             .get(&path)
             .ok_or_else(|| "not in the paks".to_owned())
             .and_then(|bytes| slice_root(bytes));
-        match root {
-            Ok(root) => {
-                let marks = spawn_marks(&root).into_iter();
+        let marks = root.and_then(|root| spawn_marks(&root).map_err(|error| error.to_string()));
+        match marks {
+            Ok(marks) => {
                 let place = |mark: SliceMark| BroughtPlace {
                     at: mark.at,
                     yaw_rad: mark.yaw_rad,
                 };
-                own.places = marks.map(place).collect();
+                own.places = marks.into_iter().map(place).collect();
                 if own.places.is_empty() {
                     let reason = "its clips bring things and it has no numbered place".to_owned();
                     report.skipped.insert(format!("{path}: places"), reason);
@@ -180,11 +170,12 @@ pub(super) fn brought_things(
 #[cfg(test)]
 mod tests {
     use nw_ai::build::Build;
-    use nw_ai::data::{FragmentLength, ProcWindow};
+    use nw_ai::data::{FragmentLength, ProcWindow, SPAWN_SLICE_AREA};
     use nw_world::level_script::{PREFAB_SPAWNER_TYPE, PROJECTILE_COMPONENT_TYPE};
 
     use super::super::tests::asset_value;
     use super::*;
+    use crate::minions::PARAM_ON;
     use crate::slice_states::tests::{component, element, slice_of};
 
     const TISSUE: &str = "slices/characters/spellslices/fulgoris_unstable_tissue.dynamicslice";
@@ -223,10 +214,19 @@ mod tests {
     /// `fulgoris_tissue_projectile`
     #[test]
     fn a_shot_brings_its_thing_where_it_lands() {
-        assert_eq!(landing_thing(&shot(TISSUE, ACTIVATE)), Some(ASSET));
-        assert_eq!(landing_thing(&shot(TISSUE, ACTIVATE + 1)), None);
+        assert_eq!(
+            landing_thing(&shot(TISSUE, ACTIVATE)).expect("a slice"),
+            Some(ASSET)
+        );
+        assert_eq!(
+            landing_thing(&shot(TISSUE, ACTIVATE + 1)).expect("a slice"),
+            None
+        );
         let other = "slices/characters/swamp_fiend.dynamicslice";
-        assert_eq!(landing_thing(&shot(other, ACTIVATE)), None);
+        assert_eq!(
+            landing_thing(&shot(other, ACTIVATE)).expect("a slice"),
+            None
+        );
     }
 
     /// `isabella_phase1_shattering_spell_ball`: its collision names no entity
@@ -237,7 +237,7 @@ mod tests {
         let waits = element("m_spawnOnTrigger", &[1], Vec::new());
         let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, waits]);
         let ball = slice_of(vec![(1, true, vec![spawner])]);
-        assert_eq!(landing_thing(&ball), Some(ASSET));
+        assert_eq!(landing_thing(&ball).expect("a slice"), Some(ASSET));
     }
 
     /// `sandworm_arenaencounter_wormpellet_projectile_rapid_aoe`
@@ -249,8 +249,8 @@ mod tests {
         let at_once = element("m_spawnOnInitialize", &[1], Vec::new());
         let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, at_once]);
         let aoe = slice_of(vec![(1, true, vec![spawner])]);
-        assert_eq!(comes_with(&aoe), Some(ASSET));
-        assert_eq!(comes_with(&shot(PELLET, ACTIVATE)), None);
+        assert_eq!(comes_with(&aoe).expect("a slice"), Some(ASSET));
+        assert_eq!(comes_with(&shot(PELLET, ACTIVATE)).expect("a slice"), None);
     }
 
     /// `m_spawnOnHitAsset` of the fireball of the fire champion
@@ -288,28 +288,31 @@ mod tests {
         assert_eq!(named_things(&build.data, &HashSet::new()), things);
     }
 
-    /// `PRIEST_Summon_Hounds` names its hound with `UseAreaSpawner`; our own code brings the
-    /// beetle of `Swarmancer_CommandMinion`
+    /// `PRIEST_Summon_Hounds` names its hound with `UseAreaSpawner`, `IceDragon_Shatter` the
+    /// halves without; our own code brings the beetle of `Swarmancer_CommandMinion`
     #[test]
-    fn a_clip_of_an_area_spawner_names_a_creature() {
+    fn a_clip_names_a_creature() {
         const HOUND: &str = "slices/characters/priest_lesser_damned_hound.dynamicslice";
         const BEETLE: &str = "slices/characters/withered_beetle_minion.dynamicslice";
+        const HALF: &str = "slices/characters/icedragon_shattered_left.dynamicslice";
         let mut build = Build::default();
         let (clip, param) = (build.name(SPAWN_SLICE_CLIP), build.name(SPAWN_SLICE_PARAM));
         let (area, on) = (build.name(SPAWN_SLICE_AREA), build.name(PARAM_ON));
         let (hound, beetle) = (build.name(HOUND), build.name(BEETLE));
-        let window = |slice| ProcWindow {
+        let half = build.name(HALF);
+        let window = |params| ProcWindow {
             kind: clip,
             start_s: 0.0,
             end_s: None,
-            params: vec![(param, slice), (area, on)],
+            params,
             shapes: Vec::new(),
         };
-        let windows = vec![window(hound), window(beetle)];
+        let by_area = |slice| window(vec![(param, slice), (area, on)]);
+        let windows = vec![by_area(hound), by_area(beetle), window(vec![(param, half)])];
         let length = FragmentLength::Seconds(1.0);
         build.action("PRIEST_Summon_Hounds", length, Vec::new(), windows);
-        let creatures = HashSet::from([HOUND.to_owned(), BEETLE.to_owned()]);
-        let named = BTreeMap::from([(hound, HOUND.to_owned())]);
+        let creatures = HashSet::from([HOUND, BEETLE, HALF].map(str::to_owned));
+        let named = BTreeMap::from([(hound, HOUND.to_owned()), (half, HALF.to_owned())]);
         assert_eq!(named_things(&build.data, &creatures), named);
     }
 }

@@ -18,7 +18,7 @@ use nw_content::slice_signals::{
 use nw_content::tree_things::SPAWNED_BY_CODE;
 use nw_formats::objectstream::Element;
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
-use nw_world::effect_areas::slice_areas;
+use nw_world::effect_areas::{SliceArea, slice_areas};
 use nw_world::level_script::{
     AliasSlice, SPAWNER_SETTINGS_TYPE, ScriptEntity, SliceScript, SpawnerKind, Transform,
     alias_slices,
@@ -31,7 +31,8 @@ use nw_world::slice_triggers::{
 };
 
 use super::{
-    Played, TimelineAssets, removal_s, rigid_of, shape_of, targets_of, timeline_paths, whole_ms,
+    EVERY_MOB, Played, TimelineAssets, removal_s, rigid_of, shape_of, takers_of, targets_of,
+    timeline_paths, whole_ms,
 };
 use crate::ai_data::launchers::metres;
 use crate::ai_data::nw_tags;
@@ -53,8 +54,6 @@ use crate::world::stream_of;
 /// every character (`default.collisionfilters`); only the mobs are taken here, as retail showed it
 /// for the arm of the leviathan
 const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
-/// the category of every mob
-const EVERY_MOB: &str = "AI";
 
 /// the signals of slices, by pak path
 pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
@@ -350,27 +349,42 @@ impl SignalReader<'_> {
             signals.broken = after(self.breaks());
         }
         signals.areas = areas
-            .into_iter()
-            .filter_map(|area| {
-                let (hits, shape, path) = self.volume(area.detection_entity)?;
-                Some(SignalArea {
-                    entity: area.entity,
-                    effects: area.effects,
-                    removes: area.removes,
-                    remove_on_exit: area.rules.remove_on_exit,
-                    initial_delay_ms: area.rules.initial_delay_ms,
-                    reapply_ms: area.rules.reapply_ms,
-                    hits,
-                    shape,
-                    path,
-                })
-            })
+            .iter()
+            .flat_map(|area| self.signal_areas(area))
             .collect();
         Ok(only_switched_on(signals))
     }
 
-    /// the volume events of the slice: what switches each, whether it waits for a step out, and
-    /// what it sends
+    /// the effect volume `area`, once for each group of bodies that it takes; none for one without a
+    /// shape
+    fn signal_areas(&self, area: &SliceArea) -> Vec<SignalArea> {
+        let Some((filter, shape, path)) = self.standing(area.detection_entity) else {
+            return Vec::new();
+        };
+        let takers = if filter.starts_with(CHARACTER_COLLIDER_FILTER) {
+            vec![PulseTargets::Mobs(EVERY_MOB.to_owned())]
+        } else {
+            takers_of(filter, false)
+        };
+        let of = |hits| SignalArea {
+            entity: area.entity,
+            effects: area.effects.clone(),
+            removes: area.removes.clone(),
+            remove_on_exit: area.rules.remove_on_exit,
+            initial_delay_ms: area.rules.initial_delay_ms,
+            reapply_ms: area.rules.reapply_ms,
+            hits,
+            shape: shape.clone(),
+            path: path.clone(),
+        };
+        takers.into_iter().map(of).collect()
+    }
+
+    /// the volume events of the slice, and what its hit volumes send as they hurt somebody: what
+    /// switches each, whether it waits for a step out, and what it sends.
+    ///
+    /// Observed (retail, 193 at 1790876569007 and 1051 at 1796240443673): the root of the open
+    /// world's mammoth goes 0.5 s after the mammoth steps on it and loses health
     fn watched(&self) -> Vec<(Switched, bool, Vec<Event>)> {
         let parts = self.slice.entities.values().flat_map(|own| &own.parts);
         parts
@@ -381,7 +395,11 @@ impl SignalReader<'_> {
                     let sends = !events.is_empty();
                     sends.then_some((Switched { entity, volume }, on_exit, events))
                 };
-                [own(false, entered(part)), own(true, left(part))]
+                [
+                    own(false, entered(part)),
+                    own(true, left(part)),
+                    own(false, hurt(part)),
+                ]
             })
             .flatten()
             .collect()
@@ -404,6 +422,18 @@ impl SignalReader<'_> {
     /// who the detection volume of the entity `id` takes, its shape, and where it is; `None` for one
     /// without a shape
     fn volume(&self, id: u64) -> Option<(PulseTargets, PulseShape, PulsePath)> {
+        let (filter, shape, path) = self.standing(id)?;
+        let hits = if filter.starts_with(CHARACTER_COLLIDER_FILTER) {
+            PulseTargets::Mobs(EVERY_MOB.to_owned())
+        } else {
+            targets_of(filter)
+        };
+        Some((hits, shape, path))
+    }
+
+    /// the collision filter of the detection volume of the entity `id`, its shape, and where it is;
+    /// `None` for one without a shape
+    fn standing(&self, id: u64) -> Option<(&str, PulseShape, PulsePath)> {
         let entity = self.script.entity(id)?;
         let (shape, local) = shape_of(entity);
         let place = rigid_of(&affine_of(&self.script.spawned_placement_of(id)));
@@ -411,13 +441,8 @@ impl SignalReader<'_> {
             poses: vec![place.then_local(&local)],
             ..PulsePath::default()
         };
-        let filter = &entity.detection_filter;
-        let hits = if filter.starts_with(CHARACTER_COLLIDER_FILTER) {
-            PulseTargets::Mobs(EVERY_MOB.to_owned())
-        } else {
-            targets_of(filter)
-        };
-        (shape != PulseShape::OfItsSpell).then_some((hits, shape, path))
+        let filter = entity.detection_filter.as_str();
+        (shape != PulseShape::OfItsSpell).then_some((filter, shape, path))
     }
 
     /// what the gatherables of the slice send as a gather starts
@@ -650,6 +675,13 @@ impl SignalReader<'_> {
     }
 }
 
+/// what the hit volume `part` sends as it hurts somebody, and its own entity; `None` for another
+/// component
+fn hurt(part: &SlicePart<'_>) -> Option<(u64, Vec<Event>)> {
+    let sent = event(part.field("m_onDamageDamageable")?)?;
+    Some((part.entity_id, vec![sent]))
+}
+
 /// the event of an entry of a named trigger
 fn event_of(sent: &TriggeredEntity) -> Event {
     Event {
@@ -762,6 +794,7 @@ mod tests {
     use crate::slice_events::tests::{CLIP_S, DELAY_S, LAP_S, delay, looped, triggers};
     use crate::slice_states::tests::{component, element, slice_of};
     use crate::tutorial_entities::VOLUME_EVENTS;
+    use crate::war_forts::DAMAGE_VOLUME;
 
     const ROOT: u64 = 1;
     const NOW: u64 = 2;
@@ -1117,6 +1150,37 @@ mod tests {
         };
         assert_eq!(signals.broken.timers, [timer]);
         assert!(signals.loads.is_empty(), "not before it breaks");
+    }
+
+    /// `open_world_mammoth_earth_root`: as its volume hurts a predator, the mammoth, the slice goes
+    #[test]
+    fn a_hit_volume_that_hurts_somebody_ends_its_slice() {
+        let hits = component(
+            DAMAGE_VOLUME,
+            1,
+            vec![triggers("m_onDamageDamageable", GOES)],
+        );
+        let root = slice_of(vec![
+            (ROOT, true, vec![holds_nothing()]),
+            (VOLUME, true, vec![hits]),
+            (GOES, true, vec![component(DESTROY_GDE_TYPE, 3, Vec::new())]),
+        ]);
+        let mut script = slice_script(&root).expect("script");
+        for own in &mut script.entities {
+            if own.id == VOLUME {
+                own.detects = true;
+                own.detection_filter = "OnlyPredatorTarget".to_owned();
+                own.shape = Some(Geometry::Sphere { radius: RADIUS_M });
+            }
+        }
+        let signals = read(&root, &script, &TimelineAssets::default(), &[]);
+        let [watch] = signals.watches.as_slice() else {
+            panic!("one watch: {signals:?}");
+        };
+        assert_eq!((watch.entity, watch.on_exit), (VOLUME, false));
+        assert_eq!(watch.hits, PulseTargets::Mobs("Predator".to_owned()));
+        assert_eq!(watch.deeds.gone_ms, Some(0));
+        assert_eq!(signals.loads.gone_ms, None, "not before it hurts");
     }
 
     /// `yonascave_orb_interact`: it goes as a player steps out, once its volume is on. a watch that

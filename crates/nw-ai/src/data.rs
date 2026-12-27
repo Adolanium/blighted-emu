@@ -316,6 +316,12 @@ pub const SPAWN_SLICE_PLACE: &str = "SpawnLocationOverrideIndex";
 pub const SPAWN_SLICE_ON_CLIENTS: &str = "SpawnOnClientsOnly";
 pub const SPAWN_SLICE_AREA: &str = "UseAreaSpawner";
 pub const SPAWN_SLICE_COUNT: &str = "SpawnCount";
+pub const SPAWN_SLICE_ENDS: &str = "DespawnOnExit";
+pub const SPAWN_SLICE_TARGET: &str = "TargetPosBlackboardKey";
+/// the move of the creature as its thing is broken
+pub const SPAWN_SLICE_BREAKS: &str = "SliceDestructionCageAction";
+/// Its parameter with the named condition it needs ([`AiData::clip_conditions`]).
+pub const SPAWN_SLICE_CONDITION: &str = "Condition";
 
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1446,6 +1452,8 @@ pub struct AiData {
     pub targeting_profiles: Vec<TargetingProfile>,
     /// what the moves of the creatures bring
     pub brought_things: Vec<BroughtThings>,
+    /// the named conditions of [`SPAWN_SLICE_CONDITION`]
+    pub clip_conditions: Vec<(NameId, CageCondition)>,
 }
 
 impl AiData {
