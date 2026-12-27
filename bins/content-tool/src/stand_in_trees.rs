@@ -36,8 +36,8 @@ use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
 use crate::measured_fights::{
-    FightPhase, Interlude, MeasuredAttack, MeasuredFight, MeasuredRound, interlude, measured_fight,
-    timed_rounds,
+    AtRandomPlayer, FightPhase, Interlude, Mark, MeasuredAttack, MeasuredFight, MeasuredRound,
+    interlude, measured_fight, timed_rounds,
 };
 use crate::player_attacks::CAST_CLIP;
 use crate::unseen_moves::never_picked;
@@ -438,10 +438,15 @@ const START_TASK_MARKERS: [&str; 2] = ["_start_", "_intro_"];
 const END_TASK_MARKERS: [&str; 2] = ["_end_", "_outro_"];
 /// The longest such run: the fail timeout of the held trees' own (`Attack_Teleport_AOE_Loop`).
 const ATTACK_RUN_MOST_S: f32 = 5.0;
+/// longer than the tick between both rounds of [`end_by_distance`], shorter than any pause of it
+const END_TURN_S: f32 = 1.0;
 /// the game's own profile that picks one random enemy, and its guid
 const RANDOM_ENEMY_PROFILE: &str =
     "sharedassets/ai/targeting/spellcurves/random_detected_enemy.curveconfiglist";
 const RANDOM_ENEMY_PROFILE_GUID: u128 = 0xf95c_2910_e080_5e26_8cdd_c8e8_00a4_c41f;
+/// the pick of a mark by its tag, as the tree of the gruntmaster has it
+const RANDOM_ALLY_PROFILE: &str = "sharedassets/ai/targeting/randomally.curveconfiglist";
+const RANDOM_ALLY_PROFILE_GUID: u128 = 0xb057_0392_85eb_5086_af39_a6b3_31d9_8fd0;
 
 /// the tree of the seraph's torrent, a thing of a spell; `Server.pak` lacks it
 const TORRENT_TREE: &str =
@@ -501,13 +506,12 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 /// into and its end task leaves: picked alone it never ends (bots, 2026-11-27: an Inquisitor
 /// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
 ///
-/// The last five are orders of an encounter, or the kill at the end of a longer move (Typhon's
-/// hungry howl, factor 99.99). Observed in the whole recordings: they come at a time of their own,
-/// never as a pick. `Lost_Thorpe` recalls his relic each 38 to 67 s (43 plays, middle 47 s;
-/// [`timed_rounds`] has it), the howl ends five times, a victory follows the death of the target.
+/// The last four are orders of an encounter. Observed in the whole recordings: they come at a time
+/// of their own, never as a pick. `Lost_Thorpe` recalls his relic each 38 to 67 s (43 plays, middle
+/// 47 s; [`timed_rounds`] has it), a victory follows the death of the target.
 /// `Attack_Sacrifice_Wipe` and `Victory_Wipe` have the factor 999 against every player near,
 /// `Spell_Consume` hits the caster's own side.
-const NON_ATTACK_TASK_MARKERS: [&str; 29] = [
+const NON_ATTACK_TASK_MARKERS: [&str; 28] = [
     "reaction_",
     "breakout",
     "death",
@@ -536,7 +540,6 @@ const NON_ATTACK_TASK_MARKERS: [&str; 29] = [
     "relicrecall",
     "victory",
     "spell_consume",
-    "hungryhowl_delivery",
 ];
 
 /// Whether the grid task of lowercase name `task` is no attack a tree picks by itself
@@ -551,6 +554,8 @@ fn no_standalone_attack(task: &str) -> bool {
 const BB_FULL_BODY_REACTION: &str = "Full_Body_Reaction";
 const BB_HAS_TARGET: &str = "Has_Target";
 const BB_TARGET_DIST: &str = "Target_Dist";
+/// the distance to whom the moves of a pick act on
+const BB_ACTION_TARGET_DIST: &str = "Action_Target_Dist";
 /// A fact of our own trees: the times of the first moves run ([`first_round_times`]).
 const BB_FIGHT_STARTED: &str = "Fight_Started";
 /// A whole share, in percent.
@@ -1063,14 +1068,25 @@ fn at_random_enemy(
     child: NodeId,
     (name, empty): (NameId, NameId),
 ) -> Result<NodeId, DecodeError> {
-    let unset = Param::literal(Value::Int(UNSET_LIMIT));
     let profile = AssetRef {
         guid: RANDOM_ENEMY_PROFILE_GUID.to_be_bytes(),
         hint: Some(decoder.intern(RANDOM_ENEMY_PROFILE)),
     };
+    at_picked(decoder, child, name, (profile, empty), empty)
+}
+
+/// `child` with the pick of `profile` among those with the tag `tag` for all of its moves
+fn at_picked(
+    decoder: &mut TreeDecoder,
+    child: NodeId,
+    name: NameId,
+    (profile, tag): (AssetRef, NameId),
+    empty: NameId,
+) -> Result<NodeId, DecodeError> {
+    let unset = Param::literal(Value::Int(UNSET_LIMIT));
     decoder.intern_node(Node {
         name,
-        utility: DEFAULT_UTILITY,
+        utility: 0.0,
         interruptable: false,
         kind: NodeKind::ActionTargetTracker {
             child: Some(child),
@@ -1078,7 +1094,7 @@ fn at_random_enemy(
                 target: default_action_target(empty),
                 evaluation_ms: Param::literal(Value::Int(TARGET_EVAL_MS)),
                 profile: Some(profile),
-                tag_filter: empty,
+                tag_filter: tag,
                 min_targets: unset,
                 max_targets: unset,
                 top_exclude: unset,
@@ -1087,6 +1103,138 @@ fn at_random_enemy(
             }),
         },
     })
+}
+
+/// the nodes of [`to_the_mark`]
+const MARK_NODES: u32 = 3;
+
+/// the run `task` to `mark`; the order goes on where no mark stands too
+fn to_the_mark(
+    decoder: &mut TreeDecoder,
+    mark: Mark,
+    task: NameId,
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<NodeId, DecodeError> {
+    let mut run = default_navigation(task, run_nav, empty);
+    run.cage.fail_timeout = Param::literal(Value::Float(ATTACK_RUN_MOST_S));
+    run.motion.arrival_threshold = Param::literal(Value::Float(mark.arrival_m));
+    let name = decoder.intern("ToTheMark");
+    let node = |kind| Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind,
+    };
+    let run = decoder.intern_node(node(NodeKind::Navigation(Box::new(run))))?;
+    let profile = AssetRef {
+        guid: RANDOM_ALLY_PROFILE_GUID.to_be_bytes(),
+        hint: Some(decoder.intern(RANDOM_ALLY_PROFILE)),
+    };
+    let tag = decoder.intern(mark.tag);
+    let run = at_picked(decoder, run, name, (profile, tag), empty)?;
+    decoder.intern_node(node(NodeKind::AlwaysSucceed {
+        child: Some(run),
+        during_evaluation: true,
+        during_execution: true,
+    }))
+}
+
+/// the end of a move by the distance to its pick as its turn comes, and the count of its nodes. a
+/// plan is made whole as the order starts, so the first round of the repeater only marks that the
+/// turn is here, and the second one plans with the distance of then
+fn end_by_distance(
+    decoder: &mut TreeDecoder,
+    ends: &[(NameId, f32)],
+    empty: NameId,
+) -> Result<(NodeId, u32), DecodeError> {
+    let name = decoder.intern("TurnOfTheEnd");
+    let node = |kind| Node {
+        name,
+        utility: 0.0,
+        interruptable: false,
+        kind,
+    };
+    let its_turn = decoder.intern_node(node(NodeKind::SetCooldown(CooldownSpec {
+        name,
+        min: Param::literal(Value::Float(END_TURN_S)),
+        max: Param::literal(Value::Float(END_TURN_S)),
+        override_rule: CooldownOverride::Always,
+    })))?;
+    let mut ways = vec![decoder.intern_node(node(NodeKind::IsCooldownActive {
+        child: Some(its_turn),
+        name,
+        invert: true,
+    }))?];
+    let distance = decoder.key(BB_ACTION_TARGET_DIST);
+    for (task, most_m) in ends {
+        let end = attack_part(decoder, *task, false, (None, empty))?;
+        ways.push(decoder.intern_node(node(NodeKind::BlackboardCondition {
+            child: Some(end),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![cond_float(distance, CompareOp::LessThanOrEqual, *most_m)],
+                },
+                continuation: ConditionGroup::default(),
+                interrupt: ConditionGroup::default(),
+            }),
+        }))?);
+    }
+    // each way has two nodes, over them the picker and the repeater
+    let nodes = u32::try_from(2 * ways.len()).unwrap_or(u32::MAX) + 2;
+    let ways = decoder.intern_children(ways)?;
+    let pick = decoder.intern_node(node(NodeKind::Selector(ways)))?;
+    let twice = Param::literal(Value::Int(2));
+    let unset = Param::literal(Value::Float(0.0));
+    let end = decoder.intern_node(node(NodeKind::Repeater {
+        child: Some(pick),
+        count_min: twice,
+        count_max: twice,
+        seconds_min: unset,
+        seconds_max: unset,
+    }))?;
+    Ok((end, nodes))
+}
+
+/// what a move goes on with ([`AtRandomPlayer`]) and the count of its nodes; `None` when the
+/// creature cannot play it
+fn goes_on(
+    decoder: &mut TreeDecoder,
+    archetype: &Archetype,
+    (grid, actions): (&Grid, &[CageAction]),
+    then: &AtRandomPlayer,
+    (run_nav, empty): (Option<NameId>, NameId),
+) -> Result<Option<(Vec<NodeId>, u32)>, DecodeError> {
+    let end_tasks: Vec<&str> = then.ends.iter().map(|(task, _)| *task).collect();
+    let playable = |tasks: &[&str]| playable_tasks(decoder, archetype, (grid, actions), tasks);
+    let (Some(tasks), Some(ends)) = (playable(then.tasks), playable(&end_tasks)) else {
+        return Ok(None);
+    };
+    let mut steps = Vec::new();
+    let mut nodes = 0;
+    if let Some(walk) = grid_has_task(decoder, grid, TASK_MOVE_COMBAT) {
+        steps.push(to_the_mark(
+            decoder,
+            then.from_mark,
+            walk,
+            (run_nav, empty),
+        )?);
+        nodes += MARK_NODES;
+    }
+    let mut parts = Vec::with_capacity(tasks.len() + 1);
+    for task in tasks {
+        parts.push(attack_part(decoder, task, false, (None, empty))?);
+    }
+    let most_m = then.ends.iter().map(|(_, most_m)| *most_m);
+    let ends: Vec<(NameId, f32)> = ends.into_iter().zip(most_m).collect();
+    let (end, end_nodes) = end_by_distance(decoder, &ends, empty)?;
+    parts.push(end);
+    // the parts but the end, their order and the pick
+    nodes += u32::try_from(parts.len()).unwrap_or(u32::MAX) + 1 + end_nodes;
+    let parts = in_order(decoder, parts, 0.0)?;
+    let name = decoder.intern("AtRandomPlayer");
+    steps.push(at_random_enemy(decoder, parts, (name, empty))?);
+    Ok(Some((steps, nodes)))
 }
 
 /// The leaf of a stand-in attack that `task` starts, and the count of its nodes.
@@ -1122,20 +1270,26 @@ fn move_conditions(
         conditions.push(cond_float(dist_key, CompareOp::LessThanOrEqual, most_m));
     }
     if let Some(phase) = phase {
-        conditions.push(phases_ended(decoder, phase.key, i64::from(phase.ended)));
+        // a boss of three phases still is in its later part in the third one
+        let op = if phase.ended {
+            CompareOp::GreaterThanOrEqual
+        } else {
+            CompareOp::Equal
+        };
+        conditions.push(phases_ended(decoder, phase.key, op, i64::from(phase.ended)));
     }
     conditions
 }
 
-/// that `count` phases of the key `key` ended
-fn phases_ended(decoder: &mut TreeDecoder, key: &str, count: i64) -> Condition {
+/// that the count of the ended phases of the key `key` is `op` to `count`
+fn phases_ended(decoder: &mut TreeDecoder, key: &str, op: CompareOp, count: i64) -> Condition {
     Condition {
         // no fact yet: no phase ended
         left: Param {
             key: Some(decoder.key(key)),
             value: Some(Value::Int(0)),
         },
-        op: CompareOp::Equal,
+        op,
         right: Param::literal(Value::Int(count)),
         auto_plan: false,
         allow_dynamic_scaling: false,
@@ -1148,7 +1302,7 @@ fn in_interlude(
     child: NodeId,
     (key, count): (&str, i64),
 ) -> Result<NodeId, DecodeError> {
-    let conditions = vec![phases_ended(decoder, key, count)];
+    let conditions = vec![phases_ended(decoder, key, CompareOp::Equal, count)];
     let name = decoder.intern("InterludeGate");
     decoder.intern_node(Node {
         name,
@@ -1352,7 +1506,7 @@ fn measured_round(
         let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), wanted.tasks) else {
             continue;
         };
-        let (sequence, nodes) = match wanted.leap_nav {
+        let (mut sequence, mut nodes) = match wanted.leap_nav {
             Some(leap_nav) => {
                 let leap_nav = archetype_nav_config(decoder, archetype, leap_nav).or(run_nav);
                 leaps_in_order(decoder, &tasks, (leap_nav, empty))?
@@ -1364,6 +1518,16 @@ fn measured_round(
                 (run_nav, empty),
             )?,
         };
+        if let Some(then) = &wanted.then {
+            let Some((steps, more)) =
+                goes_on(decoder, archetype, (grid, actions), then, (run_nav, empty))?
+            else {
+                continue;
+            };
+            let order: Vec<NodeId> = std::iter::once(sequence).chain(steps).collect();
+            sequence = in_order(decoder, order, 0.0)?;
+            nodes += more + 1;
+        }
         let conditions = move_conditions(decoder, wanted.range_m, wanted.phase);
         let gate_name = decoder.intern("RoundMoveGate");
         let mut node = decoder.intern_node(Node {
@@ -1440,6 +1604,19 @@ fn measured_attacks(
                 },
             })?;
             expanded += 1;
+        }
+        if attack.at_random {
+            // a name of its own: the sim keeps the pick of a node
+            let name = decoder.intern(&format!("AtRandomPlayer{}", picks.len()));
+            sequence = at_random_enemy(decoder, sequence, (name, empty))?;
+            expanded += 1;
+        }
+        if let Some(mark) = attack.from_mark
+            && let Some(walk) = grid_has_task(decoder, grid, TASK_MOVE_COMBAT)
+        {
+            let walk = to_the_mark(decoder, mark, walk, (run_nav, empty))?;
+            sequence = in_order(decoder, vec![walk, sequence], attack.weight)?;
+            expanded += 1 + MARK_NODES;
         }
         let conditions = move_conditions(decoder, Some(attack.range_m), attack.phase);
         let gate_name = decoder.intern("AttackRange");
@@ -2129,8 +2306,8 @@ fn default_strafe(
 #[cfg(test)]
 mod unit_tests {
     use nw_ai::data::{
-        Archetype, CageAction, FragmentLength, FragmentVariant, Grid, NavConfig, OutOfReach,
-        ProcWindow, TreeRef,
+        AiData, Archetype, CageAction, FragmentLength, FragmentVariant, Grid, NavConfig,
+        OutOfReach, ProcWindow, TreeRef,
     };
     use nw_ai::decode::TreeDecoder;
     use nw_ai::node::{Node, NodeKind};
@@ -2766,6 +2943,7 @@ mod unit_tests {
                     again_s: Some(SLAM_AGAIN_S),
                     stands_s: None,
                     leap_nav: None,
+                    then: None,
                 },
                 RoundMove {
                     tasks: &["Move_Of_Another_CAGE_Task"],
@@ -2774,6 +2952,7 @@ mod unit_tests {
                     again_s: None,
                     stands_s: None,
                     leap_nav: None,
+                    then: None,
                 },
                 RoundMove {
                     tasks: &["Roar_CAGE_Task"],
@@ -2782,6 +2961,7 @@ mod unit_tests {
                     again_s: None,
                     stands_s: None,
                     leap_nav: None,
+                    then: None,
                 },
             ],
         };
@@ -2916,6 +3096,115 @@ mod unit_tests {
         assert_eq!(parts[2].len(), 1, "the finisher has no run");
     }
 
+    fn boss_grid(decoder: &mut TreeDecoder, tasks: &[&str]) -> (Grid, Vec<CageAction>) {
+        let list = "boss/boss.actionlist";
+        let action = make_action(decoder, list, "Hit", WINDOW_DAMAGE, &[]);
+        let mut tasks: Vec<_> = tasks.iter().map(|task| (decoder.intern(task), 0)).collect();
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("boss/boss.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        (grid, vec![action])
+    }
+
+    fn finished(decoder: TreeDecoder) -> AiData {
+        let decoded = decoder.finish();
+        AiData {
+            names: decoded.names,
+            keys: decoded.keys,
+            nodes: decoded.nodes,
+            child_ids: decoded.child_ids,
+            ..AiData::default()
+        }
+    }
+
+    fn below(trees: &AiData, id: NodeId) -> Vec<NodeId> {
+        let kind = &trees.node(id).kind;
+        let children = trees.children(id);
+        if children.is_empty() {
+            kind.child().into_iter().collect()
+        } else {
+            children.to_vec()
+        }
+    }
+
+    /// `Hercyne_Typhon` (retail, 5 howls): the marked player is a random one, and the way of the
+    /// delivery goes by the distance to him as it starts
+    #[test]
+    fn a_howl_ends_by_the_distance_to_the_one_it_picked() {
+        const HOWL: MeasuredRound = MeasuredRound {
+            again_s: (50.0, 60.0),
+            first_s: None,
+            moves: &[RoundMove {
+                tasks: &["Howl_CAGE_Task"],
+                phase: None,
+                range_m: None,
+                again_s: None,
+                stands_s: None,
+                leap_nav: None,
+                then: Some(AtRandomPlayer {
+                    from_mark: Mark {
+                        tag: "Centre",
+                        arrival_m: 3.0,
+                    },
+                    tasks: &["Prepare_CAGE_Task"],
+                    ends: &[("Close_CAGE_Task", 7.5), ("Long_CAGE_Task", f32::MAX)],
+                }),
+            }],
+        };
+        const TASKS: [&str; 5] = [
+            "Howl_CAGE_Task",
+            "Prepare_CAGE_Task",
+            "Close_CAGE_Task",
+            "Long_CAGE_Task",
+            TASK_MOVE_COMBAT,
+        ];
+        let mut decoder = TreeDecoder::default();
+        let (grid, actions) = boss_grid(&mut decoder, &TASKS);
+        let archetype = empty_archetype(&mut decoder, "boss", "boss", Some(0), &[]);
+        let empty = decoder.intern("");
+        let (round, _) = measured_round(
+            &mut decoder,
+            &archetype,
+            (&grid, actions.as_slice()),
+            (0, &HOWL),
+            (None, empty),
+        )
+        .expect("the round");
+        let trees = finished(decoder);
+        // depth first: each move in its order, with the pick that it acts on
+        let mut found = Vec::new();
+        let mut open = vec![(round, None)];
+        while let Some((id, mut pick)) = open.pop() {
+            if let NodeKind::ActionTargetTracker { params, .. } = &trees.node(id).kind {
+                let profile = params.profile.expect("a profile").guid;
+                pick = Some((u128::from_be_bytes(profile), trees.name(params.tag_filter)));
+            }
+            let mut under = below(&trees, id);
+            under.reverse();
+            if under.is_empty() {
+                found.push((trees.name(trees.node(id).name), pick));
+            }
+            open.extend(under.into_iter().map(|child| (child, pick)));
+        }
+        let player = Some((RANDOM_ENEMY_PROFILE_GUID, ""));
+        assert_eq!(
+            found,
+            [
+                (TASKS[0], None),
+                ("ToTheMark", Some((RANDOM_ALLY_PROFILE_GUID, "Centre"))),
+                (TASKS[1], player),
+                ("TurnOfTheEnd", player),
+                (TASKS[2], player),
+                (TASKS[3], player),
+            ]
+        );
+    }
+
     /// `Attack_PurgingBlade` has no version for the tags that the `Lost_Heiress` always has
     #[test]
     fn an_attack_that_sets_a_tag_can_play_its_version_of_it() {
@@ -2927,6 +3216,8 @@ mod unit_tests {
             phase: None,
             time: None,
             sets_tag: Some("Alt"),
+            from_mark: None,
+            at_random: false,
         };
         let mut decoder = TreeDecoder::default();
         let blade = make_action(
@@ -3230,9 +3521,6 @@ pub(crate) mod tests {
         ));
         assert!(no_standalone_attack("victory_cage_task"));
         assert!(no_standalone_attack("spell_consume_meatbag_cage_task"));
-        assert!(no_standalone_attack(
-            "typhon_hungryhowl_delivery_long_cage_task"
-        ));
         // retail kinds pick their own end: it hits the mob itself
         assert!(!no_standalone_attack(
             "unstable_swamp_fiend_self_destruct_cage_task"

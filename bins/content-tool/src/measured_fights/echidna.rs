@@ -58,6 +58,7 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
             again_s: Some((43.8, 58.2)),
             stands_s: None,
             leap_nav: None,
+            then: None,
         },
         // 12 plays
         RoundMove {
@@ -71,6 +72,7 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
             again_s: Some((29.4, 39.7)),
             stands_s: None,
             leap_nav: None,
+            then: None,
         },
         // 5 plays
         RoundMove {
@@ -83,6 +85,7 @@ const BIG_MOVES: MeasuredRound = MeasuredRound {
             again_s: None,
             stands_s: None,
             leap_nav: None,
+            then: None,
         },
     ],
 };
@@ -99,6 +102,7 @@ const ROCK_CHUNK: MeasuredRound = MeasuredRound {
             again_s: None,
             stands_s: None,
             leap_nav: None,
+            then: None,
         },
         RoundMove {
             tasks: &["Attack_RockChunk_Phase2_CAGE_Task"],
@@ -107,6 +111,7 @@ const ROCK_CHUNK: MeasuredRound = MeasuredRound {
             again_s: None,
             stands_s: None,
             leap_nav: None,
+            then: None,
         },
     ],
 };

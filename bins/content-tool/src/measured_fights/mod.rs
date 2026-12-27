@@ -19,11 +19,12 @@ mod lost_thorpe;
 mod monarch;
 mod table;
 mod twin_jesters;
+mod typhon;
 
 pub use empress::{Interlude, interlude};
 
 /// the fights that are not in [`table::MEASURED_FIGHTS`]
-const OWN_FIGHTS: [&MeasuredFight; 7] = [
+const OWN_FIGHTS: [&MeasuredFight; 8] = [
     &echidna::FIGHT,
     &twin_jesters::FIGHT,
     &empress::FIGHT,
@@ -31,6 +32,7 @@ const OWN_FIGHTS: [&MeasuredFight; 7] = [
     &empress::PEDESTAL_FIGHTS[1],
     &heiress::FIGHT,
     &heiress::MANAGER,
+    &typhon::FIGHT,
 ];
 
 /// The part of a boss's fight in which it plays a move.
@@ -41,6 +43,24 @@ pub struct FightPhase {
     pub key: &'static str,
     /// Whether the phase of the key ended.
     pub ended: bool,
+}
+
+/// A place that the encounter of a creature marks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    /// the tag of its slice
+    pub tag: &'static str,
+    /// how near to it the creature stops
+    pub arrival_m: f32,
+}
+
+/// What a move goes on with: from a mark, at one random player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtRandomPlayer {
+    pub from_mark: Mark,
+    pub tasks: &'static [&'static str],
+    /// The last task: the first one whose most distance to that player holds as its turn comes.
+    pub ends: &'static [(&'static str, f32)],
 }
 
 /// One move of a [`MeasuredRound`].
@@ -59,6 +79,7 @@ pub struct RoundMove {
     /// its own run setting for a move that goes to another random player with each part after the
     /// first; `None`: at its own target with the run of its chase
     pub leap_nav: Option<&'static str>,
+    pub then: Option<AtRandomPlayer>,
 }
 
 /// Moves that a creature plays as soon as their time is over, before any attack that it picks:
@@ -99,6 +120,10 @@ pub struct MeasuredAttack {
     pub time: Option<AttackTime>,
     /// a mannequin tag that its tree sets while it plays
     pub sets_tag: Option<&'static str>,
+    /// the mark it goes to first
+    pub from_mark: Option<Mark>,
+    /// it acts on a random player, not on its target
+    pub at_random: bool,
 }
 
 impl MeasuredAttack {
@@ -112,6 +137,16 @@ impl MeasuredAttack {
 
     const fn in_phase(mut self, phase: FightPhase) -> Self {
         self.phase = Some(phase);
+        self
+    }
+
+    const fn from_mark(mut self, mark: Mark) -> Self {
+        self.from_mark = Some(mark);
+        self
+    }
+
+    const fn at_random(mut self) -> Self {
+        self.at_random = true;
         self
     }
 
@@ -140,6 +175,8 @@ const fn attack(
         phase: None,
         time: None,
         sets_tag: None,
+        from_mark: None,
+        at_random: false,
     }
 }
 
@@ -297,6 +334,36 @@ mod tests {
         assert!(only.stands_s.is_some(), "he holds it for a time");
         assert!(measured_fight(lost_thorpe::TREE, |_| true).is_none());
         assert!(timed_rounds("another").is_empty());
+    }
+
+    /// Bug, 2026-12-26: he marked and held a player, and no delivery of the howl came.
+    #[test]
+    fn typhon_s_howl_goes_on_to_a_delivery_at_each_distance() {
+        let fight = measured_fight(typhon::FIGHT.tree, |_| false).expect("his fight");
+        let [howl] = fight.rounds else {
+            panic!("the howl alone");
+        };
+        let then = howl.moves[0].then.expect("a delivery");
+        let end = |distance_m: f32| {
+            let end = then.ends.iter().find(|(_, most_m)| distance_m <= *most_m);
+            end.map(|(task, _)| *task)
+        };
+        // recordings 954 and 1018
+        for (distance_m, task) in [
+            (13.4, "Typhon_HungryHowl_Delivery_Middle_CAGE_Task"),
+            (13.6, "Typhon_HungryHowl_Delivery_Middle_CAGE_Task"),
+            (1.7, "Typhon_HungryHowl_Delivery_Close_CAGE_Task"),
+        ] {
+            assert_eq!(end(distance_m), Some(task), "{distance_m} m");
+        }
+        assert!(end(80.0).is_some(), "it never stops after the mark");
+        assert!(
+            fight
+                .attacks
+                .iter()
+                .all(|x| x.tasks.iter().all(|task| !task.contains("HungryHowl"))),
+            "no pick"
+        );
     }
 
     fn can_be_played(tree: &str, rounds: &[MeasuredRound]) {

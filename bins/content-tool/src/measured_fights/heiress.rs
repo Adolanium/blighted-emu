@@ -53,6 +53,7 @@ const DANCE: MeasuredRound = MeasuredRound {
         again_s: None,
         stands_s: None,
         leap_nav: Some(DANCE_NAV),
+        then: None,
     }],
 };
 

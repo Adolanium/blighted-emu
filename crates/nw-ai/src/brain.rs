@@ -4412,6 +4412,55 @@ mod tests {
         );
     }
 
+    /// a plan is made whole as its order starts. a repeater plans its child again, so a selector in
+    /// its second round takes the way of now (the hungry howl of `Hercyne_Typhon`)
+    #[test]
+    fn a_choice_in_the_second_round_of_a_repeater_goes_by_the_facts_of_then() {
+        for (near_m, expected) in [(2.0, "Close"), (NEAR_M + 9.0, "Long")] {
+            let mut build = Build::default();
+            let lasting = |build: &mut Build, task: &str| {
+                let params = Box::new(build.cage_params(task));
+                build.gore(task);
+                build.node_with(NodeKind::Cage(params), 0.0, false)
+            };
+            let prepare = lasting(&mut build, "Prepare");
+            let close = lasting(&mut build, "Close");
+            let long = lasting(&mut build, "Long");
+            let spec = build.cooldown_spec("Turn", 1.0, 1.0);
+            let set = build.node_with(NodeKind::SetCooldown(spec), 0.0, false);
+            let turn = NodeKind::IsCooldownActive {
+                child: Some(set),
+                name: spec.name,
+                invert: true,
+            };
+            let turn = build.node_with(turn, 0.0, false);
+            let close = build.gate("Target_Dist", CompareOp::LessThanOrEqual, NEAR_M, close);
+            let ways = build.selector(&[turn, close, long]);
+            let twice = Param::literal(Value::Int(2));
+            let unset = Param::literal(Value::Float(0.0));
+            let end = NodeKind::Repeater {
+                child: Some(ways),
+                count_min: twice,
+                count_max: twice,
+                seconds_min: unset,
+                seconds_max: unset,
+            };
+            let end = build.node_with(end, 0.0, false);
+            let root = build.sequence(&[prepare, end]);
+            let data = build.finish(root);
+            let mut world = TestWorld::default();
+            let mut mob = brain(&data);
+            // at the start the other way is the right one
+            let first_m = if near_m < NEAR_M { 30.0 } else { 0.5 };
+            world.set(EngineKey::TargetDist, Value::Float(first_m));
+            assert_eq!(run(&data, &mut mob, &mut world, 0), ["Prepare"]);
+            world.set(EngineKey::TargetDist, Value::Float(near_m));
+            let lasts_ms = ms_of(f64::from(GORE_S - GORE_OFFSET_S));
+            let next = run(&data, &mut mob, &mut world, lasts_ms + 3 * TICK_MS);
+            assert_eq!(next, [expected]);
+        }
+    }
+
     #[test]
     fn a_random_chance_of_zero_never_plans_and_of_one_always() {
         for (rate, expected) in [(0.0, "Idle"), (1.0, "Gore")] {
