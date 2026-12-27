@@ -3071,12 +3071,24 @@ impl SimWorld {
     pub fn leave(&mut self, connection: &ConnectionRef) -> Option<Departure> {
         let entity = *self.by_connection.get(connection)?;
         self.leave_deaths_door_dead(entity);
-        self.leave_at_a_stop(connection)
+        self.leave_body(connection)
     }
 
     /// Removes a player because a server stops: that is no death, and a downed one has no wear and
-    /// gives no kill. Its save holds no health, so it comes back at the respawn screen.
+    /// gives no kill. Its body goes at once, so nobody can finish it. Its save holds no health, so
+    /// it comes back at the respawn screen.
     pub fn leave_at_a_stop(&mut self, connection: &ConnectionRef) -> Option<Departure> {
+        let entity = *self.by_connection.get(connection)?;
+        let departure = self.leave_body(connection);
+        if self.world.get::<Vitals>(entity).is_some_and(Vitals::downed) {
+            self.left_connections.remove(connection);
+            self.despawn_player(entity);
+        }
+        departure
+    }
+
+    /// The player of `connection` is gone; its body stays for [`LINGER_MS`].
+    fn leave_body(&mut self, connection: &ConnectionRef) -> Option<Departure> {
         let entity = *self.by_connection.get(connection)?;
         if let Some(player) = self.world.get::<Player>(entity) {
             let at = player.tracked.position();

@@ -168,9 +168,7 @@ impl SimWorld {
         let mut ended = Vec::new();
         let mut query = self.world.query::<(Entity, &Player, &mut Vitals)>();
         for (entity, player, mut vitals) in query.iter_mut(&mut self.world) {
-            // the body that a server stop left behind does not die
-            if player.left_ms.is_none()
-                && let Some(since) = vitals.deaths_door_since_ms
+            if let Some(since) = vitals.deaths_door_since_ms
                 && now_ms.saturating_sub(since) >= time_ms
             {
                 let killer = vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);

@@ -573,10 +573,10 @@ mod tests {
                 world.leave_at_a_stop(&connection(FOE))
             };
             assert!(named_killers(&mut world, FOE).is_empty());
-            // Its body stays for a while, and the door runs out in that time.
+            // No body is left that a mob or a foe can finish, and the door does not run out.
+            assert!(world.player_by_number(FOE).is_none(), "no body");
+            assert_eq!(world.apply_hit(FOE, PLAYER, LETHAL, 0, NOW + DOOR_MS), None);
             world.tick_deaths_door(NOW + DOOR_MS);
-            let vitals = world.world.get::<Vitals>(foe).expect("its body");
-            assert!(vitals.downed(), "no death");
             let mut back = admit_at(FOE, MOB_X, true);
             back.progression = left.expect("left").progression.expect("saved");
             world.admit(&back, NOW + 1, SERVER_TIME).expect("back");
