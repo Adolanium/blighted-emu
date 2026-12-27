@@ -2145,14 +2145,6 @@ impl Mobs {
             .map(|metres| metres * scale)
     }
 
-    /// Whether mob `entity` has balls that push a player off ([`MobBodies::repulsors`]).
-    pub fn has_repulsors(&self, entity: u64) -> bool {
-        let (balls, _) = self
-            .bodies
-            .repulsors(self.vitals_of(entity), self.asset(entity));
-        !balls.is_empty()
-    }
-
     /// The bodies of mob `entity` at `place` facing `yaw` that a player meets: its capsule and the
     /// balls that push a player off ([`MobBodies::repulsors`]). A ball is as wide at each of its
     /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob

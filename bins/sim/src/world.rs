@@ -18571,7 +18571,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_swing_lands_on_a_hit_volume_of_a_cow_beyond_its_capsule() {
+    fn a_swing_lands_on_a_hit_volume_beyond_the_capsule() {
         use nw_content::creature_animations::{HitVolume, Repulsor};
         use nw_content::player_attacks::ShapeKind;
         use nw_formats::rigid::Rigid;
@@ -18634,8 +18634,10 @@ pub(crate) mod tests {
         )
         .with_hit_volumes(volumes())
         .with_repulsors(crate::mobs::ByLook::new([], [(cow, [BALL][..].into())]));
+        let no_volumes = crate::mobs::MobBodies::default();
         for (bodies, lands) in [
-            (bodies, [false; 2]),
+            (no_volumes, [false; 2]),
+            (bodies, [true, false]),
             (with_balls, [true, false]),
             (ahead, [true, false]),
         ] {

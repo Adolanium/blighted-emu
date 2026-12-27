@@ -29,6 +29,7 @@ use nw_formats::rigid::{
 use nw_sim_core::Position;
 
 use super::mob_timeline::yaw_toward;
+use super::projectile::HALF;
 use crate::mob_ai::StrikeShape;
 use crate::mobs::{Capsule, HitBox};
 
@@ -104,6 +105,21 @@ pub(super) fn placed_volumes(
             radius_m: volume.radius_m(scale),
         })
         .collect()
+}
+
+/// how far from its place the hit volumes `volumes` of a body reach at model scale `size`, m
+pub(super) fn volumes_reach_m(volumes: &[HitVolume], size: f32) -> f32 {
+    volumes
+        .iter()
+        .flat_map(|volume| {
+            let radius_m = volume.radius_m(size);
+            volume.segment_m(size).map(|end| length(end) + radius_m)
+        })
+        .fold(0.0, f32::max)
+}
+
+fn length(vector: Vec3) -> f32 {
+    dot(vector, vector).sqrt()
 }
 
 /// The end of segment `ends` farthest along `direction`.
@@ -259,7 +275,30 @@ const fn round_radius(shape: ShapeKind) -> f32 {
     }
 }
 
+/// how far from its middle the core of `shape` reaches, m
+fn core_reach_m(shape: ShapeKind) -> f32 {
+    match shape {
+        ShapeKind::Sphere { .. } => 0.0,
+        ShapeKind::Capsule { half_height_m, .. } => half_height_m,
+        ShapeKind::Box { half_extents_m } => length(half_extents_m),
+        ShapeKind::Cylinder {
+            radius_m,
+            half_height_m,
+        } => radius_m.hypot(half_height_m),
+    }
+}
+
 impl SweptShape {
+    /// whether it is too far from `place` to meet anything within `reach_m` of it. one ball around
+    /// both poses, so a swing does not search all volumes of each mob awake
+    pub(super) fn is_beyond(&self, place: Position, reach_m: f32) -> bool {
+        let (from, to) = (self.from.translation, self.to.translation);
+        let middle = scale(add(from, to), HALF);
+        let own_reach_m =
+            length(sub(to, middle)) + core_reach_m(self.shape) + round_radius(self.shape);
+        length(sub([place.x, place.y, place.z], middle)) > own_reach_m + reach_m
+    }
+
     fn support(&self, direction: Vec3) -> Vec3 {
         let from = core_support(self.shape, &self.from, direction);
         let to = core_support(self.shape, &self.to, direction);
@@ -524,6 +563,8 @@ impl Wedge {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::rigid::quat_from_euler_deg;
+
     use super::*;
 
     const ORIGIN: Position = Position {
@@ -621,6 +662,71 @@ mod tests {
             met("torso", false)
         );
         assert_eq!(nearest_volume(&[], |volume| swing.gap_to(volume)), None);
+    }
+
+    /// a swing that meets a hit volume is never beyond the body, whatever its shape and its poses,
+    /// at a cow's tail and at the head of a big boss 12 m from its place
+    #[test]
+    fn a_swing_beyond_a_body_meets_none_of_its_hit_volumes() {
+        const SHAPES: [ShapeKind; 4] = [
+            BLADE,
+            ShapeKind::Sphere { radius_m: 0.3 },
+            ShapeKind::Capsule {
+                radius_m: 0.2,
+                half_height_m: 1.5,
+            },
+            ShapeKind::Cylinder {
+                radius_m: 0.8,
+                half_height_m: 0.4,
+            },
+        ];
+        const STEP_M: f32 = 0.25;
+        const STEPS: u8 = 100;
+        const FACING_RAD: f32 = 1.0;
+        const TILT_DEG: [f32; 3] = [40.0, 0.0, 70.0];
+        const HAND_M: f32 = 1.0;
+        let part = |name: &str, from_mm, to_mm, radius_mm| HitVolume {
+            name: name.to_owned(),
+            from_mm,
+            to_mm,
+            radius_mm,
+            headshot: false,
+            legshot: false,
+        };
+        let cow = [part("Tail", [0, -500, 900], [0, -2_500, 400], 200)];
+        let boss = [
+            part("Body", [0, -800, 2_000], [0, 800, 2_000], 1_200),
+            part("Head", [0, 1_000, 4_000], [300, 7_500, 900], 600),
+        ];
+        for (volumes, size) in [(&cow[..], 1.3), (&boss[..], 1.6)] {
+            let placed = placed_volumes(volumes, ORIGIN, FACING_RAD, size);
+            let reach_m = volumes_reach_m(volumes, size);
+            let far = placed.last().expect("a part");
+            let [east, north] = [far.ends[1][0] - ORIGIN.x, far.ends[1][1] - ORIGIN.y];
+            let away_m = east.hypot(north);
+            for shape in SHAPES {
+                let (mut met, mut beyond) = (0, 0);
+                for step in 0..STEPS {
+                    let share = f32::from(step) * STEP_M / away_m;
+                    let place = at(east * share, north * share);
+                    let from = Rigid::translation([place.x, place.y, place.z + HAND_M]);
+                    let turned = Rigid::rotation(quat_from_euler_deg(TILT_DEG));
+                    let to = from
+                        .then_local(&turned)
+                        .then_local(&Rigid::translation([0.0, HAND_M, 0.0]));
+                    let swing = SweptShape { shape, from, to };
+                    let meets = swing.gap_to(far) <= 0.0;
+                    let is_beyond = swing.is_beyond(ORIGIN, reach_m);
+                    assert!(!(meets && is_beyond), "{shape:?} at step {step}");
+                    met += u8::from(meets);
+                    beyond += u8::from(is_beyond);
+                }
+                assert!(
+                    met > 0 && beyond > 0,
+                    "{shape:?}: {met} met, {beyond} beyond"
+                );
+            }
+        }
     }
 
     fn still(shape: ShapeKind, pose: Rigid) -> SweptShape {
