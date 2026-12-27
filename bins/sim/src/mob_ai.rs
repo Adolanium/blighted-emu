@@ -59,8 +59,8 @@ use nw_ai::brain::{
 use nw_ai::data::{
     AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, CageAction, EffectActivity,
     FragmentVariant, Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD,
-    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_CLIP, SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM,
-    SPAWN_SLICE_PLACE, SliceTriggerRef,
+    NavConfig, OutOfReach, ProcWindow, SPAWN_SLICE_CLIP, SPAWN_SLICE_COUNT, SPAWN_SLICE_ON_CLIENTS,
+    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -73,7 +73,8 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
-use nw_formats::mannequin::PARAM_LIST_SEPARATOR;
+use nw_content::tree_things::is_brought_thing;
+use nw_formats::mannequin::{PARAM_LIST_SEPARATOR, pak_path};
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
@@ -97,6 +98,11 @@ use crate::mobs::{
     DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, body_centre, to_world, turned_off,
 };
 use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
+
+/// how many a spawn clip with no `SpawnCount` brings
+const ONE_SPAWN: usize = 1;
+/// a clip that starts this near to the end of another starts where that one ends, s
+const SAME_CLIP_S: f32 = 0.01;
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
 /// `m_radiusOfImmediateVicinity` (Inferred value, mobs note 2026-10-31: three beach sailors
@@ -449,6 +455,7 @@ struct Names {
     spawn_slice: Option<NameId>,
     spawn_place: Option<NameId>,
     spawn_on_clients: Option<NameId>,
+    spawn_count: Option<NameId>,
     run_config: Option<NameId>,
     flee_config: Option<NameId>,
     reset: Option<NameId>,
@@ -582,6 +589,7 @@ impl MobAi {
             spawn_slice: name(SPAWN_SLICE_PARAM),
             spawn_place: name(SPAWN_SLICE_PLACE),
             spawn_on_clients: name(SPAWN_SLICE_ON_CLIENTS),
+            spawn_count: name(SPAWN_SLICE_COUNT),
             run_config: name(RUN_CONFIG),
             flee_config: name(FLEE_CONFIG),
             reset: name(RESET_EFFECT),
@@ -1489,6 +1497,8 @@ enum WindowAct {
     Call(u32),
     /// it brings the thing of this slice asset to a place of its slice
     Bring([u8; ASSET_ID_LEN], BroughtPlace),
+    /// it brings a creature of this slice asset to a place of its slice
+    BringCreature([u8; ASSET_ID_LEN], BroughtPlace),
 }
 
 /// The parameters of a `CAGE-CastSpell` clip.
@@ -1680,9 +1690,43 @@ pub struct Thought {
     pub calls: Vec<u32>,
     /// what its clips brought and that is no creature
     pub things: Vec<BroughtThing>,
+    /// the creatures that its clips brought
+    pub creatures: Vec<BroughtThing>,
 }
 
-/// a thing that a clip of a mob brings
+/// the places of `count` spawns: each on place `named` of `places`, else on a random one that no
+/// other of them has, while there is one
+fn spawn_places(
+    places: &[BroughtPlace],
+    named: Option<usize>,
+    count: usize,
+    picks: &mut Rng48,
+) -> Vec<BroughtPlace> {
+    if let Some(number) = named {
+        return places
+            .get(number)
+            .map_or_else(Vec::new, |place| vec![*place; count]);
+    }
+    let mut free: Vec<BroughtPlace> = Vec::new();
+    let mut taken = Vec::new();
+    while taken.len() < count && !places.is_empty() {
+        if free.is_empty() {
+            free = places.to_vec();
+        }
+        // a share of the places left
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a few places"
+        )]
+        let pick = (picks.unit() * free.len() as f32) as usize;
+        taken.push(free.swap_remove(pick.min(free.len() - 1)));
+    }
+    taken
+}
+
+/// a thing or a creature that a clip of a mob brings
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroughtThing {
     /// the asset of its slice
@@ -3380,14 +3424,22 @@ impl MindState {
             },
             placed,
         );
+        let brought = |asset, place: BroughtPlace, yaw: f32, scale: f32| BroughtThing {
+            asset,
+            at: turned_off(at, yaw, place.at.map(|along| along * scale)),
+            yaw_rad: yaw + place.yaw_rad,
+        };
         for window in due {
             match window.act {
                 WindowAct::Call(order) => thought.calls.push(order),
-                WindowAct::Bring(asset, place) => thought.things.push(BroughtThing {
-                    asset,
-                    at: turned_off(at, self.yaw, place.at.map(|along| along * self.scale)),
-                    yaw_rad: self.yaw + place.yaw_rad,
-                }),
+                WindowAct::Bring(asset, place) => {
+                    let thing = brought(asset, place, self.yaw, self.scale);
+                    thought.things.push(thing);
+                }
+                WindowAct::BringCreature(asset, place) => {
+                    let creature = brought(asset, place, self.yaw, self.scale);
+                    thought.creatures.push(creature);
+                }
                 WindowAct::StrikeSelf(row) => thought
                     .self_hits
                     .extend(table.clone().map(|table| (table, ai.name(row).to_owned()))),
@@ -3778,8 +3830,11 @@ impl MindState {
         }
     }
 
-    /// the things that the clips `windows` bring, each at its time, for an action that starts at
-    /// `now_ms`; a clip for the clients alone brings none
+    /// the things and creatures that the clips `windows` bring, each at its time, for an action
+    /// that starts at `now_ms`; a clip for the clients alone brings none. `SpawnCount` of them
+    /// come, on the place that the clip names, else each on its own place of the slice until
+    /// none is left (Observed: the 3 fiends of Fulgoris stand on its one place, the 2 hounds of a
+    /// priest on 2 of its 4)
     fn open_spawns(&mut self, ai: &MobAi, windows: &[ProcWindow], now_ms: u64) {
         let mut creatures = ai.data().brought_things.iter();
         let Some(own) = creatures.find(|own| own.archetype == self.archetype) else {
@@ -3789,18 +3844,37 @@ impl MindState {
             .iter()
             .filter(|window| Some(window.kind) == ai.names.spawn_clip);
         for clip in clips {
+            // Observed (recordings 901 and 1027): the dryad beast writes the call of its 5 fiends
+            // as a clip of 2.3 to 6.63 s and the same clip again at 6.63 s, and 5 came, at 2.3 s
+            let goes_on = windows.iter().any(|open| {
+                open.kind == clip.kind
+                    && open.params == clip.params
+                    && open
+                        .end_s
+                        .is_some_and(|end_s| (end_s - clip.start_s).abs() < SAME_CLIP_S)
+            });
+            if goes_on {
+                continue;
+            }
             let text = |name| param_of(clip, name).map(|value| ai.name(value).trim());
             let slice = param_of(clip, ai.names.spawn_slice);
-            let thing = own.slices.iter().find(|(name, _)| Some(*name) == slice);
-            let place = text(ai.names.spawn_place)
-                .and_then(|number| number.parse::<usize>().ok())
-                .and_then(|number| own.places.get(number));
-            let (Some((_, asset)), Some(place)) = (thing, place) else {
+            let Some((name, asset)) = own.slices.iter().find(|(name, _)| Some(*name) == slice)
+            else {
                 continue;
             };
             if text(ai.names.spawn_on_clients) == Some(PARAM_TRUE) {
                 continue;
             }
+            let act = if is_brought_thing(&pak_path(ai.name(*name))) {
+                WindowAct::Bring
+            } else {
+                WindowAct::BringCreature
+            };
+            let count = text(ai.names.spawn_count)
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or(ONE_SPAWN);
+            // `-1` names no place
+            let named = text(ai.names.spawn_place).and_then(|number| number.parse::<usize>().ok());
             // seconds of a fragment
             #[allow(
                 clippy::cast_possible_truncation,
@@ -3808,10 +3882,12 @@ impl MindState {
                 reason = "seconds of a fragment"
             )]
             let at_ms = now_ms + (clip.start_s * MS_PER_S).round() as u64;
-            self.windows.push(Window {
-                at_ms,
-                act: WindowAct::Bring(*asset, *place),
-            });
+            for place in spawn_places(&own.places, named, count, &mut self.picks) {
+                self.windows.push(Window {
+                    at_ms,
+                    act: act(*asset, place),
+                });
+            }
         }
     }
 
@@ -11896,7 +11972,10 @@ mod tests {
         const NEAR_M: f32 = 0.05;
         const WEAK_POINT: [u8; ASSET_ID_LEN] = [3; ASSET_ID_LEN];
         let mut data = test_ai_data();
-        let slice = name_in(&mut data, "slices/weakpoint_3.dynamicslice");
+        let slice = name_in(
+            &mut data,
+            "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_3.dynamicslice",
+        );
         let other = name_in(&mut data, "slices/hound.dynamicslice");
         let mut clip = |slice, place: &str, on_clients: &str| nw_ai::data::ProcWindow {
             kind: name_in(&mut data, SPAWN_SLICE_CLIP),
@@ -11953,6 +12032,91 @@ mod tests {
             let off = [thing.at.x - x, thing.at.y - y, thing.at.z - z];
             assert!(off.iter().all(|m| m.abs() < NEAR_M), "{off:?}");
         }
+    }
+
+    /// retail: a damned priest's hound call (1.32 s, `SpawnCount` 2, no place named) brought 2
+    /// hounds on 2 of the 4 places of its spawner, and Fulgoris' fiends (`SpawnCount` 3) stood 3
+    /// on its one place
+    #[test]
+    fn an_area_spawner_clip_brings_its_count_of_creatures() {
+        const HOUND: [u8; ASSET_ID_LEN] = [4; ASSET_ID_LEN];
+        const AT_S: f32 = 1.32;
+        const CLOSES_MS: u64 = 6_630;
+        const CLOSES_S: f32 = 6.63;
+        let came = |count: &str, places: &[[f32; 3]], again: bool| {
+            let mut data = test_ai_data();
+            let slice = name_in(
+                &mut data,
+                "slices/characters/priest_lesser_damned_hound.dynamicslice",
+            );
+            let params = [
+                (
+                    SPAWN_SLICE_PARAM,
+                    "slices/characters/priest_lesser_damned_hound.dynamicslice",
+                ),
+                (SPAWN_SLICE_PLACE, "-1"),
+                (SPAWN_SLICE_COUNT, count),
+            ]
+            .map(|(name, value)| (name_in(&mut data, name), name_in(&mut data, value)));
+            let clip = nw_ai::data::ProcWindow {
+                kind: name_in(&mut data, SPAWN_SLICE_CLIP),
+                start_s: AT_S,
+                end_s: None,
+                params: params.to_vec(),
+                shapes: Vec::new(),
+            };
+            let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+            let action = data.grids[0].action(task).expect("its action");
+            let windows = &mut data.cage_actions[action as usize].variants[0].windows;
+            if again {
+                windows.push(nw_ai::data::ProcWindow {
+                    start_s: CLOSES_S,
+                    ..clip.clone()
+                });
+            }
+            windows.push(nw_ai::data::ProcWindow {
+                end_s: again.then_some(CLOSES_S),
+                ..clip
+            });
+            data.brought_things = vec![nw_ai::data::BroughtThings {
+                archetype: 0,
+                slices: vec![(slice, HOUND)],
+                places: places
+                    .iter()
+                    .map(|&at| BroughtPlace { at, yaw_rad: 0.0 })
+                    .collect(),
+            }];
+            let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+            let home = Position {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
+            let mut mind = TreeMind::new(&ai, 0, home, 0.0, 1, None).expect("a tree");
+            let cage = ai.cage_action(action).expect("the attack");
+            mind.state.open_windows(&ai, &[], cage, 0, None, false);
+            let mut thought = Thought::default();
+            mind.state
+                .fire_windows(&ai, (0, home), CLOSES_MS, None, &mut thought);
+            assert_eq!(thought.things, []);
+            thought
+                .creatures
+                .iter()
+                .map(|creature| (creature.asset, creature.at.x, creature.at.y))
+                .collect::<Vec<_>>()
+        };
+        let four = [
+            [3.0, 0.0, 0.0],
+            [-3.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, -3.0, 0.0],
+        ];
+        let hounds = came("2", &four, false);
+        assert_eq!(hounds.len(), 2);
+        assert_ne!(hounds[0], hounds[1], "each on its own place");
+        let fiends = came("3", &four[..1], false);
+        assert_eq!(fiends, [(HOUND, 3.0, 0.0); 3]);
+        assert_eq!(came("5", &four, true).len(), 5);
     }
 
     /// An Outpost Rush summon never takes a player of its own team, and drops one it held.

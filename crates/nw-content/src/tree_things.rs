@@ -134,6 +134,15 @@ pub const BROUGHT_THINGS: [&str; 17] = [
     "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_5.dynamicslice",
 ];
 
+/// the creatures of an area spawner clip that our own code already brings, so their clips bring
+/// none: the beetle of a swarmancer (beside it on a side that no place of its slice gives) and
+/// the shadows of the adiana trial (on the timer of its script)
+pub const SPAWNED_BY_CODE: [&str; 3] = [
+    "slices/characters/withered_beetle_minion.dynamicslice",
+    "slices/encounters/msq/ai_fl_adiana_shadow.dynamicslice",
+    "slices/encounters/msq/ai_fl_adiana_shadow_phase2.dynamicslice",
+];
+
 /// whether `path` is one of [`BROUGHT_THINGS`]
 pub fn is_brought_thing(path: &str) -> bool {
     BROUGHT_THINGS.contains(&path)

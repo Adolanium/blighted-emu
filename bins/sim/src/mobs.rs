@@ -1193,6 +1193,17 @@ struct Summoned {
     stood_up: bool,
 }
 
+/// A living creature that the tree of a mob brought out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BroughtCreature {
+    /// The mob that brought it.
+    pub(super) owner: u64,
+    pub(super) entity: u64,
+    /// The creature slice it shows.
+    pub(super) asset: [u8; ASSET_ID_LEN],
+    pub(super) vitals_id: u32,
+}
+
 /// What every mind reads in a tick.
 struct TickView<'a> {
     ai: &'a MobAi,
@@ -2553,6 +2564,20 @@ impl Mobs {
         self.live
             .get(&index)
             .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+    }
+
+    /// The living creatures that trees brought out.
+    pub(super) fn brought_creatures(&self) -> Vec<BroughtCreature> {
+        self.summoned
+            .iter()
+            .filter(|(index, _)| self.is_alive(**index))
+            .map(|(index, summoned)| BroughtCreature {
+                owner: summoned.owner,
+                entity: mob_entity(*index),
+                asset: summoned.asset,
+                vitals_id: summoned.spawn.vitals_id,
+            })
+            .collect()
     }
 
     /// How many of the mobs that each tree spawned still live, by summoner.

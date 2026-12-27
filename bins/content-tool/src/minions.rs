@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use nw_ai::data::{SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM};
+use nw_ai::data::{SPAWN_SLICE_AREA, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM};
 use nw_content::Tables;
 use nw_content::measured::prefabs::TREE_SUMMONS;
 use nw_content::mob_prefabs::minion_vitals;
@@ -37,11 +37,10 @@ use crate::player_attacks::{CAST_CLIP, SPELL_NAME};
 use crate::source::GameSource;
 use crate::spell_slices::prefab_slice;
 
-/// The flag of a [`SPAWN_SLICE_CLIP`] whose slice comes from an area spawner: a mob, not an aura
-/// or a shot (Observed: every summoned creature of the damned, brute, wolf and reindeer databases
-/// has it, no aura, shield or orb).
-const AREA_SPAWNER_PARAM: &str = "UseAreaSpawner";
-const PARAM_ON: &str = "true";
+/// the value of [`SPAWN_SLICE_AREA`] that turns it on: its slice comes from an area spawner, a mob,
+/// not an aura or a shot (Observed: every summoned creature of the damned, brute, wolf and reindeer
+/// databases has it, no aura, shield or orb)
+pub(crate) const PARAM_ON: &str = "true";
 /// What parts the words of a vitals row name.
 const NAME_SEPARATOR: char = '_';
 
@@ -80,7 +79,7 @@ fn summons<'a>(
         slices: options
             .iter()
             .flat_map(|option| option.clips_of(SPAWN_SLICE_CLIP))
-            .filter(|clip| clip.param(AREA_SPAWNER_PARAM) == Some(PARAM_ON))
+            .filter(|clip| clip.param(SPAWN_SLICE_AREA) == Some(PARAM_ON))
             .filter_map(|clip| clip.param(SPAWN_SLICE_PARAM))
             .map(pak_path)
             .collect(),
