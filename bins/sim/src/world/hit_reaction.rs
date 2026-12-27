@@ -14,9 +14,14 @@
 //!   `Frozen`.
 //!
 //! A hit with no reaction (flag `08`, as each one that grit holds) starts neither, whatever its power
-//! level: the lists' damage tests fail on it by themselves. The one exception is the guard break,
-//! whose tests say `FailOnNoReactionDamage="false"`. The compiled script asks the same
-//! (`FUN_142179300`, `FUN_142178fd0`, `FUN_142179750`).
+//! level: the lists' damage tests fail on it by themselves. Of these two only the guard break of
+//! `Reaction` gets through, as its tests say `FailOnNoReactionDamage="false"`. So do the tests of
+//! `Pushable`, `Gather`, `TeamWipe_Death_Reaction`, the end of the road sprint boost, the four
+//! `RapierHitDetected` and `Rune_BeastMode_AddCharge`, which start no hit reaction of this file.
+//! The compiled script asks the same (`FUN_142179300`, `FUN_142178fd0`). The reaction table's rows
+//! for a block write `FailifDamageSettoNoReaction`, a name the client does not read, so they fail on
+//! such a guard break and it plays the side row of its power level. Not seen in retail: none of the
+//! 39 guard breaks in 15,641 hits has the flag.
 //!
 //! Both clear the attack, aim, ability and quick slot inputs on their start, take
 //! `InstantSwap_Cooldown` off, put the sprint delay of the equip load on a melee hit that was not
@@ -28,9 +33,9 @@
 //! start again at the fragment's `CanTransition` marker, else at its end.
 //!
 //! - `UpperBodyReaction` (additive, holds nothing): a blocked hit that kept the guard, a hit of
-//!   level 0 that broke no guard, or a hit of level 10 while a reaction plays; never a hit with no
-//!   reaction, so its test for a hit above level 0 while grit holds never passes. It plays in the
-//!   fourth slot (`super::slayer`, `upper_reaction`).
+//!   level 0 that broke no guard, or a hit of level 10 while a reaction plays. Of the hits with no
+//!   reaction only that one of level 10 (the compiled `FUN_142179750`; the list does not say it), so
+//!   the test for a hit above level 0 while grit holds never passes. It plays in the fourth slot (`super::slayer`, `upper_reaction`).
 //!
 //! A dodge breaks a reaction out (`Dodge_Stunlock`) once the reaction count reached its
 //! breakout ([`ReactionCount`]). The level-10 breakout of `Reaction` (not `Equal 10` with
@@ -315,10 +320,10 @@ impl HitFacts {
     /// reaction (`UpperBodyReaction`'s activation).
     fn upper_body(self, power_level: u32) -> bool {
         let guard_broke = self.blocked && self.depleted;
-        !self.no_reaction
-            && ((self.blocked && !self.depleted)
-                || (power_level == GRIT_POWER_LEVEL && !guard_broke)
-                || (power_level == BREAKOUT_POWER_LEVEL && self.reacting))
+        (power_level == BREAKOUT_POWER_LEVEL && self.reacting)
+            || (!self.no_reaction
+                && ((self.blocked && !self.depleted)
+                    || (power_level == GRIT_POWER_LEVEL && !guard_broke)))
     }
 }
 
@@ -478,7 +483,8 @@ impl SimWorld {
                 forced: blow.forced,
                 hit_volume: None,
                 angle_deg,
-                // retail: every hit that grit holds has it, 305 of 305
+                // observed: every hit that grit holds has it, 305 of 305. inferred for reactions
+                // that the script turned off: no retail hit shows them without grit
                 no_push: grit_holds || reactions_off,
                 way: at.map_or([0.0; 3], |at| way_of_hit(from, at)),
                 push_m,
@@ -751,6 +757,14 @@ mod tests {
             ..PLAIN
         };
         assert!(reacting.upper_body(BREAKOUT_POWER_LEVEL));
+        assert!(
+            HitFacts {
+                reacting: true,
+                ..HELD
+            }
+            .upper_body(BREAKOUT_POWER_LEVEL),
+            "even a hit with no reaction"
+        );
         assert!(!PLAIN.upper_body(BREAKOUT_POWER_LEVEL));
         assert_eq!(
             PLAIN.action(BREAKOUT_POWER_LEVEL),
@@ -781,6 +795,12 @@ mod tests {
         );
         for level in [0, 3, 4, 5, BREAKOUT_POWER_LEVEL] {
             assert_eq!(HELD.action(level), None, "grit holds level {level}");
+            // the list lets a stun past the grit, but its power level test still fails
+            let stunned = HitFacts {
+                stunned: true,
+                ..HELD
+            };
+            assert_eq!(stunned.action(level), None, "stunned, level {level}");
         }
         let held_break = HitFacts {
             blocked: true,
