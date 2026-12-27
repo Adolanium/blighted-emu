@@ -580,8 +580,16 @@ mod tests {
         const STARTER_GEAR_SCORE: u32 = 75;
         const NEAR: f64 = 0.000_5;
         let hits = [
-            (HEAVY_STARTER * armor_rating(STARTER_GEAR_SCORE), 50, 0.452_7),
-            (MEDIUM_STARTER * armor_rating(STARTER_GEAR_SCORE), 50, 0.600_6),
+            (
+                HEAVY_STARTER * armor_rating(STARTER_GEAR_SCORE),
+                50,
+                0.452_7,
+            ),
+            (
+                MEDIUM_STARTER * armor_rating(STARTER_GEAR_SCORE),
+                50,
+                0.600_6,
+            ),
             (911.059_77, 620, 0.711_18),
             (917.842_38, 620, 0.709_65),
         ];
