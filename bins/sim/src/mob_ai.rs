@@ -81,9 +81,7 @@ use nw_sim_core::way_search::{
     PathPool, WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
     walled,
 };
-use nw_sim_core::{
-    CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
-};
+use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
@@ -5090,6 +5088,7 @@ impl TreeMind {
         self.state.path = Some(way);
     }
 
+    /// whether it keeps a look over a leg
     #[cfg(test)]
     pub fn has_look_over_leg(&self) -> bool {
         self.state

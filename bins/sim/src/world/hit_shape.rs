@@ -118,10 +118,6 @@ pub(super) fn volumes_reach_m(volumes: &[HitVolume], size: f32) -> f32 {
         .fold(0.0, f32::max)
 }
 
-fn length(vector: Vec3) -> f32 {
-    dot(vector, vector).sqrt()
-}
-
 /// The end of segment `ends` farthest along `direction`.
 fn segment_support(ends: [Vec3; 2], direction: Vec3) -> Vec3 {
     let [a, b] = ends;

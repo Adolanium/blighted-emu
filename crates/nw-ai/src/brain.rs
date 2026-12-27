@@ -541,6 +541,10 @@ impl TreeRun {
         }
     }
 
+    fn runs(&self, slot: Slot) -> bool {
+        self.active.iter().any(|active| active.slot == slot)
+    }
+
     fn heap_bytes(&self) -> usize {
         self.plan.capacity() * size_of::<(Slot, u16)>()
             + self.active.capacity() * size_of::<Active>()
@@ -770,7 +774,7 @@ impl Brain {
 
     /// Whether the leaf of `slot` runs.
     pub fn runs(&self, slot: Slot) -> bool {
-        self.active.iter().any(|active| active.slot == slot)
+        self.trees.iter().any(|tree| tree.runs(slot))
     }
 
     /// The engine action `action` ended: its `SetMannequinTag` exit effects apply.
@@ -849,8 +853,7 @@ impl Brain {
     /// `Waypoint_Duration`; Inferred from the Patrol sub-tree, whose `POI_Waypoint_Loop` task
     /// loops and must end for the patrol to go on).
     pub fn report_motion(&mut self, slot: Slot, outcome: MotionOutcome) {
-        let holds = |tree: &&mut TreeRun| tree.active.iter().any(|active| active.slot == slot);
-        if let Some(tree) = self.trees.iter_mut().find(holds) {
+        if let Some(tree) = self.trees.iter_mut().find(|tree| tree.runs(slot)) {
             tree.motion = Some((slot, outcome));
         }
     }

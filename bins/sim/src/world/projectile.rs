@@ -1124,13 +1124,13 @@ pub(super) mod tests {
         };
         assert_eq!(shot_at(&world, HEAD_MM), (false, None), "no volumes known");
         world.mobs.set_bodies(Arc::new(
-            crate::mobs::MobBodies::new([], []).with_hit_volumes(
+            crate::mobs::MobBodies::default().with_hit_volumes(crate::mobs::ByLook::new(
                 [],
                 [(
                     nw_formats::objectstream::lowercase_crc32(TEST_MOB),
                     Arc::from([ball("Back", BACK_MM, false), ball("Head", HEAD_MM, true)]),
                 )],
-            ),
+            )),
         ));
         assert_eq!(shot_at(&world, HEAD_MM), (true, Some(1)));
         assert_eq!(
