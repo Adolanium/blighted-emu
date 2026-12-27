@@ -6,7 +6,8 @@
 //! The file holds [`MAGIC`], the length of its index (u32 LE), the index as JSON and the samples
 //! as i16 LE. A sample of one joint is its move from the bind pose in the creature's root space:
 //! a quaternion and a translation ([`JOINT_VALUES`] values). Applied to a volume of the bind
-//! pose it gives the volume of the animated pose. A clip is sampled [`STEPS_PER_S`] times a
+//! pose it gives the volume of the animated pose. A quaternion is kept as its three smallest
+//! parts: the largest follows from their length. A clip is sampled [`STEPS_PER_S`] times a
 //! second and shared by every creature of its skeleton. A joint that stays still in a clip has
 //! one sample, and joints with equal samples share them.
 
@@ -21,13 +22,18 @@ use crate::creature_animations::TagRow;
 use crate::layout::write_atomic;
 
 /// The first bytes of the file; the digits count its format.
-pub const MAGIC: &[u8; 8] = b"NWPOSE04";
+pub const MAGIC: &[u8; 8] = b"NWPOSE05";
 /// Samples of a clip per second.
 pub const STEPS_PER_S: f32 = 15.0;
-/// The values of one joint in one sample: rotation x, y, z, w and translation x, y, z.
-pub const JOINT_VALUES: usize = 7;
-/// A rotation part of 1 as a sample value.
-const ROTATION_ONE: f32 = i16::MAX as f32;
+/// The values of one joint in one sample: the three smallest parts of its rotation and
+/// translation x, y, z.
+pub const JOINT_VALUES: usize = 6;
+/// The rotation values of a sample.
+const ROTATION_VALUES: usize = 3;
+/// A rotation part of 1. Each of the three smallest parts of a unit quaternion is at most
+/// 1 / sqrt(2), so it takes 15 bits and the low bit of its value holds a bit of the place of the
+/// largest part.
+const ROTATION_ONE: f32 = 16_383.0 * std::f32::consts::SQRT_2;
 /// The metres of one translation value: a root move of up to 65 m.
 const TRANSLATION_STEP_M: f32 = 0.002;
 /// Bytes of the index length.
@@ -210,18 +216,47 @@ pub fn sample_values(delta: &Rigid) -> [i16; JOINT_VALUES] {
     // A float cast to i16 saturates at its ends.
     #[allow(clippy::cast_possible_truncation)]
     let whole = |value: f32| value.round() as i16;
-    let [x, y, z, w] = delta.rotation.map(|part| whole(part * ROTATION_ONE));
-    let [east, north, up] = delta
-        .translation
-        .map(|metres| whole(metres / TRANSLATION_STEP_M));
-    [x, y, z, w, east, north, up]
+    let rotation = delta.rotation;
+    let largest = (1..rotation.len()).fold(0, |at, i| {
+        if rotation[i].abs() > rotation[at].abs() {
+            i
+        } else {
+            at
+        }
+    });
+    // a quaternion and its negation are one rotation: keep the one with a positive largest part
+    let sign = 1.0_f32.copysign(rotation[largest]);
+    let mut values = [0; JOINT_VALUES];
+    let kept = (0..rotation.len()).filter(|&i| i != largest);
+    for (place, i) in kept.enumerate() {
+        let bit = i16::from((largest >> place) & 1 == 1);
+        values[place] = whole(sign * rotation[i] * ROTATION_ONE) * 2 + bit;
+    }
+    for (value, metres) in values[ROTATION_VALUES..].iter_mut().zip(delta.translation) {
+        *value = whole(metres / TRANSLATION_STEP_M);
+    }
+    values
 }
 
 /// The move of the sample values `values`.
 fn moved(values: &[i16]) -> Rigid {
+    let largest = usize::from(values[0] & 1 != 0) | usize::from(values[1] & 1 != 0) << 1;
+    let kept: [f32; ROTATION_VALUES] =
+        std::array::from_fn(|i| f32::from(values[i] >> 1) / ROTATION_ONE);
+    let rest = kept.iter().map(|part| part * part).sum::<f32>();
+    let mut kept = kept.into_iter();
+    let rotation = std::array::from_fn(|i| {
+        if i == largest {
+            (1.0 - rest).max(0.0).sqrt()
+        } else {
+            kept.next().unwrap_or_default()
+        }
+    });
     Rigid {
-        rotation: quat_normalize(std::array::from_fn(|i| f32::from(values[i]) / ROTATION_ONE)),
-        translation: std::array::from_fn(|i| f32::from(values[4 + i]) * TRANSLATION_STEP_M),
+        rotation: quat_normalize(rotation),
+        translation: std::array::from_fn(|i| {
+            f32::from(values[ROTATION_VALUES + i]) * TRANSLATION_STEP_M
+        }),
     }
 }
 
@@ -575,6 +610,32 @@ mod tests {
         );
         assert!((fast[0].rotation[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
         assert_eq!(fast[1], Rigid::IDENTITY, "a volume of a lost joint stays");
+    }
+
+    #[test]
+    fn a_sample_keeps_its_move() {
+        const LEVER_M: f32 = 3.0;
+        const MILLIMETRE_M: f32 = 0.001;
+        let turns = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [-0.1, 0.9, 0.3, -0.2],
+            [0.6, -0.1, -0.7, 0.1],
+            [0.2, 0.3, -0.9, -0.1],
+        ];
+        for turn in turns {
+            let delta = Rigid {
+                rotation: quat_normalize(turn),
+                translation: [1.2345, -0.5, 7.0],
+            };
+            let kept = moved(&sample_values(&delta));
+            for axis in 0..3 {
+                let point = std::array::from_fn(|i| if i == axis { LEVER_M } else { 0.0 });
+                let (was, is) = (delta.apply(point), kept.apply(point));
+                let off_m = (0..3).map(|i| (was[i] - is[i]).powi(2)).sum::<f32>().sqrt();
+                assert!(off_m < 2.0 * MILLIMETRE_M, "{turn:?}: {off_m}");
+            }
+        }
     }
 
     #[test]
