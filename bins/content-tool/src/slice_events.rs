@@ -6,7 +6,7 @@
 //! entity (`m_type` 0 to 3), with its children when it is recursive. A triggered timeline does
 //! its `OnTriggerAction`, an activated one plays when it has `RunOnActivate`; a delayed event
 //! sends its own event later. A timeline that plays activates the entities its activate clips
-//! name, and triggers those of its trigger clips ([`nw_world::level_script::TRIGGER_CLIP_TYPE`]). A triggered event list
+//! name, turns off those of its deactivate clips, and triggers those of its trigger clips ([`nw_world::level_script::TRIGGER_CLIP_TYPE`]). A triggered event list
 //! (`{EA210BD0-1072-C3D6-25F0-82BBBECB0BFB}`, `m_events`) sends its events. An event for the local player's client alone
 //! (`m_localPlayerOnly`) does nothing on the server. `FUN_145c5ed50` and `FUN_145c62f30`: only a timeline the server controls sends its
 //! state.
@@ -32,7 +32,7 @@ use crate::slice_states::{ENVIRONMENT_SERVER_CONTROLLED, ENVIRONMENT_SERVER_STRI
 pub(crate) const TRIGGER: u32 = 0;
 const UNTRIGGER: u32 = 1;
 pub(crate) const ACTIVATE: u32 = 2;
-const DEACTIVATE: u32 = 3;
+pub(crate) const DEACTIVATE: u32 = 3;
 /// The timeline actions (Observed: `FUN_145cbc400` names each).
 const PLAY: u32 = 1;
 const PAUSE: u32 = 2;
@@ -74,6 +74,12 @@ pub(crate) enum Happening {
     Reached {
         entity: u64,
         kind: u32,
+    },
+    /// a timeline of `entity` plays, on the server or not: its component is the part `part`
+    Plays {
+        entity: u64,
+        part: usize,
+        loops: bool,
     },
 }
 
@@ -375,7 +381,7 @@ impl<'a> EventSlice<'a> {
             ..
         } = event;
         all.push((Happening::Reached { entity: id, kind }, at_s));
-        for part in &entity.parts {
+        for (number_of, part) in entity.parts.iter().enumerate() {
             if part.class == TIMELINE {
                 let timelines = part.field("m_timelines");
                 for timeline in timelines.iter().flat_map(|list| &list.children) {
@@ -404,6 +410,12 @@ impl<'a> EventSlice<'a> {
                         };
                         (Happening::Timeline(start), at_s)
                     }));
+                    let plays = Happening::Plays {
+                        entity: id,
+                        part: number_of,
+                        loops,
+                    };
+                    all.push((plays, at_s));
                     let (clips, length_s) = self.clip_events(part);
                     let causes = Causes {
                         lap_s: causes
@@ -412,7 +424,17 @@ impl<'a> EventSlice<'a> {
                         ..causes.clone()
                     };
                     for (next, clip_s) in clips {
-                        all.extend(self.causes(next, at_s + clip_s, &causes));
+                        let clip_s = at_s + clip_s;
+                        if next.kind == DEACTIVATE {
+                            // it is told only: what it stops is not asked for by anyone
+                            let off = self.under(next.entity).into_iter();
+                            all.extend(off.map(|entity| {
+                                let kind = DEACTIVATE;
+                                (Happening::Reached { entity, kind }, clip_s)
+                            }));
+                        } else {
+                            all.extend(self.causes(next, clip_s, &causes));
+                        }
                     }
                 }
             } else if part.class == DELAYED_EVENT
@@ -443,14 +465,11 @@ impl<'a> EventSlice<'a> {
         all
     }
 
-    /// The events that the activate and trigger clips of `part`, a timeline component, send, and
-    /// when; and the timeline's length, seconds: its latest clip end.
+    /// The events that the activate, deactivate and trigger clips of `part`, a timeline component,
+    /// send, and when; and the timeline's length, seconds: its latest clip end.
     fn clip_events(&self, part: &SlicePart<'_>) -> (Vec<(Event, f32)>, f32) {
-        let layers = descendants(part.element)
-            .into_iter()
-            .find(|element| element.name_crc == Some(TIMELINE_ASSET_NAME))
-            .and_then(|element| asset(Some(element)).ok().flatten())
-            .and_then(|asset| self.layers.get(&asset.path))
+        let layers = timeline_path(part)
+            .and_then(|path| self.layers.get(&path))
             .map_or(&[][..], Vec::as_slice);
         let clips = layers.iter().flat_map(|layer| &layer.clips);
         let length_s = clips.map(|clip| clip.end_s).fold(0.0, f32::max);
@@ -467,7 +486,8 @@ impl<'a> EventSlice<'a> {
                         let (kind, recursive) = match clip.action {
                             ClipAction::Activate => (ACTIVATE, true),
                             ClipAction::Trigger { to_children } => (TRIGGER, to_children),
-                            ClipAction::Deactivate | ClipAction::Other => return None,
+                            ClipAction::Deactivate => (DEACTIVATE, true),
+                            ClipAction::Other => return None,
                         };
                         let event = Event {
                             entity: *entity,
@@ -483,6 +503,14 @@ impl<'a> EventSlice<'a> {
             .collect();
         (events, length_s)
     }
+}
+
+/// the pak path of the asset of `part`, a timeline component
+pub(crate) fn timeline_path(part: &SlicePart<'_>) -> Option<String> {
+    let named = descendants(part.element)
+        .into_iter()
+        .find(|element| element.name_crc == Some(TIMELINE_ASSET_NAME))?;
+    Some(asset(Some(named)).ok()??.path)
 }
 
 /// What an event of `kind` makes `timeline` do; `None` when it does nothing.

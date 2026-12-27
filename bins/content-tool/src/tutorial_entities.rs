@@ -311,7 +311,7 @@ impl SliceReader<'_> {
                     steps.push((millis(at_s + length_s), timeline(component, &end)?));
                 }
                 // no tutorial slice loops a timeline that the server sends
-                Happening::TimelineStops { .. } => {}
+                Happening::TimelineStops { .. } | Happening::Plays { .. } => {}
                 Happening::DelayStarts { component, delay_s } => {
                     if !told {
                         steps.push((at, delay(component, delay_s, false)?));
