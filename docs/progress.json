@@ -3330,7 +3330,7 @@
               "proof": "code"
             },
             {
-              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm.",
+              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm. The ground of a gate, such as the lava of the Great Cleave, follows the present state of its gate.",
               "proof": "code"
             },
             {
@@ -4299,7 +4299,7 @@
               "proof": "code"
             },
             {
-              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it (2026-12-27, written, not built and not tested).",
+              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it, and its body goes after 7 s, as in 85 of 91 retail deaths. A hit that does no harm does not light it (2026-12-27, written, not built and not tested).",
               "proof": "code"
             },
             {
@@ -6665,7 +6665,7 @@
               "proof": "code"
             },
             {
-              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (2026-12-27, written, not built and not tested). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss.",
+              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (2026-12-27, written, not built and not tested). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss. A boss that dies after the last player, such as from poison, is won.",
               "proof": "code"
             },
             {
@@ -6674,6 +6674,10 @@
             },
             {
               "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Six fights know again who stands in them: two of Medusa, two of Isabella, a corruption portal and a siren of a stronghold (2026-12-27, written, not built and not tested). Their fight area has a shape with many corners, and a player inside did not count.",
               "proof": "code"
             }
           ]
@@ -8321,5 +8325,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-27",
-  "lastCommit": "50200263"
+  "lastCommit": "f30c9951"
 }
