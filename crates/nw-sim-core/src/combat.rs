@@ -716,8 +716,8 @@ mod tests {
     /// 1782065857010, level 65, `Solo-`)
     #[test]
     fn some_mobs_come_out_below_their_max() {
-        const LEVEL_65: f64 = 15_798.9463;
-        const LEVEL_75: f64 = 21_737.3516;
+        const LEVEL_65: f64 = 15_798.946_3;
+        const LEVEL_75: f64 = 21_737.351_6;
         assert_eq!(mob_max_health(LEVEL_75, 1.53, 3.6), 119_725);
         assert_eq!(mob_start_health(LEVEL_75, 1.53, 3.6, 0.5), 59_860);
         assert_eq!(mob_max_health(LEVEL_65, 0.1, 0.6), 947);

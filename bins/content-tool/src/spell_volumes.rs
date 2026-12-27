@@ -1362,7 +1362,7 @@ mod tests {
             volumes.into_iter().map(|volume| volume.area.hits).collect()
         };
         let mobs = PulseTargets::Mobs(EVERY_MOB.to_owned());
-        assert_eq!(hits(own.gifts(&row(None))), [mobs.clone()]);
+        assert_eq!(hits(own.gifts(&row(None))), std::slice::from_ref(&mobs));
         assert_eq!(own.areas_from_ms(&row(None)), Some(1_500));
         assert_eq!(
             hits(own.shot_gifts(&row(None))),

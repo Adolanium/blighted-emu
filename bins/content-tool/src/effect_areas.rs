@@ -654,6 +654,9 @@ fn read_slices(
     Ok(())
 }
 
+/// the areas of each slice with what brings it
+type BroughtAreas<'a, T> = Vec<(Vec<EffectArea>, Vec<&'a T>)>;
+
 /// for each slice of `spawns` that has areas that `keep` keeps, those areas in its own space, with
 /// what of `spawns` names it; the slices read and what is not kept go into `report`
 fn brought_areas<'a, T>(
@@ -662,7 +665,7 @@ fn brought_areas<'a, T>(
     slice_of: impl Fn(&'a T) -> &'a str,
     keep: &KeepRule,
     report: &mut EffectAreasReport,
-) -> Result<Vec<(Vec<EffectArea>, Vec<&'a T>)>, EffectAreasBuildError> {
+) -> Result<BroughtAreas<'a, T>, EffectAreasBuildError> {
     let mut by_slice: BTreeMap<&str, Vec<&T>> = BTreeMap::new();
     for spawn in spawns {
         by_slice.entry(slice_of(spawn)).or_default().push(spawn);

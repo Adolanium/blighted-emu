@@ -605,7 +605,7 @@ impl RelicFight {
     /// the slice of the relic runs `triggers`
     fn show(&self, triggers: &[&'static str], orders: &mut Vec<Order>) {
         if let Some(relic) = self.relic {
-            orders.extend(triggers.iter().map(|name| Order::Trigger(relic, *name)));
+            orders.extend(triggers.iter().map(|name| Order::Trigger(relic, name)));
         }
     }
 

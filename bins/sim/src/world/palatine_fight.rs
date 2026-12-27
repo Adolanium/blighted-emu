@@ -894,14 +894,14 @@ pub(super) mod tests {
             newest.find_map(|(at_ms, order)| (*order == wanted).then_some(*at_ms))
         }
 
-        fn to_the_guards(&mut self) {
+        fn reach_the_guards(&mut self) {
             self.near = true;
             self.wait(INTRO_MS + 2 * TICK_MS);
             assert_eq!(self.fight.stage, Stage::Guards);
         }
 
-        fn to_the_flight(&mut self) {
-            self.to_the_guards();
+        fn reach_the_flight(&mut self) {
+            self.reach_the_guards();
             for guard in 0..GUARD_COUNT {
                 self.tick(&[guard], false);
             }
@@ -910,8 +910,8 @@ pub(super) mod tests {
         }
 
         /// gives the time of the fourth fall
-        fn to_the_ground(&mut self) -> u64 {
-            self.to_the_flight();
+        fn reach_the_ground(&mut self) -> u64 {
+            self.reach_the_flight();
             for guard in 0..GUARD_COUNT {
                 self.tick(&[guard], false);
             }
@@ -957,7 +957,7 @@ pub(super) mod tests {
     #[test]
     fn four_guards_that_kneel_start_her_flight() {
         let mut run = Run::new();
-        run.to_the_guards();
+        run.reach_the_guards();
         for guard in 0..GUARD_COUNT - 1 {
             run.tick(&[guard], false);
         }
@@ -999,7 +999,7 @@ pub(super) mod tests {
     #[test]
     fn each_blade_goes_to_another_player() {
         let mut run = Run::new();
-        run.to_the_flight();
+        run.reach_the_flight();
         run.wait(120_000);
         let blades: Vec<(u64, Option<u64>)> = run
             .orders
@@ -1021,7 +1021,7 @@ pub(super) mod tests {
     #[test]
     fn the_third_fall_starts_the_sacrifice_and_the_fourth_stops_it() {
         let mut run = Run::new();
-        run.to_the_flight();
+        run.reach_the_flight();
         run.tick(&[0], false);
         let first_ms = run.now_ms;
         run.wait(8_000);
@@ -1062,7 +1062,7 @@ pub(super) mod tests {
     #[test]
     fn a_sacrifice_that_nobody_stops_takes_the_last_guard() {
         let mut run = Run::new();
-        run.to_the_flight();
+        run.reach_the_flight();
         for guard in 0..GUARD_COUNT - 1 {
             run.tick(&[guard], false);
         }
@@ -1080,7 +1080,7 @@ pub(super) mod tests {
     #[test]
     fn she_comes_down_and_brings_the_guards_back() {
         let mut run = Run::new();
-        let fourth_ms = run.to_the_ground();
+        let fourth_ms = run.reach_the_ground();
         let rises: Vec<u64> = run
             .orders
             .iter()
@@ -1122,7 +1122,7 @@ pub(super) mod tests {
     #[test]
     fn she_raises_a_guard_that_lies_again_after_her_time() {
         let mut run = Run::new();
-        let fourth_ms = run.to_the_ground();
+        let fourth_ms = run.reach_the_ground();
         run.wait(60_000);
         let before = run.called(CAST.heiress, RISE_AGAIN);
         run.tick(&[2], false);
@@ -1163,7 +1163,7 @@ pub(super) mod tests {
     #[test]
     fn all_of_them_die_with_her() {
         let mut run = Run::new();
-        run.to_the_ground();
+        run.reach_the_ground();
         run.tick(&[], true);
         let end_ms = run.now_ms;
         for mob in CAST.guards.into_iter().chain([CAST.manager]) {
@@ -1199,7 +1199,7 @@ pub(super) mod tests {
     fn a_lost_fight_stands_still_and_goes_on_for_who_comes_back() {
         const AWAY_MS: u64 = 60_000;
         let mut run = Run::new();
-        run.to_the_flight();
+        run.reach_the_flight();
         run.tick(&[1], false);
         run.living.clear();
         run.tick(&[], false);
@@ -1229,7 +1229,7 @@ pub(super) mod tests {
     #[test]
     fn the_sacrifice_of_a_lost_fight_starts_anew() {
         let mut run = Run::new();
-        run.to_the_flight();
+        run.reach_the_flight();
         for guard in 0..3 {
             run.tick(&[guard], false);
         }
@@ -1264,13 +1264,13 @@ pub(super) mod tests {
         assert_eq!(run.fight.stage, Stage::Waiting);
         assert_eq!(run.gave(Order::Event(INTRO_COMPLETE)), None);
         run.living = RAID.to_vec();
-        run.to_the_guards();
+        run.reach_the_guards();
     }
 
     #[test]
     fn a_player_at_deaths_door_loses_nothing() {
         let mut run = Run::new();
-        run.to_the_flight();
+        run.reach_the_flight();
         run.living.clear();
         run.downed = true;
         run.wait(BLADE_MS.1 * 2);

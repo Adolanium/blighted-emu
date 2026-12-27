@@ -118,7 +118,7 @@ pub(super) const FIGHT: MeasuredFight = MeasuredFight {
         big(&["Typhon_Eviscerate_CAGE_Task"], 0.10, 7.9).in_phase(LATER),
         big(&["Typhon_GroundSlam_CAGE_Task"], 0.10, 25.0)
             .in_phase(LATER)
-            .from_mark(MIDDLE),
+            .after_mark(MIDDLE),
         big(&["Typhon_VisceralClaws_CAGE_Task"], 0.08, 4.1).in_phase(LATER),
     ],
     // 52 of 90

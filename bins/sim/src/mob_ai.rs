@@ -5555,12 +5555,11 @@ impl TreeMind {
             .entry(variants)
             .map_or(&[][..], |entry| &entry.windows[..]);
         let free = self.with_cage(ai, now_ms, held, |mob| {
-            names
-                .enable_stagger
-                .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
-                && !names
-                    .reset
-                    .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
+            let holds = |effect: Option<NameId>| {
+                effect.is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
+            };
+            holds(names.enable_stagger)
+                && !holds(names.reset)
                 && !names
                     .disable_stagger
                     .iter()

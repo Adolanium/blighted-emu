@@ -279,7 +279,7 @@ mod tests {
     fn a_thing_that_walks_is_no_place_of_its_boss() {
         const SANDS: TreeThing = TREE_THINGS[8];
         const LIVES_MS: u64 = 15_000;
-        assert!(SANDS.walks && !MANAGER.walks && !POINT.walks);
+        const { assert!(SANDS.walks && !MANAGER.walks && !POINT.walks) };
         let imhotep = mob_entity(0);
         let mut world = naga_world();
         let content = Arc::make_mut(&mut world.content);

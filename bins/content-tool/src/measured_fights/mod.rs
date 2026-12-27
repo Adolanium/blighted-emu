@@ -145,7 +145,7 @@ impl MeasuredAttack {
         self
     }
 
-    const fn from_mark(mut self, mark: Mark) -> Self {
+    const fn after_mark(mut self, mark: Mark) -> Self {
         self.from_mark = Some(mark);
         self
     }

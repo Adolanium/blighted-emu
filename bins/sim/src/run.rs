@@ -1553,9 +1553,7 @@ mod tests {
             if let Some(poses) = poses {
                 std::fs::write(layout.file(CREATURE_POSES), poses).expect("poses");
             }
-            let error = creature_table(&layout)
-                .err()
-                .expect("the sim does not start");
+            let error = creature_table(&layout).expect_err("the sim does not start");
             assert!(matches!(error, RunError::CreaturePoses(_)), "{error:?}");
             assert!(
                 error
