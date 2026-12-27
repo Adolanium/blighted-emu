@@ -5541,10 +5541,21 @@ impl TreeMind {
         self.state.stealth_senses = senses;
     }
 
-    /// A solid of the level turned: the next step looks at the whole leg of its way again.
+    /// A solid of the level turned: the next step looks at the whole leg of its way again, and no
+    /// answer or wait from before the turn holds.
     pub fn look_at_way_again(&mut self) {
-        if let Some(way) = &mut self.state.path {
+        let state = &mut self.state;
+        if let Some(way) = &mut state.path {
             way.look_again();
+        }
+        if let Some(check) = &mut state.reach {
+            check.recheck_m = 0.0;
+        }
+        let asked = state.pending_path.take().is_some();
+        let missed = state.missed_goal.take().is_some();
+        if asked || missed {
+            state.path_misses = 0;
+            state.next_path_ms = 0;
         }
     }
 
@@ -7983,6 +7994,124 @@ mod tests {
         }
         let unreached = mind.state.unreached_ms(START, span_ms.1);
         unreached.expect("it has a target")
+    }
+
+    /// Where the ditch of [`Ditch`] starts, m east of [`START`].
+    const DITCH_M: f32 = 1.0;
+
+    /// A deep ditch from [`DITCH_M`] on.
+    struct Ditch;
+    impl Ground for Ditch {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            const DEEP_M: f32 = 30.0;
+            Some(if x - START.x >= DITCH_M {
+                GROUND_Z - DEEP_M
+            } else {
+                GROUND_Z
+            })
+        }
+    }
+
+    /// The index of one box at `place`.
+    fn placed_box(
+        half_extents: [f32; 3],
+        place: nw_world::collision::Affine,
+    ) -> std::sync::Arc<nw_world::collision_index::CollisionIndex> {
+        use nw_world::collision::{Body, Geometry, LevelCollision};
+        std::sync::Arc::new(nw_world::collision_index::CollisionIndex::new(
+            LevelCollision {
+                geometries: vec![Geometry::Box { half_extents }],
+                bodies: vec![Body { geometry: 0, place }],
+                ..LevelCollision::default()
+            },
+        ))
+    }
+
+    #[test]
+    fn a_boss_reaches_a_player_on_a_placed_ramp() {
+        use nw_sim_core::walk_map::WalkMapGround;
+        use nw_sim_core::{StandingGround, StandingSolids};
+        const SLOPE_DEG: f32 = 15.0;
+        const HALF_LONG_M: f32 = 6.0;
+        const HALF_WIDE_M: f32 = 3.0;
+        const HALF_THICK_M: f32 = 0.25;
+        const PLAYER_M: f32 = 7.0;
+        /// how far its foot lies on the bank
+        const FOOT_M: f32 = 0.5;
+        let (sin, cos) = SLOPE_DEG.to_radians().sin_cos();
+        let from_foot = |along_m: f32, up_m: f32| {
+            [
+                START.x + DITCH_M - FOOT_M + along_m * cos - up_m * sin,
+                GROUND_Z + along_m * sin + up_m * cos,
+            ]
+        };
+        // the top of the ramp climbs east from the bank over the ditch
+        let [x, z] = from_foot(HALF_LONG_M, -HALF_THICK_M);
+        let ramp = placed_box(
+            [HALF_LONG_M, HALF_WIDE_M, HALF_THICK_M],
+            [
+                [cos, 0.0, -sin, x],
+                [0.0, 1.0, 0.0, START.y],
+                [sin, 0.0, cos, z],
+            ],
+        );
+        let solids = std::sync::Arc::<StandingSolids>::default();
+        let ground = WalkMapGround::new(
+            StandingGround::new(Ditch, std::sync::Arc::clone(&solids)),
+            MOB_BODY,
+            true,
+        );
+        let [x, z] = from_foot(PLAYER_M / cos, 0.0);
+        let player = Position { x, z, ..START };
+        let mut mind = mind_with(OutOfReach::Wipe);
+        let reach = |mind: &mut TreeMind| {
+            mind.state
+                .reach_of(&alone_with(0, &[], &ground), START, player, None)
+        };
+        assert_ne!(reach(&mut mind), Reach::Yes, "over the ditch");
+
+        let area = ramp.area().expect("the ramp");
+        solids.stand(Some(ramp));
+        let (min, max) = (area.min(), area.max());
+        ground.solids_changed([min[0], min[1]], [max[0], max[1]]);
+        // neither moves: the turn alone ends the old answer
+        mind.look_at_way_again();
+        assert_eq!(reach(&mut mind), Reach::Yes, "on the ramp");
+
+        solids.stand(None);
+        ground.solids_changed([min[0], min[1]], [max[0], max[1]]);
+        mind.look_at_way_again();
+        assert_ne!(reach(&mut mind), Reach::Yes, "the ramp is gone");
+    }
+
+    #[test]
+    fn a_closed_gate_does_not_change_what_a_mob_sees() {
+        use nw_sim_core::{StandingGround, StandingSolids};
+        const GATE_M: f32 = 2.0;
+        const HALF_M: f32 = 3.0;
+        const PLAYER_M: f32 = 6.0;
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut place = nw_world::collision::IDENTITY_AFFINE;
+        place[0][3] = START.x + GATE_M;
+        place[1][3] = START.y;
+        place[2][3] = GROUND_Z + HALF_M;
+        let gate = placed_box([0.5, HALF_M, HALF_M], place);
+        let solids = std::sync::Arc::<StandingSolids>::default();
+        let ground = StandingGround::new(FlatGround(GROUND_Z), std::sync::Arc::clone(&solids));
+        let player = east(PLAYER_M);
+        let look = || {
+            let mut view = mind.state.view(&ai, START, 0, false);
+            view.ground = Some(&ground);
+            (
+                view.line_of_sight(point_of(START), point_of(player)),
+                floor_line(&ground, START, player, None).is_some(),
+            )
+        };
+        let (sees, walks) = look();
+        assert!(walks, "no gate");
+        solids.stand(Some(gate));
+        assert_eq!(look(), (sees, false), "the gate stops its walk alone");
     }
 
     const EVERY_KIND: [OutOfReach; 3] =

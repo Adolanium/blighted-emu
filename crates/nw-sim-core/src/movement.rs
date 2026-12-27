@@ -1138,7 +1138,7 @@ mod tests {
 
         use crate::round_bottom::RoundBottom;
         use crate::walk_map::{Body, OffMap, SizedGround, WalkMapGround};
-        use crate::{AmongCharacters, LevelGround};
+        use crate::{AmongCharacters, LevelGround, StandingGround, StandingSolids};
 
         const LAKE_M: f32 = GROUND_HEIGHT + 3.0;
         const BODY: Body = Body {
@@ -1171,6 +1171,11 @@ mod tests {
         check("a reference", &lake);
         check("Arc", &Arc::new(LakeOverCave));
         let no_solids = Arc::new(CollisionIndex::default());
+        let standing = Arc::<StandingSolids>::default();
+        standing.stand(Some(Arc::clone(&no_solids)));
+        for solids in [Arc::default(), standing] {
+            check("StandingGround", &StandingGround::new(lake, solids));
+        }
         check("LevelGround", &LevelGround::new(lake, no_solids));
         for enabled in [false, true] {
             check("WalkMapGround", &WalkMapGround::new(lake, BODY, enabled));

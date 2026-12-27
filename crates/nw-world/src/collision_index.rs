@@ -1048,6 +1048,14 @@ impl CollisionIndex {
         Near::Several(places.start, lists)
     }
 
+    /// The box around all its bodies; `None` without any.
+    pub fn area(&self) -> Option<Bounds> {
+        self.bodies
+            .iter()
+            .map(|placed| placed.bounds)
+            .reduce(|area, bounds| area.join(&bounds))
+    }
+
     /// The number of placed bodies.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
