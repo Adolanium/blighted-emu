@@ -8267,7 +8267,7 @@ pub(crate) mod tests {
     ) -> crate::player_content::MobLooks {
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&format!(
             r#"[{{"vitals_id":{vitals_id},"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
                 "drawn_members":[],"body_s":{body_s},"skinned_body_s":{skinned_body_s}}}]"#
         ))
         .expect("table");
@@ -11717,7 +11717,7 @@ pub(crate) mod tests {
     fn the_ship_fight_shows_its_sailors_to_their_player_and_brings_two_more() {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
                 "drawn_members":[]}}]"#,
             encounter::tests::sailor_vitals()
         );
@@ -13680,7 +13680,7 @@ pub(crate) mod tests {
             .collect();
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,
+                "alc_component":5,"vitals_component":9,"look_component":null,
                 "first_members":[{{"component":5,"class":{},"body":"{body}"}}],
                 "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB),

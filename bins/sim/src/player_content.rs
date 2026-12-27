@@ -3114,7 +3114,7 @@ mod tests {
         let text = format!(
             r#"[{{"vitals_id":{SAILOR},"vitals_name":null,
                 "asset":"b7e33b294bcf57b8a476abdc3a31fae7","sub_id":2,
-                "alc_component":5,"vitals_component":9,
+                "alc_component":5,"vitals_component":9,"look_component":null,
                 "first_members":[{{"component":6,"class":12,"body":"010104"}},
                                  {{"component":3,"class":1528,"body":"01"}}],
                 "death_members":[{{"component":20,"class":3139,"body":"010201"}}],
@@ -3142,7 +3142,7 @@ mod tests {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{LEGIONNAIRE},"vitals_name":null,"asset":"{asset}",
-                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,
+                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,"look_component":null,
                     "first_members":[],"death_members":[],"drawn_members":[],"spawners":{spawners}}}"#
             )
         };
@@ -3175,7 +3175,7 @@ mod tests {
         let asset: String = SLICE.iter().map(|byte| format!("{byte:02x}")).collect();
         let text = format!(
             r#"[{{"vitals_id":{kind},"vitals_name":null,"asset":"{asset}","sub_id":2,
-                "alc_component":4,"vitals_component":5,
+                "alc_component":4,"vitals_component":5,"look_component":null,
                 "first_members":[{{"component":4,"class":11,"body":"{ALC_TEMPLATE}"}},
                                  {{"component":8,"class":3139,"body":"{DELAYED_EVENT}"}}],
                 "death_members":[],"drawn_members":[],"spawners":1}}]"#
@@ -3212,7 +3212,7 @@ mod tests {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
-                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,
+                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,"look_component":null,
                     "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };
@@ -3265,7 +3265,7 @@ mod tests {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
-                    "sub_id":2,"alc_component":5,"vitals_component":9,
+                    "sub_id":2,"alc_component":5,"vitals_component":9,"look_component":null,
                     "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };
@@ -3301,7 +3301,7 @@ mod tests {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
-                    "sub_id":2,{place},"vitals_component":9,
+                    "sub_id":2,{place},"vitals_component":9,"look_component":null,
                     "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };

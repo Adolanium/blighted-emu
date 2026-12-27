@@ -161,8 +161,7 @@ pub struct PrefabEntry {
     /// The component of the status effects state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects_component: Option<u64>,
-    /// the component of its look target
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// the component of its look target; always written, its absence marks an older table
     pub look_component: Option<u64>,
     /// The states of the spawn card, less the vitals.
     pub first_members: Vec<MemberEntry>,

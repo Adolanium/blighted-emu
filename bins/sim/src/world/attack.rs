@@ -4802,6 +4802,7 @@ pub(super) mod tests {
             "sub_id": 2,
             "alc_component": ALC_COMPONENT,
             "vitals_component": VITALS_COMPONENT,
+            "look_component": null,
             "first_members": [
                 first(
                     RECEIVER_COMPONENT,
