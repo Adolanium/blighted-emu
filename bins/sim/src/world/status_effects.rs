@@ -400,6 +400,11 @@ impl StatusEffects {
         self.index(crc).is_some()
     }
 
+    /// Who applied the held effect `crc` last, by number.
+    pub(super) fn source_of(&self, crc: u32) -> Option<u64> {
+        self.index(crc).map(|index| self.held[index].source)
+    }
+
     /// It passes the status effect test `test` (`IfHasStatusEffect`) of the player whose
     /// number is `owner`: the stacks of the effects the test names (by id, else by category; a
     /// test with neither names none), of those the player applied when the test asks for its

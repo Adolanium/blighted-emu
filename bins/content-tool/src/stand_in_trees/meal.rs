@@ -430,7 +430,7 @@ mod tests {
 
     /// A baroness loops at the end of her call, the others stand. One that can not eat calls none.
     #[test]
-    fn a_vampire_calls_waits_and_eats() {
+    fn the_nodes_of_a_vampire_go_call_meal_wait() {
         const CALLS: [&str; 6] = [
             "MeatbagNear",
             "CallMeatbag",
@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn a_meatbag_hears_a_call_walks_and_forgets_it() {
+    fn the_nodes_of_a_meatbag_go_hear_walk_forget() {
         let mut decoder = TreeDecoder::default();
         let (archetype, grid, actions) = creature(&mut decoder, &[WALK_TASK]);
         let empty = decoder.intern("");

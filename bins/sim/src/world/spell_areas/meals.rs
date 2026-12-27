@@ -4,10 +4,8 @@
 //! and the vampire that ate gets the cloud or the arc of the meatbag's colour.
 //!
 //! Observed (retail, 37 calls and 16 meals): the thing goes with its owner and with the effect. The
-//! cloud or the arc opened 0.0 to 0.1 s after the start of the meal, then each 5 s.
-//!
-//! Not built: the ring around a player that an arc can reach (`AI_Upyr_Consumed_Purple_Arc_Range`,
-//! it only shows) and the most targets of an arc (`MaxChainNum` 5).
+//! cloud or the arc opened 0.0 to 0.1 s after the start of the meal, then each 5 s. The arc goes
+//! from player to player ([`super::chains`]), and each gets a ring ([`super::player_casts`]).
 
 use super::*;
 
@@ -18,7 +16,7 @@ const THINGS: [&str; 2] = [
 ];
 /// The cloud of a green meatbag. Its slice gives its effect (`AI_Upyr_Green_Meatbag_Cloud`).
 const CLOUD: &str = "AI_Upyr_Consumed_Green_Meatbag";
-/// The arc of a purple meatbag: it strikes once.
+/// The arc of a purple meatbag.
 const ARC: &str = "AI_Upyr_Consumed_Purple_Meatbag";
 
 /// Whether `spell` makes the tagged thing of a vampire or of a called meatbag.
@@ -55,21 +53,13 @@ impl SimWorld {
                 self.cast_effect_spell(mob, effect, now_ms);
                 continue;
             }
-            let strikes_once = id.eq_ignore_ascii_case(ARC);
-            if !strikes_once && !id.eq_ignore_ascii_case(CLOUD) {
+            if ![ARC, CLOUD].iter().any(|own| own.eq_ignore_ascii_case(id)) {
                 continue;
             }
-            let Some((spell, at)) = data
-                .spell_by_id(id)
-                .zip(self.mobs.get(mob).map(|state| state.position))
-            else {
-                continue;
-            };
-            let Some(area) = self.mob_spell_area(mob, spell, None, (at, now_ms)) else {
-                continue;
-            };
-            let ends_ms = if strikes_once { now_ms } else { area.ends_ms };
-            self.open_spell_area(SpellArea { ends_ms, ..area });
+            let place = self.mobs.get(mob).map(|state| state.position);
+            if let Some((spell, at)) = data.spell_by_id(id).zip(place) {
+                self.cast_mob_spell(mob, spell, None, (at, now_ms));
+            }
         }
     }
 }
@@ -78,12 +68,12 @@ impl SimWorld {
 mod tests {
     use std::sync::Arc;
 
-    use nw_content::combat::SpellPlace;
+    use nw_content::combat::{SpellChain, SpellPlace};
     use nw_content::passive_abilities::PassiveAbilities;
     use nw_content::spell_slices::SpellSlices;
     use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
 
-    use super::super::mob_buff_areas::tests::{off, spell, stand};
+    use super::super::mob_buff_areas::tests::{off, spell};
     use super::super::tests::mob_spell;
     use super::*;
     use crate::combat::test_support::{test_data_of, test_source};
@@ -103,6 +93,11 @@ mod tests {
     const GREEN_TICK: &str = "AI_Upyr_ConsumedGreenMeatbag_Tick";
     const PURPLE_TICK: &str = "AI_Upyr_ConsumedPurpleMeatbag_Tick";
     const ARC_DAMAGE: &str = "AI_Upyr_Meatbag_Arc_Damage";
+    const ARC_RING: &str = "AI_Upyr_Meatbag_Arc_Range";
+    const RING: &str = "AI_Upyr_Consumed_Purple_Arc_Range";
+    const ARC_STEP_MS: u64 = 1_300;
+    const ARC_MOST: usize = 5;
+    const ARC_MS: i64 = 4_000;
     const STAND_X: f32 = CELL_M / 2.0;
     const POWER_EVERY_S: f64 = 5.0;
     const AREA_MS: i64 = 5_000;
@@ -143,6 +138,27 @@ mod tests {
         with_table(mob_spell(row, false, SpellPlace::default()))
     }
 
+    fn arc_spell() -> MobSpell {
+        let arc = own_spell(ARC, "Enemy", &[ARC_RING, ARC_DAMAGE]);
+        MobSpell {
+            row: SpellRow {
+                duration_ms: Some(ARC_MS),
+                clear_on_exit: false,
+                clear_on_end: false,
+                ..arc.row
+            },
+            place: SpellPlace {
+                chain: Some(SpellChain {
+                    most: ARC_MOST,
+                    step_ms: ARC_STEP_MS,
+                    spares_caster: true,
+                }),
+                ..arc.place
+            },
+            ..arc
+        }
+    }
+
     fn with_table(spell: MobSpell) -> MobSpell {
         MobSpell {
             table: Some(TEST_MOB_TABLE.to_owned()),
@@ -162,7 +178,8 @@ mod tests {
             friend_spell(EAT, &[], Some(TEST_MOB_ROW)),
             own_spell(BAG_THING, "All", &[]),
             own_spell(CLOUD, "Self", &[]),
-            own_spell(ARC, "Enemy", &[ARC_DAMAGE]),
+            arc_spell(),
+            own_spell(RING, "Enemy", &[]),
         ]);
         world.combat.data = Arc::new(test_data_of(source));
         let casts = |id: &str, spell: &str| EffectSourceRow {
@@ -176,6 +193,10 @@ mod tests {
                 casts(GREEN_TICK, CLOUD),
                 casts(PURPLE_TICK, ARC),
                 effect_row(ARC_DAMAGE),
+                EffectSourceRow {
+                    target_owns_spell: true,
+                    ..casts(ARC_RING, RING)
+                },
                 EffectSourceRow {
                     equip_ability: Some(GREEN_EATEN.to_owned()),
                     ..effect_row(GREEN)
@@ -283,6 +304,29 @@ mod tests {
         assert_eq!(open(&world, BAG_THING), [0_u64; 0], "it ends with the call");
     }
 
+    /// The spell takes nobody else near when its bag dies before it lands, or when it aims at a
+    /// player.
+    #[test]
+    fn a_call_without_a_living_meatbag_takes_nobody() {
+        let player = 1;
+        for (target, dies) in [(called_bag(), true), (player, false)] {
+            let mut world = meal_world();
+            if dies {
+                let bag = world.mobs.get_mut(called_bag()).expect("bag");
+                let left = bag.health.current();
+                bag.health.take(left);
+            }
+            for spell in [CALL, EAT] {
+                cast(&mut world, spell, target);
+                assert_eq!(open(&world, spell), [0_u64; 0], "{spell} at {target}");
+            }
+            for mob in [vampire(), called_bag(), other_bag()] {
+                assert!(!holds(&world, mob, CALLED), "{mob} at {target}");
+            }
+            assert_eq!(open(&world, BAG_THING), [0_u64; 0]);
+        }
+    }
+
     /// Retail: the vampire bites the bag at the thing, the bag lives, and its colour comes at once.
     #[test]
     fn a_bite_at_the_thing_hurts_its_meatbag_and_gives_its_colour() {
@@ -318,16 +362,106 @@ mod tests {
         assert_eq!(hit(BAG_THING), Some(0.0));
     }
 
-    /// `AI_Upyr_Meatbag_Arc_Damage` lasts 1 s: an arc that stood would give it again.
-    #[test]
-    fn an_arc_strikes_the_players_near_once() {
+    /// Puts the players 1 to 6 at `away_m` from the vampire, along a line, and gives it its arc.
+    fn arc_world(away_m: [f32; 6]) -> SimWorld {
         let mut world = meal_world();
-        let near = place(&world, vampire());
-        stand(&mut world, near);
+        for player in 2..=6 {
+            join(&mut world, player, STAND_X);
+        }
+        for (player, away_m) in (1..).zip(away_m) {
+            move_player(&mut world, player, away_m);
+        }
         give(&mut world, vampire(), PURPLE_TICK);
         world.tick_status_effects(NOW);
+        world
+    }
+
+    fn move_player(world: &mut SimWorld, player: u64, away_m: f32) {
+        let at = off(place(world, vampire()), [0.0, away_m, 0.0]);
+        let limits = world.settings.limits;
+        let entity = world.player_by_number(player).expect("player");
+        world.world.get_mut::<Body>(entity).expect("body").motion =
+            nw_sim_core::Motion::new(at, NOW, &limits);
+    }
+
+    /// The players that hold `effect`, each once; it is off them after.
+    fn take_from_players(world: &mut SimWorld, effect: &str) -> Vec<u64> {
+        let crc = lowercase_crc32(effect);
+        let mut got = Vec::new();
+        let mut players = world.world.query::<&mut Player>();
+        for mut player in players.iter_mut(&mut world.world) {
+            if player.status_effects.holds(crc) {
+                player.status_effects.remove(crc);
+                got.push(player.number);
+            }
+        }
+        got.sort_unstable();
+        got
+    }
+
+    /// Who the arc strikes, and when after its start.
+    fn strikes(world: &mut SimWorld) -> Vec<(u64, u64)> {
+        const TICK_MS: usize = 100;
+        let mut strikes = Vec::new();
+        for after_ms in (0..=ARC_MS.unsigned_abs() + ARC_STEP_MS).step_by(TICK_MS) {
+            world.tick_spell_areas(NOW + after_ms);
+            world.run_applied_effects(NOW + after_ms);
+            let struck = take_from_players(world, ARC_DAMAGE);
+            strikes.extend(struck.into_iter().map(|player| (player, after_ms)));
+        }
+        strikes
+    }
+
+    /// Retail: one player each 1.3 s, never one twice, each time the nearest to the last one, for
+    /// 4 s; nobody that stands out of reach of the last one.
+    #[test]
+    fn an_arc_goes_from_player_to_player() {
+        let mut world = arc_world([1.0, 5.0, 9.0, 13.5, 30.0, 3.0]);
         assert_eq!(open(&world, ARC), [vampire()]);
+        let first = strikes(&mut world);
+        assert_eq!(first, [(1, 0), (6, 1_300), (2, 2_600), (3, 3_900)]);
+        assert_eq!(open(&world, ARC), [0_u64; 0], "its 4 s are over");
+    }
+
+    /// Retail: 2.7 s with one player in reach (4 of 4 arcs), 4.0 s with none.
+    #[test]
+    fn an_arc_strikes_a_lone_player_once() {
+        let mut world = arc_world([1.0, 30.0, 40.0, 50.0, 60.0, 70.0]);
+        assert_eq!(strikes(&mut world), [(1, 0)]);
+
+        let mut world = arc_world([20.0, 30.0, 40.0, 50.0, 60.0, 70.0]);
         world.tick_spell_areas(NOW);
-        assert_eq!(open(&world, ARC), [0_u64; 0], "one pass");
+        assert_eq!(take_from_players(&mut world, ARC_DAMAGE), [0_u64; 0]);
+        assert_eq!(open(&world, ARC), [vampire()], "it waits");
+        move_player(&mut world, 1, 2.0);
+        world.tick_spell_areas(NOW + 1_000);
+        assert_eq!(take_from_players(&mut world, ARC_DAMAGE), [1]);
+    }
+
+    /// Retail: the ring is the player's and goes with it; no other player gets one.
+    #[test]
+    fn a_struck_player_gets_a_ring_of_its_own() {
+        let mut world = arc_world([1.0, 30.0, 40.0, 50.0, 60.0, 70.0]);
+        world.tick_spell_areas(NOW);
+        world.run_applied_effects(NOW);
+        let rings: Vec<&SpellArea> = {
+            let areas = world.spell_areas.iter();
+            areas.filter(|area| area.spell.id == RING).collect()
+        };
+        let [ring] = rings[..] else {
+            panic!("one ring, not {}", rings.len());
+        };
+        assert_eq!((ring.source, ring.owned_by), (vampire(), Some(1)));
+        assert_eq!(world.area_owner(ring), Some(1));
+        let ring = ring.clone();
+        move_player(&mut world, 1, 3.0);
+        let entity = world.player_by_number(1).expect("player");
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        assert_eq!(world.area_owner_at(&ring), Some(at));
     }
 }

@@ -71,7 +71,7 @@ const UNCHANGED: f64 = 1.0;
 /// Milliseconds in a second.
 const MS_PER_SECOND: f64 = 1_000.0;
 /// The `CastingTypes` of a spell that chains from target to target.
-const CHAIN_CASTING: &str = "Chain";
+pub(crate) const CHAIN_CASTING: &str = "Chain";
 /// Perk roll multipliers of a difficulty (`PerkRollMult1` to `PerkRollMult5`).
 pub const PERK_ROLL_MULTS: usize = 5;
 /// Seed of the pick of the weeks without an observation (any constant: it only has to be the

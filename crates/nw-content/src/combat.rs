@@ -17,6 +17,7 @@ use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
+use crate::mutations::CHAIN_CASTING;
 use crate::passive_abilities::RANGED_CELL;
 use crate::perk_effects::GearScoreScale;
 use crate::player_abilities::{PlayerAbilities, SpellRow, hits_in_own_volume};
@@ -1296,10 +1297,47 @@ pub struct SpellPlace {
     /// it is for the one friend it aims at, not for its caster nor for others near
     /// ([`ONE_FRIEND_SPELLS`])
     pub one_friend: bool,
+    /// it goes from target to target
+    pub chain: Option<SpellChain>,
+    /// `UseStatusEffectDuration` with a `Duration` of -1: it stands as long as the effect that casts
+    /// it. Observed (retail): 237 `Dungeon_BrimstoneSands00_SunTurretAlert` stood 0.05 to 1 s, 30
+    /// `AI_Broodmother_MushroomInfection_Spread` 3 to 28 s
+    pub lasts_as_effect: bool,
+}
+
+/// how a spell goes from target to target (`CastingTypes` `Chain`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpellChain {
+    /// `MaxChainNum`: how many targets it takes at most
+    pub most: usize,
+    /// `ChainDelayDuration`, ms: from one target to the next
+    pub step_ms: u64,
+    /// `IgnoreSelf`: it does not take its caster
+    pub spares_caster: bool,
+}
+
+impl SpellChain {
+    fn of(row: &SpellData) -> Option<Self> {
+        (row.casting_types.as_deref() == Some(CHAIN_CASTING)).then(|| {
+            let step_ms = row.chain_delay_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND;
+            Self {
+                most: row
+                    .max_chain_num
+                    .and_then(|most| usize::try_from(most).ok())
+                    .unwrap_or_default(),
+                // some seconds
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                step_ms: step_ms.round() as u64,
+                spares_caster: row.ignore_self == Some(true),
+            }
+        })
+    }
 }
 
 /// the `CastingTypes` of an area that opens where it is cast
 const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
+/// the `Duration` of a spell without an end of its own
+const ENDLESS_MS: i64 = -1;
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
 /// the spells of a vampire on its meatbag (`Friend`, `IgnoreSelf`; `Direct`, or a `Chain` of one).
@@ -1338,6 +1376,9 @@ impl SpellPlace {
             on_target: row.use_direct_target_as_attach_owner == Some(true),
             ends_with_caster: row.end_on_caster_death == Some(true),
             one_friend: ONE_FRIEND_SPELLS.contains(&row.spell_id.as_str()),
+            chain: SpellChain::of(row),
+            lasts_as_effect: row.use_status_effect_duration == Some(true)
+                && row.duration == Some(ENDLESS_MS),
         }
     }
 }
@@ -3248,6 +3289,30 @@ mod tests {
         };
         assert!(ONE_FRIEND_SPELLS.into_iter().all(of));
         assert!(!of("Undead_Brute_Consume"));
+    }
+
+    /// Build 25810808: the lightning of the undead shaman, and the alert of a sun turret.
+    #[test]
+    fn a_chain_has_its_most_targets_and_its_step() {
+        let of =
+            |cells: serde_json::Value| SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+        let lightning = of(serde_json::json!({
+            "spell_id": "Undead_Shaman_Chain_Lightning", "casting_types": "Chain",
+            "max_chain_num": 3, "chain_delay_duration": 0.3, "ignore_self": true,
+            "use_status_effect_duration": true,
+        }));
+        let rule = SpellChain {
+            most: 3,
+            step_ms: 300,
+            spares_caster: true,
+        };
+        assert_eq!(lightning.chain, Some(rule));
+        assert!(!lightning.lasts_as_effect && !lightning.on_caster);
+        let alert = of(serde_json::json!({
+            "spell_id": "Dungeon_BrimstoneSands00_SunTurretAlert", "casting_types": "Aoe",
+            "duration": -1, "use_status_effect_duration": true,
+        }));
+        assert!(alert.lasts_as_effect && alert.chain.is_none());
     }
 
     fn mob_bomb() -> MobSpell {

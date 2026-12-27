@@ -432,6 +432,8 @@ pub struct StatusEffectRule {
     /// `CastSpell`: the spell its holder casts as it gets the effect
     /// (`AI_GraveDigger_SiphonSpell` casts `AI_GraveDigger_Siphon`).
     pub cast_spell: Option<String>,
+    /// `TargetOwnsSpell`: that spell belongs to the holder, not to who gave the effect.
+    pub target_owns_spell: bool,
     /// The `MOD*` columns: the points added to each attribute, in
     /// [`crate::character_points::ATTRIBUTE_NAMES`] order (the `Food*` meals 10 to 24).
     pub attribute_mods: [i64; ATTRIBUTE_COUNT],
@@ -742,6 +744,8 @@ pub struct EffectSourceRow {
     pub equip_ability: Option<String>,
     /// `CastSpell`.
     pub cast_spell: Option<String>,
+    /// `TargetOwnsSpell`.
+    pub target_owns_spell: bool,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
     pub attribute_mods: [Option<i64>; ATTRIBUTE_COUNT],
     /// `CritChanceModifier`.
@@ -936,6 +940,7 @@ impl EffectSourceRow {
             equipped_block_stamina: None,
             equip_ability: row.equip_ability.as_deref().and_then(non_empty),
             cast_spell: row.cast_spell.as_deref().and_then(non_empty),
+            target_owns_spell: row.target_owns_spell == Some(true),
             attribute_mods: [
                 row.mod_constitution,
                 row.mod_focus,
@@ -1272,6 +1277,7 @@ fn rule(
         equipped_block_stamina: row.equipped_block_stamina.unwrap_or(0.0),
         equip_ability: row.equip_ability.clone(),
         cast_spell: row.cast_spell.clone(),
+        target_owns_spell: row.target_owns_spell,
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),
         crit_damage: row.crit_damage.unwrap_or(0.0),

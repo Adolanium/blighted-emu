@@ -2481,6 +2481,7 @@ impl SimWorld {
             if !scripts.is_empty() {
                 self.send_with_seers(entity, &scripts);
             }
+            self.cast_player_effects(entity, &effects, now_ms);
             for effect in effects {
                 let cause = EventCause {
                     applied: Some(effect),

@@ -25,8 +25,10 @@
 //! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]), and the things
 //! that a tree makes are areas of its mob ([`tree_things`]).
 
+mod chains;
 mod meals;
 mod mob_buff_areas;
+mod player_casts;
 mod pulses;
 mod rain;
 mod thrown;
@@ -52,6 +54,7 @@ use nw_messages::{
 use nw_sim_core::character::yaw_axes;
 use nw_sim_core::{Position, mob_hit};
 
+use self::chains::Links;
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
 use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
@@ -301,6 +304,12 @@ pub(super) struct SpellArea {
     made_by: Option<u64>,
     /// the one mob that it takes ([`nw_content::combat::SpellPlace::one_friend`])
     friend: Option<u64>,
+    /// how far it went from target to target ([`chains`])
+    links: Option<Links>,
+    /// the player whose entity it is, when that is not who cast it ([`player_casts`])
+    owned_by: Option<u64>,
+    /// it stands while this player holds this effect ([`player_casts`])
+    while_held: Option<(Entity, u32)>,
 }
 
 impl SpellArea {
@@ -417,6 +426,9 @@ impl SpellArea {
             ends_with_caster: false,
             made_by: None,
             friend: None,
+            links: None,
+            owned_by: None,
+            while_held: None,
         }
     }
 
@@ -724,9 +736,15 @@ impl SimWorld {
                 continue;
             };
             let aimed = cast.target.map(|(target, _)| target);
-            let friend = aimed
-                .filter(|_| spell.place.one_friend)
-                .and_then(|target| self.mob_aimed_at(target));
+            let friend = if spell.place.one_friend {
+                let Some(friend) = aimed.and_then(|target| self.mob_aimed_at(target)) else {
+                    tracing::debug!(mob, spell = %cast.spell, "mob spell without its friend");
+                    continue;
+                };
+                Some(friend)
+            } else {
+                None
+            };
             let area = SpellArea { friend, ..area };
             self.open_spell_area(match aimed.filter(|_| spell.place.on_target) {
                 Some(target) => area.held_by(AreaHolder::Target(friend.unwrap_or(target))),
@@ -778,10 +796,13 @@ impl SimWorld {
         let area = SpellArea::of_mob(mob, table, &spell.row, (centre, yaw), starts_ms, hit_amount);
         // one that its death casts stays
         let ends = spell.place.ends_with_caster && self.mob_lives(mob);
-        Some(SpellArea {
-            ends_with_caster: ends || area.ends_with_caster,
-            ..area
-        })
+        Some(
+            SpellArea {
+                ends_with_caster: ends || area.ends_with_caster,
+                ..area
+            }
+            .with_links(spell.place.chain),
+        )
     }
 
     /// Where the owner of `area` stands now: the body its shot stuck to ([`AreaHolder`]), else
@@ -880,7 +901,7 @@ impl SimWorld {
             let mob_gone =
                 matches!(area.caster, AreaCaster::Mob { .. }) && !self.mob_lives(area.source);
             let goes_on = area.pulses_end_ms().is_none() && !area.spell.pulses.is_empty();
-            if mob_gone && (area.ends_with_caster || goes_on) {
+            if (mob_gone && (area.ends_with_caster || goes_on)) || self.lost_its_effect(&area) {
                 self.end_mob_area(&area, now_ms);
                 continue;
             }
@@ -1322,7 +1343,8 @@ impl SimWorld {
         let turn = area
             .turn
             .map_or_else(|| yaw_rotation(area.yaw), Rotation::of_quaternion);
-        let mut spell_state = spell_state(spell, (start, turn), area.source);
+        let owned_by = area.owned_by.unwrap_or(area.source);
+        let mut spell_state = spell_state(spell, (start, turn), owned_by);
         if let Some(owner) = self.area_owner(area) {
             spell_state.attachment = Some(caster_ref(owner));
         }
@@ -1655,31 +1677,44 @@ impl SimWorld {
             self.mob_area_on_friend(area, table, friend, now_ms);
             return;
         }
+        if let Some(links) = area.links.take() {
+            self.chain_pass(area, links, (table, with_friends), now_ms);
+            return;
+        }
         let radius = area.spell.radius_m.unwrap_or(POINT_RADIUS_M);
         let targets = area.spell.target_types.clone().unwrap_or_default();
-        let effects = area.spell.status_effects.clone();
         if ENEMY_TARGETS.contains(&targets.as_str()) {
             self.mob_area_on_structures(area, table, radius);
             let inside = self.players_within(area.centre, radius);
             self.mob_area_on_players(area, table, &inside, now_ms);
         }
-        if with_friends && !effects.is_empty() && FRIEND_TARGETS.contains(&targets.as_str()) {
+        if with_friends
+            && !area.spell.status_effects.is_empty()
+            && FRIEND_TARGETS.contains(&targets.as_str())
+        {
             let inside = if targets == SELF_TARGET {
                 vec![area.source]
             } else {
                 self.living_mobs_within(area.centre, radius)
             };
-            for mob in &inside {
-                let held = area.mobs_in.contains(mob);
-                if !held {
-                    area.mobs_in.push(*mob);
-                }
-                self.spell_effects_on_mob(*mob, &effects, (area.source, area.hit_amount), held);
+            self.mob_area_on_mobs(area, &inside);
+        }
+    }
+
+    /// the mobs `inside` the area `area` of a mob, its friends: each holds its effects while it is in
+    /// it
+    fn mob_area_on_mobs(&mut self, area: &mut SpellArea, inside: &[u64]) {
+        let effects = area.spell.status_effects.clone();
+        for mob in inside {
+            let held = area.mobs_in.contains(mob);
+            if !held {
+                area.mobs_in.push(*mob);
             }
-            if area.spell.clear_on_exit {
-                self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
-                area.mobs_in.retain(|mob| inside.contains(mob));
-            }
+            self.spell_effects_on_mob(*mob, &effects, (area.source, area.hit_amount), held);
+        }
+        if area.spell.clear_on_exit {
+            self.clear_area(area, &left(&area.mobs_in, inside), &[]);
+            area.mobs_in.retain(|mob| inside.contains(mob));
         }
     }
 

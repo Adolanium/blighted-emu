@@ -43,6 +43,8 @@ use super::{
     Body, HandoffStart, Outgoing, Player, REPLICATION_CHANNEL, SimWorld, Vitals, WorldSettings,
     gear,
 };
+use crate::combat::CombatSettings;
+use crate::mob_ai::MobAi;
 use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
@@ -52,6 +54,7 @@ mod horse;
 mod side_by_side;
 mod sim_line;
 mod trial_floor;
+mod vampire_meal;
 
 const PLAYER: u64 = 1;
 /// Where a mob stands, on x: in a cell of this sim, far from its borders; and the player that
@@ -202,14 +205,7 @@ fn installed() -> &'static Installed {
 /// A world of the installed content with a floor and no player, with a mob at each x of `mobs`,
 /// and with the settings that `set` changes.
 fn installed_world(mobs: &[f32], set: impl FnOnce(&mut WorldSettings)) -> SimWorld {
-    let installed = installed();
-    let config = crate::config::tests::committed();
-    let mut combat = config.combat_settings(
-        Arc::clone(&installed.data),
-        Arc::from([]),
-        Arc::new(crate::mob_ai::test_support::test_ai(&[MOB])),
-        Arc::clone(&installed.scripts),
-    );
+    let mut combat = installed_combat(crate::mob_ai::test_support::test_ai(&[MOB]));
     combat.spawns = mobs
         .iter()
         .map(|x| VitalsSpawn {
@@ -218,11 +214,30 @@ fn installed_world(mobs: &[f32], set: impl FnOnce(&mut WorldSettings)) -> SimWor
             ..test_spawn(*x)
         })
         .collect();
+    installed_world_of(combat, set)
+}
+
+/// The combat settings of the installed content, without spawns, whose mobs think with `ai`.
+fn installed_combat(ai: MobAi) -> CombatSettings {
+    let installed = installed();
+    crate::config::tests::committed().combat_settings(
+        Arc::clone(&installed.data),
+        Arc::from([]),
+        Arc::new(ai),
+        Arc::clone(&installed.scripts),
+    )
+}
+
+/// A world of the installed content with a floor and no player, with `combat` and with the
+/// settings that `set` changes.
+fn installed_world_of(combat: CombatSettings, set: impl FnOnce(&mut WorldSettings)) -> SimWorld {
     let mut settings = settings(MANY, MAX_PLAYERS);
-    settings.limits = config.move_limits().expect("the server's limits");
+    settings.limits = crate::config::tests::committed()
+        .move_limits()
+        .expect("the server's limits");
     set(&mut settings);
     let mut world = world_with_combat(settings, combat);
-    world.content = Arc::clone(&installed.content);
+    world.content = Arc::clone(&installed().content);
     world.ground = Arc::new(Floor::at(FLOOR_M));
     world.set_table(&table(&["sim-a"])).expect("table");
     world
