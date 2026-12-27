@@ -24,7 +24,8 @@
 //!   [`floor_line`]).
 //! - `Time_Since_Target_Reachable`: seconds since the target was last reachable, or since the
 //!   mob took it (Inferred from the name and `TargetUnreachableResetTime` 5 s: a mob gets that
-//!   long to reach a new target before `UnreachableTargetLeash` sends it home).
+//!   long to reach a new target before `UnreachableTargetLeash` sends it home). It stands still
+//!   while no search gave an answer ([`MindState::unreached_ms`]).
 //! - `Target_Score`: [`HELD_TARGET_SCORE`] while it has a target.
 //! - `Target_Vitals_State`, `Vitals_State`: 4 while alive (Inferred: the trees name the test
 //!   `$Target_Vitals_State Equal 4` "HasAliveTarget", 154 times; a dead player is no target).
@@ -54,7 +55,8 @@ use nw_ai::brain::{
 };
 use nw_ai::data::{
     AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, FragmentVariant, Hearing, HitFacts,
-    MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
+    MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach, ProcWindow,
+    SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -72,8 +74,9 @@ use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
-    FLOOR_STEP_M, GOAL_REACH_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
-    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
+    FLOOR_STEP_M, GOAL_HEIGHT_M, GOAL_REACH_M, MOB_SEARCH, PATH_GOAL_SLACK_M, PathAnswer, PathPlan,
+    PathPool, SearchEnd, WAYPOINT_REACHED_M, floor_line, height_after_move, stand_after_move,
+    way_and_end,
 };
 use nw_sim_core::{
     CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
@@ -141,6 +144,10 @@ const PATH_RETRY_MS: u64 = 1_000;
 /// 287 mobs that could not walk home asked once a second each, a search with no way walks all
 /// its cells, and the searches held 7.9 of 8 cores with no player online.
 const PATH_BACKOFF_DOUBLINGS: u32 = 3;
+/// the longest wait between two way searches of one mob, ms
+const LONGEST_PATH_WAIT_MS: u64 = PATH_RETRY_MS << PATH_BACKOFF_DOUBLINGS;
+/// a mob this near its spawn does not walk home (the `Spawn_Pos > 1` of the trees' `ResetToHome`), m
+const AT_HOME_M: f32 = 1.0;
 /// A mob with a goal that stays within [`STALL_REACH_M`] of one place this long has stalled, ms
 /// (our engineering limit: twice the way search's retry time).
 const STALL_MS: u64 = 2_000;
@@ -1761,6 +1768,8 @@ struct MindState {
     missed_goal: Option<Position>,
     /// The way search it asked off the tick and waits for.
     pending_path: Option<PendingPath>,
+    /// its last way search was for its reach: the next one is for its move, when it wants one
+    reach_asked_last: bool,
     /// Its places of the way out of a fight, for its way home ([`TRAIL_STEP_M`]).
     trail: Vec<Position>,
     target: Option<u64>,
@@ -1773,6 +1782,10 @@ struct MindState {
     manual: Option<Position>,
     last_damage: Option<Position>,
     reachable_ms: Option<u64>,
+    /// since when it does not know whether its target can be reached ([`Reach::Unknown`])
+    unsure_ms: Option<u64>,
+    /// what its tree does when its target is out of reach for long
+    out_of_reach: OutOfReach,
     /// Its home and its route's points are fitted to the walk map ([`Self::fit_to_map`]).
     fitted: bool,
     /// On its way home the walk map gave it no way: it searches and walks without the map
@@ -1935,6 +1948,8 @@ enum EngineStep {
 enum PathPurpose {
     /// Whether its target can be reached ([`MindState::search_reach`]).
     Reach,
+    /// the same for a target in the air: the way to the floor under it
+    ReachFloor,
     /// A way around the solid its move ran into ([`MindState::plan_way`]).
     Way,
 }
@@ -1950,26 +1965,74 @@ struct PendingPath {
     to: Position,
 }
 
-/// The last reach check of a mob: where it and its target stood, and the answer.
+/// whether a mob can reach its target
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Yes,
+    No,
+    /// no search proved a way or that there is none: the time out of reach stands still
+    Unknown,
+}
+
+/// what the last look for a way to the target gave
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// a free line, or one around a single solid ([`reaches`])
+    Straight,
+    /// a way search ended
+    Search(SearchEnd),
+    /// a whole way to the floor under a target in the air
+    UnderTarget,
+    /// no search ran for this place yet; whether the look before it found a way
+    Waits(bool),
+    /// the level has no floor under the target
+    NoFloor,
+}
+
+/// The last reach check of a mob: where it and its target stood, and what it found.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ReachCheck {
     from: Position,
     to: Position,
-    reachable: bool,
+    look: Look,
     /// How far the mob and its target may move before the answer is checked again
     /// ([`REACH_RECHECK_M`], or [`PATH_RECHECK_M`] for an answer of a way search).
     recheck_m: f32,
 }
 
 impl ReachCheck {
-    /// The answer for a mob at `from` and its target at `to`, while both stay within the
+    /// Whether it holds for a mob at `from` and its target at `to`: both stay within the
     /// check's `recheck_m` of the places of the check.
-    fn answer(self, from: Position, to: Position) -> Option<bool> {
+    fn holds(self, from: Position, to: Position) -> bool {
         let near = |checked: Position, now: Position| {
             checked.horizontal_distance(now) < self.recheck_m
                 && (checked.z - now.z).abs() < self.recheck_m
         };
-        (near(self.from, from) && near(self.to, to)).then_some(self.reachable)
+        near(self.from, from) && near(self.to, to)
+    }
+
+    /// Whether a target at `to` can be reached. A search that stopped at its limits is a "no", but
+    /// not where the time out of reach ends in a wipe (`is_strict`): there only a proved "no" counts
+    fn reach(self, to: Position, is_strict: bool) -> Reach {
+        let has_landed = (to.z - self.to.z).abs() <= GOAL_HEIGHT_M;
+        match self.look {
+            Look::Straight | Look::Search(SearchEnd::Whole) | Look::Waits(true) => Reach::Yes,
+            Look::UnderTarget if has_landed => Reach::Yes,
+            Look::Search(SearchEnd::NoWay) => Reach::No,
+            Look::Search(SearchEnd::Limit) | Look::NoFloor if !is_strict => Reach::No,
+            Look::Search(SearchEnd::Limit | SearchEnd::Pocket)
+            | Look::NoFloor
+            | Look::UnderTarget
+            | Look::Waits(false) => Reach::Unknown,
+        }
+    }
+
+    /// whether a later search from the same places can find something else
+    const fn is_open(self) -> bool {
+        !matches!(
+            self.look,
+            Look::Straight | Look::Search(SearchEnd::Whole) | Look::NoFloor
+        )
     }
 }
 
@@ -2198,16 +2261,26 @@ impl MindState {
             self.missed_goal = None;
         }
         let wait_ms = PATH_RETRY_MS << self.path_misses.min(PATH_BACKOFF_DOUBLINGS);
-        self.next_path_ms = around.now_ms + wait_ms;
+        self.next_path_ms = around.now_ms
+            + if self.target.is_some() && self.wipes_out_of_reach(from) {
+                // the few that end the fight by the answer do not wait longer for it
+                PATH_RETRY_MS
+            } else {
+                wait_ms
+            };
+        self.reach_asked_last = purpose != PathPurpose::Way;
         let Some(paths) = around.paths else {
-            return Some(find_path(
+            let (way, end) = way_and_end(
                 around.ground,
                 from,
                 to,
                 max_slope,
                 self.body_radius_m,
                 self.off_map,
-            ));
+                MOB_SEARCH,
+            );
+            self.looked(purpose, (from, to), end);
+            return Some(way);
         };
         self.pending_path = Some(PendingPath {
             id: paths.ask(
@@ -2226,39 +2299,153 @@ impl MindState {
         None
     }
 
-    /// Whether a way search reaches `to` from `at` (its answer and how long it holds): a way
-    /// that ends at the target serves the mob's next move to it. A mob whose last search is not
-    /// [`PATH_RETRY_MS`] old, or whose search runs off the tick, keeps its last answer.
+    /// Whether its target at `to` can be reached from `at`: the last look while it holds, else a
+    /// new one. A look without a way is taken again when the next search is due, also when nobody
+    /// moves.
+    fn reach_of(
+        &mut self,
+        around: &Surroundings<'_>,
+        at: Position,
+        to: Position,
+        max_slope: Option<f32>,
+    ) -> Reach {
+        let is_strict = self.wipes_out_of_reach(at);
+        let held = self.reach.filter(|check| check.holds(at, to));
+        let looks_again =
+            |check: ReachCheck| check.is_open() && self.reach_search_is_due(around.now_ms);
+        if held.is_none_or(looks_again) {
+            let was_reached = self
+                .reach
+                .is_some_and(|check| check.reach(to, is_strict) == Reach::Yes);
+            let look = if reaches(around.ground, at, to, max_slope) {
+                Some(Look::Straight)
+            } else if self.search_reach(around, at, to, max_slope) || held.is_some() {
+                None
+            } else {
+                Some(Look::Waits(was_reached))
+            };
+            if let Some(look) = look {
+                self.reach = Some(ReachCheck {
+                    from: at,
+                    to,
+                    look,
+                    recheck_m: REACH_RECHECK_M,
+                });
+            }
+        }
+        self.reach
+            .map_or(Reach::Unknown, |check| check.reach(to, is_strict))
+    }
+
+    /// whether it may search again for a reach that it looked for. after one for its reach the next
+    /// search is for its move, which gets [`PATH_RETRY_MS`] to ask for it
+    const fn reach_search_is_due(&self, now_ms: u64) -> bool {
+        let move_goes_first_ms = if self.reach_asked_last {
+            PATH_RETRY_MS
+        } else {
+            0
+        };
+        now_ms >= self.next_path_ms + move_goes_first_ms
+    }
+
+    /// Searches a way from `at` to its target at `to`, or to the floor under it when it is in the
+    /// air: a way that ends there serves the mob's next move to it. Whether it has an answer: `false`
+    /// while the last search is not [`PATH_RETRY_MS`] old or the search runs off the tick.
     fn search_reach(
         &mut self,
         around: &Surroundings<'_>,
         at: Position,
         to: Position,
         max_slope: Option<f32>,
-    ) -> (bool, f32) {
-        let last = (
-            self.reach.is_some_and(|check| check.reachable),
-            REACH_RECHECK_M,
-        );
+    ) -> bool {
+        let Some(floor) = around.ground.floor_at(to.x, to.y, to.z) else {
+            self.reach = Some(ReachCheck {
+                from: at,
+                to,
+                look: Look::NoFloor,
+                recheck_m: REACH_RECHECK_M,
+            });
+            return true;
+        };
         if around.now_ms < self.next_path_ms {
-            return last;
+            return false;
         }
-        match self.ask_path(around, PathPurpose::Reach, at, to, max_slope) {
-            Some(plan) => (self.reach_found(to, plan), PATH_RECHECK_M),
-            None => last,
+        let (purpose, goal) = if to.z - floor > GOAL_HEIGHT_M {
+            (PathPurpose::ReachFloor, Position { z: floor, ..to })
+        } else {
+            (PathPurpose::Reach, to)
+        };
+        match self.ask_path(around, purpose, at, goal, max_slope) {
+            Some(plan) => {
+                self.reach_found(goal, plan);
+                true
+            }
+            None => false,
         }
     }
 
-    /// Takes the way of a reach search to `to`: whether it ends at the target, and then the way
-    /// to walk.
-    fn reach_found(&mut self, to: Position, plan: Option<PathPlan>) -> bool {
+    /// a way search over `from` and `to` ended: one for its reach is its new check
+    fn looked(&mut self, purpose: PathPurpose, (from, to): (Position, Position), end: SearchEnd) {
+        let look = match (purpose, end) {
+            (PathPurpose::Way, _) => return,
+            (PathPurpose::ReachFloor, SearchEnd::Whole) => Look::UnderTarget,
+            _ => Look::Search(end),
+        };
+        self.reach = Some(ReachCheck {
+            from,
+            to,
+            look,
+            recheck_m: PATH_RECHECK_M,
+        });
+    }
+
+    /// Takes the way of a reach search to `to`: one that ends at the target is the way to walk.
+    fn reach_found(&mut self, to: Position, plan: Option<PathPlan>) {
         let plan = plan.filter(|plan| plan.complete);
-        let reachable = plan.is_some();
-        self.search_ended(to, reachable);
-        if reachable {
-            self.path = plan;
+        self.search_ended(to, plan.is_some());
+        self.path = plan.or_else(|| self.path.take());
+    }
+
+    /// whether its tree ends the fight for all when its target is out of reach for long
+    fn wipes_out_of_reach(&self, at: Position) -> bool {
+        match self.out_of_reach {
+            OutOfReach::NoWipe => false,
+            OutOfReach::Wipe => true,
+            OutOfReach::WipeAtHome => at.horizontal_distance(self.spawn) <= AT_HOME_M,
         }
-        reachable
+    }
+
+    /// Counts the time out of reach after a look with the answer `reach`.
+    fn count_reach(&mut self, reach: Reach, at: Position, now_ms: u64) {
+        match reach {
+            Reach::Yes => {
+                self.reachable_ms = Some(now_ms);
+                self.unsure_ms = None;
+            }
+            Reach::Unknown => {
+                self.unsure_ms.get_or_insert(now_ms);
+            }
+            Reach::No => {
+                if let Some(from_ms) = self.unsure_ms.take()
+                    && self.wipes_out_of_reach(at)
+                {
+                    let unsure_ms = now_ms.saturating_sub(from_ms);
+                    self.reachable_ms = self.reachable_ms.map(|last_ms| last_ms + unsure_ms);
+                }
+            }
+        }
+    }
+
+    /// How long its target is out of reach. The time stands still while it does not know; a mob that
+    /// starts no wipe counts it later, after [`LONGEST_PATH_WAIT_MS`] at the latest, so that it chases
+    /// no longer than one wait for a search.
+    fn unreached_ms(&self, at: Position, now_ms: u64) -> Option<u64> {
+        let stands_from_ms = self.unsure_ms.filter(|from_ms| {
+            self.wipes_out_of_reach(at) || now_ms.saturating_sub(*from_ms) < LONGEST_PATH_WAIT_MS
+        });
+        let until_ms = stands_from_ms.unwrap_or(now_ms);
+        self.reachable_ms
+            .map(|last_ms| until_ms.saturating_sub(last_ms))
     }
 
     /// A way search to `goal` ended: one that `found` a whole way ends the longer waits, one
@@ -2758,45 +2945,31 @@ impl MindState {
             // > 6`) took the risen of archetype 530 home 4.47 m from its spawn by `LeashOrDie`
             // (node 219) again and again, `since_reachable_ms=None` (live 2026-11-12 13:23:58).
             self.reachable_ms = self.target.map(|_| around.now_ms);
+            self.unsure_ms = None;
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         let target = self.target.and_then(near).map(|player| {
             let position = self.manual.unwrap_or(player.position);
             let distance_m = position.horizontal_distance(at);
             let gap = yaw_gap(self.yaw, yaw_toward(at, position));
-            let reachable = distance_m <= CLOSE_TARGET_M
-                || self
-                    .reach
-                    .and_then(|check| check.answer(at, position))
-                    .unwrap_or_else(|| {
-                        let (reachable, recheck_m) =
-                            if reaches(around.ground, at, position, max_slope) {
-                                (true, REACH_RECHECK_M)
-                            } else {
-                                self.search_reach(around, at, position, max_slope)
-                            };
-                        self.reach = Some(ReachCheck {
-                            from: at,
-                            to: position,
-                            reachable,
-                            recheck_m,
-                        });
-                        reachable
-                    });
-            if reachable {
-                self.reachable_ms = Some(around.now_ms);
-            }
+            let reach = if distance_m <= CLOSE_TARGET_M {
+                Reach::Yes
+            } else {
+                self.reach_of(around, at, position, max_slope)
+            };
+            self.count_reach(reach, at, around.now_ms);
             TargetView {
                 position,
                 distance_m,
                 angle_deg: gap.to_degrees(),
                 visible: combat.is_none_or(|(_, distance)| distance_m <= distance),
-                reachable,
+                reachable: reach == Reach::Yes,
             }
         });
         self.target_at = target.map(|target| target.position);
         if target.is_none() {
             self.reachable_ms = None;
+            self.unsure_ms = None;
         }
         let nearest_m = around
             .seen
@@ -3687,6 +3860,7 @@ impl TreeMind {
                 path_misses: 0,
                 missed_goal: None,
                 pending_path: None,
+                reach_asked_last: false,
                 trail: Vec::new(),
                 target: None,
                 target_at: None,
@@ -3696,6 +3870,10 @@ impl TreeMind {
                 manual: None,
                 last_damage: None,
                 reachable_ms: None,
+                unsure_ms: None,
+                out_of_reach: ai
+                    .arch(archetype)
+                    .map_or(OutOfReach::NoWipe, |arch| arch.out_of_reach),
                 fitted: false,
                 off_map: false,
                 stall: None,
@@ -4431,15 +4609,10 @@ impl TreeMind {
         else {
             return;
         };
+        state.looked(pending.purpose, (pending.from, pending.to), answer.end);
         match pending.purpose {
-            PathPurpose::Reach => {
-                let reachable = state.reach_found(pending.to, answer.plan);
-                state.reach = Some(ReachCheck {
-                    from: pending.from,
-                    to: pending.to,
-                    reachable,
-                    recheck_m: PATH_RECHECK_M,
-                });
+            PathPurpose::Reach | PathPurpose::ReachFloor => {
+                state.reach_found(pending.to, answer.plan);
             }
             PathPurpose::Way => {
                 state.way_found(ai, pending.from, pending.to, answer.plan);
@@ -4844,7 +5017,7 @@ impl TreeMind {
             task = ai.name(task),
             target = ?self.state.target,
             target_m = ?self.state.target_at.map(|target| target.horizontal_distance(at)),
-            reachable = ?self.state.reach.map(|check| check.reachable),
+            reachable = ?self.state.reach.map(|check| check.look),
             x = at.x,
             y = at.y,
             z = at.z,
@@ -5423,7 +5596,7 @@ impl TreeMind {
             mob = entity,
             archetype = state.archetype,
             node,
-            since_reachable_ms = ?state.reachable_ms.map(|at_ms| now_ms.saturating_sub(at_ms)),
+            since_reachable_ms = ?state.unreached_ms(at, now_ms),
             from_spawn_m = at.horizontal_distance(state.spawn),
             from_waypoint_m = ?state.route.as_ref().and_then(RouteWalk::point).map(|point| at.horizontal_distance(point)),
             from_tree_waypoint_m = ?tree_waypoint.map(|point| at.horizontal_distance(point)),
@@ -5756,8 +5929,8 @@ impl World for View<'_> {
             EngineKey::TimeSinceTargetReachable => {
                 target?;
                 let since = state
-                    .reachable_ms
-                    .map_or(self.now_ms, |at| self.now_ms.saturating_sub(at));
+                    .unreached_ms(self.at, self.now_ms)
+                    .unwrap_or(self.now_ms);
                 // Seconds of a fight.
                 #[allow(clippy::cast_precision_loss, reason = "seconds of a fight")]
                 Value::Float(since as f32 / MS_PER_S)
@@ -6695,7 +6868,7 @@ mod tests {
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
     use nw_sim_core::character::SPRINT_SPEED_MPS;
     use nw_sim_core::test_support::FlatGround;
-    use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M};
+    use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M, find_path};
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
@@ -6760,18 +6933,199 @@ mod tests {
         let check = ReachCheck {
             from: START,
             to: east(20.0),
-            reachable: false,
+            look: Look::Straight,
             recheck_m: REACH_RECHECK_M,
         };
         let short = REACH_RECHECK_M * 0.9;
-        assert_eq!(check.answer(east(short), east(20.0 - short)), Some(false));
-        assert_eq!(check.answer(east(REACH_RECHECK_M), east(20.0)), None);
-        assert_eq!(check.answer(START, east(20.0 + REACH_RECHECK_M)), None);
+        assert!(check.holds(east(short), east(20.0 - short)));
+        assert!(!check.holds(east(REACH_RECHECK_M), east(20.0)));
+        assert!(!check.holds(START, east(20.0 + REACH_RECHECK_M)));
         let climbed = Position {
             z: GROUND_Z + REACH_RECHECK_M,
             ..START
         };
-        assert_eq!(check.answer(climbed, east(20.0)), None);
+        assert!(!check.holds(climbed, east(20.0)));
+    }
+
+    #[test]
+    fn only_a_search_that_saw_every_place_is_a_no_for_a_wipe() {
+        let target = east(20.0);
+        let answers = |look: Look| {
+            let check = ReachCheck {
+                from: START,
+                to: target,
+                look,
+                recheck_m: PATH_RECHECK_M,
+            };
+            [false, true].map(|is_strict| check.reach(target, is_strict))
+        };
+        let (yes, no, unknown) = (Reach::Yes, Reach::No, Reach::Unknown);
+        assert_eq!(answers(Look::Straight), [yes; 2]);
+        assert_eq!(answers(Look::Search(SearchEnd::Whole)), [yes; 2]);
+        assert_eq!(answers(Look::Search(SearchEnd::NoWay)), [no; 2]);
+        assert_eq!(answers(Look::Search(SearchEnd::Limit)), [no, unknown]);
+        assert_eq!(answers(Look::NoFloor), [no, unknown]);
+        assert_eq!(answers(Look::Search(SearchEnd::Pocket)), [unknown; 2]);
+        assert_eq!(answers(Look::Waits(false)), [unknown; 2]);
+        assert_eq!(answers(Look::Waits(true)), [yes; 2]);
+    }
+
+    /// the mind of a creature that does `out_of_reach`, with a target since 0 ms
+    fn mind_with(out_of_reach: OutOfReach) -> TreeMind {
+        let mut data = test_ai_data();
+        data.archetypes[0].out_of_reach = out_of_reach;
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.target = Some(7);
+        mind.state.reachable_ms = Some(0);
+        mind
+    }
+
+    /// how long the target at `to` is out of reach for `mind` at `span_ms.1`, after a look in each
+    /// tick from `span_ms.0` on; the mob and its target stand still
+    fn unreached_after(
+        mind: &mut TreeMind,
+        ground: &(dyn Ground + Sync),
+        to: Position,
+        span_ms: (u64, u64),
+        paths: Option<&PathPool>,
+    ) -> u64 {
+        const STEP_MS: usize = 33;
+        for now_ms in (span_ms.0..=span_ms.1).step_by(STEP_MS) {
+            let around = Surroundings {
+                paths,
+                ..alone_with(now_ms, &[], ground)
+            };
+            let reach = mind.state.reach_of(&around, START, to, None);
+            mind.state.count_reach(reach, START, now_ms);
+        }
+        let unreached = mind.state.unreached_ms(START, span_ms.1);
+        unreached.expect("it has a target")
+    }
+
+    const EVERY_KIND: [OutOfReach; 3] =
+        [OutOfReach::NoWipe, OutOfReach::Wipe, OutOfReach::WipeAtHome];
+    /// longer than any tree waits for a target out of reach (10 s)
+    const LONG_FIGHT_MS: u64 = 20_000;
+
+    #[test]
+    fn a_target_that_no_way_leads_to_is_out_of_reach_for_every_kind() {
+        for kind in EVERY_KIND {
+            let mut mind = mind_with(kind);
+            let unreached =
+                unreached_after(&mut mind, &Walled, east(14.0), (0, LONG_FIGHT_MS), None);
+            assert_eq!(unreached, LONG_FIGHT_MS, "{kind:?}");
+        }
+    }
+
+    /// The wall has no end: the search stops at its last cell with places left to look at.
+    #[test]
+    fn a_search_that_stops_at_its_limit_starts_no_wipe() {
+        let unreached = EVERY_KIND.map(|kind| {
+            let mut mind = mind_with(kind);
+            unreached_after(&mut mind, &Wall, east(14.0), (0, LONG_FIGHT_MS), None)
+        });
+        assert_eq!(unreached, [LONG_FIGHT_MS, 0, 0]);
+        let mut away = mind_with(OutOfReach::WipeAtHome);
+        away.state.spawn = east(-AT_HOME_M * 2.0);
+        let unreached = unreached_after(&mut away, &Wall, east(14.0), (0, LONG_FIGHT_MS), None);
+        assert_eq!(unreached, LONG_FIGHT_MS, "it walks home as before");
+    }
+
+    #[test]
+    fn a_mob_with_no_answer_yet_does_not_count_the_wait() {
+        const SHORT_MS: u64 = LONGEST_PATH_WAIT_MS / 2;
+        let busy = PathPool::new(std::sync::Arc::new(Walled), 1, std::time::Duration::ZERO)
+            .expect("a pool that drops each ask");
+        for kind in EVERY_KIND {
+            let mut mind = mind_with(kind);
+            let mut after = |from_ms, to_ms| {
+                unreached_after(
+                    &mut mind,
+                    &Walled,
+                    east(14.0),
+                    (from_ms, to_ms),
+                    Some(&busy),
+                )
+            };
+            assert_eq!(after(0, SHORT_MS), 0, "{kind:?}");
+            let late = after(SHORT_MS, LONG_FIGHT_MS);
+            let expected = if kind == OutOfReach::NoWipe {
+                LONG_FIGHT_MS
+            } else {
+                0
+            };
+            assert_eq!(late, expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_before_a_no_counts_for_the_way_home_and_not_for_a_wipe() {
+        const WAIT_FROM_MS: u64 = 1_000;
+        const NO_MS: u64 = 5_000;
+        const LATER_MS: u64 = 6_000;
+        let unreached = EVERY_KIND.map(|kind| {
+            let mut mind = mind_with(kind);
+            mind.state.count_reach(Reach::Unknown, START, WAIT_FROM_MS);
+            mind.state.count_reach(Reach::No, START, NO_MS);
+            mind.state.unreached_ms(START, LATER_MS)
+        });
+        let without_wait = LATER_MS - (NO_MS - WAIT_FROM_MS);
+        assert_eq!(
+            unreached,
+            [Some(LATER_MS), Some(without_wait), Some(without_wait)]
+        );
+    }
+
+    /// [`Walled`] with a door in the wall that opens.
+    struct Door(std::sync::atomic::AtomicBool);
+
+    impl Ground for Door {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            Walled.height_at(x, y)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            !self.0.load(std::sync::atomic::Ordering::Relaxed) && Walled.no_stand(feet)
+        }
+    }
+
+    #[test]
+    fn a_no_is_looked_at_again_when_nobody_moves() {
+        const OPENS_MS: u64 = 3_000;
+        for (kind, new_look_ms) in [
+            (OutOfReach::Wipe, 2 * PATH_RETRY_MS),
+            (OutOfReach::NoWipe, LONGEST_PATH_WAIT_MS + PATH_RETRY_MS),
+        ] {
+            let door = Door(std::sync::atomic::AtomicBool::new(false));
+            let mut mind = mind_with(kind);
+            let closed = unreached_after(&mut mind, &door, east(14.0), (0, OPENS_MS), None);
+            assert_eq!(closed, OPENS_MS, "{kind:?}");
+            door.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            let looked_ms = OPENS_MS + new_look_ms;
+            let span_ms = (OPENS_MS, looked_ms);
+            let open = unreached_after(&mut mind, &door, east(14.0), span_ms, None);
+            assert!(open < OPENS_MS, "{kind:?}: {open}");
+        }
+    }
+
+    #[test]
+    fn a_target_in_the_air_is_searched_on_the_floor_under_it() {
+        const RISE_M: f32 = 2.0;
+        for kind in EVERY_KIND {
+            let mut mind = mind_with(kind);
+            let landed = east(14.0);
+            let in_the_air = Position {
+                z: landed.z + RISE_M,
+                ..landed
+            };
+            let around = alone_with(0, &[], &TwoWalls);
+            let mut look = |to| mind.state.reach_of(&around, START, to, None);
+            assert_eq!(look(in_the_air), Reach::Unknown, "{kind:?}");
+            assert_eq!(look(landed), Reach::Yes, "{kind:?}");
+            let way = mind.state.path.as_ref();
+            assert!(way.is_some_and(|way| way.complete), "a way to walk");
+        }
     }
 
     #[test]
@@ -7985,6 +8339,7 @@ mod tests {
                 mob: 1,
                 id: ASK + 1,
                 plan: plan.clone(),
+                end: SearchEnd::Whole,
             },
         );
         assert_eq!(mind.state.path, None, "an old answer gives no way");
@@ -7995,6 +8350,7 @@ mod tests {
                 mob: 1,
                 id: ASK,
                 plan: plan.clone(),
+                end: SearchEnd::Whole,
             },
         );
         assert_eq!(mind.state.path, plan, "its own answer gives its way");

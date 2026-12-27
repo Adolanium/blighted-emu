@@ -33,13 +33,13 @@ use std::sync::Arc;
 use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
     Completion, Creature, DamageTableRows, DelayedEvent, EntityTrigger, FacingLength, FacingMode,
-    FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig, ProcWindow, ProjectileEntity,
-    ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream, SliceTriggerRef,
-    TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig, OutOfReach, ProcWindow,
+    ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream,
+    SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
-use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
-use nw_ai::value::{NameId, Param, Value};
+use nw_ai::node::{AssetRef as AiAssetRef, NodeId, NodeKind};
+use nw_ai::value::{NameId, Value};
 use nw_content::Tables;
 use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
@@ -1556,8 +1556,16 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
     }
 }
 
-/// The tasks a tree can request, by name (literal tasks and tasks the archetype's config gives
-/// a keyed `ActionName`).
+/// The task a node requests of creature `arch`: a literal, or what the config gives a keyed
+/// `ActionName`.
+pub(crate) fn task_of(kind: &NodeKind, arch: &Archetype) -> Option<NameId> {
+    match kind.task()?.resolve(arch) {
+        Some(Value::Text(task)) => Some(task),
+        _ => None,
+    }
+}
+
+/// The tasks a tree can request, by name ([`task_of`]).
 fn tree_tasks(
     data_nodes: &[nw_ai::node::Node],
     child_ids: &[NodeId],
@@ -1572,14 +1580,7 @@ fn tree_tasks(
             continue;
         }
         let kind = &data_nodes[id as usize].kind;
-        if let Some(Param { key, value }) = kind.task() {
-            match (key.and_then(|key| arch.config_value(key)), value) {
-                (Some(Value::Text(task)), _) | (None, Some(Value::Text(task))) => {
-                    tasks.insert(task);
-                }
-                _ => {}
-            }
-        }
+        tasks.extend(task_of(kind, arch));
         stack.extend(kind.child());
         if let Some(children) = kind.children() {
             let first = children.first as usize;
@@ -2043,6 +2044,8 @@ pub fn build_ai_data(
                 .collect(),
             grit_uses_stamina: slice.grit_uses_stamina,
             large_status_effects_fx: slice.large_status_effects_fx,
+            // known with the trees ([`Wipes::out_of_reach`])
+            out_of_reach: OutOfReach::NoWipe,
             beams: slice
                 .beams
                 .iter()
@@ -2088,15 +2091,13 @@ pub fn build_ai_data(
             reference.tree = decoder.tree_by_path(&path).map(|(index, _)| index);
         }
     }
+    let wipes = Wipes::of(&CombatSource::from_tables(content), abilities);
     fill_missing_trees(
         &mut decoder,
         &mut archetypes,
         &grids,
         &builder.actions,
-        (
-            &damage_table_rows,
-            &Wipes::of(&CombatSource::from_tables(content), abilities),
-        ),
+        (&damage_table_rows, &wipes),
     )
     .map_err(|source| AiDataError::Decode {
         path: "stand-in".to_owned(),
@@ -2203,7 +2204,7 @@ pub fn build_ai_data(
         .count();
     report.bind_posed_shapes = builder.hit_shapes.bind_posed;
     report.shape_faults = builder.hit_shapes.faults;
-    let data = AiData {
+    let mut data = AiData {
         names: trees.names,
         keys: trees.keys,
         nodes: trees.nodes,
@@ -2220,6 +2221,14 @@ pub fn build_ai_data(
         damage_table_rows,
         targeting_profiles,
     };
+    let out_of_reach: Vec<OutOfReach> = data
+        .archetypes
+        .iter()
+        .map(|creature| wipes.out_of_reach(&data, creature))
+        .collect();
+    for (creature, what) in data.archetypes.iter_mut().zip(out_of_reach) {
+        creature.out_of_reach = what;
+    }
     Ok((data, report))
 }
 

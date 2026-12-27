@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
 use crate::targeting::TargetingProfile;
-use crate::value::{KeyId, NameId, Value};
+use crate::value::{Blackboard, KeyId, NameId, Value};
 
 /// The container header of the file.
 pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 17;
+const SCHEMA_VERSION: u32 = 18;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +103,19 @@ pub struct NavConfig {
     /// The fields of `m_navActionParams` and `m_strafeActionParams` (steering, avoidance,
     /// separation, strafe distances), by the lower-case CRC32 of the field name.
     pub action_params: Vec<(u32, Value)>,
+}
+
+/// what the tree of a creature does when it can not reach its target for some time
+/// (`Time_Since_Target_Reachable`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutOfReach {
+    /// it starts no wipe
+    #[default]
+    NoWipe,
+    /// it starts a move that ends the fight for all
+    Wipe,
+    /// the same, but it walks home first: the wipe comes only at its spawn
+    WipeAtHome,
 }
 
 /// The AI of one creature slice.
@@ -183,6 +196,8 @@ pub struct Archetype {
     /// `fxscriptlist_npc_statuseffects` or a kind's own list): one half of the large body rule of
     /// its grit (`nw_content::combat::GritBody::of`).
     pub large_status_effects_fx: bool,
+    /// what its tree does when its target is out of reach for some time
+    pub out_of_reach: OutOfReach,
     /// The beams of the slice's `BeamAttackComponent`, in its order: `SetBeamAttackActive`
     /// switches them by name.
     pub beams: Vec<Beam>,
@@ -253,6 +268,17 @@ impl Archetype {
             .iter()
             .find(|(known, _)| *known == key)
             .map(|(_, value)| *value)
+    }
+}
+
+/// the facts that a creature has from its slice alone
+impl Blackboard for Archetype {
+    fn value(&self, key: KeyId) -> Option<Value> {
+        self.config_value(key)
+    }
+
+    fn dynamic_scale(&self) -> Option<f64> {
+        None
     }
 }
 
@@ -1868,6 +1894,7 @@ mod tests {
                 abilities: Vec::new(),
                 grit_uses_stamina: false,
                 large_status_effects_fx: false,
+                out_of_reach: OutOfReach::NoWipe,
                 beams: Vec::new(),
                 launcher: None,
                 own_launchers: Vec::new(),

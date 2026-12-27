@@ -9,11 +9,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nw_ai::data::{CageAction, ProcWindow};
-use nw_ai::value::NameId;
+use nw_ai::AiData;
+use nw_ai::data::{Archetype, CageAction, OutOfReach, ProcWindow};
+use nw_ai::keys::EngineKey;
+use nw_ai::node::{NodeId, NodeKind};
+use nw_ai::value::{Blackboard, CompareOp, KeyId, NameId};
 use nw_content::combat::{CombatSource, mob_row_ids};
 use nw_content::player_abilities::{PlayerAbilities, PulseTargets, PulseVolume, SpellRow};
 
+use crate::ai_data::task_of;
 use crate::player_attacks::{CAST_CLIP, SPELL_NAME};
 use crate::stand_in_trees::{PARAM_DAMAGE_ROW, WINDOW_DAMAGE, WINDOW_RANGED};
 
@@ -25,6 +29,8 @@ const ENEMY_TARGETS: [&str; 2] = ["Enemy", "All"];
 /// the clip hits the mob that plays it, and nobody else
 const PARAM_DAMAGE_SELF: &str = "DamageSelf";
 const PARAM_TRUE: &str = "true";
+/// the effects of a mob that walks home out of a fight
+const HOME_EFFECTS: [&str; 2] = ["ResetAI", "ResetAINoHeal"];
 
 /// a hit of a spell: its damage table, `None` for that of its caster, and its row
 type SpellHit = (Option<String>, String);
@@ -103,6 +109,77 @@ impl Wipes {
             _ => false,
         })
     }
+
+    /// whether the move of `task` ends a fight with `creature`
+    fn task(&self, data: &AiData, creature: &Archetype, task: NameId) -> bool {
+        let has_tag = |tag: NameId| creature.default_tags.contains(&tag);
+        let table = creature.damage_table_id.map(|table| data.name(table));
+        data.cage_action(creature, task)
+            .and_then(|action| windows_of(action, &has_tag))
+            .is_some_and(|windows| self.any_in(|id| data.name(id), &windows, table))
+    }
+
+    /// what the tree of `creature` does when its target is out of reach for some time: all that is
+    /// under a condition that waits for `Time_Since_Target_Reachable`
+    pub fn out_of_reach(&self, data: &AiData, creature: &Archetype) -> OutOfReach {
+        let root = creature.trees.iter().find_map(|tree| tree.tree);
+        let root = root.and_then(|tree| data.trees[tree as usize].root);
+        let clock = data.key(EngineKey::TimeSinceTargetReachable.name());
+        let (Some(root), Some(clock)) = (root, clock) else {
+            return OutOfReach::NoWipe;
+        };
+        let late: HashSet<NodeId> = nodes_under(data, root)
+            .into_iter()
+            .filter(|gate| waits_for(data, creature, *gate, clock))
+            .flat_map(|gate| nodes_under(data, gate))
+            .collect();
+        let kinds: Vec<&NodeKind> = late.iter().map(|id| &data.node(*id).kind).collect();
+        let wipes = kinds
+            .iter()
+            .filter_map(|kind| task_of(kind, creature))
+            .any(|task| self.task(data, creature, task));
+        let walks_home = kinds.iter().any(|kind| {
+            matches!(kind, NodeKind::StatusEffect { effect, .. }
+                if HOME_EFFECTS.contains(&data.name(*effect)))
+        });
+        match (wipes, walks_home) {
+            (false, _) => OutOfReach::NoWipe,
+            (true, false) => OutOfReach::Wipe,
+            (true, true) => OutOfReach::WipeAtHome,
+        }
+    }
+}
+
+/// `root` and every node below it
+fn nodes_under(data: &AiData, root: NodeId) -> HashSet<NodeId> {
+    let (mut open, mut seen) = (vec![root], HashSet::new());
+    while let Some(id) = open.pop() {
+        if seen.insert(id) {
+            open.extend(data.children(id));
+            open.extend(data.node(id).kind.child());
+        }
+    }
+    seen
+}
+
+/// whether `gate` lets its child start only when the time `clock` is over a limit, and no other
+/// condition of it is closed for good by the slice of `creature`
+fn waits_for(data: &AiData, creature: &Archetype, gate: NodeId, clock: KeyId) -> bool {
+    let NodeKind::BlackboardCondition { gates, .. } = &data.node(gate).kind else {
+        return false;
+    };
+    let conditions = &gates.entry.conditions;
+    let of_the_slice = |key: Option<KeyId>| key.is_some_and(|key| creature.value(key).is_some());
+    conditions.iter().any(|condition| {
+        condition.left.key == Some(clock)
+            && matches!(
+                condition.op,
+                CompareOp::GreaterThan | CompareOp::GreaterThanOrEqual
+            )
+    }) && conditions
+        .iter()
+        .filter(|condition| of_the_slice(condition.left.key))
+        .all(|condition| condition.holds(creature))
 }
 
 /// the clips of `action` for a creature with the tags of `has_tag`, of its body and of its weapon;
@@ -147,6 +224,10 @@ fn volume_hits(spell: &SpellRow, hits: &mut Vec<SpellHit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use nw_ai::build::Build;
+    use nw_ai::data::FragmentLength;
+    use nw_ai::value::Value;
 
     const BOSS_TABLE: &str = "LostThorpeDamageTable";
     const NAMES: [&str; 9] = [
@@ -225,36 +306,64 @@ mod tests {
         let cast = clip(CAST_CLIP, &[(SPELL_NAME, "AI_LostThorpe_RelicChannel_03")]);
         assert!(wipes().any_in(|id| NAMES[id as usize], &[&cast], None));
     }
+
+    /// what a tree does that waits for a target out of reach: it casts `spell`, and walks home
+    /// before that with `walks_home`, but not when its slice gives it a ranged attack
+    fn late_moves(spell: &str, walks_home: bool, has_ranged: bool) -> OutOfReach {
+        const RANGED: &str = "Has_RangedAttack";
+        const LENGTH: FragmentLength = FragmentLength::Seconds(1.0);
+        const HOME_S: f32 = 6.0;
+        const WIPE_S: f32 = 10.0;
+        let clock = EngineKey::TimeSinceTargetReachable.name();
+        let mut build = Build::default();
+        let cast = ProcWindow {
+            kind: build.name(CAST_CLIP),
+            start_s: 0.0,
+            end_s: None,
+            params: vec![(build.name(SPELL_NAME), build.name(spell))],
+            shapes: Vec::new(),
+        };
+        build.action("Victory", LENGTH, Vec::new(), vec![cast]);
+        let params = build.cage_params("Victory");
+        let victory = build.node(NodeKind::Cage(Box::new(params)));
+        let mut late = vec![build.gate(clock, CompareOp::GreaterThan, WIPE_S, victory)];
+        if walks_home {
+            let walk = build.idle("Reset");
+            let reset = build.status_effect(HOME_EFFECTS[0], walk);
+            let home = build.gate(clock, CompareOp::GreaterThan, HOME_S, reset);
+            let melee_only = build.condition(RANGED, CompareOp::Equal, 0.0);
+            if let NodeKind::BlackboardCondition { gates, .. } =
+                &mut build.data.nodes[home as usize].kind
+            {
+                gates.entry.conditions.push(melee_only);
+            }
+            late.push(home);
+        }
+        let ranged = build.key(RANGED);
+        let root = build.selector(&late);
+        let mut data = build.finish(root);
+        data.archetypes[0].config = vec![(ranged, Value::Bool(has_ranged))];
+        wipes().out_of_reach(&data, &data.archetypes[0])
+    }
+
+    #[test]
+    fn a_tree_that_wipes_out_of_reach_is_known_by_its_moves() {
+        const WIPE: &str = "AI_LostThorpe_RelicChannel_03";
+        assert_eq!(late_moves("A_Shout", true, false), OutOfReach::NoWipe);
+        assert_eq!(late_moves(WIPE, false, false), OutOfReach::Wipe);
+        assert_eq!(late_moves(WIPE, true, false), OutOfReach::WipeAtHome);
+        assert_eq!(late_moves(WIPE, true, true), OutOfReach::Wipe);
+    }
 }
 
 #[cfg(all(test, feature = "local-data"))]
 mod built_table_tests {
     use std::collections::BTreeSet;
 
-    use nw_ai::AiData;
-    use nw_ai::node::NodeId;
-    use nw_ai::value::Value;
     use nw_content::layout::repo_layout;
 
     use super::*;
     use crate::stand_in_trees::tests::entries;
-
-    /// the tasks that the tree under `root` can start
-    fn tasks_under(data: &AiData, root: NodeId) -> BTreeSet<NameId> {
-        let (mut open, mut seen, mut tasks) = (vec![root], HashSet::new(), BTreeSet::new());
-        while let Some(id) = open.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let kind = &data.node(id).kind;
-            if let Some(Value::Text(task)) = kind.task().and_then(|task| task.value) {
-                tasks.insert(task);
-            }
-            open.extend(data.children(id));
-            open.extend(kind.child());
-        }
-        tasks
-    }
 
     /// every creature: a tree that is not in `Server.pak` is ours, whatever its path, and starts no
     /// move that ends a fight. The trees of the game do, each with its own condition; the test prints
@@ -271,26 +380,15 @@ mod built_table_tests {
         let of_the_game: HashSet<String> = entries().into_iter().map(|(path, _)| path).collect();
         let (mut built, mut found) = (0, BTreeSet::new());
         for creature in &data.archetypes {
-            let Some(grid) = creature.grid.map(|grid| &data.grids[grid as usize]) else {
-                continue;
-            };
-            let table = creature.damage_table_id.map(|table| data.name(table));
             for index in creature.trees.iter().filter_map(|tree| tree.tree) {
                 let tree = &data.trees[index as usize];
                 let path = data.name(tree.path);
                 let is_built = !of_the_game.contains(path);
                 built += usize::from(is_built);
-                for task in tree
-                    .root
-                    .map_or_else(BTreeSet::new, |root| tasks_under(&data, root))
-                {
-                    let action = grid.tasks.iter().find(|(own, _)| *own == task);
-                    let windows = action.and_then(|(_, action)| {
-                        let has_tag = |tag: NameId| creature.default_tags.contains(&tag);
-                        windows_of(&data.cage_actions[*action as usize], &has_tag)
-                    });
-                    if windows
-                        .is_some_and(|windows| wipes.any_in(|id| data.name(id), &windows, table))
+                let nodes = tree.root.map(|root| nodes_under(&data, root));
+                for id in nodes.into_iter().flatten() {
+                    if let Some(task) = task_of(&data.node(id).kind, creature)
+                        && wipes.task(&data, creature, task)
                     {
                         found.insert((is_built, data.name(task), path));
                     }
@@ -303,5 +401,23 @@ mod built_table_tests {
         assert!(built > 0, "no tree of ours in the table");
         let ours: Vec<_> = found.iter().filter(|(is_built, ..)| *is_built).collect();
         assert!(ours.is_empty(), "{ours:?}");
+    }
+
+    /// read by hand in the trees of the game: naga_fire waits 5 s, the bog monster for its roots,
+    /// and the brute of the open world walks home 4 s before its wipe
+    #[test]
+    fn the_bosses_that_wipe_out_of_reach_are_in_the_table() {
+        let data = AiData::load(&repo_layout()).expect("the trees");
+        let of = |file: &str| {
+            let path = format!("/{file}.dynamicslice");
+            let mut slices = data.archetypes.iter();
+            slices
+                .find(|creature| data.name(creature.slice).ends_with(&path))
+                .map(|creature| creature.out_of_reach)
+        };
+        assert_eq!(of("naga_fire"), Some(OutOfReach::Wipe));
+        assert_eq!(of("base_bog_monster"), Some(OutOfReach::Wipe));
+        assert_eq!(of("anubianguardian_brute"), Some(OutOfReach::WipeAtHome));
+        assert_eq!(of("anubianguardian_archer"), Some(OutOfReach::NoWipe));
     }
 }

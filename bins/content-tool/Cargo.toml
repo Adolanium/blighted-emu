@@ -39,6 +39,7 @@ thiserror.workspace = true
 zip = { workspace = true, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+nw-ai = { workspace = true, features = ["test-util"] }
 nw-capture = { workspace = true, features = ["test-util"] }
 nw-content = { workspace = true, features = ["test-util"] }
 # The in-sim replay of the retail mob fights (`ai_replay`).

@@ -4,7 +4,7 @@
 
 use crate::data::{
     AiData, Archetype, CageAction, Completion, FragmentLength, FragmentVariant, Grid, NavConfig,
-    ProcWindow, TagActivity, TreeAsset, TreeRef,
+    OutOfReach, ProcWindow, TagActivity, TreeAsset, TreeRef,
 };
 use crate::node::{
     ActionTarget, CageParams, Children, CooldownOverride, CooldownSpec, Gates, Motion, NavRayCast,
@@ -393,6 +393,7 @@ impl Build {
             abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            out_of_reach: OutOfReach::NoWipe,
             beams: Vec::new(),
             launcher: None,
             own_launchers: Vec::new(),

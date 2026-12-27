@@ -1385,8 +1385,8 @@ fn default_strafe(
 #[cfg(test)]
 mod unit_tests {
     use nw_ai::data::{
-        Archetype, CageAction, FragmentLength, FragmentVariant, Grid, NavConfig, ProcWindow,
-        TreeRef,
+        Archetype, CageAction, FragmentLength, FragmentVariant, Grid, NavConfig, OutOfReach,
+        ProcWindow, TreeRef,
     };
     use nw_ai::decode::TreeDecoder;
     use nw_ai::node::{Node, NodeKind};
@@ -1468,6 +1468,7 @@ mod unit_tests {
             abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            out_of_reach: OutOfReach::NoWipe,
             beams: Vec::new(),
             launcher: None,
             own_launchers: Vec::new(),

@@ -372,6 +372,19 @@ pub struct SearchOptions {
     pub same_floor_pulls: bool,
 }
 
+/// why a way search ended
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchEnd {
+    /// it found a whole way to its goal
+    Whole,
+    /// it looked at every place that the mob can reach: no way leads to its goal
+    NoWay,
+    /// it stopped at its radius or at its last cell ([`SearchOptions`]) with places not looked at
+    Limit,
+    /// the mob stands in a pocket of the walk map: it has a way out of it, and looks on from there
+    Pocket,
+}
+
 /// The options of a mob's search ([`SEARCH_RADIUS_M`], [`MAX_EXPANDED`]; its way pulled as its
 /// ways were proven, with [`SearchOptions::same_floor_pulls`] off).
 pub const MOB_SEARCH: SearchOptions = SearchOptions {
@@ -391,7 +404,7 @@ const POCKET_PLACES: usize = 4;
 /// A goal this near (ground plane) ends the search, with a straight floor line to it.
 pub const GOAL_REACH_M: f32 = CELL_M * 1.5;
 /// A goal this far above or below a place is on another floor, m.
-const GOAL_HEIGHT_M: f32 = FLOOR_BAND_M;
+pub const GOAL_HEIGHT_M: f32 = FLOOR_BAND_M;
 /// The furthest a way is pulled straight in one look, in points (our engineering limit).
 const PULL_LOOKAHEAD: usize = 12;
 /// The eight neighbours of a cell.
@@ -551,25 +564,45 @@ pub fn find_path_with(
     off_map: bool,
     options: SearchOptions,
 ) -> Option<PathPlan> {
-    let own_body = SizedGround::new(ground, radius_m);
-    let (way, map_closed_a_step) = map_way(&own_body, from, to, max_slope_deg, off_map, options);
-    let whole = way.as_ref().is_some_and(|way| way.complete);
-    if whole || off_map || !map_closed_a_step || radius_m <= MOB_BODY.radius_m {
-        return way;
-    }
-    let plain_body = SizedGround::new(ground, MOB_BODY.radius_m);
-    map_way(&plain_body, from, to, max_slope_deg, false, options)
-        .0
-        .filter(|narrow| narrow.complete)
-        .map(|narrow| PathPlan {
-            narrow: true,
-            ..narrow
-        })
-        .or(way)
+    way_and_end(ground, from, to, max_slope_deg, radius_m, off_map, options).0
 }
 
-/// The way of [`find_path_with`] over the walk map of `ground` as it is (the pocket rule), and
-/// whether the map closed a step of its search ([`Searched::map_closed_a_step`]).
+/// [`find_path_with`], and why its search ended
+pub fn way_and_end(
+    ground: &dyn Ground,
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+    radius_m: f32,
+    off_map: bool,
+    options: SearchOptions,
+) -> (Option<PathPlan>, SearchEnd) {
+    let own_body = SizedGround::new(ground, radius_m);
+    let own = map_way(&own_body, from, to, max_slope_deg, off_map, options);
+    if own.end == SearchEnd::Whole
+        || off_map
+        || !own.map_closed_a_step
+        || radius_m <= MOB_BODY.radius_m
+    {
+        return (own.way, own.end);
+    }
+    let plain_body = SizedGround::new(ground, MOB_BODY.radius_m);
+    let narrow = map_way(&plain_body, from, to, max_slope_deg, false, options);
+    match narrow.end {
+        SearchEnd::Whole => {
+            let way = narrow.way.map(|way| PathPlan {
+                narrow: true,
+                ..way
+            });
+            (way, SearchEnd::Whole)
+        }
+        // no way for its own body is no proof while the plain body may have one
+        end if own.end == SearchEnd::NoWay => (own.way, end),
+        _ => (own.way, own.end),
+    }
+}
+
+/// The search of [`find_path_with`] over the walk map of `ground` as it is (the pocket rule).
 fn map_way(
     ground: &dyn Ground,
     from: Position,
@@ -577,30 +610,34 @@ fn map_way(
     max_slope_deg: Option<f32>,
     off_map: bool,
     options: SearchOptions,
-) -> (Option<PathPlan>, bool) {
+) -> Searched {
     let plain = OffMap(ground);
     let without_map = || {
-        search(&plain, from, to, max_slope_deg, options)
-            .way
-            .map(|plan| PathPlan {
+        let found = search(&plain, from, to, max_slope_deg, options);
+        Searched {
+            way: found.way.map(|plan| PathPlan {
                 off_map: true,
                 ..plan
-            })
+            }),
+            map_closed_a_step: false,
+            ..found
+        }
     };
     if off_map {
-        return (without_map(), false);
+        return without_map();
     }
     let found = search(ground, from, to, max_slope_deg, options);
-    let pocket =
-        found.places <= POCKET_PLACES && !found.way.as_ref().is_some_and(|plan| plan.complete);
-    let way = if pocket {
-        without_map()
-            .map(|way| out_of_the_pocket(ground, way))
-            .or(found.way)
-    } else {
-        found.way
-    };
-    (way, found.map_closed_a_step)
+    if found.places > POCKET_PLACES || found.end == SearchEnd::Whole {
+        return found;
+    }
+    let out = without_map();
+    let way = out.way.map(|way| out_of_the_pocket(ground, way));
+    let is_cut = out.end == SearchEnd::Whole && way.as_ref().is_some_and(|way| !way.complete);
+    Searched {
+        way: way.or(found.way),
+        end: if is_cut { SearchEnd::Pocket } else { out.end },
+        ..found
+    }
 }
 
 /// The way `way` found without the walk map, cut at its first place on the map past a place the
@@ -629,6 +666,8 @@ fn out_of_the_pocket(ground: &dyn Ground, way: PathPlan) -> PathPlan {
 struct Searched {
     /// Its way: whole, partial or none.
     way: Option<PathPlan>,
+    /// why it ended
+    end: SearchEnd,
     /// The number of places it reached.
     places: usize,
     /// A step it tried ended in a place that only the walk map closes: a smaller body's map may
@@ -681,11 +720,13 @@ fn search(
     let mut nearest = 0;
     let mut expanded = 0;
     let mut map_closed_a_step = false;
+    let mut end = SearchEnd::NoWay;
     // The ends of the steps from each place: about one place in five is opened again, by a
     // shorter way to it.
     let mut steps_from: HashMap<[u32; 3], [Option<Position>; NEIGHBOURS.len()]> = HashMap::new();
     while let Some(Queued { node, .. }) = queue.pop() {
         if expanded >= options.max_expanded {
+            end = SearchEnd::Limit;
             break;
         }
         expanded += 1;
@@ -703,6 +744,7 @@ fn search(
             let way = plan(ground, &nodes, node, to, true, max_slope_deg, options);
             return Searched {
                 way: Some(way),
+                end: SearchEnd::Whole,
                 places: nodes.len(),
                 map_closed_a_step,
             };
@@ -724,6 +766,7 @@ fn search(
             );
             return Searched {
                 way: Some(way),
+                end: SearchEnd::Whole,
                 places: nodes.len(),
                 map_closed_a_step,
             };
@@ -734,13 +777,16 @@ fn search(
             let start = LineStart::new(ground, here.at);
             NEIGHBOURS.map(|(step_column, step_row)| {
                 let cell = centre_of(column + step_column, row + step_row, here.at.z);
+                let line = start.line(ground, cell, max_slope_deg);
                 if cell.horizontal_distance(from) > options.radius_m {
+                    if line.is_some() {
+                        end = SearchEnd::Limit;
+                    }
                     return None;
                 }
-                let end = start.line(ground, cell, max_slope_deg);
                 map_closed_a_step =
-                    map_closed_a_step || (end.is_none() && ground.closed_by_walk_map(cell));
-                end
+                    map_closed_a_step || (line.is_none() && ground.closed_by_walk_map(cell));
+                line
             })
         });
         for end in ends.into_iter().flatten() {
@@ -774,6 +820,7 @@ fn search(
     });
     Searched {
         way,
+        end,
         places: nodes.len(),
         map_closed_a_step,
     }
@@ -873,6 +920,8 @@ pub struct PathAnswer {
     pub id: u64,
     /// The way.
     pub plan: Option<PathPlan>,
+    /// why the search ended
+    pub end: SearchEnd,
 }
 
 /// What the threads of a [`PathPool`] did since it began. The caller that takes the answers puts
@@ -1032,7 +1081,7 @@ fn search_jobs(
             continue;
         }
         let started = Instant::now();
-        let plan = find_path_with(
+        let (plan, end) = way_and_end(
             ground,
             job.from,
             job.to,
@@ -1041,7 +1090,7 @@ fn search_jobs(
             job.off_map,
             options,
         );
-        let result = if plan.as_ref().is_some_and(|plan| plan.complete) {
+        let result = if end == SearchEnd::Whole {
             &counts.found
         } else {
             &counts.none
@@ -1055,6 +1104,7 @@ fn search_jobs(
             mob: job.mob,
             id: job.id,
             plan,
+            end,
         };
         if done.send(answer).is_err() {
             return;
@@ -1220,14 +1270,16 @@ mod tests {
     }
 
     /// Flat ground whose walk map closes a ring around the origin, the middle open.
-    struct MapRing;
+    struct MapRing {
+        to_m: f32,
+    }
 
     impl MapRing {
         const FROM_M: f32 = 1.0;
-        const TO_M: f32 = 3.0;
+        const NARROW: Self = Self { to_m: 3.0 };
 
-        fn closed(feet: Position) -> bool {
-            (Self::FROM_M..=Self::TO_M).contains(&feet.horizontal_distance(at(0.0, 0.0)))
+        fn closed(&self, feet: Position) -> bool {
+            (Self::FROM_M..=self.to_m).contains(&feet.horizontal_distance(at(0.0, 0.0)))
         }
     }
 
@@ -1237,18 +1289,18 @@ mod tests {
         }
 
         fn no_stand(&self, feet: Position) -> bool {
-            Self::closed(feet)
+            self.closed(feet)
         }
 
         fn closed_by_walk_map(&self, feet: Position) -> bool {
-            Self::closed(feet)
+            self.closed(feet)
         }
     }
 
     #[test]
     fn a_search_from_a_pocket_of_the_walk_map_gives_the_way_without_the_map() {
         let plan = find_path(
-            &MapRing,
+            &MapRing::NARROW,
             at(0.0, 0.0),
             at(10.0, 0.0),
             None,
@@ -1381,6 +1433,44 @@ mod tests {
         let end = *plan.points.last().expect("points");
         assert!(end.x < 18.0 && end.x > 15.5, "stands at the wall: {end:?}");
         assert!(walk_is_free(&ground, from, &plan));
+    }
+
+    #[test]
+    fn a_search_says_why_it_ended() {
+        const FAR_M: f32 = 400.0;
+        let end = |ground: &dyn Ground, goal_m: f32| {
+            let (way, end) = way_and_end(
+                ground,
+                at(0.0, 0.0),
+                at(goal_m, 0.0),
+                None,
+                MOB_BODY.radius_m,
+                false,
+                MOB_SEARCH,
+            );
+            let is_whole = way.is_some_and(|way| way.complete);
+            assert_eq!(is_whole, end == SearchEnd::Whole);
+            end
+        };
+        assert_eq!(end(&two_walls(), 14.0), SearchEnd::Whole);
+        // three walls and `last` around the origin
+        let room = |last: ([f32; 2], [f32; 2])| {
+            Walls(vec![
+                ([-FAR_M, FAR_M], [2.5, FAR_M]),
+                ([-FAR_M, FAR_M], [-FAR_M, -2.5]),
+                ([-FAR_M, -2.5], [-FAR_M, FAR_M]),
+                last,
+            ])
+        };
+        let closed = room(([5.0, 6.0], [-FAR_M, FAR_M]));
+        assert_eq!(end(&closed, 14.0), SearchEnd::NoWay);
+        let past_the_radius_m = SEARCH_RADIUS_M + 12.0;
+        let hall = room(([FAR_M, FAR_M], [-FAR_M, FAR_M]));
+        assert_eq!(end(&hall, past_the_radius_m), SearchEnd::Limit, "radius");
+        let wall = Walls(vec![([5.0, 6.0], [-FAR_M, FAR_M])]);
+        assert_eq!(end(&wall, 14.0), SearchEnd::Limit, "cells");
+        let pocket = MapRing { to_m: 14.0 };
+        assert_eq!(end(&pocket, 30.0), SearchEnd::Pocket);
     }
 
     #[test]
