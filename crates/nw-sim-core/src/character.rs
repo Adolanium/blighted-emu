@@ -1921,8 +1921,8 @@ impl Character {
     }
 
     /// A scripted step stops at what it meets at `degrees` or more between its way and the
-    /// outward side, and stays there while it touches anything, the floor too; `None`: it slides
-    /// (Observed: `FUN_141741b30`).
+    /// outward side, and stays there while it touches anything, the floor too, but for the push out
+    /// of what it is in; `None`: it slides (Observed: `FUN_141741b30`).
     pub fn set_halt_arc(&mut self, degrees: Option<f32>) {
         self.halt_arc = degrees.map(|degrees| HaltArc {
             cosine: degrees.to_radians().cos(),
@@ -2047,7 +2047,8 @@ impl Character {
         let mut next = slide.end;
         let halts = self.halts(&slide);
         if halts {
-            next = Position { z: free.z, ..start };
+            // the halt takes the body's own step only, what it is in still pushes (`FUN_141741b30`)
+            next = slide_along_solids(ground, start, start, shape, free_steps, None, out).end;
             self.speed_mps = 0.0;
         } else if next != free && distance > f32::EPSILON {
             // A slide along the level's solids keeps the step's speed, as a controller that clips
@@ -3143,36 +3144,50 @@ mod tests {
         assert_eq!(stand(&mut Character::new(in_wall)), [0.0; RECORDS]);
     }
 
-    /// a mob's body pushes a body with no move straight out of it at twice the depth per second,
-    /// also from deeper than the capsule's radius, a mount not. ours stayed in it. two mobs nearly
-    /// face to face throw it no further than one of them would push it
-    #[test]
-    fn a_mob_pushes_a_body_out() {
-        const MOB_RADIUS_M: f32 = 0.98;
-        const RECORDS: usize = 60;
-        const LEFT_M: f32 = 0.03;
-        const NEARLY_FACING_M: f32 = 0.02;
-        let mob = |[x_m, y_m]: [f32; 2]| CharacterBody {
+    const MOB_RADIUS_M: f32 = 0.98;
+
+    /// a mob's round body, its middle `x_m` and `y_m` from the origin
+    fn mob([x_m, y_m]: [f32; 2]) -> CharacterBody {
+        CharacterBody {
             x: origin().x + x_m,
             y: origin().y + y_m,
             feet_m: origin().z,
             radius_m: MOB_RADIUS_M,
             height_m: 2.0,
             half_line_m: [0.0; 2],
+        }
+    }
+
+    /// a record in which the script asks for `move_m` on a flat floor among `characters`
+    fn step_among(
+        character: &mut Character,
+        characters: &[CharacterBody],
+        move_m: [f32; 2],
+    ) -> [f32; 2] {
+        let step = ScriptedStep {
+            move_m,
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
         };
+        let ground = AmongCharacters {
+            ground: &Flat,
+            characters,
+            player_height_m: CapsuleShape::Default.height_m(),
+        };
+        character.step_scripted(input(0, 0), step, &ground, SEA)
+    }
+
+    /// a mob's body pushes a body with no move straight out of it at twice the depth per second,
+    /// also from deeper than the capsule's radius, a mount not. ours stayed in it. two mobs nearly
+    /// face to face throw it no further than one of them would push it
+    #[test]
+    fn a_mob_pushes_a_body_out() {
+        const RECORDS: usize = 60;
+        const LEFT_M: f32 = 0.03;
+        const NEARLY_FACING_M: f32 = 0.02;
         let stand = |character: &mut Character, characters: &[CharacterBody]| {
-            let still = ScriptedStep {
-                move_m: [0.0; 2],
-                yaw: 0.0,
-                lift_m: 0.0,
-                gravity: 1.0,
-            };
-            let ground = AmongCharacters {
-                ground: &Flat,
-                characters,
-                player_height_m: CapsuleShape::Default.height_m(),
-            };
-            character.step_scripted(input(0, 0), still, &ground, SEA)
+            step_among(character, characters, [0.0; 2])
         };
         let first_push_m =
             |apart_m: f32| (MOB_RADIUS_M + PLAYER_RADIUS_M - apart_m) * PUSH_OUT_PER_S * DT;
@@ -3196,6 +3211,28 @@ mod tests {
             let mobs = [mob([-1.0, 0.0]), mob([1.0, off_m])];
             let [x, y] = stand(&mut Character::new(origin()), &mobs);
             assert!(x.hypot(y) <= first_push_m(1.0), "{off_m}: {x} {y}");
+        }
+    }
+
+    /// a swing that its arc stopped at a mob's body is pushed out of it as far as a standing body,
+    /// and stands still where it only touches it. ours stayed in it until the next swing (client
+    /// trace of 2026-12-26, records 14599 to 14618: 0.23 m in our goat, no step for 0.6 s)
+    #[test]
+    fn a_mob_pushes_a_halted_body_out() {
+        const HALT_DEG: f32 = 170.0;
+        const LUNGE_M: [f32; 2] = [0.1, 0.0];
+        const RECORDS: usize = 10;
+        for (deep_m, first_m) in [(0.23, -0.0153), (0.0, 0.0)] {
+            let mobs = [mob([MOB_RADIUS_M + PLAYER_RADIUS_M - deep_m, 0.0])];
+            let (mut halted, mut standing) = (Character::new(origin()), Character::new(origin()));
+            halted.set_halt_arc(Some(HALT_DEG));
+            for record in 0..RECORDS {
+                let [x, y] = step_among(&mut halted, &mobs, LUNGE_M);
+                let [stood_x, stood_y] = step_among(&mut standing, &mobs, [0.0; 2]);
+                assert!((x - stood_x).abs() < 1e-5, "{record}: {x} {stood_x}");
+                assert!((y - stood_y).abs() < 1e-5, "{record}: {y} {stood_y}");
+                assert!(record > 0 || (x - first_m).abs() < 1e-4, "{x}");
+            }
         }
     }
 
