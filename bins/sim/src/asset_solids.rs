@@ -162,6 +162,21 @@ impl SliceSolids {
             .unwrap_or_default()
     }
 
+    /// Those of `bodies` that stop the mobs too.
+    fn for_mobs(&self, bodies: &[Body]) -> Vec<Body> {
+        let deferred = &self.deferred.deferred;
+        let passed = |body: &Body| {
+            deferred
+                .iter()
+                .any(|slice| slice.passed_by_mobs.contains(body))
+        };
+        bodies
+            .iter()
+            .filter(|body| !passed(body))
+            .copied()
+            .collect()
+    }
+
     /// The solids `bodies` as a ground's structures; `None` without any.
     pub fn index(&self, bodies: Vec<Body>) -> Option<Arc<CollisionIndex>> {
         solids_index(self.level.as_ref(), bodies)
@@ -174,6 +189,8 @@ impl SliceSolids {
 pub struct ShownSolids {
     bodies: Vec<Body>,
     index: Option<Arc<CollisionIndex>>,
+    /// Those that stop the mobs too: [`Self::index`] itself when all do.
+    mob_index: Option<Arc<CollisionIndex>>,
 }
 
 /// Two are equal when their solids are: the index only places them.
@@ -193,6 +210,12 @@ impl ShownSolids {
         let came = bodies.iter().filter(|body| !self.bodies.contains(body));
         let turned = solids.index(went.chain(came).copied().collect());
         self.index = solids.index(bodies.clone());
+        let for_mobs = solids.for_mobs(&bodies);
+        self.mob_index = if for_mobs.len() == bodies.len() {
+            self.index.clone()
+        } else {
+            solids.index(for_mobs)
+        };
         self.bodies = bodies;
         turned?.area()
     }
@@ -200,6 +223,11 @@ impl ShownSolids {
     /// The shown solids as a ground's structures; `None` without any.
     pub const fn index(&self) -> Option<&Arc<CollisionIndex>> {
         self.index.as_ref()
+    }
+
+    /// The shown solids as the mobs' ground has them; `None` without any that stops a mob.
+    pub const fn mob_index(&self) -> Option<&Arc<CollisionIndex>> {
+        self.mob_index.as_ref()
     }
 }
 
@@ -227,6 +255,7 @@ mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         }
@@ -298,5 +327,25 @@ mod tests {
         assert_eq!(show(bodies.clone()), wall, "it comes");
         assert_eq!(show(bodies), None, "nothing turned");
         assert_eq!(show(Vec::new()), wall, "it goes");
+    }
+
+    #[test]
+    fn a_solid_for_the_players_alone_is_not_in_the_mobs_ground() {
+        let mut collision = level();
+        let of = |collision: &LevelCollision| {
+            let index = Arc::new(CollisionIndex::new(collision.clone()));
+            let solids = SliceSolids::of(collision, &index);
+            let bodies = collision.deferred[0].bodies.clone();
+            let mut shown = ShownSolids::default();
+            assert!(shown.show(&solids, bodies).is_some());
+            shown
+        };
+        let shown = of(&collision);
+        let (players, mobs) = (shown.index().expect("wall"), shown.mob_index());
+        assert!(Arc::ptr_eq(players, mobs.expect("wall")), "one ground");
+        collision.deferred[0].passed_by_mobs = collision.deferred[0].bodies.clone();
+        let shown = of(&collision);
+        assert!(shown.index().is_some());
+        assert!(shown.mob_index().is_none());
     }
 }

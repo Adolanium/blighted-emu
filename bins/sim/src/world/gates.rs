@@ -1563,11 +1563,13 @@ impl SimWorld {
             for number in gates.numbers() {
                 self.stations.remove_camp(number);
             }
-            if let Some(shown) = gates.solids.index() {
+            if let Some(shown) = gates.solids.mob_index() {
                 self.mob_solids.take_away(shown);
                 if let Some(area) = shown.area() {
                     self.mob_solids_turned(&area);
                 }
+            }
+            if let Some(shown) = gates.solids.index() {
                 let mut query = self.world.query::<&mut Player>();
                 for mut player in query.iter_mut(&mut self.world) {
                     if player
@@ -1593,11 +1595,11 @@ impl SimWorld {
             return;
         };
         let bodies = gates.standing_bodies(&self.content.slice_solids);
-        let before = gates.solids.index().cloned();
+        let before = gates.solids.mob_index().cloned();
         let turned = gates.solids.show(&self.content.slice_solids, bodies);
         let shown = gates.solids.index();
         if turned.is_some() {
-            match (shown, &before) {
+            match (gates.solids.mob_index(), &before) {
                 (Some(shown), _) => self.mob_solids.stand(Arc::clone(shown)),
                 (None, Some(before)) => self.mob_solids.take_away(before),
                 (None, None) => {}
@@ -2552,6 +2554,7 @@ pub(in crate::world) mod tests {
                 bodies: vec![body(0, 0.5)],
                 healthy: vec![body(1, 1.0)],
                 depleted: vec![body(2, 1.5)],
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         }

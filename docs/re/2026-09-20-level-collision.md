@@ -285,8 +285,18 @@ The rule the build and the sim use (`content-tool collision`, `deferred_state`;
   healthy, where it is stored: the timeline that plays when it is depleted moves it, and the
   server plays no timeline (Inferred from the retail places above).
 - A standing gate's solids stand in every player's ground of the instance, those of its state; a
-  gate without a gatherable state stands as healthy. Mobs stand on the static ground only, as in
-  5.1. A catacombs run keeps its tiles' solids (its gates have none in its file).
+  gate without a gatherable state stands as healthy. They stand in the mobs' ground too, less
+  those of `passed_by_mobs`. A catacombs run keeps its tiles' solids (its gates have none in its file).
+
+Two more rules hold for a deferred slice (2026-12-27, schema 9):
+
+- A body whose `m_collisionType` is 0 takes its mesh, not a query shape that lies next to it
+  (`FUN_1416a0100`). The light bridge and the water bridge keep a leftover box of 4,000 m
+  (half size 2,000 m) in two bodies of kind 0 with an empty `m_rnrAsset`. The level as it loads
+  still takes such a shape: a replay of 13.7 million steps of retail recordings did not clear
+  the change for all of them.
+- A solid whose filter blocks the players only is in the list `passed_by_mobs`, and the mobs'
+  ground leaves it out.
 
 Retail own places of the 11 captured expeditions while the slice's entity was in view, against
 the deferred solids (old: every solid of the slice in every state; new: the rule):

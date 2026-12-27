@@ -2387,6 +2387,7 @@ pub(in crate::world) mod tests {
                     }],
                     healthy: Vec::new(),
                     depleted: Vec::new(),
+                    passed_by_mobs: Vec::new(),
                 })
                 .collect(),
             ..LevelCollision::default()
