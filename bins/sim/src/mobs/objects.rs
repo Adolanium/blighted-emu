@@ -13,7 +13,7 @@ use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{Ground, Position, Seen};
 
 use super::{Mobs, PlayerGrid, seen_of};
-use crate::mob_ai::{MobAi, NearMob, RemoteFact, Surroundings, Thought, TreeMind};
+use crate::mob_ai::{MobAi, NearMob, RemoteFact, Summon, Surroundings, Thought, TreeMind};
 
 /// An object that a [`Mobs`] takes in.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,27 +46,35 @@ pub(super) struct ObjectMind {
 /// What a tree did to others and to its own slice in one step.
 #[derive(Debug, Default)]
 pub(super) struct Sent {
+    pub(super) summons: Vec<Summon>,
     pub(super) triggers: Vec<SliceTriggerRef>,
     pub(super) remote_triggers: Vec<(u64, NameId)>,
     pub(super) remote_facts: Vec<RemoteFact>,
-    pub(super) orders: Vec<(u64, u32)>,
     pub(super) launches: Vec<Position>,
+    /// its orders to those it spawned
+    pub(super) calls: Vec<u32>,
 }
 
 impl Sent {
     /// What `thought` sends.
     pub(super) fn of(thought: &mut Thought) -> Self {
         Self {
+            summons: std::mem::take(&mut thought.summons),
             triggers: std::mem::take(&mut thought.triggers),
             remote_triggers: std::mem::take(&mut thought.remote_triggers),
             remote_facts: std::mem::take(&mut thought.remote_facts),
-            orders: std::mem::take(&mut thought.orders),
             launches: std::mem::take(&mut thought.launches),
+            calls: std::mem::take(&mut thought.calls),
         }
     }
 }
 
 impl ObjectMind {
+    /// where it stands
+    pub(super) const fn at(&self) -> Position {
+        self.at
+    }
+
     /// One step of its tree at `now_ms`, among the mobs `near` and the players `seen`. It stands
     /// where it is: its card has one place.
     fn step(
@@ -263,12 +271,21 @@ impl Mobs {
             }
         }
         for (entity, sent) in done {
-            self.reach_others(entity, sent);
+            self.reach_others(entity, sent, ground, now_ms);
         }
     }
 
-    /// What the tree of `from` sent goes to whom it is for.
-    pub(super) fn reach_others(&mut self, from: u64, sent: Sent) {
+    /// What the tree of `from` sent goes to whom it is for; what it spawned gets its orders.
+    pub(super) fn reach_others(
+        &mut self,
+        from: u64,
+        sent: Sent,
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) {
+        for summon in sent.summons {
+            self.summon(from, summon.on_the_floor(ground), now_ms);
+        }
         self.triggers
             .extend(sent.triggers.into_iter().map(|trigger| (from, trigger)));
         for (target, trigger) in sent.remote_triggers {
@@ -279,22 +296,20 @@ impl Mobs {
                 mind.set_remote_fact(&fact);
             }
         }
-        for (target, order) in sent.orders {
-            if let Some(mind) = self.mind_mut(target) {
-                mind.assign_order(order);
-            }
-        }
         self.launch_orders
             .extend(sent.launches.into_iter().map(|at| (from, at)));
+        for order in sent.calls {
+            self.call(from, order);
+        }
     }
 
-    /// The creatures and the objects that mob `owner` spawned get the order `order`, which a
-    /// clip of its move calls.
+    /// The creatures and the objects that `owner` spawned get the order `order`, which a clip of
+    /// its move calls or its tree gives.
     ///
     /// Observed: `FireOrder` stands 1.03 s into Isabella's `Attack_Call_Volley`, its CRC32 is the
     /// order that the tree of her cannons waits for, and retail (recording 857) showed their
     /// shots 1.08 s after the start of her move.
-    pub(super) fn call(&mut self, owner: u64, order: u32) {
+    fn call(&mut self, owner: u64, order: u32) {
         let summoned = self
             .summoned
             .iter()
@@ -327,12 +342,13 @@ impl Mobs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use nw_ai::build::Build;
     use nw_ai::data::{AiData, Creature, OwnLauncher};
     use nw_ai::keys::EngineKey;
-    use nw_ai::node::{Gates, NodeKind, ProjectileParams};
+    use nw_ai::node::{AssetRef, Gates, NodeId, NodeKind, ProjectileParams};
     use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
     use nw_formats::objectstream::lowercase_crc32;
 
@@ -342,7 +358,7 @@ mod tests {
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
     use crate::combat::tests::test_combat;
     use crate::mob_ai::test_support::test_launcher;
-    use crate::mob_ai::{AiRates, LookAssets};
+    use crate::mob_ai::{AiRates, LookAssets, SliceVitals};
 
     const CANNON: [u8; ASSET_ID_LEN] = [5; ASSET_ID_LEN];
     const ENTITY: u64 = 1 << 44;
@@ -359,9 +375,29 @@ mod tests {
         z: 0.0,
     };
 
-    /// A thing that shoots at [`TARGET`] once for each [`FIRE_ORDER`], as the cannons' tree.
-    fn cannon_data() -> AiData {
-        let mut build = Build::default();
+    /// `child` runs while the thing has order `order`
+    fn on_order(build: &mut Build, order: u32, child: NodeId) -> NodeId {
+        let ordered = Condition {
+            left: Param::of_key(build.key(EngineKey::AiOrder.name())),
+            op: CompareOp::Equal,
+            right: Param::literal(Value::Int(i64::from(order))),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        };
+        build.node(NodeKind::BlackboardCondition {
+            child: Some(child),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![ordered],
+                },
+                ..Gates::default()
+            }),
+        })
+    }
+
+    /// one shot at [`TARGET`] for each [`FIRE_ORDER`]
+    fn shooting(build: &mut Build) -> NodeId {
         let target = build.target();
         let shoot = build.node(NodeKind::SpawnProjectile(Box::new(ProjectileParams {
             target,
@@ -374,25 +410,20 @@ mod tests {
         })));
         let complete = build.node(NodeKind::CompleteOrder);
         let fire = build.sequence(&[shoot, complete]);
-        let ordered = Condition {
-            left: Param::of_key(build.key(EngineKey::AiOrder.name())),
-            op: CompareOp::Equal,
-            right: Param::literal(Value::Int(i64::from(FIRE_ORDER))),
-            auto_plan: false,
-            allow_dynamic_scaling: false,
-        };
-        let gate = build.node(NodeKind::BlackboardCondition {
-            child: Some(fire),
-            gates: Box::new(Gates {
-                entry: ConditionGroup {
-                    any: false,
-                    conditions: vec![ordered],
-                },
-                ..Gates::default()
-            }),
-        });
+        on_order(build, FIRE_ORDER, fire)
+    }
+
+    /// A thing that shoots at [`TARGET`] once for each [`FIRE_ORDER`], as the cannons' tree.
+    fn cannon_data() -> AiData {
+        let mut build = Build::default();
+        let fire = shooting(&mut build);
         let idle = build.idle("Idle");
-        let root = build.selector(&[gate, idle]);
+        let root = build.selector(&[fire, idle]);
+        cannon_of(build, root)
+    }
+
+    /// a [`CANNON`] with the tree `root`
+    fn cannon_of(build: Build, root: NodeId) -> AiData {
         let mut data = build.finish(root);
         data.archetypes[0].launcher = Some(test_launcher());
         data.creatures.push(Creature {
@@ -403,12 +434,16 @@ mod tests {
     }
 
     fn mobs_with(data: AiData, looks: LookAssets, yaw_rad: f32) -> Mobs {
+        mobs_of(MobAi::new(data, AiRates::default(), looks), yaw_rad)
+    }
+
+    fn mobs_of(ai: MobAi, yaw_rad: f32) -> Mobs {
         let boss = nw_world::records::VitalsSpawn {
             yaw_rad,
             ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
         };
         let mut mobs = Mobs::new(vec![boss].into(), &test_combat());
-        mobs.ai = Arc::new(MobAi::new(data, AiRates::default(), looks));
+        mobs.ai = Arc::new(ai);
         mobs.set_cells(every);
         mobs
     }
@@ -447,6 +482,56 @@ mod tests {
         mobs.call(mob_entity(0), FIRE_ORDER);
         assert_eq!(shots(&mut mobs, 3_000), [], "it is gone");
         assert!(mobs.objects_of(mob_entity(0)).is_empty());
+    }
+
+    /// `naga_corrupted_corruptionventbehavior`, the tree of an object that the naga spawned,
+    /// spawns `naga_corrupted_corruption_entity_minion`, and `pedestal_combatbehavior` gives its
+    /// order on to what it spawned
+    #[test]
+    fn an_object_spawns_mobs_and_gives_its_order_on() {
+        const PASS_ORDER: u32 = 633_481_182;
+        const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
+        const MANAGER: u64 = ENTITY + 1;
+        let mut build = Build::default();
+        let spawn = build.node(NodeKind::ExecuteSpawn {
+            slice: AssetRef {
+                guid: MINION,
+                hint: None,
+            },
+            alias: None,
+            count: Param::literal(Value::Int(1)),
+            position_key: None,
+            use_owner_rotation: true,
+        });
+        let assign = build.node(NodeKind::AssignOrder { order: FIRE_ORDER });
+        let complete = build.node(NodeKind::CompleteOrder);
+        let pass = build.sequence(&[spawn, assign, complete]);
+        let pass = on_order(&mut build, PASS_ORDER, pass);
+        let fire = shooting(&mut build);
+        let idle = build.idle("Idle");
+        let root = build.selector(&[pass, fire, idle]);
+        let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
+        let data = cannon_of(build, root);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
+        mobs.add_object(&PlacedObject {
+            entity: MANAGER,
+            ..cannon(Some(mob_entity(0)))
+        });
+        mobs.add_object(&cannon(Some(MANAGER)));
+        mobs.call(mob_entity(0), PASS_ORDER);
+        assert_eq!(shots(&mut mobs, 0), [(ENTITY, TARGET)], "by the manager");
+        let minions: Vec<_> = mobs
+            .live_entities()
+            .into_iter()
+            .filter(|mob| *mob != mob_entity(0))
+            .collect();
+        let [minion] = minions[..] else {
+            panic!("one minion: {minions:?}");
+        };
+        assert_eq!(mobs.asset(minion), Some(MINION));
+        assert_eq!(mobs.places(minion).map(|(_, spawn)| spawn), Some(PLACE));
+        assert_eq!(mobs.living_minions().get(&MANAGER), Some(&1));
     }
 
     #[test]

@@ -1161,12 +1161,8 @@ struct Step {
     ticked: bool,
     /// The encounter events its tree sent.
     encounter_events: Vec<NameId>,
-    /// The mobs its tree spawned.
-    summons: Vec<Summon>,
     /// What it did to others and to its own slice.
     sent: Sent,
-    /// The orders its clips called.
-    calls: Vec<u32>,
     /// The status effects its tree put on it or took off.
     status_changes: Vec<(NameId, bool)>,
     /// The spells its clips cast.
@@ -1251,9 +1247,7 @@ impl TickView<'_> {
             sleeps: false,
             ticked: false,
             encounter_events: Vec::new(),
-            summons: Vec::new(),
             sent: Sent::default(),
-            calls: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
             self_hits: Vec::new(),
@@ -1309,8 +1303,6 @@ impl TickView<'_> {
         step.acquired = thought.acquired;
         step.ticked = thought.ticked;
         step.encounter_events = thought.encounter_events;
-        step.summons = thought.summons;
-        step.calls = thought.calls;
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
         step.self_hits = thought.self_hits;
@@ -2413,26 +2405,29 @@ impl Mobs {
             .or_else(|| self.summoned.get(&index).map(|summoned| &summoned.spawn))
     }
 
-    /// Mob `owner`'s tree spawned `summon`: its mobs, of the summoner's level and minion row
+    /// The tree of mob or object `owner` spawned `summon`: its mobs, of the level and minion row of
+    /// the summoner (of an object: the mob that spawned it)
     /// ([`SliceVitals`](crate::mob_ai::SliceVitals)), stand at the
     /// summon's place (else the summoner's) on a ring, awake. A slice without a vitals id in the
     /// mob prefab table (no retail card of it) spawns nothing: the client could not show it.
     /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
     /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets). It
     /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
-    fn summon(&mut self, owner: u32, summon: Summon, now_ms: u64) {
+    fn summon(&mut self, owner: u64, summon: Summon, now_ms: u64) {
+        let object = self.objects.get(&owner);
+        let summoner = object.and_then(|object| object.owner).unwrap_or(owner);
         let (Some((caster, level)), Some(home)) = (
-            self.spawn_of(owner)
+            spawn_index(summoner)
+                .and_then(|index| self.spawn_of(index))
                 .map(|spawn| (spawn.vitals_id, spawn.level)),
-            self.live.get(&owner).map(|mob| mob.position),
+            object
+                .map(ObjectMind::at)
+                .or_else(|| Some(self.live.get(&spawn_index(owner)?)?.position)),
         ) else {
             return;
         };
         let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset, caster) else {
-            tracing::debug!(
-                owner = mob_entity(owner),
-                "summon of a slice without a card"
-            );
+            tracing::debug!(owner, "summon of a slice without a card");
             return;
         };
         let at = summon.at.unwrap_or(home);
@@ -2444,10 +2439,7 @@ impl Mobs {
                 ..VitalsSpawn::default()
             };
             let Some(index) = self.free_extra_index() else {
-                tracing::warn!(
-                    owner = mob_entity(owner),
-                    "no free mob index in this sim's block"
-                );
+                tracing::warn!(owner, "no free mob index in this sim's block");
                 return;
             };
             let Some(mob) = self.make(index, &spawn, Some(summon.asset)) else {
@@ -2463,7 +2455,7 @@ impl Mobs {
             self.summoned.insert(
                 index,
                 Summoned {
-                    owner: mob_entity(owner),
+                    owner,
                     spawn,
                     asset: summon.asset,
                     stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
@@ -2775,14 +2767,8 @@ impl Mobs {
                 let name = self.ai.name(event).to_owned();
                 self.encounter_events.push((mob_entity(step.index), name));
             }
-            for summon in step.summons {
-                self.summon(step.index, summon.on_the_floor(ground), now_ms);
-            }
             let mob = mob_entity(step.index);
-            self.reach_others(mob, step.sent);
-            for order in step.calls {
-                self.call(mob, order);
-            }
+            self.reach_others(mob, step.sent, ground, now_ms);
             for (effect, on) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
                 self.status_changes.push((mob, effect, on));
@@ -4288,7 +4274,7 @@ mod tests {
         mobs.set_cells(every);
         let before = mobs.live_entities().len();
         mobs.summon(
-            0,
+            mob_entity(0),
             Summon {
                 asset: [9; ASSET_ID_LEN],
                 count: ADDS,
@@ -4298,7 +4284,7 @@ mod tests {
         );
         assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
         mobs.summon(
-            0,
+            mob_entity(0),
             Summon {
                 asset: SLICE,
                 count: ADDS,

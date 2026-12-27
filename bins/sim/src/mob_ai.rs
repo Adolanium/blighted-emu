@@ -1658,13 +1658,12 @@ pub struct Thought {
     pub remote_triggers: Vec<(u64, NameId)>,
     /// The facts its tree set on other mobs (`SetBlackboardFactOnRemoteEntityAction`).
     pub remote_facts: Vec<RemoteFact>,
-    /// The orders its tree gave other mobs (`AssignOrder`): (mob, order CRC32).
-    pub orders: Vec<(u64, u32)>,
     /// The beams its tree switched (`SetBeamAttackActive`).
     pub beams: Vec<BeamOrder>,
     /// The places its tree shot at (`SpawnProjectile`).
     pub launches: Vec<Position>,
-    /// The orders that its clips called to those it spawned ([`called_orders`]).
+    /// The orders that its clips called ([`called_orders`]) and its tree gave (`AssignOrder`) to
+    /// those it spawned, as CRC32.
     pub calls: Vec<u32>,
 }
 
@@ -6008,18 +6007,21 @@ impl TreeMind {
                         position_key,
                         ..
                     } => {
-                        let passive = self.passive(ai);
-                        let view = self.state.view(ai, at, now_ms, passive);
+                        let view = self.acting_view(ai, at, now_ms, others, node);
                         let count = self
                             .brain
                             .resolve(&ai.runtime, &view, count)
                             .and_then(Value::as_number)
                             // A handful of adds.
                             .map_or(0, |count| count.max(0.0).round() as u32);
-                        let at = position_key.and_then(|key| match self.brain.fact(key) {
-                            Some(Value::Vec3(point)) => Some(position_of(point)),
-                            _ => None,
-                        });
+                        // a fact, or the place of its tracker's target (`Action_Target_Pos`)
+                        let at = position_key
+                            .and_then(|key| {
+                                let point = Param::of_key(key);
+                                self.brain.resolve(&ai.runtime, &view, &point)
+                            })
+                            .and_then(Value::as_vec3)
+                            .map(position_of);
                         thought.summons.push(Summon {
                             asset: slice.guid,
                             count,
@@ -6068,15 +6070,10 @@ impl TreeMind {
                                 overwrite: *overwrite,
                             }));
                     }
-                    NodeKind::AssignOrder { order } => {
-                        // Inferred: the node names no target; the order goes to every action
-                        // target of its tracker.
-                        let view = self.acting_view(ai, at, now_ms, others, node);
-                        let targets = view.remote_targets(true, target_index);
-                        thought
-                            .orders
-                            .extend(targets.into_iter().map(|mob| (mob, *order)));
-                    }
+                    // Observed: the node names no target, and each of the orders that the trees
+                    // of the game give is read by the tree of a slice that the giver spawned.
+                    // Six stand under a tracker, and it picks a place (`Horus_Teleport_Location`)
+                    NodeKind::AssignOrder { order } => thought.calls.push(*order),
                     NodeKind::CompleteOrder => self.state.order = None,
                     NodeKind::SetBeam {
                         beam,
@@ -6774,14 +6771,13 @@ impl World for View<'_> {
         match kind {
             NodeKind::ExecuteSpawn { .. }
             | NodeKind::TriggerEntity { .. }
+            | NodeKind::AssignOrder { .. }
             | NodeKind::SelectWaypoint => true,
             NodeKind::SetRemoteFact { fact, .. } => {
                 self.ai.data().key(self.ai.name(*fact)).is_some()
                     && self.reaches(kind, target_index)
             }
-            NodeKind::TriggerRemoteEntity { .. } | NodeKind::AssignOrder { .. } => {
-                self.reaches(kind, target_index)
-            }
+            NodeKind::TriggerRemoteEntity { .. } => self.reaches(kind, target_index),
             NodeKind::CompleteOrder => state.order.is_some(),
             NodeKind::UpdateNwTags { main, operations } => state
                 .tags_after(std::iter::once(main).chain(operations))
@@ -10110,6 +10106,32 @@ mod tests {
         }
     }
 
+    /// a tracker of the nearest one with tag `tag`
+    fn tracker_in(data: &mut AiData, tag: NameId) -> NodeId {
+        let unset = Param::literal(Value::Int(-1));
+        let profile = nearest_ally_in(data);
+        node_in(
+            data,
+            NodeKind::ActionTargetTracker {
+                params: Box::new(TrackerParams {
+                    target: action_target(tag, None),
+                    evaluation_ms: unset,
+                    profile: Some(AssetRef {
+                        guid: profile,
+                        hint: None,
+                    }),
+                    tag_filter: tag,
+                    min_targets: unset,
+                    max_targets: unset,
+                    top_exclude: unset,
+                    all_valid_targets: false,
+                    range_behavior: unset,
+                }),
+                child: None,
+            },
+        )
+    }
+
     /// The mob of entity `entity` at `metres` east of `START` with tag `tag`.
     fn tagged_mob(entity: u64, metres: f32, tag: NameId) -> NearMob {
         NearMob {
@@ -10302,28 +10324,7 @@ mod tests {
                 operations: Vec::new(),
             },
         );
-        let unset = Param::literal(Value::Int(-1));
-        let profile = nearest_ally_in(&mut data);
-        let tracker = node_in(
-            &mut data,
-            NodeKind::ActionTargetTracker {
-                params: Box::new(TrackerParams {
-                    target: action_target(ready, None),
-                    evaluation_ms: unset,
-                    profile: Some(AssetRef {
-                        guid: profile,
-                        hint: None,
-                    }),
-                    tag_filter: ready,
-                    min_targets: unset,
-                    max_targets: unset,
-                    top_exclude: unset,
-                    all_valid_targets: false,
-                    range_behavior: unset,
-                }),
-                child: None,
-            },
-        );
+        let tracker = tracker_in(&mut data, ready);
         let strict_kind = NodeKind::UpdateNwTags {
             main: add(true),
             operations: Vec::new(),
@@ -10412,6 +10413,103 @@ mod tests {
             mind.brain().fact(key),
             Some(Value::Float(3.0)),
             "overwritten"
+        );
+    }
+
+    /// `naga_corrupted_transitions` orders its vent manager with no tracker, and
+    /// `anubianguardian_horus_boss_divinedoom` its doom manager under a tracker of a place: both
+    /// go to what the boss spawned, and the sequence goes on
+    #[test]
+    fn a_trees_order_goes_to_those_it_spawned() {
+        const TRANSITION: u32 = 633_481_182;
+        let mut data = test_ai_data();
+        let place = name_in(&mut data, "Horus_Teleport_Location");
+        let tracker = tracker_in(&mut data, place);
+        let assign = node_in(&mut data, NodeKind::AssignOrder { order: TRANSITION });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let kind = &ai.data().node(assign).kind;
+        assert!(
+            mind.state.view(&ai, START, 0, false).can_act(kind, None),
+            "with nobody near"
+        );
+        let order = || Command::Action {
+            node: assign,
+            target_index: None,
+        };
+        let mut thought = Thought::default();
+        mind.apply(
+            &ai,
+            START,
+            0,
+            vec![
+                order(),
+                Command::TrackActionTargets(Some(tracker)),
+                order(),
+                Command::TrackActionTargets(None),
+            ],
+            &mut thought,
+            Others {
+                entity: 1,
+                seen: &[],
+                mobs: &[tagged_mob(5, 2.0, place)],
+                ground: None,
+            },
+        );
+        assert_eq!(thought.calls, [TRANSITION; 2]);
+    }
+
+    /// `Medusa` calls her boars and the corrupted naga its vent manager at `Action_Target_Pos`,
+    /// the place that their tracker finds
+    #[test]
+    fn an_execute_spawn_stands_at_the_target_of_its_tracker() {
+        const FAR_M: f32 = 12.0;
+        const MANAGER: [u8; ASSET_ID_LEN] = [4; ASSET_ID_LEN];
+        let mut data = test_ai_data();
+        let place = name_in(&mut data, "VentManager");
+        let tracker = tracker_in(&mut data, place);
+        let name = name_in(&mut data, EngineKey::ActionTargetPos.name());
+        data.keys.push(name);
+        let spawn = NodeKind::ExecuteSpawn {
+            slice: AssetRef {
+                guid: MANAGER,
+                hint: None,
+            },
+            alias: None,
+            count: Param::literal(Value::Int(1)),
+            position_key: data.key(EngineKey::ActionTargetPos.name()),
+            use_owner_rotation: false,
+        };
+        let spawn = node_in(&mut data, spawn);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut thought = Thought::default();
+        mind.apply(
+            &ai,
+            START,
+            0,
+            vec![
+                Command::TrackActionTargets(Some(tracker)),
+                Command::Action {
+                    node: spawn,
+                    target_index: None,
+                },
+            ],
+            &mut thought,
+            Others {
+                entity: 1,
+                seen: &[],
+                mobs: &[tagged_mob(5, FAR_M, place)],
+                ground: None,
+            },
+        );
+        assert_eq!(
+            thought.summons,
+            [Summon {
+                asset: MANAGER,
+                count: 1,
+                at: Some(east(FAR_M)),
+            }]
         );
     }
 
