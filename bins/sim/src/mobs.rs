@@ -63,7 +63,7 @@ use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 use objects::{ObjectMind, Sent};
-pub use objects::{PlacedObject, RemoteSignal, SpawnMark, ThingOrder, turned_off};
+pub use objects::{OwnThing, PlacedObject, RemoteSignal, SpawnMark, ThingOrder, turned_off};
 
 mod comeback;
 mod companions;

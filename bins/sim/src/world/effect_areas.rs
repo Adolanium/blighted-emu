@@ -496,10 +496,12 @@ impl SimWorld {
     }
 
     /// step `done` of an area that gives `effects` and takes `removes`, for the players and the mobs
-    /// with the numbers in it; it applies as no one
+    /// with the numbers in it; it applies as no one. `breaker`: the player whose hit turned it on,
+    /// whose health loss of a mob it is
     pub(super) fn give_bodies(
         &mut self,
         (effects, removes): (&[String], &[String]),
+        breaker: Option<u64>,
         done: &AreaStep<u64>,
     ) {
         let source = LEVEL_AREA_SOURCE;
@@ -508,7 +510,9 @@ impl SimWorld {
             self.clear_spell_effects_on_mob(*mob, removes);
         }
         for mob in mobs.entered.iter().chain(&mobs.again) {
-            self.spell_effects_on_mob(*mob, effects, (source, 0.0), false);
+            let by = breaker.unwrap_or(source);
+            let held = self.run_instant_effects_on_mob(*mob, effects, by);
+            self.spell_effects_on_mob(*mob, &held, (source, 0.0), false);
         }
         for (mob, _) in mobs.lost.iter().filter(|(_, given)| *given > 0) {
             self.clear_spell_effects_on_mob(*mob, effects);

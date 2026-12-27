@@ -38,6 +38,7 @@ use nw_sim_core::combat::first_vitals;
 
 use super::MAX_BUNDLE_MEMBERS;
 use super::mob_beams::CardBeams;
+use super::mob_links::CardLinks;
 use super::mob_timeline::MobFrame;
 use super::slayer::SlayerDue;
 use super::slots::Slots;
@@ -87,6 +88,8 @@ pub(super) struct MobCard {
     pub(super) boss_phase_changed: bool,
     /// Its beams, and what of them changed.
     pub(super) beams: CardBeams,
+    /// what hangs on it
+    pub(super) links: CardLinks,
     /// How it shows that it takes no hits, while it takes none ([`crate::mobs::Mobs::set_invulnerable`]).
     pub(super) invulnerable: Option<crate::mobs::Invulnerable>,
     /// That changed since the last bundle step.
@@ -168,6 +171,7 @@ pub(super) const fn card_of(
         boss_phase: None,
         boss_phase_changed: false,
         beams: CardBeams::new(),
+        links: CardLinks::none(),
         invulnerable: None,
         invulnerable_changed: false,
         remote_effects: None,
@@ -580,6 +584,7 @@ pub(super) fn mob_group(
         });
     }
     group.members.extend(card.beams.member(look, carded)?);
+    group.members.extend(card.links.member(look, carded)?);
     // The status effects others see go with the card and after each change, on the component of
     // the prefab's status effects state (status effects note: retail mob component 8).
     if let (Some((version, entries)), Some(component)) =

@@ -42,10 +42,10 @@ const AFTER_TARGET: u32 = 6;
 /// recorded player at the start of 8 cyclops beams.
 const TARGET_MIDDLE_M: f32 = 1.24;
 const MS_PER_SECOND: f32 = 1_000.0;
-/// The version of the beam list on a mob's card (`content-tool`'s `FIRST_LIST_VERSION`).
-const CARD_LIST_VERSION: u64 = 2;
+/// The version of a list on a mob's card (`content-tool`'s `FIRST_LIST_VERSION`).
+pub(super) const CARD_LIST_VERSION: u64 = 2;
 /// How many bundles carry one change.
-const CHANGE_SENDS: u8 = 3;
+pub(super) const CHANGE_SENDS: u8 = 3;
 
 /// A beam that is on.
 #[derive(Debug, Clone, PartialEq)]

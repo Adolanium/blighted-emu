@@ -2473,21 +2473,65 @@ impl SimWorld {
         }
     }
 
-    /// Applies the change `tick` of an effect of mob `mob` at `now_ms`.
-    pub(super) fn mob_vitals_tick(&mut self, mob: u64, tick: VitalsTick, now_ms: u64) {
-        // Health values of a few thousand.
-        let amount = tick.health.abs().round() as u32;
-        if amount == 0 {
-            return;
+    /// those of `effects` that change the health of mob `mob` at once do so, by `by`; gives the
+    /// others, which it holds.
+    ///
+    /// Observed (404, the dead eyes of the leviathan): the arm loses 34 % and the boss 10 % of its
+    /// maximum in one change, and no hit message names it
+    pub(super) fn run_instant_effects_on_mob(
+        &mut self,
+        mob: u64,
+        effects: &[String],
+        by: u64,
+    ) -> Vec<String> {
+        let content = Arc::clone(&self.content);
+        let Some(max) = self.mobs.get(mob).map(|mob| mob.health.max()) else {
+            return Vec::new();
+        };
+        let mut held = Vec::new();
+        for effect in effects {
+            let rule = content.status_effects.by_id(effect);
+            if let Some(health) = rule.and_then(|rule| rule.health_at_once(max.into())) {
+                self.change_mob_health(mob, (by, health), self.last_now_ms);
+            } else {
+                held.push(effect.clone());
+            }
         }
-        if tick.health > 0.0 {
+        held
+    }
+
+    /// `health` of `source` comes on mob `mob` at `now_ms`, below 0 a loss: what the loss is, and
+    /// whether the mob dies of it
+    fn change_mob_health(
+        &mut self,
+        mob: u64,
+        (source, health): (u64, f64),
+        now_ms: u64,
+    ) -> Option<(u32, bool)> {
+        // Health values of a few thousand.
+        let amount = health.abs().round() as u32;
+        if amount == 0 {
+            return None;
+        }
+        if health > 0.0 {
             if let Some(mob) = self.mobs.get_mut(mob) {
                 mob.health.heal(amount);
             }
-            return;
+            return None;
         }
-        let outcome = self.apply_hit(mob, tick.source, amount, 0, now_ms);
-        let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
+        let outcome = self.apply_hit(mob, source, amount, 0, now_ms);
+        Some((
+            amount,
+            matches!(outcome, Some(AttackOutcome::Killed { .. })),
+        ))
+    }
+
+    /// Applies the change `tick` of an effect of mob `mob` at `now_ms`.
+    pub(super) fn mob_vitals_tick(&mut self, mob: u64, tick: VitalsTick, now_ms: u64) {
+        let change = (tick.source, tick.health);
+        let Some((amount, killed)) = self.change_mob_health(mob, change, now_ms) else {
+            return;
+        };
         let Some(connection) = self
             .player_by_number(tick.source)
             .and_then(|attacker| self.world.get::<Player>(attacker))

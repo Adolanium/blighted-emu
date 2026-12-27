@@ -52,6 +52,8 @@ pub(super) struct SignalThing {
     sender: u64,
     /// the thing that brought it out
     by: Option<u64>,
+    /// the player whose hit broke it
+    breaker: Option<u64>,
     /// what it still does
     due: Vec<Due>,
     /// where its timelines are, by component
@@ -77,6 +79,8 @@ enum Source {
     Gathering,
     /// a gather that is done
     Gathered,
+    /// a hit broke it
+    Broken,
 }
 
 /// something that a thing does later
@@ -139,6 +143,7 @@ impl SignalThing {
             from_ms: now_ms,
             sender,
             by,
+            breaker: None,
             due: Vec::new(),
             plays: BTreeMap::new(),
             on: BTreeMap::new(),
@@ -400,6 +405,24 @@ impl SimWorld {
         thing.start(Source::Gathered, &signals.gathered, now_ms);
         self.encounter_objects.deplete(number);
         true
+    }
+
+    /// the hit of player `breaker` broke object `number` at `now_ms`; when its slice says what that
+    /// does, that starts.
+    ///
+    /// Observed (404, 6 of 6 eyes): the boss loses its health 37 ms after the eye, the arm 53 ms
+    pub(super) fn signal_thing_broken(&mut self, number: u64, breaker: u64, now_ms: u64) {
+        if !self.encounter_objects.breaks_as_its_slice_says(number) {
+            return;
+        }
+        let bringer = self.mobs.master_of(number);
+        let Some(at) = self.signal_thing(number, bringer, now_ms) else {
+            return;
+        };
+        let thing = &mut self.signal_things[at];
+        thing.breaker = Some(breaker);
+        let signals = Arc::clone(&thing.signals);
+        thing.start(Source::Broken, &signals.broken, now_ms);
     }
 
     /// the place in the list of the thing `number`, which joins it when its slice has signals. it
@@ -717,7 +740,7 @@ impl SimWorld {
             reapply_ms: area.reapply_ms,
         };
         let done = step(&mut thing.inside[index], present, rules, self.server_ms);
-        self.give_bodies((&area.effects, &area.removes), &done);
+        self.give_bodies((&area.effects, &area.removes), thing.breaker, &done);
     }
 }
 
@@ -993,6 +1016,69 @@ mod tests {
         assert_eq!(held(&world), 1);
         signal(&mut world, number, "WaterLevel_DOWN", NOW + TICK_MS);
         assert_eq!(held(&world), 0);
+    }
+
+    /// retail (404, 1790271504538 to 1790271512198): each dead eye takes 34 % from its arm, 34,094 to
+    /// 22,502 to 10,910, and the third one kills it
+    #[test]
+    fn three_dead_eyes_kill_their_arm() {
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+
+        use super::super::encounter_roots::tests::{EYE_SLICE, eye_table};
+        const DAMAGE: u64 = 11;
+        const EFFECT: &str = "AI_CorruptedLeviathan_EyeballDamage_Tentacle";
+        const SHARE: f64 = 0.34;
+        const APART_MS: u64 = 1_000;
+        let signals = serde_json::json!({
+            "broken": {
+                "timers": [{ "component": 8, "runs_s": 0.1 }],
+                "turns": [
+                    { "entity": DAMAGE, "on": true },
+                    { "entity": DAMAGE, "at_ms": 100, "on": false },
+                ],
+            },
+            "areas": [{
+                "entity": DAMAGE,
+                "effects": [EFFECT],
+                "remove_on_exit": false,
+                "reapply_ms": 0,
+                "hits": PulseTargets::Mobs("AI".to_owned()),
+                "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: 3.0 }),
+            }],
+        });
+        let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
+        join(&mut world, PLAYER, MOB_AT.x);
+        let table = eye_table(None, &signals.to_string());
+        world.encounter_objects = EncounterObjects::build(&table);
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: EFFECT.to_owned(),
+                    base_duration_s: Some(0.0),
+                    health_share: Some(-SHARE),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let arm = mob_entity(0);
+        let health = |world: &SimWorld| world.mobs.get(arm).map(|mob| mob.health.current());
+        let whole = world.mobs.get(arm).expect("the arm").health.max();
+        let loss = (f64::from(whole) * SHARE).round() as u32;
+        let at = [MOB_AT.x, MOB_AT.y, MOB_AT.z];
+        for (eye, dead) in (0..3).zip(1_u32..) {
+            let number = world
+                .spawn_tree_object(EYE_SLICE, at, 0.0, Some(arm))
+                .expect("an eye");
+            let broke_ms = NOW + eye * APART_MS;
+            world.encounter_objects.hurt(number, u32::MAX, broke_ms);
+            world.signal_thing_broken(number, PLAYER, broke_ms);
+            for tick in 1..8 {
+                world.run_slice_signals(broke_ms + tick * TICK_MS);
+            }
+            let left = whole.saturating_sub(loss * dead);
+            assert_eq!(health(&world), Some(left), "after eye {dead}");
+        }
+        assert!(world.mobs.get(arm).is_some_and(|mob| mob.health.is_dead()));
     }
 
     /// retail (939 and 990): the caster spawner and the bridge of Commander Loth stand as objects

@@ -13,6 +13,8 @@ use nw_sim_core::Position;
 use nw_world::dungeon_scripts::StandingMark;
 
 use super::SimWorld;
+use super::encounter_roots::Hang;
+use super::mob_links::MobLinks;
 use crate::mobs::PlacedObject;
 
 impl SimWorld {
@@ -75,17 +77,74 @@ impl SimWorld {
         }
     }
 
-    /// The launchers that the slice of the new mob `mob` sets up stand.
-    pub(super) fn set_up_launchers(&mut self, mob: u64) {
-        for (slice, at, yaw_rad) in self.mobs.own_launchers(mob) {
-            let place = [at.x, at.y, at.z];
-            let launcher = self.spawn_tree_object(&slice, place, yaw_rad.to_degrees(), Some(mob));
-            tracing::debug!(mob, slice, ?launcher, "a mob's own launcher");
+    /// what the slice of the new mob `mob` sets up stands or hangs on it.
+    ///
+    /// Observed: three eyes come 34 to 82 ms after each arm of the leviathan (404), at the place and
+    /// the level of the arm; a vent and its target come 0 to 165 ms after the fire naga (581).
+    pub(super) fn set_up_own_things(&mut self, mob: u64) {
+        let things = self.mobs.own_things(mob);
+        let joints = things.iter().filter_map(|own| own.link);
+        let joints = joints.map(|link| link.index as usize + 1).max();
+        let mut links: MobLinks = vec![None; joints.unwrap_or_default()];
+        for own in things {
+            let place = [own.at.x, own.at.y, own.at.z];
+            let yaw_deg = own.yaw_rad.to_degrees();
+            let thing = self.spawn_tree_object(&own.slice, place, yaw_deg, Some(mob));
+            tracing::debug!(mob, slice = own.slice, ?thing, "a mob's own thing");
+            let Some(thing) = thing else {
+                continue;
+            };
+            if let Some(scale) = own.scale {
+                self.encounter_objects.set_scale(thing, scale);
+            }
+            self.raise_to(mob, thing);
+            if let Some(link) = own.link {
+                let hang = Hang {
+                    bringer: mob,
+                    off: link.body,
+                };
+                let at = self.mobs.point_of(mob, hang.off).unwrap_or(own.at);
+                self.encounter_objects.hang(thing, hang, at);
+                let card = self.encounter_objects.card_id_of(thing);
+                links[link.index as usize] = card.map(|(id, _)| id);
+            }
+        }
+        if links.is_empty() {
+            self.mob_links.remove(&mob);
+        } else {
+            self.mob_links.insert(mob, links);
         }
     }
 
-    /// The launchers of mob `mob` go with it.
-    pub(super) fn take_launchers_of(&mut self, mob: u64) {
+    /// `thing` with vitals has the level of `mob`, which brings it
+    fn raise_to(&mut self, mob: u64, thing: u64) {
+        let vitals = self.encounter_objects.vitals_source(thing);
+        let raised = vitals.zip(self.mobs.level(mob));
+        let Some(((_, vitals_id, own), level)) = raised.filter(|((.., own), to)| own != to) else {
+            return;
+        };
+        if let Some(health) = self.mobs.full_health_of(vitals_id, level) {
+            tracing::debug!(
+                thing,
+                own,
+                level,
+                health,
+                "a mob's own thing takes its level"
+            );
+            self.encounter_objects.raise(thing, level, health);
+        }
+    }
+
+    /// what hangs on the mobs goes where they went
+    pub(super) fn move_hung_things(&mut self) {
+        let mobs = &self.mobs;
+        self.encounter_objects
+            .move_hung(|hang| mobs.point_of(hang.bringer, hang.off));
+    }
+
+    /// what the slice of mob `mob` set up goes with it
+    pub(super) fn take_own_things_of(&mut self, mob: u64) {
+        self.mob_links.remove(&mob);
         for entity in self.mobs.objects_of(mob) {
             self.encounter_objects.remove(entity);
         }

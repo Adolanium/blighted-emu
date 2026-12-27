@@ -161,6 +161,7 @@ mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
 mod mob_effects;
+mod mob_links;
 mod mob_reaction;
 mod mob_shot;
 mod mob_targets;
@@ -1931,6 +1932,8 @@ pub struct SimWorld {
     mob_shots: Vec<mob_shot::MobShot>,
     /// The beams the mobs switched on ([`mob_beams`]).
     mob_beams: mob_beams::MobBeams,
+    /// what hangs on the joints of the mobs, by mob ([`mob_links`])
+    mob_links: HashMap<u64, mob_links::MobLinks>,
     /// The shots of the machines ([`launchers`]).
     launches: launchers::Launches,
     /// Swings that a tutorial script started, for the next tick.
@@ -2207,6 +2210,7 @@ impl SimWorld {
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
             mob_beams: mob_beams::MobBeams::default(),
+            mob_links: HashMap::new(),
             launches: launchers::Launches::default(),
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),
@@ -3298,10 +3302,10 @@ impl SimWorld {
     fn end_mob_ids(&mut self) {
         for entity in self.mobs.take_left() {
             nw_messages::release_raw_id(self.raw_ids, entity);
-            self.take_launchers_of(entity);
+            self.take_own_things_of(entity);
         }
         for entity in self.mobs.take_respawned() {
-            self.take_launchers_of(entity);
+            self.take_own_things_of(entity);
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);
@@ -3689,6 +3693,7 @@ impl SimWorld {
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
+        self.move_hung_things();
         self.add_tree_statuses(now_ms);
         self.cast_mob_spells(now_ms);
         self.make_tree_things(now_ms);

@@ -7,7 +7,7 @@
 //! the thing tagged `YonasCore`, and the core's tree shoots at three things tagged
 //! `MagicLocation`. So these stay objects: no hit, no kill and no corpse comes from them.
 
-use nw_ai::data::SliceTriggerRef;
+use nw_ai::data::{OwnLink, SliceTriggerRef};
 use nw_ai::value::NameId;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::tree_things::{PLACED_MARKS, tree_thing};
@@ -88,6 +88,21 @@ pub struct PlacedObject {
     pub owner: Option<u64>,
     /// where what its tree spawns comes out; empty: around it
     pub marks: Vec<SpawnMark>,
+}
+
+/// a thing that the slice of a mob sets up as the mob comes
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnThing {
+    /// its slice
+    pub slice: String,
+    /// where it stands
+    pub at: Position,
+    /// its facing, radians
+    pub yaw_rad: f32,
+    /// its size; `None` for one with that of its slice
+    pub scale: Option<f32>,
+    /// how it hangs on the mob, its body in the frame of the mob
+    pub link: Option<OwnLink>,
 }
 
 /// An object as the trees see it.
@@ -299,9 +314,11 @@ impl Mobs {
         Some((self.places(entity)?.0, mind.yaw(), mind.scale()))
     }
 
-    /// The launchers that the slice of mob `entity` sets up: the slice of each, its place and
-    /// its facing, radians.
-    pub fn own_launchers(&self, entity: u64) -> Vec<(String, Position, f32)> {
+    /// what the slice of mob `entity` sets up: its launchers and its things with a tag.
+    ///
+    /// Observed (581, 655, 887, 917, 956 and 997): the places of the slice grow with the mob; the
+    /// vent of a naga of 1.25 stands at 1.25 times its place
+    pub fn own_things(&self, entity: u64) -> Vec<OwnThing> {
         let Some(mind) = self.tree(entity) else {
             return Vec::new();
         };
@@ -315,14 +332,30 @@ impl Mobs {
         let Some((_, at)) = self.places(entity) else {
             return Vec::new();
         };
-        let yaw = mind.yaw();
+        let (yaw, scale) = (mind.yaw(), mind.scale());
+        let grown = |place: [f32; 3]| place.map(|along| along * scale);
         arch.own_launchers
             .iter()
-            .map(|own| {
-                let place = turned_off(at, yaw, own.at);
-                (self.ai.name(own.slice).to_owned(), place, yaw + own.yaw_rad)
+            .map(|own| OwnThing {
+                slice: self.ai.name(own.slice).to_owned(),
+                at: turned_off(at, yaw, grown(own.at)),
+                yaw_rad: yaw + own.yaw_rad,
+                scale: own.scale.map(|own| own * scale),
+                link: own.link.map(|link| OwnLink {
+                    body: grown(link.body),
+                    ..link
+                }),
             })
             .collect()
+    }
+
+    /// where the point `off` in the frame of mob `entity` is now, while its card shows
+    pub fn point_of(&self, entity: u64, off: [f32; 3]) -> Option<Position> {
+        Some(turned_off(
+            self.places(entity)?.0,
+            self.facing(entity)?,
+            off,
+        ))
     }
 
     /// The objects as the trees of the others see them.
@@ -870,12 +903,22 @@ mod tests {
             slice,
             at: [0.0, AHEAD_M, 1.0],
             yaw_rad: 0.5,
+            scale: None,
+            link: None,
         }];
         let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
         let west = std::f32::consts::FRAC_PI_2;
         let mobs = mobs_with(data, looks, west);
-        let own = mobs.own_launchers(mob_entity(0));
-        let [(slice, at, yaw)] = &own[..] else {
+        let own = mobs.own_things(mob_entity(0));
+        let [
+            OwnThing {
+                slice,
+                at,
+                yaw_rad: yaw,
+                ..
+            },
+        ] = &own[..]
+        else {
             panic!("one launcher: {own:?}");
         };
         let (_, home) = mobs.places(mob_entity(0)).expect("the boss");
@@ -883,5 +926,67 @@ mod tests {
         assert!((at.x - (home.x - AHEAD_M)).abs() < 1e-3, "{at:?}");
         assert!((at.y - home.y).abs() < 1e-3 && (at.z - home.z - 1.0).abs() < 1e-3);
         assert!((yaw - west - 0.5).abs() < 1e-5);
+    }
+
+    /// retail (581, 655 and 917): the fire naga is 1.25 of her slice, home at (777.42, 595.77,
+    /// 221.72) with yaw 45. her vent stands at (773.25, 595.77, 219.61) and its target is 0.83 large
+    #[test]
+    fn the_things_of_a_large_mob_stand_as_far_out_as_it_is_large() {
+        const NAGA_SCALE: f32 = 1.25;
+        const VENT: [f32; 3] = [-2.36, 2.36, -1.7];
+        const VENT_OFF: [f32; 3] = [-4.17, 0.0, -2.11];
+        const TARGET_SCALE: f32 = 0.667;
+        const RETAIL_SCALE: f32 = 0.83;
+        let mut data = cannon_data();
+        let slice = data.intern("slices/vent.dynamicslice");
+        let own = |at, scale, link| OwnLauncher {
+            slice,
+            at,
+            yaw_rad: 0.0,
+            scale,
+            link,
+        };
+        let link = OwnLink {
+            index: 2,
+            body: VENT,
+        };
+        data.archetypes[0].own_launchers = vec![
+            own(VENT, None, None),
+            own([0.0; 3], Some(TARGET_SCALE), Some(link)),
+        ];
+        let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
+        let naga = nw_world::records::VitalsSpawn {
+            yaw_rad: std::f32::consts::FRAC_PI_4,
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        };
+        let mut source = crate::combat::test_support::test_source();
+        source.base_types[0].1.scale = NAGA_SCALE;
+        let combat = crate::config::tests::committed().combat_settings(
+            Arc::new(crate::combat::test_support::test_data_of(source)),
+            Arc::from([]),
+            Arc::new(MobAi::new(data, AiRates::default(), looks)),
+            crate::combat::test_support::test_scripts(),
+        );
+        let mut mobs = Mobs::new(vec![naga].into(), &combat);
+        mobs.set_cells(every);
+        let near = |at: Position, home: Position| {
+            let off = [at.x - home.x, at.y - home.y, at.z - home.z];
+            let gaps = off.iter().zip(VENT_OFF).map(|(ours, retail)| ours - retail);
+            assert!(gaps.into_iter().all(|gap| gap.abs() < 0.02), "{off:?}");
+        };
+        let (_, home) = mobs.places(mob_entity(0)).expect("the naga");
+        let own = mobs.own_things(mob_entity(0));
+        let [vent, target] = own.as_slice() else {
+            panic!("two things: {own:?}");
+        };
+        near(vent.at, home);
+        assert_eq!(vent.scale, None);
+        assert_eq!(target.at, home);
+        let scale = target.scale.expect("a size");
+        assert!((scale - RETAIL_SCALE).abs() < 0.01, "{scale}");
+        let hangs = target.link.expect("a link");
+        assert_eq!(hangs.index, 2);
+        let body = mobs.point_of(mob_entity(0), hangs.body).expect("a place");
+        near(body, home);
     }
 }

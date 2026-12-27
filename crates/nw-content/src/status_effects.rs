@@ -643,6 +643,13 @@ impl StatusEffectRule {
             || self.hit_share != 0.0
             || self.stamina != 0.0
     }
+
+    /// the health that it gives a holder of `max_health` as it comes, below 0 a loss, when it does
+    /// so once and is over
+    pub fn health_at_once(&self, max_health: f64) -> Option<f64> {
+        let health = self.health + self.health_share * max_health;
+        (self.instant && self.tick_ms.is_none() && health != 0.0).then_some(health)
+    }
 }
 
 /// One `StatusEffectData` row, as the rules need it.
@@ -1440,6 +1447,30 @@ mod tests {
         assert!(instant("Sanctuary"), "no BaseDuration");
         assert!(!instant("AI_Bleed_9"), "timed");
         assert!(!instant("EquipLoad_CCDurReduction_Heavy"), "-1: no end");
+    }
+
+    /// retail (404, 1790271504597): the first dead eye took 34 % of 34,094 from the arm of the
+    /// leviathan, at once
+    #[test]
+    fn an_effect_without_a_time_changes_the_health_once() {
+        const ARM_HEALTH: f64 = 34_094.0;
+        const LOSS: f64 = 34_094.0 - 22_502.04;
+        let eye = |base_duration_s: f64, tick_s: Option<f64>| {
+            let rules = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    base_duration_s: Some(base_duration_s),
+                    tick_s,
+                    health_share: Some(-0.34),
+                    ..row("AI_CorruptedLeviathan_EyeballDamage_Tentacle")
+                }],
+                ..StatusEffectSource::default()
+            });
+            let rule = rules.by_id("AI_CorruptedLeviathan_EyeballDamage_Tentacle");
+            rule.expect("rule").health_at_once(ARM_HEALTH)
+        };
+        let change = eye(0.0, Some(0.0)).expect("a change");
+        assert!((change + LOSS).abs() < 0.1, "{change}");
+        assert_eq!(eye(5.0, Some(1.0)), None, "one with a time");
     }
 
     #[test]

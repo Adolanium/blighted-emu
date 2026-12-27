@@ -54,12 +54,9 @@ fn facet_of_card(members: &[BundleMember]) -> Option<u64> {
 
 impl SimWorld {
     /// The start objects an attack of a player can meet: the whole ones that take the players'
-    /// hits, by their numbers, with [`OBJECT_BODY`].
+    /// hits, by their numbers, with their bodies.
     pub(in crate::world) fn object_places(&self) -> Vec<(u64, Position, Capsule)> {
-        self.encounter_objects
-            .player_targets()
-            .map(|(number, at)| (number, at, OBJECT_BODY))
-            .collect()
+        self.encounter_objects.player_targets().collect()
     }
 
     /// The start objects that take the players' hits within `radius_m` of `centre` (a spell
@@ -67,8 +64,8 @@ impl SimWorld {
     pub(in crate::world) fn objects_within(&self, centre: Position, radius_m: f32) -> Vec<u64> {
         self.encounter_objects
             .player_targets()
-            .filter(|(_, at)| at.horizontal_distance(centre) <= radius_m + OBJECT_BODY.radius_m)
-            .map(|(number, _)| number)
+            .filter(|(_, at, body)| at.horizontal_distance(centre) <= radius_m + body.radius_m)
+            .map(|(number, ..)| number)
             .collect()
     }
 
@@ -100,6 +97,7 @@ impl SimWorld {
         let broke = self.encounter_objects.broken_at(target).is_some();
         if broke {
             self.object_kill(number, target, now_ms);
+            self.signal_thing_broken(target, number, now_ms);
         }
         let item = DamageItem {
             tag,
@@ -159,8 +157,8 @@ impl SimWorld {
         let mut objects: Vec<u64> = request
             .pellet_hits()
             .filter_map(|hit| self.encounter_objects.player_target_of(hit.facet_entity))
-            .filter(|(_, at)| reach.meets(&*self.ground, *at, OBJECT_BODY))
-            .map(|(number, _)| number)
+            .filter(|(_, at, body)| reach.meets(&*self.ground, *at, *body))
+            .map(|(number, ..)| number)
             .collect();
         objects.extend(
             request

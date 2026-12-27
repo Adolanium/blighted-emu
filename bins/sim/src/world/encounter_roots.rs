@@ -48,7 +48,7 @@ use nw_messages::encounter_state::{
 };
 use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::keyed_list::KeyedList;
-use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
+use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, Scale, WorldPosition};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
 use nw_messages::{
     AssetId, BundleGroup, BundleMember, DYNAMIC_SLICE_SUB_ID, DelayedEventState,
@@ -61,7 +61,7 @@ use nw_sim_core::Position;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
-use crate::mobs::turned_off;
+use crate::mobs::{Capsule, UPRIGHT, turned_off};
 use crate::player_content::{MobLook, lore_title_key};
 
 use super::camps::put_member;
@@ -79,6 +79,7 @@ mod object_scripts;
 mod object_solids;
 mod waiting_scenes;
 
+use object_hits::OBJECT_BODY;
 use object_scripts::ScriptRun;
 
 /// The entity numbers of the encounter roots start here.
@@ -1141,12 +1142,15 @@ struct DefendedKind {
     done_at_card: &'static [u64],
     /// Other things of the level have its vitals row too.
     shares_row: bool,
-    /// Its delayed events that start at its break, in the order of their ends.
+    /// Its delayed events that start at its break, in the order of their ends. Without one its
+    /// slice says what its break does, and it stays until who brought it goes.
     break_events: &'static [BreakEvent],
     /// Its body stays from its break until its card goes.
     solid_when_broken: bool,
     /// Who hits it.
     foe: ObjectFoe,
+    /// The body that a hit meets.
+    body: Capsule,
 }
 
 impl DefendedKind {
@@ -1226,8 +1230,21 @@ const NEST_BREAK_EVENTS: &[BreakEvent] = &[
     },
 ];
 
+/// the eyes on the arms of the leviathan. they hang on the arm ([`Hang`]), and what their break
+/// does stands in their slice ([`SliceSignals::broken`]).
+///
+/// Observed (404, 367, 744, 953 and 1028): a dead eye stays, shut, until its arm goes.
+const LEVIATHAN_EYE: &str =
+    "slices/characters/spellslices/corrupted_leviathan/corruptedleviathan_eyeball.dynamicslice";
+/// the volume `Head` of its slice: a sphere of 1 m
+const EYE_BODY: Capsule = Capsule {
+    radius_m: 1.0,
+    height_m: 2.0,
+    half_line_m: UPRIGHT,
+};
+
 /// The start objects that take hits and break.
-const DEFENDED_OBJECTS: [DefendedKind; 6] = [
+const DEFENDED_OBJECTS: [DefendedKind; 7] = [
     DefendedKind {
         slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
         vitals: &[1],
@@ -1240,6 +1257,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
         }],
         solid_when_broken: false,
         foe: ObjectFoe::Mobs,
+        body: OBJECT_BODY,
     },
     DefendedKind {
         slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_10_12mb06.dynamicslice",
@@ -1259,6 +1277,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
         ],
         solid_when_broken: true,
         foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
     },
     DefendedKind {
         slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_6_12mb01.dynamicslice",
@@ -1278,6 +1297,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
         ],
         solid_when_broken: true,
         foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
     },
     DefendedKind {
         slice: SMALL_COCOON,
@@ -1288,6 +1308,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
         break_events: COCOON_BREAK_EVENTS,
         solid_when_broken: false,
         foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
     },
     DefendedKind {
         slice: LARGE_COCOON,
@@ -1298,6 +1319,7 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
         break_events: COCOON_BREAK_EVENTS,
         solid_when_broken: false,
         foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
     },
     DefendedKind {
         slice: SCORPION_NEST,
@@ -1308,6 +1330,18 @@ const DEFENDED_OBJECTS: [DefendedKind; 6] = [
         break_events: NEST_BREAK_EVENTS,
         solid_when_broken: true,
         foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
+    },
+    DefendedKind {
+        slice: LEVIATHAN_EYE,
+        vitals: &[1],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
+        break_events: &[],
+        solid_when_broken: false,
+        foe: ObjectFoe::Players,
+        body: EYE_BODY,
     },
 ];
 
@@ -1371,6 +1405,15 @@ struct DefendedRun {
     broken_at_ms: Option<u64>,
     /// How many of its break events sent their completion: it goes in the tick after the last.
     completed: usize,
+}
+
+/// how an object hangs on a joint of the mob that brought it
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Hang {
+    /// the mob
+    pub(super) bringer: u64,
+    /// the middle of its body in the frame of the mob, metres
+    pub(super) off: [f32; 3],
 }
 
 /// A start object that a gather does not remove at once: the gather empties it and starts its
@@ -1488,6 +1531,8 @@ struct StartObject {
     changed: Vec<BundleMember>,
     /// Where it is in its own script, for a slice that plays one ([`object_scripts`]).
     script: Option<ScriptRun>,
+    /// what it hangs on, and where the middle of its body is now
+    hangs: Option<(Hang, Position)>,
 }
 
 impl StartObject {
@@ -1502,6 +1547,25 @@ impl StartObject {
     fn takes_hits_of(&self, foe: ObjectFoe) -> bool {
         self.defended
             .is_some_and(|run| run.broken_at_ms.is_none() && run.rules.kind.foe == foe)
+    }
+
+    /// whether it takes hits and goes some time after its break
+    fn breaks_in_time(&self) -> bool {
+        self.defended
+            .is_some_and(|run| !run.rules.kind.break_events.is_empty())
+    }
+
+    /// the body that a player's hit meets, and where its foot is; `None` for one that takes none
+    fn target(&self) -> Option<(Position, Capsule)> {
+        let run = self
+            .defended
+            .filter(|_| self.takes_hits_of(ObjectFoe::Players))?;
+        let body = run.rules.kind.body;
+        let foot = self.hangs.map_or(self.position, |(_, middle)| Position {
+            z: middle.z - body.height_m / 2.0,
+            ..middle
+        });
+        Some((foot, body))
     }
 
     /// The changes of its script that are due by `now_ms` go out as one change. Whether it
@@ -1677,7 +1741,7 @@ impl StartObject {
 
     /// Whether it stays at `now_ms`: a gathered object goes when its delayed event ends; a broken
     /// defended object sends the completion of each break event at its end and goes in the tick
-    /// after the last one.
+    /// after the last one; one without break events stays.
     fn stays_at(&mut self, now_ms: u64) -> bool {
         let Some((mut run, broken_at_ms)) =
             self.defended.and_then(|run| Some((run, run.broken_at_ms?)))
@@ -1690,7 +1754,7 @@ impl StartObject {
             return false;
         };
         if waiting.is_empty() {
-            return false;
+            return run.rules.kind.break_events.is_empty();
         }
         let due = waiting
             .iter()
@@ -1944,9 +2008,75 @@ impl EncounterObjects {
                 changed: Vec::new(),
                 script: object_scripts::script_of(slice)
                     .map(|script| ScriptRun::new(script, self.now_ms)),
+                hangs: None,
             },
         );
         Some(number)
+    }
+
+    /// new object `number` is `factor` as large as its slice.
+    ///
+    /// Observed (581, 655 and 917): the target of the fire naga's vent has the per-axis form
+    pub(super) fn set_scale(&mut self, number: u64, factor: f32) {
+        let object = self.objects.get_mut(&number);
+        for member in object.into_iter().flat_map(|object| &mut object.members) {
+            if let MemberState::Position(state) = &mut member.state {
+                state.scale = Some(Scale::per_axis([factor; 3]));
+            }
+        }
+    }
+
+    /// new object `number` stands at `level` with `health`.
+    ///
+    /// Observed (404): the eyes have the level of the arm that brings them, 70, where their own row
+    /// says 48
+    pub(super) fn raise(&mut self, number: u64, level: u32, health: u32) {
+        let Some(object) = self.objects.get_mut(&number) else {
+            return;
+        };
+        // Health of a few hundred thousand: f32 holds it.
+        let amount = health as f32;
+        for member in &mut object.members {
+            if let MemberState::Vitals(VitalsState {
+                slot_0: Some(first),
+                ..
+            }) = &mut member.state
+            {
+                first.vitals_level = Some(level);
+                first.health_amount = Some(amount);
+                first.health_max = first.health_max.map(|_| amount);
+                let short = u16::try_from(health).unwrap_or(u16::MAX);
+                first.max_health = first.max_health.map(|_| short);
+            }
+        }
+        if let Some(run) = &mut object.defended {
+            (run.rules.level, run.rules.health, run.health) = (level, health, health);
+        }
+    }
+
+    /// object `number` hangs on a mob as `hang` says, with the middle of its body at `at` now
+    pub(super) fn hang(&mut self, number: u64, hang: Hang, at: Position) {
+        if let Some(object) = self.objects.get_mut(&number) {
+            object.hangs = Some((hang, at));
+        }
+    }
+
+    /// the bodies of the objects that hang go with their mobs; `place_of` gives where one hangs now
+    pub(super) fn move_hung(&mut self, place_of: impl Fn(&Hang) -> Option<Position>) {
+        for object in self.objects.values_mut() {
+            if let Some((hang, at)) = &mut object.hangs
+                && let Some(now) = place_of(hang)
+            {
+                *at = now;
+            }
+        }
+    }
+
+    /// whether the slice of object `number` says what its break does
+    pub(super) fn breaks_as_its_slice_says(&self, number: u64) -> bool {
+        self.objects
+            .get(&number)
+            .is_some_and(|object| object.defended.is_some() && !object.breaks_in_time())
     }
 
     /// Start object `number` was gathered but stays, emptied: its gatherable controller state
@@ -2173,7 +2303,7 @@ impl EncounterObjects {
     /// slots stopped 3 s later (209.623 s).
     pub(super) fn take_down(&mut self, number: u64, now_ms: u64) {
         match self.objects.get_mut(&number) {
-            Some(object) if object.defended.is_some() => object.break_down(now_ms, false),
+            Some(object) if object.breaks_in_time() => object.break_down(now_ms, false),
             Some(_) => {
                 self.objects.remove(&number);
             }
@@ -2191,12 +2321,12 @@ impl EncounterObjects {
     }
 
     /// The start objects that a player's hit lands on (the whole ones of [`ObjectFoe::Players`]),
-    /// with their places.
-    pub(super) fn player_targets(&self) -> impl Iterator<Item = (u64, Position)> + '_ {
-        self.objects
-            .iter()
-            .filter(|(_, object)| object.takes_hits_of(ObjectFoe::Players))
-            .map(|(number, object)| (*number, object.position))
+    /// with their bodies and where the foot of each is.
+    pub(super) fn player_targets(&self) -> impl Iterator<Item = (u64, Position, Capsule)> + '_ {
+        self.objects.iter().filter_map(|(number, object)| {
+            let (at, body) = object.target()?;
+            Some((*number, at, body))
+        })
     }
 
     /// The vitals ids of the start object slices that a player's hit lands on (the barrels'),
@@ -2218,15 +2348,10 @@ impl EncounterObjects {
     }
 
     /// The start object a player's hit lands on whose facet entity is `facet` (what a client's
-    /// spread shot names), with its place.
-    pub(super) fn player_target_of(&self, facet: u64) -> Option<(u64, Position)> {
-        self.objects
-            .iter()
-            .find(|(_, object)| {
-                object.takes_hits_of(ObjectFoe::Players)
-                    && nw_messages::facet_of_raw_id(&object.gde_ref) == facet
-            })
-            .map(|(number, object)| (*number, object.position))
+    /// spread shot names), with its body and where its foot is.
+    pub(super) fn player_target_of(&self, facet: u64) -> Option<(u64, Position, Capsule)> {
+        self.player_targets()
+            .find(|(number, ..)| self.facet_of(*number) == Some(facet))
     }
 
     /// The `GdeRef` and facet entity of standing start object `number`: what a hit's 2071 names.
@@ -3474,7 +3599,34 @@ pub(in crate::world) mod tests {
     /// An objects table of the barrel's retail row. With `vitals`, its vitals name that vitals
     /// id and level (the rows of a test world's mob) in place of retail's.
     pub(in crate::world) fn barrel_table(vitals: Option<(u32, u32)>) -> TownProps {
-        let members: Vec<String> = BARREL_MEMBERS
+        defended_table((BARREL_SLICE, BARREL_ASSET), &BARREL_MEMBERS, vitals, "{}")
+    }
+
+    /// the slice and asset of an eye of the leviathan, and its retail members (404): the vitals of
+    /// its own row, 2,674 of 2,674 at level 48, before the arm raises them
+    pub(in crate::world) const EYE_SLICE: &str = LEVIATHAN_EYE;
+    const EYE_ASSET: &str = "b2946d20cd935b48923123997e14331f";
+    const EYE_MEMBERS: [&str; 5] = [
+        "010f01ff45272000000000000000000000000000000000000000000000ff004527200000003f8000004b00000e41598f000000300a72",
+        "02b81701030000000020",
+        "040d010300000000000000000c3107",
+        "0683310103000000",
+        "0883310103000000",
+    ];
+
+    /// the table of the eye with `signals`; `vitals` as in [`barrel_table`]
+    pub(in crate::world) fn eye_table(vitals: Option<(u32, u32)>, signals: &str) -> TownProps {
+        defended_table((EYE_SLICE, EYE_ASSET), &EYE_MEMBERS, vitals, signals)
+    }
+
+    /// the table of one slice that takes hits, with its retail members
+    fn defended_table(
+        (slice, asset): (&str, &str),
+        members: &[&str],
+        vitals: Option<(u32, u32)>,
+        signals: &str,
+    ) -> TownProps {
+        let members: Vec<String> = members
             .iter()
             .map(|retail| {
                 let bytes = hex::decode(retail).expect("hex");
@@ -3494,10 +3646,53 @@ pub(in crate::world) mod tests {
             })
             .collect();
         TownProps::parse(&format!(
-            r#"{{"props": [{{"asset": "{BARREL_ASSET}", "slice": "{BARREL_SLICE}", "members": [{}]}}]}}"#,
+            r#"{{"props": [{{"asset": "{asset}", "slice": "{slice}", "members": [{}], "signals": {signals}}}]}}"#,
             members.join(",")
         ))
         .expect("table")
+    }
+
+    /// retail (404): the eye has the level and health of its arm's level, a player hits it where it
+    /// hangs, and the dead one stands until its arm goes
+    #[test]
+    fn an_eye_hangs_at_its_joint_and_stays_dead_until_it_is_taken() {
+        const LEVEL: u32 = 70;
+        const HEALTH: u32 = 6_136;
+        const LATER_MS: u64 = 600_000;
+        const ARM: u64 = 5;
+        let mut objects = EncounterObjects::build(&eye_table(None, "{}"));
+        let number = objects.spawn(EYE_SLICE, AT, 0.0).expect("spawned");
+        objects.raise(number, LEVEL, HEALTH);
+        let raised = objects.vitals_source(number);
+        assert_eq!(raised.map(|(.., level)| level), Some(LEVEL));
+        let [x, y, z] = AT;
+        let middle = |east_m: f32| Position {
+            x: x + east_m,
+            y,
+            z: z + 3.5,
+        };
+        let hang = Hang {
+            bringer: ARM,
+            off: [16.0, 0.0, 3.5],
+        };
+        objects.hang(number, hang, middle(16.0));
+        let target = |objects: &EncounterObjects| objects.player_targets().next();
+        let foot = |east_m| Position {
+            z: z + 2.5,
+            ..middle(east_m)
+        };
+        assert_eq!(target(&objects), Some((number, foot(16.0), EYE_BODY)));
+        objects.move_hung(|own| (*own == hang).then(|| middle(12.0)));
+        assert_eq!(target(&objects), Some((number, foot(12.0), EYE_BODY)));
+        assert!(objects.hurt(number, HEALTH - 1, 0));
+        assert_eq!(objects.broken_at(number), None);
+        assert!(objects.hurt(number, 1, 0));
+        assert!(objects.broken_at(number).is_some() && target(&objects).is_none());
+        assert!(objects.breaks_as_its_slice_says(number));
+        objects.tick(LATER_MS, LATER_MS);
+        assert!(objects.stands(number), "shut, on its arm");
+        objects.take_down(number, LATER_MS);
+        assert!(!objects.stands(number));
     }
 
     /// The hex of the life block `life`: head, two big-endian times and its tail.

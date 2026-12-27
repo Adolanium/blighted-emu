@@ -15,7 +15,7 @@ use super::SimWorld;
 use super::mutations::scaled;
 
 impl SimWorld {
-    /// Rolls the buffs of the mobs made since the last call, and their launchers stand. An instance waits for its first
+    /// Rolls the buffs of the mobs made since the last call, and what their slices set up stands. An instance waits for its first
     /// player, who brings the mutation of the run.
     pub(super) fn buff_new_mobs(&mut self) {
         if self.instance_run.is_some() && self.by_connection.is_empty() {
@@ -23,7 +23,7 @@ impl SimWorld {
         }
         for entity in self.mobs.take_made() {
             self.buff_mob(entity);
-            self.set_up_launchers(entity);
+            self.set_up_own_things(entity);
         }
     }
 
