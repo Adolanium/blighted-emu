@@ -662,7 +662,10 @@ mod tests {
         });
         mobs.add_object(&cannon(Some(MANAGER)));
         mobs.call(mob_entity(0), PASS_ORDER);
-        assert_eq!(shots(&mut mobs, 0), [(ENTITY, TARGET)], "by the manager");
+        // the order comes to an idle tree, which plans again on its one second clock
+        let mut fired = shots(&mut mobs, 0);
+        fired.extend(shots(&mut mobs, 1_000));
+        assert_eq!(fired, [(ENTITY, TARGET)], "by the manager");
         let minions: Vec<_> = mobs
             .live_entities()
             .into_iter()
