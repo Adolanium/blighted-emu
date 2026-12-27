@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{EffectRepeat, PlayerStatusEffect};
+use nw_content::combat::DamageCategory;
 use nw_content::item_rules::Consumable;
 use nw_content::passive_abilities::{EffectMatch, Trigger};
 use nw_content::perk_effects::PerkEffects;
@@ -154,7 +155,9 @@ pub(super) struct Application {
     pub(super) potency: f64,
     /// A duration that replaces the effect's own (`DurationOverrides`).
     pub(super) duration_ms: Option<u64>,
-    /// The hit that applied it, for `HealthModifierDamageBased`.
+    /// The hit that applied it, for `HealthModifierDamageBased`: a mob's plain hit, without its
+    /// row's factor and before armor ([`SimWorld::mob_plain_hit`]). 0: no hit applied it, and no
+    /// armor takes its damage off.
     pub(super) hit_amount: f64,
     /// The share the abilities of what applied it add to its time ([`super::standing`]).
     pub(super) time_share: f64,
@@ -242,6 +245,11 @@ impl Held {
         Some(self.ends_ms?.saturating_add(late_ms))
     }
 
+    /// The armor that takes its damage off, when a hit gave it; `None` without a hit.
+    fn armor_against(&self, rule: &StatusEffectRule) -> Option<DamageCategory> {
+        (self.hit_amount > 0.0).then_some(rule.damage_category)
+    }
+
     /// Whether it is over in the input record `counter` of the script that put it on.
     fn is_over_in(&self, counter: u16) -> bool {
         self.ends_record
@@ -278,6 +286,8 @@ pub(super) struct VitalsTick {
     pub(super) stamina: f64,
     /// The `IntID` of its damage type.
     pub(super) damage_type: Option<u8>,
+    /// the armor that takes its damage off ([`Held::armor_against`])
+    pub(super) armor: Option<DamageCategory>,
     /// The cast that applied the effect.
     pub(super) cast: Option<CastOf>,
 }
@@ -1066,6 +1076,7 @@ impl StatusEffects {
                     health: health * ticks as f64 * share,
                     stamina: 0.0,
                     damage_type: rule.damage_type,
+                    armor: held.armor_against(rule),
                     cast: None,
                 });
             }
@@ -1205,6 +1216,7 @@ impl StatusEffects {
             let potency = self.potency(rules, held, rule);
             let ends_ms = held.ends_ms;
             let (source, origin, cast) = (held.source, held.origin, held.cast);
+            let armor = held.armor_against(rule);
             let unpaid_ms = now_ms
                 .saturating_sub(LONGEST_PAID_STANDSTILL_MS)
                 .saturating_sub(next_ms);
@@ -1222,6 +1234,7 @@ impl StatusEffects {
                         health: health * scale,
                         stamina: rule.stamina * potency,
                         damage_type: rule.damage_type,
+                        armor,
                         cast,
                     });
                 }
@@ -2113,7 +2126,9 @@ impl SimWorld {
     }
 
     /// The effects a hit of `attacker` for `amount` puts on its target: those of the attack row
-    /// `row`, or `instead` of them.
+    /// `row`, or `instead` of them. those of a mob take their share of its plain hit. Observed
+    /// (retail 3601): the ticks of a scorpion are 0.02 of the health and 0.04 of 4,853, its hits
+    /// 0.6 and 0.35 of 4,853
     fn hit_effects(
         &self,
         attacker: u64,
@@ -2121,6 +2136,9 @@ impl SimWorld {
         amount: u32,
     ) -> Vec<(u32, Application)> {
         let rules = &self.content.status_effects;
+        let hit_amount = self
+            .mob_plain_hit(attacker)
+            .unwrap_or_else(|| f64::from(amount));
         let effects: Vec<u32> = match instead {
             Some(instead) => instead.iter().map(|id| lowercase_crc32(id)).collect(),
             None => row.map_or(&[][..], |row| rules.on_hit(row)).to_vec(),
@@ -2129,7 +2147,7 @@ impl SimWorld {
             .into_iter()
             .map(|crc| {
                 let application = Application {
-                    hit_amount: f64::from(amount),
+                    hit_amount,
                     ..self.given_by(attacker, crc)
                 };
                 (crc, application)
@@ -2377,7 +2395,8 @@ impl SimWorld {
     /// food heal at 1015.028 s); damage as an over-time 3601 (retail flags `08 00`), or as a hit
     /// when it kills, which runs the death. A player at death's door (health 0) takes none
     /// (Observed: 69 of retail's 371 stays there began with an over-time hit, none got another
-    /// before the player was up again, and none of the 45 hits that ended a stay was one).
+    /// before the player was up again, and none of the 45 hits that ended a stay was one). A mob's
+    /// lands as [`SimWorld::tick_landing`] says.
     pub(super) fn player_vitals_tick(
         &mut self,
         entity: Entity,
@@ -2399,8 +2418,12 @@ impl SimWorld {
         }) else {
             return;
         };
+        let landing = (tick.health < 0.0)
+            .then(|| self.tick_landing(entity, number, &tick))
+            .flatten();
         // Health values of a few thousand.
-        let amount = tick.health.abs().round() as u32;
+        let dealt = (tick.health.abs() * landing.map_or(1.0, |lands| lands.dealt)).round() as u32;
+        let amount = (f64::from(dealt) * landing.map_or(1.0, |lands| lands.through)).round() as u32;
         let damage_proof = self.takes_no_damage(entity);
         let floor = self.health_floor(entity);
         // The max health after a damage that does not kill; `None` for a kill.
@@ -2432,7 +2455,8 @@ impl SimWorld {
             self.run_own_passives(entity, (Trigger::SelfDamage, EventCause::default()), now_ms);
         }
         let Some(max_health) = survived else {
-            self.apply_hit(number, tick.source, amount, 0, now_ms);
+            let style = landing.map(|lands| lands.style);
+            self.apply_hit_with(number, tick.source, dealt, 0, now_ms, style.as_ref());
             return;
         };
         // Health of a few thousand: f32 holds it.
@@ -2440,7 +2464,7 @@ impl SimWorld {
         let item = DamageItem {
             tag: tick.damage_type.unwrap_or(HIT_TAG),
             amount: amount as f32,
-            scale: NEUTRAL_SCALE,
+            scale: landing.map_or(NEUTRAL_SCALE, |lands| lands.scale),
         };
         let message = OnDamageMsg::over_time(number, tick.source, source_at, item, max_health);
         send_now(
@@ -2678,7 +2702,7 @@ mod tests {
                     ..row(LOAD)
                 },
             ],
-            damage_types: vec![("Standard".to_owned(), 1)],
+            damage_types: vec![("Standard".to_owned(), 1, DamageCategory::Physical)],
             hit_effects: Vec::new(),
         })
     }
@@ -2812,6 +2836,7 @@ mod tests {
             health: -50.0,
             stamina: 0.0,
             damage_type: None,
+            armor: None,
             cast: None,
         };
         let _ = world.take_messages();
@@ -2846,6 +2871,7 @@ mod tests {
             health: BURN,
             stamina: 0.0,
             damage_type: None,
+            armor: None,
             cast: None,
         };
         let full = health(&world);
@@ -2946,6 +2972,7 @@ mod tests {
             health: BURN,
             stamina: 0.0,
             damage_type: None,
+            armor: None,
             cast: None,
         };
         world.player_vitals_tick(entity, TARGET, burn, NOW);
@@ -3484,7 +3511,7 @@ mod tests {
                     ..row("AI_Dahut_DoD_Count")
                 },
             ],
-            damage_types: vec![("Standard".to_owned(), STANDARD)],
+            damage_types: vec![("Standard".to_owned(), STANDARD, DamageCategory::Physical)],
             hit_effects: Vec::new(),
         });
         let mut effects = StatusEffects::default();
@@ -3847,6 +3874,7 @@ mod tests {
                 health: expected,
                 stamina: 0.0,
                 damage_type: Some(1),
+                armor: Some(DamageCategory::Physical),
                 cast: None,
             }],
             "no DelayInitialTick: the first change at the application"
@@ -3854,6 +3882,45 @@ mod tests {
         let all = effects.tick(&rules, START_MS + 10_000, MAX_HEALTH);
         assert_eq!(all.len(), 5, "every 2 s up to its end at 10 s");
         assert!(!effects.holds(crc(&rules, BLEED)), "it ended");
+    }
+
+    /// retail: the same poison takes armor from a scorpion's hit and none from an earth wolf's area
+    #[test]
+    fn only_an_effect_that_a_hit_gave_takes_armor() {
+        let rules = rules();
+        let mut effects = StatusEffects::default();
+        assert!(effects.add(
+            &rules,
+            crc(&rules, BLEED),
+            Application::plain(MOB),
+            START_MS
+        ));
+        let ticks = effects.tick(&rules, START_MS, MAX_HEALTH);
+        let [tick] = ticks.as_slice() else {
+            panic!("one tick: {ticks:?}");
+        };
+        assert_eq!(tick.armor, None);
+        assert_eq!(tick.health, -0.015 * MAX_HEALTH, "only the health's share");
+    }
+
+    /// retail: a scorpion's ticks are 0.02 of the health and 0.04 of its plain hit 4,853, whatever
+    /// the factor of the row that hit
+    #[test]
+    fn a_mob_s_hit_gives_its_effect_the_plain_hit_and_a_player_s_what_it_dealt() {
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{CELL_M, table, test_spawn, world_with_spawns};
+        const PLAYER: u64 = 41;
+        const DEALT: u32 = 7;
+        let mut world = world_with_spawns(vec![test_spawn(CELL_M / 2.0)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        let given = |attacker: u64| {
+            let effects = world.hit_effects(attacker, (None, Some(&[BLEED.to_owned()])), DEALT);
+            effects[0].1.hit_amount
+        };
+        let plain = world.mob_plain_hit(mob_entity(0)).expect("a mob");
+        assert!((plain - f64::from(DEALT)).abs() > 1.0, "{plain}");
+        assert_eq!(given(mob_entity(0)), plain);
+        assert_eq!(given(PLAYER), f64::from(DEALT));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_COUNT;
+use crate::combat::DamageCategory;
 use crate::generated::{AbilityData, StatusEffectData};
 use crate::mutations::non_empty;
 use crate::passive_abilities::Compare;
@@ -359,6 +360,8 @@ pub struct StatusEffectRule {
     pub stamina: f64,
     /// The `DamageTypeData` `IntID` of its `DamageType`.
     pub damage_type: Option<u8>,
+    /// which armor takes its damage off: the `Category` of its `DamageType`
+    pub damage_category: DamageCategory,
     /// `RemoveOnDeath`.
     pub remove_on_death: bool,
     /// `RemoveOnRespawn`.
@@ -1007,8 +1010,8 @@ pub struct HitEffectRow {
 pub struct StatusEffectSource {
     /// Every `StatusEffectData` row of every table, in table order.
     pub effects: Vec<EffectSourceRow>,
-    /// The `DamageTypeData` rows: (`TypeID`, `IntID`).
-    pub damage_types: Vec<(String, u8)>,
+    /// The `DamageTypeData` rows: (`TypeID`, `IntID`, `Category`).
+    pub damage_types: Vec<(String, u8, DamageCategory)>,
     /// The attack rows that put effects on their target.
     pub hit_effects: Vec<HitEffectRow>,
 }
@@ -1062,7 +1065,11 @@ impl StatusEffectSource {
                 .damage_type_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                .filter_map(|row| Some((row.type_id.clone(), u8::try_from(row.int_id).ok()?)))
+                .filter_map(|row| {
+                    let tag = u8::try_from(row.int_id).ok()?;
+                    let category = DamageCategory::of(&row.category);
+                    Some((row.type_id.clone(), tag, category))
+                })
                 .collect(),
             hit_effects: tables
                 .damage_data
@@ -1126,10 +1133,10 @@ impl StatusEffectRules {
             .map(|row| lowercase_crc32(&row.status_id))
             .collect();
         sorted.sort_unstable();
-        let damage_types: HashMap<String, u8> = source
+        let damage_types: HashMap<String, (u8, DamageCategory)> = source
             .damage_types
             .iter()
-            .map(|(name, id)| (name.to_lowercase(), *id))
+            .map(|(name, id, category)| (name.to_lowercase(), (*id, *category)))
             .collect();
         let mut by_crc = HashMap::new();
         for row in &source.effects {
@@ -1207,15 +1214,16 @@ fn rule(
     row: &EffectSourceRow,
     crc: u32,
     key: u16,
-    damage_types: &HashMap<String, u8>,
+    damage_types: &HashMap<String, (u8, DamageCategory)>,
 ) -> StatusEffectRule {
     let ms = |seconds: f64| (seconds * MS_PER_SECOND).round() as u64;
     let positive_ms = |seconds: Option<f64>| seconds.filter(|seconds| *seconds > 0.0).map(ms);
     let type_of = |name: &str| damage_types.get(&name.trim().to_lowercase()).copied();
+    let own_type = row.damage_type.as_deref().and_then(type_of);
     let typed = |values: &[(String, f64)]| {
         values
             .iter()
-            .filter_map(|(name, value)| Some((type_of(name)?, *value)))
+            .filter_map(|(name, value)| Some((type_of(name)?.0, *value)))
             .collect()
     };
     StatusEffectRule {
@@ -1251,7 +1259,8 @@ fn rule(
             .unwrap_or_default(),
         hit_share: row.hit_share.unwrap_or(0.0),
         stamina: row.stamina.unwrap_or(0.0),
-        damage_type: row.damage_type.as_deref().and_then(type_of),
+        damage_type: own_type.map(|(tag, _)| tag),
+        damage_category: own_type.map(|(_, category)| category).unwrap_or_default(),
         remove_on_death: row.remove_on_death,
         remove_on_respawn: row.remove_on_respawn,
         runs_offline: row.runs_offline,
@@ -1426,8 +1435,8 @@ mod tests {
                 },
             ],
             damage_types: vec![
-                ("Slash".to_owned(), SLASH),
-                ("Standard".to_owned(), STANDARD),
+                ("Slash".to_owned(), SLASH, DamageCategory::Physical),
+                ("Standard".to_owned(), STANDARD, DamageCategory::Physical),
             ],
             hit_effects: vec![HitEffectRow {
                 table: "WolfDamageTable".to_owned(),
@@ -1675,6 +1684,32 @@ mod tests {
         assert_eq!(tick_ms(0.0), None);
         // no retail row is this small, but it would stop the sim
         assert_eq!(tick_ms(0.000_4), None);
+    }
+
+    #[test]
+    fn an_effect_knows_the_armor_of_its_damage_type() {
+        const NATURE: u8 = 14;
+        const FALLING: u8 = 2;
+        let of_type = |name: &str| EffectSourceRow {
+            damage_type: Some(name.to_owned()),
+            ..row(name)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: ["Nature", "Standard", "Falling"].map(of_type).to_vec(),
+            damage_types: vec![
+                ("Nature".to_owned(), NATURE, DamageCategory::Elemental),
+                ("Standard".to_owned(), STANDARD, DamageCategory::Physical),
+                ("Falling".to_owned(), FALLING, DamageCategory::True),
+            ],
+            hit_effects: Vec::new(),
+        });
+        let of = |id: &str| {
+            let rule = rules.by_id(id).expect("rule");
+            (rule.damage_type, rule.damage_category)
+        };
+        assert_eq!(of("Nature"), (Some(NATURE), DamageCategory::Elemental));
+        assert_eq!(of("Standard"), (Some(STANDARD), DamageCategory::Physical));
+        assert_eq!(of("Falling"), (Some(FALLING), DamageCategory::True));
     }
 
     #[test]

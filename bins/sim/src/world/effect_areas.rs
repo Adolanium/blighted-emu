@@ -299,7 +299,7 @@ impl SimWorld {
             .filter_map(|spell_area| {
                 Some((
                     spell_area.open_slice(now_ms)?,
-                    spell_area.slice_hit_amount(),
+                    spell_area.slice_hit_amount(&content.spell_slices),
                 ))
             })
             .filter(|((_, spell, _, _), _)| !areas.of_spell(spell).is_empty())

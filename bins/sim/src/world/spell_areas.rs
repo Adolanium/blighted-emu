@@ -38,7 +38,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::combat::MobSpell;
 use nw_content::player_abilities::{SpellBlast, SpellRow};
-use nw_content::spell_slices::{SliceHealth, SpellSlice};
+use nw_content::spell_slices::{SliceHealth, SpellSlice, SpellSlices};
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Quat, Rigid};
@@ -52,8 +52,8 @@ use nw_messages::{
     ServerMessage, VitalsData, VitalsSlot0, VitalsState, WorldPosition, facet_entity,
     facet_of_raw_id, raw_id_of_entity,
 };
+use nw_sim_core::Position;
 use nw_sim_core::character::yaw_axes;
-use nw_sim_core::{Position, mob_hit};
 
 use self::chains::Links;
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
@@ -530,6 +530,17 @@ impl SpellArea {
             self.centre,
         ))
     }
+
+    /// the hit that the effects of its slice take their share of: that of its caster, which only a
+    /// slice with a `SpellComponent` knows; 0 without. Observed (retail 3601): seven slices with one
+    /// give the hit and take armor (two flame trails, a naga's pool, a green cloud, the elephant's
+    /// ground, the broodmother's ooze and infection), the sandworm's storm without one does neither
+    pub(super) fn slice_hit_amount(&self, slices: &SpellSlices) -> f64 {
+        slices
+            .of(self.parent, lowercase_crc32(&self.spell.id))
+            .and_then(|slice| slice.spell_component)
+            .map_or(0.0, |_| self.hit_amount)
+    }
 }
 
 /// The turn of an entity that faces `yaw` (about the up axis).
@@ -785,8 +796,7 @@ impl SimWorld {
         table: Option<&str>,
         (centre, starts_ms): (Position, u64),
     ) -> Option<SpellArea> {
-        let state = self.mobs.get(mob)?;
-        let hit_amount = f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount);
+        let hit_amount = self.mob_plain_hit(mob)?;
         let yaw = self.mobs.facing(mob).unwrap_or_default();
         let table = self
             .combat

@@ -1044,6 +1044,7 @@ mod tests {
                         source: mob,
                         stamina: 0.0,
                         damage_type: None,
+                        armor: None,
                         cast: None,
                     };
                     world.mob_vitals_tick(mob, tick, NOW);

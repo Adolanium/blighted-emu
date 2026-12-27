@@ -66,7 +66,7 @@ use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
-use super::status_effects::Application;
+use super::status_effects::{Application, VitalsTick};
 use super::turrets::{HeldHit, point_on};
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
@@ -676,6 +676,19 @@ pub(super) struct MobHitStyle {
     beam: bool,
 }
 
+/// how damage over time of a mob lands on a player ([`SimWorld::tick_landing`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TickLanding {
+    /// its type and its armor
+    pub(super) style: MobHitStyle,
+    /// the share of it that the armor leaves
+    pub(super) dealt: f64,
+    /// the share of that which the effects and gems of the player let through
+    pub(super) through: f64,
+    /// the scale of its 3601 item
+    pub(super) scale: f32,
+}
+
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
 /// player ([`super::hit_reaction`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -771,6 +784,15 @@ impl MobHitStyle {
         parts[0].share = own * self.ammo;
         parts.retain(|part| part.share > 0.0);
         parts
+    }
+
+    /// The damage over time of type `tag` that armor of `category` takes off.
+    const fn of_tick(tag: u8, category: DamageCategory) -> Self {
+        Self {
+            tag,
+            category,
+            ..Self::PLAIN
+        }
     }
 
     /// What a block does with the hit.
@@ -3073,7 +3095,7 @@ impl SimWorld {
     /// [`SimWorld::apply_hit`] of a mob hit of `style`: a player's 3601 carries its damage type
     /// (else [`DEFAULT_HIT_TAG`]) and one item per affix part, each with the share its own armor
     /// let through ([`SimWorld::landed_parts`]).
-    fn apply_hit_with(
+    pub(super) fn apply_hit_with(
         &mut self,
         target: u64,
         attacker: u64,
@@ -3676,6 +3698,40 @@ impl SimWorld {
             })
             .collect();
         (share_of(through, dealt), parts)
+    }
+
+    /// how the damage over time `tick` of a mob's effect lands on player `number` (`entity`);
+    /// `None` for one without a damage type and for one of no mob. Observed (retail 3601): the
+    /// armor takes its share when a hit gave the effect (scorpion, slinger, naga; 6,237 of 6,339
+    /// typed ticks lost a share), none when no hit did (`AI_Poison_55` of an earth wolf, the
+    /// sandworm's storm). the player's resistances count for both (0.85, 1.15 and 6.0 on ticks
+    /// without armor), and a tick without a type takes neither
+    pub(super) fn tick_landing(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        tick: &VitalsTick,
+    ) -> Option<TickLanding> {
+        let tag = tick
+            .damage_type
+            .filter(|_| spawn_index(tick.source).is_some())?;
+        let style = MobHitStyle::of_tick(tag, tick.armor.unwrap_or(DamageCategory::True));
+        let worn = self.worn_armor_shares(number, tick.source);
+        let armor = self.rent_armor_shares(Some(entity), worn);
+        let (through, parts) = self.landed_parts(entity, number, tick.source, &style);
+        Some(TickLanding {
+            style,
+            dealt: 1.0 - armor.against(style.category),
+            through,
+            scale: parts.first()?.kept as f32,
+        })
+    }
+
+    /// the hit of mob `mob` without a row's factor and before armor: what the effects it gives take
+    /// their share of. `None` for one that is no mob here
+    pub(super) fn mob_plain_hit(&self, mob: u64) -> Option<f64> {
+        let state = self.mobs.get(mob)?;
+        Some(f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount))
     }
 
     /// the share that the ward gems player `entity` wears take off a hit of damage type `tag`
@@ -4679,6 +4735,7 @@ pub(super) mod tests {
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
     use nw_content::starter::EquipSlot;
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
     use nw_messages::{
@@ -7394,6 +7451,93 @@ pub(super) mod tests {
             BARREL_HEALTH.round() as u32,
             "a mob takes it whole"
         );
+    }
+
+    /// A tick of `health` on player 1 from the mob, of type [`FIRE`], that `armor` takes off.
+    fn fire_tick(health: f64, armor: Option<DamageCategory>) -> VitalsTick {
+        VitalsTick {
+            source: mob(),
+            health: -health,
+            stamina: 0.0,
+            damage_type: Some(FIRE),
+            armor,
+            cast: None,
+        }
+    }
+
+    /// `tick` runs on player 1: the health it took, and the scale of its number.
+    fn tick_lands(world: &mut SimWorld, entity: Entity, tick: VitalsTick) -> (u32, f64) {
+        let health = |world: &SimWorld| {
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            vitals.health.current()
+        };
+        let before = health(world);
+        world.take_messages();
+        world.player_vitals_tick(entity, 1, tick, NOW);
+        let scale = messages_to(&world.take_messages(), 1)
+            .into_iter()
+            .find_map(|message| match message {
+                ServerMessage::OnDamage(damage) => Some(f64::from(damage.items[0].scale)),
+                _ => None,
+            })
+            .expect("a number");
+        (before - health(world), scale)
+    }
+
+    /// retail 3601: armor takes its share of a tick that a hit gave, by its category, and none of
+    /// one without a hit or without a type
+    #[test]
+    fn armor_takes_its_share_of_a_tick_that_a_hit_gave() {
+        const RAW: f64 = 100.0;
+        let (mut world, entity) = armored_fight();
+        let mut kept = |category| 1.0 - world.worn_armor_share(1, mob(), category);
+        let [physical, elemental] =
+            [DamageCategory::Physical, DamageCategory::Elemental].map(&mut kept);
+        assert!(physical < elemental && elemental < 1.0);
+        let typeless = VitalsTick {
+            damage_type: None,
+            ..fire_tick(RAW, Some(DamageCategory::Physical))
+        };
+        for (tick, expected) in [
+            (fire_tick(RAW, Some(DamageCategory::Physical)), physical),
+            (fire_tick(RAW, Some(DamageCategory::Elemental)), elemental),
+            (fire_tick(RAW, None), 1.0),
+            (typeless, 1.0),
+        ] {
+            let (lost, scale) = tick_lands(&mut world, entity, tick);
+            assert_eq!(lost, (RAW * expected).round() as u32, "{tick:?}");
+            assert!((scale - expected).abs() < 1e-6, "{scale} of {tick:?}");
+        }
+    }
+
+    /// retail 3601: ticks without armor have the scales 0.85 and 1.15 of the player's effects. The
+    /// tick that kills takes the share one time, as each other does
+    #[test]
+    fn a_resistance_counts_one_time_on_a_tick_also_on_the_last() {
+        const HALF: &str = "Test_Half_Fire";
+        const RAW: f64 = 100.0;
+        let mut world = fight();
+        let entity = world.by_connection[&connection(1)];
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                status_id: HALF.to_owned(),
+                absorption: vec![("Fire".to_owned(), 0.5)],
+                ..EffectSourceRow::default()
+            }],
+            damage_types: vec![("Fire".to_owned(), FIRE, DamageCategory::Elemental)],
+            ..StatusEffectSource::default()
+        });
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        assert!(player.status_effects.add_by_id(&rules, HALF, 1.0, 1, NOW));
+        Arc::make_mut(&mut world.content).status_effects = rules;
+        assert_eq!(
+            tick_lands(&mut world, entity, fire_tick(RAW, None)),
+            (50, 0.5)
+        );
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        let left = vitals.health.current();
+        vitals.health.take(left - 40);
+        assert_eq!(tick_lands(&mut world, entity, fire_tick(RAW, None)).0, 40);
     }
 
     #[test]

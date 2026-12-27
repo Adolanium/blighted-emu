@@ -1341,8 +1341,9 @@ const ENDLESS_MS: i64 = -1;
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
 /// the spells of a vampire on its meatbag (`Friend`, `IgnoreSelf`; `Direct`, or a `Chain` of one).
-/// Observed (retail): each of 37 calls (radius 5 m) called one meatbag. Unknown for the other
-/// creatures with such a row (`Undead_Brute_Consume`, the seeds of `elephant_h`): theirs stay areas
+/// Observed (retail): each of 37 calls (radius 5 m) called one meatbag, but one
+/// `Undead_Brute_Consume` killed two friends in the same frame: that is an area. The seeds of
+/// `elephant_h` (radius 1 m) had one creature in reach each time, so one or all is Unknown: areas
 const ONE_FRIEND_SPELLS: [&str; 4] = [
     "AI_Upyr_Call_Meatbag",
     "AI_Upyr_Consume_Meatbag",
@@ -3288,7 +3289,7 @@ mod tests {
             SpellPlace::of(&serde_json::from_value(cells).expect("row")).one_friend
         };
         assert!(ONE_FRIEND_SPELLS.into_iter().all(of));
-        assert!(!of("Undead_Brute_Consume"));
+        assert!(!of("Undead_Brute_Consume"), "retail: two at once");
     }
 
     /// Build 25810808: the lightning of the undead shaman, and the alert of a sun turret.

@@ -52,14 +52,13 @@ use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::FIRST_VERSION;
 use nw_messages::{AbilityState, AdjustFxScriptsMsg, PairVersions, ServerMessage};
-use nw_sim_core::{EquipLoad, Position, mob_hit};
+use nw_sim_core::{EquipLoad, Position};
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY, held_abilities};
 use super::attack::Vitals;
 use super::gear::Gear;
 use super::script_facts::held_status_effects;
 use super::script_step::tree_of;
-use super::spell_areas::NO_ARMOR_SHARE;
 use super::status_effects::{Application, CastOf, StatusEffects, VitalsTick};
 use super::{Body, Player, SimWorld};
 use crate::mobs::spawn_index;
@@ -2150,15 +2149,13 @@ impl SimWorld {
         now_ms: u64,
     ) {
         let (Some(base), Some(number)) = (
-            self.mobs
-                .get(mob)
-                .map(|state| mob_hit(&state.attack, NO_ARMOR_SHARE).amount),
+            self.mob_plain_hit(mob),
             self.world.get::<Player>(target).map(|player| player.number),
         ) else {
             return;
         };
         let hit = Application {
-            hit_amount: f64::from(base),
+            hit_amount: base,
             ..Application::plain(mob)
         };
         self.run_of_mob(
@@ -2572,12 +2569,14 @@ pub(super) mod tests {
     use nw_content::generated::AbilityData;
     use nw_content::player_abilities::SpellRow;
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
+    use nw_sim_core::mob_hit;
 
     use super::*;
     use crate::combat::test_support::{test_data_of, test_source};
     use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
     use crate::mobs::mob_entity;
     use crate::world::mob_shot::RowHit;
+    use crate::world::spell_areas::NO_ARMOR_SHARE;
     use crate::world::tests::{
         CELL_M, NOW as FIGHT_MS, connection, hold_block, join, table, test_spawn, tick,
         world_with_spawns,

@@ -24,18 +24,6 @@ pub(super) fn is_meal_thing(spell: &str) -> bool {
     THINGS.iter().any(|thing| thing.eq_ignore_ascii_case(spell))
 }
 
-impl SpellArea {
-    /// The hit that the effects of its slice take their share of (`HealthModifierDamageBased`): that
-    /// of the vampire for its cloud. The other slices give their effects without a hit.
-    pub(in crate::world) fn slice_hit_amount(&self) -> f64 {
-        if self.spell.id.eq_ignore_ascii_case(CLOUD) {
-            self.hit_amount
-        } else {
-            0.0
-        }
-    }
-}
-
 impl SimWorld {
     /// The effects `applied` (CRC-32 of the lowercase id) came on mob `mob`: those of a meal cast
     /// their spells at `now_ms`.
@@ -223,6 +211,14 @@ mod tests {
             "members": [],
             "nw_tags": [TEST_MOB_TABLE],
             "unfilled": [],
+        }, {
+            "spell": lowercase_crc32(CLOUD),
+            "asset": "552ab0d903bd59d38dfb285e58c84c4b",
+            "spell_component": 1,
+            "ownership_component": null,
+            "position_component": null,
+            "members": [],
+            "unfilled": [],
         }]});
         content.spell_slices = SpellSlices::parse(&slices.to_string()).expect("slices");
         for mob in [vampire(), called_bag(), other_bag()] {
@@ -347,7 +343,8 @@ mod tests {
         assert_eq!(health(&world, called_bag()), bitten, "one bite");
     }
 
-    /// Only the cloud's effect takes a share of the hit.
+    /// Retail: a slice with a `SpellComponent` gives its effects the hit of its caster (the cloud),
+    /// one without does not.
     #[test]
     fn a_cloud_knows_the_hit_of_its_vampire() {
         let mut world = meal_world();
@@ -356,8 +353,9 @@ mod tests {
         run(&mut world);
         let hit = |spell: &str| {
             let area = world.spell_areas.iter().find(|area| area.spell.id == spell);
-            area.map(SpellArea::slice_hit_amount)
+            area.map(|area| area.slice_hit_amount(&world.content.spell_slices))
         };
+        assert_eq!(hit(CLOUD), world.mob_plain_hit(vampire()));
         assert!(hit(CLOUD).expect("a cloud") > 0.0);
         assert_eq!(hit(BAG_THING), Some(0.0));
     }
