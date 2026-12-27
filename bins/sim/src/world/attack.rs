@@ -3845,7 +3845,8 @@ impl SimWorld {
     /// armor takes its share when a hit gave the effect (scorpion, slinger, naga; 6,237 of 6,339
     /// typed ticks lost a share), none when no hit did (`AI_Poison_55` of an earth wolf, the
     /// sandworm's storm). the player's resistances count for both (0.85, 1.15 and 6.0 on ticks
-    /// without armor), and a tick without a type takes neither
+    /// without armor), and a tick without a type takes neither (2,155 of 2,260 whole, 105 at 0.9 by
+    /// something else: Unknown)
     pub(super) fn tick_landing(
         &mut self,
         entity: Entity,

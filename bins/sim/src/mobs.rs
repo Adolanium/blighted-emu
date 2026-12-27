@@ -4581,6 +4581,36 @@ mod tests {
         assert!(!mobs.awake_states().any(|(mob, ..)| mob == entity));
     }
 
+    /// the poison of a mob that left still counts its level against armor
+    #[test]
+    fn a_mob_that_left_keeps_its_level() {
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const OWN_LEVEL: u32 = TEST_LEVEL + 1;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), SLICE, true)],
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let own = spawn_at(SPAWN_X, TEST_MOB, OWN_LEVEL);
+        let personal = mobs
+            .spawn_personal(own, PLAYER, false, None, None, 0)
+            .expect("a personal mob");
+        let called = Summon {
+            asset: SLICE,
+            count: 1,
+            at: None,
+        };
+        mobs.summon(mob_entity(0), called, 0);
+        let summoned = *mobs.summoned.keys().next().expect("a summoned mob");
+        mobs.remove_personal(personal);
+        mobs.unsummon(summoned);
+        for (mob, level) in [(personal, OWN_LEVEL), (mob_entity(summoned), TEST_LEVEL)] {
+            assert!(mobs.get(mob).is_none(), "it left");
+            assert_eq!(mobs.level(mob), Some(level));
+        }
+    }
+
     /// A tree's `ExecuteSpawn` (retail `medusa_minionsummon_attackbehavior`: `Spawn_Boar`, one
     /// boar slice): its mobs stand awake on a ring around the summoner with the summoner's level
     /// and show the summoned slice; a dead one never respawns and goes with its corpse, and a

@@ -252,7 +252,9 @@ impl Held {
     }
 
     /// The armor that takes its damage off, when a hit gave it; `None` without a hit and for one
-    /// given back.
+    /// given back. Observed (retail): a share of the holder's own health loses it too
+    /// (`AI_SulfurBurn`, 0.02 of 14,085: 281.7, and 225.2 of them land); the effects without a
+    /// type never do ([`SimWorld::tick_landing`])
     fn armor_against(&self, rule: &StatusEffectRule) -> Option<DamageCategory> {
         (self.hit_amount > 0.0 && !self.given_back).then_some(rule.damage_category)
     }
@@ -625,7 +627,8 @@ impl StatusEffects {
                 }
                 held.source = application.source;
                 held.potency = application.potency;
-                // Inferred: an area without a hit leaves that of the hit before it
+                // Inferred: an area without a hit (the sandworm's acid pool) leaves that of the
+                // hit before it
                 if application.hit_amount > 0.0 {
                     held.hit_amount = application.hit_amount;
                     held.given_back = application.given_back;
