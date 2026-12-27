@@ -1762,9 +1762,7 @@ fn position([x, y, z]: [f32; 3]) -> Position {
 /// (or of a shape not read) detects within `radius_m` of its place.
 ///
 /// A player is in a volume with its feet or with the middle of its body
-/// ([`BODY_MIDDLE_M`]; **Inferred**: a volume detects a body, not a point. Retail
-/// `99a_msq_03_climbarcturus` fits both: the cylinder of `99A_Enc_MSQ_09_Torment` has its
-/// bottom at the floor, z 153.84, and started with the feet at 154.06, not at 152.48).
+/// ([`BODY_MIDDLE_M`]; **Inferred**: a volume detects a body, not a point).
 fn detects(encounter: &Encounter, at: Position, radius_m: f32) -> bool {
     // A key arena waits for its group in the volume the group starts it from: its interact stands
     // outside its fight's bounds.
@@ -6164,14 +6162,14 @@ mod tests {
         );
     }
 
-    /// Build 25810808 `99A_Enc_MSQ_09_Torment`: an upright cylinder from the tower top's floor
-    /// (z 153.84) 10 m up. A player on that floor is in it by its body; one on the ring 2.3 m
-    /// lower is not. The plan of its fight names its heights.
+    /// Build 25810808 `99A_Enc_MSQ_09_Torment`: an upright cylinder 10 m high with its middle on
+    /// the tower top's floor (z 153.84). The plan of its fight names its heights.
     #[test]
-    fn an_upright_cylinder_volume_has_levels_and_detects_a_body_on_its_floor() {
+    fn an_upright_cylinder_volume_has_levels_and_detects_a_body_between_them() {
         const FLOOR_M: f32 = 153.844;
         const HALF_HEIGHT_M: f32 = 5.0;
         const RING_M: f32 = 151.5;
+        const UNDER_M: f32 = 147.0;
         let at = |z: f32| Position {
             x: PLACE[0],
             y: PLACE[1],
@@ -6180,7 +6178,7 @@ mod tests {
         let mut place = nw_world::collision::IDENTITY_AFFINE;
         place[0][3] = PLACE[0];
         place[1][3] = PLACE[1];
-        place[2][3] = FLOOR_M + HALF_HEIGHT_M;
+        place[2][3] = FLOOR_M;
         let encounter = Encounter {
             position: [PLACE[0], PLACE[1], FLOOR_M],
             detector: Some(nw_world::dungeon_scripts::Detector {
@@ -6195,16 +6193,14 @@ mod tests {
         };
         let (low, high) = volume_levels(&encounter).expect("levels");
         assert!(
-            (low - FLOOR_M).abs() < 1e-3 && (high - FLOOR_M - 2.0 * HALF_HEIGHT_M).abs() < 1e-3
+            (low + HALF_HEIGHT_M - FLOOR_M).abs() < 1e-3
+                && (high - HALF_HEIGHT_M - FLOOR_M).abs() < 1e-3
         );
         assert!(
-            detects(&encounter, at(FLOOR_M - 0.01), RADIUS_M),
-            "feet on the floor"
+            detects(&encounter, at(RING_M), RADIUS_M),
+            "on the ring under the floor"
         );
-        assert!(
-            !detects(&encounter, at(RING_M), RADIUS_M),
-            "on the ring under it"
-        );
+        assert!(!detects(&encounter, at(UNDER_M), RADIUS_M), "under it");
         assert_eq!(volume_levels(&boss_encounter()), None, "no cylinder");
     }
 
