@@ -249,10 +249,12 @@ pub struct BasicAttack {
     #[serde(default)]
     pub can_transition_ms: Option<u64>,
     /// The ranged clips, else the cast clips, of its fragment when one has a named `Condition`
-    /// that reads the character's state, in file order (a clip without one is a `True` case): it
-    /// hits as the first whose condition holds as it starts, and not at all when none holds
-    /// ([`BasicAttack::pick_case`]); its own row, hit and shot are the first case's. Empty: it
-    /// always hits as its row and hit say. Observed (`player_bow.adb`, build 25810808):
+    /// that reads the character's state or they say different hits, in file order (a clip without
+    /// a condition is a `True` case): it hits as the first whose condition holds as it starts,
+    /// and not at all when none holds ([`BasicAttack::pick_case`]); its own row, hit and shot are
+    /// the first case's. A script's shot takes the case of the row it names
+    /// ([`crate::script_hits::ScriptHits::shot`]). Empty: it always hits as its row and hit say.
+    /// Observed (`player_bow.adb`, build 25810808):
     /// `Ability_Bow_ExplosiveArrow` casts `Spell_Ability_Bow_Explosive_Base` on
     /// `Bow_ExplosiveArrow_NoUpgrade` (`Ability_Bow_SplinterShot` active, not
     /// `Upgrade_Bow_SplinterShot_FiveA`) and `Spell_Ability_Bow_Explosive_Upgrade` on
