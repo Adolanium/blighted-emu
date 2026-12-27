@@ -34,6 +34,7 @@ pub mod effect_areas;
 pub mod encounter_slices;
 pub mod error;
 pub mod extra_members;
+pub mod fight_report;
 mod gatherable_states;
 pub mod hit_volumes;
 pub mod install_build;

@@ -76,6 +76,7 @@ use crate::creature_animations::{
     ammo_item, item_weapons, read_databases, read_entries, slice_character, text_of, weapon_item,
 };
 use crate::error::ToolError;
+use crate::fight_report::{FightGap, RemovedMoves, fight_gap};
 use crate::later_tree_changes::{LaterChangeError, make_later_changes};
 use crate::level_doors::replica_index;
 use crate::melee_shapes::{RootPath, root_path_on};
@@ -369,6 +370,12 @@ pub struct AiDataReport {
     pub timed_variants: usize,
     /// Trees a slice names that Server.pak does not have, with the slices that name them.
     pub missing_trees: BTreeMap<String, BTreeSet<String>>,
+    /// Creatures without a Server.pak tree that got one of ours.
+    pub filled_trees: usize,
+    /// The moves that the filters of our trees took from a creature, by slice.
+    pub removed_moves: BTreeMap<String, RemovedMoves>,
+    /// The creatures that cannot fight, by what they lack.
+    pub fight_gaps: BTreeMap<FightGap, BTreeSet<String>>,
     /// CAGE tasks a slice's tree runs that its grid has no action for, by slice.
     pub missing_tasks: BTreeMap<String, BTreeSet<String>>,
     /// Clips whose length is Unknown, with the reason.
@@ -2368,7 +2375,7 @@ pub fn build_ai_data(
         }
     }
     let wipes = Wipes::of(&CombatSource::from_tables(content), abilities);
-    fill_missing_trees(
+    let filled = fill_missing_trees(
         &mut decoder,
         &mut archetypes,
         &grids,
@@ -2379,6 +2386,8 @@ pub fn build_ai_data(
         path: "stand-in".to_owned(),
         source,
     })?;
+    report.filled_trees = filled.filled;
+    report.removed_moves = filled.removed;
     let profile_assets = decoder
         .targeting_profiles()
         .chain(archetypes.iter().filter_map(|arch| arch.targeting_profile))
@@ -2400,6 +2409,7 @@ pub fn build_ai_data(
             let tree = reference.tree?;
             trees.trees[tree as usize].root
         });
+        let mut all_kinds = Vec::new();
         for root in roots {
             let kinds = tree_nodes(&trees.nodes, &trees.child_ids, root);
             for key in plan_facts(&kinds) {
@@ -2417,6 +2427,17 @@ pub fn build_ai_data(
                         .insert(trees.names[task as usize].clone());
                 }
             }
+            all_kinds.extend(kinds);
+        }
+        let name_of = |id: NameId| trees.names[id as usize].as_str();
+        let grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
+        let own = (grid, builder.actions.as_slice());
+        // a farm animal or a player names no tree
+        if !archetype.trees.is_empty()
+            && let Some(gap) = fight_gap(&name_of, archetype, &all_kinds, own)
+        {
+            let slice = name_of(archetype.slice).to_owned();
+            report.fight_gaps.entry(gap).or_default().insert(slice);
         }
     }
     let mut creature_list = Vec::new();

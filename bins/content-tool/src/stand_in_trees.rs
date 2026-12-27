@@ -22,7 +22,7 @@
 //!   it). Its place in the selector is Inferred. The branch stays inside the officer's own
 //!   `CloseRange` condition (target within 3 m): the slam does not move him in.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nw_ai::classes::{Class, class_of};
 use nw_ai::data::{Archetype, CageAction, DamageTableRows, Grid, ProcWindow};
@@ -35,6 +35,7 @@ use nw_ai::node::{
 use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
+use crate::fight_report::{Removal, RemovedMoves, strikes};
 use crate::measured_fights::{
     AtRandomPlayer, FightPhase, Interlude, Mark, MeasuredAttack, MeasuredFight, MeasuredRound,
     interlude, measured_fight, timed_rounds,
@@ -611,18 +612,19 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 ///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
 ///    creature families; `damage_tables`: the rows of each slice damage table).
 ///
-/// Returns the number of archetypes that received a tree.
+/// Returns the count of the archetypes that received a tree, and the moves that the filters took
+/// from each creature.
 ///
 /// # Errors
 ///
 /// Returns [`DecodeError`] when the node arena is full.
-pub fn fill_missing_trees(
+pub(crate) fn fill_missing_trees(
     decoder: &mut TreeDecoder,
     archetypes: &mut [Archetype],
     grids: &[Grid],
     actions: &[CageAction],
     (damage_tables, wipes): (&[DamageTableRows], &Wipes),
-) -> Result<usize, DecodeError> {
+) -> Result<FilledTrees, DecodeError> {
     let rows_of_table: HashMap<NameId, HashSet<String>> = damage_tables
         .iter()
         .map(|table| {
@@ -635,6 +637,7 @@ pub fn fill_missing_trees(
         })
         .collect();
     let mut filled = 0;
+    let mut removed = BTreeMap::new();
     for archetype in archetypes.iter_mut() {
         let Some(first_path) = archetype
             .trees
@@ -655,15 +658,15 @@ pub fn fill_missing_trees(
             .map(|tag| decoder.name(*tag))
             .collect();
         let grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
-        let fight =
-            measured_fight(&first_path, |tag| default_tags.contains(&tag)).filter(|fight| {
-                grid.is_some_and(|grid| {
-                    fight.attacks.is_empty()
-                        || fight.attacks.iter().any(|attack| {
-                            playable_attack(decoder, archetype, (grid, actions), attack).is_some()
-                        })
-                })
-            });
+        let measured = measured_fight(&first_path, |tag| default_tags.contains(&tag));
+        let fight = measured.filter(|fight| {
+            grid.is_some_and(|grid| {
+                fight.attacks.is_empty()
+                    || fight.attacks.iter().any(|attack| {
+                        playable_attack(decoder, archetype, (grid, actions), attack).is_some()
+                    })
+            })
+        });
         if fight.is_none()
             && let Some((_, sibling)) = SIBLING_TREES
                 .iter()
@@ -685,18 +688,70 @@ pub fn fill_missing_trees(
         let table_rows = archetype
             .damage_table_id
             .and_then(|table| rows_of_table.get(&table));
+        let mut moves = unplayed_moves(
+            decoder,
+            archetype,
+            (grid, actions),
+            measured.map_or(&[], |fight| fight.attacks),
+            measured.map_or_else(|| timed_rounds(&first_path), |fight| fight.rounds),
+        );
         if let Some(tree_index) = build_grid_tree(
             decoder,
             archetype,
             (grid, table_rows),
             (actions, wipes),
             (&first_path, fight),
+            &mut moves,
         )? {
             archetype.trees[0].tree = Some(tree_index);
             filled += 1;
         }
+        if !moves.is_empty() {
+            removed.insert(decoder.name(archetype.slice).to_owned(), moves);
+        }
     }
-    Ok(filled)
+    Ok(FilledTrees { filled, removed })
+}
+
+/// what [`fill_missing_trees`] did
+#[derive(Debug)]
+pub(crate) struct FilledTrees {
+    pub filled: usize,
+    /// by slice
+    pub removed: BTreeMap<String, RemovedMoves>,
+}
+
+/// the moves of a measured fight that its creature does not get
+fn unplayed_moves(
+    decoder: &TreeDecoder,
+    archetype: &Archetype,
+    grid: (&Grid, &[CageAction]),
+    attacks: &[MeasuredAttack],
+    rounds: &[MeasuredRound],
+) -> RemovedMoves {
+    let slice = decoder.name(archetype.slice);
+    let mut removed = RemovedMoves::new();
+    let mut remove = |why, tasks: &[&str]| {
+        removed.entry(why).or_default().insert(tasks.join(" + "));
+    };
+    for attack in attacks {
+        if attack.tasks.iter().any(|task| never_picked(slice, task)) {
+            remove(Removal::NeverSeen, attack.tasks);
+        } else if playable_attack(decoder, archetype, grid, attack).is_none() {
+            remove(Removal::Unplayable, attack.tasks);
+        }
+    }
+    for wanted in rounds.iter().flat_map(|round| round.moves) {
+        let mut tasks = wanted.tasks.to_vec();
+        if let Some(then) = &wanted.then {
+            tasks.extend(then.tasks);
+            tasks.extend(then.ends.iter().map(|(task, _)| *task));
+        }
+        if playable_tasks(decoder, archetype, grid, &tasks).is_none() {
+            remove(Removal::Unplayable, &tasks);
+        }
+    }
+    removed
 }
 
 /// the tree of the torrent: the walk of [`SWARM_TREE`] at [`TORRENT_MPS`]; `None` without that tree
@@ -723,6 +778,7 @@ struct GridAttacks {
     melee: Vec<NameId>,
     ranged_or_spell: Vec<NameId>,
     melee_range_m: f32,
+    removed: RemovedMoves,
 }
 
 /// Whether a `CAGE-Damage` clip of `windows` names a row that the creature's damage table, of
@@ -773,6 +829,8 @@ fn discover_grid_attacks(
     let mut melee = Vec::new();
     let mut ranged_or_spell = Vec::new();
     let mut max_reach: f32 = 0.0;
+    let mut removed = RemovedMoves::new();
+    let name_of = |id| decoder.name(id);
 
     for &(task_id, action_index) in &grid.tasks {
         let Some(action) = actions.get(action_index as usize) else {
@@ -782,17 +840,35 @@ fn discover_grid_attacks(
         if list_lower.contains(BASEAI_LIST_MARKER) {
             continue;
         }
+        let windows = windows_of(action, &has_tag);
+        let attacks = windows.as_ref().map_or_else(
+            || {
+                let every = action.variants.iter().flat_map(|variant| &variant.windows);
+                strikes(&name_of, &every.collect::<Vec<_>>())
+            },
+            |windows| strikes(&name_of, windows),
+        );
+        let mut remove = |why| {
+            if attacks {
+                let moves = removed.entry(why).or_default();
+                moves.insert(decoder.name(task_id).to_owned());
+            }
+        };
         let task_lower = decoder.name(task_id).to_lowercase();
         if no_standalone_attack(&task_lower) {
+            remove(Removal::NoPick);
             continue;
         }
-        let Some(all_windows) = windows_of(action, &has_tag) else {
+        let Some(all_windows) = windows else {
+            remove(Removal::OtherTags);
             continue;
         };
-        if wipes.any_in(|id| decoder.name(id), &all_windows, table) {
+        if wipes.any_in(name_of, &all_windows, table) {
+            remove(Removal::Wipe);
             continue;
         }
         if table_rows.is_some_and(|rows| strikes_outside_table(decoder, &all_windows, rows)) {
+            remove(Removal::OtherTable);
             continue;
         }
         let mut has_damage = false;
@@ -837,6 +913,9 @@ fn discover_grid_attacks(
         // Its reach still counts: the aggressor starts its near axe strikes up to 4.8 m away
         // (Observed, 17 in retail), farther than each of them reaches.
         let picked = !never_picked(decoder.name(archetype.slice), decoder.name(task_id));
+        if !picked {
+            remove(Removal::NeverSeen);
+        }
         if has_ranged || has_spell {
             ranged_or_spell.extend(picked.then_some(task_id));
         } else if has_damage {
@@ -856,6 +935,7 @@ fn discover_grid_attacks(
         melee,
         ranged_or_spell,
         melee_range_m,
+        removed,
     }
 }
 
@@ -1697,12 +1777,16 @@ fn build_grid_tree(
     (grid, table_rows): (&Grid, Option<&HashSet<String>>),
     (actions, wipes): (&[CageAction], &Wipes),
     (missing_path, fight): (&str, Option<&MeasuredFight>),
+    removed: &mut RemovedMoves,
 ) -> Result<Option<u32>, DecodeError> {
-    let attacks = if fight.is_some() {
+    let mut attacks = if fight.is_some() {
         GridAttacks::default()
     } else {
         discover_grid_attacks(decoder, archetype, (grid, table_rows), (actions, wipes))
     };
+    for (why, mut moves) in std::mem::take(&mut attacks.removed) {
+        removed.entry(why).or_default().append(&mut moves);
+    }
     if fight.is_none() && attacks.melee.is_empty() && attacks.ranged_or_spell.is_empty() {
         return Ok(None);
     }
@@ -2306,7 +2390,9 @@ fn default_strafe(
 }
 
 #[cfg(test)]
-mod unit_tests {
+pub(crate) mod unit_tests {
+    use std::collections::BTreeSet;
+
     use nw_ai::data::{
         AiData, Archetype, CageAction, FragmentLength, FragmentVariant, Grid, NavConfig,
         OutOfReach, ProcWindow, TreeRef,
@@ -2317,7 +2403,7 @@ mod unit_tests {
     use super::*;
     use crate::measured_fights::{AttackTime, MeasuredAttack, RoundMove};
 
-    fn empty_archetype(
+    pub(crate) fn empty_archetype(
         decoder: &mut TreeDecoder,
         slice: &str,
         tree_path: &str,
@@ -2399,7 +2485,7 @@ mod unit_tests {
         }
     }
 
-    fn make_action(
+    pub(crate) fn make_action(
         decoder: &mut TreeDecoder,
         list: &str,
         name: &str,
@@ -2504,6 +2590,11 @@ mod unit_tests {
         kept.sort_unstable();
         assert_eq!(melee, kept, "the beam is another family's strike");
         assert_eq!(
+            attacks.removed.keys().copied().collect::<Vec<_>>(),
+            [Removal::OtherTable],
+            "the build names it"
+        );
+        assert_eq!(
             attacks.ranged_or_spell,
             [shot_task],
             "a shot's row is left alone"
@@ -2546,6 +2637,11 @@ mod unit_tests {
         let hercyne = attacks_of("rat/wildlife_rat_hercynerat.dynamicslice");
         assert_eq!(plague.melee.len(), 2);
         assert_eq!(hercyne.melee, [slash_task]);
+        assert!(plague.removed.is_empty());
+        assert_eq!(
+            hercyne.removed[&Removal::NeverSeen],
+            BTreeSet::from(["Attack_BigBite_CAGE_Task".to_owned()])
+        );
         let lost_m = plague.melee_range_m - hercyne.melee_range_m;
         assert!(lost_m.abs() < f32::EPSILON, "{lost_m} m of its reach");
     }
@@ -2691,7 +2787,7 @@ mod unit_tests {
             (&[], &Wipes::default()),
         )
         .expect("fill missing trees");
-        assert_eq!(filled, 4);
+        assert_eq!(filled.filled, 4);
         assert!(archetypes[4].trees[0].tree.is_some());
         assert_ne!(
             archetypes[4].trees[0].tree, waiting,
@@ -3478,7 +3574,10 @@ mod unit_tests {
         )
         .expect("fill missing trees");
         let (index, root) = decoder.tree_by_path(TORRENT_TREE).expect("its tree");
-        assert_eq!((filled, archetypes[0].trees[0].tree), (1, Some(index)));
+        assert_eq!(
+            (filled.filled, archetypes[0].trees[0].tree),
+            (1, Some(index))
+        );
         let NodeKind::Navigation(own) =
             &decoder.node_of(root.expect("a root")).expect("a node").kind
         else {
@@ -3529,7 +3628,7 @@ mod unit_tests {
             (&[], &Wipes::default()),
         )
         .expect("fill missing trees");
-        assert_eq!(filled, 1);
+        assert_eq!(filled.filled, 1);
         assert_eq!(
             archetypes[0].trees[0].tree,
             decoder.tree_by_path(BASE_TREE).map(|(index, _)| index)

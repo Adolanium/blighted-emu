@@ -38,6 +38,7 @@ use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts}
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::encounter_slices::build_encounter_slices;
 use content_tool::error::ToolError;
+use content_tool::fight_report::FightGap;
 use content_tool::hit_volumes::write_hit_volumes;
 use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
@@ -1904,6 +1905,31 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
     );
     for (tree, slices) in report.missing_trees.iter().take(SHOWN_AI_GAPS) {
         println!("  {tree}: {} slices", slices.len());
+    }
+    println!("creatures with a tree of ours: {}", report.filled_trees);
+    println!(
+        "creatures that lost moves to our filters: {}",
+        report.removed_moves.len()
+    );
+    for (slice, moves) in &report.removed_moves {
+        println!("  {slice}");
+        for (why, tasks) in moves {
+            let tasks: Vec<&str> = tasks.iter().map(String::as_str).collect();
+            println!("    {}: {}", why.reason(), tasks.join(", "));
+        }
+    }
+    for (gap, slices) in &report.fight_gaps {
+        let what = match gap {
+            FightGap::NoTree => "HAS NO TREE",
+            FightGap::NoAttack => "HAS NO ATTACK IN ITS TREE",
+            FightGap::Harmless => {
+                println!("creatures with no attack in their grid: {slices:?}");
+                continue;
+            }
+        };
+        for slice in slices {
+            println!("WARNING: {slice} {what}");
+        }
     }
     println!(
         "slices whose tree runs a task their grid lacks: {}",

@@ -57,7 +57,9 @@ pub struct Mark {
 /// What a move goes on with: from a mark, at one random player.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtRandomPlayer {
+    /// where it goes before
     pub from_mark: Mark,
+    /// the first tasks, all at that player
     pub tasks: &'static [&'static str],
     /// The last task: the first one whose most distance to that player holds as its turn comes.
     pub ends: &'static [(&'static str, f32)],
@@ -79,6 +81,7 @@ pub struct RoundMove {
     /// its own run setting for a move that goes to another random player with each part after the
     /// first; `None`: at its own target with the run of its chase
     pub leap_nav: Option<&'static str>,
+    /// what follows the tasks
     pub then: Option<AtRandomPlayer>,
 }
 
