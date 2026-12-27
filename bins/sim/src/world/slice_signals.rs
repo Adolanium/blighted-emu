@@ -119,6 +119,10 @@ pub(super) struct Bringer {
     pub(super) alone: bool,
     /// the root whose stages bring it
     pub(super) stage_of: Option<u64>,
+    /// a shot of `sender` left it: one that ends by itself stands on when that dies
+    pub(super) landed: bool,
+    /// it goes that long after it came, if not before
+    pub(super) lasts_ms: Option<u64>,
 }
 
 impl Bringer {
@@ -130,6 +134,8 @@ impl Bringer {
             by: None,
             alone: false,
             stage_of: None,
+            landed: false,
+            lasts_ms: None,
         }
     }
 
@@ -1064,11 +1070,10 @@ impl SimWorld {
             count = count.min(u32::try_from(places.len()).unwrap_or(u32::MAX));
         }
         let bringer = Bringer {
-            sender: thing.sender,
-            owner: thing.sender,
             by: (!spawn.stays).then_some(thing.number),
             alone,
             stage_of: thing.stage_of,
+            ..Bringer::mob(thing.sender)
         };
         let slices: Vec<&SignalChoice> = spawn.choices().collect();
         let mut free = Vec::new();
@@ -1121,6 +1126,8 @@ impl SimWorld {
             by,
             alone,
             stage_of,
+            landed,
+            lasts_ms,
         } = bringer;
         let (at, yaw_rad) = place;
         let stands = [at.x, at.y, at.z];
@@ -1131,9 +1138,14 @@ impl SimWorld {
         let signals = signals.unwrap_or_default();
         let mut thing = SignalThing::new(number, Arc::clone(&signals), place, (sender, by), now_ms);
         thing.of_mob = of_mob;
-        thing.alone = alone;
+        let ends = signals.loads.gone_ms.is_some() || lasts_ms.is_some();
+        thing.alone = alone || (landed && ends);
         thing.stage_of = stage_of;
         thing.start(Source::Loads, &signals.loads, now_ms);
+        if let Some(lasts_ms) = lasts_ms {
+            let goes_ms = now_ms.saturating_add(lasts_ms);
+            thing.owe(Source::Loads, goes_ms, Deed::Gone);
+        }
         self.signal_things.push(thing);
         Some(number)
     }
@@ -2085,6 +2097,54 @@ mod tests {
             left(|world| world.end_signals_of(mob_entity(0), NOW + 2 * TICK_MS)),
             0
         );
+    }
+
+    /// retail: a poison cloud goes 3.0 s after it came, with its arrow and not by its slice; the
+    /// pool of an explosive arrow stood on after its archer (956); the dust of a ball has no end of
+    /// its own and goes with its mob. a reset takes them all
+    #[test]
+    fn what_a_shot_leaves_ends_by_itself_or_with_its_shot() {
+        const CLOUD: &str = "slices/characters/bt/poison_cloud.dynamicslice";
+        const DUST: &str = "slices/vfx/dust_explosion_01.dynamicslice";
+        const SLICE_MS: u64 = 30_000;
+        const SHOT_MS: u64 = 3_000;
+        let boss = mob_entity(0);
+        let world_of = || {
+            let goes = serde_json::json!({ "loads": { "gone_ms": SLICE_MS } });
+            let mut world = world_with(&[(CLOUD, goes), (DUST, serde_json::json!({}))]);
+            let things = [([1; 16], Some(SHOT_MS)), ([1; 16], None), ([2; 16], None)];
+            for (asset, lasts_ms) in things {
+                let bringer = Bringer {
+                    landed: true,
+                    lasts_ms,
+                    ..Bringer::mob(boss)
+                };
+                assert!(world.bring_thing(&asset, (MOB_AT, 0.0), bringer, NOW));
+            }
+            world
+        };
+        let mut world = world_of();
+        let numbers: Vec<u64> = world.signal_things.iter().map(|own| own.number).collect();
+        let stand = |world: &SimWorld| -> Vec<bool> {
+            let numbers = numbers.iter();
+            numbers
+                .map(|number| world.encounter_objects.stands(*number))
+                .collect()
+        };
+        world.run_slice_signals(NOW + SHOT_MS - 1);
+        assert_eq!(stand(&world), [true, true, true]);
+        let mob = world.mobs.get_mut(boss).expect("the boss");
+        mob.health.take(u32::MAX);
+        world.run_slice_signals(NOW + SHOT_MS - 1);
+        assert_eq!(stand(&world), [true, true, false]);
+        world.run_slice_signals(NOW + SHOT_MS);
+        assert_eq!(stand(&world), [false, true, false]);
+        world.run_slice_signals(NOW + SLICE_MS);
+        assert_eq!(stand(&world), [false, false, false]);
+
+        let mut world = world_of();
+        world.end_signals_of(boss, NOW + 1);
+        assert!(world.signal_things.is_empty());
     }
 
     /// a boss brings three things. his clip lets the oldest go, and the tombstone of the cryptkeeper

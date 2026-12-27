@@ -35,9 +35,9 @@ use nw_ai::data::{
     AiData, AmmoPlace, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction,
     CageCondition, Completion, Creature, CreatureAmmo, DamageTableRows, DelayedEvent,
     EffectActivity, EntityTrigger, FacingLength, FacingMode, FragmentCase, FragmentLength,
-    FragmentVariant, Grid, NavConfig, OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact,
-    ProjectileSlice, RangedAttack, RangedAttackStream, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION,
-    SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    FragmentVariant, Grid, Landing, NavConfig, OutOfReach, ProcWindow, ProjectileEntity,
+    ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream, SPAWN_SLICE_CLIP,
+    SPAWN_SLICE_CONDITION, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -89,7 +89,7 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
-use self::brought::{brought_things, comes_with, hit_thing, landing_thing};
+use self::brought::{brought_things, comes_with, hit_thing, landing_thing, takes_hit_along};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
     LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_slices,
@@ -2801,11 +2801,22 @@ fn thinking_things() -> impl Iterator<Item = &'static TreeThing> {
     TREE_THINGS.iter().filter(|thing| thing.thinks)
 }
 
-/// The asset GUID of each of the dynamic slices `paths` in the asset catalog of `source`; a
-/// catalog that cannot be read is listed in the report and gives none.
+/// The asset GUID of each of the dynamic slices `paths` in the asset catalog of `source`
+/// ([`catalog_slices`]).
 fn slice_assets(
     source: &GameSource,
     paths: &BTreeSet<String>,
+    report: &mut AiDataReport,
+) -> Result<HashMap<String, [u8; 16]>, ToolError> {
+    let mut assets = catalog_slices(source, report)?;
+    assets.retain(|path, _| paths.contains(path));
+    Ok(assets)
+}
+
+/// The asset GUID of each dynamic slice in the asset catalog of `source`, by its pak path; a
+/// catalog that cannot be read is listed in the report and gives none.
+fn catalog_slices(
+    source: &GameSource,
     report: &mut AiDataReport,
 ) -> Result<HashMap<String, [u8; 16]>, ToolError> {
     let mut catalog = None;
@@ -2833,10 +2844,7 @@ fn slice_assets(
     };
     Ok(assets
         .into_iter()
-        .filter_map(|(path, (guid, _))| {
-            let path = path.to_lowercase();
-            paths.contains(&path).then_some((path, guid))
-        })
+        .map(|(path, (guid, _))| (path.to_lowercase(), guid))
         .collect())
 }
 
@@ -2922,7 +2930,11 @@ fn ranged_shots(
             (Vec::new(), Vec::new())
         }
     };
-    let assets = slice_assets(source, &slice_paths, report)?;
+    let assets = catalog_slices(source, report)?;
+    let path_of: HashMap<[u8; 16], &str> = assets
+        .iter()
+        .map(|(path, asset)| (*asset, path.as_str()))
+        .collect();
     let mut flights = Vec::new();
     let mut projectiles = Vec::new();
     for path in &slice_paths {
@@ -2952,65 +2964,52 @@ fn ranged_shots(
                 .insert(path.clone(), "not in the asset catalog".to_owned());
             continue;
         };
-        let ownership = replicated(&root, &OWNERSHIP);
         let lands = landing_thing(&root).unwrap_or_else(|error| {
             let what = format!("{path}: what lands");
             report.skipped.insert(what, error.to_string());
             None
         });
-        projectiles.push((
-            path.clone(),
-            *asset,
-            (component, stuck_s),
-            ownership,
-            impact,
+        // the path beside an asset can be an old one (the fireball of the mammoth)
+        let hit = impact.map(|hit| {
+            let path = path_of.get(&hit.guid);
+            let path = path.map_or(hit.path, |path| (*path).to_owned());
+            let hit = Landing {
+                asset: hit.guid,
+                goes_with_shot: takes_hit_along(&root),
+            };
+            (path, hit)
+        });
+        let entity = ProjectileEntity {
+            slice: decoder.intern(path),
+            asset: *asset,
+            projectile_component: component,
+            stuck_lifetime_s: stuck_s,
+            ownership_component: replicated(&root, &OWNERSHIP),
+            impact: None,
             lands,
-        ));
+        };
+        projectiles.push((entity, hit));
     }
+    let is_blast = |(path, hit): &&(String, Landing)| hit_thing(path, *hit).is_none();
     let impact_paths: HashSet<String> = projectiles
         .iter()
-        .filter_map(|(_, _, _, _, impact, _)| impact.as_ref().map(|impact| impact.path.clone()))
+        .filter_map(|(_, hit)| hit.as_ref().filter(is_blast))
+        .map(|(path, _)| path.clone())
         .collect();
     let impact_bytes = read_entries(source, &impact_paths)?;
     let mut entities = Vec::new();
-    for (path, asset, component, ownership_component, impact, lands) in projectiles {
-        let (projectile_component, stuck_lifetime_s) = component;
-        let on_hit = impact
-            .as_ref()
-            .and_then(|hit| hit_thing(&hit.path, hit.guid));
-        let mut brought_by_impact = None;
-        let impact = impact.and_then(|impact| {
-            let root = impact_bytes
-                .get(&impact.path)
-                .ok_or_else(|| "not in the paks".to_owned())
-                .and_then(|bytes| slice_root(bytes));
-            match root {
-                Ok(root) => {
-                    brought_by_impact = comes_with(&root).unwrap_or_else(|error| {
-                        let what = format!("{}: what comes", impact.path);
-                        report.skipped.insert(what, error.to_string());
-                        None
-                    });
-                    projectile_impact(decoder, &root, impact.guid)
-                }
-                Err(reason) => {
-                    report.skipped.insert(impact.path, reason);
-                    None
-                }
+    for (mut entity, hit) in projectiles {
+        if let Some((path, hit)) = hit {
+            // a thing does by itself all that its slice does, its hits too
+            let thing = hit_thing(&path, hit);
+            if thing.is_none() {
+                let (impact, brought) = blast_of(decoder, (&path, hit), &impact_bytes, report);
+                entity.impact = impact;
+                entity.lands = entity.lands.or(brought);
             }
-        });
-        entities.push(ProjectileEntity {
-            slice: decoder.intern(&path),
-            asset,
-            projectile_component,
-            stuck_lifetime_s,
-            ownership_component,
-            // a hit that hurts nobody shows its thing
-            lands: lands
-                .or(on_hit.filter(|_| impact.is_none()))
-                .or(brought_by_impact),
-            impact,
-        });
+            entity.lands = entity.lands.or(thing);
+        }
+        entities.push(entity);
     }
     report.ranged_attacks = attacks.len();
     report.projectile_slices = flights.len();
@@ -3021,6 +3020,38 @@ fn ranged_shots(
         flights,
         entities,
     })
+}
+
+/// the hit of the slice `path` of asset `hit`, which is no thing, and what comes with it, from
+/// `bytes`, those of the slices by path
+fn blast_of(
+    decoder: &mut TreeDecoder,
+    (path, hit): (&str, Landing),
+    bytes: &HashMap<String, Vec<u8>>,
+    report: &mut AiDataReport,
+) -> (Option<ProjectileImpact>, Option<Landing>) {
+    let root = bytes
+        .get(path)
+        .ok_or_else(|| "not in the paks".to_owned())
+        .and_then(|bytes| slice_root(bytes));
+    let root = match root {
+        Ok(root) => root,
+        Err(reason) => {
+            report.skipped.insert(path.to_owned(), reason);
+            return (None, None);
+        }
+    };
+    let brought = comes_with(&root).unwrap_or_else(|error| {
+        let what = format!("{path}: what comes");
+        report.skipped.insert(what, error.to_string());
+        None
+    });
+    let impact = projectile_impact(decoder, &root, hit.asset);
+    if impact.is_none() && brought.is_none() {
+        let reason = "a shot brings it, and it neither hurts nor is a known thing".to_owned();
+        report.skipped.insert(path.to_owned(), reason);
+    }
+    (impact, brought)
 }
 
 /// The rows of each of the damage tables `sheets`, once per unique id.

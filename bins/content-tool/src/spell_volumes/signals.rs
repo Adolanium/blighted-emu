@@ -66,6 +66,25 @@ enum Reads {
     Whole,
 }
 
+/// whether what the spawner among `parts`, those of one entity, brought goes as its slice goes. the
+/// settings of a spawner say it (`m_destroySpawnsOnDestroyed`), and a prefab spawner without them
+/// says it itself (`m_removeWhenSpawnerDestroyed`).
+///
+/// Observed (retail): the mines of the restless priest outlive their spawner, the gas of a tissue
+/// its tissue and the pool of a bite its chomp; the targets of the sandworm go with their master,
+/// and the trap, the shield and the orb of Yonas with his root
+pub(crate) fn takes_its_spawns(parts: &[SlicePart<'_>]) -> bool {
+    let settings = parts
+        .iter()
+        .find(|part| part.class == SPAWNER_SETTINGS_TYPE);
+    match settings {
+        Some(settings) => settings.flag("m_destroySpawnsOnDestroyed"),
+        None => parts
+            .iter()
+            .any(|part| part.flag("m_removeWhenSpawnerDestroyed")),
+    }
+}
+
 /// the signals of slices, by pak path
 pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
 
@@ -785,25 +804,10 @@ impl SignalReader<'_> {
         of_slices.chain(of_alias).collect()
     }
 
-    /// whether what the spawner in `entity` brought stays as the slice goes. the settings of a
-    /// spawner say it (`m_destroySpawnsOnDestroyed`), and a prefab spawner without them says it
-    /// itself (`m_removeWhenSpawnerDestroyed`).
-    ///
-    /// Observed (retail): the mines of the restless priest outlive their spawner, the gas of a
-    /// tissue its tissue and the pool of a bite its chomp; the targets of the sandworm go with
-    /// their master, and the trap, the shield and the orb of Yonas with his root
+    /// whether what the spawner in `entity` brought stays as the slice goes
     fn leaves_its_spawns(&self, entity: u64) -> bool {
         let own = self.slice.entities.get(&entity);
-        let parts = own.map_or(&[][..], |own| own.parts.as_slice());
-        let settings = parts
-            .iter()
-            .find(|part| part.class == SPAWNER_SETTINGS_TYPE);
-        match settings {
-            Some(settings) => !settings.flag("m_destroySpawnsOnDestroyed"),
-            None => !parts
-                .iter()
-                .any(|part| part.flag("m_removeWhenSpawnerDestroyed")),
-        }
+        !takes_its_spawns(own.map_or(&[][..], |own| own.parts.as_slice()))
     }
 
     /// the round that brings each trigger of an entity again, by the entity and the time of its

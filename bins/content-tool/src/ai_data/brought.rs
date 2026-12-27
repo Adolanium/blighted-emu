@@ -5,7 +5,8 @@
 //! a `SpawnSlice` clip names the slice and the number of one of the places of the creature's own
 //! area spawner, which names no slice. without one (`UseAreaSpawner`) it comes at the creature, as
 //! the halves of the ice dragon. a shot turns a spawner of its slice on where it lands
-//! (`m_onProjectileCollisionEvent`), or names it as what comes of a hit (`m_spawnOnHitAsset`).
+//! (`m_onProjectileCollisionEvent`), or names it as what comes of a hit (`m_spawnOnHitAsset`). the
+//! spawner of the shot says whether that goes with it.
 //!
 //! Observed (retail):
 //! - 968: the acid of the sandworm stood on her places 3 to 8, the master of her targets on 2.
@@ -16,12 +17,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use nw_ai::data::{AiData, BroughtPlace, BroughtThings, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM};
+use nw_ai::data::{
+    AiData, BroughtPlace, BroughtThings, Landing, SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM,
+};
 use nw_ai::value::NameId;
 use nw_content::spell_slices::SliceMark;
 use nw_content::tree_things::{SPAWNED_BY_CODE, comes_as_a_thing, comes_of_a_shot};
 use nw_formats::objectstream::Element;
-use nw_world::level_script::{LevelScriptError, ScriptEntity, pak_path, slice_script};
+use nw_world::level_script::{
+    LevelScriptError, PROJECTILE_COMPONENT_TYPE, ScriptEntity, pak_path, slice_script,
+};
+use nw_world::slice_components::{SlicePart, slice_parts};
 use nw_world::slice_triggers::TriggerEvent;
 
 use super::{AiDataReport, SLICE_OVERRIDE_PARAM, read_entries, slice_assets, slice_root};
@@ -29,13 +35,24 @@ use crate::error::ToolError;
 use crate::player_attacks::RANGED_CLIP;
 use crate::source::GameSource;
 use crate::spell_slices::spawn_marks;
+use crate::spell_volumes::signals::takes_its_spawns;
+
+/// whether what the entity `id` of the slice `root` brings goes with that slice
+fn takes_along(root: &Element, id: u64) -> bool {
+    let parts = slice_parts(root).into_iter();
+    let own: Vec<SlicePart<'_>> = parts.filter(|part| part.entity_id == id).collect();
+    takes_its_spawns(&own)
+}
 
 /// the thing that the shot of slice `root` brings where it lands
-pub(super) fn landing_thing(root: &Element) -> Result<Option<[u8; 16]>, LevelScriptError> {
+pub(super) fn landing_thing(root: &Element) -> Result<Option<Landing>, LevelScriptError> {
     let script = slice_script(root)?;
     let brought = |own: &ScriptEntity| {
         let slice = own.spawner.as_ref()?.slice.as_ref()?;
-        comes_of_a_shot(&pak_path(&slice.path)).then_some(slice.guid)
+        comes_of_a_shot(&pak_path(&slice.path)).then(|| Landing {
+            asset: slice.guid,
+            goes_with_shot: takes_along(root, own.id),
+        })
     };
     let mut landings = script.entities.iter().filter_map(|own| own.collision);
     let turned_on = landings.find_map(|(entity, event)| {
@@ -50,7 +67,7 @@ pub(super) fn landing_thing(root: &Element) -> Result<Option<[u8; 16]>, LevelScr
 
 /// the thing that the slice `root` of a shot's impact brings as it comes: the pellet of the
 /// sandworm
-pub(super) fn comes_with(root: &Element) -> Result<Option<[u8; 16]>, LevelScriptError> {
+pub(super) fn comes_with(root: &Element) -> Result<Option<Landing>, LevelScriptError> {
     let script = slice_script(root)?;
     let mut spawners = script
         .entities
@@ -58,13 +75,25 @@ pub(super) fn comes_with(root: &Element) -> Result<Option<[u8; 16]>, LevelScript
         .filter_map(|own| own.spawner.as_ref());
     Ok(spawners.find_map(|own| {
         let slice = own.slice.as_ref().filter(|_| own.on_initialize)?;
-        comes_of_a_shot(&pak_path(&slice.path)).then_some(slice.guid)
+        comes_of_a_shot(&pak_path(&slice.path)).then_some(Landing {
+            asset: slice.guid,
+            goes_with_shot: false,
+        })
     }))
 }
 
-/// the thing of the slice `path` of asset `guid` that a shot names as what comes of its hit
-pub(super) fn hit_thing(path: &str, guid: [u8; 16]) -> Option<[u8; 16]> {
-    comes_of_a_shot(&pak_path(path)).then_some(guid)
+/// whether what comes of the hit of the shot of slice `root` goes with it: the spawner beside its
+/// projectile says it
+pub(super) fn takes_hit_along(root: &Element) -> bool {
+    let shot = slice_parts(root)
+        .into_iter()
+        .find(|part| part.class == PROJECTILE_COMPONENT_TYPE);
+    shot.is_some_and(|shot| takes_along(root, shot.entity_id))
+}
+
+/// the thing of the slice `path` that a shot names as what comes of its hit, when that is `hit`
+pub(super) fn hit_thing(path: &str, hit: Landing) -> Option<Landing> {
+    comes_of_a_shot(path).then_some(hit)
 }
 
 /// the pak paths of the slices of the creatures of `data`
@@ -175,7 +204,7 @@ pub(super) fn brought_things(
 mod tests {
     use nw_ai::build::Build;
     use nw_ai::data::{FragmentLength, ProcWindow, SPAWN_SLICE_AREA};
-    use nw_world::level_script::{PREFAB_SPAWNER_TYPE, PROJECTILE_COMPONENT_TYPE};
+    use nw_world::level_script::{PREFAB_SPAWNER_TYPE, SPAWNER_SETTINGS_TYPE};
 
     use super::super::tests::asset_value;
     use super::*;
@@ -184,6 +213,11 @@ mod tests {
 
     const TISSUE: &str = "slices/characters/spellslices/fulgoris_unstable_tissue.dynamicslice";
     const ASSET: [u8; 16] = [7; 16];
+    /// what stands on without its shot
+    const STAYS: Landing = Landing {
+        asset: ASSET,
+        goes_with_shot: false,
+    };
     /// `Activate` of an event
     const ACTIVATE: u32 = 2;
 
@@ -220,7 +254,7 @@ mod tests {
     fn a_shot_brings_its_thing_where_it_lands() {
         assert_eq!(
             landing_thing(&shot(TISSUE, ACTIVATE)).expect("a slice"),
-            Some(ASSET)
+            Some(STAYS)
         );
         assert_eq!(
             landing_thing(&shot(TISSUE, ACTIVATE + 1)).expect("a slice"),
@@ -241,7 +275,28 @@ mod tests {
         let waits = element("m_spawnOnTrigger", &[1], Vec::new());
         let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, waits]);
         let ball = slice_of(vec![(1, true, vec![spawner])]);
-        assert_eq!(landing_thing(&ball).expect("a slice"), Some(ASSET));
+        assert_eq!(landing_thing(&ball).expect("a slice"), Some(STAYS));
+    }
+
+    /// `poison_ai_arrow` and the splash of the leviathan take what comes of their hit along, the
+    /// ball of the gorilla leaves its dust
+    #[test]
+    fn a_shot_takes_its_pool_along_as_its_spawner_says() {
+        let shot = |class, rule: &str, goes: u8| {
+            let rule = element(rule, &[goes], Vec::new());
+            let projectile = component(PROJECTILE_COMPONENT_TYPE, 1, Vec::new());
+            let spawner = component(class, 0, vec![rule]);
+            slice_of(vec![(1, true, vec![projectile, spawner])])
+        };
+        for (class, rule) in [
+            (PREFAB_SPAWNER_TYPE, "m_removeWhenSpawnerDestroyed"),
+            (SPAWNER_SETTINGS_TYPE, "m_destroySpawnsOnDestroyed"),
+        ] {
+            assert!(takes_hit_along(&shot(class, rule, 1)), "{rule}");
+            assert!(!takes_hit_along(&shot(class, rule, 0)), "{rule}");
+        }
+        let plain = component(PROJECTILE_COMPONENT_TYPE, 1, Vec::new());
+        assert!(!takes_hit_along(&slice_of(vec![(1, true, vec![plain])])));
     }
 
     /// `sandworm_arenaencounter_wormpellet_projectile_rapid_aoe`
@@ -253,7 +308,7 @@ mod tests {
         let at_once = element("m_spawnOnInitialize", &[1], Vec::new());
         let spawner = component(PREFAB_SPAWNER_TYPE, 0, vec![names, at_once]);
         let aoe = slice_of(vec![(1, true, vec![spawner])]);
-        assert_eq!(comes_with(&aoe).expect("a slice"), Some(ASSET));
+        assert_eq!(comes_with(&aoe).expect("a slice"), Some(STAYS));
         assert_eq!(comes_with(&shot(PELLET, ACTIVATE)).expect("a slice"), None);
     }
 
@@ -261,12 +316,12 @@ mod tests {
     #[test]
     fn a_hit_picture_comes_as_a_thing() {
         const IMPACT: &str = "slices/characters/spellslices/evilknight_firechampion/evil_knight_fire_champion_fireball_impact.dynamicslice";
-        assert_eq!(hit_thing(IMPACT, ASSET), Some(ASSET));
-        assert_eq!(hit_thing(TISSUE, ASSET), Some(ASSET));
+        assert_eq!(hit_thing(IMPACT, STAYS), Some(STAYS));
+        assert_eq!(hit_thing(TISSUE, STAYS), Some(STAYS));
         // the pearl of the empress names a creature
         let pedestal = nw_content::tree_things::LANDING_CREATURES[0];
-        assert_eq!(hit_thing(pedestal, ASSET), Some(ASSET));
-        assert_eq!(hit_thing("slices/a.dynamicslice", ASSET), None);
+        assert_eq!(hit_thing(pedestal, STAYS), Some(STAYS));
+        assert_eq!(hit_thing("slices/a.dynamicslice", STAYS), None);
     }
 
     /// `Attack_EmpowerSpell_Intro` of the ice boss writes the name with backslashes

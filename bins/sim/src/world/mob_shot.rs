@@ -41,6 +41,10 @@
 //! flies straight at the slice's speed (Observed: one retail bomb at 20 m/s down, with the
 //! gravity of 10 of the near end).
 //!
+//! **Landing.** what a shot leaves ([`nw_ai::data::Landing`]) comes where it lands and hurts by
+//! itself. it stands on when its shooter dies; one that goes with its shot ends with the entity of
+//! that. Observed (retail): 6 of 6 pools stood on after their archer, up to 16 s
+//!
 //! **Impact.** A slice that spawns a slice with a damage area where it hits
 //! ([`nw_ai::data::ProjectileImpact`]) explodes where it lands, hit or miss: the impact's entity
 //! (card, ownership, position and its delayed events) spawns there and its row hits each player
@@ -49,12 +53,12 @@
 //! hits of 0); retail sent its explosion's card (`corrupted_miner_bomb_explosion`) 36 to 58 ms
 //! after the one hit the player took of `Drowned_Miner_Bomb_Explosion` (coefficient 1: 295.86,
 //! a fifth of it 60.3 for the grenadier's torch swing, `12a_msq_22` 135.678 s), and 5 misses
-//! each spawned an explosion. Inferred: a player the shot's own hit landed on takes no impact
-//! hit (retail's anchor flew on past the player it hit and landed 5 m away, newchar-retail
-//! 1247.990 s; the sim's shot ends at the player); the impact entity stays until its last
-//! delayed event ends (the slice's `destroy`); an impact's hit needs its mob alive.
+//! each spawned an explosion. a player whom the shot itself hit takes the explosion too: 1,146 of
+//! an ice arrow and 421 of its blast 2 ms later (909), 2,319 twice of a shard spike (1011).
+//! Inferred: the impact entity stays until its last delayed event ends (the slice's `destroy`);
+//! an impact's hit needs its mob alive.
 
-use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
+use nw_ai::data::{DelayedEvent, Landing, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::{Flight, ShapeKind};
 use nw_content::status_effects::RowKey;
 use nw_formats::objectstream::lowercase_crc32;
@@ -105,8 +109,10 @@ pub(super) struct MobShot {
     entity: Option<u64>,
     /// What it spawns and hits with where it lands, and the yaw it flew along.
     impact: Option<(ProjectileImpact, f32)>,
-    /// the asset of the thing that stands where it lands, and that yaw
-    lands: Option<([u8; 16], f32)>,
+    /// what stands where it lands, and that yaw
+    lands: Option<(Landing, f32)>,
+    /// how long its entity stands on once it landed
+    stuck_ms: u64,
 }
 
 /// How a lobbed throw flies ([`lob`]).
@@ -475,6 +481,9 @@ impl SimWorld {
             _ => None,
         };
         let lands = entity.as_ref().and_then(|entity| entity.lands);
+        let stuck_s = entity
+            .as_ref()
+            .map_or(0.0, |entity| entity.stuck_lifetime_s);
         self.mob_shots.push(MobShot {
             mob: intent.mob,
             target: intent.target,
@@ -488,6 +497,7 @@ impl SimWorld {
                 .and_then(|entity| entity.impact)
                 .map(|impact| (impact, yaw_toward(way.muzzle, aim))),
             lands: lands.map(|thing| (thing, yaw_toward(way.muzzle, aim))),
+            stuck_ms: whole_ms(stuck_s).saturating_add(AFTER_END_MS),
         });
     }
 
@@ -605,30 +615,37 @@ impl SimWorld {
                     None => self.shot_entity_impact(entity, None, shot.aim, now_ms),
                 }
             }
+            let leaves = shot.impact.is_some() || shot.lands.is_some();
             let own_hit = met
-                .filter(|_| shot.impact.is_none() || !shot.style.is_harmless())
+                .filter(|_| !(leaves && shot.style.is_harmless()))
                 .and_then(|_| {
                     self.land_mob_hit(shot.target, shot.mob, shot.amount, shot.style, now_ms)
                 });
-            let spared = own_hit
-                .as_ref()
-                .filter(|outcome| matches!(outcome, AttackOutcome::Hit { .. }))
-                .map(|_| shot.target);
             outcomes.extend(own_hit);
-            if let Some((thing, yaw)) = &shot.lands
-                && !self.bring_thing(thing, (shot.aim, *yaw), Bringer::mob(shot.mob), now_ms)
-            {
-                // a creature, as the fiend of the swamp beast's egg
-                let Position { x, y, z } = shot.aim;
-                let z = self.mob_ground.floor_at(x, y, z).unwrap_or(z);
-                let stands = vec![(Position { x, y, z }, *yaw)];
-                self.mobs.bring_out(shot.mob, *thing, stands, now_ms);
+            if let Some((landing, yaw)) = shot.lands {
+                self.leave_landing(&shot, (landing, yaw), now_ms);
             }
             if let Some((impact, yaw)) = &shot.impact {
-                outcomes.extend(self.land_impact(&shot, (impact, *yaw), spared, now_ms));
+                outcomes.extend(self.land_impact(&shot, (impact, *yaw), now_ms));
             }
         }
         outcomes
+    }
+
+    /// `landing` of `shot` comes where that landed, turned to `yaw`
+    fn leave_landing(&mut self, shot: &MobShot, (landing, yaw): (Landing, f32), now_ms: u64) {
+        let bringer = Bringer {
+            landed: true,
+            lasts_ms: landing.goes_with_shot.then_some(shot.stuck_ms),
+            ..Bringer::mob(shot.mob)
+        };
+        if !self.bring_thing(&landing.asset, (shot.aim, yaw), bringer, now_ms) {
+            // a creature, as the fiend of the swamp beast's egg
+            let Position { x, y, z } = shot.aim;
+            let z = self.mob_ground.floor_at(x, y, z).unwrap_or(z);
+            let stands = vec![(Position { x, y, z }, yaw)];
+            self.mobs.bring_out(shot.mob, landing.asset, stands, now_ms);
+        }
     }
 
     /// Where the target of `shot` stands when its body is on the shot's way; `None` when the
@@ -648,12 +665,11 @@ impl SimWorld {
     }
 
     /// The impact of `shot` where it landed, turned to `yaw`, at `now_ms`: its entity spawns
-    /// and its row hits each player within its radius but `spared`.
+    /// and its row hits each player within its radius.
     fn land_impact(
         &mut self,
         shot: &MobShot,
         (impact, yaw): (&ProjectileImpact, f32),
-        spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
         let data = self.mobs.ai().data();
@@ -672,17 +688,16 @@ impl SimWorld {
             radius_m: impact.radius_m,
         };
         let place = (shot.aim, Some(yaw_rotation(yaw)));
-        self.land_area_impact(shot.mob, place, &area, spared, now_ms)
+        self.land_area_impact(shot.mob, place, &area, now_ms)
     }
 
     /// The area impact `impact` of mob `mob` at `at`, turned by `turn` when it has a turn, at
-    /// `now_ms`: its entity spawns and its row hits each player within its radius but `spared`.
+    /// `now_ms`: its entity spawns and its row hits each player within its radius.
     pub(super) fn land_area_impact(
         &mut self,
         mob: u64,
         (at, turn): (Position, Option<Rotation>),
         impact: &AreaImpact<'_>,
-        spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
         self.spawn_impact_slice(&impact.slice, (at, turn), now_ms);
@@ -690,7 +705,6 @@ impl SimWorld {
             .players_within(at, impact.radius_m)
             .into_iter()
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
-            .filter(|number| Some(*number) != spared)
             .collect();
         inside
             .into_iter()
@@ -1383,7 +1397,10 @@ pub(super) mod tests {
         const TISSUE_ASSET: [u8; 16] = [9; 16];
         const NEAR_M: f32 = 0.05;
         let shot = |data: &mut AiData| ProjectileEntity {
-            lands: Some(TISSUE_ASSET),
+            lands: Some(Landing {
+                asset: TISSUE_ASSET,
+                goes_with_shot: false,
+            }),
             ..anchor(data)
         };
         let mut world = range_with(data_with(shot, Some(GRENADIER_ARC)));
@@ -1402,8 +1419,18 @@ pub(super) mod tests {
         };
         world.mob_shots_due(land_ms - 1);
         assert!(!stands(&world));
-        world.mob_shots_due(land_ms);
+        let hits = world.mob_shots_due(land_ms);
         assert!(stands(&world));
+        assert!(hits.is_empty(), "its own row does no damage");
+    }
+
+    /// retail (909): an ice arrow took 1,146 and its blast 421 more, 2 ms later
+    #[test]
+    fn a_shot_that_hurts_hits_with_its_blast_too() {
+        let mut world = range_with(data_with(bomb, None));
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        let land_ms = world.mob_shots[0].land_ms;
+        assert_eq!(world.mob_shots_due(land_ms).len(), 2);
     }
 
     /// The bomb flies the lob's time, and its entity holds the card of its slice, the retail

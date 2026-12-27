@@ -1375,9 +1375,18 @@ pub struct ProjectileEntity {
     pub ownership_component: Option<u64>,
     /// What it spawns and hits with where it hits, when it names a slice with a damage area.
     pub impact: Option<ProjectileImpact>,
-    /// the slice asset of the thing that stands where it lands
-    /// ([`nw_content::tree_things::BROUGHT_THINGS`])
-    pub lands: Option<[u8; 16]>,
+    /// what stands where it lands
+    pub lands: Option<Landing>,
+}
+
+/// what a shot leaves where it lands: a thing of [`nw_content::tree_things::BROUGHT_THINGS`] or a
+/// creature
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landing {
+    /// its slice asset
+    pub asset: [u8; 16],
+    /// it goes with the entity of the shot
+    pub goes_with_shot: bool,
 }
 
 /// what the [`SPAWN_SLICE_CLIP`] clips of a creature bring: the things of
