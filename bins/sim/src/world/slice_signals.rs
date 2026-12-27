@@ -39,7 +39,8 @@ use nw_content::slice_signals::{
 };
 use nw_content::tree_things::is_brought_thing;
 use nw_messages::timeline_state::TimelineState;
-use nw_messages::{BundleMember, DelayedEventState, MemberState, TriggerAddress};
+use nw_messages::wire::RAW_ID_LEN;
+use nw_messages::{BundleMember, DelayedEventState, MemberState, TriggerAddress, entity_of_raw_id};
 use nw_sim_core::{Position, weighted};
 use nw_world::effect_areas::AreaRules;
 
@@ -84,6 +85,17 @@ pub(super) struct SignalThing {
     met: Vec<Vec<u64>>,
     /// the bodies in each of its areas
     inside: Vec<Vec<Inside<u64>>>,
+    /// how far the gather of a creature is, once a player started it
+    pull: Option<Pull>,
+}
+
+/// how far a player is with the gather of a creature that stands
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pull {
+    Runs,
+    /// it stopped undone
+    Stopped,
+    Done,
 }
 
 /// a thing for which another comes once it is gone
@@ -246,6 +258,7 @@ impl SignalThing {
             on: BTreeMap::new(),
             met: vec![Vec::new(); signals.watches.len()],
             inside: vec![Vec::new(); signals.areas.len()],
+            pull: None,
             signals,
         }
     }
@@ -254,6 +267,20 @@ impl SignalThing {
     /// a root
     fn is_thing(&self, number: u64) -> bool {
         self.number == number && !self.is_stages_of(number)
+    }
+
+    /// whether it is a creature that a player can gather now: a trigger opened its interact, and it
+    /// is not emptied
+    fn is_open(&self) -> bool {
+        let opens = self.signals.opens;
+        opens.is_some_and(|own| self.on.contains_key(&own.entity)) && self.pull != Some(Pull::Done)
+    }
+
+    /// the gather of it is at `pull` now; nothing for one that is no such creature
+    fn pulled(&mut self, pull: Pull) {
+        if self.signals.opens.is_some() {
+            self.pull = Some(pull);
+        }
     }
 
     /// whether it does what the stages of the root `root` do
@@ -640,10 +667,43 @@ impl SimWorld {
         things.any(|thing| thing.is_thing(number))
     }
 
+    /// the creature of raw id `target` that a player at `position` can gather while it stands,
+    /// `reach_m` away at the most
+    pub(super) fn open_creature_at(
+        &self,
+        target: &[u8; RAW_ID_LEN],
+        position: Position,
+        reach_m: f32,
+    ) -> Option<u64> {
+        let number = entity_of_raw_id(target)?;
+        let mut things = self.signal_things.iter();
+        things.find(|thing| thing.is_thing(number) && thing.is_open())?;
+        let (at, _) = self.signal_place(number)?;
+        (at.horizontal_distance(position) <= reach_m).then_some(number)
+    }
+
+    /// how far the gathers of the creatures are that stand, each with the component of its interact
+    pub(super) fn pulls(&self) -> BTreeMap<u64, (u64, Pull)> {
+        let things = self.signal_things.iter();
+        let pulls = things.filter_map(|thing| {
+            Some((thing.number, (thing.signals.opens?.component, thing.pull?)))
+        });
+        pulls.collect()
+    }
+
+    /// the gather of the object `number` stopped undone
+    pub(super) fn signal_thing_let_go(&mut self, number: u64) {
+        let mut things = self.signal_things.iter_mut();
+        if let Some(thing) = things.find(|thing| thing.is_thing(number)) {
+            thing.pulled(Pull::Stopped);
+        }
+    }
+
     /// a player starts to gather the object `number` at `now_ms`
     pub(super) fn signal_thing_in_use(&mut self, number: u64, now_ms: u64) {
         let mut things = self.signal_things.iter_mut();
         if let Some(thing) = things.find(|thing| thing.is_thing(number)) {
+            thing.pulled(Pull::Runs);
             let signals = Arc::clone(&thing.signals);
             for timeline in &signals.gathering.timelines {
                 let play = Deed::Timeline {
@@ -660,7 +720,8 @@ impl SimWorld {
     /// gather does nothing in its slice.
     ///
     /// Observed (retail, the orb and the core of Yonas): it is emptied and goes as its slice says,
-    /// 8.0 and 7.0 s later at the longest
+    /// 8.0 and 7.0 s later at the longest. Isabella is emptied and stays, and the mark that ends her
+    /// comes 0 to 20 ms later (5 of 5 fights)
     pub(super) fn signal_thing_gathered(&mut self, number: u64, now_ms: u64) -> bool {
         let mut things = self.signal_things.iter_mut();
         let thing = things
@@ -671,6 +732,7 @@ impl SimWorld {
         };
         let signals = Arc::clone(&thing.signals);
         thing.start(Source::Gathered, &signals.gathered, now_ms);
+        thing.pulled(Pull::Done);
         self.encounter_objects.deplete(number);
         true
     }
@@ -753,7 +815,7 @@ impl SimWorld {
     }
 
     /// where `number` stands or its body lies, and its turn; `None` once it is gone
-    fn signal_place(&self, number: u64) -> Option<(Position, f32)> {
+    pub(super) fn signal_place(&self, number: u64) -> Option<(Position, f32)> {
         if EncounterRoots::is_root(number) {
             self.encounter_roots.place_of(number)
         } else if EncounterObjects::is_object(number) {

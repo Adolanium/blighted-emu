@@ -1613,7 +1613,7 @@ const GATHER_VANISHES: [GatherVanish; 3] = [
 ];
 
 /// The interact state of a gathered start object (Observed: the holdout glyph at 242.570 s).
-const GATHERED_INTERACT: InteractState = InteractState {
+pub(super) const GATHERED_INTERACT: InteractState = InteractState {
     enabled: Some(false),
     has_interactors: Some(0),
 };
@@ -1622,7 +1622,7 @@ const GATHERED_INTERACT: InteractState = InteractState {
 /// alone (Observed: the holdout glyph c4 `010200000001` at 240.569 s, the gather's start; the
 /// interact states of 513 ledgers count the players who gather a gatherable, as a change of
 /// `HasInteractors` alone at each start and each stop).
-const GATHERING_INTERACT: InteractState = InteractState {
+pub(super) const GATHERING_INTERACT: InteractState = InteractState {
     enabled: None,
     has_interactors: Some(1),
 };
@@ -1630,7 +1630,7 @@ const GATHERING_INTERACT: InteractState = InteractState {
 /// The interact change of a start object whose gather stopped undone or emptied it to stay: no
 /// interactor (Observed: `HasInteractors` 1 then 0 on 222 retail gatherable slots; the
 /// `CATACOMBS5` chest c3 `010200000001` at 156.081 s and `010200000000` at 157.079 s).
-const STOPPED_INTERACT: InteractState = InteractState {
+pub(super) const STOPPED_INTERACT: InteractState = InteractState {
     enabled: None,
     has_interactors: Some(0),
 };

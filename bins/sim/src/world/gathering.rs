@@ -364,7 +364,8 @@ pub(super) struct OpenGather {
     water: bool,
     /// The encounter start object gathered ([`super::encounter_roots::EncounterObjects`]): the
     /// gather's end takes it away, and its stage counts it; or the switch of the instance's gates
-    /// ([`super::gates`]) whose rules the gather's end fires.
+    /// ([`super::gates`]) whose rules the gather's end fires. or a creature that is gathered while it
+    /// stands ([`SimWorld::open_creature_at`]).
     object: Option<u64>,
     /// When it started, ms.
     started_ms: u64,
@@ -755,7 +756,10 @@ impl SimWorld {
         else {
             return;
         };
-        let mob = entity_of_raw_id(&request.target).filter(|mob| spawn_index(*mob).is_some());
+        // a creature that stands is used as an object, only a dead one is skinned
+        let creature = self.open_creature_at(&request.target, position, GATHER_REACH_M);
+        let mob = entity_of_raw_id(&request.target)
+            .filter(|mob| spawn_index(*mob).is_some() && creature.is_none());
         let object = self
             .encounter_objects
             .at(&request.target, position, GATHER_REACH_M)
@@ -767,7 +771,8 @@ impl SimWorld {
                     position,
                     GATHER_REACH_M,
                 )
-            });
+            })
+            .or(creature);
         // The node must be one of the level's gatherables of that kind (or a dead mob to skin,
         // or an encounter's start object) within reach of the player: a client cannot gather
         // from anywhere, nor a node out of its time of day ([`super::day_night`]).
@@ -804,7 +809,10 @@ impl SimWorld {
         };
         let table = self.gather_table(&gatherable, request, name);
         let node_at = point.map(|(_, at)| at);
+        // one player pulls a creature empty for all, though its row is a loot container's: retail
+        // (5 of 5 fights) counted one gatherer
         let instanced = mob.is_none()
+            && creature.is_none()
             && (self.instanced_object(&request, node_at).is_some()
                 || self.run_container(&gatherable));
         // An instanced object stays locked for its gatherer until its tracker entry's reset.
@@ -815,7 +823,7 @@ impl SimWorld {
                 .is_some_and(|player| player.loot.opened(&request.target));
         let allowed = if opened {
             Err(GatherRefusal::Opened)
-        } else if !self.quest_opens(number, &request) {
+        } else if creature.is_none() && !self.quest_opens(number, &request) {
             Err(GatherRefusal::NotOnQuest)
         } else if object.is_some_and(|object| !self.lock_opens_for(entity, object)) {
             Err(GatherRefusal::NoLorePage)
@@ -1022,7 +1030,8 @@ impl SimWorld {
             .encounter_objects
             .place_of(object)
             .or_else(|| self.gate_switch_place(object))
-            .or_else(|| self.loot_locks.place_of(object))?;
+            .or_else(|| self.loot_locks.place_of(object))
+            .or_else(|| self.signal_place(object).map(|(at, _)| at))?;
         Some((at, self.content.gather_spots.of_kind(kind?)))
     }
 
@@ -2379,6 +2388,7 @@ impl SimWorld {
         }
         if let Some(object) = gather.object {
             self.encounter_objects.gather_stopped(object);
+            self.signal_thing_let_go(object);
             self.loot_lock_used(object, false);
         }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -4176,6 +4186,110 @@ pub(crate) mod tests {
             .expect("table");
         crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
         (world, crate::mobs::mob_entity(0))
+    }
+
+    /// `isabella_lair_phase2`: her trigger opens her interact, a player pulls the azoth out of her
+    /// while she stands, and the mark that her tree waits for comes with the end. retail (5 of 5
+    /// fights): 1 interactor from the start, both states 5.10 s later, the mark 0 to 20 ms after
+    /// that. her row is a loot container's and only on quest, and nobody has the quest
+    #[test]
+    fn a_creature_that_opens_is_gathered_while_it_stands() {
+        use nw_content::interact_tags::{InteractTags, VariantTag};
+        use nw_content::town_props::TownProps;
+
+        use super::super::encounter_roots::EncounterObjects;
+        use super::super::slice_signals::Pull;
+        use crate::mobs::RemoteSignal;
+        const ORB: &str = "0303_StatueAzothOrbA";
+        const OPENS: &str = "ActivateInteract";
+        const MARK: &str = "slices/mark.dynamicslice";
+        const MARK_ASSET: &str = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
+        const INTERACT: u64 = 6;
+        const COMPONENT: u64 = 29;
+        const OTHER: u64 = NUMBER + 1;
+        const TICK_MS: u64 = 33;
+        const STOPPED_MS: u64 = 1_000;
+
+        let (mut world, mob) = world_with_a_body();
+        let (at, _) = world.mobs.places(mob).expect("her place");
+        crate::world::tests::join(&mut world, OTHER, at.x);
+        let vitals_id = world.mobs.vitals_of(mob).expect("her row");
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            loot_container: true,
+            ..gatherable(ORB, true)
+        }]);
+        let on_quest = VariantTag {
+            tag: "IO_0303_StatueAzothOrbA".to_owned(),
+            only_on_quest: true,
+        };
+        let tags = InteractTags::default();
+        content.interact_tags = tags.with_gatherables([(lowercase_crc32(ORB), on_quest)]);
+        let look = content.mob_looks.look(vitals_id, None).expect("her look");
+        let her_asset = hex::encode(look.asset.id);
+        world.content = Arc::new(content);
+        let turn = |on: bool| serde_json::json!([{ "entity": INTERACT, "on": on }]);
+        let table = serde_json::json!({
+            "props": [{ "asset": MARK_ASSET, "slice": MARK, "members": [] }],
+            "creatures": [{
+                "asset": her_asset,
+                "slice": "slices/isabella.dynamicslice",
+                "signals": {
+                    "named": [{
+                        "name": OPENS, "child": 1, "component": 2, "deeds": { "turns": turn(true) },
+                    }],
+                    "opens": { "entity": INTERACT, "component": COMPONENT },
+                    "gathered": {
+                        "turns": turn(false),
+                        "spawns": [{
+                            "slice": MARK, "asset": MARK_ASSET, "count": 1,
+                            "places": [{ "at": [0.0, 0.0, 0.0], "yaw_rad": 0.0 }],
+                        }],
+                    },
+                },
+            }],
+        });
+        let table = TownProps::parse(&table.to_string()).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+
+        let pull = InteractionRequest {
+            target: nw_messages::raw_id_of_entity(mob),
+            ..request(1, 0, ORB)
+        };
+        let starts = |world: &mut SimWorld, number: u64, now_ms: u64| {
+            let player = world.player_by_number(number).expect("the player");
+            world.gather_open_world(player, number, pull, &[], now_ms);
+        };
+        starts(&mut world, NUMBER, NOW);
+        assert!(world.open_gathers.is_empty(), "she is not open yet");
+
+        world.mobs.send_signal(RemoteSignal {
+            sender: mob,
+            target: mob,
+            name: OPENS.to_owned(),
+            told: true,
+            dying: false,
+        });
+        world.run_slice_signals(NOW);
+        assert!(world.pulls().is_empty());
+        starts(&mut world, NUMBER, NOW);
+        assert_eq!(world.pulls()[&mob], (COMPONENT, Pull::Runs));
+        starts(&mut world, OTHER, NOW);
+        assert_eq!(world.open_gathers.len(), 1, "one player at a time");
+
+        let player = world.player_by_number(NUMBER).expect("the player");
+        world.stop_gather(player, NUMBER, 1, NOW + STOPPED_MS);
+        assert_eq!(world.pulls()[&mob], (COMPONENT, Pull::Stopped));
+
+        starts(&mut world, OTHER, NOW + STOPPED_MS);
+        let end_ms = world.open_gathers.first().expect("it runs").end_ms;
+        world.gathers_due(end_ms);
+        assert_eq!(world.pulls()[&mob], (COMPONENT, Pull::Done));
+        assert!(world.skinned.is_empty(), "she is no corpse");
+        world.run_slice_signals(end_ms);
+        assert!(world.encounter_objects.stands_at(MARK, at));
+        starts(&mut world, NUMBER, end_ms + TICK_MS);
+        assert!(world.open_gathers.is_empty(), "she is emptied");
     }
 
     fn kill(world: &mut SimWorld, mob: u64, at_ms: u64) {

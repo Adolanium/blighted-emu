@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets, PulseVolume};
 use nw_content::slice_signals::{
-    SignalArea, SignalChoice, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop,
-    SignalTake, SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
-    SpawnRow, StageEvent, StageSignals,
+    SignalArea, SignalChoice, SignalDeeds, SignalInteract, SignalLap, SignalPlace, SignalSpawn,
+    SignalStop, SignalTake, SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal,
+    SliceSignals, SpawnRow, StageEvent, StageSignals,
 };
 use nw_content::tree_things::SPAWNED_BY_CODE;
 use nw_formats::objectstream::{Element, lowercase_crc32};
@@ -46,7 +46,7 @@ use crate::slice_events::{
     ACTIVATE, DEACTIVATE, Event, EventSlice, Happening, TRIGGER, Timed, event, event_value,
 };
 use crate::slice_spawns::{SliceSpawner, SliceSpawns, spawn_places};
-use crate::slice_states::TIMELINE;
+use crate::slice_states::{INTERACT, TIMELINE};
 use crate::tutorial_entities::{entered, left};
 use crate::war_forts::Slice;
 use crate::world::stream_of;
@@ -60,7 +60,7 @@ const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reads {
     Triggers,
-    /// what the death event of its vitals does too
+    /// what the death event of its vitals does too, and the gather that a trigger opens
     Death,
     /// all that it does by itself
     Whole,
@@ -141,6 +141,11 @@ fn keep_acting(signals: &mut SliceSignals) {
     dies.gone_ms = None;
     if !acts_on_server(dies) {
         *dies = SignalDeeds::default();
+    }
+    // a corpse is gathered by its prefab
+    if signals.opens.is_none() {
+        signals.gathering = SignalDeeds::default();
+        signals.gathered = SignalDeeds::default();
     }
 }
 
@@ -368,6 +373,12 @@ impl SignalReader<'_> {
         }
         let loads = self.slice.loads();
         let at_start = on_from_start(&loads);
+        let opens = self.closed_interact(&at_start);
+        let opens = opens.filter(|_| reads == Reads::Death);
+        switched.extend(opens.map(|own| Switched {
+            entity: own.entity,
+            volume: own.entity,
+        }));
         let after = |events: Vec<Event>| {
             let happens = events.into_iter().flat_map(|sent| self.slice.happens(sent));
             self.deeds(happens.collect(), &switched, &at_start)
@@ -391,6 +402,7 @@ impl SignalReader<'_> {
         });
         let mut signals = SliceSignals {
             named: named.collect(),
+            opens,
             watches: watched
                 .into_iter()
                 .filter_map(|(own, on_exit, events)| self.watch(own, on_exit, after(events)))
@@ -399,6 +411,8 @@ impl SignalReader<'_> {
         };
         if reads == Reads::Whole {
             signals.loads = self.deeds(loads, &switched, &at_start);
+        }
+        if reads == Reads::Whole || opens.is_some() {
             signals.gathering = after(self.gathering_starts());
             let states = gatherable_states(&self.slice, |_| true);
             signals.gathered = after(way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE));
@@ -595,6 +609,21 @@ impl SignalReader<'_> {
             .filter(|part| part.class == GATHERABLE_CONTROLLER)
             .filter_map(|part| event(part.field("m_gatheringStartEvent")?))
             .collect()
+    }
+
+    /// the interact of the slice that is not among `at_start`, the entities that are on from the
+    /// start; `None` for a slice without a gatherable
+    fn closed_interact(&self, at_start: &BTreeSet<u64>) -> Option<SignalInteract> {
+        let mut parts = self.slice.entities.values().flat_map(|own| &own.parts);
+        let mut closed = parts.clone().filter_map(|part| {
+            let is_closed = part.class == INTERACT && !at_start.contains(&part.entity_id);
+            Some(SignalInteract {
+                entity: part.entity_id,
+                component: index_of(part).filter(|_| is_closed)?,
+            })
+        });
+        let gathered = parts.any(|part| part.class == GATHERABLE_CONTROLLER);
+        closed.next().filter(|_| gathered)
     }
 
     /// what the vitals of the slice send as a hit breaks it or as the creature dies
@@ -972,8 +1001,8 @@ fn only_that_brings(mut stages: StageSignals) -> StageSignals {
     stages
 }
 
-/// `signals` without the watches and areas that nothing of it turns on, and without the turns of
-/// what is not there. a damage volume opens by itself: only the turn that closes one that a signal
+/// `signals` without the watches, areas and interact that nothing of it turns on, and without the
+/// turns of what is not there. a damage volume opens by itself: only the turn that closes one that a signal
 /// leaves open stays
 fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
     let turned_on = turned_on(signals.all_deeds());
@@ -981,9 +1010,11 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
         .watches
         .retain(|own| turned_on.contains(&own.entity));
     signals.areas.retain(|own| turned_on.contains(&own.entity));
+    signals.opens = signals.opens.filter(|own| turned_on.contains(&own.entity));
     let watches = signals.watches.iter().map(|own| own.entity);
     let there: BTreeSet<u64> = watches
         .chain(signals.areas.iter().map(|own| own.entity))
+        .chain(signals.opens.map(|own| own.entity))
         .collect();
     let volumes = signals.all_deeds().flat_map(|deeds| &deeds.pulses);
     let open: BTreeSet<u64> = volumes.filter_map(|volume| volume.entity).collect();
@@ -1014,6 +1045,7 @@ mod tests {
     use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
 
     use super::*;
+    use crate::gatherable_states::STATE_EVENTS;
     use crate::slice_events::UNTRIGGER;
     use crate::slice_events::tests::{CLIP_S, DELAY_S, LAP_S, delay, looped, triggers};
     use crate::slice_states::tests::{component, element, slice_of};
@@ -1113,6 +1145,16 @@ mod tests {
         spawners: &[SliceSpawner],
         aliases: &Aliases,
     ) -> SliceSignals {
+        read_as(root, script, assets, (spawners, aliases), Reads::Whole)
+    }
+
+    fn read_as(
+        root: &Element,
+        script: &SliceScript,
+        assets: &TimelineAssets,
+        (spawners, aliases): (&[SliceSpawner], &Aliases),
+        reads: Reads,
+    ) -> SliceSignals {
         let reader = SignalReader {
             slice: EventSlice::new(root, script, &assets.layers),
             script,
@@ -1121,7 +1163,7 @@ mod tests {
             slice_assets: &HashMap::from([(TRAP.to_owned(), TRAP_ASSET)]),
             aliases,
         };
-        reader.signals(root, TRAP, Reads::Whole).expect("signals")
+        reader.signals(root, TRAP, reads).expect("signals")
     }
 
     /// a spawner of an area waits for the trigger of a stage. as it goes off it takes what it brought,
@@ -1344,6 +1386,100 @@ mod tests {
         };
         assert_eq!(hound.row, Some(row));
         assert!(dies(false).is_empty());
+    }
+
+    /// `isabella_lair_phase2`: `ActivateInteract` turns on her interact, which is off in the slice.
+    /// as she is emptied it goes off again and a spawner brings the mark of her end. a creature
+    /// whose interact is on from the start is gathered as a corpse, by its prefab
+    #[test]
+    fn a_creature_keeps_the_gather_that_a_trigger_opens() {
+        const DEPLETED: u64 = 6;
+        const COMPONENT: u32 = 29;
+        /// where the state is among the entities, and the name in an entity
+        const STATE_AT: usize = 2;
+        const NAME_AT: usize = 1;
+        let read_her = |on_from_start: bool| {
+            let send = |to: u64, kind: u32| {
+                element(
+                    "m_onStateEnterEvent",
+                    &[],
+                    vec![
+                        element(
+                            "m_entityRef",
+                            &[],
+                            vec![element("id", &to.to_be_bytes(), Vec::new())],
+                        ),
+                        element("m_type", &kind.to_be_bytes(), Vec::new()),
+                        element("m_applyRecursively", &[1], Vec::new()),
+                        element("m_localPlayerOnly", &[0], Vec::new()),
+                    ],
+                )
+            };
+            let mut state_class = [0; GUID_LEN];
+            state_class[..4].copy_from_slice(&STATE_EVENTS.to_be_bytes());
+            let reroute = element(
+                "m_events",
+                &[],
+                vec![send(NOW, DEACTIVATE), send(LATER, ACTIVATE)],
+            );
+            let mut root = slice_of(vec![
+                (
+                    ROOT,
+                    true,
+                    vec![
+                        named("ActivateInteract", &[(NOW, ACTIVATE)]),
+                        component(GATHERABLE_CONTROLLER, 5, Vec::new()),
+                    ],
+                ),
+                (
+                    NOW,
+                    on_from_start,
+                    vec![component(INTERACT, COMPONENT, Vec::new())],
+                ),
+                (
+                    DEPLETED,
+                    true,
+                    vec![component(state_class, 0, vec![send(GOES, TRIGGER)])],
+                ),
+                (
+                    GOES,
+                    false,
+                    vec![component([9; GUID_LEN], 0, vec![reroute])],
+                ),
+                (LATER, false, vec![holds_nothing()]),
+            ]);
+            let entities = &mut root.children[0].children[0].children[0].children;
+            entities[STATE_AT].children[NAME_AT] = element("Name", b"Depleted", Vec::new());
+            let comes = Spawner {
+                on_initialize: true,
+                ..Spawner::default()
+            };
+            let script = script_with(&root, vec![(LATER, comes)]);
+            let spawners = [brings(LATER, &[0.0])];
+            let own = (&spawners[..], &Aliases::new());
+            let assets = TimelineAssets::default();
+            let mut signals = read_as(&root, &script, &assets, own, Reads::Death);
+            keep_acting(&mut signals);
+            signals
+        };
+        let her = read_her(false);
+        let opens = SignalInteract {
+            entity: NOW,
+            component: u64::from(COMPONENT),
+        };
+        assert_eq!(her.opens, Some(opens));
+        let turn = |on: bool| SignalTurn {
+            entity: NOW,
+            at_ms: 0,
+            on,
+        };
+        assert_eq!(her.named[0].deeds.turns, [turn(true)]);
+        assert_eq!(her.gathered.turns, [turn(false)]);
+        assert_eq!(her.gathered.spawns.len(), 1);
+
+        let other = read_her(true);
+        assert_eq!(other.opens, None);
+        assert!(other.gathered.is_empty());
     }
 
     /// `enc_quest_yonasboss01`: `YonasLocationStart` brings the trap at once and the shield after

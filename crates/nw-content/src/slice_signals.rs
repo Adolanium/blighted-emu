@@ -30,6 +30,10 @@ pub struct SliceSignals {
     /// as a hit breaks it, or as the creature dies
     #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
     pub broken: SignalDeeds,
+    /// the interact that one of its triggers opens, for a creature that a player gathers while it
+    /// stands
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens: Option<SignalInteract>,
     /// the volumes that do something as a body steps in or out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watches: Vec<SignalWatch>,
@@ -67,6 +71,19 @@ impl SliceSignals {
             .chain(named)
             .chain(watched)
     }
+}
+
+/// an interact of a slice that is off until a trigger turns it on (`Interact`).
+///
+/// Observed: of 2,700 creature slices only `isabella_lair_phase2` has one, and it is for all players
+/// (`m_interactOnlyOnQuest` 0). retail (5 of 5 fights: 941, 975, 982, 995, 1029): a player pulls the
+/// azoth out of her 13.0 to 13.8 s after she falls, for 5.10 s
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalInteract {
+    /// its entity
+    pub entity: u64,
+    /// its component
+    pub component: u64,
 }
 
 /// what the slice of an encounter brings for its stages
@@ -143,7 +160,7 @@ pub struct SignalDeeds {
     /// the damage volumes that hit
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulses: Vec<PulseVolume>,
-    /// the watches and areas that go on and off, and the damage volumes that go off
+    /// the watches, areas and interacts that go on and off, and the damage volumes that go off
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<SignalTurn>,
     /// the things that go, as their spawner goes off
@@ -311,7 +328,7 @@ pub struct SignalLap {
     pub every_ms: u64,
 }
 
-/// a watch or an area that goes on or off, or a damage volume of an earlier signal that goes off
+/// a watch, an area or an interact that goes on or off, or a damage volume of an earlier signal that goes off
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalTurn {
     /// its entity
