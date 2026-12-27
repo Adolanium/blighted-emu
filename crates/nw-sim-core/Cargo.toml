@@ -17,7 +17,6 @@ nw-messages.workspace = true
 nw-world.workspace = true
 postcard.workspace = true
 rustc-hash.workspace = true
-safe_arch.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
