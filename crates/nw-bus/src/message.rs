@@ -862,6 +862,9 @@ pub struct PlayerQuests {
     /// never tracked the accepted quest and never offered its campfire).
     #[serde(default)]
     pub tracker_version: u64,
+    /// pushed quests the game may not give again (world migration 0094)
+    #[serde(default)]
+    pub pushed: Vec<String>,
 }
 
 /// A player's progression besides its items and quests (world migration 0006), as a join or a
@@ -3147,6 +3150,7 @@ mod tests {
                 done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
                 cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
                 tracker_version: 7,
+                pushed: vec!["Quest_18000".to_owned()],
             },
             motion: Some(HandoffMotion {
                 counter: Some(25_951),

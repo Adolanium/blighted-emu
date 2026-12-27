@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use nw_bus::MissionTake;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::FullList;
+use nw_messages::keyed_list::IndexedList;
 use nw_messages::{
     ListChange, ObjectiveRecord, ObjectivesState, ReplicatedList, TaskEntry, TaskWireState,
 };
@@ -35,6 +36,9 @@ const EMPTY_REPEATS: usize = 3;
 /// How many bundles in a row carry the lists without a dropped objective (retail faction
 /// missions: 6, all at one version, for each of 4 drops).
 const ABANDON_REPEATS: usize = 6;
+/// How long an event stays in a player's list after they leave its ring (retail 5.1, 5.3 and 6.3 s,
+/// capture 20261202-153729-574).
+const POI_LINGER_MS: u64 = 5_000;
 /// The most objectives the client's tracked list holds (Inferred, `FUN_143a07c30`: a count above
 /// 8 is refused; `FUN_143a64690` adds a pin only below 8).
 const MAX_TRACKED: usize = 8;
@@ -92,6 +96,14 @@ struct Entry {
     tracked: bool,
 }
 
+/// An event in the player's list: its root's facet entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EventPoi {
+    id: u64,
+    /// When the player left its ring; `None` while they stand in it.
+    left_ms: Option<u64>,
+}
+
 /// The tracker state of one player's journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct QuestTracker {
@@ -105,6 +117,8 @@ pub(super) struct QuestTracker {
     completed: Vec<u64>,
     /// A new accept pins its objective (2709). Off when every client flag is 0.
     auto_pin: bool,
+    /// The events whose ring the player stands in, or just left.
+    pois: Vec<EventPoi>,
     /// States to send, one per bundle.
     pending: VecDeque<ObjectivesState>,
 }
@@ -118,6 +132,7 @@ impl QuestTracker {
             entries: Vec::new(),
             completed: Vec::new(),
             auto_pin: true,
+            pois: Vec::new(),
             pending: VecDeque::new(),
         }
     }
@@ -231,6 +246,45 @@ impl QuestTracker {
             .collect()
     }
 
+    fn poi_list(&self) -> Option<IndexedList<u64>> {
+        self.list(self.pois.iter().map(|poi| poi.id).collect())
+            .map(IndexedList::Full)
+    }
+
+    /// The player stands in the rings of the events `inside` at `now_ms`: retail lists each in
+    /// `objectivePoiEntityIds`, and takes it off [`POI_LINGER_MS`] after the player left.
+    pub(super) fn sense_pois(&mut self, inside: &[u64], now_ms: u64) {
+        let count = self.pois.len();
+        for poi in &mut self.pois {
+            poi.left_ms = if inside.contains(&poi.id) {
+                None
+            } else {
+                poi.left_ms.or(Some(now_ms))
+            };
+        }
+        self.pois.retain(|poi| {
+            poi.left_ms
+                .is_none_or(|left| now_ms.saturating_sub(left) < POI_LINGER_MS)
+        });
+        let mut changed = self.pois.len() != count;
+        for &id in inside {
+            if self.pois.iter().all(|poi| poi.id != id) {
+                self.pois.push(EventPoi { id, left_ms: None });
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.version += 1;
+        let state = ObjectivesState {
+            poi_entities: self.poi_list(),
+            ..ObjectivesState::default()
+        };
+        self.pending
+            .extend(std::iter::repeat_n(state, EMPTY_REPEATS));
+    }
+
     /// The tracked, active and task lists of the running objectives.
     fn running_state(&self) -> ObjectivesState {
         ObjectivesState {
@@ -251,6 +305,7 @@ impl QuestTracker {
             } else {
                 self.list(self.completed.clone()).map(ReplicatedList::Full)
             },
+            poi_entities: self.poi_list().filter(|_| !self.pois.is_empty()),
             ..self.running_state()
         }
     }
@@ -270,7 +325,7 @@ impl QuestTracker {
     /// at 9.37 s. Live 2026-09-26: our two copies came before the client was in game, and it
     /// pinned nothing for 171 s). A journal with nothing running sends nothing.
     pub(super) fn in_game(&mut self) {
-        if !self.entries.is_empty() {
+        if !self.entries.is_empty() || !self.pois.is_empty() {
             self.pending.push_back(self.first_state());
         }
     }
@@ -475,6 +530,27 @@ mod tests {
             main_story: true,
             ..JournalRecord::of(objective)
         }
+    }
+
+    #[test]
+    fn an_event_stays_listed_until_five_seconds_after_the_player_leaves_its_ring() {
+        const EVENT: u64 = 0x86;
+        const LEFT_MS: u64 = 1_000;
+        let listed = |state: ObjectivesState| match state.poi_entities {
+            Some(IndexedList::Full(list)) => list.elements,
+            _ => panic!("a whole list"),
+        };
+        let mut tracker = QuestTracker::new(PLAYER);
+        tracker.sense_pois(&[EVENT], 0);
+        assert_eq!(listed(tracker.take_change().expect("in")), [EVENT]);
+        assert_eq!(listed(tracker.first_state()), [EVENT]);
+        tracker.pending.clear();
+        tracker.sense_pois(&[], LEFT_MS);
+        tracker.sense_pois(&[], LEFT_MS + POI_LINGER_MS - 1);
+        assert!(tracker.take_change().is_none(), "it lingers");
+        tracker.sense_pois(&[], LEFT_MS + POI_LINGER_MS);
+        assert!(listed(tracker.take_change().expect("out")).is_empty());
+        assert!(tracker.first_state().poi_entities.is_none());
     }
 
     #[test]

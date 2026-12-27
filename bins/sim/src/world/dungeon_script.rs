@@ -90,6 +90,7 @@
 
 use bevy_ecs::entity::Entity;
 use nw_bus::Point;
+use nw_content::rewards::{EventGrant, Reward};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::slayer_script::levels::LevelAction;
 use nw_sim_core::{Position, weighted};
@@ -113,6 +114,7 @@ use super::day_night::holds;
 use super::encounter_roots::{EncounterObjects, RootStep};
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
+use super::tradeskill::ONE_FIRING;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::mob_ai::{ObjectivePlace, script_mob_ai};
 use crate::mobs::BroughtCreature;
@@ -4656,6 +4658,7 @@ impl SimWorld {
             }
         }
         self.show_encounters(&mut run, &owned, now_ms);
+        self.show_event_goals(&run, now_ms);
         self.end_arena_fights(&mut run, now_ms);
         self.show_key_arenas(&run, now_ms);
         self.world_events = Some(run);
@@ -4738,11 +4741,38 @@ impl SimWorld {
         self.encounter_roots.tick(now_ms);
     }
 
-    /// Each player within `radius_m` of `at`, and each player of `took_part`, counts the
-    /// encounter's success event `event` for its quests (`TaskGameEvent`): the step
+    /// Lists in each player's journal the events of `run` whose ring they stand in: the client
+    /// shows the goal of a listed event.
+    fn show_event_goals(&mut self, run: &DungeonRun, now_ms: u64) {
+        let rings: Vec<(Position, f32, u64)> = self
+            .encounter_roots
+            .goal_ids()
+            .filter_map(|(index, id)| {
+                let encounter = run.script.encounters.get(index)?;
+                Some((volume_middle(encounter), volume_radius_m(encounter), id))
+            })
+            .collect();
+        let mut players = self.world.query::<(&mut Player, &Body)>();
+        for (mut player, body) in players.iter_mut(&mut self.world) {
+            let at = body.motion.position();
+            let inside: Vec<u64> = rings
+                .iter()
+                .filter(|(middle, radius_m, _)| at.horizontal_distance(*middle) <= *radius_m)
+                .map(|(.., id)| *id)
+                .collect();
+            if let Some(quest) = player.quest.as_mut() {
+                quest.sense_pois(&inside, now_ms);
+            } else if !inside.is_empty() {
+                Self::journal_of(&mut player).sense_pois(&inside, now_ms);
+            }
+        }
+    }
+
+    /// Each player within `radius_m` of `at`, and each player of `took_part`, gets the
+    /// encounter's success event `event` ([`Self::give_encounter_reward`]): the step
     /// `04A_Side02_02_01a_Task_Encounter_01` waits for `04A_Side02_02_Encounter_01_Success`, the
-    /// success event of its encounter's slice. It is no game event entry of the player (module
-    /// text: retail sent no `Darkness_Any_GlobalSuccess`).
+    /// success event of its encounter's slice. Retail logs a success event that pays as a game
+    /// event of the player (`17_MSQ_UpyrArchive_GlobalSuccess`, capture NH-MSQ-9).
     ///
     /// Bug, game VM 2026-11-28 (`1602_0401_headofsnake`): a player used the banner, killed its
     /// wave and stood outside the 30 m volume when the event ended 3 s after the last kill. The
@@ -4762,7 +4792,7 @@ impl SimWorld {
         numbers.sort_unstable();
         numbers.dedup();
         for number in numbers {
-            self.quest_event(number, crate::objectives::Event::GameEvent(event), now_ms);
+            self.give_encounter_reward(number, event, now_ms);
         }
     }
 
@@ -4780,8 +4810,44 @@ impl SimWorld {
     /// reward, see the module text).
     fn reward_encounter(&mut self, at: Position, radius_m: f32, event: &str, now_ms: u64) {
         for number in self.player_numbers_within(at, radius_m) {
-            self.fire_game_event(number, event, now_ms);
+            self.give_encounter_reward(number, event, now_ms);
         }
+    }
+
+    /// player `number` gets the encounter's game event `event` as retail gives it: its reward,
+    /// progression, achievement and one game event log entry. an event whose row pays nothing
+    /// (`Darkness_Any_GlobalSuccess`) only counts for the quests
+    fn give_encounter_reward(&mut self, number: u64, event: &str, now_ms: u64) {
+        let content = std::sync::Arc::clone(&self.content);
+        let grant = content.event_grants.get(event);
+        let pays = content
+            .rewards
+            .reward_of(event)
+            .is_some_and(|reward| *reward != Reward::default())
+            || grant.is_some_and(|grant| {
+                *grant
+                    != EventGrant {
+                        loot_limit: grant.loot_limit.clone(),
+                        limit_reached: grant.limit_reached.clone(),
+                        ..EventGrant::default()
+                    }
+            });
+        if !pays {
+            self.quest_event(number, Event::GameEvent(event), now_ms);
+            return;
+        }
+        if let Some(limit) = grant.and_then(|grant| grant.loot_limit.as_deref())
+            && self.limited_firings(number, limit, ONE_FIRING) == 0
+        {
+            if let Some(reached) = grant.and_then(|grant| grant.limit_reached.as_deref()) {
+                self.fire_game_event(number, reached, now_ms);
+            }
+            self.quest_event(number, Event::GameEvent(event), now_ms);
+            return;
+        }
+        let granted = self.fire_game_event(number, event, now_ms);
+        self.grant_event_progression(number, event, now_ms);
+        self.log_game_event(number, &granted);
     }
 
     /// Every player of the instance finished its game mode (`TaskCompleteDungeon`).
@@ -10283,5 +10349,40 @@ mod tests {
         let run = DungeonRun::new(INSTANCE, script(vec![boss_encounter()]));
         world.instance_run_ended(&run, "every encounter done", NOW);
         assert!(run_ended(&mut world), "the run ended");
+    }
+
+    /// a success event that pays gives its experience and one log entry; one that pays nothing
+    /// only counts for the quests
+    #[test]
+    fn a_paying_success_event_pays_and_is_logged() {
+        use nw_content::rewards::Rewards;
+
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const HUNT: &str = "FL_DarknessHunt_GlobalSuccess";
+        const BREACH: &str = "Darkness_Any_GlobalSuccess";
+        const HUNT_XP: u32 = 370;
+        let mut world = world_with_spawns(Vec::new());
+        std::sync::Arc::make_mut(&mut world.content).rewards = Rewards::build([
+            (
+                HUNT.to_owned(),
+                Reward {
+                    experience: HUNT_XP,
+                    ..Reward::default()
+                },
+            ),
+            (BREACH.to_owned(), Reward::default()),
+        ]);
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.give_encounter_reward(PLAYER, BREACH, NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(!player.game_events.has_change());
+        world.give_encounter_reward(PLAYER, HUNT, NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.experience, HUNT_XP);
+        assert!(player.game_events.has_change());
     }
 }

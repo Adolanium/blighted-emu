@@ -354,21 +354,16 @@ fn read_lock(
     }))
 }
 
-/// the guards of the lock slice `slice`: the opening starts a spawner, the slice it spawns is an
-/// encounter, and the stages of that bring the slices whose spawners name the guards.
-///
-/// Observed (build 25810808): `worldevent_io_legionstonetomb_16bs03b` starts its spawner 1.5 s after
-/// it opened, that spawns `enc_worldevent_legionstonetomb_a_16bs03b`, and its first stage spawns one
-/// `worldevent_ai_legionstonetomb_a_16bs03b` at `sp01`
-fn read_guards(
+/// the slices that come out of `slice` as its gatherable depletes, each with the seconds after
+/// the harvest and its place in `slice`
+pub(crate) fn brought_when_depleted(
     slice: &Slice,
     timelines: &SliceTimelines<'_>,
     slices: &mut impl SliceSource,
-    unread: &mut Vec<String>,
-) -> Result<Vec<ReadGuard>, ToolError> {
+) -> Result<Vec<(String, f32, Transform)>, ToolError> {
     let events = EventSlice::new(&slice.root, &slice.script, &timelines.layers);
     let states = gatherable_states(&events, |_| true);
-    let mut guards = Vec::new();
+    let mut brought = Vec::new();
     for event in way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE) {
         for (what, after_s) in events.happens(event) {
             let Happening::Reached { entity, kind } = what else {
@@ -381,12 +376,30 @@ fn read_guards(
                 continue;
             };
             let path = slices.asset_path(named)?;
-            let Some(script) = read_script(slices, &path, unread)? else {
-                continue;
-            };
-            let place = slice.script.placement_of(entity);
-            guards.extend(guards_of(&script, after_s, &place, slices, unread)?);
+            brought.push((path, after_s, slice.script.placement_of(entity)));
         }
+    }
+    Ok(brought)
+}
+
+/// the guards of the lock slice `slice`: the opening starts a spawner, the slice it spawns is an
+/// encounter, and the stages of that bring the slices whose spawners name the guards.
+///
+/// Observed (build 25810808): `worldevent_io_legionstonetomb_16bs03b` starts its spawner 1.5 s after
+/// it opened, that spawns `enc_worldevent_legionstonetomb_a_16bs03b`, and its first stage spawns one
+/// `worldevent_ai_legionstonetomb_a_16bs03b` at `sp01`
+fn read_guards(
+    slice: &Slice,
+    timelines: &SliceTimelines<'_>,
+    slices: &mut impl SliceSource,
+    unread: &mut Vec<String>,
+) -> Result<Vec<ReadGuard>, ToolError> {
+    let mut guards = Vec::new();
+    for (path, after_s, place) in brought_when_depleted(slice, timelines, slices)? {
+        let Some(script) = read_script(slices, &path, unread)? else {
+            continue;
+        };
+        guards.extend(guards_of(&script, after_s, &place, slices, unread)?);
     }
     Ok(guards)
 }

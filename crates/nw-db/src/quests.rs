@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The quests of a character (admin studio spec section 6.3): the running quests, the
-//! finished objectives and the cooldowns of the finished repeatable ones (world migration 0061).
+//! finished objectives, the cooldowns of the finished repeatable ones (world migration 0061) and
+//! the pushed objectives that may not be given again (world migration 0094).
 //! `sim` saves them; the director loads them at a join. The run is the sim's own value, kept as
 //! JSON.
 //!
@@ -30,6 +31,8 @@ pub struct SavedQuests {
     /// The end of the cooldown of finished objectives, Unix ms, sorted; one of an objective
     /// not in `done` is not saved.
     pub cooldowns: Vec<(String, u64)>,
+    /// pushed quests the game may not give again
+    pub pushed: Vec<String>,
 }
 
 /// The saved quests of a character: `Ok(None)` when it exists and never saved quests.
@@ -41,13 +44,14 @@ pub async fn character_quests(
     world: &PgPool,
     character_id: Uuid,
 ) -> Result<Option<SavedQuests>, DbError> {
-    let saved: Option<(bool,)> = sqlx::query_as(
-        "SELECT quests_saved_at IS NOT NULL FROM player_character WHERE character_id = $1",
+    let saved: Option<(bool, Vec<String>)> = sqlx::query_as(
+        "SELECT quests_saved_at IS NOT NULL, pushed_objectives FROM player_character \
+         WHERE character_id = $1",
     )
     .bind(character_id)
     .fetch_optional(world)
     .await?;
-    let (ever_saved,) = saved.ok_or(DbError::NoSuchCharacter)?;
+    let (ever_saved, pushed) = saved.ok_or(DbError::NoSuchCharacter)?;
     if !ever_saved {
         return Ok(None);
     }
@@ -58,7 +62,10 @@ pub async fn character_quests(
     .bind(character_id)
     .fetch_all(world)
     .await?;
-    let mut quests = SavedQuests::default();
+    let mut quests = SavedQuests {
+        pushed,
+        ..SavedQuests::default()
+    };
     for (objective, state, run, cooldown_ends_ms) in rows {
         if let Some(ends_ms) = cooldown_ends_ms {
             quests.cooldowns.push((
@@ -91,12 +98,14 @@ pub async fn save_character_quests(
     let taken_at_seconds = taken_at_ms as f64 / MILLIS_PER_SECOND;
     let mut transaction = world.begin().await?;
     let updated = sqlx::query(
-        "UPDATE player_character SET quests_saved_at = to_timestamp($2) \
+        "UPDATE player_character SET quests_saved_at = to_timestamp($2), \
+         pushed_objectives = $3 \
          WHERE character_id = $1 \
          AND (quests_saved_at IS NULL OR quests_saved_at < to_timestamp($2))",
     )
     .bind(character_id)
     .bind(taken_at_seconds)
+    .bind(&quests.pushed)
     .execute(&mut *transaction)
     .await?;
     if updated.rows_affected() == 0 {
@@ -180,6 +189,7 @@ mod tests {
             ],
             // The daily reset after the retail completion of 2026-06-13 16:49:22 UTC.
             cooldowns: vec![("0699_0101_Barkimedes_v2".to_owned(), 1_781_406_000_000)],
+            pushed: vec!["Quest_18000".to_owned()],
         }
     }
 

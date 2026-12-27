@@ -66,6 +66,23 @@ pub struct TownPropsFile {
     /// the creatures whose own triggers do something on the server
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub creatures: Vec<CreatureSignals>,
+    /// what gathering a level object brings out
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gathered: Vec<GatheredSpawn>,
+}
+
+/// a prop that stands from the gather of a level object until that object grows back: the lore
+/// page of a beast glyph lock. its row of the table is the one of `slice`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GatheredSpawn {
+    /// the capital of the gathered object
+    pub capital: u64,
+    /// the pak path of the prop's slice
+    pub slice: String,
+    /// where the prop stands
+    pub at: [f32; 3],
+    /// its turn, a quaternion x, y, z, w
+    pub turn: [f32; 4],
 }
 
 /// what the triggers of a creature do in its own slice, as its tree or its moves run them
@@ -161,6 +178,7 @@ pub struct TownProp {
 pub struct TownProps {
     props: Vec<TownProp>,
     creatures: Vec<CreatureSignals>,
+    gathered: Vec<GatheredSpawn>,
 }
 
 impl TownProps {
@@ -222,12 +240,18 @@ impl TownProps {
         Ok(Self {
             props,
             creatures: file.creatures,
+            gathered: file.gathered,
         })
     }
 
     /// the creatures whose own triggers do something on the server
     pub fn creatures(&self) -> &[CreatureSignals] {
         &self.creatures
+    }
+
+    /// what gathering a level object brings out
+    pub fn gathered(&self) -> &[GatheredSpawn] {
+        &self.gathered
     }
 
     /// Its props of the level whose folder is `level`.
@@ -276,6 +300,22 @@ mod tests {
             prop.members,
             [hex::decode("010d010345e5aba94569fb6d19c803986b").expect("hex")]
         );
+    }
+
+    #[test]
+    fn what_a_gather_brings_reads_with_its_place() {
+        let table = TownProps::parse(
+            r#"{"props": [], "gathered": [{
+                "capital": 14157994039341050835,
+                "slice": "slices/pois/lore_page_alt.dynamicslice",
+                "at": [9100.8, 5123.7, 149.6],
+                "turn": [0.0, 0.0, 0.6, 0.8]
+            }]}"#,
+        )
+        .expect("table");
+        let brought = &table.gathered()[0];
+        assert_eq!(brought.capital, 14_157_994_039_341_050_835);
+        assert_eq!(brought.turn, [0.0, 0.0, 0.6, 0.8]);
     }
 
     #[test]

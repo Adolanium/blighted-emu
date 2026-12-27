@@ -30,6 +30,7 @@ use nw_sim_core::Position;
 use super::attack::SpreadReach;
 use super::bag_gather::object_gathered_whole;
 use super::crafting::CARD_COMPONENT;
+use super::game_event_log::GrantedEvent;
 use super::gear::ItemReason;
 use super::slots::Slot;
 use super::wallet::CoinReason;
@@ -403,7 +404,12 @@ impl SimWorld {
     /// its coins, experience, territory standing and item go to the player, its status effect
     /// goes on the player ([`Self::add_event_effect`]), it counts on the leaderboards it feeds,
     /// and it is an event of the quest.
-    pub(super) fn fire_game_event(&mut self, number: u64, event: &str, now_ms: u64) {
+    pub(super) fn fire_game_event(
+        &mut self,
+        number: u64,
+        event: &str,
+        now_ms: u64,
+    ) -> GrantedEvent {
         let dice = &mut self.dice;
         let reward = self
             .content
@@ -429,15 +435,21 @@ impl SimWorld {
             );
         }
         tracing::info!(player = number, event, whisper = ?reward.whisper, "game event");
-        self.grant_event_standing(number, event);
+        let standing = self.grant_event_standing(number, event);
         self.add_event_effect(number, event);
-        self.give_loot(
+        let items = self.give_loot_listed(
             number,
             reward.item.into_iter().collect(),
             ItemReason::GameEvent,
             now_ms,
         );
         self.quest_event(number, Event::GameEvent(event), now_ms);
+        GrantedEvent {
+            coins: reward.coins,
+            standing,
+            items,
+            ..GrantedEvent::of(event)
+        }
     }
 
     /// Player `number`'s client plays whisper `whisper` (5070 `StartWhisper`, the whisper's

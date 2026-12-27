@@ -194,6 +194,7 @@ mod pvp_track;
 mod quest_cooldowns;
 mod quest_credit;
 mod quest_objects;
+mod quest_push;
 mod quest_tracker;
 mod quest_walk;
 mod queue;
@@ -1341,6 +1342,10 @@ struct Player {
     quest_cooldowns: Vec<(String, u64)>,
     /// Whether its quests changed since they were last taken for a save.
     quests_unsaved: bool,
+    /// pushed quests the game may not give again ([`quest_push`])
+    pushed_quests: Vec<String>,
+    /// `None` before the first quest push test here ([`quest_push`])
+    push_sight: Option<quest_push::PushSight>,
     /// The version of the newest quest tracker lists its client got from the sim before: this
     /// sim's lists go on above it.
     tracker_floor: u64,
@@ -3655,6 +3660,7 @@ impl SimWorld {
         self.tick_mob_targets();
         self.tick_territories(now_ms);
         self.tick_quests(now_ms);
+        self.tick_pushed_quests(now_ms);
         self.detect_quest_objects(now_ms);
         self.tick_events(now_ms);
         groups.play(PlayGroup::Quests);
@@ -4351,6 +4357,9 @@ impl SimWorld {
         player
             .quest_cooldowns
             .retain(|(id, _)| !id.eq_ignore_ascii_case(&def.id));
+        player
+            .pushed_quests
+            .retain(|id| !id.eq_ignore_ascii_case(&def.id));
         let was_done = player.done_quests.len() != done_before;
         if running.is_none() && !was_done {
             return Err(QuestRefusal::NotTaken);
@@ -6448,6 +6457,8 @@ impl SimWorld {
                     done_quests: arrival.quests.done.clone(),
                     quest_cooldowns: arrival.quests.cooldowns.clone(),
                     quests_unsaved: !arrival.saved,
+                    pushed_quests: arrival.quests.pushed.clone(),
+                    push_sight: None,
                     tracker_floor: arrival.quests.tracker_version,
                     experience: arrival.progression.experience,
                     experience_changed: false,
@@ -6877,6 +6888,7 @@ fn quests_of(
         done: player.done_quests.clone(),
         cooldowns: player.quest_cooldowns.clone(),
         tracker_version: player.tracker_shown(),
+        pushed: player.pushed_quests.clone(),
     }
 }
 

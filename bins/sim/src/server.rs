@@ -3400,6 +3400,7 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             .collect(),
         done: quests.done.clone(),
         cooldowns: quests.cooldowns.clone(),
+        pushed: quests.pushed.clone(),
     }
 }
 

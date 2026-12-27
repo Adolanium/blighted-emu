@@ -93,6 +93,8 @@ struct Achievements {
     version: u64,
     /// Changed bytes not sent yet (byte index, new value), in the order they first changed.
     changes: Vec<(u32, u8)>,
+    /// count of noted changes; the quest push tests again when it moves
+    revision: u64,
 }
 
 impl Achievements {
@@ -126,6 +128,7 @@ impl Achievements {
 
     /// Notes the new `value` of byte `byte`.
     fn note(&mut self, byte: u32, value: u8) {
+        self.revision += 1;
         match self
             .changes
             .iter_mut()
@@ -233,6 +236,7 @@ impl LevelFlow {
                 .saturating_add(1)
                 .max(FIRST_ACHIEVEMENT_VERSION),
             changes: Vec::new(),
+            revision: 0,
         };
         let archetype = backstory.and_then(|backstory| rules.archetypes.get(backstory).copied());
         for bit in [rules.expansion, rules.cutlass_keys_retraction, archetype]
@@ -296,6 +300,7 @@ impl LevelFlow {
                 FIRST_ACHIEVEMENT_VERSION
             },
             changes: Vec::new(),
+            revision: 0,
         };
         for bit in carried {
             achievements.set(*bit);
@@ -519,6 +524,11 @@ impl LevelFlow {
             .is_some_and(|value| value & (1 << (bit % u8::BITS)) != 0)
     }
 
+    /// moves with each achievement change on this sim
+    pub(super) fn achievements_revision(&self) -> u64 {
+        self.achievements.revision
+    }
+
     /// Clears achievement `id` (a quest's `TaskLockAchievement`).
     pub(super) fn clear_achievement(&mut self, rules: &AchievementRules, id: &str) {
         if let Some(bit) = rules.indexes.index(id) {
@@ -737,6 +747,7 @@ mod tests {
             bits: vec![0; 1911],
             version: FIRST_ACHIEVEMENT_VERSION,
             changes: Vec::new(),
+            revision: 0,
         };
         achievements.set(DOOR_BIT);
         let changes = achievements.take_changes().expect("the door");

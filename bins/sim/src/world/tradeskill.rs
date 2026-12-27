@@ -265,8 +265,9 @@ impl SimWorld {
     }
 
     /// Player `number` gets the territory standing of game event `event` once (a quest's turn-in
-    /// or a quest task's event; its coins and experience come with the quest's reward).
-    pub(super) fn grant_event_standing(&mut self, number: u64, event: &str) {
+    /// or a quest task's event; its coins and experience come with the quest's reward). Gives the
+    /// standing paid.
+    pub(super) fn grant_event_standing(&mut self, number: u64, event: &str) -> f64 {
         let content = Arc::clone(&self.content);
         let Some(standing) = content
             .event_grants
@@ -274,12 +275,14 @@ impl SimWorld {
             .map(|grant| grant.territory_standing)
             .filter(|standing| *standing > 0.0)
         else {
-            return;
+            return 0.0;
         };
-        if let Some(territory) = self.current_territory(number) {
-            let kind = GainKind::Standing;
-            self.gain_categorical(number, event, &territory, kind, standing, ONE_FIRING);
-        }
+        let Some(territory) = self.current_territory(number) else {
+            return 0.0;
+        };
+        let kind = GainKind::Standing;
+        self.gain_categorical(number, event, &territory, kind, standing, ONE_FIRING);
+        standing
     }
 
     /// Player `number` gets the categorical progression, the azoth, the faction's reputation and

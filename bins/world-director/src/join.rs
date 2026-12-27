@@ -826,6 +826,7 @@ fn player_quests(saved: SavedQuests) -> PlayerQuests {
         active,
         done: saved.done,
         cooldowns: saved.cooldowns,
+        pushed: saved.pushed,
         ..PlayerQuests::default()
     }
 }
@@ -1425,7 +1426,9 @@ mod tests {
             )],
             done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
             cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
+            pushed: vec!["Quest_18000".to_owned()],
         });
+        assert_eq!(good.pushed, ["Quest_18000"]);
         assert_eq!(good.active, [("12_GetOffBeach".to_owned(), run)]);
         assert_eq!(good.done, ["01_SoleSurvivor2", "C10A_Q5R_Souls"]);
         assert_eq!(

@@ -290,6 +290,7 @@ impl SimWorld {
             self.reset_quests_of_old_faction(number);
         }
         self.quest_event(number, Event::FactionChosen(faction), now_ms);
+        self.give_rank_quest(number, faction, now_ms);
     }
 }
 
