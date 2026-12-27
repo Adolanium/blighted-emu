@@ -4257,6 +4257,10 @@
             {
               "check": "A mob runs straight at the player and stops with its nose at the player, by a setting of the game's own mob data (2026-12-27, tested against a retail boar fight, not played). Before, it could stop beside the player and had to turn again.",
               "proof": "tests"
+            },
+            {
+              "check": "Not done: a vampire that calls a meatbag eats it and gets its power for the rest of the fight. It calls now, but no meatbag comes.",
+              "proof": "none"
             }
           ]
         },
