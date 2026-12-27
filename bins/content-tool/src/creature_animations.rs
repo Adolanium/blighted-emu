@@ -768,7 +768,7 @@ fn body_collider<'a>(all: &[&'a Element]) -> Option<&'a Element> {
 /// its own: its configs, by `m_configId`. Observed: with no config named `Default` the client adds
 /// one of the component's own shape and offset and starts with it (`FUN_14172ff40`); a
 /// `ChangeCharacterCollider` clip changes to the config it names (`FUN_142551580`,
-/// `FUN_141682930`). no slice of the build names one `Default`. Observed: 24 slices have one
+/// `FUN_141682930`). no slice of the build names one `Default`. Observed: 32 slices have one
 /// config; a player's middle stood inside a bear's own capsule in 41% of 1,105 retail places on
 /// two legs, and 0.41 m beyond it, the player's radius, in the lowest quarter of 1,492 on four
 /// (findings 2026-12-26, creature body by clip)
