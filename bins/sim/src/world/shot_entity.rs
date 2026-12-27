@@ -146,6 +146,7 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
                 owner: change.owner.or(state.owner),
                 ranged_attack: change.ranged_attack.or(state.ranged_attack),
                 weapon_effect: change.weapon_effect.or(state.weapon_effect),
+                thrown_weapon: change.thrown_weapon.or(state.thrown_weapon),
                 damage_table: change.damage_table.or(state.damage_table),
                 damage_row: change.damage_row.or(state.damage_row),
             };

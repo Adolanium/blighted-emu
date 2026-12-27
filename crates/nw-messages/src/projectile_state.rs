@@ -52,6 +52,11 @@ pub struct ProjectileState {
     pub ranged_attack: Option<u64>,
     /// Child 12, `weaponEffectCRC`: CRC-32 of the weapon's damage effect name.
     pub weapon_effect: Option<u32>,
+    /// child 13: the weapon that a mob throws, as its row in the item sheet of the AI. Observed
+    /// (retail): 222 (`DryadSiren_Spear`), 310 (`Ghastly_Villager_Hatchet_1H_ThrowingAxe`) and 337
+    /// (`Hercyne_Wolf_Typhon_Weapon`), the only mobs seen whose weapon throws itself. the member
+    /// table names it `ammoIdCRC`, and none of its 168 values is the CRC of an ammo
+    pub thrown_weapon: Option<u32>,
     /// Child 14, `damageTableId`: CRC-32 of the lowercase damage table name.
     pub damage_table: Option<u32>,
     /// Child 15, `damageTableRowIndex`: the row of the hit in its damage table.
@@ -127,7 +132,7 @@ impl ProjectileState {
             self.owner.is_some(),
             ranged_attack.is_some(),
             self.weapon_effect.is_some(),
-            false,
+            self.thrown_weapon.is_some(),
             self.damage_table.is_some(),
             self.damage_row.is_some(),
         ]);
@@ -152,6 +157,10 @@ impl ProjectileState {
             10 => drop(self.owner.map(|owner| writer.u64(owner))),
             11 => drop(ranged_attack.as_deref().map(|coded| writer.bytes(coded))),
             12 => drop(self.weapon_effect.map(|effect| writer.u32(effect))),
+            13 => drop(
+                self.thrown_weapon
+                    .map(|row| writer.wide_prefixed(u64::from(row))),
+            ),
             14 => drop(self.damage_table.map(|table| writer.u32(table))),
             _ => drop(self.damage_row.map(|row| writer.u16(row))),
         });
@@ -223,6 +232,26 @@ mod tests {
         assert_eq!(
             hex(&bomb),
             "018d4617a8b8450e4dd2125dc85bc31f42ee4b80988070605040302010860303ed2cc5f50000"
+        );
+    }
+
+    /// Retail `CATACOMBS6-22194fa3387a4db1` at 1790420983913 unix ms: the card state of a sticky
+    /// hatchet (weapon row 310), with a made-up owner.
+    #[test]
+    fn the_card_state_of_a_retail_hatchet_writes_the_same_bytes() {
+        let hatchet = ProjectileState {
+            position: Some(at(0x43c3_a5bd, 0x4472_0273, 0x1ac4)),
+            velocity: Some([17.328_125, -30.843_75, -27.812_5]),
+            owner: Some(SHOOTER),
+            ranged_attack: Some(56),
+            thrown_weapon: Some(310),
+            damage_table: Some(0x96ad_895e),
+            damage_row: Some(2),
+            ..ProjectileState::default()
+        };
+        assert_eq!(
+            hex(&hatchet),
+            "018543c3a5bd447202731ac44c55cfb6cef4d8807060504030201038b6040396ad895e0002"
         );
     }
 
