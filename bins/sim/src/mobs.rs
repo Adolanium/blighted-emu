@@ -3752,7 +3752,7 @@ mod tests {
     pub(super) const PLAYER: u64 = 3;
     pub(super) const TICK_MS: u64 = 33;
     /// The most a mob waits after a cooldown: it plans once a second.
-    const NEXT_PLAN_MS: u64 = 1_000 + 3 * TICK_MS;
+    const NEXT_PLAN_MS: u64 = 1_000 + 2 * TICK_MS;
     const FAR_M: f32 = 5000.0;
     const MS_PER_S: f32 = 1000.0;
     pub(super) const SPAWN_X: f32 = 100.0;
@@ -4049,7 +4049,8 @@ mod tests {
         );
         assert!(*first_ms >= ms(TEST_HIT_S) && *first_ms <= ms(TEST_HIT_S) + TICK_MS);
         let gap = strikes[1].0 - first_ms;
-        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S);
+        // the tree hears the end of its strike a tick later, and its cooldown starts then
+        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S) + TICK_MS;
         assert!(
             gap >= expected && gap <= expected + NEXT_PLAN_MS,
             "its attack, its cooldown, then its next plan: {gap} ms"
