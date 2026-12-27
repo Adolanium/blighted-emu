@@ -1101,6 +1101,10 @@ impl SimWorld {
                 }))
             })
             .collect();
+        // the pits of the tiles (`tile1` to `tile5_d_gameplay`)
+        for piece in &pieces {
+            self.open_slice_areas(&piece.slice, piece.position, piece.yaw_deg);
+        }
         let mode_entity = self.place_game_mode_entity(RUN_NAMESPACE, None, start, mode_state);
         tracing::info!(entities = placed.len(), "catacombs tiles placed");
         if let Some(run) = self.catacomb_run_mut() {

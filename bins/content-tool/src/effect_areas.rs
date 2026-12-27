@@ -3,20 +3,22 @@
 //! `2026-11-13-catacomb-erosion.md` section C10) from the game paks and the content bundle.
 //!
 //! For each level read, every slice that its capitals and chunk lists place (the collision
-//! build's placements) is read entity by entity; each `PersistentAreaStatusEffect` component
-//! whose added or removed effects change an affliction meter ([`AfflictionRules::tick`]:
-//! `ApplyBlight`, `ApplyCurse`, `Env_SulfurPool_DoT`, `Fatigue`, `Breath`, ...) keeps those
-//! effects of its two lists, and so does each one whose effects change the holder's next jump
-//! ([`JUMP_PADS_CATEGORY`]: the open world jump pads' `Jump_Pad_Detection` areas, Observed in the
-//! ten slices of `slices/worldevents/universal/gimmicks/jumppads/`: `GM_JumpPad_Long` or
-//! `GM_JumpPad_High` added, `m_removeOnExit` 1, a sphere query of 1.4 m, 2.25 m on the glyph
-//! pads), and so does the cloud of a vampire that ate a green meatbag ([`CLOUD_EFFECT`]). The other
-//! effects, such as the `Drowning` of the coastal `Damage` areas, are left out.
-//! An area keeps its rules and the
-//! world volume of its detection entity ([`detector_volume`]). For each `SpellData` row with a
-//! `SpellPrefabPath`, the same areas of its slice are kept in the slice's own space (the
-//! Fulgoris gas and spew pools). An area whose detection entity has no readable query shape is
-//! counted, not kept.
+//! build's placements) is read entity by entity, and each `PersistentAreaStatusEffect` component
+//! keeps the effects of its two lists under one rule for all kinds of area ([`KeepRule`]):
+//!
+//! - the effect has a row in the status effect tables;
+//! - the collision filter of its detection volume meets a player (5,840 of the build's 6,530
+//!   areas have `OnlyPlayerTarget`; those of `AICast` or `Structure` never touch one);
+//! - its entity and its detection entity are on ([`SliceScript::is_on_at_load`]); for a spell's
+//!   slice, from and until its own events turn them on and off ([`area_plays`]);
+//! - no rule of the server's own gives the effect ([`OWN_RULES`]), and for a spell not the row of
+//!   the spell itself, which gives it to those it hits.
+//!
+//! What stays out is counted with its reason ([`LeftOut`]). An area keeps its rules, whom it
+//! takes, and the volume of its detection entity ([`area_volume`]) in the world. For each
+//! `SpellData` row with a `SpellPrefabPath`, the areas of its slice are kept in the slice's own
+//! space (the Fulgoris gas and spew pools), with their way when a timeline moves them. An area
+//! whose detection entity has no readable shape, or is not in the slice, is counted, not kept.
 //!
 //! The encounter stages of the placed slices ([`stage_spawns`]): each slice of a stage's spawn
 //! timeline is read too, placed at each of its spawn locations (the stage's own entity when it
@@ -24,37 +26,47 @@
 //! of the dunwood fort's `Setup` stage, [`nw_world::effect_areas::StageAreas`]).
 //!
 //! The encounter slices of the dungeon scripts file ([`nw_world::dungeon_scripts`], built
-//! before this one) and the slices of their targets are read too ([`slice_space_areas`]): the
-//! areas of their entities that are active as the slice spawns are kept in the slice's own
+//! before this one) and of the catacomb tiles file ([`nw_world::catacomb_tiles`]), the slices of
+//! their targets and the gameplay tiles are read too: their areas are kept in the slice's own
 //! space ([`nw_world::effect_areas::EffectAreas::slices`]: the darkness hazards a breach's setup
-//! stage spawns, the Myrkgard portal's own hazard).
-//!
-//! A detection volume without a query shape detects with its entity's engine shape component
-//! (box, sphere, cylinder, capsule) or its polygon prism (Inferred: the darkness hazards hold
-//! no other shape).
+//! stage spawns, the Myrkgard portal's own hazard, the pits of the catacomb tiles).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
-use nw_content::afflictions::AfflictionRules;
 use nw_content::layout::{ContentLayout, EFFECT_AREAS};
-use nw_content::status_effects::{JUMP_PADS_CATEGORY, StatusEffectRules};
+use nw_content::status_effects::StatusEffectRules;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey, paths_of};
-use nw_formats::objectstream::{Element, lowercase_crc32};
+use nw_formats::objectstream::Element;
 use nw_formats::pak::PakError;
-use nw_world::collision::{Affine, IDENTITY_AFFINE, compose};
-use nw_world::dungeon_scripts::{Detector, DungeonScripts, DungeonScriptsError};
-use nw_world::effect_areas::{EffectArea, EffectAreas, EffectAreasError, StageAreas, slice_areas};
+use nw_world::catacomb_tiles::{CatacombTiles, CatacombTilesError};
+use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
+use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
+use nw_world::effect_areas::{
+    AreaPlay, EffectArea, EffectAreas, EffectAreasError, SliceArea, StageAreas, slice_areas,
+};
 use nw_world::level_script::{ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, slice_script};
 
-use crate::collision::{CollisionError, PakIndex, detector_volume, level_slice_places};
-use crate::dungeon_scripts::affine_of;
+use crate::collision::{
+    COLLISION_FILTERS_ENTRY, CollisionError, CollisionFilters, PLAYER_FILTER, PakIndex,
+    level_slice_places,
+};
+use crate::dungeon_scripts::{affine_of, area_volume};
 use crate::spell_slices::prefab_slice;
+use crate::spell_volumes::{TimelineAssets, area_plays, rigid_of, timeline_paths};
 use crate::world::{WorldBuildError, stream_of};
 
-/// The effect of the cloud `Upyr_Meatbag_Green_Cloud`: `m_removeOnExit` 1, no delay.
-const CLOUD_EFFECT: &str = "AI_Upyr_Green_Meatbag_Cloud";
+/// the effects that the server gives by a rule of its own, so that an area must not give them too:
+/// the camp's rest, the armor in a gravity well (a passive ability's), and the sand worm's plates,
+/// which take a player's whole health and only while a script that is not known here has them on
+const OWN_RULES: [&str; 3] = [
+    "CampRegenL0",
+    "Status_Upgrade_Greataxe_GravityWell_ArmorInWell",
+    "Sandworm_ArenaEncounter_PressurePlate_Ranged_Debuff",
+];
+/// parts the effects of a spell row
+const EFFECT_SEPARATOR: char = ',';
 /// What made the file.
 const SOURCE: &str = "content-tool effect-areas (game paks and content bundle)";
 /// The slices [`read_slices`] parses at one time: `read_each` keeps every parsed slice of its
@@ -93,6 +105,9 @@ pub enum EffectAreasBuildError {
     /// The dungeon scripts file does not read.
     #[error(transparent)]
     Scripts(#[from] DungeonScriptsError),
+    /// the catacomb tiles file does not read
+    #[error(transparent)]
+    Tiles(#[from] CatacombTilesError),
     /// The written file reads back other than it was written.
     #[error("{0} reads back other than written")]
     Reload(PathBuf),
@@ -111,91 +126,188 @@ pub struct EffectAreasReport {
     pub spells: usize,
     /// The areas the encounter stages of the placed slices spawn, by level.
     pub stage_areas: BTreeMap<String, usize>,
-    /// The areas with affliction effects whose detection volume does not read.
+    /// what the slices read did not give
+    pub tally: Tally,
+}
+
+/// why an effect of an area is not in the file
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LeftOut {
+    /// the status effect tables have no such row
+    NoRow,
+    /// a rule of the server's own gives it ([`OWN_RULES`])
+    OwnRule,
+    /// the row of the spell itself gives it
+    SpellRow,
+    /// the area takes no player
+    NoPlayers,
+    /// nothing in its slice turns the area on
+    Off,
+}
+
+/// what the slices read did not give
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// the areas whose detection volume does not read
     pub unread_volumes: usize,
+    /// how many areas name each effect that is left out, by reason
+    pub left_out: BTreeMap<LeftOut, BTreeMap<String, usize>>,
 }
 
-/// The areas of the slice whose ObjectStream root is `root`, placed at `place`, that give
-/// effects of `kept`; the count of those whose volume does not read.
-///
-/// # Errors
-///
-/// Returns [`EffectAreasBuildError`] when the slice's entities or an area do not read.
-pub fn placed_areas(
+impl Tally {
+    fn leave<'a>(&mut self, why: LeftOut, effects: impl IntoIterator<Item = &'a String>) {
+        let named = self.left_out.entry(why).or_default();
+        for effect in effects {
+            *named.entry(effect.clone()).or_default() += 1;
+        }
+    }
+}
+
+/// which areas and which of their effects the file keeps (module text)
+struct KeepRule {
+    effects: StatusEffectRules,
+    filters: CollisionFilters,
+}
+
+impl KeepRule {
+    fn takes_players(&self, filter: &str) -> bool {
+        self.filters.blocks(PLAYER_FILTER, filter)
+    }
+
+    /// the effects of `named` that are kept
+    fn kept(&self, named: Vec<String>, tally: &mut Tally) -> Vec<String> {
+        let why = |effect: &String| {
+            if self.effects.by_id(effect).is_none() {
+                Some(LeftOut::NoRow)
+            } else if OWN_RULES.iter().any(|own| own.eq_ignore_ascii_case(effect)) {
+                Some(LeftOut::OwnRule)
+            } else {
+                None
+            }
+        };
+        named
+            .into_iter()
+            .filter(|effect| match why(effect) {
+                Some(why) => {
+                    tally.leave(why, [effect]);
+                    false
+                }
+                None => true,
+            })
+            .collect()
+    }
+}
+
+/// The areas of the slice whose ObjectStream root is `root`, placed at `place`, that `keep` keeps;
+/// what it does not keep goes into `tally`.
+fn placed_areas(
     root: &Element,
     place: &Affine,
-    kept: &HashSet<u32>,
-) -> Result<(Vec<EffectArea>, usize), EffectAreasBuildError> {
-    areas_of(root, place, kept, false)
-}
-
-/// The areas of the slice whose ObjectStream root is `root`, in its own space, that give effects
-/// of `kept` and whose entities are active as the slice spawns (module text); the count of those
-/// whose volume does not read.
-///
-/// # Errors
-///
-/// Returns [`EffectAreasBuildError`] when the slice's entities or an area do not read.
-pub fn slice_space_areas(
-    root: &Element,
-    kept: &HashSet<u32>,
-) -> Result<(Vec<EffectArea>, usize), EffectAreasBuildError> {
-    areas_of(root, &IDENTITY_AFFINE, kept, true)
-}
-
-/// The areas of `root` placed at `place` that give effects of `kept`, only those of active
-/// entities when `active_only`; the count of those whose volume does not read.
-fn areas_of(
-    root: &Element,
-    place: &Affine,
-    kept: &HashSet<u32>,
-    active_only: bool,
-) -> Result<(Vec<EffectArea>, usize), EffectAreasBuildError> {
+    keep: &KeepRule,
+    tally: &mut Tally,
+) -> Result<Vec<EffectArea>, EffectAreasBuildError> {
     let areas = slice_areas(root)?;
     if areas.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(Vec::new());
     }
     let script = slice_script(root)?;
+    let plays = areas
+        .iter()
+        .map(|area| {
+            let on = [area.entity, area.detection_entity]
+                .into_iter()
+                .all(|entity| script.is_on_at_load(entity));
+            on.then(AreaPlay::default)
+        })
+        .collect();
+    Ok(areas_of((areas, plays), &script, place, keep, tally))
+}
+
+/// The areas of the spell slice `root`, in its own space, that `keep` keeps, each with the time it
+/// is on and its way.
+fn spell_areas(
+    root: &Element,
+    assets: &TimelineAssets,
+    keep: &KeepRule,
+    tally: &mut Tally,
+) -> Result<Vec<EffectArea>, EffectAreasBuildError> {
+    let areas = slice_areas(root)?;
+    let script = slice_script(root)?;
+    let plays = area_plays(root, &script, assets, &areas);
+    let read = (areas, plays);
+    Ok(areas_of(read, &script, &IDENTITY_AFFINE, keep, tally))
+}
+
+/// The `areas` of `script`, placed at `place`, that `keep` keeps; `plays`: when each is on, `None`
+/// for one that nothing turns on.
+fn areas_of(
+    (areas, plays): (Vec<SliceArea>, Vec<Option<AreaPlay>>),
+    script: &SliceScript,
+    place: &Affine,
+    keep: &KeepRule,
+    tally: &mut Tally,
+) -> Vec<EffectArea> {
     let mut placed = Vec::new();
-    let mut unread = 0;
-    let keep = |effects: Vec<String>| -> Vec<String> {
-        effects
-            .into_iter()
-            .filter(|effect| kept.contains(&lowercase_crc32(effect)))
-            .collect()
-    };
-    for area in areas.into_iter().filter(|area| area.active || !active_only) {
-        let effects = keep(area.effects);
-        let removes = keep(area.removes);
+    for (area, play) in areas.into_iter().zip(plays) {
+        let Some(entity) = script.entity(area.detection_entity) else {
+            tally.unread_volumes += 1;
+            continue;
+        };
+        let named = || area.effects.iter().chain(&area.removes);
+        if !keep.takes_players(&entity.detection_filter) {
+            tally.leave(LeftOut::NoPlayers, named());
+            continue;
+        }
+        let Some(play) = play else {
+            tally.leave(LeftOut::Off, named());
+            continue;
+        };
+        let effects = keep.kept(area.effects, tally);
+        let removes = keep.kept(area.removes, tally);
         if effects.is_empty() && removes.is_empty() {
             continue;
         }
-        let entity = script.entity(area.detection_entity);
-        let at = compose(
-            place,
-            &affine_of(&script.placement_of(area.detection_entity)),
-        );
-        let engine_shape = || {
-            entity
-                .and_then(|entity| entity.shape.clone())
-                .or(area.prism.clone())
-                .map(|shape| Detector { shape, place: at })
-        };
-        let volume = entity
-            .and_then(|entity| entity.detection_shape.as_ref())
-            .and_then(|(shape, offset)| detector_volume(shape, *offset, &at))
-            .or_else(engine_shape);
+        let stands = |id: u64| compose(place, &affine_of(&script.placement_of(id)));
+        // one that goes a way has its volume in the space of its entity
+        let own_space = play.path.as_ref().map(|_| {
+            let back = rigid_of(&stands(entity.id)).inverse();
+            place_of(back.rotation, 1.0, back.translation)
+        });
+        let volume = area_volume(script, entity, |id| match &own_space {
+            Some(own_space) => compose(own_space, &stands(id)),
+            None => stands(id),
+        });
         match volume {
             Some(volume) => placed.push(EffectArea {
                 effects,
                 removes,
                 volume,
                 rules: area.rules,
+                targets: area.targets,
+                plays: Some(play).filter(|play| *play != AreaPlay::default()),
             }),
-            None => unread += 1,
+            None => tally.unread_volumes += 1,
         }
     }
-    Ok((placed, unread))
+    placed
+}
+
+/// `areas`, those of a spell slice, without the effects of `own`, which the spell's row gives.
+fn without_row_effects(areas: &[EffectArea], own: &[&str], tally: &mut Tally) -> Vec<EffectArea> {
+    let mut kept = Vec::new();
+    for area in areas {
+        let by_row = |effect: &String| own.iter().any(|own| own.eq_ignore_ascii_case(effect));
+        let (row, effects): (Vec<String>, Vec<String>) =
+            area.effects.iter().cloned().partition(by_row);
+        tally.leave(LeftOut::SpellRow, &row);
+        if !effects.is_empty() || !area.removes.is_empty() {
+            kept.push(EffectArea {
+                effects,
+                ..area.clone()
+            });
+        }
+    }
+    kept
 }
 
 /// One slice an encounter stage of a placed slice spawns: the `Name` of the stage's entity, the
@@ -244,33 +356,61 @@ fn has_stage(root: &Element) -> bool {
     root.type_id == ENCOUNTER_STAGE_TYPE || root.children.iter().any(has_stage)
 }
 
-/// The CRC-32 of each effect an area keeps: each one whose ticks change an affliction meter, each
-/// one of [`JUMP_PADS_CATEGORY`] and [`CLOUD_EFFECT`].
-fn kept_effects(tables: &Tables) -> HashSet<u32> {
-    let jump_pads = StatusEffectRules::from_tables(tables);
-    AfflictionRules::of_tables(tables)
-        .ticks
-        .iter()
-        .map(|tick| tick.effect)
-        .chain(
-            jump_pads
-                .in_category(JUMP_PADS_CATEGORY)
-                .map(|rule| rule.crc),
-        )
-        .chain([lowercase_crc32(CLOUD_EFFECT)])
-        .collect()
+/// A spell with a slice: its lowercase `SpellID` and the effects its row gives.
+struct SpellOfSlice<'a> {
+    spell: String,
+    row_effects: Vec<&'a str>,
 }
 
-/// The pak path of each spell's slice, by lowercase `SpellID`.
-fn spell_slices(tables: &Tables) -> BTreeMap<String, String> {
-    tables
-        .spell_data
-        .iter()
-        .flat_map(|table| &table.rows)
-        .filter_map(|row| {
-            let path = prefab_slice(row.spell_prefab_path.as_deref())?;
-            Some((row.spell_id.to_lowercase(), path))
+/// The spells of each slice, by the slice's pak path.
+fn spells_by_slice(tables: &Tables) -> BTreeMap<String, Vec<SpellOfSlice<'_>>> {
+    let mut by_slice: BTreeMap<String, Vec<SpellOfSlice<'_>>> = BTreeMap::new();
+    for row in tables.spell_data.iter().flat_map(|table| &table.rows) {
+        let Some(path) = prefab_slice(row.spell_prefab_path.as_deref()) else {
+            continue;
+        };
+        let effects = row.status_effects.as_deref().unwrap_or_default();
+        by_slice.entry(path).or_default().push(SpellOfSlice {
+            spell: row.spell_id.to_lowercase(),
+            row_effects: effects.split(EFFECT_SEPARATOR).map(str::trim).collect(),
+        });
+    }
+    by_slice
+}
+
+/// The timeline assets that the slices `roots` play.
+fn timelines_of<'a>(
+    index: &PakIndex,
+    roots: impl Iterator<Item = &'a Element>,
+) -> Result<TimelineAssets, EffectAreasBuildError> {
+    let named: BTreeMap<String, String> = roots
+        .flat_map(timeline_paths)
+        .map(|path| (path.to_lowercase(), path))
+        .collect();
+    let paths: Vec<String> = named.keys().cloned().collect();
+    let mut assets = TimelineAssets::default();
+    read_slices(index, &paths, |path, root| {
+        assets.take(&named[path], root);
+        Ok(())
+    })?;
+    Ok(assets)
+}
+
+/// The pak paths of the slices that encounters and the catacomb tiles spawn.
+fn spawned_slices<'a>(scripts: &'a DungeonScripts, tiles: &'a CatacombTiles) -> BTreeSet<&'a str> {
+    let tiles = || tiles.by_variation.values();
+    let encounters = scripts
+        .game_modes
+        .values()
+        .flat_map(|mode| &mode.encounters);
+    encounters
+        .chain(tiles().flat_map(|tile| tile.encounters.iter().map(|slot| &slot.encounter)))
+        .flat_map(|encounter| {
+            let targets = encounter.targets.iter().flat_map(|target| &target.slices);
+            std::iter::once(encounter.slice.as_str())
+                .chain(targets.map(|slice| slice.path.as_str()))
         })
+        .chain(tiles().map(|tile| tile.gameplay.slice.as_str()))
         .collect()
 }
 
@@ -292,13 +432,12 @@ fn read_slices(
     Ok(())
 }
 
-/// The areas of the slices of `spawns` that give effects of `kept`, each at its spawn's place,
-/// by stage name in the order the stages are first met; the slices read and the volumes that do
-/// not read go into `report`.
+/// The areas of the slices of `spawns` that `keep` keeps, each at its spawn's place, by stage name
+/// in the order the stages are first met; the slices read and what is not kept go into `report`.
 fn spawned_areas(
     index: &PakIndex,
     spawns: &[StageSpawn],
-    kept: &HashSet<u32>,
+    keep: &KeepRule,
     report: &mut EffectAreasReport,
 ) -> Result<Vec<StageAreas>, EffectAreasBuildError> {
     let mut by_slice: BTreeMap<&str, Vec<&StageSpawn>> = BTreeMap::new();
@@ -313,8 +452,7 @@ fn spawned_areas(
     read_slices(index, &paths, |path, root| {
         report.slices += 1;
         for spawn in by_slice.get(path).map_or(&[][..], Vec::as_slice) {
-            let (placed, unread) = placed_areas(root, &spawn.place, kept)?;
-            report.unread_volumes += unread;
+            let placed = placed_areas(root, &spawn.place, keep, &mut report.tally)?;
             if placed.is_empty() {
                 continue;
             }
@@ -336,15 +474,22 @@ fn spawned_areas(
 ///
 /// # Errors
 ///
-/// Returns [`EffectAreasBuildError`] when the catalog, a level's placements or a slice cannot be
-/// read or parsed, or the file cannot be written or reads back other.
+/// Returns [`EffectAreasBuildError`] when the catalog, the collision filters, a level's placements
+/// or a slice cannot be read or parsed, or the file cannot be written or reads back other.
 pub fn build_effect_areas(
     index: &PakIndex,
     tables: &Tables,
     levels: &[String],
     layout: &ContentLayout,
 ) -> Result<EffectAreasReport, EffectAreasBuildError> {
-    let kept = kept_effects(tables);
+    let filters = stream_of(
+        COLLISION_FILTERS_ENTRY,
+        &index.read(COLLISION_FILTERS_ENTRY)?,
+    )?;
+    let keep = KeepRule {
+        effects: StatusEffectRules::from_tables(tables),
+        filters: CollisionFilters::of(&filters),
+    };
     let (catalog_path, catalog) = index
         .read_each(&[ASSET_CATALOG_ENTRY.to_owned()], |_, bytes| bytes)
         .into_iter()
@@ -376,9 +521,7 @@ pub fn build_effect_areas(
             report.slices += 1;
             let script = has_stage(root).then(|| slice_script(root)).transpose()?;
             for place in places_of.get(path).map_or(&[][..], Vec::as_slice) {
-                let (placed, unread) = placed_areas(root, place, &kept)?;
-                areas.extend(placed);
-                report.unread_volumes += unread;
+                areas.extend(placed_areas(root, place, &keep, &mut report.tally)?);
                 if let Some(script) = &script {
                     spawns.extend(stage_spawns(script, place));
                 }
@@ -389,7 +532,7 @@ pub fn build_effect_areas(
         if !areas.is_empty() {
             file.levels.insert(level.clone(), areas);
         }
-        let stages = spawned_areas(index, &spawns, &kept, &mut report)?;
+        let stages = spawned_areas(index, &spawns, &keep, &mut report)?;
         report.stage_areas.insert(
             level.clone(),
             stages.iter().map(|spawned| spawned.areas.len()).sum(),
@@ -398,46 +541,34 @@ pub fn build_effect_areas(
             file.stages.insert(level.clone(), stages);
         }
     }
-    let spells = spell_slices(tables);
-    let mut by_slice: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (spell, path) in &spells {
-        by_slice
-            .entry(path.as_str())
-            .or_default()
-            .push(spell.as_str());
-    }
-    let paths: Vec<String> = by_slice.keys().map(|path| (*path).to_owned()).collect();
+    let by_slice = spells_by_slice(tables);
+    let paths: Vec<String> = by_slice.keys().cloned().collect();
+    let mut with_areas: Vec<(String, Element)> = Vec::new();
     read_slices(index, &paths, |path, root| {
         report.slices += 1;
-        let (placed, unread) = placed_areas(root, &IDENTITY_AFFINE, &kept)?;
-        report.unread_volumes += unread;
-        if !placed.is_empty() {
-            for spell in by_slice.get(path).map_or(&[][..], Vec::as_slice) {
-                file.spells.insert((*spell).to_owned(), placed.clone());
-            }
+        if !slice_areas(root)?.is_empty() {
+            with_areas.push((path.to_owned(), root.clone()));
         }
         Ok(())
     })?;
+    let assets = timelines_of(index, with_areas.iter().map(|(_, root)| root))?;
+    for (path, root) in &with_areas {
+        let placed = spell_areas(root, &assets, &keep, &mut report.tally)?;
+        for own in &by_slice[path] {
+            let areas = without_row_effects(&placed, &own.row_effects, &mut report.tally);
+            if !areas.is_empty() {
+                file.spells.insert(own.spell.clone(), areas);
+            }
+        }
+    }
     report.spells = file.spells.len();
     let scripts = DungeonScripts::load(layout)?;
-    let wanted: BTreeSet<&str> = scripts
-        .game_modes
-        .values()
-        .flat_map(|level| &level.encounters)
-        .flat_map(|encounter| {
-            std::iter::once(encounter.slice.as_str()).chain(
-                encounter
-                    .targets
-                    .iter()
-                    .flat_map(|target| target.slices.iter().map(|slice| slice.path.as_str())),
-            )
-        })
-        .collect();
+    let tiles = CatacombTiles::load(layout)?;
+    let wanted = spawned_slices(&scripts, &tiles);
     let paths = index.paths(|path| wanted.contains(path));
     read_slices(index, &paths, |path, root| {
         report.slices += 1;
-        let (areas, unread) = slice_space_areas(root, &kept)?;
-        report.unread_volumes += unread;
+        let areas = placed_areas(root, &IDENTITY_AFFINE, &keep, &mut report.tally)?;
         if !areas.is_empty() {
             file.slices.insert(path.to_owned(), areas);
         }
@@ -454,10 +585,51 @@ pub fn build_effect_areas(
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::objectstream::lowercase_crc32;
     use nw_world::collision::Geometry;
     use nw_world::level_script::AREA_STATUS_EFFECT_TYPE;
 
     use super::*;
+    use crate::collision::filter_file;
+
+    /// The filter of 5,840 of the build's 6,530 areas.
+    const PLAYERS: &str = "OnlyPlayerTarget";
+    const MOBS: &str = "AICast";
+
+    /// The rule for tables with the rows `effects`.
+    fn keep(effects: &[&str]) -> KeepRule {
+        let rows = effects
+            .iter()
+            .map(|id| serde_json::from_value(serde_json::json!({ "status_id": id })))
+            .collect::<Result<_, _>>()
+            .expect("status effect rows");
+        let tables = Tables {
+            status_effect_data: vec![nw_content::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows,
+            }],
+            ..Tables::default()
+        };
+        KeepRule {
+            effects: StatusEffectRules::from_tables(&tables),
+            filters: CollisionFilters::of(&filter_file(
+                &["Player", "AI"],
+                &[
+                    (PLAYER_FILTER, &[], &["Player"], &[]),
+                    (PLAYERS, &[], &[], &["Player"]),
+                    (MOBS, &[], &[], &["AI"]),
+                ],
+            )),
+        }
+    }
+
+    /// What `keep` keeps of the slice `root` in its own space, and what it leaves out.
+    fn read(root: &Element, keep: &KeepRule) -> (Vec<EffectArea>, Tally) {
+        let mut tally = Tally::default();
+        let areas = placed_areas(root, &IDENTITY_AFFINE, keep, &mut tally).expect("areas");
+        (areas, tally)
+    }
 
     /// `{41BC3BB3-EF30-41E4-B751-12C4EAB97C0E}` `DetectionVolumeComponent`.
     const DETECTION_VOLUME: [u8; 16] = [
@@ -536,13 +708,16 @@ mod tests {
         );
         let volume = typed(
             DETECTION_VOLUME,
-            vec![node(
-                "m_shape",
-                vec![typed(
-                    SPHERE_SHAPE,
-                    vec![value("m_radius", &RADIUS_M.to_be_bytes())],
-                )],
-            )],
+            vec![
+                value("m_strFilter", PLAYERS.as_bytes()),
+                node(
+                    "m_shape",
+                    vec![typed(
+                        SPHERE_SHAPE,
+                        vec![value("m_radius", &RADIUS_M.to_be_bytes())],
+                    )],
+                ),
+            ],
         );
         let transform = node("element", vec![value("m_localTM", &local_tm(LOCAL_AT))]);
         let entity = node(
@@ -563,13 +738,14 @@ mod tests {
 
     #[test]
     fn a_chunk_area_of_an_affliction_effect_stands_at_its_entity_in_the_placed_chunk() {
-        let kept = HashSet::from([lowercase_crc32("ApplyBlight")]);
         let mut place = IDENTITY_AFFINE;
         place[0][3] = 1_000.0;
         place[1][3] = 2_000.0;
-        let (areas, unread) =
-            placed_areas(&chunk("ApplyBlight", &[]), &place, &kept).expect("areas");
-        assert_eq!(unread, 0);
+        let mut tally = Tally::default();
+        let chunk = chunk("ApplyBlight", &[]);
+        let areas = placed_areas(&chunk, &place, &keep(&["ApplyBlight"]), &mut tally);
+        let areas = areas.expect("areas");
+        assert_eq!(tally, Tally::default());
         let [area] = areas.as_slice() else {
             panic!("one area: {areas:?}");
         };
@@ -669,7 +845,13 @@ mod tests {
             .push(value("IsRuntimeActive", &[u8::from(active)]));
         let components = &mut entity.children[1].children;
         components.retain(|component| component.type_id != DETECTION_VOLUME);
-        components.push(typed(DETECTION_VOLUME, vec![node("m_shape", Vec::new())]));
+        components.push(typed(
+            DETECTION_VOLUME,
+            vec![
+                value("m_strFilter", PLAYERS.as_bytes()),
+                node("m_shape", Vec::new()),
+            ],
+        ));
         components.push(typed(
             CYLINDER_SHAPE,
             vec![node(
@@ -684,10 +866,10 @@ mod tests {
     }
 
     #[test]
-    fn a_hazard_detects_with_its_cylinder_and_only_an_active_one_is_kept_in_its_slice() {
-        let kept = HashSet::from([lowercase_crc32("ApplyCurseL4")]);
-        let (areas, unread) = slice_space_areas(&hazard(true), &kept).expect("areas");
-        assert_eq!(unread, 0);
+    fn a_hazard_detects_with_its_cylinder_and_only_one_that_is_on_is_kept() {
+        let keep = keep(&["ApplyCurseL4"]);
+        let (areas, tally) = read(&hazard(true), &keep);
+        assert_eq!(tally, Tally::default());
         let [area] = areas.as_slice() else {
             panic!("one area: {areas:?}");
         };
@@ -698,48 +880,66 @@ mod tests {
             !area.contains([x, y, z + HAZARD_HEIGHT_M]),
             "above its half height"
         );
-        let (inactive, _) = slice_space_areas(&hazard(false), &kept).expect("areas");
-        assert!(inactive.is_empty());
-        let (placed, _) = placed_areas(&hazard(false), &IDENTITY_AFFINE, &kept).expect("areas");
-        assert_eq!(
-            placed.len(),
-            1,
-            "a level area of an inactive entity stays as it was"
-        );
+        let (areas, tally) = read(&hazard(false), &keep);
+        assert!(areas.is_empty());
+        assert_eq!(tally.left_out[&LeftOut::Off]["ApplyCurseL4"], 1);
     }
 
     #[test]
-    fn an_area_of_effects_that_change_no_meter_is_left_out() {
-        let kept = HashSet::from([lowercase_crc32("ApplyBlight")]);
-        let (areas, unread) =
-            placed_areas(&chunk("Stunned_Afflict", &[]), &IDENTITY_AFFINE, &kept).expect("areas");
+    fn an_area_that_changes_no_meter_is_kept_and_one_with_another_owner_is_not() {
+        let keep = keep(&["AI_Naga_Pool", "CampRegenL0"]);
+        let (areas, tally) = read(&chunk("AI_Naga_Pool", &[]), &keep);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].effects, ["AI_Naga_Pool"]);
+        assert_eq!(tally, Tally::default());
+        for (effect, why) in [
+            ("CampRegenL0", LeftOut::OwnRule),
+            ("No_Such_Row", LeftOut::NoRow),
+        ] {
+            let (areas, tally) = read(&chunk(effect, &[]), &keep);
+            assert!(areas.is_empty(), "{effect}");
+            assert_eq!(tally.left_out[&why][effect], 1);
+        }
+    }
+
+    #[test]
+    fn an_area_that_no_player_can_touch_is_left_out() {
+        let mut slice = chunk("AI_Naga_Pool", &[]);
+        let entity = &mut slice.children[0].children[0].children[0].children[0];
+        let volume = entity.children[1]
+            .children
+            .iter_mut()
+            .find(|component| component.type_id == DETECTION_VOLUME)
+            .expect("a detection volume");
+        volume.children[0] = value("m_strFilter", MOBS.as_bytes());
+        let (areas, tally) = read(&slice, &keep(&["AI_Naga_Pool"]));
         assert!(areas.is_empty());
-        assert_eq!(unread, 0);
+        assert_eq!(tally.left_out[&LeftOut::NoPlayers]["AI_Naga_Pool"], 1);
+    }
+
+    /// `Mut_Ice_DeathFreeze`: its row and its area both name `Mut_Ice_DeathFreeze_Slow`.
+    #[test]
+    fn a_spells_area_does_not_give_what_its_row_gives() {
+        const SLOW: &str = "Mut_Ice_DeathFreeze_Slow";
+        let keep = keep(&[SLOW, "Breath"]);
+        let mut tally = Tally::default();
+        let (only_slow, _) = read(&chunk(SLOW, &[]), &keep);
+        assert!(
+            without_row_effects(&only_slow, &["mut_ice_deathfreeze_slow"], &mut tally).is_empty()
+        );
+        assert_eq!(tally.left_out[&LeftOut::SpellRow][SLOW], 1);
+        assert_eq!(
+            without_row_effects(&only_slow, &[""], &mut tally),
+            only_slow
+        );
+        let (removes_too, _) = read(&chunk(SLOW, &["Breath"]), &keep);
+        let kept = without_row_effects(&removes_too, &[SLOW], &mut tally);
+        assert!(kept[0].effects.is_empty() && kept[0].removes == ["Breath"]);
     }
 
     #[test]
     fn a_jump_pad_area_is_kept_at_its_pad_and_taken_back_on_exit() {
-        // The retail `GM_JumpPad_Long` row (`javelindata_statuseffects_jumppad`).
-        let row = serde_json::from_value(serde_json::json!({
-            "status_id": "GM_JumpPad_Long",
-            "effect_categories": "JumpPads",
-            "jump_mod_type": "Long",
-            "jump_mod_scalar": 0.85,
-        }))
-        .expect("a status effect row");
-        let tables = Tables {
-            status_effect_data: vec![nw_content::table::Table {
-                source_path: String::new(),
-                unique_id: String::new(),
-                rows: vec![row],
-            }],
-            ..Tables::default()
-        };
-        let kept = kept_effects(&tables);
-        assert!(kept.contains(&lowercase_crc32("GM_JumpPad_Long")));
-        let (areas, unread) =
-            placed_areas(&chunk("GM_JumpPad_Long", &[]), &IDENTITY_AFFINE, &kept).expect("areas");
-        assert_eq!(unread, 0);
+        let (areas, _) = read(&chunk("GM_JumpPad_Long", &[]), &keep(&["GM_JumpPad_Long"]));
         let [area] = areas.as_slice() else {
             panic!("one area: {areas:?}");
         };
@@ -748,26 +948,15 @@ mod tests {
     }
 
     #[test]
-    fn the_cloud_of_a_vampire_is_kept_and_taken_back_on_exit() {
-        let kept = kept_effects(&Tables::default());
-        let (areas, _) =
-            placed_areas(&chunk(CLOUD_EFFECT, &[]), &IDENTITY_AFFINE, &kept).expect("areas");
+    fn a_coastal_damage_area_drowns_and_takes_the_breath_away() {
+        let (areas, _) = read(
+            &chunk("Drowning", &["Breath"]),
+            &keep(&["Drowning", "Breath"]),
+        );
         let [area] = areas.as_slice() else {
             panic!("one area: {areas:?}");
         };
-        assert_eq!(area.effects, vec![CLOUD_EFFECT.to_owned()]);
-        assert!(area.rules.remove_on_exit);
-    }
-
-    #[test]
-    fn a_coastal_damage_area_keeps_only_the_affliction_effect_it_removes() {
-        let kept = HashSet::from([lowercase_crc32("Breath")]);
-        let (areas, _) =
-            placed_areas(&chunk("Drowning", &["Breath"]), &IDENTITY_AFFINE, &kept).expect("areas");
-        let [area] = areas.as_slice() else {
-            panic!("one area: {areas:?}");
-        };
-        assert!(area.effects.is_empty(), "Drowning changes no meter");
-        assert_eq!(area.removes, vec!["Breath".to_owned()]);
+        assert_eq!(area.effects, ["Drowning"]);
+        assert_eq!(area.removes, ["Breath"]);
     }
 }

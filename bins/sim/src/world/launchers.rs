@@ -32,7 +32,7 @@ use nw_messages::projectile_state::ProjectileState;
 use nw_sim_core::Position;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
-use nw_world::effect_areas::{AreaRules, EffectArea};
+use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
 use super::arc_shot::{ArcFlight, ArcHit, FlyingShot, Shooter};
 use super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame};
@@ -228,6 +228,8 @@ impl SimWorld {
                 initial_delay_ms: field.initial_delay_ms,
                 reapply_ms: field.reapply_ms,
             },
+            targets: AreaTargets::All,
+            plays: None,
         }
     }
 

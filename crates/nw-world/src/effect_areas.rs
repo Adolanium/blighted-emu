@@ -38,27 +38,31 @@
 //!   delays 0, a 30 m by 25 m `CylinderShapeComponent` beside a `DetectionVolumeComponent` with no
 //!   query shape) that every corrupted breach's setup stage spawns, and the Myrkgard portal's
 //!   own `Darkness_Hazard_Corruption_Minor_L4` entity (`enc_darkness_major_portal_sm_01`:
-//!   `ApplyCurseL4` in a `PolygonPrismShapeComponent` of 17 corners, 13 m high). Only the areas of
-//!   entities that are active as their slice spawns (`IsRuntimeActive`) are kept
-//!   ([`SliceArea::active`]). **Observed** (`Playthrough_Part_18`, the portal at 9766.9,
-//!   9616.5): other players held `ApplyCurseL4` from 1175.7 s, 9 s after the portal's manager
-//!   showed its run; the own player from 1270.6 s, as it came near, to 1427.3 s, 10.2 s after the
-//!   manager's success (1417.1 s).
+//!   `ApplyCurseL4` in a `PolygonPrismShapeComponent` of 17 corners, 13 m high). **Observed**
+//!   (`Playthrough_Part_18`, the portal at 9766.9, 9616.5): other players held `ApplyCurseL4` from
+//!   1175.7 s, 9 s after the portal's manager showed its run; the own player from 1270.6 s, as it
+//!   came near, to 1427.3 s, 10.2 s after the manager's success (1417.1 s).
+//!
+//! - An area gives its effects only while its entity and its detection entity are on. **Observed**
+//!   (retail, 8 recordings): 120 of the 128 `Env_SulfurPool_DoT_Weak` areas of the open world are
+//!   off as they load, and players stood in one for 191 samples without the effect; in those that
+//!   are on, all 116 samples have it. A pit (`Dungeon_FallToDeath`) kills whom it holds: in no
+//!   recording did a player live on in one.
 //!
 //! **Inferred**: a detection volume stands where its entity stands in the placed slice, as the
-//! encounter detectors do (without the entity's scale); a detection volume with no query shape
-//! detects with its entity's engine shape component (the darkness hazards hold no other shape);
-//! a polygon prism stands on its entity, its corners in the entity's plane and its height up (the
-//! engine's `PolygonPrismShape`); a slice a stage spawns stands at its spawn location's place in
-//! the placed slice, as the encounter mobs do; an area of a slice that a placed slice spawns in
-//! another way is not read (every other static area found lies in a chunk slice itself).
+//! encounter detectors do (without the entity's scale); a polygon prism stands on its entity, its
+//! corners in the entity's plane and its height up (the engine's `PolygonPrismShape`); a slice a
+//! stage spawns stands at its spawn location's place in the placed slice, as the encounter mobs
+//! do; an area of a slice that a placed slice spawns in another way is not read (every other
+//! static area found lies in a chunk slice itself).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nw_content::layout::{ContentLayout, EFFECT_AREAS, write_atomic};
+use nw_content::player_abilities::PulsePath;
 use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_crc32};
-use nw_formats::rigid::Vec3;
+use nw_formats::rigid::{Rigid, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::collision::{Geometry, invert, transform_point};
@@ -121,6 +125,59 @@ pub struct AreaRules {
     pub reapply_ms: u64,
 }
 
+/// Whom of the characters in its volume an area takes (`m_detectedTargetType`, client enum
+/// `DetectedTargetTypes`: `All` 0, `Friendlies` 1, `Enemies` 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AreaTargets {
+    /// everyone
+    #[default]
+    All,
+    /// its owner and the owner's friends
+    Friends,
+    /// the owner's enemies
+    Foes,
+}
+
+impl AreaTargets {
+    /// `Friendlies`
+    const FRIENDS: u32 = 1;
+    /// `Enemies`
+    const FOES: u32 = 2;
+
+    /// the targets of the value `kind`
+    const fn of(kind: u32) -> Self {
+        match kind {
+            Self::FRIENDS => Self::Friends,
+            Self::FOES => Self::Foes,
+            _ => Self::All,
+        }
+    }
+}
+
+/// When an area of a cast spell's slice is on, and where it goes: the slice's own events and
+/// timelines turn it on and move it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AreaPlay {
+    /// it comes on so long after its slice, ms
+    pub from_ms: u64,
+    /// it goes off so long after its slice came; `None`: with the slice
+    pub until_ms: Option<u64>,
+    /// the way of its entity in the slice from the time it comes on; `None` for one that stands
+    pub path: Option<PulsePath>,
+}
+
+impl AreaPlay {
+    /// where its entity is `since_ms` after its slice came; `None` while it is off
+    pub fn place_at(&self, since_ms: u64) -> Option<Rigid> {
+        let on = since_ms >= self.from_ms && self.until_ms.is_none_or(|until| since_ms < until);
+        on.then(|| match &self.path {
+            Some(path) => path.pose_at(since_ms - self.from_ms),
+            None => Some(Rigid::IDENTITY),
+        })
+        .flatten()
+    }
+}
+
 /// One status effect area.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectArea {
@@ -130,10 +187,17 @@ pub struct EffectArea {
     /// order; see [`SliceArea::removes`].
     #[serde(default)]
     pub removes: Vec<String>,
-    /// Its volume: in the world for a level area, in the slice's own space for a spell's.
+    /// Its volume: in the world for a level area, in the slice's own space for a spell's, and in
+    /// the space of its entity for one that goes a way ([`AreaPlay::path`]).
     pub volume: Detector,
     /// When it gives them.
     pub rules: AreaRules,
+    /// Whom it takes.
+    #[serde(default)]
+    pub targets: AreaTargets,
+    /// When it is on and where it goes; `None` for one that is on and stands all the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plays: Option<AreaPlay>,
 }
 
 impl EffectArea {
@@ -290,6 +354,8 @@ impl EffectAreas {
 /// A `PersistentAreaStatusEffect` component of a slice, before its volume is placed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SliceArea {
+    /// the entity that holds the component: the area gives its effects while this one is on
+    pub entity: u64,
     /// The entity of its detection volume (`m_detectionEntity`).
     pub detection_entity: u64,
     /// Its effects.
@@ -304,12 +370,8 @@ pub struct SliceArea {
     pub removes: Vec<String>,
     /// Its rules.
     pub rules: AreaRules,
-    /// Its entity is active as the slice spawns (`IsRuntimeActive`; true when the entity names
-    /// none).
-    pub active: bool,
-    /// The closed mesh of its detection entity's polygon prism ([`prism_mesh`]), when that entity
-    /// has one.
-    pub prism: Option<Geometry>,
+    /// Whom it takes.
+    pub targets: AreaTargets,
 }
 
 /// The names of the fields read, as their name CRCs.
@@ -325,7 +387,7 @@ struct Names {
     remove_on_exit: u32,
     initial_delay: u32,
     reapply_delay: u32,
-    runtime_active: u32,
+    target_type: u32,
 }
 
 impl Names {
@@ -342,7 +404,7 @@ impl Names {
             remove_on_exit: lowercase_crc32("m_removeOnExit"),
             initial_delay: lowercase_crc32("m_initialDelaySeconds"),
             reapply_delay: lowercase_crc32("m_reapplicationDelaySeconds"),
-            runtime_active: lowercase_crc32("IsRuntimeActive"),
+            target_type: lowercase_crc32("m_detectedTargetType"),
         }
     }
 }
@@ -474,12 +536,6 @@ pub fn prism_outline(component: &Element) -> Result<Option<PrismOutline>, Object
     Ok(Some(PrismOutline { corners, height }))
 }
 
-/// The corners and the height of `component`, a [`POLYGON_PRISM_TYPE`] component, as its closed
-/// mesh; `None` when it has fewer than three corners or no height.
-fn component_prism(component: &Element) -> Result<Option<Geometry>, EffectAreasError> {
-    Ok(prism_outline(component)?.and_then(|outline| prism_mesh(&outline.corners, outline.height)))
-}
-
 /// The area of `component` of entity `owner`; `None` when it neither gives nor removes an
 /// effect.
 fn slice_area(
@@ -499,6 +555,7 @@ fn slice_area(
         .transpose()?
         .unwrap_or(owner);
     Ok(Some(SliceArea {
+        entity: owner,
         detection_entity,
         effects,
         removes,
@@ -508,8 +565,9 @@ fn slice_area(
             initial_delay_ms: delay_ms(component, names.initial_delay)?,
             reapply_ms: delay_ms(component, names.reapply_delay)?,
         },
-        active: true,
-        prism: None,
+        targets: AreaTargets::of(
+            find(component, names.target_type, FIELD_DEPTH).map_or(Ok(0), Element::as_u32)?,
+        ),
     }))
 }
 
@@ -530,7 +588,6 @@ pub fn slice_areas(root: &Element) -> Result<Vec<SliceArea>, EffectAreasError> {
         return Ok(Vec::new());
     };
     let mut areas = Vec::new();
-    let mut prisms: HashMap<u64, Geometry> = HashMap::new();
     for entity in &entities.children {
         let Some(owner) = entity
             .child(names.id)
@@ -540,27 +597,15 @@ pub fn slice_areas(root: &Element) -> Result<Vec<SliceArea>, EffectAreasError> {
         else {
             continue;
         };
-        let active = entity
-            .child(names.runtime_active)
-            .map_or(Ok(true), Element::as_bool)?;
         let components = entity
             .child(names.components)
             .map(|list| list.children.as_slice())
             .unwrap_or_default();
         for component in components {
-            if component.type_id == AREA_STATUS_EFFECT_TYPE
-                && let Some(area) = slice_area(component, owner, &names)?
-            {
-                areas.push(SliceArea { active, ..area });
-            } else if component.type_id == POLYGON_PRISM_TYPE
-                && let Some(prism) = component_prism(component)?
-            {
-                prisms.insert(owner, prism);
+            if component.type_id == AREA_STATUS_EFFECT_TYPE {
+                areas.extend(slice_area(component, owner, &names)?);
             }
         }
-    }
-    for area in &mut areas {
-        area.prism = prisms.get(&area.detection_entity).cloned();
     }
     Ok(areas)
 }
@@ -637,6 +682,7 @@ mod tests {
         assert_eq!(
             areas,
             vec![SliceArea {
+                entity: OWNER,
                 detection_entity: DETECTOR,
                 effects: vec!["AI_Fulgoris_Gas".to_owned()],
                 removes: Vec::new(),
@@ -645,8 +691,7 @@ mod tests {
                     initial_delay_ms: 500,
                     reapply_ms: 500,
                 },
-                active: true,
-                prism: None,
+                targets: AreaTargets::All,
             }]
         );
     }
@@ -686,6 +731,8 @@ mod tests {
                 remove_on_exit: true,
                 ..AreaRules::default()
             },
+            targets: AreaTargets::All,
+            plays: None,
         };
         let areas = EffectAreas {
             source: String::new(),
@@ -739,6 +786,8 @@ mod tests {
                 place,
             },
             rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
         };
         assert_eq!(area.centre(), [10.0, 20.0, 30.0]);
         let old: EffectAreas =
@@ -775,6 +824,8 @@ mod tests {
                 place: IDENTITY_AFFINE,
             },
             rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
         };
         assert!(area.contains([2.0, 8.0, 1.0]), "in the upright arm");
         assert!(area.contains([8.0, 2.0, 12.0]), "in the flat arm");
@@ -811,6 +862,8 @@ mod tests {
                 place: IDENTITY_AFFINE,
             },
             rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
         };
         let bounds = area.bounds();
         for inside in [
@@ -835,17 +888,58 @@ mod tests {
         assert!(!moved.bounds().holds([2.0, 8.0, 1.0]));
     }
 
-    /// A polygon prism component's corners (`AZ::Vector2`, big-endian) and height; an area's
-    /// entity that is not active as the slice spawns marks its area.
     #[test]
-    fn a_slice_area_takes_its_detection_entitys_prism_and_its_activity() {
-        const OWNER: u64 = 0x2b1f_a2d1_bc77;
+    fn a_slice_area_names_whom_it_takes() {
+        let of_kind = |kind: u32| {
+            let mut slice = gas_slice(1, 1, "AI_Fulgoris_Gas", &[]);
+            let entity = &mut slice.children[0].children[0].children[0].children[0];
+            let data = &mut entity.children[1].children[0].children[0];
+            data.children
+                .push(value("m_detectedTargetType", &kind.to_be_bytes()));
+            slice_areas(&slice).expect("areas")[0].targets
+        };
+        assert_eq!(of_kind(0), AreaTargets::All);
+        assert_eq!(of_kind(1), AreaTargets::Friends);
+        assert_eq!(of_kind(2), AreaTargets::Foes);
+    }
+
+    #[test]
+    fn an_area_is_on_between_its_times_and_goes_its_way() {
+        const FROM_MS: u64 = 1_000;
+        const UNTIL_MS: u64 = 3_000;
+        let still = AreaPlay {
+            from_ms: FROM_MS,
+            until_ms: Some(UNTIL_MS),
+            path: None,
+        };
+        assert_eq!(still.place_at(FROM_MS - 1), None);
+        assert_eq!(still.place_at(FROM_MS), Some(Rigid::IDENTITY));
+        assert_eq!(still.place_at(UNTIL_MS), None);
+        let ahead = |along: f32| Rigid::translation([0.0, along, 0.0]);
+        let moves = AreaPlay {
+            until_ms: None,
+            path: Some(PulsePath {
+                step_ms: FROM_MS,
+                poses: vec![ahead(0.0), ahead(8.0)],
+                lap_from: None,
+            }),
+            ..still
+        };
+        let along = |at_ms: u64| moves.place_at(at_ms).expect("on").translation[1];
+        assert!((along(FROM_MS + 500) - 4.0).abs() < 1e-3, "half way");
+        assert!((along(60_000) - 8.0).abs() < 1e-3, "it stays at the end");
+        assert_eq!(AreaPlay::default().place_at(60_000), Some(Rigid::IDENTITY));
+    }
+
+    /// A polygon prism component's corners (`AZ::Vector2`, big-endian) and height.
+    #[test]
+    fn a_prism_component_reads_as_its_closed_mesh() {
         let corner = |x: f32, y: f32| {
             let mut element = value("element", &[x.to_be_bytes(), y.to_be_bytes()].concat());
             element.type_id = VECTOR2_TYPE;
             element
         };
-        let mut prism = node(
+        let prism = node(
             "element",
             vec![node(
                 "Configuration",
@@ -867,16 +961,10 @@ mod tests {
                 )],
             )],
         );
-        prism.type_id = POLYGON_PRISM_TYPE;
-        let mut slice = gas_slice(OWNER, OWNER, "ApplyCurseL4", &[]);
-        let entity = &mut slice.children[0].children[0].children[0].children[0];
-        entity.children.push(value("IsRuntimeActive", &[0]));
-        entity.children[1].children.push(prism);
-        let areas = slice_areas(&slice).expect("areas");
-        assert_eq!(areas.len(), 1);
-        assert!(!areas[0].active);
-        let Some(Geometry::Mesh { points, .. }) = &areas[0].prism else {
-            panic!("a prism");
+        let outline = prism_outline(&prism).expect("reads").expect("a prism");
+        let Some(Geometry::Mesh { points, .. }) = prism_mesh(&outline.corners, outline.height)
+        else {
+            panic!("a mesh");
         };
         assert_eq!(points.len(), 6);
         assert_eq!(points[4], [4.0, 0.0, 13.0]);

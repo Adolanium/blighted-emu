@@ -172,8 +172,8 @@ fn volume_of(
         .volumes
         .get(&entity.id)
         .filter(|_| entity.inactive_at_load)?;
-    let place = frame.then(&script.placement_of(*volume));
-    area_volume(script.entity(*volume)?, affine_of(&place))
+    let place_of = |id: u64| affine_of(&frame.then(&script.placement_of(id)));
+    area_volume(script, script.entity(*volume)?, place_of)
 }
 
 /// The mob of `entity` of `script` placed in `frame`: its vitals row at its place, when it is a

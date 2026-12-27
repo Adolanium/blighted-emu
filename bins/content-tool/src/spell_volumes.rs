@@ -27,6 +27,7 @@ use nw_formats::rnr::Affine;
 use nw_world::camps::VITALS;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
+use nw_world::effect_areas::{AreaPlay, SliceArea};
 use nw_world::level_script::timeline_asset_layers;
 use nw_world::level_script::{
     ScriptEntity, SliceScript, TimelineLayer, Transform, VolumeDamage, slice_script,
@@ -253,6 +254,24 @@ pub(crate) fn slice_pulses(root: &Element, assets: &TimelineAssets) -> SlicePuls
     }
 }
 
+/// when each of `areas`, the effect areas of the spell slice `root` (its `script`), is on and where
+/// it goes: from the time that both its entity and its detection entity are on until one goes off;
+/// `None` for one that nothing in the slice turns on.
+///
+/// Observed (build 25810808): the gas of Fulgoris is off as its slice comes and a delayed event
+/// turns it on; 33 more areas of spells that take players are off as their slice comes
+pub(crate) fn area_plays(
+    root: &Element,
+    script: &SliceScript,
+    assets: &TimelineAssets,
+    areas: &[SliceArea],
+) -> Vec<Option<AreaPlay>> {
+    let slice = EventSlice::new(root, script, &assets.layers);
+    let played = Played::of(&slice, script, assets);
+    let play = |area: &SliceArea| played.area_play(area.entity, area.detection_entity);
+    areas.iter().map(play).collect()
+}
+
 /// what the volumes of `entity` that leave a downed player be hit with
 fn sparing_rows(entity: &ScriptEntity) -> impl Iterator<Item = SparingRow> + '_ {
     let bursts = entity.bursts.iter().map(|burst| &burst.damage);
@@ -403,6 +422,23 @@ impl<'a> Played<'a> {
         until_s
             .is_none_or(|until_s| until_s > on_s)
             .then(|| (whole_ms(on_s), until_s.map(whole_ms)))
+    }
+
+    /// how the area of `entity` that detects with `detection_entity` plays ([`area_plays`])
+    fn area_play(&self, entity: u64, detection_entity: u64) -> Option<AreaPlay> {
+        let (from_ms, until_ms) = self.on_ms(entity)?;
+        let (seen_ms, unseen_ms) = self.on_ms(detection_entity)?;
+        let from_ms = from_ms.max(seen_ms);
+        let until_ms = until_ms.into_iter().chain(unseen_ms).min();
+        if until_ms.is_some_and(|until_ms| until_ms <= from_ms) {
+            return None;
+        }
+        let path = self.path(detection_entity, &Rigid::IDENTITY, (from_ms, until_ms));
+        Some(AreaPlay {
+            from_ms,
+            until_ms,
+            path: Some(path).filter(|path| path.step_ms > 0),
+        })
     }
 
     /// the volume of `entity`; `None` for one with no beat, or that nothing of the slice turns on
@@ -716,7 +752,7 @@ fn solid_of(detector: &Detector) -> Option<(ShapeKind, Rigid)> {
 }
 
 /// the turn and the place of `place`, without its scale
-fn rigid_of(place: &Affine) -> Rigid {
+pub(crate) fn rigid_of(place: &Affine) -> Rigid {
     let mut rows = [[0.0; 3]; 3];
     for column in 0..3 {
         let long = (0..3)
@@ -1106,6 +1142,33 @@ mod tests {
             let own = ahead_m(&laps.path, into_ms);
             assert!((own - wanted).abs() < 1e-3, "{into_ms}: {own} {wanted}");
         }
+    }
+
+    #[test]
+    fn an_area_plays_while_both_of_its_entities_are_on() {
+        const AREA: u64 = 51;
+        const SEER: u64 = 52;
+        const NEVER: u64 = 53;
+        let script = SliceScript::default();
+        let event = |entity: u64, kind: u32, at_s: f32| (Happening::Reached { entity, kind }, at_s);
+        let played = Played {
+            script: &script,
+            happens: vec![
+                event(AREA, ACTIVATE, 0.0),
+                event(SEER, ACTIVATE, 1.5),
+                event(SEER, DEACTIVATE, 4.0),
+            ],
+            movers: Vec::new(),
+            removed_s: Some(6.0),
+            vitals: false,
+        };
+        let play = |entity: u64, detection_entity: u64| played.area_play(entity, detection_entity);
+        let on = play(AREA, SEER).expect("on");
+        assert_eq!((on.from_ms, on.until_ms), (1_500, Some(4_000)));
+        assert_eq!(on.path, None, "it stands");
+        let whole = play(AREA, AREA).expect("on");
+        assert_eq!((whole.from_ms, whole.until_ms), (0, Some(6_000)));
+        assert_eq!(play(AREA, NEVER), None);
     }
 
     #[test]

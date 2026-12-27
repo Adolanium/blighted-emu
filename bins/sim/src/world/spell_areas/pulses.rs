@@ -241,7 +241,7 @@ impl SimWorld {
     }
 
     /// Where `area` is and how it is turned now: one that hangs on its owner turns with it.
-    fn area_frame(&self, area: &SpellArea) -> Rigid {
+    pub(in crate::world) fn area_frame(&self, area: &SpellArea) -> Rigid {
         if let Some(rotation) = area.turn {
             let Position { x, y, z } = area.centre;
             return Rigid {
@@ -460,10 +460,7 @@ impl SimWorld {
         hits: &PulseTargets,
         placed: &Placed<'_>,
     ) -> Vec<u64> {
-        let player = match &area.caster {
-            AreaCaster::Player { entity, .. } => Some(*entity),
-            AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
-        };
+        let player = area.player_caster();
         let meets = |at: Position, body: Capsule| placed.meets(at, body);
         match (hits, player) {
             (PulseTargets::Mobs(category), _) => {

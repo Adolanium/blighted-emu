@@ -13184,7 +13184,7 @@ pub(crate) mod tests {
     fn a_jump_on_an_open_world_jump_pad_launches_the_body_and_one_beside_it_does_not() {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::{AreaRules, EffectArea};
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
         const PAD_EFFECT: &str = "GM_JumpPad_High";
         const PAD_RADIUS_M: f32 = 1.4;
         const PAD_SCALAR: f64 = 0.85;
@@ -13264,6 +13264,8 @@ pub(crate) mod tests {
                         remove_on_exit: true,
                         ..AreaRules::default()
                     },
+                    targets: AreaTargets::All,
+                    plays: None,
                 }],
             );
             join(&mut world, 1, PLAYER_X);

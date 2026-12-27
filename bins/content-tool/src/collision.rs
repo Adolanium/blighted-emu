@@ -571,7 +571,7 @@ impl PakIndex {
     }
 
     /// Reads one entry.
-    fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
+    pub(crate) fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
         let (pak, entry) = self
             .entries
             .get(path)

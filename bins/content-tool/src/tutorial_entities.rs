@@ -362,18 +362,10 @@ impl SliceReader<'_> {
         self.place.then(&self.script.spawned_placement_of(entity))
     }
 
-    /// The volume of `entity`, or of the entity whose shape it takes.
+    /// The volume of `entity`.
     fn area(&self, entity: u64) -> Option<nw_world::dungeon_scripts::Detector> {
-        let volume_of = |id: u64| {
-            let at = affine_of(&self.placed(id));
-            self.script
-                .entity(id)
-                .and_then(|entity| area_volume(entity, at))
-        };
-        volume_of(entity).or_else(|| {
-            let mut parts = self.slice.entities.get(&entity)?.parts.iter();
-            volume_of(parts.find_map(|part| part.entity_ref("m_shapeEntityID"))?)
-        })
+        let place_of = |id: u64| affine_of(&self.placed(id));
+        area_volume(self.script, self.script.entity(entity)?, place_of)
     }
 
     /// What a detection volume's events do as the player comes in.

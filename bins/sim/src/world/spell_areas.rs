@@ -520,6 +520,14 @@ impl SpellArea {
         along(forward) <= shape.half_length_m && along(right) <= shape.half_width_m
     }
 
+    /// the player that cast it; `None` for one of a mob or of a game mode
+    pub(super) const fn player_caster(&self) -> Option<Entity> {
+        match &self.caster {
+            AreaCaster::Player { entity, .. } => Some(*entity),
+            AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
+        }
+    }
+
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
     /// areas of its slice ([`super::effect_areas`]); `None` before its start and from its end.
     pub(super) fn open_slice(&self, now_ms: u64) -> Option<(u64, &str, u64, Position)> {
@@ -1864,6 +1872,8 @@ fn left<T: Copy + PartialEq>(held: &[T], inside: &[T]) -> Vec<T> {
 #[cfg(test)]
 pub(super) mod tests {
     use nw_content::combat::{CombatSource, SpellPlace};
+    use nw_content::status_effects::StatusEffectRules;
+    use nw_world::effect_areas::{AreaPlay, AreaTargets};
 
     use super::*;
     use crate::mob_ai::ThrowAim;
@@ -2425,33 +2435,156 @@ pub(super) mod tests {
         near(place(&mine, WEST), TARGET_X + 3.0, -2.0);
     }
 
-    /// A bear trap holds a PvP foe of its player that steps on it, as it holds a mob.
-    #[test]
-    fn a_musket_trap_catches_a_pvp_foe() {
-        use crate::world::tests::{connection, join, world_with_spawns};
-        /// Two factions of `FactionData`.
-        const SYNDICATE: u8 = 1;
-        const MARAUDERS: u8 = 2;
-        const TRAPPER: u64 = 1;
-        const FOE: u64 = 2;
-        /// A damage row of the test combat data.
-        const SWORD_ROW: &str = "1H_Sword_Attack1";
+    /// two flagged players of two factions: the caster at 0 m, its foe at 3 m
+    fn two_foes() -> (SimWorld, [Entity; 2]) {
+        use crate::world::tests::{join, world_with_spawns};
+        const FACTIONS: [u8; 2] = [1, 2];
         let mut world = world_with_spawns(Vec::new());
-        join(&mut world, TRAPPER, 0.0);
-        join(&mut world, FOE, 3.0);
-        for (number, faction) in [(TRAPPER, SYNDICATE), (FOE, MARAUDERS)] {
-            let entity = world.player_by_number(number).expect("player");
+        let foes = [(1, 0.0), (2, 3.0)].map(|(number, x)| {
+            join(&mut world, number, x);
+            world.player_by_number(number).expect("player")
+        });
+        for (entity, faction) in foes.into_iter().zip(FACTIONS) {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             player.pvp_flagged = true;
             player.faction.faction = faction;
         }
-        let foe = world.player_by_number(FOE).expect("foe");
-        let at = world
-            .world
-            .get::<super::super::Body>(foe)
-            .expect("body")
-            .motion
-            .position();
+        (world, foes)
+    }
+
+    /// The effect area of the slice of the spell `bomb`: a ball at `ahead_m` before the slice's
+    /// middle that gives [`GROUND_EFFECT`].
+    fn with_ground(world: &mut SimWorld, ahead_m: f32, targets: AreaTargets, plays: AreaPlay) {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::{AreaRules, EffectArea};
+
+        use crate::world::afflictions::tests::effect_row;
+        const RADIUS_M: f32 = 1.0;
+        let mut place = IDENTITY_AFFINE;
+        place[1][3] = ahead_m;
+        let content = std::sync::Arc::make_mut(&mut world.content);
+        content.status_effects = StatusEffectRules::from_tables(&nw_content::Tables {
+            status_effect_data: vec![nw_content::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![effect_row(GROUND_EFFECT, -1.0)],
+            }],
+            ..nw_content::Tables::default()
+        });
+        let ground = EffectArea {
+            effects: vec![GROUND_EFFECT.to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius: RADIUS_M },
+                place,
+            },
+            rules: AreaRules {
+                remove_on_exit: true,
+                initial_delay_ms: 0,
+                reapply_ms: 0,
+            },
+            targets,
+            plays: Some(plays),
+        };
+        let spell = bomb("All").id.to_lowercase();
+        content.effect_areas.spells.insert(spell, vec![ground]);
+    }
+
+    const GROUND_EFFECT: &str = "Env_Lava_DoT";
+
+    /// how many times `entity` got [`GROUND_EFFECT`]
+    fn on_ground(world: &SimWorld, entity: Entity) -> Option<u8> {
+        let player = world.world.get::<Player>(entity).expect("player");
+        player
+            .status_effects
+            .applications(lowercase_crc32(GROUND_EFFECT))
+    }
+
+    /// The place of `entity`.
+    fn stands_at(world: &SimWorld, entity: Entity) -> Position {
+        let body = world.world.get::<super::super::Body>(entity).expect("body");
+        body.motion.position()
+    }
+
+    #[test]
+    fn a_spells_ground_takes_the_players_it_names() {
+        for (targets, by_player, taken) in [
+            (AreaTargets::All, true, [true, true]),
+            (AreaTargets::Friends, true, [true, false]),
+            (AreaTargets::Foes, true, [false, true]),
+            (AreaTargets::All, false, [true, true]),
+            (AreaTargets::Friends, false, [false, false]),
+            (AreaTargets::Foes, false, [true, true]),
+        ] {
+            let (mut world, players) = two_foes();
+            with_ground(&mut world, 0.0, targets, AreaPlay::default());
+            for entity in players {
+                let at = stands_at(&world, entity);
+                let row = bomb("All");
+                let mut area = SpellArea::of_game_mode(TARGET, &row, at, world.server_ms, 10_000);
+                if by_player {
+                    area.caster = AreaCaster::Player {
+                        connection: crate::world::tests::connection(1),
+                        entity: players[0],
+                    };
+                }
+                world.open_spell_area(area);
+            }
+            world.tick_effect_areas();
+            let got = players.map(|entity| on_ground(&world, entity).is_some());
+            assert_eq!(got, taken, "{targets:?}, by a player: {by_player}");
+        }
+    }
+
+    /// two of one cast that open together, as the drops of a rain, are two grounds
+    #[test]
+    fn a_spells_ground_turns_with_it_and_is_on_for_its_time() {
+        const AHEAD_M: f32 = 5.0;
+        const FROM_MS: u64 = 1_000;
+        const UNTIL_MS: u64 = 3_000;
+        let (mut world, [entity, _]) = two_foes();
+        let plays = AreaPlay {
+            from_ms: FROM_MS,
+            until_ms: Some(UNTIL_MS),
+            path: None,
+        };
+        with_ground(&mut world, AHEAD_M, AreaTargets::All, plays);
+        let at = stands_at(&world, entity);
+        let start_ms = world.server_ms;
+        let row = bomb("All");
+        // a quarter turn to the left takes "ahead" to the west: the player is there
+        let east = Position {
+            x: at.x + AHEAD_M,
+            ..at
+        };
+        for centre in [at, east] {
+            let mut area = SpellArea::of_game_mode(TARGET, &row, centre, start_ms, 10_000);
+            area.yaw = std::f32::consts::FRAC_PI_2;
+            world.open_spell_area(area);
+        }
+        for (since_ms, on) in [
+            (0, None),
+            (FROM_MS, Some(1)),
+            (UNTIL_MS - 1, Some(1)),
+            (UNTIL_MS, None),
+        ] {
+            world.server_ms = start_ms + since_ms;
+            world.tick_effect_areas();
+            assert_eq!(on_ground(&world, entity), on, "{since_ms} ms");
+        }
+    }
+
+    /// A bear trap holds a PvP foe of its player that steps on it, as it holds a mob.
+    #[test]
+    fn a_musket_trap_catches_a_pvp_foe() {
+        use crate::world::tests::connection;
+        const TRAPPER: u64 = 1;
+        const FOE: u64 = 2;
+        /// A damage row of the test combat data.
+        const SWORD_ROW: &str = "1H_Sword_Attack1";
+        let (mut world, [_, foe]) = two_foes();
+        let at = stands_at(&world, foe);
         world.place_musket_trap(&connection(TRAPPER), at, NOW);
         world.placed_traps[0].damage_row = SWORD_ROW;
         assert!(world.tick_placed_traps(NOW).is_empty(), "not armed yet");

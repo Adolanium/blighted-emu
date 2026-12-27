@@ -27,9 +27,11 @@ use nw_formats::asset_catalog::{
 use nw_formats::azcs::AzcsError;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::PakError;
+use nw_formats::rigid::{add, scale, sub};
 use nw_world::area_levels::{AreaLevels, AreaPostfixes};
 use nw_world::capitals::{capital_id, parse_capitals};
-use nw_world::collision::Affine;
+use nw_world::collision::{Affine, Geometry};
+use nw_world::collision_index::shape_bounds;
 use nw_world::dungeon_scripts::{
     AliasMob, AreaChoice, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError,
     EffectArea, Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec,
@@ -56,6 +58,7 @@ use crate::object_scripts::object_encounters;
 use crate::roads::without_azcs;
 use crate::world::{area_levels, area_postfixes};
 
+const HALF: f32 = 0.5;
 /// The pak folder of the catacombs gameplay tiles.
 const CATACOMB_TILE_FOLDER: &str = "slices/catacombs/gameplay/tiles/";
 /// The folder of the levels' data in the paks.
@@ -1345,18 +1348,57 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
     }
 }
 
-/// The volume of the area `entity` at `place`: its detection shape, else its engine shape, else
-/// its polygon prism.
-pub(crate) fn area_volume(entity: &ScriptEntity, place: Affine) -> Option<Detector> {
-    let own = entity.detection_shape.as_ref();
-    own.and_then(|(shape, offset)| detector_volume(shape, *offset, &place))
-        .or_else(|| {
-            let prism = entity.prism.as_ref();
-            let shape = entity.shape.clone().or_else(|| {
-                prism.and_then(|outline| prism_mesh(&outline.corners, outline.height))
-            })?;
-            Some(Detector { shape, place })
+/// The volume of the area `entity` of `script`, whose entities stand where `place_of` says: the
+/// engine shape of the entity that its detection volume names, else its own detection shape, else
+/// its own engine shape (a polygon prism too).
+///
+/// Observed (client `FUN_141733fb0`): a detection volume that names a shape entity drops its own
+/// query shape; `FUN_141711a80` then asks that entity for its shape. The saved query shape is only
+/// the box around it, sometimes an old one. Observed (retail, the players in and near the areas of
+/// the open world, at places that only one reading holds): with `m_enableLyShapeDetection` the
+/// shape itself counts (505 held in it, 2,235 not held in its box alone), without it the box
+/// around the shape along the world's axes (113 held there, 10 not).
+pub(crate) fn area_volume(
+    script: &SliceScript,
+    entity: &ScriptEntity,
+    place_of: impl Fn(u64) -> Affine,
+) -> Option<Detector> {
+    let engine_shape = |of: &ScriptEntity| {
+        let prism = of.prism.as_ref();
+        let shape = of
+            .shape
+            .clone()
+            .or_else(|| prism.and_then(|outline| prism_mesh(&outline.corners, outline.height)))?;
+        Some(Detector {
+            shape,
+            place: place_of(of.id),
         })
+    };
+    let taken = entity
+        .detection_shape_entity
+        .and_then(|id| script.entity(id))
+        .and_then(engine_shape);
+    if let Some(taken) = taken {
+        return Some(if entity.detects_exact_shape {
+            taken
+        } else {
+            box_around(&taken)
+        });
+    }
+    let own = entity.detection_shape.as_ref();
+    own.and_then(|(shape, offset)| detector_volume(shape, *offset, &place_of(entity.id)))
+        .or_else(|| engine_shape(entity))
+}
+
+/// The box around `volume` along the axes of its space.
+fn box_around(volume: &Detector) -> Detector {
+    let bounds = shape_bounds(&volume.shape, &volume.place);
+    let half_extents = scale(sub(bounds.max(), bounds.min()), HALF);
+    let [x, y, z] = add(bounds.min(), half_extents);
+    Detector {
+        shape: Geometry::Box { half_extents },
+        place: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]],
+    }
 }
 
 /// The script of the level script slice `script` placed at `placement`; `None` when the slice
@@ -1384,8 +1426,8 @@ pub fn build_level(
     let given = listed_encounters(source, script, &scripts, &mut report.missing_slices)?;
     for entity in &level_script.entities {
         if entity.trigger_area || entity.detects {
-            let place = affine_of(&placement.then(&level_script.placement_of(entity.id)));
-            if let Some(volume) = area_volume(entity, place) {
+            let place_of = |id: u64| affine_of(&placement.then(&level_script.placement_of(id)));
+            if let Some(volume) = area_volume(&level_script, entity, place_of) {
                 level.trigger_areas.push(TriggerArea {
                     name: entity.name.clone(),
                     volume,
@@ -1901,15 +1943,18 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         #[allow(clippy::cast_possible_truncation, reason = "degrees")]
         let yaw_deg = placed.yaw_degrees() as f32;
         let root_place = placed.then(&script.placement_of(root.id));
-        let detector = root.detection_shape.as_ref().and_then(|(shape, offset)| {
-            let detector = detector_volume(shape, *offset, &affine_of(&root_place));
-            if detector.is_none() {
-                self.report.unread_detectors += 1;
-            }
-            detector
-        });
+        let detects = root.detection_shape.is_some() || root.detection_shape_entity.is_some();
+        let detector = detects
+            .then(|| {
+                area_volume(script, root, |id| {
+                    affine_of(&placed.then(&script.placement_of(id)))
+                })
+            })
+            .flatten();
         if detector.is_some() {
             self.report.detectors += 1;
+        } else if detects {
+            self.report.unread_detectors += 1;
         }
         Ok(Encounter {
             name: name.to_owned(),
@@ -3163,7 +3208,6 @@ const fn event_value(event: nw_world::slice_triggers::TriggerEvent) -> u32 {
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::UUID_SIZE;
-    use nw_world::collision::Geometry;
     use nw_world::level_script::{
         AREA_SPAWNER_TYPE, AREA_STATUS_EFFECT_TYPE, CLIP_END_NAME, CLIP_START_NAME,
         DETECTABLE_OBJECT_TYPE, DETECTION_VOLUME_TYPE, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME,
@@ -3282,6 +3326,53 @@ mod tests {
         script.entities.pop();
         script.entities[0].arena = None;
         assert_eq!(arena_of(&script, &capital), None, "no arena part");
+    }
+
+    #[test]
+    fn a_volume_that_names_a_shape_entity_takes_that_shape_or_the_box_around_it() {
+        const PIT: u64 = 1;
+        const SHAPE: u64 = 2;
+        const RADIUS_M: f32 = 4.0;
+        const OWN_RADIUS_M: f32 = 1.0;
+        const AT: [f32; 3] = [100.0, 200.0, 50.0];
+        let own_shape = named(
+            "element",
+            vec![value("m_radius", &OWN_RADIUS_M.to_be_bytes())],
+        );
+        let script = |shape_entity: Option<u64>, detects_exact_shape: bool| SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: PIT,
+                    detection_shape: Some((own_shape.clone(), [0.0; 3])),
+                    detection_shape_entity: shape_entity,
+                    detects_exact_shape,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: SHAPE,
+                    shape: Some(Geometry::Sphere { radius: RADIUS_M }),
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        let volume = |script: &SliceScript| {
+            let place_of = |id: u64| {
+                let at = if id == SHAPE { AT } else { [0.0; 3] };
+                nw_world::collision::place_of([0.0, 0.0, 0.0, 1.0], 1.0, at)
+            };
+            area_volume(script, &script.entities[0], place_of).expect("a volume")
+        };
+        let holds =
+            |volume: &Detector, side: f32| volume.contains([AT[0] + side, AT[1] + side, AT[2]]);
+        // in the box, not in the ball
+        let corner_m = RADIUS_M - 0.5;
+        let exact = volume(&script(Some(SHAPE), true));
+        assert_eq!(exact.shape, Geometry::Sphere { radius: RADIUS_M });
+        assert!(holds(&exact, 1.0) && !holds(&exact, corner_m));
+        let boxed = volume(&script(Some(SHAPE), false));
+        assert!(holds(&boxed, corner_m) && !holds(&boxed, RADIUS_M + 0.5));
+        let own = volume(&script(None, true));
+        assert!(own.contains([0.5, 0.0, 0.0]) && !holds(&own, 0.0));
     }
 
     /// An area spawner that keeps its population refills at its location entities in its
