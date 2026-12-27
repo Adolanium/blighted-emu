@@ -179,6 +179,7 @@ mod outpost_rush_events;
 mod outpost_rush_structures;
 mod outpost_rush_summons;
 mod own_floor;
+mod palatine_fight;
 mod passives;
 mod placed_weapons;
 #[cfg(all(test, feature = "local-data"))]
@@ -1845,6 +1846,8 @@ pub struct SimWorld {
     health_floors: health_floors::HealthFloors,
     /// The intros and the linked Goliaths of the expedition bosses ([`linked_bosses`]).
     linked_bosses: linked_bosses::LinkedBosses,
+    /// the raid's fight of the heiress and her guards ([`palatine_fight`])
+    palatine_fights: palatine_fight::PalatineFights,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
     /// What the timelines of harvested level entities still have to do to the solids
@@ -2157,6 +2160,7 @@ impl SimWorld {
             boss_fights: boss_scripts::BossFights::default(),
             health_floors: health_floors::HealthFloors::default(),
             linked_bosses: linked_bosses::LinkedBosses::default(),
+            palatine_fights: palatine_fight::PalatineFights::default(),
             nodes: Nodes::default(),
             timeline_steps: stated_solids::TimelineSteps::default(),
             stations,
@@ -3561,6 +3565,7 @@ impl SimWorld {
         groups.play(PlayGroup::Quests);
         self.tick_boss_fights(now_ms);
         self.tick_linked_bosses(now_ms);
+        self.tick_palatine_fight(now_ms);
         self.tick_boss_phases();
         groups.play(PlayGroup::Bosses);
         self.tick_dungeon_script(now_ms);

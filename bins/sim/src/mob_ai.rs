@@ -5025,6 +5025,11 @@ impl TreeMind {
         true
     }
 
+    /// whether the newest call has not started
+    pub fn call_waits(&self) -> bool {
+        self.state.called.is_some()
+    }
+
     /// the script of a fight sets or takes off the mob's tag `name`
     pub fn set_tag(&mut self, ai: &MobAi, name: &str, on: bool) {
         if let Some(tag) = ai.data().name_id(name) {

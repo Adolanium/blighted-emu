@@ -434,7 +434,7 @@ impl SimWorld {
     }
 
     /// Mob `mob`'s health goes to `share` of its max health.
-    fn reset_health(&mut self, mob: u64, share: f64) {
+    pub(super) fn reset_health(&mut self, mob: u64, share: f64) {
         let Some(health) = self.mobs.get_mut(mob).map(|mob| &mut mob.health) else {
             return;
         };

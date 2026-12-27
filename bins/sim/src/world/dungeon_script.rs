@@ -605,6 +605,8 @@ struct EncounterRun {
     participants: std::collections::BTreeMap<u64, u64>,
     /// Since when every player is dead.
     wiped_since_ms: Option<u64>,
+    /// the script of its fight ordered a reset ([`DungeonRun::reset_encounter_of`])
+    reset_ordered: bool,
     /// Its end went out as an outcome.
     reported: bool,
     /// Open world: since when no player is near.
@@ -1611,6 +1613,17 @@ impl DungeonRun {
             .collect()
     }
 
+    /// the encounter that spawned mob `mob` starts anew at its next tick: its raid lost the fight
+    pub(super) fn reset_encounter_of(&mut self, mob: u64) {
+        let run = self
+            .encounters
+            .iter_mut()
+            .find(|run| run.mobs.iter().any(|known| known.entity == mob));
+        if let Some(run) = run {
+            run.reset_ordered = true;
+        }
+    }
+
     fn encounter_of_mob(&self, mob: u64) -> Option<(&Encounter, &EncounterRun)> {
         self.script
             .encounters
@@ -2100,7 +2113,7 @@ fn tick_encounter(
     let wipe_over = run
         .wiped_since_ms
         .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms);
-    if wipe_over || reset_asked {
+    if wipe_over || reset_asked || run.reset_ordered {
         reset(run, host);
         return;
     }
@@ -4220,6 +4233,7 @@ impl SimWorld {
         events.extend(self.boss_fights.take_events());
         // The intro ends of the expedition bosses ([`super::linked_bosses`]).
         events.extend(self.linked_bosses.take_events());
+        events.extend(self.palatine_fights.take_events());
         if !self.instance_sim {
             self.tick_world_events(events, now_ms);
             return;
@@ -6829,6 +6843,24 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3 + grace);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4 + grace);
         assert_eq!(host.spawned.len(), 2, "it starts again");
+    }
+
+    /// the raid's `Lost_Heiress` stands anew 7.5 s after a wipe, not after the grace period
+    #[test]
+    fn a_fight_script_resets_its_encounter() {
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![boss_encounter()]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        run.reset_encounter_of(host.spawned.len() as u64 + 1);
+        run.tick(&mut host, &view(&[]), &[], T0 + 2);
+        assert!(host.removed.is_empty(), "a mob of another encounter");
+        run.reset_encounter_of(1);
+        run.tick(&mut host, &view(&[]), &[], T0 + 3);
+        assert_eq!(host.removed, [1], "the boss goes");
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 5);
+        assert_eq!(host.spawned.len(), 2, "once, and it starts again");
     }
 
     #[test]

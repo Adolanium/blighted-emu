@@ -3641,6 +3641,12 @@ impl Mobs {
         }
     }
 
+    /// whether the newest call of mob `entity` ([`Self::call_moves`]) has not started
+    pub fn call_waits(&self, entity: u64) -> bool {
+        let mob = spawn_index(entity).and_then(|index| self.live.get(&index));
+        matches!(mob.map(|mob| &mob.mind), Some(Mind::Tree(mind)) if mind.call_waits())
+    }
+
     /// the script of a fight sets or takes off the tag `name` of mob `entity`
     pub fn set_tag(&mut self, entity: u64, name: &str, on: bool) {
         let ai = Arc::clone(&self.ai);
