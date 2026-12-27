@@ -335,7 +335,7 @@ fn first_state(
     let slice = &creature.slice;
     match component.class {
         ALC if slice.place == SlicePlace::Alc(component.index) => {
-            Some(MemberState::Alc(AlcState::mob_at_rest(segments)))
+            Some(MemberState::Alc(AlcState::mob_at_rest(Some(segments))))
         }
         PAPERDOLL => Some(MemberState::Paperdoll(Box::new(paperdoll_first(
             &visible_items(slice, &rules.kits).0,

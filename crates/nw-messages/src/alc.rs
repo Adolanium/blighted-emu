@@ -1771,11 +1771,11 @@ impl AlcState {
     }
 
     /// The state of an awake mob at rest at the origin with `stamina_segments` of its guard
-    /// ([`stamina_segments`]): the body [`Self::mob_first`] and [`Self::mob_spawn_card`] write a
+    /// ([`stamina_segments`]; `None` for a thing of a spell, whose retail cards send none): the body [`Self::mob_first`] and [`Self::mob_spawn_card`] write a
     /// mob's place, time and animation over. The children of a fresh card
     /// ([`FRESH_CARD_VALUES`]), the scope time in its four parts, the flags of a mob past its
     /// card ([`awake_data_bits`]) and the shape cast filter of one.
-    pub fn mob_at_rest(stamina_segments: u8) -> Self {
+    pub fn mob_at_rest(stamina_segments: Option<u8>) -> Self {
         let origin = InputPosition::ORIGIN;
         let mut children: BTreeMap<usize, Vec<u8>> = FRESH_CARD_VALUES
             .iter()
@@ -1787,9 +1787,9 @@ impl AlcState {
         children.extend([
             (ROTATION_CHILD, rotation_bytes(NORTH)),
             (SHAPE_CAST_FILTER_CHILD, MOB_SHAPE_CAST_FILTER.to_vec()),
-            (STAMINA_SEGMENTS_CHILD, vec![stamina_segments]),
             (QUANTIZATION_CHILD, NORMAL_QUANTIZATION_BYTES.to_vec()),
         ]);
+        children.extend(stamina_segments.map(|segments| (STAMINA_SEGMENTS_CHILD, vec![segments])));
         Self::of_slot0(children.into_iter().collect(), Some(origin))
     }
 
@@ -4441,7 +4441,7 @@ mod tests {
     fn a_mob_at_rest_gives_a_whole_card_and_keeps_its_stamina() {
         const SEGMENTS: u8 = 10;
         let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
-        let rest = AlcState::mob_at_rest(SEGMENTS);
+        let rest = AlcState::mob_at_rest(Some(SEGMENTS));
         assert_eq!(
             AlcState::read(&mut Reader::new(&rest.bytes)).expect("read"),
             rest
@@ -4465,7 +4465,7 @@ mod tests {
     #[test]
     fn a_spawn_card_carries_the_facing_of_the_mob() {
         const WEST_RAD: f32 = std::f32::consts::FRAC_PI_2;
-        let rest = AlcState::mob_at_rest(0);
+        let rest = AlcState::mob_at_rest(Some(0));
         let card = rest
             .mob_spawn_card(InputPosition::ORIGIN, Some(WEST_RAD))
             .expect("a card");

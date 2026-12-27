@@ -270,6 +270,11 @@ impl SweptShape {
         }
     }
 
+    /// how far it goes around its middle at its second pose
+    pub(super) fn reach_m(&self) -> f32 {
+        ball_radius(self.shape) + length(sub(self.to.translation, self.from.translation))
+    }
+
     /// Whether a body of capsule `body` standing at `at` touches the shape anywhere between its
     /// two poses: its core is the upright segment of its height, drawn along its middle line
     /// when it lies along the creature.

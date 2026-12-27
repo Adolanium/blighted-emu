@@ -178,8 +178,8 @@ pub const DAMAGE_ROW_NAME: u32 = 0xa8dc_00cf;
 /// takes each target inside it once while its entity is active (Inferred from the Gravity Well
 /// slice: `VortexRoot` hits in a detection capsule that the slice turns off at 1.0 s).
 pub const EXPLOSION_CAST: &str = "ExplosionCast";
-/// `{600BD47C-B128-4473-9F63-EB2E30F72C5C}`: a damage volume with a beat (class name Unknown):
-/// it hits what stands in its entity's shape each `m_damageRate`, with the damage row of its
+/// `{600BD47C-B128-4473-9F63-EB2E30F72C5C}` `OffenseCollisionComponent`: a damage volume with a
+/// beat: it hits what stands in its entity's shape each `m_damageRate`, with the damage row of its
 /// `m_damageData`. Observed: `undead_gravedigger_siphon`, 0.35 s,
 /// `UndeadGravediggerDamageTable` / `Undead_GraveDigger_Siphon`.
 pub const PULSE_VOLUME_TYPE: [u8; UUID_SIZE] = [
@@ -188,6 +188,18 @@ pub const PULSE_VOLUME_TYPE: [u8; UUID_SIZE] = [
 /// The fields of [`PULSE_VOLUME_TYPE`]: its damage on others, and the beat in it (Observed names).
 const PULSE_DAMAGE: &str = "m_damageData";
 const PULSE_RATE: &str = "m_damageRate";
+/// The fields of [`PULSE_DAMAGE`] that say whose base damage it is (Observed names).
+const PULSE_BASE: &str = "m_baseDamage";
+const PULSE_VITALS_BASE: &str = "m_inheritVitalsBaseDamage";
+const PULSE_SOURCE_BASE: &str = "m_inheritSourceBaseDamage";
+/// The field of its damage that takes the row of its spell (Observed name).
+const PULSE_SOURCE_ROW: &str = "m_inheritSourceDamageTableRow";
+/// The field of a damage volume that lets a wall stop its hit (Observed name).
+const CHECK_OBSTRUCTIONS: &str = "m_checkObstructions";
+/// The field of a damage volume that lets a block stop its hit (Observed name).
+const CAN_BE_BLOCKED: &str = "m_canBeBlocked";
+/// The field of [`DAMAGE_VOLUME_TYPE`] that keeps it from a hit as it comes on (Observed name).
+const NO_HIT_ON_ENABLE: &str = "m_disableTriggerOnEnable";
 /// How deep the fields of a [`DAMAGE_VOLUME_TYPE`] component lie under it.
 const DAMAGE_VOLUME_DEPTH: usize = 4;
 /// `{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}` `TriggerAreaComponent` (the client's type id
@@ -1159,6 +1171,8 @@ pub struct ScriptEntity {
     pub stays_inactive: bool,
     /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
     pub explosions: Vec<Explosion>,
+    /// Its other [`DAMAGE_VOLUME_TYPE`] components that name a damage row, in stream order.
+    pub bursts: Vec<DamageBurst>,
     /// Its [`PULSE_VOLUME_TYPE`] component, when that one names a damage row.
     pub pulse: Option<DamagePulse>,
     /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
@@ -1208,10 +1222,55 @@ pub struct Explosion {
 pub struct DamagePulse {
     /// The time between two hits on one target (`m_damageRate`), seconds.
     pub rate_s: f32,
+    /// What it hits with.
+    pub damage: VolumeDamage,
+    /// What stops it.
+    pub stops: HitStops,
+}
+
+/// A damage volume that hits one time, as it comes on ([`DAMAGE_VOLUME_TYPE`], any cast type but
+/// [`EXPLOSION_CAST`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DamageBurst {
+    /// What it hits with.
+    pub damage: VolumeDamage,
+    /// Its own query shape (`m_shape`), which stands on its entity; `None`: it hits in its
+    /// entity's detection volume.
+    pub shape: Option<Element>,
+    /// The collision filter that it takes its targets with ([`DAMAGE_CAST_TYPE_NAME`]).
+    pub filter: String,
+    /// What stops it.
+    pub stops: HitStops,
+    /// It hits as something triggers it, not as it comes on (`m_disableTriggerOnEnable`).
+    pub on_trigger_only: bool,
+}
+
+/// What stops the hits of a damage volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitStops {
+    /// What stands between it and a target (`m_checkObstructions`).
+    pub walls: bool,
+    /// A block of the target (`m_canBeBlocked`).
+    pub blocks: bool,
+}
+
+/// What a damage volume hits with (`OffenseDamageData`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VolumeDamage {
     /// Its damage table ([`DAMAGE_TABLE_NAME`]).
     pub table: String,
     /// Its damage row ([`DAMAGE_ROW_NAME`]).
     pub row: String,
+    /// Its own base damage (`m_baseDamage`).
+    pub base_damage: u32,
+    /// It takes the base damage of its slice's vitals (`m_inheritVitalsBaseDamage`).
+    pub vitals_base: bool,
+    /// It takes the base damage of its source (`m_inheritSourceBaseDamage`).
+    pub source_base: bool,
+    /// It hits with the damage row of its spell, when that one names a row
+    /// (`m_inheritSourceDamageTableRow`): `AI_Evil_Knight_Flamekeeper_Lava_Flow` casts the slice of
+    /// the ice spikes.
+    pub source_row: bool,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -2602,15 +2661,71 @@ fn damage_pulse(component: &Element) -> Result<Option<DamagePulse>, LevelScriptE
     ) else {
         return Ok(None);
     };
-    let row = text(damage, DAMAGE_ROW_NAME, FIELD_DEPTH)?;
     let rate_s = find(damage, lowercase_crc32(PULSE_RATE), FIELD_DEPTH)
         .map(Element::as_f32)
         .transpose()?
         .filter(|rate_s| *rate_s > 0.0);
-    let table = text(damage, DAMAGE_TABLE_NAME, FIELD_DEPTH)?;
+    let stops = hit_stops(component)?;
     Ok(rate_s
-        .filter(|_| !row.is_empty())
-        .map(|rate_s| DamagePulse { rate_s, table, row }))
+        .zip(volume_damage(damage)?)
+        .map(|(rate_s, damage)| DamagePulse {
+            rate_s,
+            damage,
+            stops,
+        }))
+}
+
+/// The one hit of `component`, a [`DAMAGE_VOLUME_TYPE`] component that takes its targets with
+/// `filter`; `None` when it names no damage row.
+fn damage_burst(
+    component: &Element,
+    filter: String,
+    names: &Names,
+) -> Result<Option<DamageBurst>, LevelScriptError> {
+    let Some(damage) = volume_damage(component)? else {
+        return Ok(None);
+    };
+    let shape = find(component, names.shape, DAMAGE_VOLUME_DEPTH)
+        .and_then(|shapes| shapes.children.first());
+    Ok(Some(DamageBurst {
+        damage,
+        shape: shape.cloned(),
+        filter,
+        stops: hit_stops(component)?,
+        on_trigger_only: is_set(component, NO_HIT_ON_ENABLE)?,
+    }))
+}
+
+/// What stops the hits of the damage volume `component`.
+fn hit_stops(component: &Element) -> Result<HitStops, LevelScriptError> {
+    Ok(HitStops {
+        walls: is_set(component, CHECK_OBSTRUCTIONS)?,
+        blocks: is_set(component, CAN_BE_BLOCKED)?,
+    })
+}
+
+/// Whether the field `name` of the damage volume `part` is set.
+fn is_set(part: &Element, name: &str) -> Result<bool, LevelScriptError> {
+    find(part, lowercase_crc32(name), DAMAGE_VOLUME_DEPTH)
+        .map_or(Ok(false), Element::as_bool)
+        .map_err(Into::into)
+}
+
+/// What the `OffenseDamageData` under `damage` hits with; `None` when it names no damage row.
+fn volume_damage(damage: &Element) -> Result<Option<VolumeDamage>, LevelScriptError> {
+    let row = text(damage, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?;
+    if row.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(VolumeDamage {
+        table: text(damage, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
+        row,
+        base_damage: find(damage, lowercase_crc32(PULSE_BASE), DAMAGE_VOLUME_DEPTH)
+            .map_or(Ok(0), Element::as_u32)?,
+        vitals_base: is_set(damage, PULSE_VITALS_BASE)?,
+        source_base: is_set(damage, PULSE_SOURCE_BASE)?,
+        source_row: is_set(damage, PULSE_SOURCE_ROW)?,
+    }))
 }
 
 /// The layer bindings of timeline component `component` ([`ScriptEntity::timeline_layers`]):
@@ -2861,10 +2976,12 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             BOX_SHAPE_TYPE | SPHERE_SHAPE_TYPE | CYLINDER_SHAPE_TYPE | CAPSULE_SHAPE_TYPE => {
                 read.shape = engine_shape(component)?;
             }
-            DAMAGE_VOLUME_TYPE
-                if text(component, DAMAGE_CAST_TYPE_NAME, DAMAGE_VOLUME_DEPTH)?
-                    == EXPLOSION_CAST =>
-            {
+            DAMAGE_VOLUME_TYPE => {
+                let filter = text(component, DAMAGE_CAST_TYPE_NAME, DAMAGE_VOLUME_DEPTH)?;
+                if filter != EXPLOSION_CAST {
+                    read.bursts.extend(damage_burst(component, filter, names)?);
+                    continue;
+                }
                 let radius_m = find(component, names.shape, DAMAGE_VOLUME_DEPTH)
                     .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
                     .map(Element::as_f32)
@@ -3422,6 +3539,7 @@ pub(crate) mod tests {
     #[test]
     fn a_damage_volume_with_a_beat_reads_its_rate_and_row() {
         const RATE_S: f32 = 0.35;
+        const BASE_DAMAGE: u32 = 6_000;
         let damage = |name: &str, table: &str, row: &str| {
             named(
                 name,
@@ -3429,6 +3547,9 @@ pub(crate) mod tests {
                     Element::with_value(DAMAGE_TABLE_NAME, table.as_bytes().to_vec()),
                     Element::with_value(DAMAGE_ROW_NAME, row.as_bytes().to_vec()),
                     value(PULSE_RATE, &RATE_S.to_be_bytes()),
+                    value(PULSE_BASE, &BASE_DAMAGE.to_be_bytes()),
+                    value(PULSE_VITALS_BASE, &[1]),
+                    value(PULSE_SOURCE_BASE, &[0]),
                 ],
             )
         };
@@ -3450,8 +3571,15 @@ pub(crate) mod tests {
             pulses("Undead_GraveDigger_Siphon"),
             Some(DamagePulse {
                 rate_s: RATE_S,
-                table: "UndeadGravediggerDamageTable".to_owned(),
-                row: "Undead_GraveDigger_Siphon".to_owned(),
+                damage: VolumeDamage {
+                    table: "UndeadGravediggerDamageTable".to_owned(),
+                    row: "Undead_GraveDigger_Siphon".to_owned(),
+                    base_damage: BASE_DAMAGE,
+                    vitals_base: true,
+                    source_base: false,
+                    source_row: false,
+                },
+                stops: HitStops::default(),
             })
         );
         assert_eq!(pulses(""), None, "no damage row");
@@ -3478,6 +3606,37 @@ pub(crate) mod tests {
             }],
             "only the explosion cast"
         );
+    }
+
+    /// `naga_angryearth_massiveaoe`: the volume that hits the players
+    #[test]
+    fn a_damage_volume_of_another_cast_hits_one_time_as_it_comes_on() {
+        const RADIUS_M: f32 = 50.0;
+        let volume = |set: &[&str]| {
+            let mut volume = damage_volume("OnlyPlayerTarget", RADIUS_M, "Massive_AOE");
+            let flags = set.iter().map(|name| value(name, &[1]));
+            volume.children[0].children.extend(flags);
+            volume
+        };
+        let bursts = |volume: Element| {
+            let script = slice_script(&slice(vec![entity(1, "Explosion", vec![volume])]));
+            let [entity] = &script.expect("script").entities[..] else {
+                panic!("one entity");
+            };
+            assert_eq!(entity.explosions, []);
+            entity.bursts.clone()
+        };
+        let [burst] = &bursts(volume(&[CHECK_OBSTRUCTIONS, PULSE_SOURCE_BASE]))[..] else {
+            panic!("one volume");
+        };
+        assert_eq!(burst.filter, "OnlyPlayerTarget");
+        assert_eq!(burst.damage.row, "Massive_AOE");
+        assert!(burst.damage.source_base && !burst.on_trigger_only);
+        assert!(burst.stops.walls && !burst.stops.blocks);
+        assert!(bursts(volume(&[CAN_BE_BLOCKED]))[0].stops.blocks);
+        assert!(burst.shape.is_some());
+        assert!(bursts(volume(&[NO_HIT_ON_ENABLE]))[0].on_trigger_only);
+        assert_eq!(bursts(damage_volume("OnlyPlayerTarget", RADIUS_M, "")), []);
     }
 
     pub(crate) fn named(name: &str, children: Vec<Element>) -> Element {

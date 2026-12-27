@@ -415,6 +415,29 @@ fn put_summon_affiliations(members: &mut [BundleMember], affiliations: &[Affilia
     }
 }
 
+/// the movement state that goes with a card of the body whose state at rest is `rest`, as it is at
+/// `at` in `frame`; `None` for a place that no state holds
+pub(super) fn carded_alc(
+    rest: &AlcState,
+    at: Position,
+    frame: &MobFrame,
+) -> Result<Option<AlcState>, MessageError> {
+    let Some(at) = InputPosition::from_metres(at.x, at.y, at.z) else {
+        return Ok(None);
+    };
+    // A fresh spawn's card carries no state: its first state follows.
+    if frame.fresh {
+        return Ok(rest.mob_spawn_card(at, frame.facing));
+    }
+    let anchor = frame.anchor;
+    rest.mob_first(
+        frame.stamp,
+        CardPlace { anchor, at },
+        frame.facing,
+        frame.animation.as_ref(),
+    )
+}
+
 /// The group of the mob of `card` in slot `interest`. With its prefab `look`, a carded group
 /// carries the prefab's first states and the whole vitals, a later group the health when it
 /// changed, and the group of a mob that just died the death states (mob-cards note, sections 2
@@ -476,26 +499,9 @@ pub(super) fn mob_group(
             None => Some(plain),
             Some(frame) => {
                 let alc = if carded {
-                    let pos = InputPosition::from_metres(
-                        card.position.x,
-                        card.position.y,
-                        card.position.z,
-                    );
-                    match (&look.alc, pos) {
-                        // A fresh spawn's card carries no state: its first state follows.
-                        (Some(first), Some(at)) if frame.fresh => {
-                            first.mob_spawn_card(at, frame.facing)
-                        }
-                        (Some(first), Some(at)) => first.mob_first(
-                            frame.stamp,
-                            CardPlace {
-                                anchor: frame.anchor,
-                                at,
-                            },
-                            frame.facing,
-                            frame.animation.as_ref(),
-                        )?,
-                        _ => None,
+                    match &look.alc {
+                        Some(rest) => carded_alc(rest, card.position, frame)?,
+                        None => None,
                     }
                     .map(|card_alc| match card.guard_segments {
                         Some(segments) => card_alc.with_stamina_segments(segments),

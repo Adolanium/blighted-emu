@@ -2459,9 +2459,10 @@ pub(super) mod tests {
             .mob_spells
             .extend(spells.into_iter().map(|row| MobSpell {
                 row,
-                flies: false,
+                ranged: false,
                 table: Some(TEST_MOB_TABLE.to_owned()),
                 channel_s: None,
+                place: nw_content::combat::SpellPlace::default(),
             }));
         world.combat.data = Arc::new(test_data_of(source));
         effects.push(EffectSourceRow {
@@ -2531,8 +2532,12 @@ pub(super) mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
-            pulse: None,
+            slice_life_ms: None,
+            pulses: Vec::new(),
             structures: false,
+            rain: None,
+            touch: None,
+            thrown: None,
         }
     }
 

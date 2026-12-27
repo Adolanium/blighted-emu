@@ -15,9 +15,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
-    FragmentAccuracy, FragmentHit, PlayerAbilities, SpellProjectile, SpellRow, WeaponCooldowns,
+    FragmentAccuracy, FragmentHit, PlayerAbilities, SpellProjectile, SpellRain, SpellRow,
+    WeaponCooldowns, rain_shot,
 };
 use nw_content::player_attacks::{AttackHit, Flight, stance_tags};
+use nw_content::spell_throws::SpellThrow;
 use nw_formats::input_profile::input_actions;
 use nw_formats::mannequin::{
     Action, ActionList, Condition, Fragment, GridList, TagChange, shared_condition,
@@ -28,6 +30,8 @@ use crate::melee_shapes::WeaponBody;
 use crate::player_attacks::{
     AnimationSources, BundleRows, CAST_CLIP, ClipPlay, WeaponStance, fragment_attack, weapon_body,
 };
+use crate::spell_throws::throw_of;
+use crate::spell_volumes::SlicePulses;
 
 /// Milliseconds per second.
 const MS_PER_S: u64 = 1_000;
@@ -126,6 +130,18 @@ impl<'a> AbilityRows<'a> {
         with_inner: bool,
     ) -> Option<SpellRow> {
         let row = self.spells.get(&id.to_lowercase())?;
+        let prefab = row.spell_prefab_path.as_deref();
+        Some(self.spell_on((row, prefab), sources, skipped, with_inner))
+    }
+
+    /// [`AbilityRows::spell`] of the row `row` on the slice of `prefab`
+    fn spell_on(
+        &self,
+        (row, prefab): (&SpellData, Option<&str>),
+        sources: &AnimationSources,
+        skipped: &mut Vec<(String, String)>,
+        with_inner: bool,
+    ) -> SpellRow {
         let mut inner = |kind: &str, inner_id: Option<&str>| {
             let inner_id = inner_id.filter(|own| with_inner && !own.is_empty())?;
             let spell = self.spell(inner_id, sources, skipped, false);
@@ -141,7 +157,7 @@ impl<'a> AbilityRows<'a> {
             inner("secondary", row.secondary_spell_id.as_deref()),
             inner("tertiary", row.tertiary_spell_id.as_deref()),
         ];
-        let prefab = row.spell_prefab_path.as_deref().map(str::to_lowercase);
+        let prefab = prefab.map(str::to_lowercase);
         let slice_lasting_ms = prefab
             .as_ref()
             .and_then(|prefab| sources.slice_lastings.get(prefab))
@@ -153,10 +169,10 @@ impl<'a> AbilityRows<'a> {
             .flatten()
             .filter_map(|blast| blast.clone().for_spell(row))
             .collect();
-        let pulse = prefab
+        let volumes = prefab
             .as_ref()
-            .and_then(|prefab| sources.slice_pulses.get(prefab))
-            .cloned();
+            .and_then(|prefab| sources.slice_pulses.get(prefab));
+        let pulses = volumes.map_or_else(Vec::new, |volumes| volumes.for_spell(row));
         let projectile = match (&row.ranged_attack_profile, &row.ranged_attack_name) {
             (Some(profile), Some(name)) => {
                 let projectile = spell_projectile(sources, profile, name, row);
@@ -170,20 +186,61 @@ impl<'a> AbilityRows<'a> {
             }
             _ => None,
         };
-        Some(SpellRow {
+        let spell = SpellRow::of_data(
+            row,
+            row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
+            projectile,
+            inner_spells,
+            (slice_lasting_ms, blasts, pulses),
+        );
+        let own_row_hits = !volumes.is_some_and(SlicePulses::idles_own_row);
+        SpellRow {
+            damage_row: spell.damage_row.clone().filter(|_| own_row_hits),
+            slice_life_ms: volumes.and_then(SlicePulses::life_ms),
             structures: prefab.is_some_and(|prefab| sources.structure_slices.contains(&prefab)),
-            ..SpellRow::of_data(
-                row,
-                row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
-                projectile,
-                inner_spells,
-                (slice_lasting_ms, blasts, pulse),
-            )
-        })
+            rain: rain_of(row, sources).map(Box::new),
+            touch: volumes.and_then(|volumes| volumes.touch(row)).map(Box::new),
+            thrown: self.thrown(row, sources, skipped).map(Box::new),
+            ..spell
+        }
+    }
+
+    /// how a mob throws the spell `row`; `None` for one that does not fly
+    fn thrown(
+        &self,
+        row: &SpellData,
+        sources: &AnimationSources,
+        skipped: &mut Vec<(String, String)>,
+    ) -> Option<SpellThrow> {
+        let named = (
+            row.ranged_attack_profile.clone()?,
+            row.ranged_attack_name.clone()?,
+        );
+        let attack = *sources.thrown.attacks.get(&named)?;
+        let shot = *sources.ranged.get(&named)?;
+        let prefab = row.spell_prefab_path.as_deref()?.to_lowercase();
+        let flight = *sources.flights.get(&prefab)?;
+        let second = row
+            .secondary_spell_id
+            .as_ref()
+            .and_then(|second| self.spells.get(&second.to_lowercase()))
+            .map(|second| {
+                let own = second.spell_prefab_path.as_deref();
+                let prefab = row.secondary_prefab_path.as_deref().or(own);
+                // a creature's: the blasts of the table are those of the players
+                SpellRow {
+                    blasts: Vec::new(),
+                    slice_lasting_ms: None,
+                    ..self.spell_on((second, prefab), sources, skipped, false)
+                }
+            });
+        let split = sources.thrown.splits.get(&prefab).cloned();
+        Some(throw_of(row, (attack, shot), flight, (second, split)))
     }
 
     /// Every spell of the game data by id: a player's script can cast any of them, also ones no
-    /// action list of a weapon names. A flying spell with no flight goes into `skipped`.
+    /// action list of a weapon names. A flying spell with no flight goes into `skipped`; it stays in
+    /// the table for the volumes with a beat of its slice or for its rain, which a mob casts.
     fn every_spell(
         &self,
         sources: &AnimationSources,
@@ -196,10 +253,35 @@ impl<'a> AbilityRows<'a> {
             .filter_map(|(id, row)| {
                 let spell = self.spell(id, sources, skipped, true)?;
                 let flies = row.ranged_attack_profile.is_some();
-                (spell.projectile.is_some() || !flies).then_some(spell)
+                let of_a_mob = !spell.pulses.is_empty() || spell.rain.is_some();
+                (spell.projectile.is_some() || !flies || of_a_mob).then_some(spell)
             })
             .collect()
     }
+}
+
+/// the rain of the spell `row`; its shots hit in the volumes of their own slice
+fn rain_of(row: &SpellData, sources: &AnimationSources) -> Option<SpellRain> {
+    let (id, prefab) = rain_shot(row)?;
+    let prefab = prefab.to_lowercase();
+    let volumes = sources.slice_pulses.get(&prefab);
+    // the `Radius` is that of the rain
+    let own = SpellData {
+        radius: None,
+        ..row.clone()
+    };
+    let shot = SpellRow {
+        structures: sources.structure_slices.contains(&prefab),
+        touch: volumes
+            .and_then(|volumes| volumes.touch(&own))
+            .map(Box::new),
+        ..SpellRow::of_shot(
+            id,
+            volumes.and_then(SlicePulses::stands_ms),
+            volumes.map_or_else(Vec::new, |volumes| volumes.for_spell(&own)),
+        )
+    };
+    SpellRain::of_data(row, shot)
 }
 
 /// The projectile of the spell `row`: its ranged attack `profile` / `name` and its prefab's
@@ -856,6 +938,7 @@ mod tests {
     use nw_content::player_attacks::{DamageFalloff, Flight};
 
     use super::*;
+    use crate::spell_throws::ThrownSources;
 
     const PROFILE: &str = "FireBall";
     const SIEGE: &str = "Siege";
@@ -918,6 +1001,7 @@ mod tests {
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
             structure_slices: BTreeSet::new(),
+            thrown: ThrownSources::default(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }
@@ -1194,6 +1278,34 @@ mod tests {
             .expect("spell");
         assert!(lost.secondary.is_none());
         assert_eq!(skipped.len(), 1, "{skipped:?}");
+    }
+
+    /// as `Werewolf_Lord_Rock_Meteor_Player`, which has a ranged attack and no flight
+    #[test]
+    fn a_rain_stays_in_the_table_with_the_slice_of_its_shots() {
+        const ROCK: &str = "Dungeon/Stone_Fall";
+        let rain: SpellData = serde_json::from_value(serde_json::json!({
+            "spell_id": "Rocks", "casting_types": "Meteor", "duration": 2_000,
+            "spawn_rate": 500, "num_to_spawn": 3, "secondary_prefab_path": ROCK,
+            "ranged_attack_profile": "AI_Ranged_AOE", "damage_table_row": "Rock_Fall",
+        }))
+        .expect("row");
+        let data = AbilityRows {
+            cooldowns: HashMap::new(),
+            mana: HashMap::new(),
+            spells: HashMap::from([("rocks".to_owned(), &rain)]),
+        };
+        let mut sources = sources();
+        sources.structure_slices.insert(ROCK.to_lowercase());
+        let spells = data.every_spell(&sources, &mut Vec::new());
+        let [spell] = &spells[..] else {
+            panic!("one spell: {spells:?}");
+        };
+        let rain = spell.rain.as_deref().expect("a rain");
+        assert_eq!((rain.every_ms, rain.shots), (500, Some(3)));
+        assert_eq!(rain.shot.id, "Rocks/shot");
+        assert_eq!(rain.shot.damage_row, None);
+        assert!(rain.shot.structures && !spell.structures);
     }
 
     /// An area spell that does not fly keeps its slice's lasting, and its tertiary spell comes

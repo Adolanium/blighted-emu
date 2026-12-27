@@ -156,7 +156,7 @@ impl Named {
 }
 
 /// The vitals of an object of each vitals row, by lower-case id.
-type RowVitals = HashMap<String, VitalsState>;
+pub(crate) type RowVitals = HashMap<String, VitalsState>;
 
 /// The rows a first state is made with.
 struct Rows {

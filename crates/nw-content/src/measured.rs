@@ -16,8 +16,10 @@
 //!   scores a normal kill as Tempest's Heart does.
 //! - **Mob prefabs** ([`prefabs`]): what retail shows of a creature slice that the install does not
 //!   say.
+//! - **Thrown spells** ([`throws`]): where those start that leave a joint which a clip moves.
 
 pub mod prefabs;
+pub mod throws;
 
 /// How long the body of a creature stays when its slice does not say, [`MEASURED_BODIES`] does not
 /// hold it and players do not build it. Inferred for each such creature: it is the median of the

@@ -305,6 +305,18 @@ impl SimWorld {
         }
     }
 
+    /// the full `health` of a thing of vitals row `vitals_id`, scaled as a mob's of its creature type
+    pub(super) fn mutated_health(&self, vitals_id: u32, health: u32) -> u32 {
+        let Some(context) = self.instance_mutation() else {
+            return health;
+        };
+        let creature = self.content.kill_rewards.creature_type(vitals_id);
+        let mutations = &self.content.mutations;
+        // the health takes no roll
+        let change = mutations.mob_mutation(context, creature, &mut |_| 0);
+        scaled(health, change.health_factor)
+    }
+
     /// Keeps mob `entity` mutated at its new maximum health `max` ([`Self::mutate_mob`]);
     /// nothing for a mob that is not mutated yet.
     pub(super) fn keep_mutated(&mut self, entity: u64, max: u32) {

@@ -232,6 +232,14 @@ impl DamageDealtMsg {
         self
     }
 
+    /// The same hit as a crit.
+    #[must_use]
+    pub fn critical(mut self) -> Self {
+        let flags = u16::from_le_bytes(self.raw_2) | HIT_FLAG_CRIT;
+        self.raw_2 = flags.to_le_bytes();
+        self
+    }
+
     /// Whether the hit is marked `Resisted`.
     pub fn is_resisted(&self) -> bool {
         u16::from_le_bytes(self.raw_2) & HIT_FLAG_RESISTED != 0

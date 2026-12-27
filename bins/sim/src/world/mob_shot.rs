@@ -154,7 +154,7 @@ fn straight_flight(speed_mps: f32, range_m: f32) -> Flight {
 /// The point a shot from `from` aims at for a target at `target` that moves at `velocity` (m/s
 /// on the ground) and that the shot reaches after `flight_s`: where the target will be, turned
 /// back toward the target by what passes `max_turn_rad`.
-fn lead(
+pub(super) fn lead(
     from: Position,
     target: Position,
     velocity: [f32; 2],
@@ -226,6 +226,8 @@ pub(super) struct RowHit<'a> {
     pub base_damage: Option<u32>,
     /// For a beam's: the stamina a block of it takes.
     pub beam_block: Option<f32>,
+    /// A block does not stop it, whatever its row says.
+    pub unblockable: bool,
 }
 
 impl<'a> RowHit<'a> {
@@ -236,11 +238,12 @@ impl<'a> RowHit<'a> {
             row,
             base_damage: None,
             beam_block: None,
+            unblockable: false,
         }
     }
 
     /// The hit of `mob` on `target`, who is at `target_at`.
-    fn intent(&self, mob: u64, target: u64, target_at: Position) -> MobAttackIntent {
+    pub(super) fn intent(&self, mob: u64, target: u64, target_at: Position) -> MobAttackIntent {
         MobAttackIntent {
             mob,
             target,
@@ -573,7 +576,7 @@ impl SimWorld {
             stuck_ms: whole_ms(entity.stuck_lifetime_s),
         };
         let ownership = entity.ownership_component.map(ownership_member);
-        self.spawn_projectile_with(spawn, ownership.into_iter().collect(), now_ms)
+        self.spawn_projectile_with(spawn, |_| ownership.into_iter().collect(), now_ms)
             .map(|(number, _)| number)
     }
 
@@ -713,17 +716,31 @@ impl SimWorld {
         self.mob_row_hit(mob, target, RowHit::of(row.0, row.1), now_ms)
     }
 
-    /// the hit of the damage row `(table, row)` of mob `mob` on itself, with the effects of the row
+    /// the hit `row` of mob `mob` on mob `target`, from `at`: the slice
+    /// of its spell names the mobs it takes, foe or not (`AI_Torso_Boss_SelfStun`)
+    pub(super) fn mob_area_hit_on_mob(
+        &mut self,
+        mob: u64,
+        (target, at): (u64, Position),
+        row: RowHit<'_>,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        let intent = row.intent(mob, target, at);
+        let (amount, _, _) = self.mob_intent_hit(&intent, None, None)?;
+        self.mob_hurts_mob(mob, target, (row.table, row.row), amount, now_ms)
+    }
+
+    /// the hit of the damage row `(table, row)` of mob `mob` on itself
     pub(super) fn mob_self_hit(
         &mut self,
         mob: u64,
-        (table, row): (&str, &str),
+        row: (&str, &str),
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         let at = self.mobs.get(mob)?.position;
-        let intent = RowHit::of(table, row).intent(mob, mob, at);
+        let intent = RowHit::of(row.0, row.1).intent(mob, mob, at);
         let (amount, _, _) = self.mob_intent_hit(&intent, None, None)?;
-        let added = self.combat.data.mob_attack(table, row);
+        let added = self.combat.data.mob_attack(row.0, row.1);
         // `Kill_Self` adds more than any health
         #[allow(
             clippy::cast_possible_truncation,
@@ -731,26 +748,38 @@ impl SimWorld {
             reason = "it saturates"
         )]
         let added = added.map_or(0, |row| row.added_damage.round() as u32);
-        let amount = amount.saturating_add(added);
-        let state = self.mobs.get_mut(mob)?;
+        self.mob_hurts_mob(mob, mob, row, amount.saturating_add(added), now_ms)
+    }
+
+    /// `amount` of the damage row `(table, row)` of mob `mob` off the health of mob `target`, and
+    /// the effects of the row on it; nothing of it lands on an immune one
+    fn mob_hurts_mob(
+        &mut self,
+        mob: u64,
+        target: u64,
+        (table, row): (&str, &str),
+        amount: u32,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        if self.mobs.invulnerable(target).is_some() {
+            return None;
+        }
+        let state = self.mobs.get_mut(target)?;
         let damage = state.health.take(amount);
         let left = state.health.current();
-        tracing::debug!(mob, amount, left, "mob hurt itself");
+        tracing::debug!(mob = target, attacker = mob, amount, left, "mob hurt");
         match damage {
             Damage::Killed => {
-                self.mobs.died(mob, now_ms);
-                if let Some(killer) = self.last_credited(mob) {
-                    self.mob_killed(mob, killer, now_ms);
+                self.mobs.died(target, now_ms);
+                if let Some(killer) = self.last_credited(target) {
+                    self.mob_killed(target, killer, now_ms);
                 }
-                Some(AttackOutcome::Killed { target: mob })
+                Some(AttackOutcome::Killed { target })
             }
             Damage::AlreadyDead => None,
             Damage::Hurt => {
-                self.player_hit_effects(mob, mob, (RowKey::of(table, row), None), amount);
-                Some(AttackOutcome::Hit {
-                    target: mob,
-                    amount,
-                })
+                self.player_hit_effects(target, mob, (RowKey::of(table, row), None), amount);
+                Some(AttackOutcome::Hit { target, amount })
             }
         }
     }
@@ -774,7 +803,8 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         let intent = row.intent(mob, target, at);
         let defender = self.player_by_number(target);
-        let (amount, style, _) = self.mob_intent_hit(&intent, None, defender)?;
+        let (amount, mut style, _) = self.mob_intent_hit(&intent, None, defender)?;
+        style.blockable &= !row.unblockable;
         self.land_mob_hit(target, mob, amount, style, now_ms)
     }
 
@@ -791,7 +821,7 @@ impl SimWorld {
 
     /// Where the player `target` is and how it moves (m/s on the ground): a player of this sim
     /// by its body, a player ghost by its last place, standing.
-    fn shot_target(&mut self, target: u64) -> Option<(Position, [f32; 2])> {
+    pub(super) fn shot_target(&mut self, target: u64) -> Option<(Position, [f32; 2])> {
         if let Some(entity) = self.player_by_number(target) {
             let motion = self.world.get::<Body>(entity)?.motion;
             return Some((motion.position(), motion.velocity()));

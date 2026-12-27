@@ -115,6 +115,7 @@ use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::write_stances;
 use nw_content::player_script::PlayerScript;
 use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
+use nw_content::spell_slices::SpellSlices;
 use nw_design::{DesignMode, DesignPaths, DesignReport, run_design};
 use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::slayer_script::runner::calls::ScriptRun;
@@ -1167,8 +1168,11 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let prefabs = MobPrefabs::load(layout)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
+            let spells = SpellSlices::load(layout)
+                .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
             let dir = context.install.dir()?;
-            let (rows, report) = build_rows(&GameSource::open(dir)?, dir, &prefabs, &tables)?;
+            let slices = (&prefabs, &spells);
+            let (rows, report) = build_rows(&GameSource::open(dir)?, dir, slices, &tables)?;
             write_rows(&out, &rows)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
             print_creature_animations(&report, &out);

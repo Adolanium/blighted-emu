@@ -466,7 +466,7 @@ impl MeleeShape {
 
 /// The pose `into_ms` after the first of `poses`, one per `step_ms`: between the two poses
 /// around it; the first pose before the first, the last after the last; `None` without poses.
-fn pose_between(poses: &[Rigid], step_ms: f32, into_ms: f32) -> Option<Rigid> {
+pub(crate) fn pose_between(poses: &[Rigid], step_ms: f32, into_ms: f32) -> Option<Rigid> {
     let first = poses.first()?;
     if step_ms <= 0.0 {
         return Some(*first);

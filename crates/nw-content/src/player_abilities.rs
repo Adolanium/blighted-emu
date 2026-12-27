@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 
 use nw_formats::mannequin::AccuracyActivity;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::rigid::{Rigid, ZERO};
 use serde::{Deserialize, Serialize};
 
 use crate::generated::SpellData;
 use crate::layout::{ContentLayout, PLAYER_ABILITIES, write_atomic};
-use crate::player_attacks::{BasicAttack, DamageFalloff, Flight};
+use crate::player_attacks::{BasicAttack, DamageFalloff, Flight, ShapeKind, pose_between};
+use crate::spell_throws::SpellThrow;
 
 /// A bad table file.
 #[derive(Debug, thiserror::Error)]
@@ -46,8 +48,9 @@ pub enum PlayerAbilitiesError {
 /// [`OWN_VOLUME_SPELLS`]: without them a blast would hit at the death and not 1.7 s later. It
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
-/// Shot pulls everybody in 100 m.
-const TABLE_VERSION: u32 = 5;
+/// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
+/// ([`SpellRow::pulses`]).
+const TABLE_VERSION: u32 = 6;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -118,28 +121,361 @@ pub struct SpellRow {
     /// The box its area is, when it stands ahead of its caster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_box: Option<AheadBox>,
-    /// The volume of its slice that hits again and again.
+    /// when its slice goes by itself, ms: the end of its volumes with a beat
+    /// ([`SpellRow::pulses_end_ms`])
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pulse: Option<PulseVolume>,
+    pub slice_life_ms: Option<u64>,
+    /// the volumes of its slice that hit at a beat, in slice order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulses: Vec<PulseVolume>,
     /// the volume of its slice meets the structures of a fort too, by its collision filter
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structures: bool,
+    /// what it throws while it stands
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rain: Option<Box<SpellRain>>,
+    /// what a player that steps into it sets off
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch: Option<Box<SliceTouch>>,
+    /// how a mob throws it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thrown: Option<Box<SpellThrow>>,
 }
 
-/// A damage volume of a spell's slice that hits the targets in it at a beat: a prism ahead of its
-/// caster. Observed in the client data (`undead_gravedigger_siphon`): 0.35 s,
-/// `Undead_GraveDigger_Siphon`, a wedge from 0.5 m to 3.0 m ahead, 0.5 m to 2.5 m wide and 3.25 m
-/// high.
+/// a volume of a slice that ends it as a player steps in. Observed (retail): the ball of
+/// `ai_mammoth_permafrost_ball` went 1.6 and 1.9 s after its card, 0.5 s after it met a player,
+/// and else after 4.5 s
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceTouch {
+    /// when it comes on, ms after the slice starts
+    #[serde(default)]
+    pub from_ms: u64,
+    /// its shape
+    pub shape: PulseShape,
+    /// where it is
+    #[serde(default)]
+    pub path: PulsePath,
+    /// the volumes that the touch turns on, their times from the touch
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulses: Vec<PulseVolume>,
+    /// from the touch until the slice goes, ms
+    pub gone_ms: u64,
+}
+
+/// the shots of a spell of `CastingTypes` `Meteor`: one each `SpawnRate`, a thing of its own of
+/// the `SecondaryPrefabPath`.
+///
+/// Observed (retail, 1,401 rains of 45 spells): `Duration` over `SpawnRate` shots, or `NumToSpawn`
+/// if that is fewer, and with the last of those the rain goes (`Werewolf_Lord_Rock_Meteor_Player`:
+/// three, 0.5 s apart, gone at 1.1 s)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpellRain {
+    /// the time from one shot to the next, ms
+    pub every_ms: u64,
+    /// how many there are at most; `None`: as long as it stands
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shots: Option<u32>,
+    /// it goes with its last shot
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_with_last: bool,
+    /// where they come
+    pub spread: RainSpread,
+    /// each stands on the ground (a `CastHeight`), else as high as the rain
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_ground: bool,
+    /// each lies on the slope of that ground (`ProjRaycastOrientation`), else it is turned as the
+    /// rain
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_slope: bool,
+    /// one shot
+    pub shot: Box<SpellRow>,
+}
+
+/// where the shots of a rain come
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum RainSpread {
+    /// anywhere, as many in each metre from the middle to this one (`CastRadius`). Observed
+    /// (retail, `Trial_Quest_Dracula_Starfall` and others): even in the distance, not in the area
+    Chance(f32),
+    /// one on each place of a sunflower (`EvenlyDistributeMeteorSpawns`)
+    Even {
+        /// how many places it has
+        points: u32,
+        /// how far out the last ones are, m (`Radius`)
+        radius_m: f32,
+        /// none is nearer to the middle, m (`InnerRadius`)
+        inner_m: f32,
+    },
+}
+
+/// the turn from one place of a sunflower to the next, degrees
+const GOLDEN_ANGLE_DEG: f32 = 137.508;
+
+/// the places of a sunflower of `points` places in `radius_m` whose turns start `shift` places on;
+/// those under `inner_m` are left out. Observed (retail, `AI_Adiana_EruptionShot`, 20 places in
+/// 20 m): one in the middle, then 3.59, 6.23, 8.03 to 17.23 m, and 7 at 20 m
+pub fn sunflower((points, radius_m, inner_m): (u32, f32, f32), shift: u32) -> Vec<[f32; 2]> {
+    // some tens of places
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let edge = (2.0 * (points as f32).sqrt()).floor() as u32;
+    #[allow(clippy::cast_precision_loss)]
+    let away_m = |place: u32| {
+        if place == 0 {
+            0.0
+        } else if place + edge > points {
+            radius_m
+        } else {
+            let share = (place as f32 - HALF) / (points as f32 - (edge + 1) as f32 * HALF);
+            radius_m * share.sqrt()
+        }
+    };
+    let places = (0..points).map(|place| (away_m(place), (place + shift) % points));
+    places
+        .filter(|(away_m, _)| *away_m >= inner_m)
+        .map(|(away_m, turn)| {
+            #[allow(clippy::cast_precision_loss)]
+            let (sin, cos) = (turn as f32 * GOLDEN_ANGLE_DEG).to_radians().sin_cos();
+            [away_m * cos, away_m * sin]
+        })
+        .collect()
+}
+
+/// the `CastingTypes` of a rain
+const RAIN_CASTING: &str = "Meteor";
+
+/// the id and the prefab of the shots of the spell `row`; `None` for no rain
+pub fn rain_shot(row: &SpellData) -> Option<(String, &str)> {
+    let rains = row.casting_types.as_deref() == Some(RAIN_CASTING);
+    let prefab = row.secondary_prefab_path.as_deref().map(str::trim);
+    let prefab = prefab.filter(|prefab| rains && !prefab.is_empty())?;
+    Some((format!("{}/shot", row.spell_id), prefab))
+}
+
+impl SpellRain {
+    /// the rain of the spell `row`, whose shots are `shot`; `None` for one with no `SpawnRate`
+    pub fn of_data(row: &SpellData, shot: SpellRow) -> Option<Self> {
+        let above_0 = |cell: Option<i64>| {
+            cell.and_then(|cell| u64::try_from(cell).ok())
+                .filter(|cell| *cell > 0)
+        };
+        // lengths of metres
+        let metres = |cell: Option<f64>| cell.unwrap_or_default() as f32;
+        let every_ms = above_0(row.spawn_rate)?;
+        let in_time = above_0(row.duration)
+            .and_then(|lasting_ms| u32::try_from(lasting_ms / every_ms).ok())
+            .map(|shots| shots.max(1));
+        let most = above_0(row.num_to_spawn).and_then(|most| u32::try_from(most).ok());
+        let even = row.evenly_distribute_meteor_spawns == Some(true);
+        let on_ground = metres(row.cast_height) > 0.0;
+        Some(Self {
+            every_ms,
+            shots: in_time.into_iter().chain(most).min(),
+            ends_with_last: most.is_some_and(|most| in_time.is_none_or(|shots| most <= shots)),
+            spread: match in_time.filter(|_| even) {
+                Some(points) => RainSpread::Even {
+                    points,
+                    radius_m: metres(row.radius),
+                    inner_m: metres(row.inner_radius),
+                },
+                None => RainSpread::Chance(metres(row.cast_radius)),
+            },
+            on_ground,
+            on_slope: on_ground && row.proj_raycast_orientation.is_some(),
+            shot: Box::new(shot),
+        })
+    }
+}
+
+/// a damage volume of a spell's slice that hits the targets in it, at a beat or one time. Observed in the
+/// client data: 103 spells have one or more with a beat, as `undead_gravedigger_siphon` (0.35 s,
+/// `Undead_GraveDigger_Siphon`, a wedge from 0.5 m to 3.0 m ahead)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PulseVolume {
-    /// The time between two hits on a target, ms.
-    pub every_ms: u64,
-    /// Its damage row.
+    /// the time between two hits on a target, ms; `None`: one hit, as it comes on.
+    ///
+    /// Observed (retail, one hit per cast): `AI_Naga_AngryEarth_MassiveAOE` 7.1 s after its card,
+    /// `AI_Swamp_Archer_Volley` 1.2 s (16 hits), `Upyr_Thrall_SoulHunter_SoulRip` 1.95 s
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// its damage table; `None`: that of the caster
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage_table: Option<String>,
+    /// its damage row
     pub damage_row: String,
-    /// The corners of its ground plan, m: to the right of the caster's look and along it.
-    pub corners: Vec<[f32; 2]>,
-    /// How high it goes up from the caster's feet, m.
-    pub height_m: f32,
+    /// whose base damage it hits with
+    #[serde(default)]
+    pub base: PulseBase,
+    /// when it comes on, ms after the slice starts
+    #[serde(default)]
+    pub from_ms: u64,
+    /// when it goes off; `None`: with the spell
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// who it hits
+    #[serde(default)]
+    pub hits: PulseTargets,
+    /// a wall or a boulder between it and a target keeps it from that one
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_sight: bool,
+    /// a block does not stop it, whatever its row says
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unblockable: bool,
+    /// its shape
+    pub shape: PulseShape,
+    /// where it is
+    #[serde(default)]
+    pub path: PulsePath,
+}
+
+/// whose base damage a volume hits with.
+///
+/// Observed (retail, a hit over the share that the armor let through): the 6,000 of
+/// `Dungeon_CutlassKeys00_TornadoTrap` times its row's 0.2 is 1,200.0; the eruption (4,650) and
+/// the tick (10,000 times 0.25) of `AI_IoN_Lost_Thorpe_DomainOverlord_Puddle` stand as 1.86 to 1
+/// in two recordings; `AI_IoN_Lost_Thorpe_HungerOfVoid` hits for 3,458, by its own row
+/// `Dryad_Siren` 3,580 and by its boss 10,788.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PulseBase {
+    /// its caster's (`m_inheritSourceBaseDamage`)
+    #[default]
+    Caster,
+    /// that of its slice's vitals row (`m_inheritVitalsBaseDamage`)
+    Vitals,
+    /// this one (`m_baseDamage`)
+    Fixed(u32),
+}
+
+/// who a volume hits, by its collision filter (`default.collisionfilters`)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PulseTargets {
+    /// players (`OnlyPlayerTarget`, `PlayerOnly`)
+    #[default]
+    Players,
+    /// players and mobs that are foes of the caster (`CharacterTarget`)
+    Foes,
+    /// mobs of this category, foe or not (`AngryEarthAggroShareCast`: `AngryEarth`; `AI`: all), and
+    /// the things that count among them
+    Mobs(String),
+    /// the things of foes that a swing breaks (`IceGauntlet_Entomb`, the ice around a player)
+    Things,
+}
+
+/// the shape of a volume with a beat
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PulseShape {
+    /// that of its spell: the row's `Radius` and `Height`
+    OfItsSpell,
+    /// an upright prism
+    Prism {
+        /// the corners of its ground plan, m: to the right of the look and along it
+        corners: Vec<[f32; 2]>,
+        /// how high it goes up, m
+        height_m: f32,
+    },
+    /// a sphere, a capsule, a box or a cylinder
+    Solid(ShapeKind),
+}
+
+/// where a volume is in the frame of its slice
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PulsePath {
+    /// the time between two poses, ms; 0 for a volume that stands
+    pub step_ms: u64,
+    /// its poses from the time that it comes on
+    pub poses: Vec<Rigid>,
+    /// after its last pose it goes on from this one again and again; `None`: it stays
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lap_from: Option<u32>,
+}
+
+impl Default for PulsePath {
+    fn default() -> Self {
+        Self {
+            step_ms: 0,
+            poses: vec![Rigid::IDENTITY],
+            lap_from: None,
+        }
+    }
+}
+
+impl PulsePath {
+    /// the pose `on_ms` after the volume came on
+    pub fn pose_at(&self, on_ms: u64) -> Option<Rigid> {
+        let last_ms = self.step_ms * (self.poses.len() as u64).saturating_sub(1);
+        let into_ms = match self.lap_from.map(|from| u64::from(from) * self.step_ms) {
+            Some(from_ms) if on_ms > last_ms && from_ms < last_ms => {
+                from_ms + (on_ms - from_ms) % (last_ms - from_ms)
+            }
+            _ => on_ms,
+        };
+        // times of seconds
+        #[allow(clippy::cast_precision_loss)]
+        pose_between(&self.poses, self.step_ms as f32, into_ms as f32)
+    }
+}
+
+impl PulseVolume {
+    /// whether it is on `since_ms` after its slice started
+    pub fn is_on(&self, since_ms: u64) -> bool {
+        since_ms >= self.from_ms && self.until_ms.is_none_or(|until_ms| since_ms < until_ms)
+    }
+
+    /// this volume in the slice of the spell `row`, which is its only one when `alone`; `None`
+    /// for one with no shape in a spell with no radius.
+    ///
+    /// Observed (retail): a lone round volume on the middle of its slice takes the row's
+    /// `Radius`: `AnubianGuardian_Horus_Boss_Explosion` hit at 7.2 m (row 7, volume 4.5),
+    /// `AI_Evil_Knight_Flamekeeper_Incinerate` at 6.3 m (row 6, volume 5) and the first hits of
+    /// `AI_Trial_Quest_Seraphim_Boss_Mute_Seraph_Cataclysm_FireAOE` came at 3.5 to 3.9 m
+    /// (row 3.5, volume 6).
+    pub fn for_spell(self, row: &SpellData, alone: bool) -> Option<Self> {
+        // lengths of metres
+        let radius_m = row
+            .radius
+            .map(|radius| radius as f32)
+            .filter(|radius_m| *radius_m > 0.0);
+        // the filter of a volume for mobs is no proof for it
+        let alone = alone && self.every_ms.is_some() && self.hits == PulseTargets::Players;
+        let stands_on_middle =
+            self.path.step_ms == 0 && self.path.poses.iter().all(|pose| pose.translation == ZERO);
+        let shape = match (self.shape, radius_m) {
+            (PulseShape::OfItsSpell, radius_m) => {
+                let radius_m = radius_m?;
+                let half_height_m = row.height.map(|height| height as f32 * HALF);
+                PulseShape::Solid(match half_height_m {
+                    Some(half_height_m)
+                        if row.shape_types.as_deref() == Some(CYLINDER_SHAPE)
+                            && half_height_m > 0.0 =>
+                    {
+                        ShapeKind::Cylinder {
+                            radius_m,
+                            half_height_m,
+                        }
+                    }
+                    _ => ShapeKind::Sphere { radius_m },
+                })
+            }
+            (PulseShape::Solid(ShapeKind::Sphere { .. }), Some(radius_m))
+                if alone && stands_on_middle =>
+            {
+                PulseShape::Solid(ShapeKind::Sphere { radius_m })
+            }
+            (PulseShape::Solid(ShapeKind::Cylinder { half_height_m, .. }), Some(radius_m))
+                if alone && stands_on_middle =>
+            {
+                PulseShape::Solid(ShapeKind::Cylinder {
+                    radius_m,
+                    half_height_m,
+                })
+            }
+            (shape, _) => shape,
+        };
+        Some(Self { shape, ..self })
+    }
 }
 
 /// The area of a `Box` spell with a `CharRelPosOffsetY` and no `CastDistance`
@@ -252,17 +588,21 @@ const SPELL_EFFECT_SEPARATOR: char = ',';
 const CELL_TRUE: &str = "1";
 /// The `ShapeTypes` of a box.
 const BOX_SHAPE: &str = "Box";
+/// The `ShapeTypes` of a cylinder.
+const CYLINDER_SHAPE: &str = "Cylinder";
+/// Half, for the half height of a cylinder.
+const HALF: f32 = 0.5;
 
 impl SpellRow {
     /// The spell of the `SpellData` row `row`: its `ManaCost` id costs `mana_cost`, it flies as
     /// `projectile`, it casts `secondary` and `tertiary` (`inner`) where it ends, and its slice
-    /// keeps its area `slice_lasting_ms` and holds the damage volumes `blasts` and `pulse`.
+    /// keeps its area `slice_lasting_ms` and holds the damage volumes `blasts` and `pulses`.
     pub fn of_data(
         row: &SpellData,
         mana_cost: Option<f32>,
         projectile: Option<SpellProjectile>,
         [secondary, tertiary]: [Option<SpellRow>; 2],
-        (slice_lasting_ms, blasts, pulse): (Option<u64>, Vec<SpellBlast>, Option<PulseVolume>),
+        (slice_lasting_ms, blasts, pulses): (Option<u64>, Vec<SpellBlast>, Vec<PulseVolume>),
     ) -> Self {
         Self {
             id: row.spell_id.clone(),
@@ -293,8 +633,44 @@ impl SpellRow {
             siphon: row.siphon == Some(true),
             blasts,
             ahead_box: AheadBox::of(row),
-            pulse,
+            slice_life_ms: None,
+            pulses,
             structures: false,
+            rain: None,
+            touch: None,
+            thrown: None,
+        }
+    }
+
+    /// a shot of a rain: it stands `life_ms`, and its slice holds `pulses`
+    pub fn of_shot(id: String, life_ms: Option<u64>, pulses: Vec<PulseVolume>) -> Self {
+        Self {
+            id,
+            types: None,
+            shape: None,
+            radius_m: None,
+            cast_distance_m: None,
+            duration_ms: life_ms.and_then(|life_ms| i64::try_from(life_ms).ok()),
+            damage_row: None,
+            status_effects: Vec::new(),
+            target_types: None,
+            mana_cost: None,
+            projectile: None,
+            clear_on_exit: false,
+            clear_on_end: false,
+            secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
+            attach_to_owner: false,
+            siphon: false,
+            blasts: Vec::new(),
+            ahead_box: None,
+            slice_life_ms: life_ms,
+            pulses,
+            structures: false,
+            rain: None,
+            touch: None,
+            thrown: None,
         }
     }
 
@@ -332,6 +708,25 @@ impl SpellRow {
             .and_then(|duration| u64::try_from(duration).ok())
             .filter(|duration| *duration > 0)
             .or(self.slice_lasting_ms.filter(|_| self.projectile.is_none()))
+    }
+
+    /// when its volumes with a beat end, ms after its slice starts: at its `Duration` or as its
+    /// slice goes, whichever is first; `None` for neither.
+    ///
+    /// Observed (retail, the entities of 45 spells): `AI_Evil_Knight_Flamekeeper_Incinerate` went at
+    /// 2.5 s (`Duration` 2.5, slice 4.0), `AnubianGuardian_Horus_Boss_Explosion` at 1.0 s
+    /// (6.0, 1.0). Inferred: a `Duration` that is over before the first volume comes on
+    /// (`AI_Thorpe_MistShockwave_Projectile_Base`, 1 ms) is no end of them.
+    pub fn pulses_end_ms(&self) -> Option<u64> {
+        let first_ms = self.pulses.iter().map(|pulse| pulse.from_ms).min()?;
+        let duration_ms = self
+            .duration_ms
+            .and_then(|duration| u64::try_from(duration).ok())
+            .filter(|duration_ms| *duration_ms > first_ms.max(1));
+        [duration_ms, self.slice_life_ms]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The spells it casts in its own area where it ends: its secondary and its tertiary, each
@@ -516,7 +911,13 @@ mod tests {
     /// A `SpellData` row of `fields`.
     fn spell_row(fields: serde_json::Value) -> SpellRow {
         let row: SpellData = serde_json::from_value(fields).expect("row");
-        SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None))
+        SpellRow::of_data(
+            &row,
+            None,
+            None,
+            [None, None],
+            (None, Vec::new(), Vec::new()),
+        )
     }
 
     /// Build 25810808 `AI_Explosion` and its slice `Elite_Explosion` (on at 1.7 s, off at 1.9 s).
@@ -555,6 +956,79 @@ mod tests {
         for id in ["AI_Explosion", "Dryad_Bomb"] {
             assert_eq!(own.clone().for_spell(&row(id)), Some(own.clone()));
         }
+    }
+
+    /// the rain of a spell of 2 s with `SpawnRate` `every_ms` and the cells `more`
+    fn rain(every_ms: i64, more: serde_json::Value) -> SpellRain {
+        let mut cells = serde_json::json!({
+            "spell_id": "Rain", "duration": 2_000, "spawn_rate": every_ms, "cast_height": 7.5,
+            "casting_types": "Meteor", "secondary_prefab_path": "Rock",
+        });
+        let own = cells.as_object_mut().expect("cells");
+        own.extend(more.as_object().expect("cells").clone());
+        let row: SpellData = serde_json::from_value(cells).expect("row");
+        let (id, prefab) = rain_shot(&row).expect("a rain");
+        assert_eq!((id.as_str(), prefab), ("Rain/shot", "Rock"));
+        SpellRain::of_data(&row, SpellRow::of_shot(id, None, Vec::new())).expect("a rain")
+    }
+
+    /// Retail: `Werewolf_Lord_Rock_Meteor_Player` (`NumToSpawn` 3) threw three and was gone,
+    /// `AI_Adiana_EruptionShot` 20 in its 2 s, `Werewolf_Lord_Rock_Meteor_Large` until its death.
+    #[test]
+    fn a_rain_throws_for_its_duration_or_as_many_as_it_names() {
+        let named = rain(500, serde_json::json!({ "num_to_spawn": 3 }));
+        assert_eq!((named.shots, named.ends_with_last), (Some(3), true));
+        let more = rain(500, serde_json::json!({ "num_to_spawn": 9 }));
+        assert_eq!((more.shots, more.ends_with_last), (Some(4), false));
+        let timed = rain(100, serde_json::json!({}));
+        assert_eq!((timed.shots, timed.ends_with_last), (Some(20), false));
+        let endless = rain(
+            400,
+            serde_json::json!({ "duration": -1, "cast_radius": 16.0 }),
+        );
+        assert_eq!(endless.shots, None);
+        assert_eq!(endless.spread, RainSpread::Chance(16.0));
+        let row: SpellData =
+            serde_json::from_value(serde_json::json!({ "spell_id": "Bomb" })).expect("row");
+        assert_eq!(rain_shot(&row), None);
+    }
+
+    #[test]
+    fn the_shots_of_a_rain_lie_on_the_slope_when_they_come_from_above() {
+        let lies = |height: f64| {
+            let cells = serde_json::json!({
+                "cast_height": height, "proj_raycast_orientation": "ZNegative",
+            });
+            let rain = rain(100, cells);
+            (rain.on_ground, rain.on_slope)
+        };
+        assert_eq!(lies(10.0), (true, true));
+        assert_eq!(lies(0.0), (false, false));
+        let plain = rain(100, serde_json::json!({}));
+        assert_eq!((plain.on_ground, plain.on_slope), (true, false));
+    }
+
+    /// Retail: the distances of the shots of `AI_Adiana_EruptionShot` (20 in 20 m); of the 20 places
+    /// of `AI_Gorilla_Boss_EarthLeap` (10 m, `InnerRadius` 1.5) the one in the middle got none.
+    #[test]
+    fn an_even_rain_throws_on_the_places_of_a_sunflower() {
+        const NEAR_M: f32 = 0.01;
+        let away = |places: Vec<[f32; 2]>| -> Vec<f32> {
+            places.iter().map(|[x, y]| x.hypot(*y)).collect()
+        };
+        let places = sunflower((20, 20.0, 0.0), 0);
+        let distances = away(places.clone());
+        assert_eq!(distances.len(), 20);
+        for (at, expected) in [0.0, 3.59, 6.22, 8.03].into_iter().enumerate() {
+            assert!((distances[at] - expected).abs() < NEAR_M, "{distances:?}");
+        }
+        assert!((distances[12] - 17.23).abs() < NEAR_M, "{distances:?}");
+        let last = distances[13..].iter();
+        assert!(last.clone().all(|away_m| (away_m - 20.0).abs() < NEAR_M));
+        assert_eq!(away(sunflower((20, 10.0, 1.5), 0)).len(), 19);
+        let turned = sunflower((20, 20.0, 0.0), 7);
+        assert_eq!(away(turned.clone()).len(), 20);
+        assert!((turned[1][0] - places[1][0]).abs() > NEAR_M, "it is turned");
     }
 
     #[test]

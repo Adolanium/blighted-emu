@@ -950,7 +950,11 @@ pub const STEPS: [StepSpec; 53] = [
         "creature-animations",
         StepLevels::None,
         &[StepFile::Build(CREATURE_ANIMATIONS)],
-        &[StepFile::Build(MOB_PREFABS), StepFile::Build(BUNDLE)],
+        &[
+            StepFile::Build(MOB_PREFABS),
+            StepFile::Build(SPELL_SLICES),
+            StepFile::Build(BUNDLE),
+        ],
     ),
     install_step(
         Step::HitVolumes,
