@@ -1083,6 +1083,7 @@ pub const STEPS: [StepSpec; 53] = [
         &[StepFile::Build(EFFECT_AREAS)],
         &[
             StepFile::Build(DUNGEON_SCRIPTS),
+            StepFile::Build(DUNGEON_GATES),
             StepFile::Build(CATACOMB_TILES),
             StepFile::Build(BUNDLE),
         ],

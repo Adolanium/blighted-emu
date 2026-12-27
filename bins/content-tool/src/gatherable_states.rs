@@ -28,7 +28,7 @@ use nw_world::slice_components::SlicePart;
 use nw_world::travel_slices::descendants;
 
 use crate::dungeon_scripts::position_of;
-use crate::slice_events::{Event, EventSlice, TimelineStart, event, field, number};
+use crate::slice_events::{Event, EventSlice, Timed, TimelineStart, event, field, number};
 use crate::structure_boxes::structure_boxes;
 
 /// The component of a state entity.
@@ -85,6 +85,35 @@ pub(crate) fn way_events(states: &[(u8, &Element)], from: u8, to: u8) -> Vec<Eve
         }
     }
     sent
+}
+
+/// every change of state of a part: from and to
+fn state_ways() -> impl Iterator<Item = (u8, u8)> + Clone {
+    STATE_WORDS
+        .iter()
+        .flat_map(|(_, from)| STATE_WORDS.iter().map(move |(_, to)| (*from, *to)))
+        .filter(|(from, to)| from != to)
+}
+
+/// what each change of state of the one gatherable part of `slice` does: from, to, and what
+/// happens; nothing for a slice with no part or more than one
+pub(crate) fn state_changes(slice: &EventSlice<'_>) -> Vec<(u8, u8, Vec<Timed>)> {
+    let parts = slice.entities.values().flat_map(|entity| &entity.parts);
+    let gatherables = parts.filter(|part| part.class == GATHERABLE_CONTROLLER);
+    if gatherables.count() != 1 {
+        return Vec::new();
+    }
+    let states = gatherable_states(slice, |_| true);
+    state_ways()
+        .map(|(from, to)| {
+            let events = way_events(&states, from, to).into_iter();
+            (
+                from,
+                to,
+                events.flat_map(|event| slice.happens(event)).collect(),
+            )
+        })
+        .collect()
 }
 
 /// The timelines of `slice` that start when a part with the state entities `states` goes `from` >
@@ -237,15 +266,10 @@ pub(crate) fn gate_parts(
             let own = slice.under(part.entity_id);
             let states = gatherable_states(&slice, |id| alone || own.contains(id));
             let locked = states.iter().any(|(state, _)| *state == LOCKED_GATHERABLE);
-            let ways = STATE_WORDS
-                .iter()
-                .flat_map(|(_, from)| STATE_WORDS.iter().map(move |(_, to)| (*from, *to)))
-                .filter(|(from, to)| from != to);
-            let plays = ways
-                .clone()
+            let plays = state_ways()
                 .flat_map(|(from, to)| state_plays(&slice, &states, from, to))
                 .collect();
-            let stops = ways
+            let stops = state_ways()
                 .flat_map(|(from, to)| state_stops(&slice, &states, from, to))
                 .collect();
             let use_starts = part

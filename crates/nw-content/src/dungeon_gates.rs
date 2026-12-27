@@ -126,6 +126,9 @@ pub struct Gate {
     pub position: [f32; 3],
     /// Its yaw, degrees counter-clockwise from the x axis.
     pub yaw_deg: f32,
+    /// the scale of its spawner's place, which the areas of its slice take; `None` for 1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
     /// The component of its position state.
     pub position_component: Option<u64>,
     /// Its timelines.

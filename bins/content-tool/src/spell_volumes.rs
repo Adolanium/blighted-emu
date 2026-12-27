@@ -27,7 +27,7 @@ use nw_formats::rnr::Affine;
 use nw_world::camps::VITALS;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
-use nw_world::effect_areas::{AreaPlay, SliceArea};
+use nw_world::effect_areas::{AreaPlay, AreaTurn, SliceArea};
 use nw_world::level_script::timeline_asset_layers;
 use nw_world::level_script::{
     ScriptEntity, SliceScript, TimelineLayer, Transform, VolumeDamage, slice_script,
@@ -36,6 +36,7 @@ use nw_world::timeline_moves::{MoveClip, moved_place, timeline_moves};
 
 use crate::collision::detector_volume;
 use crate::dungeon_scripts::affine_of;
+use crate::gatherable_states::state_changes;
 use crate::melee_shapes::MS_PER_SECOND;
 use crate::slice_events::{
     ACTIVATE, DEACTIVATE, EventSlice, Happening, TRIGGER, Timed, timeline_path,
@@ -254,8 +255,8 @@ pub(crate) fn slice_pulses(root: &Element, assets: &TimelineAssets) -> SlicePuls
     }
 }
 
-/// when each of `areas`, the effect areas of the spell slice `root` (its `script`), is on and where
-/// it goes: from the time that both its entity and its detection entity are on until one goes off;
+/// when each of `areas`, the effect areas of the slice `root` (its `script`), is on and where it
+/// goes: from the time that both its entity and its detection entity are on until one goes off;
 /// `None` for one that nothing in the slice turns on.
 ///
 /// Observed (build 25810808): the gas of Fulgoris is off as its slice comes and a delayed event
@@ -270,6 +271,39 @@ pub(crate) fn area_plays(
     let played = Played::of(&slice, script, assets);
     let play = |area: &SliceArea| played.area_play(area.entity, area.detection_entity);
     areas.iter().map(play).collect()
+}
+
+/// what the changes of state of the gate slice `root` (its `script`) do to `areas`, its effect areas
+/// that detect themselves; [`AreaTurn::area`] is the place in `areas`
+pub(crate) fn area_turns(
+    root: &Element,
+    script: &SliceScript,
+    assets: &TimelineAssets,
+    areas: &[SliceArea],
+) -> Vec<AreaTurn> {
+    let slice = EventSlice::new(root, script, &assets.layers);
+    let mut turns = Vec::new();
+    for (from, to, happens) in state_changes(&slice) {
+        for (what, at_s) in happens {
+            let Happening::Reached {
+                entity,
+                kind: kind @ (ACTIVATE | DEACTIVATE),
+            } = what
+            else {
+                continue;
+            };
+            let own = areas.iter().enumerate();
+            let own = own.filter(|(_, area)| [area.entity, area.detection_entity] == [entity; 2]);
+            turns.extend(own.map(|(area, _)| AreaTurn {
+                from,
+                to,
+                area,
+                at_ms: whole_ms(at_s),
+                on: kind == ACTIVATE,
+            }));
+        }
+    }
+    turns
 }
 
 /// what the volumes of `entity` that leave a downed player be hit with

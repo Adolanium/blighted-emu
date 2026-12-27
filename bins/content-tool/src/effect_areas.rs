@@ -9,8 +9,10 @@
 //! - the effect has a row in the status effect tables;
 //! - the collision filter of its detection volume meets a player (5,840 of the build's 6,530
 //!   areas have `OnlyPlayerTarget`; those of `AICast` or `Structure` never touch one);
-//! - its entity and its detection entity are on ([`SliceScript::is_on_at_load`]); for a spell's
-//!   slice, from and until its own events turn them on and off ([`area_plays`]);
+//! - its entity and its detection entity are on ([`SliceScript::is_on_at_load`]); for a slice that
+//!   something casts or spawns, from and until its own events turn them on and off ([`area_plays`]);
+//!   one of a level script's slice or of a gate's slice may also wait for the script or for the
+//!   gate's state ([`AreaPlay::WAITS`]);
 //! - no rule of the server's own gives the effect ([`OWN_RULES`]), and for a spell not the row of
 //!   the spell itself, which gives it to those it hits.
 //!
@@ -25,16 +27,25 @@
 //! names none, Inferred), and its areas are kept by level and stage name (the corruption areas
 //! of the dunwood fort's `Setup` stage, [`nw_world::effect_areas::StageAreas`]).
 //!
+//! The spawners of the placed slices that spawn as the level starts ([`SliceSpawns::walk_where`])
+//! place their slices too, with the scale of the spawner. An encounter's slice and what a level
+//! script's slice spawns are left to those who bring them. The areas of a level script's own slice
+//! are kept apart ([`nw_world::effect_areas::EffectAreas::scripts`]): the script runs in one game
+//! mode, and another level can have the same land.
+//!
 //! The encounter slices of the dungeon scripts file ([`nw_world::dungeon_scripts`], built
 //! before this one) and of the catacomb tiles file ([`nw_world::catacomb_tiles`]), the slices of
-//! their targets and the gameplay tiles are read too: their areas are kept in the slice's own
+//! their targets, the gameplay tiles and the gates of the dungeon gates file
+//! ([`nw_content::dungeon_gates`]) are read too: their areas are kept in the slice's own
 //! space ([`nw_world::effect_areas::EffectAreas::slices`]: the darkness hazards a breach's setup
-//! stage spawns, the Myrkgard portal's own hazard, the pits of the catacomb tiles).
+//! stage spawns, the Myrkgard portal's own hazard, the pits of the catacomb tiles, the ice vents of
+//! the Great Cleave).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
+use nw_content::dungeon_gates::{DungeonGates, DungeonGatesError};
 use nw_content::layout::{ContentLayout, EFFECT_AREAS};
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey, paths_of};
@@ -44,26 +55,29 @@ use nw_world::catacomb_tiles::{CatacombTiles, CatacombTilesError};
 use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
 use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
 use nw_world::effect_areas::{
-    AreaPlay, EffectArea, EffectAreas, EffectAreasError, SliceArea, StageAreas, slice_areas,
+    AreaPlay, AreaTurn, EffectArea, EffectAreas, EffectAreasError, ScriptArea, SliceArea,
+    StageAreas, slice_areas,
 };
-use nw_world::level_script::{ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, slice_script};
+use nw_world::level_script::{
+    ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, Transform, slice_script,
+};
 
 use crate::collision::{
     COLLISION_FILTERS_ENTRY, CollisionError, CollisionFilters, PLAYER_FILTER, PakIndex,
     level_slice_places,
 };
 use crate::dungeon_scripts::{affine_of, shape_of_area};
+use crate::error::ToolError;
+use crate::slice_spawns::SliceSpawns;
 use crate::spell_slices::prefab_slice;
-use crate::spell_volumes::{TimelineAssets, area_plays, rigid_of, timeline_paths};
+use crate::spell_volumes::{TimelineAssets, area_plays, area_turns, rigid_of, timeline_paths};
 use crate::world::{WorldBuildError, stream_of};
 
 /// the effects that the server gives by a rule of its own, so that an area must not give them too:
-/// the camp's rest, the armor in a gravity well (a passive ability's), and the sand worm's plates,
-/// which take a player's whole health and only while a script that is not known here has them on
-const OWN_RULES: [&str; 3] = [
+/// the camp's rest, and the armor in a gravity well (a passive ability's)
+const OWN_RULES: [&str; 2] = [
     "CampRegenL0",
     "Status_Upgrade_Greataxe_GravityWell_ArmorInWell",
-    "Sandworm_ArenaEncounter_PressurePlate_Ranged_Debuff",
 ];
 /// parts the effects of a spell row
 const EFFECT_SEPARATOR: char = ',';
@@ -108,6 +122,12 @@ pub enum EffectAreasBuildError {
     /// the catacomb tiles file does not read
     #[error(transparent)]
     Tiles(#[from] CatacombTilesError),
+    /// the dungeon gates file does not read
+    #[error(transparent)]
+    Gates(#[from] DungeonGatesError),
+    /// the spawners of the placed slices do not read
+    #[error(transparent)]
+    Spawners(#[from] Box<ToolError>),
     /// The written file reads back other than it was written.
     #[error("{0} reads back other than written")]
     Reload(PathBuf),
@@ -122,6 +142,12 @@ pub struct EffectAreasReport {
     pub slices: usize,
     /// The level areas kept, by level.
     pub level_areas: BTreeMap<String, usize>,
+    /// how many of them spawners bring as the level starts, by level
+    pub started_areas: BTreeMap<String, usize>,
+    /// the areas of the level script slices, by slice
+    pub script_areas: BTreeMap<String, usize>,
+    /// the slices with areas that a gate's state turns on or off
+    pub turned_slices: usize,
     /// The spells with areas kept.
     pub spells: usize,
     /// The areas the encounter stages of the placed slices spawn, by level.
@@ -198,11 +224,55 @@ impl KeepRule {
     }
 }
 
-/// The areas of the slice whose ObjectStream root is `root`, placed at `place`, that `keep` keeps;
-/// what it does not keep goes into `tally`.
-fn placed_areas(
+/// how a slice stands
+#[derive(Debug, Clone, Copy)]
+enum Stands<'a> {
+    /// a level places it there
+    Placed(&'a Affine),
+    /// in its own space, which is the frame of the spell that casts it
+    Cast,
+    /// in its own space, which is the place of its spawner: its root's own place does not count
+    Spawned,
+}
+
+impl Stands<'_> {
+    /// where entity `id` of `script` stands
+    fn place_of(self, script: &SliceScript, id: u64) -> Affine {
+        match self {
+            Self::Placed(place) => compose(place, &affine_of(&script.placement_of(id))),
+            Self::Cast => affine_of(&script.placement_of(id)),
+            Self::Spawned => affine_of(&script.spawned_placement_of(id)),
+        }
+    }
+}
+
+/// an area that is kept, with its place in the list of its slice's areas
+type Kept = (usize, EffectArea);
+
+/// `kept` without the places
+fn areas_only(kept: Vec<Kept>) -> Vec<EffectArea> {
+    kept.into_iter().map(|(_, area)| area).collect()
+}
+
+/// when each of `areas` is on, for a slice that stands since its level started: all the time, or
+/// not at all
+fn standing_plays(script: &SliceScript, areas: &[SliceArea]) -> Vec<Option<AreaPlay>> {
+    let on = |area: &SliceArea| {
+        [area.entity, area.detection_entity]
+            .into_iter()
+            .all(|entity| script.is_on_at_load(entity))
+    };
+    areas
+        .iter()
+        .map(|area| on(area).then(AreaPlay::default))
+        .collect()
+}
+
+/// The areas of the slice whose ObjectStream root is `root`, which `stands` since its level
+/// started, that `keep` keeps; what it does not keep goes into `tally`.
+fn standing_areas(
     root: &Element,
-    place: &Affine,
+    stands: Stands<'_>,
     keep: &KeepRule,
     tally: &mut Tally,
 ) -> Result<Vec<EffectArea>, EffectAreasBuildError> {
@@ -211,16 +281,68 @@ fn placed_areas(
         return Ok(Vec::new());
     }
     let script = slice_script(root)?;
-    let plays = areas
-        .iter()
-        .map(|area| {
-            let on = [area.entity, area.detection_entity]
-                .into_iter()
-                .all(|entity| script.is_on_at_load(entity));
-            on.then(AreaPlay::default)
-        })
+    let plays = standing_plays(&script, &areas);
+    let read = (areas, plays);
+    Ok(areas_only(areas_of(read, &script, stands, keep, tally)))
+}
+
+/// the areas of the level script slice `root`, placed at `place`, that `keep` keeps, each with the
+/// name of its entity
+fn script_areas(
+    root: &Element,
+    place: &Affine,
+    keep: &KeepRule,
+    tally: &mut Tally,
+) -> Result<Vec<ScriptArea>, EffectAreasBuildError> {
+    let areas = slice_areas(root)?;
+    let script = slice_script(root)?;
+    let name_of = |area: &SliceArea| {
+        let entity = script.entity(area.entity);
+        entity.map_or_else(String::new, |entity| entity.name.clone())
+    };
+    let names: Vec<String> = areas.iter().map(name_of).collect();
+    let plays = standing_plays(&script, &areas)
+        .into_iter()
+        .map(|play| Some(play.unwrap_or(AreaPlay::WAITS)))
         .collect();
-    Ok(areas_of((areas, plays), &script, place, keep, tally))
+    let kept = areas_of((areas, plays), &script, Stands::Placed(place), keep, tally);
+    Ok(kept
+        .into_iter()
+        .map(|(area, kept)| ScriptArea {
+            name: names[area].clone(),
+            area: kept,
+        })
+        .collect())
+}
+
+/// the areas of the slice `root`, which something spawns, in its own space, that `keep` keeps, each
+/// with the time it is on and its way; for a `gate`, those too that its states turn on, and what its
+/// states do
+fn spawned_slice_areas(
+    root: &Element,
+    assets: &TimelineAssets,
+    gate: bool,
+    keep: &KeepRule,
+    tally: &mut Tally,
+) -> Result<(Vec<EffectArea>, Vec<AreaTurn>), EffectAreasBuildError> {
+    let areas = slice_areas(root)?;
+    let script = slice_script(root)?;
+    let mut plays = area_plays(root, &script, assets, &areas);
+    let mut turns = if gate {
+        area_turns(root, &script, assets, &areas)
+    } else {
+        Vec::new()
+    };
+    for turn in turns.iter().filter(|turn| turn.on) {
+        plays[turn.area].get_or_insert(AreaPlay::WAITS);
+    }
+    let kept = areas_of((areas, plays), &script, Stands::Spawned, keep, tally);
+    turns.retain_mut(|turn| {
+        let at = kept.iter().position(|(area, _)| *area == turn.area);
+        turn.area = at.unwrap_or_default();
+        at.is_some()
+    });
+    Ok((areas_only(kept), turns))
 }
 
 /// The areas of the spell slice `root`, in its own space, that `keep` keeps, each with the time it
@@ -235,20 +357,26 @@ fn spell_areas(
     let script = slice_script(root)?;
     let plays = area_plays(root, &script, assets, &areas);
     let read = (areas, plays);
-    Ok(areas_of(read, &script, &IDENTITY_AFFINE, keep, tally))
+    Ok(areas_only(areas_of(
+        read,
+        &script,
+        Stands::Cast,
+        keep,
+        tally,
+    )))
 }
 
-/// The `areas` of `script`, placed at `place`, that `keep` keeps; `plays`: when each is on, `None`
-/// for one that nothing turns on.
+/// The `areas` of `script`, a slice that `slice_stands`, that `keep` keeps; `plays`: when each is on,
+/// `None` for one that nothing turns on.
 fn areas_of(
     (areas, plays): (Vec<SliceArea>, Vec<Option<AreaPlay>>),
     script: &SliceScript,
-    place: &Affine,
+    slice_stands: Stands<'_>,
     keep: &KeepRule,
     tally: &mut Tally,
-) -> Vec<EffectArea> {
+) -> Vec<Kept> {
     let mut placed = Vec::new();
-    for (area, play) in areas.into_iter().zip(plays) {
+    for (index, (area, play)) in areas.into_iter().zip(plays).enumerate() {
         let Some(entity) = script.entity(area.detection_entity) else {
             tally.unread_volumes += 1;
             continue;
@@ -267,7 +395,7 @@ fn areas_of(
         if effects.is_empty() && removes.is_empty() {
             continue;
         }
-        let stands = |id: u64| compose(place, &affine_of(&script.placement_of(id)));
+        let stands = |id: u64| slice_stands.place_of(script, id);
         // one that goes a way has its volume in the space of its entity
         let own_space = play.path.as_ref().map(|_| {
             let back = rigid_of(&stands(entity.id)).inverse();
@@ -278,15 +406,18 @@ fn areas_of(
             None => stands(id),
         });
         match volume {
-            Some((volume, boxed)) => placed.push(EffectArea {
-                effects,
-                removes,
-                volume,
-                boxed,
-                rules: area.rules,
-                targets: area.targets,
-                plays: Some(play).filter(|play| *play != AreaPlay::default()),
-            }),
+            Some((volume, boxed)) => placed.push((
+                index,
+                EffectArea {
+                    effects,
+                    removes,
+                    volume,
+                    boxed,
+                    rules: area.rules,
+                    targets: area.targets,
+                    plays: Some(play).filter(|play| *play != AreaPlay::default()),
+                },
+            )),
             None => tally.unread_volumes += 1,
         }
     }
@@ -379,13 +510,33 @@ fn spells_by_slice(tables: &Tables) -> BTreeMap<String, Vec<SpellOfSlice<'_>>> {
     by_slice
 }
 
-/// The timeline assets that the slices `roots` play.
-fn timelines_of<'a>(
+/// the slices of `paths` that have effect areas, with their paths, and the timeline assets they
+/// play; how many were read goes into `report`
+fn slices_with_areas(
     index: &PakIndex,
-    roots: impl Iterator<Item = &'a Element>,
+    paths: &[String],
+    report: &mut EffectAreasReport,
+) -> Result<(Vec<(String, Element)>, TimelineAssets), EffectAreasBuildError> {
+    let mut with_areas: Vec<(String, Element)> = Vec::new();
+    read_slices(index, paths, |path, root| {
+        report.slices += 1;
+        if !slice_areas(root)?.is_empty() {
+            with_areas.push((path.to_owned(), root.clone()));
+        }
+        Ok(())
+    })?;
+    let assets = timelines_of(index, &with_areas)?;
+    Ok((with_areas, assets))
+}
+
+/// The timeline assets that `slices` play.
+fn timelines_of(
+    index: &PakIndex,
+    slices: &[(String, Element)],
 ) -> Result<TimelineAssets, EffectAreasBuildError> {
-    let named: BTreeMap<String, String> = roots
-        .flat_map(timeline_paths)
+    let named: BTreeMap<String, String> = slices
+        .iter()
+        .flat_map(|(_, root)| timeline_paths(root))
         .map(|path| (path.to_lowercase(), path))
         .collect();
     let paths: Vec<String> = named.keys().cloned().collect();
@@ -415,6 +566,20 @@ fn spawned_slices<'a>(scripts: &'a DungeonScripts, tiles: &'a CatacombTiles) -> 
         .collect()
 }
 
+/// the pak paths of the slices of `gates`, and of those that the scripts give gates themselves
+fn gate_slices(gates: &DungeonGates) -> BTreeSet<&str> {
+    let levels = gates.levels.iter();
+    levels
+        .flat_map(|level| {
+            level
+                .gates
+                .iter()
+                .chain(level.script_slices.values().flatten())
+        })
+        .map(|gate| gate.slice.as_str())
+        .collect()
+}
+
 /// Reads each slice of `paths` and gives it, with its path, to `visit`.
 fn read_slices(
     index: &PakIndex,
@@ -433,6 +598,32 @@ fn read_slices(
     Ok(())
 }
 
+/// for each slice of `spawns` that has areas that `keep` keeps, those areas in its own space, with
+/// what of `spawns` names it; the slices read and what is not kept go into `report`
+fn brought_areas<'a, T>(
+    index: &PakIndex,
+    spawns: &'a [T],
+    slice_of: impl Fn(&'a T) -> &'a str,
+    keep: &KeepRule,
+    report: &mut EffectAreasReport,
+) -> Result<Vec<(Vec<EffectArea>, Vec<&'a T>)>, EffectAreasBuildError> {
+    let mut by_slice: BTreeMap<&str, Vec<&T>> = BTreeMap::new();
+    for spawn in spawns {
+        by_slice.entry(slice_of(spawn)).or_default().push(spawn);
+    }
+    let paths: Vec<String> = by_slice.keys().map(|path| (*path).to_owned()).collect();
+    let mut brought = Vec::new();
+    read_slices(index, &paths, |path, root| {
+        report.slices += 1;
+        let areas = standing_areas(root, Stands::Spawned, keep, &mut report.tally)?;
+        if !areas.is_empty() {
+            brought.push((areas, by_slice.remove(path).unwrap_or_default()));
+        }
+        Ok(())
+    })?;
+    Ok(brought)
+}
+
 /// The areas of the slices of `spawns` that `keep` keeps, each at its spawn's place, by stage name
 /// in the order the stages are first met; the slices read and what is not kept go into `report`.
 fn spawned_areas(
@@ -441,33 +632,50 @@ fn spawned_areas(
     keep: &KeepRule,
     report: &mut EffectAreasReport,
 ) -> Result<Vec<StageAreas>, EffectAreasBuildError> {
-    let mut by_slice: BTreeMap<&str, Vec<&StageSpawn>> = BTreeMap::new();
-    for spawn in spawns {
-        by_slice
-            .entry(spawn.slice.as_str())
-            .or_default()
-            .push(spawn);
-    }
-    let paths: Vec<String> = by_slice.keys().map(|path| (*path).to_owned()).collect();
     let mut stages: Vec<StageAreas> = Vec::new();
-    read_slices(index, &paths, |path, root| {
-        report.slices += 1;
-        for spawn in by_slice.get(path).map_or(&[][..], Vec::as_slice) {
-            let placed = placed_areas(root, &spawn.place, keep, &mut report.tally)?;
-            if placed.is_empty() {
-                continue;
-            }
+    for (areas, spawns) in brought_areas(index, spawns, |spawn| &spawn.slice, keep, report)? {
+        for spawn in spawns {
+            let placed = areas.iter().map(|area| area.placed(&spawn.place));
             match stages.iter_mut().find(|known| known.stage == spawn.stage) {
                 Some(known) => known.areas.extend(placed),
                 None => stages.push(StageAreas {
                     stage: spawn.stage.clone(),
-                    areas: placed,
+                    areas: placed.collect(),
                 }),
             }
         }
-        Ok(())
-    })?;
+    }
     Ok(stages)
+}
+
+/// a slice that a spawner of a level's slices brings as the level starts, and its place
+struct Started {
+    slice: String,
+    place: Affine,
+}
+
+/// what the spawners of the slices of `places` bring as their level starts, but for the slices of
+/// `elsewhere`, which come in another way, and what they bring
+fn started_slices(
+    spawns: &SliceSpawns,
+    places: &BTreeMap<&str, Vec<&Affine>>,
+    elsewhere: &BTreeSet<&str>,
+) -> Vec<Started> {
+    let mut started = Vec::new();
+    for (path, places) in places {
+        spawns.walk_where(
+            path,
+            &Transform::default(),
+            |spawner| spawner.at_start && !elsewhere.contains(spawner.slice.as_str()),
+            &mut |spawner, at| {
+                started.extend(places.iter().map(|place| Started {
+                    slice: spawner.slice.clone(),
+                    place: compose(place, &affine_of(at)),
+                }));
+            },
+        );
+    }
+    started
 }
 
 /// Builds the effect areas file of `levels` and of the spells of `tables` from the paks of
@@ -505,6 +713,15 @@ pub fn build_effect_areas(
         ..EffectAreas::default()
     };
     let mut report = EffectAreasReport::default();
+    let gates = DungeonGates::load(layout)?;
+    let script_slices: BTreeSet<String> = gates
+        .levels
+        .iter()
+        .map(|level| level.script_slice.to_lowercase())
+        .collect();
+    let scripts = DungeonScripts::load(layout)?;
+    let tiles = CatacombTiles::load(layout)?;
+    let brought = spawned_slices(&scripts, &tiles);
     for level in levels {
         let places = level_slice_places(index, level)?;
         let wanted: HashSet<AssetKey> = places.iter().map(|(slice, _)| *slice).collect();
@@ -521,14 +738,42 @@ pub fn build_effect_areas(
         read_slices(index, &paths, |path, root| {
             report.slices += 1;
             let script = has_stage(root).then(|| slice_script(root)).transpose()?;
+            let own_script = path.to_lowercase();
             for place in places_of.get(path).map_or(&[][..], Vec::as_slice) {
-                areas.extend(placed_areas(root, place, &keep, &mut report.tally)?);
+                if script_slices.contains(&own_script) {
+                    let own = script_areas(root, place, &keep, &mut report.tally)?;
+                    if !own.is_empty() {
+                        *report.script_areas.entry(own_script.clone()).or_default() += own.len();
+                        file.scripts
+                            .entry(own_script.clone())
+                            .or_default()
+                            .extend(own);
+                    }
+                } else {
+                    let stands = Stands::Placed(place);
+                    areas.extend(standing_areas(root, stands, &keep, &mut report.tally)?);
+                }
                 if let Some(script) = &script {
                     spawns.extend(stage_spawns(script, place));
                 }
             }
             Ok(())
         })?;
+        // what a level script's slice spawns are its gates
+        places_of.retain(|path, _| !script_slices.contains(&path.to_lowercase()));
+        let starts = places_of.keys().map(|path| (*path).to_owned());
+        let spawners = SliceSpawns::read(index, starts).map_err(Box::new)?;
+        let started = started_slices(&spawners, &places_of, &brought);
+        let mut count = 0;
+        for (own, spawned) in
+            brought_areas(index, &started, |spawn| &spawn.slice, &keep, &mut report)?
+        {
+            for spawn in spawned {
+                count += own.len();
+                areas.extend(own.iter().map(|area| area.placed(&spawn.place)));
+            }
+        }
+        report.started_areas.insert(level.clone(), count);
         report.level_areas.insert(level.clone(), areas.len());
         if !areas.is_empty() {
             file.levels.insert(level.clone(), areas);
@@ -544,15 +789,7 @@ pub fn build_effect_areas(
     }
     let by_slice = spells_by_slice(tables);
     let paths: Vec<String> = by_slice.keys().cloned().collect();
-    let mut with_areas: Vec<(String, Element)> = Vec::new();
-    read_slices(index, &paths, |path, root| {
-        report.slices += 1;
-        if !slice_areas(root)?.is_empty() {
-            with_areas.push((path.to_owned(), root.clone()));
-        }
-        Ok(())
-    })?;
-    let assets = timelines_of(index, with_areas.iter().map(|(_, root)| root))?;
+    let (with_areas, assets) = slices_with_areas(index, &paths, &mut report)?;
     for (path, root) in &with_areas {
         let placed = spell_areas(root, &assets, &keep, &mut report.tally)?;
         for own in &by_slice[path] {
@@ -563,18 +800,20 @@ pub fn build_effect_areas(
         }
     }
     report.spells = file.spells.len();
-    let scripts = DungeonScripts::load(layout)?;
-    let tiles = CatacombTiles::load(layout)?;
-    let wanted = spawned_slices(&scripts, &tiles);
-    let paths = index.paths(|path| wanted.contains(path));
-    read_slices(index, &paths, |path, root| {
-        report.slices += 1;
-        let areas = placed_areas(root, &IDENTITY_AFFINE, &keep, &mut report.tally)?;
-        if !areas.is_empty() {
-            file.slices.insert(path.to_owned(), areas);
+    let of_gates = gate_slices(&gates);
+    let paths = index.paths(|path| brought.contains(path) || of_gates.contains(path));
+    let (with_areas, assets) = slices_with_areas(index, &paths, &mut report)?;
+    for (path, root) in with_areas {
+        let gate = of_gates.contains(path.as_str());
+        let (areas, turns) = spawned_slice_areas(&root, &assets, gate, &keep, &mut report.tally)?;
+        if !turns.is_empty() {
+            file.turns.insert(path.clone(), turns);
         }
-        Ok(())
-    })?;
+        if !areas.is_empty() {
+            file.slices.insert(path, areas);
+        }
+    }
+    report.turned_slices = file.turns.len();
     let path = layout.file(EFFECT_AREAS);
     file.write(&path)?;
     if EffectAreas::load(layout)? != file {
@@ -628,7 +867,8 @@ mod tests {
     /// What `keep` keeps of the slice `root` in its own space, and what it leaves out.
     fn read(root: &Element, keep: &KeepRule) -> (Vec<EffectArea>, Tally) {
         let mut tally = Tally::default();
-        let areas = placed_areas(root, &IDENTITY_AFFINE, keep, &mut tally).expect("areas");
+        let stands = Stands::Placed(&IDENTITY_AFFINE);
+        let areas = standing_areas(root, stands, keep, &mut tally).expect("areas");
         (areas, tally)
     }
 
@@ -744,7 +984,8 @@ mod tests {
         place[1][3] = 2_000.0;
         let mut tally = Tally::default();
         let chunk = chunk("ApplyBlight", &[]);
-        let areas = placed_areas(&chunk, &place, &keep(&["ApplyBlight"]), &mut tally);
+        let stands = Stands::Placed(&place);
+        let areas = standing_areas(&chunk, stands, &keep(&["ApplyBlight"]), &mut tally);
         let areas = areas.expect("areas");
         assert_eq!(tally, Tally::default());
         let [area] = areas.as_slice() else {
@@ -884,6 +1125,53 @@ mod tests {
         let (areas, tally) = read(&hazard(false), &keep);
         assert!(areas.is_empty());
         assert_eq!(tally.left_out[&LeftOut::Off]["ApplyCurseL4"], 1);
+    }
+
+    /// the 13 corrupted portals of the Shattered Mountain are off until the script turns one on
+    #[test]
+    fn a_level_scripts_areas_are_kept_by_name_and_one_that_is_off_waits() {
+        let keep = keep(&["ApplyCurseL4"]);
+        let named = |active: bool| {
+            let mut slice = hazard(active);
+            let entity = &mut slice.children[0].children[0].children[0].children[0];
+            entity.children.push(value("Name", b"Portal01"));
+            let mut place = IDENTITY_AFFINE;
+            place[0][3] = 1_000.0;
+            let mut tally = Tally::default();
+            let areas = script_areas(&slice, &place, &keep, &mut tally).expect("areas");
+            assert_eq!(tally, Tally::default());
+            areas
+        };
+        let on = named(true);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].name, "Portal01");
+        assert_eq!(on[0].area.plays, None);
+        assert!(
+            on[0]
+                .area
+                .contains([1_000.0 + LOCAL_AT[0], LOCAL_AT[1], LOCAL_AT[2]])
+        );
+        assert_eq!(named(false)[0].area.plays, Some(AreaPlay::WAITS));
+    }
+
+    /// the spawner's place takes the place of the root entity, scale and all
+    #[test]
+    fn a_spawned_slices_area_stands_at_its_spawner() {
+        const SCALE: f32 = 0.5;
+        let (areas, turns) = spawned_slice_areas(
+            &chunk("ApplyBlight", &[]),
+            &TimelineAssets::default(),
+            true,
+            &keep(&["ApplyBlight"]),
+            &mut Tally::default(),
+        )
+        .expect("areas");
+        assert!(turns.is_empty(), "it has no states");
+        let place = place_of([0.0, 0.0, 0.0, 1.0], SCALE, [100.0, 0.0, 0.0]);
+        let area = areas[0].placed(&place);
+        let edge = RADIUS_M * SCALE;
+        assert!(area.contains([100.0 + edge - 0.1, 0.0, 0.0]));
+        assert!(!area.contains([100.0 + edge + 0.1, 0.0, 0.0]));
     }
 
     #[test]

@@ -219,6 +219,11 @@ impl ScriptRun {
         })
     }
 
+    /// whether each entity that a script switched is on
+    pub(super) fn switches(&self) -> &BTreeMap<Name, bool> {
+        &self.switched
+    }
+
     /// What happened to the encounters of `run` since the last call.
     pub(super) fn encounter_events(&mut self, run: &DungeonRun) -> Vec<LevelEvent> {
         self.watch.events(run)

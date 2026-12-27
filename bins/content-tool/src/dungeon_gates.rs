@@ -107,6 +107,9 @@ pub(crate) fn latest_clip_end(element: &Element) -> Option<f32> {
         .reduce(f32::max)
 }
 
+/// how near 1 a scale is that changes nothing
+const OWN_SIZE: f32 = 1e-3;
+
 /// A spawner of a level script.
 struct Spawns<'a> {
     name: &'a str,
@@ -126,11 +129,15 @@ impl Spawns<'_> {
         // Degrees of a yaw.
         #[allow(clippy::cast_possible_truncation, reason = "degrees")]
         let yaw_deg = self.placed.yaw_degrees() as f32;
+        // each spawner's scale is the same on every axis
+        #[allow(clippy::cast_possible_truncation, reason = "a scale")]
+        let scale = self.placed.scale()[0] as f32;
         Gate {
             name: self.name.to_owned(),
             entity: self.entity,
             position: position_of(self.placed),
             yaw_deg,
+            scale: Some(scale).filter(|scale| (scale - 1.0).abs() > OWN_SIZE),
             script: self.script,
             stands: self.stands,
             ..Gate::default()

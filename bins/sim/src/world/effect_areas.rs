@@ -34,7 +34,10 @@
 //! dungeon script places their slice, turned with it, from [`SimWorld::open_slice_areas`] to
 //! [`SimWorld::close_slice_areas`] ([`super::dungeon_script`]: the darkness hazards of the
 //! corrupted breaches and of the Myrkgard events); they apply as no one too. So do those that
-//! the shot of a launcher leaves where it lands ([`super::launchers`]).
+//! the shot of a launcher leaves where it lands ([`super::launchers`]), those of a gate's slice while
+//! the gate stands, and those of the level script's own slice while its gates are there
+//! ([`super::gates`]): the script and the states of a gate turn single ones on and off
+//! ([`SimWorld::turn_slice_areas`]).
 //!
 //! **Inferred**: an area without a reapplication delay gives its effects once per entry; a
 //! player that leaves an area with `m_removeOnExit` (every level area found), dies in it, or
@@ -45,13 +48,14 @@
 //! ([`AreaTargets`]): the players are the foes of a mob, and a player's friends are those who are
 //! not its PvP foes.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::Rigid;
 use nw_sim_core::Position;
-use nw_world::collision::{Affine, place_of};
+use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
 use nw_world::collision_index::{Bounds, BoxGrid};
 use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
@@ -121,13 +125,66 @@ struct OpenStage {
     runs: Vec<Vec<Inside<Entity>>>,
 }
 
-/// The open areas of a slice the dungeon script placed, in the world, and the players in each.
+/// an open area of a slice, and the players in it
+#[derive(Debug, Clone)]
+struct OpenArea {
+    /// in the world; one with times of its own in the space of its slice
+    area: EffectArea,
+    run: Vec<Inside<Entity>>,
+    /// what a script or a gate made it last; `None`: its own times count
+    turned: Option<bool>,
+}
+
+impl OpenArea {
+    /// the area in the world, `since_ms` after its slice came to `place`; `None` while it is off
+    fn standing(&self, place: &Affine, since_ms: u64) -> Option<Cow<'_, EffectArea>> {
+        if self.turned == Some(false) {
+            return None;
+        }
+        let Some(plays) = &self.area.plays else {
+            return Some(Cow::Borrowed(&self.area));
+        };
+        let way = match (plays.place_at(since_ms), self.turned) {
+            (Some(way), _) => way,
+            (None, Some(true)) => Rigid::IDENTITY,
+            (None, _) => return None,
+        };
+        let way = place_of(way.rotation, 1.0, way.translation);
+        Some(Cow::Owned(self.area.placed(&compose(place, &way))))
+    }
+}
+
+/// an area that is turned on or off later
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DueTurn {
+    at_ms: u64,
+    area: usize,
+    on: bool,
+}
+
+/// The open areas of a slice that something placed.
 #[derive(Debug, Clone)]
 struct OpenSlice {
     /// Its handle ([`SimWorld::open_slice_areas`]).
     handle: u64,
-    areas: Vec<EffectArea>,
-    runs: Vec<Vec<Inside<Entity>>>,
+    /// the world from the slice's space
+    place: Affine,
+    opened_ms: u64,
+    areas: Vec<OpenArea>,
+    /// in the order they come
+    due: Vec<DueTurn>,
+}
+
+impl OpenSlice {
+    /// turns the areas whose time came by `now_ms`
+    fn turn_due(&mut self, now_ms: u64) {
+        let later = self.due.partition_point(|turn| turn.at_ms <= now_ms);
+        for turn in self.due.drain(..later) {
+            if let Some(open) = self.areas.get_mut(turn.area) {
+                open.turned = Some(turn.on);
+            }
+        }
+    }
 }
 
 /// The boxes of the level areas of one content and their grid, made once: the level areas
@@ -170,11 +227,16 @@ pub(super) struct EffectAreaRuns {
 }
 
 /// The world place of a slice standing at `at`, turned `yaw_deg` counter-clockwise about the up
-/// axis.
-fn yaw_place(at: [f32; 3], yaw_deg: f32) -> Affine {
+/// axis, `scale` times its size.
+pub(super) fn yaw_place(at: [f32; 3], yaw_deg: f32, scale: f32) -> Affine {
     let (sin, cos) = yaw_deg.to_radians().sin_cos();
+    let (sin, cos) = (sin * scale, cos * scale);
     let [x, y, z] = at;
-    [[cos, -sin, 0.0, x], [sin, cos, 0.0, y], [0.0, 0.0, 1.0, z]]
+    [
+        [cos, -sin, 0.0, x],
+        [sin, cos, 0.0, y],
+        [0.0, 0.0, scale, z],
+    ]
 }
 
 /// One step of an area with `rules` at `now_ms`, whose volume holds `present` now (module
@@ -304,10 +366,13 @@ impl SimWorld {
         self.effect_area_runs.stages = stages;
         let mut slices = std::mem::take(&mut self.effect_area_runs.slices);
         for open in &mut slices {
-            for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, &area.bounds());
-                let done = step(run, &present, area.rules, now_ms);
-                self.run_effect_area(area, LEVEL_AREA, &done, now_ms);
+            open.turn_due(now_ms);
+            let since_ms = now_ms.saturating_sub(open.opened_ms);
+            for own in &mut open.areas {
+                let standing = own.standing(&open.place, since_ms);
+                let present = standing.map_or_else(Vec::new, |area| within(&area, &area.bounds()));
+                let done = step(&mut own.run, &present, own.area.rules, now_ms);
+                self.run_effect_area(&own.area, LEVEL_AREA, &done, now_ms);
             }
         }
         self.effect_area_runs.slices = slices;
@@ -492,40 +557,78 @@ impl SimWorld {
         at: [f32; 3],
         yaw_deg: f32,
     ) -> Option<u64> {
-        let place = yaw_place(at, yaw_deg);
-        let areas: Vec<EffectArea> = self
-            .content
-            .effect_areas
-            .of_slice(slice)
-            .iter()
-            .map(|area| area.placed(&place))
-            .collect();
+        self.open_slice_areas_at(slice, &yaw_place(at, yaw_deg, 1.0))
+    }
+
+    /// the same for a slice that stands at `place`
+    pub(super) fn open_slice_areas_at(&mut self, slice: &str, place: &Affine) -> Option<u64> {
+        let areas = self.content.effect_areas.of_slice(slice);
         if areas.is_empty() {
             return None;
         }
+        let areas: Vec<EffectArea> = areas
+            .iter()
+            .map(|area| match area.plays {
+                Some(_) => area.clone(),
+                None => area.placed(place),
+            })
+            .collect();
         tracing::debug!(slice, areas = areas.len(), "slice areas open");
-        Some(self.open_areas(areas))
+        Some(self.open_placed(areas, *place))
     }
 
     /// Opens `areas`, which are in the world; they give their effects from the next step on.
     /// Their handle.
     pub(super) fn open_areas(&mut self, areas: Vec<EffectArea>) -> u64 {
+        self.open_placed(areas, IDENTITY_AFFINE)
+    }
+
+    /// opens `areas`, those with times of their own in the space of a slice that stands at `place`
+    fn open_placed(&mut self, areas: Vec<EffectArea>, place: Affine) -> u64 {
         let runs = &mut self.effect_area_runs;
         runs.handles += 1;
         let handle = runs.handles;
         runs.slices.push(OpenSlice {
             handle,
-            runs: vec![Vec::new(); areas.len()],
-            areas,
+            place,
+            opened_ms: self.server_ms,
+            areas: areas
+                .into_iter()
+                .map(|area| OpenArea {
+                    area,
+                    run: Vec::new(),
+                    turned: None,
+                })
+                .collect(),
+            due: Vec::new(),
         });
         handle
+    }
+
+    /// turns areas of handle `handle` on or off: each of `turns` is an area by its place in its
+    /// slice, how long from now, ms, and whether it goes on. a new turn of an area ends the old ones
+    pub(super) fn turn_slice_areas(&mut self, handle: u64, turns: &[(usize, u64, bool)]) {
+        let now_ms = self.server_ms;
+        let mut slices = self.effect_area_runs.slices.iter_mut();
+        let Some(open) = slices.find(|open| open.handle == handle) else {
+            return;
+        };
+        open.due
+            .retain(|due| !turns.iter().any(|(area, ..)| *area == due.area));
+        open.due
+            .extend(turns.iter().map(|(area, after_ms, on)| DueTurn {
+                at_ms: now_ms.saturating_add(*after_ms),
+                area: *area,
+                on: *on,
+            }));
+        open.due.sort_by_key(|due| due.at_ms);
     }
 
     /// the centres of the open areas of placed slices, in the order they opened
     #[cfg(test)]
     pub(super) fn open_slice_centres(&self) -> Vec<[f32; 3]> {
         let open = self.effect_area_runs.slices.iter();
-        open.flat_map(|open| open.areas.iter().map(EffectArea::centre))
+        open.flat_map(|open| open.areas.iter().map(|own| own.area.centre()))
             .collect()
     }
 
@@ -537,10 +640,8 @@ impl SimWorld {
             .partition(|open| open.handle == handle);
         self.effect_area_runs.slices = open;
         let now_ms = self.server_ms;
-        for closed in closed {
-            for (area, run) in closed.areas.iter().zip(&closed.runs) {
-                self.close_effect_area(area, LEVEL_AREA, run, now_ms);
-            }
+        for own in closed.into_iter().flat_map(|closed| closed.areas) {
+            self.close_effect_area(&own.area, LEVEL_AREA, &own.run, now_ms);
         }
     }
 
@@ -848,6 +949,59 @@ mod tests {
         );
         world.tick_effect_areas();
         assert_eq!(applications(&world, entity), None);
+    }
+
+    /// a conduit of the ancient naga: its ground is off, its use turns it on for a time
+    #[test]
+    fn an_area_that_waits_is_on_only_while_it_is_turned_on() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::AreaPlay;
+        const CONDUIT: &str = "slices/test/conduit.dynamicslice";
+        const LASTS_MS: u64 = 5_000;
+        const RADIUS_M: f32 = 4.0;
+        const HALF_SIZE: f32 = 0.5;
+        let (mut world, entity) = invasion_world();
+        let conduit = |plays| EffectArea {
+            effects: vec![CORRUPTION_EFFECT.to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius: RADIUS_M },
+                place: IDENTITY_AFFINE,
+            },
+            rules: CORRUPTION,
+            targets: AreaTargets::All,
+            plays,
+            boxed: false,
+        };
+        let slices = &mut Arc::make_mut(&mut world.content).effect_areas.slices;
+        slices.insert(CONDUIT.to_owned(), vec![conduit(Some(AreaPlay::WAITS))]);
+        let start_ms = world.server_ms;
+        let held_at = |world: &mut SimWorld, after_ms: u64| {
+            world.server_ms = start_ms + after_ms;
+            world.tick_effect_areas();
+            applications(world, entity)
+        };
+        let Position { x, y, z } = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let beside = [x + RADIUS_M - 1.0, y, z];
+        let place = yaw_place(beside, 0.0, 1.0);
+        let handle = world.open_slice_areas_at(CONDUIT, &place).expect("areas");
+        assert_eq!(held_at(&mut world, 0), None);
+        world.turn_slice_areas(handle, &[(0, 0, true), (0, LASTS_MS, false)]);
+        assert_eq!(held_at(&mut world, 100), Some(1));
+        assert_eq!(held_at(&mut world, LASTS_MS - 1), Some(1));
+        assert_eq!(held_at(&mut world, LASTS_MS), None);
+        world.close_slice_areas(handle);
+        let small = yaw_place(beside, 0.0, HALF_SIZE);
+        let handle = world.open_slice_areas_at(CONDUIT, &small).expect("areas");
+        world.turn_slice_areas(handle, &[(0, 0, true)]);
+        let later_ms = LASTS_MS + 100;
+        assert_eq!(held_at(&mut world, later_ms), None, "half the size");
     }
 
     /// a world with a player in a level area, everywhere, that gives `effect`, whose row holds

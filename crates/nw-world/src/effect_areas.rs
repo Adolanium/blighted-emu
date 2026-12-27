@@ -43,6 +43,18 @@
 //!   1175.7 s, 9 s after the portal's manager showed its run; the own player from 1270.6 s, as it
 //!   came near, to 1427.3 s, 10.2 s after the manager's success (1417.1 s).
 //!
+//! - The areas of a level script's own slice ([`EffectAreas::scripts`]) are there while that script
+//!   runs, and it turns them on and off by the name of their entity. **Observed** (compiled
+//!   scripts): `DungeonShatterMtn00` switches its 13 corrupted portals, which are off at the start.
+//!   `TrialBrimstoneSandworm` turns the four lethal plates off as its intro ends
+//!   (`FUN_1461d49d0`) and on for the wrong use of a plate (`FUN_1461d55b0`); retail players stood
+//!   on them for up to 200 s and lived.
+//! - A slice that a spawner spawns has its areas at the spawner's place with its scale, and its
+//!   root's own place does not count. **Observed** (retail): 78 starts of `ApplyCurseL1` and 21 of
+//!   `Env_FireBrazier_DoT` lie in areas that spawners of the levels' slices bring at the start; the
+//!   icy water of the Great Cleave took the player in its volume at the spawner's scale, 0.467.
+//! - A gate's change of state can turn an area of its slice on ([`AreaTurn`]): a conduit of the
+//!   ancient naga leaves `Healthy` and its ground gives `AI_Naga_AncientGuardian_Vuln` for a time.
 //! - An area gives its effects only while its entity and its detection entity are on. **Observed**
 //!   (retail, 8 recordings): 120 of the 128 `Env_SulfurPool_DoT_Weak` areas of the open world are
 //!   off as they load, and players stood in one for 191 samples without the effect; in those that
@@ -53,8 +65,8 @@
 //! encounter detectors do (without the entity's scale); a polygon prism stands on its entity, its
 //! corners in the entity's plane and its height up (the engine's `PolygonPrismShape`); a slice a
 //! stage spawns stands at its spawn location's place in the placed slice, as the encounter mobs
-//! do; an area of a slice that a placed slice spawns in another way is not read (every other
-//! static area found lies in a chunk slice itself).
+//! do. The areas of a slice that an encounter's object, a creature or an arena spawns by a spawner
+//! of its own are not read.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -154,8 +166,8 @@ impl AreaTargets {
     }
 }
 
-/// When an area of a cast spell's slice is on, and where it goes: the slice's own events and
-/// timelines turn it on and move it.
+/// When an area of a slice that something casts or spawns is on, and where it goes: the slice's own
+/// events and timelines turn it on and move it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AreaPlay {
     /// it comes on so long after its slice, ms
@@ -167,6 +179,13 @@ pub struct AreaPlay {
 }
 
 impl AreaPlay {
+    /// that of one that its slice does not turn on by itself: a script or a gate's state does
+    pub const WAITS: Self = Self {
+        from_ms: u64::MAX,
+        until_ms: None,
+        path: None,
+    };
+
     /// where its entity is `since_ms` after its slice came; `None` while it is off
     pub fn place_at(&self, since_ms: u64) -> Option<Rigid> {
         let on = since_ms >= self.from_ms && self.until_ms.is_none_or(|until| since_ms < until);
@@ -187,8 +206,8 @@ pub struct EffectArea {
     /// order; see [`SliceArea::removes`].
     #[serde(default)]
     pub removes: Vec<String>,
-    /// Its volume: in the world for a level area, in the slice's own space for a spell's, and in
-    /// the space of its entity for one that goes a way ([`AreaPlay::path`]).
+    /// Its volume: in the world for a level area, in the slice's own space for one of a slice, and
+    /// in the space of its entity for one that goes a way ([`AreaPlay::path`]).
     pub volume: Detector,
     /// The box around its volume along the world's axes counts, not the volume itself: a slice
     /// that stands turned has another box, so it is made where the area stands.
@@ -269,6 +288,30 @@ pub struct StageAreas {
     pub areas: Vec<EffectArea>,
 }
 
+/// an area of a level script's own slice, in the world
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptArea {
+    /// the name of its entity, by which the script turns it on and off
+    pub name: String,
+    /// the area; one that is off at the start [`AreaPlay::WAITS`]
+    pub area: EffectArea,
+}
+
+/// what a change of state of a gate does to an area of its slice
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AreaTurn {
+    /// the gatherable state the gate leaves
+    pub from: u8,
+    /// the one it takes
+    pub to: u8,
+    /// the area, by its place in [`EffectAreas::slices`]
+    pub area: usize,
+    /// so long after the change, ms
+    pub at_ms: u64,
+    /// it goes on; otherwise off
+    pub on: bool,
+}
+
 /// The effect areas of the levels and of the spell slices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EffectAreas {
@@ -282,10 +325,16 @@ pub struct EffectAreas {
     /// The areas the encounter stages of each level folder's placed slices spawn, in the world.
     #[serde(default)]
     pub stages: BTreeMap<String, Vec<StageAreas>>,
-    /// The areas of each encounter slice and of each slice an encounter's stage spawns, by pak
-    /// path, in the slice's own space (module text).
+    /// The areas of each encounter slice, of each slice an encounter's stage spawns and of each
+    /// gate's slice, by pak path, in the slice's own space (module text).
     #[serde(default)]
     pub slices: BTreeMap<String, Vec<EffectArea>>,
+    /// what the changes of state of a gate do to the areas of its slice, by the slice's pak path
+    #[serde(default)]
+    pub turns: BTreeMap<String, Vec<AreaTurn>>,
+    /// the areas of each level script's slice, by its lower-case pak path
+    #[serde(default)]
+    pub scripts: BTreeMap<String, Vec<ScriptArea>>,
 }
 
 impl EffectAreas {
@@ -327,7 +376,19 @@ impl EffectAreas {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The areas of encounter slice or stage spawn slice `path`, in its own space.
+    /// The areas of the level script slice `path` (any case).
+    pub fn of_script(&self, path: &str) -> &[ScriptArea] {
+        self.scripts
+            .get(&path.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// What the changes of state of a gate do to the areas of its slice `path`.
+    pub fn turns_of(&self, path: &str) -> &[AreaTurn] {
+        self.turns.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// The areas of encounter slice, stage spawn slice or gate slice `path`, in its own space.
     pub fn of_slice(&self, path: &str) -> &[EffectArea] {
         self.slices.get(path).map_or(&[], Vec::as_slice)
     }
@@ -356,6 +417,7 @@ impl EffectAreas {
             .chain(self.slices.values())
             .map(Vec::len)
             .sum::<usize>()
+            + self.scripts.values().map(Vec::len).sum::<usize>()
             + staged
     }
 
@@ -764,6 +826,26 @@ mod tests {
                 }],
             )]),
             slices: BTreeMap::from([(HAZARD.to_owned(), vec![area.clone()])]),
+            turns: BTreeMap::from([(
+                HAZARD.to_owned(),
+                vec![AreaTurn {
+                    from: 4,
+                    to: 8,
+                    area: 0,
+                    at_ms: 400,
+                    on: true,
+                }],
+            )]),
+            scripts: BTreeMap::from([(
+                "slices/dungeon/script.dynamicslice".to_owned(),
+                vec![ScriptArea {
+                    name: "Portal01".to_owned(),
+                    area: EffectArea {
+                        plays: Some(AreaPlay::WAITS),
+                        ..area.clone()
+                    },
+                }],
+            )]),
         };
         assert_eq!(
             areas.of_level("newworld_vitaeeterna"),
@@ -778,7 +860,13 @@ mod tests {
         assert_eq!(areas.of_stage("Stage_1").count(), 0);
         assert_eq!(areas.of_slice(HAZARD), std::slice::from_ref(&area));
         assert!(areas.of_slice("slices/other.dynamicslice").is_empty());
-        assert_eq!(areas.len(), 4);
+        assert_eq!(
+            areas.of_script("Slices/Dungeon/Script.dynamicslice").len(),
+            1
+        );
+        assert_eq!(areas.turns_of(HAZARD).len(), 1);
+        assert!(areas.turns_of("slices/other.dynamicslice").is_empty());
+        assert_eq!(areas.len(), 5);
         assert!(area.contains([1.0, 1.0, 1.0]) && !area.contains([2.0, 1.0, 0.0]));
         let text = serde_json::to_string(&areas).expect("json");
         assert_eq!(
@@ -950,6 +1038,13 @@ mod tests {
         assert_eq!(of_kind(0), AreaTargets::All);
         assert_eq!(of_kind(1), AreaTargets::Friends);
         assert_eq!(of_kind(2), AreaTargets::Foes);
+    }
+
+    #[test]
+    fn an_area_that_waits_is_off_until_something_turns_it_on() {
+        const DAY_MS: u64 = 86_400_000;
+        assert_eq!(AreaPlay::WAITS.place_at(0), None);
+        assert_eq!(AreaPlay::WAITS.place_at(DAY_MS), None);
     }
 
     #[test]
