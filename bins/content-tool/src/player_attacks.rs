@@ -2838,6 +2838,7 @@ mod tests {
             index: INDEX,
             range_m: RANGE_M,
             radius_m: 0.0,
+            drop_after_m: 0.0,
             hit_scan: false,
             launch: None,
             falloff: None,
@@ -2877,6 +2878,7 @@ mod tests {
             fire_ms,
             range_m: RANGE_M,
             radius_m: 0.0,
+            drop_after_m: 0.0,
             flight: FLIGHT,
             falloff: None,
         };

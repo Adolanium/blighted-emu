@@ -645,9 +645,9 @@ impl SimWorld {
     /// the first living one of `mobs` with the vitals row `row`
     pub(super) fn living_of_row(&self, mobs: &[u64], row: &str) -> Option<u64> {
         let row = lowercase_crc32(row);
-        mobs.iter().copied().find(|mob| {
-            self.mobs.vitals_of(*mob) == Some(row) && self.mobs.lives(*mob)
-        })
+        mobs.iter()
+            .copied()
+            .find(|mob| self.mobs.vitals_of(*mob) == Some(row) && self.mobs.lives(*mob))
     }
 
     pub(super) fn tick_palatine_fight(&mut self, now_ms: u64) {

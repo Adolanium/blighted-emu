@@ -719,12 +719,6 @@ mod tests {
         }
     }
 
-    const ORIGIN: Position = Position {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-
     /// The joint of the flail's ally hits (retail script: joint 2085387840) is the root, at the
     /// feet. The joint of a weapon in the hand is not known here.
     #[test]

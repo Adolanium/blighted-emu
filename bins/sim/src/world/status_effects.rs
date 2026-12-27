@@ -2660,7 +2660,7 @@ impl SimWorld {
     /// lands as hits of the player that applied it, who gets a 2071 with the status-effect flag;
     /// a heal heals the mob. An effect that came on a mob casts its spell
     /// ([`SimWorld::cast_mob_effects`]) and fires its abilities ([`SimWorld::run_mob_applied`]).
-    fn tick_mob_effects(&mut self, now_ms: u64) {
+    pub(super) fn tick_mob_effects(&mut self, now_ms: u64) {
         self.run_mob_events(now_ms);
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);

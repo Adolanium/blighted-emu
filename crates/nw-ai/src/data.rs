@@ -13,9 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
-use nw_formats::mannequin::{
-    DeathActivity, ReviveActivity, StackTest, ValueCompare, holds_stacks,
-};
+use nw_formats::mannequin::{DeathActivity, ReviveActivity, StackTest, ValueCompare, holds_stacks};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};

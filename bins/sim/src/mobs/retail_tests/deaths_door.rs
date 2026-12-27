@@ -143,7 +143,7 @@ fn a_tiger_at_the_door_sends_its_death_signal_and_lies() {
 fn a_tiger_with_both_death_effects_ends() {
     let (mut mobs, tiger) = tiger_at_the_door();
     let held = HeldEffects {
-        effects: vec![DEATH_EFFECT.to_owned(); 2],
+        effects: vec![(DEATH_EFFECT.to_owned(), 2)],
         ..HeldEffects::default()
     };
     mobs.set_held_effects([(tiger, Some(held))]);

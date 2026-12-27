@@ -28,7 +28,10 @@ fn is_meal_thing(spell: &str) -> bool {
 
 /// Whether `spell` opens by the rule of the meal, not as the spells of other effects do.
 pub(super) fn is_meal_spell(spell: &str) -> bool {
-    is_meal_thing(spell) || [ARC, CLOUD].iter().any(|own| own.eq_ignore_ascii_case(spell))
+    is_meal_thing(spell)
+        || [ARC, CLOUD]
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(spell))
 }
 
 impl SimWorld {

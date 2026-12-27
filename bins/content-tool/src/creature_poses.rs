@@ -2,14 +2,14 @@
 //! The pose table of the creatures with hit volumes ([`nw_content::creature_poses`]): every clip
 //! of the first animation layer of their fragments, sampled on the joints that carry volumes.
 
-use std::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 
+use nw_content::creature_animations::TagRow;
 use nw_content::creature_poses::{
     JOINT_VALUES, PoseChoice, PoseClip, PoseCurve, PoseEntry, PoseSet, PoseTable, PoseTrack,
     PosedCreature, TagNeed, sample_values, step_count, step_time_s,
 };
-use nw_content::creature_animations::TagRow;
 use nw_formats::caf::Caf;
 use nw_formats::mannequin::{AnimClip, AnimDatabase, Fragment};
 use nw_formats::skeleton::Skeleton;
@@ -187,10 +187,12 @@ impl<'a> Builder<'a> {
                     .entries(name)
                     .filter_map(|fragment| {
                         let needs = fragment.tags.iter().map(need).collect::<Option<_>>()?;
-                        let clips = self.option(slice.character, joints, fragment).and_then(|clips| {
-                            let index = &mut self.table.index;
-                            place_of(&mut index.clips, &mut self.clip_places, clips)
-                        });
+                        let clips =
+                            self.option(slice.character, joints, fragment)
+                                .and_then(|clips| {
+                                    let index = &mut self.table.index;
+                                    place_of(&mut index.clips, &mut self.clip_places, clips)
+                                });
                         Some(PoseEntry { needs, clips })
                     })
                     .collect();

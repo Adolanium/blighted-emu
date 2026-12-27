@@ -633,7 +633,7 @@ impl<'a> Played<'a> {
             if until_ms.is_some_and(|until_ms| until_ms <= from_ms) {
                 return None;
             }
-            let (shape, local) = shape_of(detector);
+            let (shape, local) = shape_of(self.script, detector);
             let area = SignalArea {
                 entity: area.entity,
                 effects: area.effects.clone(),
@@ -667,7 +667,7 @@ impl<'a> Played<'a> {
                 .parts
                 .iter()
                 .find_map(entered)?;
-            let (shape, local) = shape_of(self.script.entity(volume)?);
+            let (shape, local) = shape_of(self.script, self.script.entity(volume)?);
             Some(CastNear {
                 shape,
                 place: placed(volume, 0).then_local(&local),
@@ -1096,7 +1096,7 @@ mod tests {
         TIMELINE_LAYERS_NAME,
     };
 
-    use nw_world::effect_areas::AreaRules;
+    use nw_world::effect_areas::{AreaRules, AreaTargets};
     use nw_world::level_script::{DESTROY_GDE_TYPE, DETECTION_VOLUME_TYPE};
 
     use super::*;
@@ -1322,8 +1322,7 @@ mod tests {
                 initial_delay_ms: 500,
                 reapply_ms: 500,
             },
-            active: true,
-            prism: None,
+            targets: AreaTargets::All,
         };
         let gifts = |happens: Vec<Timed>| {
             let played = Played {

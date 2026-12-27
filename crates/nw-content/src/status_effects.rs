@@ -1089,7 +1089,6 @@ impl EffectSourceRow {
             on_equip: None,
             target_owns_spell: row.target_owns_spell == Some(true),
             cast_spell: row.cast_spell.as_deref().and_then(non_empty),
-            target_owns_spell: row.target_owns_spell == Some(true),
             attribute_mods: [
                 row.mod_constitution,
                 row.mod_focus,

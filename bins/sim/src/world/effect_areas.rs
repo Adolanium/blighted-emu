@@ -789,9 +789,7 @@ impl SimWorld {
         done: &AreaStep<u64>,
     ) {
         let (giver, by, hit) = match giver {
-            Giver::Level { breaker } => {
-                (LEVEL_AREA, breaker.unwrap_or(LEVEL_AREA.source), None)
-            }
+            Giver::Level { breaker } => (LEVEL_AREA, breaker.unwrap_or(LEVEL_AREA.source), None),
             Giver::Caster { source, hit_amount } => {
                 (Application::plain(source), source, Some(hit_amount))
             }
@@ -816,8 +814,10 @@ impl SimWorld {
         }
         let lost = mobs.lost.iter().filter(|(_, given)| *given > 0);
         // at death's door it keeps them: the volume of the other tiger closes as that one dies
-        for (mob, _) in lost.filter(|(mob, _)| !self.mobs.at_door(*mob)) {
-            self.clear_spell_effects_on_mob(*mob, effects);
+        for (mob, _) in lost {
+            if !self.mobs.at_door(*mob) {
+                self.clear_spell_effects_on_mob(*mob, effects);
+            }
         }
         let players = done.of_those(|who| self.player_by_number(who));
         self.give_players((effects, removes), (giver, hit), &players, self.server_ms);

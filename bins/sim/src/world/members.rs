@@ -2378,6 +2378,7 @@ mod tests {
             place: PrefabPlace::Alc(4),
             vitals_component: 9,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2391,6 +2392,7 @@ mod tests {
         let state = MobGhost {
             health: 1,
             max_health: 1,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,

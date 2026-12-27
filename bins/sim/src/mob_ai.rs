@@ -9536,7 +9536,6 @@ mod tests {
         z: GROUND_Z,
     };
     const TEST_MOB: &str = "Test_Mob";
-    const PLAYER: u64 = 7;
 
     #[test]
     fn a_summon_has_its_caster_s_minion_row_when_the_slice_shows_it() {
@@ -15568,7 +15567,7 @@ mod tests {
             shapes: Vec::new(),
         };
         let clips = [clip(FIRE), clip(NO_FIRE), clip("")];
-        let burns = CageCondition::StatusEffect(name_in(&mut data, BURNS));
+        let burns = CageCondition::StatusEffect(name_in(&mut data, BURNS), None);
         data.clip_conditions = vec![
             (name_in(&mut data, FIRE), burns.clone()),
             (
@@ -15580,7 +15579,7 @@ mod tests {
         let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let brings = |effects: &[&str]| {
             let held = HeldEffects {
-                effects: effects.iter().map(|id| (*id).to_owned()).collect(),
+                effects: effects.iter().map(|id| ((*id).to_owned(), 1)).collect(),
                 ..HeldEffects::default()
             };
             clips

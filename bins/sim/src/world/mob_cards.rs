@@ -391,8 +391,7 @@ impl SimWorld {
             let pose = MobPose {
                 position,
                 fighting: last_move || self.mobs.fighting(entity).unwrap_or(false),
-                dead: (state.health == 0 && !card.at_door
-                    || self.mobs.died_ms(entity).is_some())
+                dead: (state.health == 0 && !card.at_door || self.mobs.died_ms(entity).is_some())
                     && !last_move,
                 target,
                 phase_two: self.mobs.phase_two(entity).is_some(),

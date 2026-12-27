@@ -2105,7 +2105,7 @@ pub(super) mod tests {
     }
 
     /// [`opened_mutated`] with the level's vitals spawns `spawns`.
-    fn opened_mutated_with(spawns: Vec<nw_content::combat::VitalsSpawn>) -> SimWorld {
+    fn opened_mutated_with(spawns: Vec<nw_world::records::VitalsSpawn>) -> SimWorld {
         let mut mode = crate::world::instances::tests::mode(
             CUTLASS_KEYS,
             "NW_Dungeon_CutlassKeys_00",
@@ -2147,7 +2147,7 @@ pub(super) mod tests {
     fn opened_with(
         mode: InstanceMode,
         content: PlayerContent,
-        spawns: Vec<nw_content::combat::VitalsSpawn>,
+        spawns: Vec<nw_world::records::VitalsSpawn>,
     ) -> SimWorld {
         let mut settings = settings(4, 4);
         settings.instance_role = true;
@@ -2521,7 +2521,7 @@ pub(super) mod tests {
             instances: InstanceCatalog::build([mode.clone()]),
             ..content()
         };
-        opened_with(mode, content)
+        opened_with(mode, content, Vec::new())
     }
 
     /// The `TimeoutSeconds` of the retail solo trials (`QuestGawain`, `QuestDracula`).
@@ -3299,11 +3299,11 @@ pub(super) mod tests {
                 .motion
                 .position()
         };
-        let mut world = opened_mutated_with(vec![nw_content::combat::VitalsSpawn {
+        let mut world = opened_mutated_with(vec![nw_world::records::VitalsSpawn {
             vitals_id: lowercase_crc32(crate::combat::test_support::TEST_MOB),
             level: 1,
             position: [at.x, at.y, at.z],
-            ..nw_content::combat::VitalsSpawn::default()
+            ..nw_world::records::VitalsSpawn::default()
         }]);
         std::sync::Arc::make_mut(&mut world.content).kill_rewards = KillRewards::build(
             [MobRow {

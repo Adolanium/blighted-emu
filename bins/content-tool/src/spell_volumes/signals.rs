@@ -611,7 +611,7 @@ impl SignalReader<'_> {
     /// `None` for one without a shape
     fn standing(&self, id: u64) -> Option<(&str, PulseShape, PulsePath)> {
         let entity = self.script.entity(id)?;
-        let (shape, local) = shape_of(entity);
+        let (shape, local) = shape_of(self.script, entity);
         let place = rigid_of(&affine_of(&self.script.spawned_placement_of(id)));
         let path = PulsePath {
             poses: vec![place.then_local(&local)],
@@ -1132,6 +1132,7 @@ mod tests {
             entity,
             slice: TRAP.to_owned(),
             on_initialize: false,
+            at_start: false,
             persists: false,
             places: places.iter().map(place).collect(),
         }

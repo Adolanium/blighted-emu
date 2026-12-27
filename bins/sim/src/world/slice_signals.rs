@@ -2341,9 +2341,7 @@ mod tests {
     /// retail (957, 964, 857): the first tiger lies until the other falls, then both end
     #[test]
     fn each_tiger_at_the_door_gets_a_stack_of_each_volume() {
-        use nw_content::status_effects::{
-            EffectSourceRow, StatusEffectRules, StatusEffectSource,
-        };
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
 
         use super::super::tests::{MANY, MAX_PLAYERS, settings, table, world_with_combat};
         use crate::mobs::tests::{door_combat, reads_its_vitals_state};
@@ -2399,7 +2397,7 @@ mod tests {
         };
         let fall = |world: &mut SimWorld, mob: u64, now_ms: u64| {
             let most = world.mobs.get(mob).expect("mob").health.max();
-            world.mob_takes_from_mob(mob, mob, most, now_ms);
+            world.mob_takes_from_mob(mob, mob, (most, false), now_ms);
             // the tree's `r_deathsdoor`
             world.mobs.send_signal(RemoteSignal {
                 sender: mob,

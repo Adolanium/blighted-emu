@@ -3681,7 +3681,7 @@ pub(crate) mod unit_tests {
             &mut decoder,
             &archetype,
             (&grid, actions.as_slice()),
-            &FIGHT,
+            (&FIGHT, None),
             (None, empty),
         )
         .expect("the picker");

@@ -152,7 +152,10 @@ impl Skeleton {
     /// against 0.50 m on the sulfur dragon, 0.06 m against 0.17 m on the chameleon, 0.08 m against
     /// 0.23 m on the armored dragon).
     pub fn bind_from_root(&self, index: usize) -> Rigid {
-        let root = self.joints.first().map_or(Rigid::IDENTITY, |root| root.bind_model);
+        let root = self
+            .joints
+            .first()
+            .map_or(Rigid::IDENTITY, |root| root.bind_model);
         root.inverse().then_local(&self.joints[index].bind_model)
     }
 

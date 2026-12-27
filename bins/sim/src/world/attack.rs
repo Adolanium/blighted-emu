@@ -9625,7 +9625,7 @@ pub(super) mod tests {
         };
         assert!(give(&mut world, ENDS) && give(&mut world, STAYS));
         let most = mob_health(&mut world).max();
-        let fell = world.mob_takes_from_mob(mob(), mob(), most, NOW);
+        let fell = world.mob_takes_from_mob(mob(), mob(), (most, false), NOW);
         assert_eq!(
             fell,
             Some(AttackOutcome::Hit {
@@ -9646,15 +9646,20 @@ pub(super) mod tests {
         assert!(!holds(&world, ENDS));
         assert!(holds(&world, STAYS));
         let heal = VitalsTick {
+            effect: lowercase_crc32(STAYS),
             health: HEAL,
             source: mob(),
             stamina: 0.0,
             damage_type: None,
+            armor: None,
             cast: None,
         };
         world.mob_vitals_tick(mob(), heal, NOW);
         assert!(mob_health(&mut world).is_dead(), "a heal is no revive");
-        assert_eq!(world.mob_takes_from_mob(mob(), mob(), most, NOW), None);
+        assert_eq!(
+            world.mob_takes_from_mob(mob(), mob(), (most, false), NOW),
+            None
+        );
         let swing = MobAttackIntent {
             mob: mob(),
             target: 1,

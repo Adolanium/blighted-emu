@@ -2022,11 +2022,13 @@ pub(crate) mod tests {
             },
             "the joint turns the offset and the axis a quarter turn to the left"
         );
-        let shifted = |bind: Rigid| Rigid {
-            translation: [0.0, ROOT_SHIFT_M, 0.0],
-            ..Rigid::IDENTITY
-        }
-        .then_local(&bind);
+        let shifted = |bind: Rigid| {
+            Rigid {
+                translation: [0.0, ROOT_SHIFT_M, 0.0],
+                ..Rigid::IDENTITY
+            }
+            .then_local(&bind)
+        };
         let off_the_origin = Skeleton {
             joints: vec![
                 joint("Bip01", None, shifted(Rigid::IDENTITY)),

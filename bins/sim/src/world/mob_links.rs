@@ -122,6 +122,7 @@ mod tests {
             place: PrefabPlace::Alc(5),
             vitals_component: 9,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
