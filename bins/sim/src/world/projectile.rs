@@ -1184,6 +1184,17 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn gravity_starts_after_the_drop_distance_of_the_row() {
+        let height = |shot: &Shot, along_m| point_along(shot, muzzle_of(FROM), NORTH, along_m).z;
+        let flat = ARROW.with_drop_after(20.0);
+        let muzzle_m = muzzle_of(FROM).z;
+        assert_eq!(height(&flat, 15.0), muzzle_m, "level up to there");
+        assert!(height(&ARROW, 15.0) < muzzle_m);
+        assert!(height(&flat, 40.0) < muzzle_m, "then it falls");
+        assert!(height(&flat, 40.0) > height(&ARROW, 40.0));
+    }
+
+    #[test]
     fn a_projectile_flies_until_its_lifetime_ends() {
         // 0.5 s of the bolt: 50 m plus 3.125 m of its gained speed.
         let (_, time_s) =
