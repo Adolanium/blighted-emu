@@ -50,8 +50,9 @@ pub enum PlayerAbilitiesError {
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
 /// ([`SpellRow::pulses`]). Form 7 says which volumes leave a downed player be
-/// ([`PulseVolume::spares_downed`]).
-const TABLE_VERSION: u32 = 7;
+/// ([`PulseVolume::spares_downed`]). Form 8 holds the volumes that take their targets in the box
+/// around their shape ([`PulseShape::Boxed`]).
+const TABLE_VERSION: u32 = 8;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -386,6 +387,11 @@ pub enum PulseShape {
     },
     /// a sphere, a capsule, a box or a cylinder
     Solid(ShapeKind),
+    /// the box around this shape along the world's axes.
+    ///
+    /// Observed (retail, 46 siphons of the grave digger): a player outside the wedge and in the
+    /// box around it was hit in 20 of 26 samples, one outside both in 26 of 447
+    Boxed(Box<PulseShape>),
 }
 
 /// where a volume is in the frame of its slice
@@ -450,7 +456,11 @@ impl PulseVolume {
         let alone = alone && self.every_ms.is_some() && self.hits == PulseTargets::Players;
         let stands_on_middle =
             self.path.step_ms == 0 && self.path.poses.iter().all(|pose| pose.translation == ZERO);
-        let shape = match (self.shape, radius_m) {
+        let (shape, boxed) = match self.shape {
+            PulseShape::Boxed(shape) => (*shape, true),
+            shape => (shape, false),
+        };
+        let shape = match (shape, radius_m) {
             (PulseShape::OfItsSpell, radius_m) => {
                 let radius_m = radius_m?;
                 let half_height_m = row.height.map(|height| height as f32 * HALF);
@@ -481,6 +491,11 @@ impl PulseVolume {
                 })
             }
             (shape, _) => shape,
+        };
+        let shape = if boxed {
+            PulseShape::Boxed(Box::new(shape))
+        } else {
+            shape
         };
         Some(Self { shape, ..self })
     }

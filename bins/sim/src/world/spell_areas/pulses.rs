@@ -16,12 +16,13 @@
 //! `Rune_SpinningSwords_AttachedToPlayer` hit once, then each 0.7 s.
 
 use nw_content::player_abilities::{PulseBase, PulseShape, PulseTargets, PulseVolume, SliceTouch};
+use nw_content::player_attacks::ShapeKind;
 use nw_content::status_effects::StatusEffectRule;
-use nw_formats::rigid::Rigid;
+use nw_formats::rigid::{Rigid, Vec3, lerp, scale, sub};
 use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_world::territory_areas::polygon_holds;
 
-use super::super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame};
+use super::super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame, half_sides};
 use super::meals::is_meal_thing;
 use super::mob_buff_areas::{BuffArea, body_line, gap};
 use super::*;
@@ -100,6 +101,29 @@ fn in_prism((corners, height_m): (&[[f32; 2]], f32), frame: &Rigid, feet: Positi
     across.hypot(rise) <= PLAYER_RADIUS_M
 }
 
+/// half the sides of the box around `shape` at `pose` along the world's axes, and its middle;
+/// `None` for a shape that its spell gave none
+fn box_around(shape: &PulseShape, pose: &Rigid) -> Option<(Vec3, Vec3)> {
+    match shape {
+        PulseShape::OfItsSpell => None,
+        PulseShape::Boxed(shape) => box_around(shape, pose),
+        PulseShape::Solid(shape) => Some((half_sides(*shape, pose), pose.translation)),
+        PulseShape::Prism { corners, height_m } => {
+            let ends = |[x, y]: &[f32; 2]| [0.0, *height_m].map(|z| pose.apply([*x, *y, z]));
+            let (low, high) = corners.iter().flat_map(ends).fold(
+                ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+                |(low, high), point| {
+                    (
+                        std::array::from_fn(|axis| point[axis].min(low[axis])),
+                        std::array::from_fn(|axis| point[axis].max(high[axis])),
+                    )
+                },
+            );
+            Some((scale(sub(high, low), HALF), lerp(low, high, HALF)))
+        }
+    }
+}
+
 /// A volume from the last tick to this one, in the world.
 enum Placed<'a> {
     Prism {
@@ -123,6 +147,15 @@ impl<'a> Placed<'a> {
                 from,
                 to,
             })),
+            PulseShape::Boxed(shape) => {
+                let (_, before) = box_around(shape, &from)?;
+                let (half_extents_m, now) = box_around(shape, &to)?;
+                Some(Self::Swept(SweptShape {
+                    shape: ShapeKind::Box { half_extents_m },
+                    from: Rigid::translation(before),
+                    to: Rigid::translation(now),
+                }))
+            }
         }
     }
 
@@ -526,7 +559,6 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_content::player_abilities::PulsePath;
-    use nw_content::player_attacks::ShapeKind;
     use nw_content::status_effects::EffectSourceRow;
 
     use super::super::mob_buff_areas::tests::{kill, mob, mob_at, off, spell, stand};
@@ -684,6 +716,42 @@ mod tests {
         assert!(!meets(0.0, [0.0, 1.2, 4.0]), "over it");
         assert!(!meets(std::f32::consts::PI, [0.0, 1.2, 0.0]), "it turned");
         assert!(meets(std::f32::consts::PI, [0.0, -1.2, 0.0]));
+    }
+
+    /// Retail: a player beside the siphon's wedge and in the box around it was hit in 20 of 26
+    /// samples. The box does not turn with the mob, it goes around the turned wedge.
+    #[test]
+    fn a_boxed_volume_takes_who_is_in_the_box_around_it() {
+        const HERE: Position = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 50.0,
+        };
+        let meets = |shape: PulseShape, yaw: f32, away: [f32; 3]| {
+            let frame = body_frame(HERE, yaw);
+            let shape = PulseShape::Boxed(Box::new(shape));
+            let placed = Placed::of(&shape, frame, frame).expect("shape");
+            placed.meets(off(HERE, away), PLAYER_CAPSULE)
+        };
+        let wedge = || wedge().shape;
+        assert!(meets(wedge(), 0.0, [1.2, 1.2, 0.0]), "beside the wedge");
+        assert!(!meets(wedge(), 0.0, [1.2, 3.42, 0.0]), "past its end");
+        assert!(!meets(wedge(), 0.0, [1.2, 0.0, 0.0]), "short of it");
+        assert!(meets(wedge(), std::f32::consts::PI, [1.2, -1.2, 0.0]));
+        // an eighth of a turn: the box is wider than the wedge is anywhere
+        let aslant = std::f32::consts::FRAC_PI_4;
+        assert!(meets(wedge(), aslant, [-0.1, 2.9, 0.0]));
+        assert!(!meets(wedge(), aslant, [0.8, 1.2, 0.0]));
+
+        const RADIUS_M: f32 = 3.0;
+        let pillar = || {
+            PulseShape::Solid(ShapeKind::Cylinder {
+                radius_m: RADIUS_M,
+                half_height_m: 1.0,
+            })
+        };
+        assert!(meets(pillar(), aslant, [2.9, 2.9, 0.0]), "its corner");
+        assert!(!meets(pillar(), aslant, [3.5, 0.0, 0.0]));
     }
 
     const BOSS_SPELL: &str = "AI_Boss_Area";

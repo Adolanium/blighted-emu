@@ -35,7 +35,7 @@ use nw_world::level_script::{
 use nw_world::timeline_moves::{MoveClip, moved_place, timeline_moves};
 
 use crate::collision::detector_volume;
-use crate::dungeon_scripts::affine_of;
+use crate::dungeon_scripts::{affine_of, shape_of_area};
 use crate::gatherable_states::state_changes;
 use crate::melee_shapes::MS_PER_SECOND;
 use crate::slice_events::{
@@ -345,7 +345,7 @@ fn touch_of(
         .collect();
     let gone_s = removal_s(played.script, &happens)?;
     let (from_ms, until_ms) = played.on_ms(entity.id)?;
-    let (shape, local) = shape_of(entity);
+    let (shape, local) = shape_of(played.script, entity);
     let after = Played {
         script: played.script,
         happens,
@@ -479,7 +479,7 @@ impl<'a> Played<'a> {
     fn volume(&self, entity: &ScriptEntity) -> Option<SliceVolume> {
         let pulse = entity.pulse.as_ref()?;
         let on_ms = self.on_ms(entity.id)?;
-        let (shape, local) = shape_of(entity);
+        let (shape, local) = shape_of(self.script, entity);
         let place = (entity.id, &local);
         let volume = PulseVolume {
             every_ms: Some(whole_ms(pulse.rate_s)),
@@ -513,7 +513,7 @@ impl<'a> Played<'a> {
             let own = burst.shape.as_ref();
             let own = own.and_then(|shape| solid_of(&detector_volume(shape, [0.0; 3], &HERE)?));
             let (shape, local) = own.map_or_else(
-                || shape_of(entity),
+                || shape_of(self.script, entity),
                 |(solid, place)| (PulseShape::Solid(solid), place),
             );
             let times = times(burst.on_trigger_only).into_iter();
@@ -700,31 +700,39 @@ const HERE: Affine = [
     [0.0, 0.0, 1.0, 0.0],
 ];
 
-/// the shape of the volume of `entity`, and where it is in it: that of its detection volume, else
-/// its engine shape's
-fn shape_of(entity: &ScriptEntity) -> (PulseShape, Rigid) {
-    let own = entity
-        .detection_shape
-        .as_ref()
-        .and_then(|(shape, offset)| detector_volume(shape, *offset, &HERE))
-        .or_else(|| {
-            entity
-                .shape
-                .clone()
-                .map(|shape| Detector { shape, place: HERE })
-        })
-        .and_then(|detector| solid_of(&detector));
-    if let Some((solid, place)) = own {
-        return (PulseShape::Solid(solid), place);
-    }
-    let shape = match &entity.prism {
-        Some(prism) => PulseShape::Prism {
-            corners: prism.corners.clone(),
-            height_m: prism.height,
-        },
-        None => PulseShape::OfItsSpell,
+/// the shape of the volume of `entity`, and where it is in it, by the rules of the effect areas
+/// ([`shape_of_area`]).
+///
+/// Observed (client): a volume with a beat takes the targets that its detection volume tells it of
+/// (`FUN_1467e4c10` as one enters, `FUN_1467e76a0` as one leaves) and has no shape of its own.
+/// Observed (build 25810808): of 210 of them 1 has the exact flag and 5, all upright balls, ignore
+/// the height; each shape entity that one names is the entity itself
+fn shape_of(script: &SliceScript, entity: &ScriptEntity) -> (PulseShape, Rigid) {
+    let spells = (PulseShape::OfItsSpell, Rigid::IDENTITY);
+    let Some((detector, boxed)) = shape_of_area(script, entity, |_| HERE) else {
+        return spells;
     };
-    (shape, Rigid::IDENTITY)
+    let named = entity
+        .detection_shape_entity
+        .and_then(|id| script.entity(id));
+    let prism = named
+        .and_then(|named| named.prism.as_ref())
+        .or(entity.prism.as_ref());
+    let solid = solid_of(&detector).map(|(solid, place)| (PulseShape::Solid(solid), place));
+    let Some((shape, place)) = solid.or_else(|| {
+        let shape = PulseShape::Prism {
+            corners: prism?.corners.clone(),
+            height_m: prism?.height,
+        };
+        Some((shape, Rigid::IDENTITY))
+    }) else {
+        return spells;
+    };
+    if boxed {
+        (PulseShape::Boxed(Box::new(shape)), place)
+    } else {
+        (shape, place)
+    }
 }
 
 /// the turn from up to the unit vector `axis`
@@ -810,8 +818,8 @@ pub(crate) fn rigid_of(place: &Affine) -> Rigid {
 #[cfg(test)]
 mod tests {
     use nw_world::level_script::{
-        CLIP_END_NAME, CLIP_START_NAME, DamageBurst, DamagePulse, HitStops, TIMELINE_CLIPS_NAME,
-        TIMELINE_LAYERS_NAME,
+        CLIP_END_NAME, CLIP_START_NAME, DamageBurst, DamagePulse, HitStops, PrismOutline,
+        TIMELINE_CLIPS_NAME, TIMELINE_LAYERS_NAME,
     };
 
     use nw_world::level_script::{DESTROY_GDE_TYPE, DETECTION_VOLUME_TYPE};
@@ -979,8 +987,62 @@ mod tests {
             panic!("it stands: {:?}", volume.path);
         };
         assert!(length(sub(pose.translation, [0.0, 3.0, 0.0])) < SAME_M);
-        let (shape, _) = shape_of(&ScriptEntity::default());
+        let (shape, _) = shape_of(&script, &ScriptEntity::default());
         assert_eq!(shape, PulseShape::OfItsSpell);
+    }
+
+    /// `undead_gravedigger_siphon` names its own prism and has no exact flag, `LavaSpawn_Hit`
+    /// ignores the height
+    #[test]
+    fn a_volume_takes_its_targets_by_the_rules_of_the_areas() {
+        const HEIGHT_M: f32 = 3.0;
+        const FAR_UP_M: f32 = 100.0;
+        let corners = vec![[-0.5, 0.0], [0.5, 0.0], [0.0, 1.0]];
+        let wedge = ScriptEntity {
+            id: VOLUME,
+            detects: true,
+            detection_shape_entity: Some(VOLUME),
+            prism: Some(PrismOutline {
+                corners: corners.clone(),
+                height: HEIGHT_M,
+            }),
+            ..ScriptEntity::default()
+        };
+        let shape = |entity: ScriptEntity| {
+            let script = SliceScript {
+                entities: vec![entity],
+            };
+            shape_of(&script, &script.entities[0]).0
+        };
+        let prism = PulseShape::Prism {
+            corners,
+            height_m: HEIGHT_M,
+        };
+        let exact = ScriptEntity {
+            detects_exact_shape: true,
+            ..wedge.clone()
+        };
+        assert_eq!(shape(exact), prism);
+        assert_eq!(shape(wedge), PulseShape::Boxed(Box::new(prism)));
+        let ball = ScriptEntity {
+            detects: true,
+            shape: Some(Geometry::Sphere { radius: RADIUS_M }),
+            ..ScriptEntity::default()
+        };
+        let any_height = ScriptEntity {
+            detects_any_height: true,
+            ..ball.clone()
+        };
+        let own = PulseShape::Solid(ShapeKind::Sphere { radius_m: RADIUS_M });
+        assert_eq!(shape(ball), own, "a ball stays one");
+        let PulseShape::Solid(ShapeKind::Cylinder {
+            radius_m,
+            half_height_m,
+        }) = shape(any_height)
+        else {
+            panic!("no upright column");
+        };
+        assert!((radius_m - RADIUS_M).abs() < SAME_M && half_height_m > FAR_UP_M);
     }
 
     /// `naga_angryearth_massiveaoe`: its volume hits one time, as its timeline turns it on
