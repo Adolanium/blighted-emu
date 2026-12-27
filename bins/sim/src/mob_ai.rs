@@ -2312,7 +2312,34 @@ const FIT_TURNS_DEG: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 31
 /// A spawn whose floor is the terrain inside a rock put the mob's body in the rock, where it
 /// stayed until it walked; the walk map's own closed places were the only ones moved.
 pub(crate) fn placed(ground: &dyn Ground, at: Position) -> Position {
-    stand_near(ground, on_floor(ground, at))
+    stand_near(
+        ground,
+        on_surface(ground, at).unwrap_or_else(|| on_floor(ground, at)),
+    )
+}
+
+/// the terrain over `at`; none through a solid, or onto a closed spot from an open floor
+fn open_surface(ground: &dyn Ground, at: Position) -> Option<Position> {
+    let terrain = ground
+        .height_at(at.x, at.y)
+        .filter(|terrain| *terrain > at.z)?;
+    let surface = Position { z: terrain, ..at };
+    let shut = ground.no_stand(surface) && !ground.no_stand(on_floor(ground, at));
+    (!shut && ground.first_solid(at, surface).is_none()).then_some(surface)
+}
+
+/// [`open_surface`] when the terrain is nearer than the floor below
+// retail: on terrain 1.37, 1.60, 1.75 m up; not on it with the floor 1.3 m down and the
+// terrain 1.42 m up, or the terrain 45 m up. Inferred over 1.75 m
+fn on_surface(ground: &dyn Ground, at: Position) -> Option<Position> {
+    let below = at.z - on_floor(ground, at).z;
+    open_surface(ground, at).filter(|surface| surface.z - at.z < below)
+}
+
+/// a route point; a `lifted` spawner takes its points up too, or its mob can't reach them
+fn route_place(ground: &dyn Ground, point: Position, lifted: bool) -> Position {
+    let surface = lifted.then(|| open_surface(ground, point)).flatten();
+    stand_near(ground, surface.unwrap_or_else(|| on_floor(ground, point)))
 }
 
 /// `at`, or when no mob may stand there ([`Ground::no_stand`] of a body there,
@@ -2387,13 +2414,14 @@ impl MindState {
             return;
         }
         self.fitted = true;
+        let lifted = on_surface(ground, self.spawn).is_some();
         self.spawn = placed(ground, self.spawn);
         if let Some(walk) = &mut self.route {
             let fitted: Vec<Position> = walk
                 .route
                 .points
                 .iter()
-                .map(|point| placed(ground, *point))
+                .map(|point| route_place(ground, *point, lifted))
                 .collect();
             if fitted != walk.route.points {
                 walk.route = Arc::new(Route {
@@ -8785,6 +8813,117 @@ mod tests {
             mapped.x - START.x <= CLOSED_FROM_M,
             "on the map: {mapped:?}"
         );
+    }
+
+    /// a floor under the terrain, with a cave roof or a closed terrain spot
+    struct Buried {
+        terrain_m: f32,
+        floor_m: f32,
+        roof_m: Option<f32>,
+        shut: bool,
+    }
+
+    impl Ground for Buried {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(self.terrain_m)
+        }
+
+        fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
+            let reached = self.terrain_m <= z + FLOOR_SEARCH_ABOVE_M;
+            Some(if reached {
+                self.floor_m.max(self.terrain_m)
+            } else {
+                self.floor_m
+            })
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            self.roof_m
+                .filter(|roof| (from.z..to.z).contains(roof))
+                .map(|z| (Position { z, ..from }, None))
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.shut && (feet.z - self.terrain_m).abs() < ON_FLOOR_M
+        }
+    }
+
+    const fn buried(terrain_m: f32, floor_m: f32) -> Buried {
+        Buried {
+            terrain_m,
+            floor_m,
+            roof_m: None,
+            shut: false,
+        }
+    }
+
+    fn placed_height(ground: &Buried, spawner_m: f32) -> f32 {
+        let spawner = Position {
+            z: spawner_m,
+            ..START
+        };
+        placed(ground, spawner).z
+    }
+
+    // the five retail places: spawner, terrain and floor heights
+
+    #[test]
+    fn a_spawner_1_37_m_under_the_terrain_stands_on_it() {
+        let stood = placed_height(&buried(149.73, 146.57), 148.36);
+        assert!((stood - 149.73).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn a_spawner_1_60_m_under_the_terrain_stands_on_it() {
+        let stood = placed_height(&buried(328.3, 318.13), 326.71);
+        assert!((stood - 328.3).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn a_spawner_1_75_m_under_the_terrain_stands_on_it() {
+        let stood = placed_height(&buried(188.75, 152.7), 187.0);
+        assert!((stood - 188.75).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn a_spawner_nearer_its_floor_than_the_terrain_stays_below() {
+        let stood = placed_height(&buried(66.45, 63.73), 65.03);
+        assert!((stood - 63.73).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn a_spawner_45_m_under_the_terrain_stays_below() {
+        let stood = placed_height(&buried(105.32, 53.72), 59.89);
+        assert!((stood - 53.72).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn a_cave_roof_keeps_its_mob_in_the_cave() {
+        let cave = Buried {
+            roof_m: Some(327.5),
+            ..buried(328.3, 318.13)
+        };
+        let stood = placed_height(&cave, 326.71);
+        assert!((stood - 318.13).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn a_closed_terrain_spot_leaves_the_mob_on_the_open_floor() {
+        let shut = Buried {
+            shut: true,
+            ..buried(328.3, 318.13)
+        };
+        let stood = placed_height(&shut, 326.71);
+        assert!((stood - 318.13).abs() < 1e-3, "{stood}");
+    }
+
+    #[test]
+    fn route_points_go_up_with_a_lifted_spawner_only() {
+        // the floor is nearer than the terrain at this point
+        let ground = buried(66.45, 63.73);
+        let point = Position { z: 65.03, ..START };
+        assert!((route_place(&ground, point, true).z - 66.45).abs() < 1e-3);
+        assert!((route_place(&ground, point, false).z - 63.73).abs() < 1e-3);
     }
 
     #[test]
