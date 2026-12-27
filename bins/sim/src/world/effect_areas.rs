@@ -499,6 +499,14 @@ impl SimWorld {
         handle
     }
 
+    /// the centres of the open areas of placed slices, in the order they opened
+    #[cfg(test)]
+    pub(super) fn open_slice_centres(&self) -> Vec<[f32; 3]> {
+        let open = self.effect_area_runs.slices.iter();
+        open.flat_map(|open| open.areas.iter().map(EffectArea::centre))
+            .collect()
+    }
+
     /// Closes the areas of handle `handle`: the players in one with `m_removeOnExit` give back
     /// the applications it gave them.
     pub(super) fn close_slice_areas(&mut self, handle: u64) {
