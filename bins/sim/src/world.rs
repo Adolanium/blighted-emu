@@ -8213,6 +8213,7 @@ pub(crate) mod tests {
     }
 
     /// The content whose starter kit gives a player its sword, and the backstory of the kit.
+    #[cfg(feature = "infra")]
     pub(crate) fn content_with_a_sword() -> (Arc<PlayerContent>, &'static str) {
         let content = PlayerContent {
             kits: gear::tests::kits(),
