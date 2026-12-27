@@ -108,6 +108,12 @@ pub(crate) const IMMEDIATE_VICINITY_M: f32 = 3.8;
 /// the sight cone of a mob, up to 3.5 m from it): one at 0.5 to 3 m/s woke it 93 times of 95, as
 /// one at a run did.
 const HEARD_SPEED_MPS: f32 = 0.5;
+/// the place of the creature in itself
+const AT_ITSELF: BroughtPlace = BroughtPlace {
+    at: [0.0; 3],
+    yaw_rad: 0.0,
+};
+
 /// A player this fast makes the noise of a sprint, m/s. Inferred: the middle between the run of
 /// `playeractions_nav.actionlist` (4.0) and the sprint of `playeractions_sprint.actionlist` (5.5).
 const SPRINT_NOISE_MPS: f32 = 4.75;
@@ -3767,9 +3773,14 @@ impl MindState {
             let text = |name| param_of(clip, name).map(|value| ai.name(value).trim());
             let slice = param_of(clip, ai.names.spawn_slice);
             let thing = own.slices.iter().find(|(name, _)| Some(*name) == slice);
-            let place = text(ai.names.spawn_place)
-                .and_then(|number| number.parse::<usize>().ok())
-                .and_then(|number| own.places.get(number));
+            // Observed (retail): what a clip with no number (-1) brings stands where the creature
+            // does, median 0.01 m (the shield of the invasion priest, 53 cards; the totem of the
+            // palatine, 26; the clones of the twin jesters, 24)
+            let number = text(ai.names.spawn_place).and_then(|number| number.parse::<i32>().ok());
+            let place = match number.map(usize::try_from) {
+                Some(Ok(number)) => own.places.get(number).copied(),
+                _ => Some(AT_ITSELF),
+            };
             let (Some((_, asset)), Some(place)) = (thing, place) else {
                 continue;
             };
@@ -3785,7 +3796,7 @@ impl MindState {
             let at_ms = now_ms + (clip.start_s * MS_PER_S).round() as u64;
             self.windows.push(Window {
                 at_ms,
-                act: WindowAct::Bring(*asset, *place),
+                act: WindowAct::Bring(*asset, place),
             });
         }
     }
@@ -11730,6 +11741,7 @@ mod tests {
             clip(other, "1", "false"),
             clip(slice, "3", "true"),
             clip(slice, "4", "false"),
+            clip(slice, "-1", "false"),
         ];
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
         let action = data.grids[0].action(task).expect("its action");
@@ -11754,7 +11766,10 @@ mod tests {
         };
         assert_eq!(things(AT_MS - 1), []);
         let came = things(AT_MS);
-        assert_eq!(came.len(), RETAIL.len());
+        assert_eq!(came.len(), RETAIL.len() + 1);
+        // the clip with no number
+        let last = came.last().expect("a thing");
+        assert_eq!((last.at, last.yaw_rad), (BOSS, YAW_RAD));
         for (thing, [x, y, z]) in came.iter().zip(RETAIL) {
             assert_eq!((thing.asset, thing.yaw_rad), (WEAK_POINT, YAW_RAD));
             let off = [thing.at.x - x, thing.at.y - y, thing.at.z - z];

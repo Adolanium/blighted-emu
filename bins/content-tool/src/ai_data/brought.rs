@@ -139,7 +139,7 @@ pub(super) fn brought_things(
                 };
                 own.places = marks.map(place).collect();
                 if own.places.is_empty() {
-                    let reason = "its clips bring things and it has no place for them".to_owned();
+                    let reason = "its clips bring things and it has no numbered place".to_owned();
                     report.skipped.insert(format!("{path}: places"), reason);
                 }
             }

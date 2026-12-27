@@ -119,10 +119,12 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
 /// - Isabella: 868 mounds where her shattering ball landed, each 1.5 s.
 /// - the slices that a `SpawnSlice` clip names and that are no creature, as the blast of the
 ///   sandworm's emerge (968, 13.5 s into the move). the two homing projectiles stay out: nothing
-///   moves them here.
+///   moves them here. a slice that nothing of its own takes away again stays out too;
+/// - the creatures that such a clip brings to a numbered place, that retail showed and that no
+///   tree, script or table brings, as the wolves of a call.
 /// - what more the shots name where they land: the pedestal of the empress's pearl and the fiend
 ///   of the swamp beast's egg (creatures), the ice blast, Morgaine's pool and the worm pellet.
-pub const BROUGHT_THINGS: [&str; 56] = [
+pub const BROUGHT_THINGS: [&str; 64] = [
     "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
     "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
@@ -153,32 +155,40 @@ pub const BROUGHT_THINGS: [&str; 56] = [
     "slices/characters/bt/corruptionmound_bear.dynamicslice",
     "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_backflowerintro.dynamicslice",
     "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_endclear.dynamicslice",
-    "slices/characters/namedcharacters/medusa_gaze_blocker.dynamicslice",
     "slices/characters/spellslices/admiralbrute/admiralbrute_blackpowder_area.dynamicslice",
     "slices/characters/spellslices/ai_medusa_deathclear.dynamicslice",
     "slices/characters/spellslices/ai_swamp_soldier_aoe.dynamicslice",
     "slices/characters/spellslices/anubianguardian_horus_aoeteleport_leavebehind.dynamicslice",
-    "slices/characters/spellslices/dryad_earthspikespawner_1.dynamicslice",
-    "slices/characters/spellslices/dryad_earthspikespawner_2a.dynamicslice",
-    "slices/characters/spellslices/dryad_earthspikespawner_3a.dynamicslice",
-    "slices/characters/spellslices/dryad_earthspikespawner_4.dynamicslice",
-    "slices/characters/spellslices/dryad_earthspikespawner_5.dynamicslice",
     "slices/characters/spellslices/invasion_priest_shield.dynamicslice",
     "slices/characters/spellslices/mammoth/ai_mammoth_tectonic_stomp_vfx.dynamicslice",
-    "slices/characters/spellslices/naga_ancientguardian_pool_despawn.dynamicslice",
     "slices/characters/spellslices/naga_fire/firenaga_projection_intro.dynamicslice",
     "slices/characters/spellslices/sulfur_elemental_entity_swarm.dynamicslice",
     "slices/characters/spellslices/twin_jesters/twinjesters_ai_destroyinterludeclones.dynamicslice",
     "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_area.dynamicslice",
     "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_cannon_leap.dynamicslice",
     "slices/characters/worldboss/mammoth_firstlight/wb_mammoth_fl_mahantaram_tectonic_stomp_vfx.dynamicslice",
-    "slices/dungeon/raid_monarchbluff/encounter2_heiressandpg/palatine_deathtotem.dynamicslice",
     "slices/encounters/msq/ai_adiana_phaseorbs.dynamicslice",
-    "slices/encounters/msq/ai_ww_medea_jewelio.dynamicslice",
     "slices/test/vfx/vfx_veg_bend_2m.dynamicslice",
-    "slices/test/vfx/vfx_veg_bend_5m.dynamicslice",
     "slices/test/vfx/vfx_veg_bend_pullin_01.dynamicslice",
     "slices/test/vfx/vfx_veg_push_2m.dynamicslice",
+    "slices/arenas/events/sandworm/base_-_angry_earth_-_desert_scorpion_impaler_sandworm_fred.dynamicslice",
+    "slices/arenas/events/sandworm/base_-_angry_earth_-_desert_scorpion_impaler_sandworm_ted.dynamicslice",
+    "slices/arenas/events/sandworm/base_-_angry_earth_-_desert_scorpion_impaler_tiny_sandworm_001.dynamicslice",
+    "slices/arenas/events/sandworm/base_-_angry_earth_-_desert_scorpion_slinger_sandworm.dynamicslice",
+    "slices/arenas/events/sandworm/base_-_angry_earth_-_sand_elemental_shaman_sandworm.dynamicslice",
+    "slices/arenas/events/sandworm/base_-_angryearth_-_sandelemental_soldier_sandworm.dynamicslice",
+    "slices/characters/brother_umberto_caster.dynamicslice",
+    "slices/characters/brother_umberto_caster_p3.dynamicslice",
+    "slices/characters/brother_umberto_melee.dynamicslice",
+    "slices/characters/brother_umberto_melee_p3.dynamicslice",
+    "slices/characters/brother_umberto_ranged.dynamicslice",
+    "slices/characters/brother_umberto_ranged_p3.dynamicslice",
+    "slices/characters/expeditions/isleofnight/jester_encounter/lost_twinjester_autodelivered_surprise.dynamicslice",
+    "slices/characters/spellslices/isabella_phase2_corruption_fissure.dynamicslice",
+    "slices/characters/swamp_dryad_archer_upyr_minion.dynamicslice",
+    "slices/characters/trials/seraphim/trial_quest_seraphim_minion_cleric.dynamicslice",
+    "slices/characters/wolf_minion.dynamicslice",
+    "slices/characters/worldboss/wingedisabella/winged_isabella_worldboss_corruption_fissure.dynamicslice",
 ];
 
 /// whether `path` is one of [`BROUGHT_THINGS`]
@@ -264,6 +274,7 @@ mod tests {
             "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_emerge_explosion_aoe.dynamicslice",
             "slices/characters/auras/shaman_healing_aura.dynamicslice",
             "slices/characters/dynasty_empress_solo_pearl_pedestal.dynamicslice",
+            "slices/characters/wolf_minion.dynamicslice",
         ] {
             assert!(is_brought_thing(path), "{path}");
         }
