@@ -1490,7 +1490,8 @@ fn stacked_target_effect(row: &AbilityData) -> Option<Scale> {
         side: Side::Other,
         matched: EffectMatch::Ids(ids),
         stacks: true,
-        max: None,
+        // a row that consumes stacks counts the consumed ones ("for each consumed stack")
+        max: whole(row.remove_target_status_effects_num_stacks),
     })
 }
 
@@ -2483,6 +2484,13 @@ mod tests {
                 max: None,
             }
         );
+        let mut consuming = from_one.clone();
+        consuming["remove_target_status_effects_list"] = SMOLDER.into();
+        consuming["remove_target_status_effects_num_stacks"] = 1.into();
+        assert!(matches!(
+            scale(consuming),
+            Scale::Effects { max: Some(1), .. }
+        ));
         let mut disabled = from_one;
         disabled["disable_scale_per_target_se_stack"] = true.into();
         for fields in [

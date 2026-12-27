@@ -439,15 +439,16 @@ impl Fired<'_> {
         self.potency * self.scale
     }
 
-    /// one application per counted stack on the target, else one
-    fn applications(&self) -> u32 {
+    /// potency of an effect it puts on: times the stacks it counts on the target. retail's void
+    /// blade heal at 3 disintegrate stacks is one stack of potency 3
+    fn applied_potency(&self) -> f64 {
         match self.ability.scale {
             Scale::Effects {
                 side: Side::Other,
                 stacks: true,
                 ..
-            } => self.scale as u32,
-            _ => 1,
+            } => self.share(),
+            _ => self.potency,
         }
     }
 }
@@ -1763,7 +1764,7 @@ impl SimWorld {
         for fired in fired {
             let ability = fired.ability;
             let copies_f = fired.share();
-            let potency = fired.potency;
+            let potency = fired.applied_potency();
             let mut taken_off = 0;
             let hit_amount = match &ability.applied_hit {
                 AppliedHit::Row(row) => self.row_hit(entity, row),
@@ -1791,14 +1792,9 @@ impl SimWorld {
                                 ..Application::plain(number)
                             };
                             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                                for _ in 0..fired.applications() {
-                                    player.status_effects.add_named(
-                                        rules,
-                                        id,
-                                        application,
-                                        server_ms,
-                                    );
-                                }
+                                player
+                                    .status_effects
+                                    .add_named(rules, id, application, server_ms);
                             }
                         }
                     }
@@ -1820,9 +1816,7 @@ impl SimWorld {
                                 ..given
                             };
                             if let Some(effects) = self.other_effects_mut(mob) {
-                                for _ in 0..fired.applications() {
-                                    effects.add_named(rules, id, application, server_ms);
-                                }
+                                effects.add_named(rules, id, application, server_ms);
                             }
                         }
                     }

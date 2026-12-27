@@ -5262,7 +5262,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_self_heal_row_heals_once_more_for_each_stack_on_the_target() {
+    fn a_self_heal_row_takes_the_target_stacks_as_its_potency() {
         use nw_content::attribute_bonuses::AttributeBonuses;
         use nw_content::passive_abilities::{EffectMatch, PassiveAbilities};
         use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
@@ -5333,7 +5333,7 @@ pub(super) mod tests {
         };
         for stacks in [1, MOST_STACKS] {
             let (held, shares) = healed(stacks);
-            assert_eq!(held, u32::from(stacks), "one application for each stack");
+            assert_eq!(held, 1, "one stack, as retail's");
             assert!(
                 (shares - f64::from(stacks)).abs() < 1e-6,
                 "{stacks} stacks heal {shares} shares of the Focus heal base"
