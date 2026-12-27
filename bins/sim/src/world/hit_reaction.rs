@@ -165,7 +165,7 @@ impl Grit {
 /// A hit that grit holds starts no reaction: with none on, nothing keeps the count and it is 0 in the
 /// next record (29 of 42 that did not kill, 5 more in their own); one that plays goes on and keeps
 /// it (a flinch with 3 records or more to go ended at once in 2 of 70). A hit of a `NoReaction` row
-/// starts the light reaction with no clip, which cuts a flinch that plays (62 of 76), but no stagger.
+/// starts the light reaction for one record, which cuts a flinch that plays (62 of 76), but no stagger.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct ReactionCount {
     count: f32,
@@ -284,7 +284,7 @@ impl CageWorld for HitAnswers<'_> {
 }
 
 impl HitFacts {
-    /// Whether it starts the light reaction with no clip, which cuts a flinch that plays
+    /// Whether it starts the light reaction for one record, which cuts a flinch that plays
     /// (`FUN_142178e50`).
     fn cuts_flinch(self) -> bool {
         self.no_reaction && !self.grit_holds && !self.uninterruptible

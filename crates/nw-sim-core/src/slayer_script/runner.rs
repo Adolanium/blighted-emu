@@ -809,11 +809,12 @@ mod local_data_tests {
         let quiet = taking(vec![(HIT_IN, no_reaction.clone())]);
         assert_eq!(flinches(quiet), [(None, 1)]);
         // retail: a `NoReaction` row cuts a flinch that plays (62 of 76), a hit that grit holds
-        // does not (2 of 70)
+        // does not (2 of 70). the cut one starts anew for one record with its old sequence still
+        // named (62 of 62)
         let cut = taking(vec![(HIT_IN, hit(0.0)), (NEXT_HIT_IN, no_reaction.clone())]);
         assert_eq!(
             flinches(cut),
-            [(Some(3316), NEXT_HIT_IN - HIT_IN), (None, 1)]
+            [(Some(3316), NEXT_HIT_IN - HIT_IN), (Some(3316), 1)]
         );
         let held = PlayerHit {
             no_push: true,
