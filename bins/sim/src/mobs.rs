@@ -434,6 +434,10 @@ pub struct MobBody {
     /// Half its capsule's middle line on the ground plane: right, forward ([`UPRIGHT`] for an
     /// upright capsule).
     pub half_line_m: [f32; 2],
+    /// its lowest and its highest point above its place, for the contact with a player. `None`: the
+    /// table does not keep them for a creature's own body, it goes from its place to the height of
+    /// [`DEFAULT_MOB_CAPSULE`]
+    pub heights_m: Option<[f32; 2]>,
 }
 
 /// The body of a creature without one in the creature table: [`DEFAULT_MOB_CAPSULE`]'s radius at
@@ -442,6 +446,57 @@ pub const DEFAULT_MOB_BODY: MobBody = MobBody {
     radius_m: DEFAULT_MOB_CAPSULE.radius_m,
     offset_m: [0.0; 2],
     half_line_m: UPRIGHT,
+    heights_m: None,
+};
+
+/// The bodies of a creature: its own, and those that its `ChangeCharacterCollider` clips put in
+/// its place ([`nw_content::creature_animations::CreatureRow::named_bodies`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatureBody {
+    /// Its slice's own.
+    pub own: MobBody,
+    /// Those that a clip names.
+    pub named: Vec<(String, MobBody)>,
+}
+
+/// Which body of a creature counts: the place of a named one, or its own.
+pub type WornBody = Option<usize>;
+
+/// The name by which a clip gives a creature its own body back. Observed: the client adds a config
+/// of this name with the component's own shape (`FUN_14172ff40`).
+const OWN_BODY_NAME: &str = "Default";
+
+impl From<MobBody> for CreatureBody {
+    fn from(own: MobBody) -> Self {
+        Self {
+            own,
+            named: Vec::new(),
+        }
+    }
+}
+
+impl CreatureBody {
+    /// The one that counts while it wears `worn`.
+    pub fn worn(&self, worn: WornBody) -> MobBody {
+        worn.and_then(|place| self.named.get(place))
+            .map_or(self.own, |(_, body)| *body)
+    }
+
+    /// What it wears after a clip that names `name`; `None` for a name it has no body of.
+    /// Observed: the client leaves the body as it is then (`FUN_141682930`).
+    pub fn called(&self, name: &str) -> Option<WornBody> {
+        self.named
+            .iter()
+            .position(|(known, _)| known == name)
+            .map(Some)
+            .or_else(|| (name == OWN_BODY_NAME).then_some(None))
+    }
+}
+
+/// The bodies of a creature without one in the creature table.
+static DEFAULT_CREATURE_BODY: CreatureBody = CreatureBody {
+    own: DEFAULT_MOB_BODY,
+    named: Vec::new(),
 };
 
 /// The vector `local` (right, forward) of a creature facing `yaw`, on the ground plane (east,
@@ -474,7 +529,7 @@ pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
 /// for the big ones.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
-    bodies: ByLook<MobBody>,
+    bodies: ByLook<CreatureBody>,
     volumes: ByLook<Arc<[HitVolume]>>,
     repulsors: ByLook<Arc<[Repulsor]>>,
 }
@@ -514,12 +569,19 @@ impl<T> ByLook<T> {
 
 impl MobBodies {
     /// The bodies of the creatures `by_asset` and of the vitals ids `by_vitals`.
-    pub fn new(
-        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], MobBody)>,
-        by_vitals: impl IntoIterator<Item = (u32, MobBody)>,
+    pub fn new<B: Into<CreatureBody>>(
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], B)>,
+        by_vitals: impl IntoIterator<Item = (u32, B)>,
     ) -> Self {
         Self {
-            bodies: ByLook::new(by_asset, by_vitals),
+            bodies: ByLook::new(
+                by_asset
+                    .into_iter()
+                    .map(|(asset, body)| (asset, body.into())),
+                by_vitals
+                    .into_iter()
+                    .map(|(vitals_id, body)| (vitals_id, body.into())),
+            ),
             ..Self::default()
         }
     }
@@ -550,13 +612,12 @@ impl MobBodies {
             .map_or(&[], |volumes| volumes)
     }
 
-    /// The body of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
+    /// The bodies of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
     /// creature's, else [`DEFAULT_MOB_CAPSULE`]'s radius at its place.
-    fn body(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> MobBody {
+    fn of(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> &CreatureBody {
         self.bodies
             .get(vitals_id, asset)
-            .copied()
-            .unwrap_or(DEFAULT_MOB_BODY)
+            .unwrap_or(&DEFAULT_CREATURE_BODY)
     }
 
     /// The balls that push a player off a mob of vitals id `vitals_id` that shows slice asset
@@ -584,6 +645,8 @@ const SAME_SPAWN_M: f32 = 1.0;
 const MIN_LOOK_WEIGHT: u32 = 1;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
+/// the time of a body as it is now ([`Mobs::body`])
+const NOW_MS: u64 = u64::MAX;
 /// The radius of the body that stands for a hit box ([`HitBox::stand_in`]): a point, with a
 /// millimetre for the rounding of a point that lies on a shot's line (our engineering limit).
 const STAND_IN_RADIUS_M: f32 = 0.001;
@@ -1672,7 +1735,7 @@ impl Mobs {
             })
             .map_or(Mind::Still, |mut mind| {
                 mind.set_scale(kind.scale);
-                mind.set_body(self.bodies.body(Some(spawn.vitals_id), asset));
+                mind.set_body(self.bodies.of(Some(spawn.vitals_id), asset).clone());
                 if let Some(guard) = kind.guard {
                     mind.set_guard(guard);
                 }
@@ -2081,8 +2144,21 @@ impl Mobs {
         personal.pace?.phase_two.filter(|_| personal.in_phase_two)
     }
 
+    /// The body of mob `entity`'s creature that counts at `at_ms`, now ([`NOW_MS`]) or a moment
+    /// ago: the one that its clips gave it last ([`TreeMind::worn_body`]), its own for a mob
+    /// without a tree and for a ghost. every user of a body asks here: what a player's body and a
+    /// mob's swing meet, what a player's swing and a spell hit. The mob's own steps ask the same
+    /// of its tree ([`CreatureBody::worn`]). not the walk map: its radius is one measured number
+    /// for the kind ([`nw_content::measured::mob_body_radius_m`]), and a change in the middle of a
+    /// way would leave the mob on a closed cell
+    fn body(&self, entity: u64, at_ms: u64) -> MobBody {
+        self.bodies
+            .of(self.vitals_of(entity), self.asset(entity))
+            .worn(self.tree(entity).and_then(|mind| mind.worn_body(at_ms)))
+    }
+
     /// The body of mob `entity`, here or a ghost of a level spawn: its pace's, else its
-    /// creature's ([`MobBodies`]) at its model's scale, its line turned to its facing, else
+    /// creature's ([`Self::body`]) at its model's scale, its line turned to its facing, else
     /// [`DEFAULT_MOB_CAPSULE`]. Its centre is [`Self::body_centre`]. The player's
     /// body stops at it, the player's swings and the mob's own swings reach from it. Observed for
     /// the scale: in 1,221 retail ledgers the own player stood inside the circle of the young
@@ -2096,11 +2172,16 @@ impl Mobs {
     /// [`Self::capsule`] of mob `entity` facing `yaw` (`None`: Unknown, a ghost of another sim:
     /// its circle only, as its centre is its place, [`Self::centre_facing`]).
     pub fn capsule_facing(&self, entity: u64, yaw: Option<f32>) -> Capsule {
+        self.capsule_at(entity, yaw, NOW_MS)
+    }
+
+    /// [`Self::capsule_facing`] at `at_ms` ([`Self::body`]).
+    fn capsule_at(&self, entity: u64, yaw: Option<f32>, at_ms: u64) -> Capsule {
         spawn_index(entity)
             .and_then(|index| self.personal.get(&index)?.pace)
             .map_or_else(
                 || {
-                    let body = self.bodies.body(self.vitals_of(entity), self.asset(entity));
+                    let body = self.body(entity, at_ms);
                     let scale = self.model_scale(entity);
                     let half_line_m = yaw.map_or(UPRIGHT, |yaw| {
                         to_world(yaw, body.half_line_m.map(|metres| metres * scale))
@@ -2144,8 +2225,13 @@ impl Mobs {
     /// [`Self::body_centre`] of mob `entity` at `place` facing `yaw` (`None`: Unknown, its
     /// place).
     pub fn centre_facing(&self, entity: u64, place: Position, yaw: Option<f32>) -> Position {
+        self.centre_at(entity, place, yaw, NOW_MS)
+    }
+
+    /// [`Self::centre_facing`] at `at_ms` ([`Self::body`]).
+    fn centre_at(&self, entity: u64, place: Position, yaw: Option<f32>, at_ms: u64) -> Position {
         yaw.map_or(place, |yaw| {
-            body_centre(place, yaw, self.centre_offset_m(entity))
+            body_centre(place, yaw, self.centre_offset_m(entity, at_ms))
         })
     }
 
@@ -2156,23 +2242,24 @@ impl Mobs {
             body_centre(
                 centre,
                 yaw,
-                self.centre_offset_m(entity).map(|metres| -metres),
+                self.centre_offset_m(entity, NOW_MS).map(|metres| -metres),
             )
         })
     }
 
-    /// How far (right, forward) the middle of the body of mob `entity` is from its place, at its
-    /// model's scale.
-    fn centre_offset_m(&self, entity: u64) -> [f32; 2] {
+    /// How far (right, forward) the middle of the body of mob `entity` at `at_ms` is from its
+    /// place, at its model's scale.
+    fn centre_offset_m(&self, entity: u64, at_ms: u64) -> [f32; 2] {
         let scale = self.model_scale(entity);
-        self.bodies
-            .body(self.vitals_of(entity), self.asset(entity))
+        self.body(entity, at_ms)
             .offset_m
             .map(|metres| metres * scale)
     }
 
-    /// The bodies of mob `entity` at `place` facing `yaw` that a player meets: its capsule and the
-    /// balls that push a player off ([`MobBodies::repulsors`]). A ball is as wide at each of its
+    /// The bodies of mob `entity` at `place` facing `yaw` that a player meets who sees it as it
+    /// was at `at_ms`: its capsule, at the heights of a named body ([`MobBody::heights_m`]: a player
+    /// walks free under an echidna in its pounce), and the balls that push a player off
+    /// ([`MobBodies::repulsors`]). A ball is as wide at each of its
     /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob
     /// of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
     pub fn bodies_facing(
@@ -2180,13 +2267,25 @@ impl Mobs {
         entity: u64,
         place: Position,
         yaw: Option<f32>,
+        at_ms: u64,
     ) -> impl Iterator<Item = CharacterBody> + '_ {
         let (balls, with_capsule) = self
             .bodies
             .repulsors(self.vitals_of(entity), self.asset(entity));
         let capsule = with_capsule.then(|| {
-            self.capsule_facing(entity, yaw)
-                .body_at(self.centre_facing(entity, place, yaw))
+            let body = self
+                .capsule_at(entity, yaw, at_ms)
+                .body_at(self.centre_at(entity, place, yaw, at_ms));
+            let Some(heights_m) = self.body(entity, at_ms).heights_m else {
+                return body;
+            };
+            let scale = self.model_scale(entity);
+            let [low_m, high_m] = heights_m.map(|metres| metres * scale);
+            CharacterBody {
+                feet_m: place.z + low_m,
+                height_m: high_m - low_m,
+                ..body
+            }
         });
         let scale = if balls.is_empty() {
             PLAIN_SCALE
@@ -6244,6 +6343,39 @@ mod retail_tests {
         assert!(grid_action(loth, "ActivateGrit").is_none());
     }
 
+    /// Each clip of the build that changes a body does it at its start, and the bear stands up in
+    /// `Trans_Quad_To_Bi`.
+    #[test]
+    fn the_retail_body_clips_change_the_body_at_their_start() {
+        let data = retail_data();
+        let mut stands_up = false;
+        let mut clips = 0;
+        for cage in &data.cage_actions {
+            let variants = cage
+                .variants
+                .iter()
+                .chain(&cage.weapon_variants)
+                .chain(cage.fragment_cases.iter().flat_map(|case| &case.variants));
+            for window in variants.flat_map(|variant| &variant.windows) {
+                if data.name(window.kind) != "ChangeCharacterCollider" {
+                    continue;
+                }
+                let param = |name: &str| {
+                    window
+                        .params
+                        .iter()
+                        .find(|(known, _)| data.name(*known) == name)
+                        .map(|(_, value)| data.name(*value))
+                };
+                clips += 1;
+                assert_eq!(param("ChangeOnEnter"), Some("true"));
+                stands_up |= data.name(cage.action) == "Trans_Quad_To_Bi"
+                    && param("ConfigId") == Some("Biped");
+            }
+        }
+        assert!(clips > 0 && stands_up, "{clips} clips");
+    }
+
     /// The retail bear and withered brute slices name the large status effect FX list (their
     /// grit takes hits as a large body); the Motherwell stag and the Mute Seraph name only
     /// `fxscriptlist_npc_statuseffects` (the stag is a large body through its `Beast` row).
@@ -7461,7 +7593,7 @@ mod retail_tests {
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
-                    half_line_m: UPRIGHT,
+                    ..DEFAULT_MOB_BODY
                 },
             )],
         )));
@@ -7480,6 +7612,85 @@ mod retail_tests {
         assert_eq!(middle, body_centre(place, yaw, [0.0, AHEAD_M * scale]));
         let root = mobs.root_of_centre(mob, middle);
         assert!(root.horizontal_distance(place) < 1e-4, "{root:?}");
+    }
+
+    /// The body that a clip gave a mob is the one that a player meets and hits, from the time that
+    /// the player sees the clip.
+    #[test]
+    fn a_player_meets_the_body_that_a_clip_gave_the_mob() {
+        const ID: &str = "Boar_Named_00";
+        const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
+        const CLIP_MS: u64 = 1_000;
+        /// the mammoth's
+        const OWN: MobBody = MobBody {
+            radius_m: 1.1,
+            half_line_m: [0.0, 1.0],
+            ..DEFAULT_MOB_BODY
+        };
+        const STAGGERED: MobBody = MobBody {
+            radius_m: 1.5,
+            offset_m: [0.0, -2.5],
+            half_line_m: [0.0, 0.5],
+            heights_m: Some([-1.506, 1.506]),
+        };
+        /// the echidna's
+        const POUNCE: MobBody = MobBody {
+            radius_m: 1.0,
+            heights_m: Some([3.0, 6.0]),
+            ..DEFAULT_MOB_BODY
+        };
+        const POUNCE_MS: u64 = 2_000;
+        const PLAYER_HEIGHT_M: f32 = 1.8;
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(ASSET))],
+        );
+        let creature = CreatureBody {
+            own: OWN,
+            named: vec![
+                ("Staggered".to_owned(), STAGGERED),
+                ("PounceAttack".to_owned(), POUNCE),
+            ],
+        };
+        mobs.set_bodies(Arc::new(MobBodies::new(
+            [],
+            [(lowercase_crc32(ID), creature)],
+        )));
+        mobs.set_cells(every);
+        mobs.tick(&[], 0, &Flat, 1);
+        let mob = mob_entity(0);
+        let scale = mobs.model_scale(mob);
+        let place = at(&mobs, 0);
+        let yaw = mobs.facing(mob);
+        let meets = |mobs: &Mobs, at_ms: u64, body: MobBody, on_ground: bool| {
+            let met = mobs
+                .bodies_facing(mob, place, yaw, at_ms)
+                .next()
+                .expect("its capsule");
+            let middle = body_centre(
+                place,
+                yaw.expect("a tree"),
+                body.offset_m.map(|metres| metres * scale),
+            );
+            assert!((met.radius_m - body.radius_m * scale).abs() < 1e-4);
+            assert!((met.x - middle.x).hypot(met.y - middle.y) < 1e-4);
+            assert_eq!(met.spans(place.z, place.z + PLAYER_HEIGHT_M), on_ground);
+        };
+        meets(&mobs, CLIP_MS, OWN, true);
+        let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {
+            panic!("a tree");
+        };
+        mind.wear(Some(0), CLIP_MS);
+        meets(&mobs, CLIP_MS - 1, OWN, true);
+        meets(&mobs, CLIP_MS, STAGGERED, true);
+        assert!((mobs.capsule(mob).radius_m - STAGGERED.radius_m * scale).abs() < 1e-4);
+        let middle = mobs.body_centre(mob, place);
+        assert!((middle.horizontal_distance(place) - 2.5 * scale).abs() < 1e-3);
+        let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {
+            panic!("a tree");
+        };
+        mind.wear(Some(1), POUNCE_MS);
+        meets(&mobs, POUNCE_MS, POUNCE, false);
     }
 
     #[test]

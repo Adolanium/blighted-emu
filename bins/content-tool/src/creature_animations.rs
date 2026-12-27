@@ -14,7 +14,7 @@ use std::path::Path;
 
 use nw_ai::data::FragmentLength;
 use nw_content::Tables;
-use nw_content::creature_animations::{CreatureRow, ReactionPace, Repulsor, tag_row};
+use nw_content::creature_animations::{CreatureRow, NamedBody, ReactionPace, Repulsor, tag_row};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
 use nw_content::player_attacks;
 use nw_content::spell_slices::SpellSlices;
@@ -81,8 +81,13 @@ const HEIGHT_FIELD: &str = "m_height";
 const AXIS_FIELD: &str = "m_axis";
 /// The offset of a shape from the entity's place (x right, y forward, z up).
 const SHAPE_OFFSET_FIELD: &str = "m_shapeOffset";
-/// The component's collider configs; each holds a shape and an offset as the component does.
+/// The component's collider configs; each holds a shape and an offset as the component does, and
+/// its name.
 const COLLIDER_CONFIGS_FIELD: &str = "m_characterColliderConfigs";
+const COLLIDER_CONFIG_NAME_FIELD: &str = "m_configId";
+/// how far each part of two axes that count as one may be apart. Inferred: the client's limit is
+/// set at its start, not read
+const SAME_AXIS: f32 = 1e-3;
 /// The prefix of the body collider filters (`AICharacterCollider_Lost`, ...).
 const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 /// The balls of a `CharacterComponent` that push a player off, and the fields of each: its middle
@@ -373,6 +378,8 @@ pub struct SliceMannequin {
     pub collider_offset_mm: Option<[i32; 2]>,
     /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The bodies that its clips put in its body's place ([`named_bodies`]).
+    pub named_bodies: Vec<NamedBody>,
     /// The balls that push a player off its body ([`repulsors`]).
     pub repulsors: Vec<Repulsor>,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
@@ -458,6 +465,7 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
     let default_tags = field(lowercase_crc32(DEFAULT_TAGS_FIELD))
         .map(|tags| tags.children.iter().filter_map(string_of).collect())
         .unwrap_or_default();
+    let body = body_collider(&all);
     Some(SliceMannequin {
         controller,
         grid,
@@ -465,9 +473,10 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         default_tags,
         main_hand: hand_item_in(&all, MAIN_HAND_SLOT),
         off_hand: hand_item_in(&all, OFF_HAND_SLOT),
-        collider_radius_mm: collider_radius_mm(&all),
-        collider_offset_mm: collider_offset_mm(&all),
-        collider_line_mm: collider_line_mm(&all),
+        collider_radius_mm: body.and_then(collider_radius_mm),
+        collider_offset_mm: body.and_then(collider_offset_mm),
+        collider_line_mm: body.and_then(collider_line_mm),
+        named_bodies: body.map(named_bodies).unwrap_or_default(),
         repulsors: repulsors(&all),
         skin_gatherable: skin_gatherable(&all),
         character: shown_character(&all),
@@ -662,10 +671,9 @@ fn skinnable(all: &[&Element]) -> bool {
             .any(|element| element.type_id == GATHERABLE_REMAINS_TYPE)
 }
 
-/// The capsule query shape of the body ([`body_shape`]) among the slice elements `all`.
-fn body_capsule<'a>(all: &[&'a Element]) -> Option<&'a Element> {
-    body_shape(all)?
-        .children
+/// The capsule query shape of `body`: a body collider or one of its configs.
+fn body_capsule(body: &Element) -> Option<&Element> {
+    body.children
         .iter()
         .filter(|child| child.name_crc == Some(SHAPES_FIELD_CRC))
         .flat_map(|shape| &shape.children)
@@ -687,21 +695,19 @@ fn whole_mm(metres: f32) -> i32 {
     (metres * MM_PER_M).round() as i32
 }
 
-/// The radius of the body's capsule among the slice elements `all`, mm: the capsule query shape
-/// of the body ([`body_capsule`]) of the component whose filter is an `AICharacterCollider` one
-/// (Observed in the build's
-/// creature slices: one such component each, a capsule of 0.5 m for the Lost, 0.7 m for an
-/// Ancient Guardian, 1.5 m for a large Angry Earth; the filters block the player's,
-/// `default.collisionfilters`).
-fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
-    let radius = child_named(body_capsule(all)?, RADIUS_FIELD)?
+/// The radius of the capsule of `body` ([`body_capsule`]), mm. Observed in the build's creature
+/// slices: one body collider each, a capsule of 0.5 m for the Lost, 0.7 m for an Ancient
+/// Guardian, 1.5 m for a large Angry Earth; its filter blocks the player's
+/// (`default.collisionfilters`).
+fn collider_radius_mm(body: &Element) -> Option<u32> {
+    let radius = child_named(body_capsule(body)?, RADIUS_FIELD)?
         .as_f32()
         .ok()?;
     u32::try_from(whole_mm(radius).max(0)).ok()
 }
 
-/// Half the middle line of the body's capsule on the ground plane among the slice elements
-/// `all`, mm (right, forward): its `m_height` along its `m_axis`, halved, of the axis's share on
+/// Half the middle line of the capsule of `body` ([`body_capsule`]) on the ground plane, mm
+/// (right, forward): its `m_height` along its `m_axis`, halved, of the axis's share on
 /// the ground plane; `None` for an upright capsule, or one without a height or an axis.
 ///
 /// Observed: 150 of the build's 925 creature slices lay their body along the ground (the earth
@@ -711,8 +717,8 @@ fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
 /// radius and the player's 0.41 m: 1.97 m), and not at its upright circle (1.41 m), where the
 /// server's body went on to; `m_height` is the middle line, as the player's capsule's is
 /// ([`nw_sim_core::character::PLAYER_CAPSULE_LINE_M`]).
-fn collider_line_mm(all: &[&Element]) -> Option<[i32; 2]> {
-    let capsule = body_capsule(all)?;
+fn collider_line_mm(body: &Element) -> Option<[i32; 2]> {
+    let capsule = body_capsule(body)?;
     let height = child_named(capsule, HEIGHT_FIELD)?.as_f32().ok()?;
     let axis = unit_axis(child_named(capsule, AXIS_FIELD)?.as_vec3().ok()?);
     let half = height * HALF;
@@ -761,41 +767,61 @@ fn body_collider<'a>(all: &[&'a Element]) -> Option<&'a Element> {
     })
 }
 
-/// The element that holds the shape and offset of the body among the slice elements `all`: the
-/// first of the body collider's configs, else the component itself. Observed: the client takes
-/// the config at the component's config index when it has configs, else the component's own
-/// shape (`FUN_141713140`: `+0x258 != +0x260` picks `configs[+0x278]`, 0x70 bytes each, shape
-/// at +0x38; else the shape at +0x188), and in 1,221 retail ledgers the own player stood outside
-/// the bear's one config (`Biped`, 1 m at its place) in every action, its quadruped ones too,
-/// while it stood inside the component's own capsule (0.55 m ahead) in 50 to 82% of the samples
-/// of its biped swipes (findings 2026-12-11, mob recheck). Inferred: the index stays 0; the
-/// bears' `ChangeCharacterCollider` clips name `Default`, which no config is.
-fn body_shape<'a>(all: &[&'a Element]) -> Option<&'a Element> {
-    let component = body_collider(all)?;
-    let configs_crc = lowercase_crc32(COLLIDER_CONFIGS_FIELD);
-    Some(
-        component
-            .children
-            .iter()
-            .find(|field| field.name_crc == Some(configs_crc))
-            .and_then(|configs| configs.children.first())
-            .unwrap_or(component),
-    )
+/// The bodies that the clips of the creature with body collider `component` put in the place of
+/// its own: its configs, by `m_configId`. Observed: with no config named `Default` the client adds
+/// one of the component's own shape and offset and starts with it (`FUN_14172ff40`); a
+/// `ChangeCharacterCollider` clip changes to the config it names (`FUN_142551580`,
+/// `FUN_141682930`). no slice of the build names one `Default`. Observed: 32 slices have one
+/// config; a player's middle stood inside a bear's own capsule in 41% of 1,105 retail places on
+/// two legs, and 0.41 m beyond it, the player's radius, in the lowest quarter of 1,492 on four
+/// (findings 2026-12-26, creature body by clip)
+fn named_bodies(component: &Element) -> Vec<NamedBody> {
+    child_named(component, COLLIDER_CONFIGS_FIELD)
+        .into_iter()
+        .flat_map(|configs| &configs.children)
+        .filter_map(|config| {
+            Some(NamedBody {
+                name: string_of(child_named(config, COLLIDER_CONFIG_NAME_FIELD)?)?,
+                radius_mm: collider_radius_mm(config)?,
+                offset_mm: collider_offset_mm(config),
+                line_mm: collider_line_mm(config),
+                heights_mm: collider_heights_mm(config)?,
+            })
+        })
+        .collect()
 }
 
-/// The ground-plane offset of the body's capsule from the creature's place among the slice
-/// elements `all`, mm (right, forward): the `m_shapeOffset` beside its shape ([`body_shape`];
-/// Observed in the build's creature slices: 0.2 m forward for the stag, 0.1 m for the grey wolf,
-/// -0.2 m for the lion; 185 slices set one). `None` without a body collider or without an
-/// offset on the ground plane.
-fn collider_offset_mm(all: &[&Element]) -> Option<[i32; 2]> {
-    let offset_crc = lowercase_crc32(SHAPE_OFFSET_FIELD);
-    let [right, forward, _] = body_shape(all)?
-        .children
-        .iter()
-        .find(|field| field.name_crc == Some(offset_crc))?
-        .as_vec3()
-        .ok()?;
+/// the lowest and the highest point of the capsule of `body` above the creature's place, mm.
+/// Observed: the client stands the capsule on the place and then adds the offset to it
+/// (`FUN_141698a30`: its middle is its radius and half its `m_height` up, its radius alone when its
+/// axis is x or y; `FUN_1416888e0` adds the offset). so the mammoth's `Staggered` body, whose axis
+/// leans a little, has its middle at the ground
+fn collider_heights_mm(body: &Element) -> Option<[i32; 2]> {
+    let capsule = body_capsule(body)?;
+    let metres = |field: &str| child_named(capsule, field)?.as_f32().ok();
+    let (radius, height) = (metres(RADIUS_FIELD)?, metres(HEIGHT_FIELD)?);
+    let half = height * HALF;
+    let axis = child_named(capsule, AXIS_FIELD).and_then(|axis| axis.as_vec3().ok());
+    let axis = unit_axis(axis.unwrap_or_default());
+    let lies = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].iter().any(|flat| {
+        flat.iter()
+            .zip(&axis)
+            .all(|(flat, part)| (flat - part).abs() <= SAME_AXIS)
+    });
+    let [_, _, up] = child_named(body, SHAPE_OFFSET_FIELD)
+        .and_then(|offset| offset.as_vec3().ok())
+        .unwrap_or_default();
+    let middle = up + radius + if lies { 0.0 } else { half };
+    let reach = radius + half * axis[2].abs();
+    Some([middle - reach, middle + reach].map(whole_mm))
+}
+
+/// The ground-plane offset of the capsule of `body` from the creature's place, mm (right,
+/// forward): the `m_shapeOffset` beside its shape (Observed in the build's creature slices: 0.2 m
+/// forward for the stag, 0.1 m for the grey wolf, -0.2 m for the lion; 185 slices set one). `None`
+/// without an offset on the ground plane.
+fn collider_offset_mm(body: &Element) -> Option<[i32; 2]> {
+    let [right, forward, _] = child_named(body, SHAPE_OFFSET_FIELD)?.as_vec3().ok()?;
     // An offset of a few metres.
     #[allow(clippy::cast_possible_truncation)]
     let mm = [right, forward].map(|metres| (metres * MM_PER_M).round() as i32);
@@ -1383,6 +1409,7 @@ pub fn build_rows(
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,
+            named_bodies: mannequin.named_bodies.clone(),
             repulsors: mannequin.repulsors.clone(),
             hit_volumes: mannequin
                 .character
@@ -1497,27 +1524,76 @@ pub(crate) mod tests {
         assert_eq!(repulsors(&[&body]), [], "a body without one");
     }
 
-    /// A body collider with a collider config takes the config's shape and offset, not its own
-    /// (the bear's: its own capsule 0.55 m ahead, its `Biped` config 1 m at its place).
+    /// A body collider keeps its own shape and offset beside its configs (the bear's: its own
+    /// capsule 0.55 m ahead, its `Biped` config 1 m at its place).
     #[test]
-    fn a_body_collider_with_a_config_is_its_first_config() {
+    fn a_body_collider_keeps_its_own_shape_beside_its_configs() {
         const OWN_RADIUS_M: f32 = 1.0;
         const OWN_AHEAD_M: f32 = 0.55;
         const CONFIG_RADIUS_M: f32 = 0.8;
         const CONFIG_AHEAD_M: f32 = -0.2;
+        const CONFIG_HEIGHT_M: f32 = 1.0;
         let own = collider(CHARACTER_COLLIDER_FILTER, OWN_RADIUS_M, OWN_AHEAD_M);
-        assert_eq!(collider_radius_mm(&[&own]), Some(1_000));
-        assert_eq!(collider_offset_mm(&[&own]), Some([0, 550]));
+        assert_eq!(named_bodies(&own), []);
+        let config = |name: &str, radius_m, ahead_m| {
+            let mut config = collider("", radius_m, ahead_m);
+            config.children.push(text(COLLIDER_CONFIG_NAME_FIELD, name));
+            config.children[1].children[0]
+                .children
+                .push(Element::with_value(
+                    lowercase_crc32(HEIGHT_FIELD),
+                    CONFIG_HEIGHT_M.to_be_bytes().to_vec(),
+                ));
+            config
+        };
         let mut configured = own.clone();
         configured.children.push(Element::with_children(
             lowercase_crc32(COLLIDER_CONFIGS_FIELD),
             vec![
-                collider("Biped", CONFIG_RADIUS_M, CONFIG_AHEAD_M),
-                collider("Second", OWN_RADIUS_M, OWN_AHEAD_M),
+                config("Biped", CONFIG_RADIUS_M, CONFIG_AHEAD_M),
+                config("Second", OWN_RADIUS_M, 0.0),
             ],
         ));
-        assert_eq!(collider_radius_mm(&[&configured]), Some(800));
-        assert_eq!(collider_offset_mm(&[&configured]), Some([0, -200]));
+        assert_eq!(collider_radius_mm(&configured), Some(1_000));
+        assert_eq!(collider_offset_mm(&configured), Some([0, 550]));
+        let body = |name: &str, radius_mm, offset_mm, top_mm| NamedBody {
+            name: name.to_owned(),
+            radius_mm,
+            offset_mm,
+            line_mm: None,
+            heights_mm: [0, top_mm],
+        };
+        assert_eq!(
+            named_bodies(&configured),
+            [
+                body("Biped", 800, Some([0, -200]), 2_600),
+                body("Second", 1_000, None, 3_000),
+            ]
+        );
+    }
+
+    /// a capsule stands on the creature's place and its offset lifts it: the echidna's pounce body,
+    /// a lying one, and the mammoth's `Staggered` one, which leans a little
+    #[test]
+    fn a_body_capsule_stands_on_the_place_and_its_offset_lifts_it() {
+        for (radius_m, height_m, axis, up_m, heights_mm) in [
+            (1.0_f32, 1.0_f32, [0.0, 0.0, 1.0], 3.0, [3_000, 6_000]),
+            (1.1, 2.0, [0.0, 90.0, 0.0], -0.5, [-500, 1_700]),
+            (1.5, 1.0, [0.0, 80.0, 1.0], -2.0, [-1_506, 1_506]),
+        ] {
+            let vec3 = |value: [f32; 3]| value.iter().flat_map(|part| part.to_be_bytes()).collect();
+            let mut body = collider(CHARACTER_COLLIDER_FILTER, radius_m, 0.0);
+            body.children[1].children[0].children.extend([
+                Element::with_value(
+                    lowercase_crc32(HEIGHT_FIELD),
+                    height_m.to_be_bytes().to_vec(),
+                ),
+                Element::with_value(lowercase_crc32(AXIS_FIELD), vec3(axis)),
+            ]);
+            body.children[2] =
+                Element::with_value(lowercase_crc32(SHAPE_OFFSET_FIELD), vec3([0.0, 0.0, up_m]));
+            assert_eq!(collider_heights_mm(&body), Some(heights_mm));
+        }
     }
 
     /// A body capsule laid along the creature gives half its middle line on the ground plane;
@@ -1544,17 +1620,17 @@ pub(crate) mod tests {
             body
         };
         assert_eq!(
-            collider_line_mm(&[&with_axis(Some([0.0, 1.0, 0.0]))]),
+            collider_line_mm(&with_axis(Some([0.0, 1.0, 0.0]))),
             Some([0, 450])
         );
         assert_eq!(
-            collider_line_mm(&[&with_axis(Some([0.0, 90.0, 0.0]))]),
+            collider_line_mm(&with_axis(Some([0.0, 90.0, 0.0]))),
             Some([0, 450]),
             "an axis of any length"
         );
-        assert_eq!(collider_line_mm(&[&with_axis(Some([0.0, 0.0, 1.0]))]), None);
-        assert_eq!(collider_line_mm(&[&with_axis(None)]), None);
-        assert_eq!(collider_radius_mm(&[&with_axis(None)]), Some(700));
+        assert_eq!(collider_line_mm(&with_axis(Some([0.0, 0.0, 1.0]))), None);
+        assert_eq!(collider_line_mm(&with_axis(None)), None);
+        assert_eq!(collider_radius_mm(&with_axis(None)), Some(700));
     }
 
     /// The body collider's offset ahead of the place, and the hit volume's.
@@ -2450,6 +2526,48 @@ mod install_tests {
         assert_eq!(wolf.collider_radius_mm, Some(700));
         assert_eq!(wolf.collider_offset_mm, Some([0, 100]));
         assert_eq!(wolf.collider_line_mm, Some([0, 450]));
+        assert_eq!(wolf.named_bodies, []);
         assert_eq!(mannequin(SAILOR).collider_line_mm, None);
+    }
+
+    /// Observed, build 25810808: the mammoth's own body is 1.1 m with half a line of 1 m at its
+    /// place, its `Staggered` one 1.5 m, 2.5 m behind it; the bear's own is 0.55 m ahead.
+    #[test]
+    fn the_install_gives_the_mammoth_and_the_bear_their_own_bodies() {
+        const MAMMOTH: &str = "slices/characters/mammoth.dynamicslice";
+        const BEAR: &str = "slices/characters/bear.dynamicslice";
+        let source = GameSource::open(&game_dir()).expect("game install");
+        let paths = HashSet::from([MAMMOTH.to_owned(), BEAR.to_owned()]);
+        let entries = read_entries(&source, &paths).expect("paks");
+        let mannequin = |path: &str| {
+            slice_mannequin(entries.get(path).expect("slice")).expect("a creature slice")
+        };
+        let mammoth = mannequin(MAMMOTH);
+        assert_eq!(mammoth.collider_radius_mm, Some(1_100));
+        assert_eq!(mammoth.collider_offset_mm, None);
+        assert_eq!(mammoth.collider_line_mm, Some([0, 1_000]));
+        assert_eq!(
+            mammoth.named_bodies,
+            [NamedBody {
+                name: "Staggered".to_owned(),
+                radius_mm: 1_500,
+                offset_mm: Some([0, -2_500]),
+                line_mm: Some([0, 500]),
+                heights_mm: [-1_506, 1_506],
+            }]
+        );
+        let bear = mannequin(BEAR);
+        assert_eq!(bear.collider_offset_mm, Some([0, 550]));
+        assert_eq!(bear.collider_line_mm, Some([0, 1_350]));
+        assert_eq!(
+            bear.named_bodies,
+            [NamedBody {
+                name: "Biped".to_owned(),
+                radius_mm: 1_000,
+                offset_mm: None,
+                line_mm: None,
+                heights_mm: [0, 4_000],
+            }]
+        );
     }
 }

@@ -18450,8 +18450,7 @@ pub(crate) mod tests {
                 nw_formats::objectstream::lowercase_crc32(TEST_MOB),
                 crate::mobs::MobBody {
                     radius_m: BIG_RADIUS_M,
-                    offset_m: [0.0; 2],
-                    half_line_m: crate::mobs::UPRIGHT,
+                    ..crate::mobs::DEFAULT_MOB_BODY
                 },
             )],
         )));
@@ -18489,8 +18488,8 @@ pub(crate) mod tests {
                         nw_formats::objectstream::lowercase_crc32(TEST_MOB),
                         crate::mobs::MobBody {
                             radius_m: RADIUS_M,
-                            offset_m: [0.0; 2],
                             half_line_m,
+                            ..crate::mobs::DEFAULT_MOB_BODY
                         },
                     )],
                 )));

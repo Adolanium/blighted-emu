@@ -3305,6 +3305,42 @@ mod tests {
         }
     }
 
+    /// a bear comes down at the end of its slam and its long body is on the player that stood at its
+    /// upright one. it pushes the player out bit by bit, never in one step
+    #[test]
+    fn a_body_that_a_clip_puts_on_a_player_pushes_it_out_slowly() {
+        const RECORDS: usize = 60;
+        const LEFT_M: f32 = 0.03;
+        const RADIUS_M: f32 = 1.0;
+        const TOUCH_M: f32 = RADIUS_M + PLAYER_RADIUS_M;
+        const AHEAD_M: f32 = 0.55;
+        const HALF_LINE_M: f32 = 1.35;
+        for side_m in [0.0, 0.05] {
+            // it looks at the player, along x
+            let upright = CharacterBody {
+                radius_m: RADIUS_M,
+                ..mob([-TOUCH_M, -side_m])
+            };
+            let long = CharacterBody {
+                radius_m: RADIUS_M,
+                half_line_m: [HALF_LINE_M, 0.0],
+                ..mob([AHEAD_M - TOUCH_M, -side_m])
+            };
+            let mut character = Character::new(origin());
+            let [x, y] = step_among(&mut character, &[upright], [0.0; 2]);
+            assert!(x.hypot(y) < 1e-4, "{x} {y}");
+            let mut left_m = TOUCH_M - side_m;
+            for record in 0..RECORDS {
+                let [x, y] = step_among(&mut character, &[long], [0.0; 2]);
+                let most_m = left_m * PUSH_OUT_PER_S * DT;
+                assert!(x.hypot(y) <= most_m + 1e-4, "{record}: {x} {y}");
+                left_m -= y;
+            }
+            // right on its middle line no side is the nearest
+            assert!(side_m <= 0.0 || left_m < LEFT_M, "{left_m}");
+        }
+    }
+
     /// a swing that its arc stopped at a mob's body is pushed out of it as far as a standing body,
     /// and stands still where it only touches it. ours stayed in it until the next swing (client
     /// trace of 2026-12-26, records 14599 to 14618: 0.23 m in our goat, no step for 0.6 s)

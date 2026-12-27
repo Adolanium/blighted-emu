@@ -906,12 +906,28 @@ impl MobLooks {
     /// The bodies of the creatures of `creatures`, and of each vitals id's own look
     /// ([`MobLooks::look`] without an asset).
     pub fn bodies(&self, creatures: &CreatureAnimations) -> crate::mobs::MobBodies {
-        let radius = |asset: &[u8; ASSET_ID_LEN]| {
+        let body = |asset: &[u8; ASSET_ID_LEN]| {
             let creature = creatures.get(asset)?;
-            Some(crate::mobs::MobBody {
-                radius_m: creature.collider_radius_m()?,
-                offset_m: creature.collider_offset_m(),
-                half_line_m: creature.collider_half_line_m(),
+            Some(crate::mobs::CreatureBody {
+                own: crate::mobs::MobBody {
+                    radius_m: creature.collider_radius_m()?,
+                    offset_m: creature.collider_offset_m(),
+                    half_line_m: creature.collider_half_line_m(),
+                    heights_m: None,
+                },
+                named: creature
+                    .named_bodies()
+                    .iter()
+                    .map(|named| {
+                        let body = crate::mobs::MobBody {
+                            radius_m: named.radius_m(),
+                            offset_m: named.offset_m(),
+                            half_line_m: named.half_line_m(),
+                            heights_m: Some(named.heights_m()),
+                        };
+                        (named.name.clone(), body)
+                    })
+                    .collect(),
             })
         };
         let vitals_ids: std::collections::BTreeSet<u32> = self
@@ -924,10 +940,10 @@ impl MobLooks {
         crate::mobs::MobBodies::new(
             creatures
                 .iter()
-                .filter_map(|(asset, _)| Some((*asset, radius(asset)?))),
+                .filter_map(|(asset, _)| Some((*asset, body(asset)?))),
             vitals_ids
                 .iter()
-                .filter_map(|vitals_id| Some((*vitals_id, radius(&look_asset(*vitals_id)?)?))),
+                .filter_map(|vitals_id| Some((*vitals_id, body(&look_asset(*vitals_id)?)?))),
         )
         .with_hit_volumes(by_look(
             creatures,
