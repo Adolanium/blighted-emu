@@ -47,7 +47,9 @@ use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
-use nw_content::tree_things::{BROUGHT_THINGS, TREE_THINGS, TreeThing, comes_as_a_thing};
+use nw_content::tree_things::{
+    BROUGHT_THINGS, LANDING_CREATURES, TREE_THINGS, TreeThing, comes_as_a_thing,
+};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::caf::Caf;
@@ -85,6 +87,7 @@ use crate::player_attacks::{
     root_motion, slice_flight,
 };
 use crate::source::GameSource;
+use crate::spell_slices::slice_paths as spell_slice_paths;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
@@ -126,6 +129,8 @@ pub const SERVER_PAK_ENV: &str = "NW_SERVER_PAK";
 pub(crate) const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
 /// The folder of the dynamic slices in the asset catalog.
 const SLICES_FOLDER: &str = "slices/";
+/// where the slices of the creatures and of their spells lie
+const CREATURE_SLICES: &str = "slices/characters/";
 /// The column of a damage table's row ids.
 const DAMAGE_ID_COLUMN: &str = "DamageID";
 /// The projectile component's slice to spawn where it hits.
@@ -1985,6 +1990,8 @@ pub fn build_ai_data(
         .chain(thinking_things().map(|thing| thing.slice.to_owned()))
         .collect();
     let mut brought: BTreeSet<String> = BROUGHT_THINGS.map(str::to_owned).into();
+    brought.extend(LANDING_CREATURES.map(str::to_owned));
+    brought.extend(things_of_spells(content));
     brought.retain(|path| slice_paths.insert(path.clone()));
     let slice_bytes = read_entries(source, &slice_paths.iter().cloned().collect())?;
     let mut slices: BTreeMap<String, SliceAi> = BTreeMap::new();
@@ -1997,11 +2004,11 @@ pub fn build_ai_data(
         };
         match slice_root(bytes) {
             Ok(root) => {
-                let mut slice = SliceAi::read(&root, &mut decoder, path)?;
                 // most brought things have no tree
-                if slice.trees.is_empty() && brought.contains(path) {
+                if brought.contains(path) && !names_a_tree(&root) {
                     continue;
                 }
+                let mut slice = SliceAi::read(&root, &mut decoder, path)?;
                 slice.weapon = weapon_item(&root);
                 slice.ammo = ammo_items(&root);
                 slice.character = slice_character(&root);
@@ -2799,6 +2806,18 @@ fn projectile_impact(
 /// the things that trees make and that have a tree of their own
 fn thinking_things() -> impl Iterator<Item = &'static TreeThing> {
     TREE_THINGS.iter().filter(|thing| thing.thinks)
+}
+
+/// the slices of the spells of `content` that lie with the creatures: those with a tree have a mind
+/// too, as the suns of Horus and of the scarab. those of the players lie with the weapons
+fn things_of_spells(content: &Tables) -> impl Iterator<Item = String> {
+    let slices = spell_slice_paths(content).into_values();
+    slices.filter(|path| path.starts_with(CREATURE_SLICES))
+}
+
+/// whether the slice `root` names a behaviour tree
+fn names_a_tree(root: &Element) -> bool {
+    first(root, TREE_ASSETS).is_some_and(|trees| !trees.children.is_empty())
 }
 
 /// The asset GUID of each of the dynamic slices `paths` in the asset catalog of `source`

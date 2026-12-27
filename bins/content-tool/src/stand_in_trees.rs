@@ -357,7 +357,7 @@ const FTUE_SCRIPTED_TREES: [&str; 3] = [
 /// one's Hercyne attacks (its base tree waits for an elemental phase), and the elemental one
 /// only runs at the target and destroys itself. In 16 retail fights they attacked 73 times
 /// (Observed); in play with these trees they never did.
-const SIBLING_TREES: [(&str, &str); 14] = [
+const SIBLING_TREES: [(&str, &str); 17] = [
     (
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base_overrides.behaviortree",
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base.behaviortree",
@@ -421,6 +421,22 @@ const SIBLING_TREES: [(&str, &str); 14] = [
         "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian_rturret.behaviortree",
         "sharedassets/ai/behaviortrees/seasons/season_04/season_04_ag_iceguardian/season_04_ag_iceguardian_rturret.behaviortree",
     ),
+    // the sleep cloud of the broodmother walks to its target, and nothing else (Observed: 121 cards
+    // in 981, 999 and 1018, 1.76 m/s; the `RunToTarget` of its slice is 1.75)
+    (
+        "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmothersleepcloud_base_behavior.behaviortree",
+        SWARM_TREE,
+    ),
+    // the sun and the razing beam of the scarab's world boss: their slices have the beams of the
+    // dungeon's, by the same names (Inferred: no recording has them)
+    (
+        "sharedassets/ai/behaviortrees/anubianscarab/worldboss/lotusscarab_worldboss_ability_ancient_sun_behavior.behaviortree",
+        "sharedassets/ai/behaviortrees/anubianscarab/lotusscarab_ability_ancient_sun_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/anubianscarab/worldboss/lotusscarab_worldboss_ability_razing_beam_behavior.behaviortree",
+        "sharedassets/ai/behaviortrees/anubianscarab/lotusscarab_ability_razing_beam_behavior.behaviortree",
+    ),
 ];
 
 /// Trees that start no attack until they find a thing which their encounter places, while trees
@@ -476,6 +492,43 @@ const BARREL_FIRES: [&str; 2] = [
     "AI_AdmiralBrute_BarrelFireDamage",
     "AI_AdmiralBrute_WorldBoss_BarrelFireDamage",
 ];
+/// the tree of the broodmother's eggs; `Server.pak` lacks it
+const EGG_TREE: &str = "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmotheregg_base_behavior.behaviortree";
+/// how often an egg sends a trigger.
+///
+/// Observed (1018, the 3135 of all eggs): one each 0.33 s, by the health of the egg alone; a hit
+/// takes it back to a lower one, and `HatchEgg` goes out once
+const EGG_TRIGGER_S: f32 = 0.33;
+/// the triggers of an egg, each above that share of its health, %. Observed: at 80.0 it is still the
+/// one of 70, and at 95.0 it does not hatch
+const EGG_GROWS: [(f32, &str); 5] = [
+    (60.0, "GrowthVisual60"),
+    (70.0, "GrowthVisual70"),
+    (80.0, "GrowthVisual80"),
+    (90.0, "GrowthVisual90"),
+    (95.0, "HatchEgg"),
+];
+/// its trigger below all of them
+const EGG_YOUNG: &str = "GrowthVisual50";
+
+/// the trees of the beam sources whose one beam goes on at once and stays on, with its aim mode;
+/// `Server.pak` lacks them.
+///
+/// Observed: 11 beams of the mammoth's (937, 971) aimed at a player (1), 5 of Imhotep's (658) walked
+/// after one (6)
+const BEAM_SOURCE_TREES: [(&str, i64); 2] = [
+    (
+        "sharedassets/ai/behaviortrees/simple_ai/beam_currentaitarget.behaviortree",
+        1,
+    ),
+    (
+        "sharedassets/ai/behaviortrees/quest_npcs/bs_msq_imhotep/imhotep_beam_tracking.behaviortree",
+        6,
+    ),
+];
+/// their beam
+const SOURCE_BEAM: &str = "Damage";
+
 /// what comes before a status effect in the key that a tree reads it by
 const STATUS_KEY_PREFIX: &str = "SE_";
 
@@ -575,6 +628,7 @@ fn no_standalone_attack(task: &str) -> bool {
 const BB_FULL_BODY_REACTION: &str = "Full_Body_Reaction";
 const BB_HAS_TARGET: &str = "Has_Target";
 const BB_TARGET_DIST: &str = "Target_Dist";
+const BB_HEALTH_PERCENT: &str = "Health_Percent";
 /// how many of the creatures that it called live
 const BB_MINION_COUNT: &str = "Minion_Count";
 /// the distance to whom the moves of a pick act on
@@ -631,7 +685,8 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 /// 4. Gives the seraph's torrent the walk of a ghost's swarm at its own speed ([`TORRENT_TREE`]).
 /// 5. Gives the archer of the baroness's memory its one move ([`MEMORY_ARCHER_TREE`]).
 /// 6. Gives the barrels of the admiral's world boss the tree of his others
-///    ([`WORLD_BARREL_TREE`]).
+///    ([`WORLD_BARREL_TREE`]), the eggs of the broodmother their growth ([`EGG_TREE`]) and the
+///    beam sources their one beam ([`BEAM_SOURCE_TREES`]).
 /// 7. For any remaining archetype whose grid holds at least one valid attack action for its
 ///    default tags, builds a stand-in tree from `Server.pak`'s `baseai/` sub-trees and the
 ///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
@@ -702,14 +757,9 @@ pub(crate) fn fill_missing_trees(
             filled += 1;
             continue;
         }
-        if first_path == TORRENT_TREE {
-            archetype.trees[0].tree = torrent_tree(decoder)?;
-            filled += usize::from(archetype.trees[0].tree.is_some());
-            continue;
-        }
-        if first_path == WORLD_BARREL_TREE {
-            archetype.trees[0].tree = world_barrel_tree(decoder)?;
-            filled += usize::from(archetype.trees[0].tree.is_some());
+        if let Some(tree_index) = gridless_tree(decoder, &first_path)? {
+            archetype.trees[0].tree = Some(tree_index);
+            filled += 1;
             continue;
         }
         let Some(grid) = grid else {
@@ -805,6 +855,129 @@ fn torrent_tree(decoder: &mut TreeDecoder) -> Result<Option<u32>, DecodeError> {
     nav.motion.sets_max_speed = true;
     let root = decoder.intern_node(walk)?;
     decoder.add_built_tree(TORRENT_TREE, root, 1).map(Some)
+}
+
+/// the tree at `path` that needs no move of a grid; `None` when it is none of these, or
+/// `Server.pak` lacks the tree that it is made of
+fn gridless_tree(decoder: &mut TreeDecoder, path: &str) -> Result<Option<u32>, DecodeError> {
+    if let Some((path, aim_mode)) = BEAM_SOURCE_TREES.iter().find(|(own, _)| *own == path) {
+        return beam_source_tree(decoder, path, *aim_mode).map(Some);
+    }
+    match path {
+        TORRENT_TREE => torrent_tree(decoder),
+        WORLD_BARREL_TREE => world_barrel_tree(decoder),
+        EGG_TREE => egg_tree(decoder).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// the tree of an egg of the broodmother: it tells how far it is, and hatches
+fn egg_tree(decoder: &mut TreeDecoder) -> Result<u32, DecodeError> {
+    let health = decoder.key(BB_HEALTH_PERCENT);
+    let mut steps = Vec::new();
+    let young = [(None, EGG_YOUNG)].into_iter();
+    let grows = EGG_GROWS
+        .iter()
+        .map(|(above, trigger)| (Some(*above), *trigger));
+    let mut ends = EGG_GROWS.iter().map(|(above, _)| *above);
+    for (above, trigger) in young.chain(grows) {
+        let name = decoder.intern(trigger);
+        let mut sends = decoder.intern_node(Node {
+            name,
+            utility: 0.0,
+            interruptable: true,
+            kind: NodeKind::TriggerEntity { trigger: name },
+        })?;
+        let until = ends.next();
+        if until.is_none() {
+            sends = decoder.intern_node(Node {
+                name,
+                utility: 0.0,
+                interruptable: true,
+                kind: NodeKind::CountLimiter {
+                    child: Some(sends),
+                    max: Param::literal(Value::Int(1)),
+                    count_on_success: true,
+                    count_on_failure: false,
+                },
+            })?;
+        }
+        let above = above.map(|above| cond_float(health, CompareOp::GreaterThan, above));
+        let until = until.map(|until| cond_float(health, CompareOp::LessThanOrEqual, until));
+        steps.push(decoder.intern_node(Node {
+            name,
+            utility: 0.0,
+            interruptable: true,
+            kind: NodeKind::BlackboardCondition {
+                child: Some(sends),
+                gates: Box::new(Gates {
+                    entry: ConditionGroup {
+                        any: false,
+                        conditions: above.into_iter().chain(until).collect(),
+                    },
+                    continuation: ConditionGroup::default(),
+                    interrupt: ConditionGroup::default(),
+                }),
+            },
+        })?);
+    }
+    let name = decoder.intern("");
+    let steps = decoder.intern_children(steps)?;
+    let picks = decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: true,
+        kind: NodeKind::Selector(steps),
+    })?;
+    let every = || Param::literal(Value::Float(EGG_TRIGGER_S));
+    let root = decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: true,
+        kind: NodeKind::FrequencyLimiter {
+            child: Some(picks),
+            min: every(),
+            max: every(),
+            stamp_on_success: true,
+            stamp_on_failure: false,
+        },
+    })?;
+    decoder.add_built_tree(EGG_TREE, root, 1)
+}
+
+/// the tree at `path` of a thing whose beam goes on with `aim_mode` and stays on
+fn beam_source_tree(
+    decoder: &mut TreeDecoder,
+    path: &str,
+    aim_mode: i64,
+) -> Result<u32, DecodeError> {
+    let name = decoder.intern(SOURCE_BEAM);
+    let kinds = [
+        NodeKind::SetBeam {
+            beam: name,
+            active: true,
+            aim_mode: Param::literal(Value::Int(aim_mode)),
+            lock_target: false,
+        },
+        NodeKind::Fake { indefinitely: true },
+    ];
+    let mut steps = Vec::new();
+    for kind in kinds {
+        steps.push(decoder.intern_node(Node {
+            name,
+            utility: 0.0,
+            interruptable: true,
+            kind,
+        })?);
+    }
+    let steps = decoder.intern_children(steps)?;
+    let root = decoder.intern_node(Node {
+        name,
+        utility: 0.0,
+        interruptable: true,
+        kind: NodeKind::Sequencer(steps),
+    })?;
+    decoder.add_built_tree(path, root, 1)
 }
 
 /// the tree of a barrel of the admiral's world boss: [`BARREL_TREE`] with its own fire; `None`
@@ -3793,6 +3966,101 @@ pub(crate) mod unit_tests {
             Param::literal(Value::Float(TORRENT_MPS))
         );
         assert!(own.motion.sets_max_speed);
+    }
+
+    /// Retail (1018, the triggers of three eggs with the health of each at that time)
+    #[test]
+    fn an_egg_tells_its_growth_and_hatches_above_95() {
+        const SENT: [(f64, &str); 9] = [
+            (50.0, "GrowthVisual50"),
+            (59.0, "GrowthVisual50"),
+            (62.0, "GrowthVisual60"),
+            (71.0, "GrowthVisual70"),
+            (80.0, "GrowthVisual70"),
+            (83.0, "GrowthVisual80"),
+            (92.0, "GrowthVisual90"),
+            (95.0, "GrowthVisual90"),
+            (98.0, "HatchEgg"),
+        ];
+        let mut decoder = TreeDecoder::default();
+        let tree = gridless_tree(&mut decoder, EGG_TREE).expect("nodes");
+        let (index, root) = decoder.tree_by_path(EGG_TREE).expect("its tree");
+        assert_eq!(tree, Some(index));
+        let trees = decoder.finish();
+        let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+        let NodeKind::FrequencyLimiter {
+            child: Some(picks), ..
+        } = kind(root.expect("a root"))
+        else {
+            panic!("its beat");
+        };
+        let NodeKind::Selector(steps) = kind(*picks) else {
+            panic!("its picks");
+        };
+        let first = usize::try_from(steps.first).expect("a child list");
+        let count = usize::try_from(steps.count).expect("a child list");
+        let steps = &trees.child_ids[first..first + count];
+        for (percent, trigger) in SENT {
+            let sent: Vec<&str> = steps
+                .iter()
+                .filter_map(|step| {
+                    let NodeKind::BlackboardCondition { child, gates } = kind(*step) else {
+                        panic!("a gate");
+                    };
+                    let open = gates.entry.conditions.iter().all(|condition| {
+                        let Some(Value::Float(bound)) = condition.right.value else {
+                            panic!("a share");
+                        };
+                        let bound = f64::from(bound);
+                        match condition.op {
+                            CompareOp::GreaterThan => percent > bound,
+                            _ => percent <= bound,
+                        }
+                    });
+                    let sends = match kind(child.expect("a trigger")) {
+                        NodeKind::CountLimiter { child, .. } => kind(child.expect("a trigger")),
+                        sends => sends,
+                    };
+                    let NodeKind::TriggerEntity { trigger } = sends else {
+                        panic!("a trigger");
+                    };
+                    open.then(|| trees.names[*trigger as usize].as_str())
+                })
+                .collect();
+            assert_eq!(sent, [trigger], "{percent}");
+        }
+    }
+
+    /// Retail: the beam of Imhotep's source walks after its player (658), the mammoth's aims at him
+    /// (937, 971)
+    #[test]
+    fn a_beam_source_has_its_beam_on_for_good() {
+        for (path, mode) in BEAM_SOURCE_TREES {
+            let mut decoder = TreeDecoder::default();
+            let tree = gridless_tree(&mut decoder, path).expect("nodes");
+            let beam = decoder.intern(SOURCE_BEAM);
+            let (index, root) = decoder.tree_by_path(path).expect("its tree");
+            assert_eq!(tree, Some(index));
+            let trees = decoder.finish();
+            let kind = |id: NodeId| &trees.nodes[usize::try_from(id).expect("a node")].kind;
+            let NodeKind::Sequencer(steps) = kind(root.expect("a root")) else {
+                panic!("its steps");
+            };
+            let first = usize::try_from(steps.first).expect("a child list");
+            assert_eq!(
+                *kind(trees.child_ids[first]),
+                NodeKind::SetBeam {
+                    beam,
+                    active: true,
+                    aim_mode: Param::literal(Value::Int(mode)),
+                    lock_target: false,
+                }
+            );
+            assert_eq!(
+                *kind(trees.child_ids[first + 1]),
+                NodeKind::Fake { indefinitely: true }
+            );
+        }
     }
 
     #[test]

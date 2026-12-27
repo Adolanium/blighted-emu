@@ -9,7 +9,9 @@
 //! 6.57 s and the point 6.0 s. the doom manager of Horus (962) had one id and one place for the
 //! whole fight, and 0.4 to 1.1 s after each end of his outro four dooms came. the sands of Imhotep
 //! (658) walked 5 to 14 m in 3 to 15 s. the homing shots of the angry earth naga (972, 1012, 868 and
-//! 955, 14 of them) walk too, and the poison trail behind each has the shot as its caster.
+//! 955, 14 of them) walk too, and the poison trail behind each has the shot as its caster. the sleep
+//! clouds of the broodmother come out of her shots (121 cards in 981, 999 and 1018): they walk at
+//! 1.76 m/s and stand 20.0 s.
 
 use std::sync::LazyLock;
 
@@ -35,7 +37,7 @@ pub struct TreeThing {
 }
 
 /// the things
-pub const TREE_THINGS: [TreeThing; 8] = [
+pub const TREE_THINGS: [TreeThing; 9] = [
     TreeThing {
         asset: 0x0d77_97ca_d7aa_5e21_b5bc_911d_fca1_a842_u128.to_be_bytes(),
         spell: "Tree_Naga_Corrupted_VentManager",
@@ -86,6 +88,13 @@ pub const TREE_THINGS: [TreeThing; 8] = [
         walks: true,
     },
     TreeThing {
+        asset: 0x7aa4_29ef_570f_535f_bca0_e336_1aab_1a05_u128.to_be_bytes(),
+        spell: "Tree_Hercyne_Broodmother_SleepCloud",
+        slice: "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_sleepcloud.dynamicslice",
+        thinks: true,
+        walks: true,
+    },
+    TreeThing {
         asset: 0xc2f1_dfc9_bbce_5448_9763_b08d_693e_5045_u128.to_be_bytes(),
         spell: "AI_Imhotep_Sands_Of_Fury",
         slice: "slices/characters/spellslices/imhotep/ai_imhotep_sands_of_fury.dynamicslice",
@@ -118,7 +127,8 @@ pub fn comes_as_a_thing(path: &str) -> bool {
 /// The vent gives `AI_Naga_Corrupted_Active_Vent` to each AI within 50 m while it stands (its
 /// `Apply_StatusEffect_To_Naga`), and its damage volume is in its slice. The managers have no time of
 /// their own. the numbers of the swarm are those of its slice, and so is the time of the homing
-/// shots (`Destroy_Delay`, 10.0 s).
+/// shots (`Destroy_Delay`, 10.0 s) and of the sleep cloud (20.0 s). the cloud has its effects in the
+/// areas of its slice.
 ///
 /// # Panics
 ///
@@ -133,6 +143,7 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
             swarm,
             homing,
             world_boss_homing,
+            sleep_cloud,
             _,
         ] = TREE_THINGS;
         let prefab = |thing: TreeThing| {
@@ -189,6 +200,12 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
                 "spell_prefab_path": prefab(world_boss_homing),
                 "end_on_caster_death": true,
                 "duration": 10_000,
+            },
+            {
+                "spell_id": sleep_cloud.spell,
+                "spell_prefab_path": prefab(sleep_cloud),
+                "end_on_caster_death": true,
+                "duration": 20_000,
             },
         ]);
         serde_json::from_value(rows).expect("the rows of the tree things fit SpellData")
@@ -366,14 +383,35 @@ pub const BROUGHT_THINGS: [&str; 140] = [
     "slices/items/weapons/ai/ai_swamp_archer_trap.dynamicslice",
 ];
 
-/// the creatures that a shot brings where it lands: the pedestal of the empress's pearl and the
-/// fiend of the swamp beast's egg.
+/// the creatures that a shot brings where it lands: the pedestals of the empress's pearls, the fiend
+/// of the swamp beast's egg, the void balls of the mammoths, the powder barrels of the admiral, the
+/// avalanchers, the eggs of the broodmother, the bones that bring adds and the missile of Echidna.
 ///
-/// Observed: 4 pedestals came with the start of her second phase and one more with each pearl
-/// that landed, 18 cards in 6 throws
-pub const LANDING_CREATURES: [&str; 2] = [
+/// Observed (retail cards):
+/// - 4 pedestals came with the start of the empress's second phase and one more with each pearl that
+///   landed, 18 in 6 throws.
+/// - 163 missiles stood 8.7 s, 84 eggs 12.8 to 14.6 s, 38 barrels 5.2 s, 7 void balls, 8 bones and 25
+///   avalanchers.
+pub const LANDING_CREATURES: [&str; 19] = [
     "slices/characters/dynasty_empress_solo_pearl_pedestal.dynamicslice",
     "slices/characters/trialboss/avarice/unstable_swamp_fiend_avarice.dynamicslice",
+    "slices/characters/dynasty_empress_pearl_pedestal.dynamicslice",
+    "slices/characters/worldboss/dynastyempress/dynasty_empress_world_pearl_pedestal.dynamicslice",
+    "slices/characters/spellslices/mammoth/mammoth_void_ball_normal_dg_firstlight_01.dynamicslice",
+    "slices/characters/spellslices/mammoth/mammoth_void_ball_empowered_dg_firstlight_01.dynamicslice",
+    "slices/characters/worldboss/mammoth_firstlight/wb_mammoth_fl_mahantaram_focus_void_ball.dynamicslice",
+    "slices/characters/worldboss/mammoth_firstlight/wb_mammoth_fl_mahantaram_focus_void_ball_empowered.dynamicslice",
+    "slices/characters/spellslices/admiralbrute/admiralbrute_blackpowder_destructable.dynamicslice",
+    "slices/characters/worldboss/admiralbrute/admiral_brute_worldboss_blackpowder_destructable.dynamicslice",
+    "slices/characters/avalancher_yeti.dynamicslice",
+    "slices/characters/avalancher_frostgrip.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_hercyne_egg.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_hercyne_egg_02.dynamicslice",
+    "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother_hercyne_egg_03.dynamicslice",
+    "slices/characters/spellslices/ancientguardian_heavyboss_bonethrow_spawner.dynamicslice",
+    "slices/characters/catacombsboss/ancientguardianheavy/catacombs_ancientguardianheavy_boss_bonethrow_spawner.dynamicslice",
+    "slices/characters/catacombsboss/ancientguardianheavy/catacombs_ancientguardianheavy_boss_bonethrow_spawner_noadds.dynamicslice",
+    "slices/characters/spellslices/hercyne_echidna/echidna_missile.dynamicslice",
 ];
 
 /// the creatures of an area spawner clip that our own code already brings, so their clips bring
@@ -390,7 +428,7 @@ pub fn is_brought_thing(path: &str) -> bool {
 
 /// whether a shot can bring `path` where it lands: a thing or one of [`LANDING_CREATURES`]
 pub fn comes_of_a_shot(path: &str) -> bool {
-    is_brought_thing(path) || LANDING_CREATURES.contains(&path)
+    comes_as_a_thing(path) || LANDING_CREATURES.contains(&path)
 }
 
 /// a tagged place that a tree of the game looks for and that no slice of the client holds

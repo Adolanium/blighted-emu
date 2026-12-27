@@ -293,7 +293,7 @@ mod tests {
     /// Retail (658): the six storms of Imhotep's sands walk by themselves, 15.0 s
     #[test]
     fn a_thing_that_walks_is_no_place_of_its_boss() {
-        const SANDS: TreeThing = TREE_THINGS[7];
+        const SANDS: TreeThing = TREE_THINGS[8];
         const LIVES_MS: u64 = 15_000;
         assert!(SANDS.walks && !MANAGER.walks && !POINT.walks);
         let imhotep = mob_entity(0);
