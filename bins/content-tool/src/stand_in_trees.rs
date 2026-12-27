@@ -555,6 +555,8 @@ fn no_standalone_attack(task: &str) -> bool {
 const BB_FULL_BODY_REACTION: &str = "Full_Body_Reaction";
 const BB_HAS_TARGET: &str = "Has_Target";
 const BB_TARGET_DIST: &str = "Target_Dist";
+/// how many of the creatures that it called live
+const BB_MINION_COUNT: &str = "Minion_Count";
 /// the distance to whom the moves of a pick act on
 const BB_ACTION_TARGET_DIST: &str = "Action_Target_Dist";
 /// A fact of our own trees: the times of the first moves run ([`first_round_times`]).
@@ -1358,15 +1360,15 @@ fn move_conditions(
         } else {
             CompareOp::Equal
         };
-        conditions.push(phases_ended(decoder, phase.key, op, i64::from(phase.ended)));
+        conditions.push(count_is(decoder, phase.key, op, i64::from(phase.ended)));
     }
     conditions
 }
 
-/// that the count of the ended phases of the key `key` is `op` to `count`
-fn phases_ended(decoder: &mut TreeDecoder, key: &str, op: CompareOp, count: i64) -> Condition {
+/// that the count `key` is `op` to `count`
+fn count_is(decoder: &mut TreeDecoder, key: &str, op: CompareOp, count: i64) -> Condition {
     Condition {
-        // no fact yet: no phase ended
+        // no fact yet: none, as no phase ended
         left: Param {
             key: Some(decoder.key(key)),
             value: Some(Value::Int(0)),
@@ -1378,13 +1380,13 @@ fn phases_ended(decoder: &mut TreeDecoder, key: &str, op: CompareOp, count: i64)
     }
 }
 
-/// `child` while `count` phases of the key `key` ended
+/// `child` while the count `key` (ended phases, living helpers) is `count`
 fn in_interlude(
     decoder: &mut TreeDecoder,
     child: NodeId,
     (key, count): (&str, i64),
 ) -> Result<NodeId, DecodeError> {
-    let conditions = vec![phases_ended(decoder, key, CompareOp::Equal, count)];
+    let conditions = vec![count_is(decoder, key, CompareOp::Equal, count)];
     let name = decoder.intern("InterludeGate");
     decoder.intern_node(Node {
         name,
@@ -1404,9 +1406,10 @@ fn in_interlude(
     })
 }
 
-/// the two moves of an interlude that stand before all other combat: in its phase, its start once
-/// and then its held move again and again, and after it its end once; and the count of their
-/// nodes. `None` when the creature cannot play one of its tasks
+/// the two moves of an interlude that stand before all other combat: in its phase, its start until
+/// it played to its end or its helpers came, and then its held move again and again, and after it
+/// its end once; and the count of their nodes. `None` when the creature cannot play one of its
+/// tasks
 fn interlude_moves(
     decoder: &mut TreeDecoder,
     archetype: &Archetype,
@@ -1426,7 +1429,7 @@ fn interlude_moves(
             kind: NodeKind::Cage(Box::new(cage_params(task, true, empty))),
         })
     };
-    let once = |decoder: &mut TreeDecoder, task: NameId| {
+    let once = |decoder: &mut TreeDecoder, task: NameId, cut_counts: bool| {
         let child = cage(decoder, task)?;
         decoder.intern_node(Node {
             name: task,
@@ -1436,11 +1439,12 @@ fn interlude_moves(
                 child: Some(child),
                 max: Param::literal(Value::Int(1)),
                 count_on_success: true,
-                count_on_failure: true,
+                count_on_failure: cut_counts,
             },
         })
     };
-    let enter = once(decoder, tasks[0])?;
+    let enter = once(decoder, tasks[0], false)?;
+    let enter = in_interlude(decoder, enter, (BB_MINION_COUNT, 0))?;
     let hold = cage(decoder, tasks[1])?;
     let ways = decoder.intern_children(vec![enter, hold])?;
     let name = decoder.intern("Interlude");
@@ -1451,10 +1455,10 @@ fn interlude_moves(
         kind: NodeKind::Selector(ways),
     })?;
     let during = in_interlude(decoder, during, (interlude.key, interlude.during))?;
-    let leave = once(decoder, tasks[2])?;
+    let leave = once(decoder, tasks[2], true)?;
     let after = in_interlude(decoder, leave, (interlude.key, interlude.during + 1))?;
-    // the two gates, the selector, the two limiters and the three moves
-    Ok(Some(([during, after], 8)))
+    // the three gates, the selector, the two limiters and the three moves
+    Ok(Some(([during, after], 9)))
 }
 
 /// `child` behind a cooldown of its own `name` and time, which a failed child does not start, with
@@ -3475,7 +3479,9 @@ pub(crate) mod unit_tests {
             panic!("the start, else the loop");
         };
         let first = usize::try_from(ways.first).expect("a child list");
-        assert!(once(trees.child_ids[first]));
+        let (enter, helpers) = gated(trees.child_ids[first]);
+        assert_eq!(helpers, Param::literal(Value::Int(0)), "until they came");
+        assert!(once(enter));
         assert!(matches!(
             node(trees.child_ids[first + 1]),
             NodeKind::Cage(_)

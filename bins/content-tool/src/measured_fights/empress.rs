@@ -24,7 +24,7 @@ pub struct Interlude {
     pub key: &'static str,
     /// the count of ended phases of the key in which it is held
     pub during: i64,
-    /// played once as it starts
+    /// played as it starts, until it played to its end or the creatures that it calls live
     pub enter: &'static str,
     /// played again and again
     pub hold: &'static str,
@@ -34,7 +34,8 @@ pub struct Interlude {
 
 const HER_TREE: &str = "sharedassets/ai/behaviortrees/dynasty_empress/soultrialversion/empress_solo_base_behavior.behaviortree";
 
-/// her wait for the pedestals
+/// her wait for the pedestals. retail: no one cuts its start in 5 fights. her slice gives her
+/// `AI_Stun_Immunity`, and none of its moves gives `AI_Enable_Stagger`
 const PEDESTALS: Interlude = Interlude {
     key: "Boss_Phase",
     during: 1,

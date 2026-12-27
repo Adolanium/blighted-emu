@@ -3508,6 +3508,39 @@ mod tests {
         assert_eq!(tasks, ["Alert", "Fidget", "Idle", "Fidget", "Idle"]);
     }
 
+    /// The trial's empress calls her pedestals 1.17 s into the start of her wait: a start that is
+    /// cut before that plays again, one that is cut after it does not.
+    #[test]
+    fn a_cut_call_plays_again_until_the_helpers_came() {
+        const CUT_MS: u64 = 500;
+        const PEDESTALS: i64 = 4;
+        for came in [false, true] {
+            let mut build = Build::default();
+            let enter = build.gore("Enter");
+            let once = build.node(NodeKind::CountLimiter {
+                child: Some(enter),
+                max: Param::literal(Value::Int(1)),
+                count_on_success: true,
+                count_on_failure: false,
+            });
+            let alone = build.gate("Minion_Count", CompareOp::Equal, 0.0, once);
+            let hold = build.idle("Hold");
+            let root = build.selector(&[alone, hold]);
+            let data = build.finish(root);
+            let mut world = TestWorld::default();
+            world.set(EngineKey::MinionCount, Value::Int(0));
+            let mut mob = brain(&data);
+            assert_eq!(run(&data, &mut mob, &mut world, CUT_MS), ["Enter"]);
+            if came {
+                world.set(EngineKey::MinionCount, Value::Int(PEDESTALS));
+            }
+            mob.interrupt(&Runtime::new(data.clone()), &world, &mut Vec::new());
+            let next = run(&data, &mut mob, &mut world, 5_000);
+            let wanted: &[&str] = if came { &["Hold"] } else { &["Enter", "Hold"] };
+            assert_eq!(next, wanted, "came: {came}");
+        }
+    }
+
     #[test]
     fn a_weighted_utility_selector_draws_by_weight_and_keeps_its_choice() {
         let mut build = Build::default();
