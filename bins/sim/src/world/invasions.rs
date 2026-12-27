@@ -1858,13 +1858,14 @@ mod tests {
     /// `InvasionDetectionVolume`, which meets `Structure`; its clip kills the bomber as it casts
     #[test]
     fn the_blast_of_a_dead_bomber_hurts_the_claim_once_through_its_armor() {
-        use nw_content::combat::MobSpell;
+        use nw_content::combat::SpellPlace;
         use nw_content::generated::SpellData;
         use nw_content::player_abilities::SpellRow;
         use nw_sim_core::{mob_hit, structure_armor_share};
 
         use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, test_data_of, test_source};
         use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
+        use crate::world::spell_areas::tests::mob_spell;
         const CLAIM_ARMOR: f64 = 1_162.0;
         const GEAR_SCORE: u32 = 500;
         const NEAR: [f32; 3] = [13_658.0, 6_298.0, 50.0];
@@ -1904,16 +1905,18 @@ mod tests {
                 "damage_table_row": TEST_MOB_ROW,
             }))
             .expect("a row");
-            let plain = SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None));
-            let spell = MobSpell {
-                row: SpellRow {
-                    structures,
-                    ..plain
-                },
-                flies: false,
-                table: None,
-                channel_s: None,
+            let plain = SpellRow::of_data(
+                &row,
+                None,
+                None,
+                [None, None],
+                (None, Vec::new(), Vec::new()),
+            );
+            let row = SpellRow {
+                structures,
+                ..plain
             };
+            let spell = mob_spell(row, false, SpellPlace::default());
             let at = Position {
                 x: place[0],
                 y: place[1],

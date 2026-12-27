@@ -16,32 +16,35 @@
 //!
 //! A creature's `CAGE-CastSpell` clip casts its spell row the same way
 //! ([`SimWorld::cast_mob_spells`]): its enemies are the players, its friends the mobs (its self
-//! heals and buffs). With `AIAimAtTarget` it opens on its target, within its `CastDistance`;
-//! a spell that flies (a `RangedAttackProfile`) opens when its projectile gets there at the
-//! clip's `ProjectileSpeed` (Inferred: the flight's own path is in the ranged attack database,
-//! which the sim does not read). Its damage row is a row of the creature's damage table, and it
-//! hits each player once, as a hit of the creature.
+//! heals and buffs). An area opens on the creature, at the offset of its row, and a ranged one
+//! (a `RangedAttackProfile`) with `AIAimAtTarget` on its target
+//! ([`nw_content::combat::SpellPlace`]). One that it throws flies there on its own ([`thrown`]).
+//! Its damage row is a row of the creature's damage table, and it hits each
+//! player once, as a hit of the creature.
 //!
 //! The areas of a mob's elite buffs run by their own rules ([`mob_buff_areas`]).
 
 mod mob_buff_areas;
 mod pulses;
+mod rain;
+mod thrown;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::combat::MobSpell;
 use nw_content::player_abilities::{SpellBlast, SpellRow};
-use nw_content::spell_slices::SpellSlice;
+use nw_content::spell_slices::{SliceHealth, SpellSlice};
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::rigid::{Quat, Rigid};
 use nw_messages::buildables::{NO_OWNER_KIND, OwnerIdentification};
 use nw_messages::spell_state::{NO_ATTACHMENT, SPELL_REF_LEN, SpellState};
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AssetId, BundleMember, CombatEffectMsg, DYNAMIC_SLICE_SUB_ID, FacetHeader,
     GdeMetadataReplicatedState, MemberState, PositionInTheWorldReplicatedState, Rotation,
-    ServerMessage, VitalsData, VitalsState, WorldPosition, facet_entity, facet_of_raw_id,
-    raw_id_of_entity,
+    ServerMessage, VitalsData, VitalsSlot0, VitalsState, WorldPosition, facet_entity,
+    facet_of_raw_id, raw_id_of_entity,
 };
 use nw_sim_core::character::yaw_axes;
 use nw_sim_core::{Position, mob_hit};
@@ -50,12 +53,16 @@ use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF
 use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
 use super::mob_shot::RowHit;
+use super::spell_walkers::born_walk;
 use super::status_effects::SpellGiver;
 use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
 use mob_buff_areas::BuffArea;
+use pulses::Inside;
+use rain::Rain;
+pub(super) use thrown::ThrownSpell;
 
 /// The radius of a spell row without one: its target only (Inferred: a point spell hits what is
 /// on the point).
@@ -89,7 +96,7 @@ pub(super) const PERMISSION_RULE: u8 = 1;
 /// its weapon's damage, [`SimWorld::spell_heal_base`]).
 pub(super) const NO_ARMOR_SHARE: f64 = 0.0;
 /// Milliseconds per second of a flight.
-const MS_PER_S: f32 = 1_000.0;
+pub(super) const MS_PER_S: f32 = 1_000.0;
 /// `slices/items/weapons/trap_bear_dmg.dynamicslice` asset id (retail `tempest_cardsurvey.txt`
 /// and `ability-instances.json`, `instance_type = 0`, max 2 per player).
 const TRAP_BEAR_DMG_ASSET: [u8; ASSET_ID_LEN] = [
@@ -116,55 +123,11 @@ const TRAP_STATIC_MEMBERS: &[&[u8]] = &[
         0x00, 0x00, 0x00,
     ],
 ];
-/// the health state a slice leaves out of its table row
-const UNFILLED_HEALTH: &str = "1:15";
-
-/// a slice with a health state of its own
-struct HealthFill {
-    asset: [u8; ASSET_ID_LEN],
-    /// the state as retail sent it
-    vitals: &'static [u8],
-    /// its health as a share of its caster's most health; `None`: the health of `vitals`
-    owner_share: Option<f32>,
-}
-
-const HEALTH_FILLS: [HealthFill; 2] = [
-    // `Musket_StickyBomb_Explosion`
-    HealthFill {
-        asset: 0xe9c6_f4bf_430f_5606_85da_813d_b306_cfdb_u128.to_be_bytes(),
-        vitals: STICKY_BLAST_VITALS,
-        owner_share: None,
-    },
-    // [`TOMB_SPELL`]
-    HealthFill {
-        asset: 0x9363_23a8_0c2d_52a4_b367_6921_668f_d72b_u128.to_be_bytes(),
-        vitals: TOMB_VITALS,
-        owner_share: Some(TOMB_HEALTH_SHARE),
-    },
-];
 /// the ice around a player (Entomb)
 const TOMB_SPELL: &str = "IceMagic_Spell_Entomb";
-/// `HealthOverride_PercentSpellOwnerMaxHealth` of its vitals row `IceMagicEntomb`. Observed
-/// (`06a_msq_10_talktospeaker`): 8426.865 health for a caster with 16853.73
-const TOMB_HEALTH_SHARE: f32 = 0.5;
 /// what the script tells the ice as the player leaves it (`FUN_141a6be60`, `FUN_142153810`) or
 /// bursts it (`FUN_141a67860`)
 const TOMB_ENDS: [&str; 2] = ["Cancel_Entomb", "Burst_Entomb"];
-/// the ice's health state (`Playthrough_Part_12` 219.129): 7042.172 health, level 60
-const TOMB_VITALS: &[u8] = &[
-    0x01, 0x0f, 0x01, 0xff, 0x45, 0xdc, 0x11, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xbf, 0xc5,
-    0xbb, 0x48, 0x25, 0xa6, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x45,
-    0xdc, 0x11, 0x61, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xb2, 0x67, 0xe8, 0x5f,
-    0x00, 0x00, 0x00, 0x3c, 0x1b, 0x83,
-];
-/// the health state on all 90 retail cards of the sticky bomb's blast (8 captures), but for the
-/// time of its birth: 16 health, level 1, vitals row `Trap`
-const STICKY_BLAST_VITALS: &[u8] = &[
-    0x01, 0x0f, 0x01, 0xff, 0x41, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xb3, 0xc5,
-    0x89, 0x7b, 0xe9, 0x53, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x41,
-    0x80, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xbe, 0x8f, 0x7f, 0x33,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x10,
-];
 /// How long a landed Musket bear trap stays armed on the ground (retail `inv_cards.txt`: 30.5 s).
 const TRAP_LIFETIME_MS: u64 = 30_000;
 /// Brief arming delay after the trap hits the ground before it can snap on an enemy.
@@ -229,20 +192,25 @@ pub(super) fn born_vitals(
         return None;
     };
     if let Some(health) = health {
-        // a share of a player's health, some thousands
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let most = health.ceil() as u16;
-        slot.health_amount = Some(health);
-        slot.health_max = Some(health);
-        slot.max_health = Some(most);
+        set_most_health(slot, health);
     }
     slot.vitals_data = Some(VitalsData::alive_since(server_ms));
     Some(member)
 }
 
+/// a thing's full `health` in its first state
+fn set_most_health(slot: &mut VitalsSlot0, health: f32) {
+    slot.health_amount = Some(health);
+    slot.health_max = Some(health);
+    // the field holds no more than its type, as a mob's
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let most = health.ceil() as u16;
+    slot.max_health = Some(most);
+}
+
 /// Who cast a spell area.
 #[derive(Debug, Clone, PartialEq)]
-enum AreaCaster {
+pub(super) enum AreaCaster {
     /// A player of this sim.
     Player {
         connection: ConnectionRef,
@@ -280,6 +248,8 @@ pub(super) struct SpellArea {
     caster: AreaCaster,
     /// What it moves with when its spell is `AttachToOwner`.
     holder: AreaHolder,
+    /// how far from there it hangs, m along the axes of the world
+    held_off_m: [f32; 3],
     /// The caster's number, the source of the effects.
     source: u64,
     spell: SpellRow,
@@ -302,6 +272,10 @@ pub(super) struct SpellArea {
     foes_in: Vec<Entity>,
     /// The yaw of the caster's look at the cast: the turn of its entity.
     yaw: f32,
+    /// its whole turn when it lies on a slope
+    turn: Option<Quat>,
+    /// what is left of its rain
+    rain: Option<Rain>,
     /// Its spell entity is in the world.
     shown: bool,
     /// The slot key of its spell entity, once spawned.
@@ -314,6 +288,12 @@ pub(super) struct SpellArea {
     impact: bool,
     /// What it is when a buff of its mob casts it; it runs by [`mob_buff_areas`] then.
     buff: Option<BuffArea>,
+    /// The targets in its volumes with a beat.
+    inside: Vec<Inside>,
+    /// The last pass of those volumes: when, and where the area was and how it was turned.
+    pulsed: Option<(u64, Rigid)>,
+    /// It goes as its mob dies ([`nw_content::combat::SpellPlace::ends_with_caster`]).
+    ends_with_caster: bool,
 }
 
 impl SpellArea {
@@ -368,6 +348,7 @@ impl SpellArea {
             ends_ms,
             ..area
         }
+        .with_rain()
     }
 
     /// The area of `spell` that the game mode casts at `centre` for `source` (the player it is
@@ -403,6 +384,7 @@ impl SpellArea {
         Self {
             caster,
             holder: AreaHolder::Caster,
+            held_off_m: [0.0; 3],
             source,
             spell: spell.clone(),
             parent: None,
@@ -415,12 +397,17 @@ impl SpellArea {
             players_in: Vec::new(),
             foes_in: Vec::new(),
             yaw,
+            turn: None,
+            rain: None,
             shown: false,
             entity: None,
             blast_hits: Vec::new(),
             ended: false,
             impact: false,
             buff: None,
+            inside: Vec::new(),
+            pulsed: None,
+            ends_with_caster: false,
         }
     }
 
@@ -430,6 +417,10 @@ impl SpellArea {
         Self {
             impact: true,
             shown: true,
+            spell: SpellRow {
+                pulses: Vec::new(),
+                ..self.spell
+            },
             ..self
         }
     }
@@ -526,24 +517,35 @@ pub(super) fn yaw_rotation(yaw: f32) -> Rotation {
     Rotation::of_quaternion([0.0, 0.0, half.sin(), half.cos()])
 }
 
-/// Where and when the spell `cast` of a mob at `at` opens at `now_ms`: on the mob, or with
-/// `AIAimAtTarget` on its target, no farther than the spell's `CastDistance`; a spell that
-/// `flies` opens when its projectile gets there.
-fn mob_spell_place(
-    at: Position,
-    cast: &SpellCast,
-    spell: &SpellRow,
-    flies: bool,
-    now_ms: u64,
-) -> (Position, u64) {
-    let aimed = cast
-        .target
-        .filter(|_| cast.aim && spell.target_types.as_deref() != Some(SELF_TARGET));
+/// `offset_m` (right, along the look, up) from `at` for a look along `yaw`.
+fn beside(at: Position, yaw: f32, [right_m, ahead_m, up_m]: [f32; 3]) -> Position {
+    let (forward, right) = yaw_axes(yaw);
+    Position {
+        x: at.x + right[0] * right_m + forward[0] * ahead_m,
+        y: at.y + right[1] * right_m + forward[1] * ahead_m,
+        z: at.z + up_m,
+    }
+}
+
+/// Where the spell `cast` of a mob at `at` that looks along `yaw` opens: on
+/// the mob ([`nw_content::combat::SpellPlace::on_caster`]), or with `AIAimAtTarget` on its target,
+/// each with the offset of the spell: a ranged one however far, any other no farther than its
+/// `CastDistance`. Observed (retail, about 3,900 casts of 63 spells with a ranged attack and no
+/// flight): each opens at once, 0 ms later for each metre.
+fn mob_spell_place((at, yaw): (Position, f32), cast: &SpellCast, spell: &MobSpell) -> Position {
+    let place = |from: Position| beside(from, yaw, spell.place.offset_m);
+    let aimed = cast.target.filter(|_| {
+        cast.aim && !spell.place.on_caster && spell.row.target_types.as_deref() != Some(SELF_TARGET)
+    });
     let Some((_, target_at)) = aimed else {
-        return (at, now_ms);
+        return place(at);
     };
     let distance = at.horizontal_distance(target_at);
+    if spell.ranged {
+        return place(target_at);
+    }
     let reach = spell
+        .row
         .cast_distance_m
         .filter(|reach| *reach > 0.0)
         .map_or(distance, |reach| reach.min(distance));
@@ -557,23 +559,17 @@ fn mob_spell_place(
     } else {
         target_at
     };
-    if !flies || cast.speed_mps <= 0.0 {
-        return (centre, now_ms);
-    }
-    // A flight of a few seconds.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a flight of a few seconds"
-    )]
-    let flight_ms = (reach / cast.speed_mps * MS_PER_S).round() as u64;
-    (centre, now_ms.saturating_add(flight_ms))
+    place(centre)
 }
 
-/// The caster id of a spell state: the raw id of entity `number`, then its entity id, the raw
-/// id's first half, big-endian (Observed: retail `c86f8015f81f3a19 ... 193a1ff815806fc8`).
+/// The caster id of a spell state: that of entity `number` ([`spell_ref`]).
 pub(super) fn caster_ref(number: u64) -> [u8; SPELL_REF_LEN] {
-    let raw = raw_id_of_entity(number);
+    spell_ref(raw_id_of_entity(number))
+}
+
+/// An entity in a spell state: its raw id `raw`, then its entity id, the raw id's first half,
+/// big-endian (Observed: retail `c86f8015f81f3a19 ... 193a1ff815806fc8`).
+fn spell_ref(raw: [u8; RAW_ID_LEN]) -> [u8; SPELL_REF_LEN] {
     let mut caster = [0; SPELL_REF_LEN];
     caster[..RAW_ID_LEN].copy_from_slice(&raw);
     let (entity, _) = raw.split_at(SPELL_REF_LEN - RAW_ID_LEN);
@@ -594,12 +590,12 @@ const fn spell_card(slice: &SpellSlice, gde_ref: [u8; RAW_ID_LEN]) -> GdeMetadat
     }
 }
 
-/// The state of spell `spell` that `caster` casts at `start`, facing `yaw`.
-fn spell_state(spell: u32, (start, yaw): (WorldPosition, f32), caster: u64) -> SpellState {
+/// The state of spell `spell` that `caster` casts at `start`, turned `turn`.
+fn spell_state(spell: u32, (start, turn): (WorldPosition, Rotation), caster: u64) -> SpellState {
     SpellState {
         spell: Some(spell),
         start: Some(start),
-        start_rotation: Some(yaw_rotation(yaw)),
+        start_rotation: Some(turn),
         attachment: Some(NO_ATTACHMENT),
         caster: Some(caster_ref(caster)),
         radius_scale: Some(RADIUS_SCALE),
@@ -607,9 +603,10 @@ fn spell_state(spell: u32, (start, yaw): (WorldPosition, f32), caster: u64) -> S
     }
 }
 
-/// The live states of a spell entity of `slice`: the spell's, and its place and ownership when
-/// the slice has them. Retail: the same place and turn as the spell state's start (the upgraded
-/// Flail Slam, 59 of 59 groups of the survey).
+/// The live states of a spell entity of `slice`: the spell's, and its place and the ownership of
+/// `owner` when the slice has them. Retail: the same place and turn as the spell state's start (the
+/// upgraded Flail Slam, 59 of 59 groups of the survey), and nobody's ownership on the things of a
+/// mob (10,345 of 10,345 cards that hold one).
 fn spell_members(
     slice: &SpellSlice,
     state: SpellState,
@@ -620,20 +617,20 @@ fn spell_members(
         rotation: state.start_rotation,
         scale: None,
     };
-    let owned = owner.map(|owner| {
-        let mut ownership = unowned(PERMISSION_RULE, "");
-        ownership.owner = Some(owner);
-        MemberState::Ownership(ownership)
-    });
+    let mut ownership = unowned(PERMISSION_RULE, "");
+    ownership.owner = owner.or(ownership.owner);
     let of = |component: Option<u64>, state: Option<MemberState>| {
         component
             .zip(state)
             .map(|(component, state)| BundleMember { component, state })
     };
     [
-        of(Some(slice.spell_component), Some(MemberState::Spell(state))),
+        of(slice.spell_component, Some(MemberState::Spell(state))),
         of(slice.position_component, Some(MemberState::Position(place))),
-        of(slice.ownership_component, owned),
+        of(
+            slice.ownership_component,
+            Some(MemberState::Ownership(ownership)),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -652,8 +649,7 @@ fn rest_states(slice: &SpellSlice) -> Option<Vec<BundleMember>> {
 impl SimWorld {
     /// Shows the tutorial player `entity` the spell `spell` that mob `mob` casts at its place, as
     /// cast `cast`. It only shows: the mob is the player's own, its script moves the player, and
-    /// the other players of the tutorial do not see it. The mob has no ownership state for it, as
-    /// for its area spells.
+    /// the other players of the tutorial do not see it.
     pub(super) fn show_tutorial_cast(
         &mut self,
         entity: Entity,
@@ -674,7 +670,7 @@ impl SimWorld {
         let (Some(at), Some(mut player)) = (at, self.world.get_mut::<Player>(entity)) else {
             return;
         };
-        let mut states = spell_members(slice, spell_state(crc, (at, yaw), mob), None);
+        let mut states = spell_members(slice, spell_state(crc, (at, yaw_rotation(yaw)), mob), None);
         states.extend(rest);
         let card = spell_card(slice, cast_gde_ref(player.number, cast));
         player.tutorial_view.show_cast(cast, card, states);
@@ -683,9 +679,17 @@ impl SimWorld {
     /// Casts the spells the mobs' `CAGE-CastSpell` clips cast this tick: each opens its area
     /// ([`mob_spell_place`]), which hits with the table of
     /// [`nw_content::combat::CombatData::mob_spell_table`]. A spell name without a row is left
-    /// out (Observed: 21 of the 765 names of the creature clips have none).
+    /// out (Observed: 21 of the 765 names of the creature clips have none). A spell that opens on
+    /// the mob opens once, however many targets the cast has.
     pub(super) fn cast_mob_spells(&mut self, now_ms: u64) {
-        for (mob, cast) in self.mobs.take_casts() {
+        let casts = self.mobs.take_casts();
+        self.open_mob_casts(casts, now_ms);
+    }
+
+    /// Opens the areas of `casts` (mob, cast) of one tick.
+    fn open_mob_casts(&mut self, casts: Vec<(u64, SpellCast)>, now_ms: u64) {
+        let mut on_caster = Vec::new();
+        for (mob, cast) in casts {
             let Some(spell) = self.combat.data.spell_by_id(&cast.spell).cloned() else {
                 tracing::debug!(mob, spell = %cast.spell, "mob spell without a row");
                 continue;
@@ -693,9 +697,28 @@ impl SimWorld {
             let Some(state) = self.mobs.get(mob) else {
                 continue;
             };
-            let (centre, starts_ms) =
-                mob_spell_place(state.position, &cast, &spell.row, spell.flies, now_ms);
-            self.cast_mob_spell(mob, &spell, cast.table.as_deref(), (centre, starts_ms));
+            let at = state.position;
+            if spell.place.on_caster {
+                let own = (mob, spell.row.id.clone());
+                if on_caster.contains(&own) {
+                    continue;
+                }
+                on_caster.push(own);
+            }
+            let yaw = self.mobs.facing(mob).unwrap_or_default();
+            if spell.row.thrown.is_some() {
+                self.throw_mob_spell((mob, at, yaw), &spell, &cast, now_ms);
+                continue;
+            }
+            let place = (mob_spell_place((at, yaw), &cast, &spell), now_ms);
+            let Some(area) = self.mob_spell_area(mob, &spell, cast.table.as_deref(), place) else {
+                continue;
+            };
+            let target = cast.target.filter(|_| spell.place.on_target);
+            self.open_spell_area(match target {
+                Some((target, _)) => area.held_by(AreaHolder::Target(target)),
+                None => area,
+            });
         }
     }
 
@@ -730,14 +753,13 @@ impl SimWorld {
             .data
             .mob_spell_table(table, spell)
             .map(str::to_owned);
-        Some(SpellArea::of_mob(
-            mob,
-            table,
-            &spell.row,
-            (centre, yaw),
-            starts_ms,
-            hit_amount,
-        ))
+        let area = SpellArea::of_mob(mob, table, &spell.row, (centre, yaw), starts_ms, hit_amount);
+        // one that its death casts stays
+        let ends = spell.place.ends_with_caster && self.mob_lives(mob);
+        Some(SpellArea {
+            ends_with_caster: ends || area.ends_with_caster,
+            ..area
+        })
     }
 
     /// Where the owner of `area` stands now: the body its shot stuck to ([`AreaHolder`]), else
@@ -766,6 +788,32 @@ impl SimWorld {
         Some(self.world.get::<Body>(entity)?.motion.position())
     }
 
+    /// The entity that `area` hangs on, by number. Observed (retail spell states): 7,798 of the 7,824
+    /// areas of mobs with `AttachToOwner` name theirs, and 129,345 of the 130,145 of players.
+    fn area_owner(&self, area: &SpellArea) -> Option<u64> {
+        if area.buff.as_ref().is_some_and(BuffArea::hangs_on_mob) {
+            return Some(area.source);
+        }
+        if !area.spell.attach_to_owner {
+            return None;
+        }
+        match area.holder {
+            AreaHolder::Caster => Some(area.source),
+            AreaHolder::Target(target) => Some(target),
+            AreaHolder::Friend(bits) => {
+                let friend = self.world.get::<Player>(Entity::from_bits(bits))?;
+                Some(friend.number)
+            }
+            AreaHolder::Level => None,
+        }
+    }
+
+    /// the centre of the area whose spell entity is `number`
+    pub(super) fn area_centre_of(&self, number: u64) -> Option<Position> {
+        let area = |area: &&SpellArea| area.entity == Some(number);
+        self.spell_areas.iter().find(area).map(|area| area.centre)
+    }
+
     /// Opens `area`; it takes effect from its start ([`SimWorld::tick_spell_areas`]).
     pub(super) fn open_spell_area(&mut self, area: SpellArea) {
         tracing::debug!(
@@ -789,9 +837,16 @@ impl SimWorld {
         let mut results = Vec::new();
         let mut open = Vec::new();
         let mut evicted = Vec::new();
+        self.step_spell_walkers(now_ms);
+        self.throw_rains(now_ms);
+        self.tick_thrown_spells(now_ms);
         for mut area in std::mem::take(&mut self.spell_areas) {
             if now_ms < area.starts_ms {
                 open.push(area);
+                continue;
+            }
+            if area.entity.is_some_and(|number| self.thing_broke(number)) {
+                self.clear_area(&area, &area.mobs_in, &area.players_in);
                 continue;
             }
             if area.buff.is_some() {
@@ -800,9 +855,16 @@ impl SimWorld {
                 }
                 continue;
             }
+            let mob_gone =
+                matches!(area.caster, AreaCaster::Mob { .. }) && !self.mob_lives(area.source);
+            let goes_on = area.pulses_end_ms().is_none() && !area.spell.pulses.is_empty();
+            if mob_gone && (area.ends_with_caster || goes_on) {
+                self.end_mob_area(&area, now_ms);
+                continue;
+            }
             if !area.shown {
                 area.shown = true;
-                if let Some(spawned) = self.spawn_spell_entity(&area) {
+                if let Some(spawned) = self.spawn_spell_entity(&area, now_ms) {
                     area.entity = Some(spawned.number);
                     evicted.extend(spawned.evicted);
                 }
@@ -810,12 +872,22 @@ impl SimWorld {
             if area.spell.attach_to_owner
                 && let Some(at) = self.area_owner_at(&area)
             {
-                area.centre = at;
+                let [east_m, north_m, up_m] = area.held_off_m;
+                area.centre = Position {
+                    x: at.x + east_m,
+                    y: at.y + north_m,
+                    z: at.z + up_m,
+                };
+            }
+            if let Some((at, yaw)) = area.entity.and_then(|number| self.spell_walker_at(number)) {
+                (area.centre, area.yaw) = (at, yaw);
             }
             if !area.ended {
                 results.extend(self.area_pass(&mut area, now_ms));
             }
             results.extend(self.blast_pass(&mut area, now_ms));
+            self.touch_pass(&mut area, now_ms);
+            results.extend(self.pulse_pass(&mut area, now_ms));
             if !area.ended && now_ms >= area.ends_ms {
                 area.ended = true;
                 if area.spell.lasting_ms().is_some() && area.spell.clear_on_end {
@@ -823,13 +895,16 @@ impl SimWorld {
                     self.clear_area(&area, &[], &area.foes_in);
                 }
             }
-            if !area.ended || now_ms < area.blasts_end_ms() {
+            if !area.ended || now_ms < area.blasts_end_ms() || !area.pulses_over(now_ms) {
                 open.push(area);
+            } else if let Some(number) = area.entity.filter(|_| !area.spell.pulses.is_empty()) {
+                self.keep_spell_entity(number, now_ms);
             }
         }
         self.spell_areas = open;
         results.extend(self.tick_placed_traps(now_ms));
         results.extend(self.tick_pylons(now_ms));
+        self.tick_spell_things(now_ms);
         self.end_evicted_instances(&evicted, now_ms);
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_entities)
             .into_iter()
@@ -837,12 +912,22 @@ impl SimWorld {
         self.spell_entities = kept;
         for (number, _) in gone {
             self.stations.remove_camp(number);
+            self.spell_things.retain(|thing| thing.number() != number);
+            self.drop_spell_walker(number);
             let mut players = self.world.query::<&mut Player>();
             for mut player in players.iter_mut(&mut self.world) {
                 player.abilities.instances.gone(number);
             }
         }
         results
+    }
+
+    /// The mob of `area` is dead: the area and its effects go.
+    fn end_mob_area(&mut self, area: &SpellArea, now_ms: u64) {
+        self.clear_area(area, &area.mobs_in, &area.players_in);
+        if let Some(number) = area.entity {
+            self.keep_spell_entity(number, now_ms);
+        }
     }
 
     /// Ends now the areas and the spell entities in `evicted`: the oldest ability instances of
@@ -1043,23 +1128,68 @@ impl SimWorld {
             .evicted
     }
 
-    /// the live states of `slice` (its `unfilled`); `None` when one of them is not known
-    fn unfilled_states(&self, area: &SpellArea, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
-        if slice.unfilled.is_empty() {
-            return Some(Vec::new());
+    /// the live states of `slice`; `None` when one of them is not known
+    fn live_states(&self, area: &SpellArea, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
+        if !slice.unfilled.is_empty() {
+            return None;
         }
-        let fill = HEALTH_FILLS
-            .iter()
-            .find(|fill| fill.asset == slice.asset && slice.unfilled == [UNFILLED_HEALTH])?;
-        let health = match (fill.owner_share, &area.caster) {
-            (None, _) => None,
-            (Some(share), AreaCaster::Player { entity, .. }) => {
-                let most = self.world.get::<Vitals>(*entity)?.health.max();
-                Some(amount_of(most) * share)
-            }
-            (Some(_), AreaCaster::Mob { .. } | AreaCaster::GameMode) => return None,
+        let health = match &slice.health {
+            Some(health) => Some(self.born_health(area, health)?),
+            None => None,
         };
-        born_vitals(fill.vitals, health, self.server_ms).map(|vitals| vec![vitals])
+        let walk = born_walk(slice, area.centre, area.yaw);
+        Some(health.into_iter().chain(walk).collect())
+    }
+
+    /// the first `health` of the thing of `area`: a share of its caster's most health, or that of
+    /// its row at its level. Observed (1,150 retail cards of mobs' things): it has the level of its
+    /// row, and its caster's when that one stands above the level of its own row
+    /// (`AI_Evil_Knight_Fire_Champion_Eruption`: 481,440 at 66, 652,110 at 75)
+    fn born_health(&self, area: &SpellArea, health: &SliceHealth) -> Option<BundleMember> {
+        let most = match &area.caster {
+            AreaCaster::Player { entity, .. } => self.world.get::<Vitals>(*entity)?.health.max(),
+            AreaCaster::Mob { .. } => self.mobs.get(area.source)?.health.max(),
+            AreaCaster::GameMode => 0,
+        };
+        let share = health.owner_share.filter(|_| most > 0);
+        let own = share.map(|share| amount_of(most) * share);
+        let mut member = born_vitals(&health.state, own, self.server_ms)?;
+        if let MemberState::Vitals(VitalsState {
+            slot_0: Some(slot), ..
+        }) = &mut member.state
+            && share.is_none()
+            && let (Some(row), Some(level)) = (slot.vitals_id, slot.vitals_level)
+        {
+            let level = self.thing_level(area, level);
+            slot.vitals_level = Some(level);
+            if let Some(full) = self.mobs.full_health_of(row, level) {
+                set_most_health(slot, amount_of(self.mutated_health(row, full)));
+            }
+        }
+        Some(member)
+    }
+
+    /// the level of the thing of `area`, whose row says `own`
+    fn thing_level(&self, area: &SpellArea, own: u32) -> u32 {
+        self.mobs
+            .raised_level(area.source)
+            .map_or(own, |raised| raised.max(own))
+    }
+
+    /// the base damage of the vitals row of the thing of `area`
+    fn thing_damage(&self, area: &SpellArea) -> Option<u32> {
+        let spell = lowercase_crc32(&area.spell.id);
+        let slice = self.content.spell_slices.of(area.parent, spell)?;
+        let born = born_vitals(&slice.health.as_ref()?.state, None, self.server_ms)?;
+        let MemberState::Vitals(vitals) = born.state else {
+            return None;
+        };
+        let slot = vitals.slot_0?;
+        let level = self.thing_level(area, slot.vitals_level?);
+        let attack = self.mobs.attack_of(slot.vitals_id?, level)?;
+        // whole points
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(attack.base_damage as u32)
     }
 
     /// the script of `owner` tells the ice around it the message of CRC-32 `message`: the ice
@@ -1084,10 +1214,10 @@ impl SimWorld {
     /// Spawns the spell entity of `area`, when its spell has a slice that the server can fill
     /// and its caster is here; a player's entity of a typed slice is tracked as an ability
     /// instance ([`SimWorld::track_ability_instance`]).
-    fn spawn_spell_entity(&mut self, area: &SpellArea) -> Option<SpawnedEntity> {
+    fn spawn_spell_entity(&mut self, area: &SpellArea, now_ms: u64) -> Option<SpawnedEntity> {
         let spell = lowercase_crc32(&area.spell.id);
         let slice = self.content.spell_slices.of(area.parent, spell).cloned()?;
-        let Some(mut states) = self.unfilled_states(area, &slice) else {
+        let Some(mut states) = self.live_states(area, &slice) else {
             tracing::debug!(
                 spell = %area.spell.id,
                 unfilled = ?slice.unfilled,
@@ -1095,11 +1225,26 @@ impl SimWorld {
             );
             return None;
         };
+        let born = states.first().cloned();
         states.extend(rest_states(&slice)?);
         let until_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
+        // the end of its volumes with a beat takes it down
+        let until_ms = if area.spell.pulses.is_empty() {
+            until_ms
+        } else {
+            u64::MAX
+        };
         let spawned = self.place_spell_entity(area, &slice, states, until_ms)?;
+        if let Some(health) = &slice.health {
+            let caster = (area.caster.clone(), area.centre);
+            self.add_spell_thing(caster, &spawned, (health, born));
+        }
+        if !area.spell.attach_to_owner {
+            let place = (area.centre, area.yaw);
+            self.add_spell_walker(spawned.number, &slice, place, now_ms);
+        }
         if SIPHON_SLICES.contains(&slice.asset) {
             self.spawn_siphon(area, facet_of_raw_id(&spawned.raw_id));
         }
@@ -1133,7 +1278,6 @@ impl SimWorld {
     ) -> Option<SpawnedEntity> {
         let spell = lowercase_crc32(&area.spell.id);
         let start = WorldPosition::from_metres(area.centre.x, area.centre.y, area.centre.z)?;
-        // A mob's spell has no owner (Inferred: the ownership names a player's character).
         let owner = match &area.caster {
             AreaCaster::Player { entity, .. } => {
                 let owner =
@@ -1148,9 +1292,12 @@ impl SimWorld {
             }
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
         };
-        let mut spell_state = spell_state(spell, (start, area.yaw), area.source);
-        if area.buff.as_ref().is_some_and(BuffArea::hangs_on_mob) {
-            spell_state.attachment = Some(caster_ref(area.source));
+        let turn = area
+            .turn
+            .map_or_else(|| yaw_rotation(area.yaw), Rotation::of_quaternion);
+        let mut spell_state = spell_state(spell, (start, turn), area.source);
+        if let Some(owner) = self.area_owner(area) {
+            spell_state.attachment = Some(caster_ref(owner));
         }
         let namespace = SPELL_ENTITY_NAMESPACE ^ self.me.generation;
         let position = area.centre;
@@ -1279,6 +1426,7 @@ impl SimWorld {
                 .chain(self.objects_within(area.centre, blast.radius_m))
                 .chain(self.gates_within(area.centre, blast.radius_m))
                 .chain(self.quest_objects_within(entity, area.centre, blast.radius_m))
+                .chain(self.things_within(entity, area.centre, blast.radius_m))
                 .collect();
             for target in targets {
                 if area.blast_hits.contains(&(index, target)) {
@@ -1309,6 +1457,11 @@ impl SimWorld {
         let radius = area.spell.radius_m.unwrap_or(POINT_RADIUS_M);
         let targets = area.spell.target_types.clone().unwrap_or_default();
         let effects = area.spell.status_effects.clone();
+        let own_row = area
+            .spell
+            .damage_row
+            .clone()
+            .filter(|_| !area.pulses_own_row());
         let mut results = Vec::new();
         if ENEMY_TARGETS.contains(&targets.as_str()) {
             let damage_base = self.spell_damage_base(caster);
@@ -1319,7 +1472,7 @@ impl SimWorld {
                 let first = !area.hit.contains(mob);
                 if first {
                     area.hit.push(*mob);
-                    let hurt = match area.spell.damage_row.as_deref() {
+                    let hurt = match own_row.as_deref() {
                         Some(row) => {
                             let result =
                                 self.hit_paced(connection, *mob, row, None, Pace::area(), now_ms);
@@ -1346,6 +1499,7 @@ impl SimWorld {
             if let Some(row) = area.spell.damage_row.clone() {
                 let mut objects = self.objects_within(area.centre, radius);
                 objects.extend(self.gates_within(area.centre, radius));
+                objects.extend(self.things_within(caster, area.centre, radius));
                 objects.extend(self.quest_objects_within(caster, area.centre, radius));
                 for object in objects {
                     if !area.hit.contains(&object) {
@@ -1421,12 +1575,17 @@ impl SimWorld {
             })
             .filter_map(|(number, _, _)| Some((number, self.player_by_number(number)?)))
             .collect();
+        let own_row = area
+            .spell
+            .damage_row
+            .clone()
+            .filter(|_| !area.pulses_own_row());
         let mut results = Vec::new();
         for (number, foe) in &inside {
             let first = !area.hit.contains(number);
             if first {
                 area.hit.push(*number);
-                let hurt = match area.spell.damage_row.as_deref() {
+                let hurt = match own_row.as_deref() {
                     Some(row) => {
                         let result =
                             self.hit_paced(connection, *number, row, None, Pace::area(), now_ms);
@@ -1469,44 +1628,7 @@ impl SimWorld {
         if ENEMY_TARGETS.contains(&targets.as_str()) {
             self.mob_area_on_structures(area, table, radius);
             let inside = self.players_within(area.centre, radius);
-            for player in &inside {
-                let Some(number) = self
-                    .world
-                    .get::<Player>(*player)
-                    .map(|player| player.number)
-                else {
-                    continue;
-                };
-                let first = !area.hit.contains(&number);
-                if first {
-                    area.hit.push(number);
-                    let row = area.spell.damage_row.as_deref();
-                    let hurt = match row.zip(table) {
-                        Some((row, table)) => {
-                            let outcome = self.mob_spell_hit(area, number, (table, row), now_ms);
-                            let hurt = matches!(outcome, Some(AttackOutcome::Hit { .. }));
-                            self.spell_area_mob_hits.extend(outcome);
-                            hurt
-                        }
-                        None => row.is_none(),
-                    };
-                    if hurt && !effects.is_empty() {
-                        area.players_in.push(*player);
-                    }
-                }
-                if area.players_in.contains(player) {
-                    self.spell_effects_on_player(
-                        *player,
-                        &effects,
-                        SpellGiver::plain(area.source, area.hit_amount),
-                        !first,
-                    );
-                }
-            }
-            if area.spell.clear_on_exit {
-                self.clear_area(area, &[], &left(&area.players_in, &inside));
-                area.players_in.retain(|player| inside.contains(player));
-            }
+            self.mob_area_on_players(area, table, &inside, now_ms);
         }
         if with_friends && !effects.is_empty() && FRIEND_TARGETS.contains(&targets.as_str()) {
             let inside = if targets == SELF_TARGET {
@@ -1525,6 +1647,58 @@ impl SimWorld {
                 self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
                 area.mobs_in.retain(|mob| inside.contains(mob));
             }
+        }
+    }
+
+    /// the players `inside` the area `area` of a mob, whose damage table is `table`: each takes its
+    /// damage row once, and holds its effects while it is in it
+    fn mob_area_on_players(
+        &mut self,
+        area: &mut SpellArea,
+        table: Option<&str>,
+        inside: &[Entity],
+        now_ms: u64,
+    ) {
+        let effects = area.spell.status_effects.clone();
+        let own_row_beats = area.pulses_own_row();
+        for player in inside {
+            let Some(number) = self
+                .world
+                .get::<Player>(*player)
+                .map(|player| player.number)
+            else {
+                continue;
+            };
+            let first = !area.hit.contains(&number);
+            if first {
+                area.hit.push(number);
+                // a volume with a beat gives that hit
+                let row = area.spell.damage_row.as_deref().filter(|_| !own_row_beats);
+                let hurt = match row.zip(table) {
+                    Some((row, table)) => {
+                        let outcome = self.mob_spell_hit(area, number, (table, row), now_ms);
+                        let hurt = matches!(outcome, Some(AttackOutcome::Hit { .. }));
+                        self.spell_area_mob_hits.extend(outcome);
+                        hurt
+                    }
+                    None => row.is_none(),
+                };
+                if hurt && !effects.is_empty() {
+                    area.players_in.push(*player);
+                }
+            }
+            if area.players_in.contains(player) {
+                self.spell_effects_on_player(
+                    *player,
+                    &effects,
+                    SpellGiver::plain(area.source, area.hit_amount),
+                    !first,
+                );
+            }
+        }
+        if area.spell.clear_on_exit {
+            self.clear_area(area, &[], &left(&area.players_in, inside));
+            area.players_in.retain(|player| inside.contains(player));
         }
     }
 
@@ -1593,17 +1767,20 @@ fn left<T: Copy + PartialEq>(held: &[T], inside: &[T]) -> Vec<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) mod tests {
+    use nw_content::combat::{CombatSource, SpellPlace};
 
-    const MOB_AT: Position = Position {
+    use super::*;
+    use crate::mob_ai::ThrowAim;
+    use crate::mobs::VitalsSpawn;
+
+    pub(in crate::world) const MOB_AT: Position = Position {
         x: 0.0,
         y: 0.0,
         z: 10.0,
     };
     const TARGET_X: f32 = 20.0;
     const REACH_M: f32 = 12.0;
-    const SPEED_MPS: f32 = 6.0;
     const NOW: u64 = 5_000;
     const TARGET: u64 = 7;
 
@@ -1619,12 +1796,13 @@ mod tests {
                 },
             )),
             aim,
-            speed_mps: SPEED_MPS,
+            throw: ThrowAim::default(),
+            weapon: None,
             table: None,
         }
     }
 
-    fn bomb(targets: &str) -> SpellRow {
+    pub(in crate::world) fn bomb(targets: &str) -> SpellRow {
         SpellRow {
             id: "Dryad_Bomb".to_owned(),
             types: None,
@@ -1646,8 +1824,160 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
-            pulse: None,
+            slice_life_ms: None,
+            pulses: Vec::new(),
             structures: false,
+            rain: None,
+            touch: None,
+            thrown: None,
+        }
+    }
+
+    /// A world with the tables `source` and the mob of `spawn`, awake.
+    pub(in crate::world) fn world_of(source: CombatSource, spawn: VitalsSpawn) -> SimWorld {
+        use std::sync::Arc;
+
+        use crate::combat::test_support::{test_data_of, test_scripts};
+        use crate::world::tests::{table, world_with_spawns};
+        let mut world = world_with_spawns(vec![spawn]);
+        world.combat = crate::config::tests::committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            test_scripts(),
+        );
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world.mobs.wake(crate::mobs::mob_entity(0));
+        world
+    }
+
+    /// Retail: one round of a mob's clip opened one area on the mob, one on each target
+    /// otherwise; 7,798 of 7,824 `AttachToOwner` areas named an owner, the target with
+    /// `UseDirectTargetAsAttachOwner`.
+    #[test]
+    fn a_mob_spell_opens_once_on_its_mob_and_hangs_on_its_owner() {
+        use crate::combat::test_support::test_source;
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{join, test_spawn};
+        const OTHER: u64 = 8;
+        let mob = mob_entity(0);
+        let opened = |attached: bool, place: SpellPlace| {
+            let row = SpellRow {
+                attach_to_owner: attached,
+                ..bomb("Enemy")
+            };
+            let mut source = test_source();
+            source.mob_spells.push(mob_spell(row, false, place));
+            let mut world = world_of(source, test_spawn(MOB_AT.x));
+            for player in [TARGET, OTHER] {
+                join(&mut world, player, TARGET_X);
+            }
+            let at = |player: u64| {
+                let mut own = cast(true);
+                own.target = own.target.map(|(_, at)| (player, at));
+                (mob, own)
+            };
+            world.open_mob_casts(vec![at(TARGET), at(OTHER)], NOW);
+            let areas = &world.spell_areas;
+            areas
+                .iter()
+                .map(|area| world.area_owner(area))
+                .collect::<Vec<_>>()
+        };
+        let on_mob = SpellPlace {
+            on_caster: true,
+            ..SpellPlace::default()
+        };
+        let on_target = SpellPlace {
+            on_target: true,
+            ..SpellPlace::default()
+        };
+        assert_eq!(opened(false, on_mob), [None]);
+        assert_eq!(opened(true, on_mob), [Some(mob)]);
+        assert_eq!(opened(false, SpellPlace::default()), [None, None]);
+        assert_eq!(opened(true, on_target), [Some(TARGET), Some(OTHER)]);
+    }
+
+    /// Retail (1,150 cards of mobs' things): the health of the row at the level of the row, and
+    /// at its caster's level when that one stands above its own; its damage goes the same way.
+    #[test]
+    fn a_thing_of_a_mob_has_the_health_and_damage_of_its_row_at_its_level() {
+        use std::sync::Arc;
+
+        use nw_content::combat::LevelRow;
+
+        use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, test_source};
+        use crate::mobs::mob_entity;
+        use crate::world::tests::test_spawn;
+        const RAISED: u32 = TEST_LEVEL + 9;
+        const RAISED_BY: f64 = 3.0;
+        const VITALS_COMPONENT: u64 = 1;
+        /// the first state of a retail thing (`Playthrough_Part_12` 219.129)
+        const STATE: &str = "010f01ff45dc1161000000000000000000000000000000000000000000ff0045dc1161\
+            00003f8000004b0000b267e85f0000003c1b83";
+        let mut state = born_vitals(&hex::decode(STATE).expect("hex"), None, 0).expect("state");
+        let MemberState::Vitals(VitalsState {
+            slot_0: Some(slot), ..
+        }) = &mut state.state
+        else {
+            panic!("a vitals state");
+        };
+        slot.vitals_id = Some(lowercase_crc32(TEST_MOB));
+        slot.vitals_level = Some(TEST_LEVEL);
+        let slices = serde_json::json!({ "spells": [{
+            "spell": lowercase_crc32("Dryad_Bomb"),
+            "asset": "936323a80c2d52a4b3676921668fd72b",
+            "spell_component": 4,
+            "ownership_component": null,
+            "position_component": null,
+            "members": [],
+            "health": { "state": hex::encode(state.encode().expect("bytes")) },
+            "unfilled": [],
+            "cards": 1
+        }]});
+        let slices = nw_content::spell_slices::SpellSlices::parse(&slices.to_string());
+        let slices = slices.expect("slices");
+        let mut source = test_source();
+        source.own_levels.push((TEST_MOB.to_owned(), TEST_LEVEL));
+        let (_, base) = source.levels[0];
+        let raised = LevelRow {
+            base_max_health: base.base_max_health * RAISED_BY,
+            base_damage: base.base_damage * RAISED_BY,
+            ..base
+        };
+        source.levels.push((RAISED, raised));
+        for level in [TEST_LEVEL, RAISED] {
+            let spawn = VitalsSpawn {
+                level,
+                ..test_spawn(MOB_AT.x)
+            };
+            let mut world = world_of(source.clone(), spawn);
+            Arc::make_mut(&mut world.content).spell_slices = slices.clone();
+            let spell = mob_spell(bomb("Enemy"), false, SpellPlace::default());
+            world.cast_mob_spell(mob_entity(0), &spell, None, (MOB_AT, NOW));
+            world.tick_spell_areas(NOW);
+            let (number, _) = *world.spell_entities.first().expect("the thing");
+            let members = world.stations.members(number).expect("its states");
+            let born = members
+                .iter()
+                .find(|member| member.component == VITALS_COMPONENT)
+                .expect("its health");
+            let MemberState::Vitals(VitalsState {
+                slot_0: Some(slot), ..
+            }) = &born.state
+            else {
+                panic!("a vitals state");
+            };
+            let full = world
+                .mobs
+                .full_health_of(lowercase_crc32(TEST_MOB), level)
+                .expect("rows");
+            assert_eq!(slot.vitals_level, Some(level));
+            assert_eq!(slot.health_max, Some(amount_of(full)));
+            assert_eq!(slot.health_amount, slot.health_max);
+            let damage = base.base_damage * if level == RAISED { RAISED_BY } else { 1.0 };
+            let area = world.spell_areas.first().expect("its area");
+            assert_eq!(world.thing_damage(area).map(f64::from), Some(damage));
         }
     }
 
@@ -1834,13 +2164,11 @@ mod tests {
     /// nothing.
     #[test]
     fn a_vortex_pulls_its_mobs_to_its_centre_and_bursts_once() {
-        use std::sync::Arc;
-
         use nw_formats::mannequin::CastKind;
 
-        use crate::combat::test_support::{test_data_of, test_source};
+        use crate::combat::test_support::test_source;
         use crate::mobs::mob_entity;
-        use crate::world::tests::{join, table, test_spawn, world_with_spawns};
+        use crate::world::tests::{join, test_spawn};
         const PLAYER: u64 = 1;
         const PULL_ROW: &str = "Test_Vortex";
         const BURST_ROW: &str = "Test_Burst";
@@ -1864,17 +2192,9 @@ mod tests {
             can_crit: false,
             ..plain
         });
-        let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
-        world.combat = crate::config::tests::committed().combat_settings(
-            Arc::new(test_data_of(source)),
-            Arc::from([]),
-            crate::combat::tests::test_mob_ai(),
-            crate::combat::test_support::test_scripts(),
-        );
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        let mut world = world_of(source, test_spawn(MOB_AT.x));
         join(&mut world, PLAYER, MOB_AT.x + PLAYER_GAP_M);
         let entity = world.player_by_number(PLAYER).expect("player");
-        world.mobs.wake(mob_entity(0));
         let blast = |after_ms: u64, damage_row: &str| SpellBlast {
             after_ms,
             until_ms: Some(REMOVED_MS),
@@ -1933,21 +2253,75 @@ mod tests {
         );
     }
 
+    /// The spell `row` of a mob.
+    pub(in crate::world) fn mob_spell(row: SpellRow, ranged: bool, place: SpellPlace) -> MobSpell {
+        MobSpell {
+            row,
+            ranged,
+            table: None,
+            channel_s: None,
+            place,
+        }
+    }
+
+    /// Retail: 4,000 casts with a `RangedAttackProfile` stood on their target, past their
+    /// `CastDistance` too (`Werewolf_Lord_Rock_Meteor_Player`: 1.25 m, a median 10.7 m away), and
+    /// at once (`Acolyte_Summon_Mine_R`, 229 casts at 1 to 43 m).
     #[test]
-    fn an_aimed_mob_spell_opens_toward_its_target_within_its_cast_distance_after_its_flight() {
-        let (centre, opens_ms) = mob_spell_place(MOB_AT, &cast(true), &bomb("Enemy"), true, NOW);
-        assert!((centre.x - REACH_M).abs() < 1e-4, "{centre:?}");
-        assert_eq!(opens_ms, NOW + 2_000, "12 m at 6 m/s");
-        let (_, at_once) = mob_spell_place(MOB_AT, &cast(true), &bomb("Enemy"), false, NOW);
-        assert_eq!(at_once, NOW, "a spell that does not fly opens at once");
+    fn a_ranged_mob_spell_opens_on_its_target_at_once() {
+        use crate::combat::test_support::test_source;
+        use crate::mobs::mob_entity;
+        use crate::world::tests::test_spawn;
+        for (ranged, away_m) in [(true, TARGET_X), (false, REACH_M)] {
+            let mut source = test_source();
+            let spell = mob_spell(bomb("Enemy"), ranged, SpellPlace::default());
+            source.mob_spells.push(spell);
+            let mut world = world_of(source, test_spawn(MOB_AT.x));
+            let mob_at = world.mobs.get(mob_entity(0)).expect("a mob").position;
+            world.open_mob_casts(vec![(mob_entity(0), cast(true))], NOW);
+            let [area] = &world.spell_areas[..] else {
+                panic!("one area");
+            };
+            assert_eq!(area.starts_ms, NOW);
+            let along_m = area.centre.x - mob_at.x;
+            assert!((along_m - away_m).abs() < 1e-3, "{along_m} m");
+        }
     }
 
     #[test]
     fn a_self_spell_or_an_unaimed_one_opens_on_the_mob() {
-        for (spell, aim) in [(bomb(SELF_TARGET), true), (bomb("Enemy"), false)] {
-            let (centre, opens_ms) = mob_spell_place(MOB_AT, &cast(aim), &spell, true, NOW);
-            assert_eq!((centre, opens_ms), (MOB_AT, NOW));
+        for (row, aim) in [(bomb(SELF_TARGET), true), (bomb("Enemy"), false)] {
+            let spell = mob_spell(row, true, SpellPlace::default());
+            let centre = mob_spell_place((MOB_AT, 0.0), &cast(aim), &spell);
+            assert_eq!(centre, MOB_AT);
         }
+    }
+
+    /// Retail: `AI_Evil_Knight_Fire_Champion_Execution` (`CharRelPosOffsetY` 3.25) stood 3.3 m
+    /// ahead of its caster, 87 of 87, wherever its target was; `Acolyte_Summon_Mine_R` (-2, -3)
+    /// stood 0.9 m from its target and the offset turned as the caster looks.
+    #[test]
+    fn a_mob_spell_takes_the_offset_of_its_row_as_its_caster_looks() {
+        const WEST: f32 = std::f32::consts::FRAC_PI_2;
+        let slam = SpellPlace {
+            on_caster: true,
+            offset_m: [0.0, 3.25, 0.0],
+            ..SpellPlace::default()
+        };
+        let slam = mob_spell(bomb("Enemy"), false, slam);
+        let near = |at: Position, x: f32, y: f32| {
+            assert!((at.x - x).hypot(at.y - y) < 1e-4, "{at:?} for {x} {y}");
+        };
+        let place = |spell: &MobSpell, yaw| mob_spell_place((MOB_AT, yaw), &cast(true), spell);
+        near(place(&slam, 0.0), 0.0, 3.25);
+        near(place(&slam, WEST), -3.25, 0.0);
+        let mine = SpellPlace {
+            offset_m: [-2.0, -3.0, 0.0],
+            ..SpellPlace::default()
+        };
+        let mine = mob_spell(bomb("Enemy"), true, mine);
+        near(place(&mine, 0.0), TARGET_X - 2.0, -3.0);
+        near(place(&mine, WEST), TARGET_X + 3.0, -2.0);
     }
 
     /// A bear trap holds a PvP foe of its player that steps on it, as it holds a mob.

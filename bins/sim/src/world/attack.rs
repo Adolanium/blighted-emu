@@ -182,7 +182,7 @@ pub(super) struct Vitals {
     /// waiting at the loading screen is not killed before it spawns. A handed-off player keeps
     /// `true`.
     pub(super) spawned: bool,
-    last_attack_ms: Option<u64>,
+    pub(super) last_attack_ms: Option<u64>,
     /// The mob the player locked on in its newest input.
     lock_target: Option<u64>,
     /// The newest input record holds the compiled target lock ([`record_target_lock`]): the
@@ -623,7 +623,7 @@ pub(super) struct MobHitStyle {
     /// [`SimWorld::defend`]).
     ranged: bool,
     /// A block stops it ([`AttackRow::blockable`]).
-    blockable: bool,
+    pub(super) blockable: bool,
     /// Its row's damage category: which armor takes it off.
     category: DamageCategory,
     /// Its row's power level: which hit reaction it starts ([`super::hit_reaction`]).
@@ -865,6 +865,8 @@ struct PvpStrike<'a> {
     reach_m: Option<f32>,
     /// It counts in the damage rate check ([`Pace::input`]).
     rated: bool,
+    /// its own base damage ([`Pace::base_damage`])
+    base_damage: Option<u32>,
 }
 
 /// The factor of a hit that no balance or style changes.
@@ -886,10 +888,20 @@ struct Strike<'a> {
     volume: Option<MetVolume>,
     /// It counts in the damage rate check ([`Pace::input`]).
     rated: bool,
+    /// its own base damage ([`Pace::base_damage`])
+    base_damage: Option<u32>,
     /// Where its pull takes a mob ([`Pace::pull_to`]).
     pull_to: Option<Position>,
     /// the share of its damage that the distance leaves ([`Pace::distance_scale`])
     distance_scale: f64,
+}
+
+/// `attack` with the base damage `own` in place of the weapon's
+fn with_own_base(attack: PlayerAttack, own: Option<u32>) -> PlayerAttack {
+    PlayerAttack {
+        base_damage: own.map_or(attack.base_damage, f64::from),
+        ..attack
+    }
 }
 
 /// The status effect of a taunted mob (Observed: `TauntAI` of the category `Taunt`, 4 s where the
@@ -922,6 +934,9 @@ pub(super) struct Pace {
     /// ([`nw_content::player_attacks::DamageFalloff`]). on a mob only: every retail pair that
     /// proves it has a mob as its target, so a shot at a player keeps all
     pub(super) distance_scale: f64,
+    /// the base damage of the volume that hits, in place of the weapon's
+    /// ([`nw_content::player_abilities::PulseBase`])
+    pub(super) base_damage: Option<u32>,
 }
 
 impl Pace {
@@ -934,6 +949,7 @@ impl Pace {
             volume: None,
             pull_to: None,
             distance_scale: PLAIN_DAMAGE_FACTOR,
+            base_damage: None,
         }
     }
 
@@ -952,6 +968,15 @@ impl Pace {
             volume: None,
             pull_to: None,
             distance_scale: PLAIN_DAMAGE_FACTOR,
+            base_damage: None,
+        }
+    }
+
+    /// the same hit, with the base damage `base_damage` in place of the weapon's
+    pub(super) const fn with_base(self, base_damage: Option<u32>) -> Self {
+        Self {
+            base_damage,
+            ..self
         }
     }
 
@@ -1086,7 +1111,8 @@ impl SimWorld {
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
     /// and its PvP foes ([`SimWorld::foe_places`]), in a war the siege structures of the
     /// other side ([`SimWorld::structure_places`]), and the PvP camps
-    /// ([`SimWorld::camp_places`]) and pylons ([`SimWorld::pylon_places`]) of its PvP foes, and
+    /// ([`SimWorld::camp_places`]) and pylons ([`SimWorld::pylon_places`]) of its PvP foes, the
+    /// things of its foes' spells that it can break ([`SimWorld::thing_places`]), and
     /// what an instance's level script lets it hit ([`SimWorld::gate_places`]). A mob with a hit box (a damageable
     /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
@@ -1111,6 +1137,7 @@ impl SimWorld {
         places.extend(self.quest_object_places(entity));
         places.extend(self.camp_places(entity));
         places.extend(self.pylon_places(entity));
+        places.extend(self.thing_places(entity));
         places
     }
 
@@ -1146,6 +1173,7 @@ impl SimWorld {
             row,
             reach_m,
             rated,
+            base_damage,
         } = pvp;
         let target_entity = self
             .player_by_number(target)
@@ -1189,14 +1217,9 @@ impl SimWorld {
             })
             .unwrap_or((self.bare_hands(entity), PLAIN_DAMAGE_FACTOR, None));
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
-        let attack = PlayerAttack {
-            base_damage: weapon.base_damage * gear_score.map_or(1.0, weapon_damage_scale),
-            coefficient: row.coefficient * self.shot_damage(&weapon, row),
-            scaling: self.damage_scaling(entity, &weapon),
-            can_crit: row.can_crit,
-            crit_chance,
-            crit_multiplier,
-        };
+        let crit = (crit_chance, crit_multiplier);
+        let attack = self.weapon_attack(entity, (&weapon, gear_score), row, crit);
+        let attack = with_own_base(attack, base_damage);
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             vitals.last_attack_ms = Some(now_ms);
         }
@@ -1428,6 +1451,10 @@ impl SimWorld {
         {
             return outcome;
         }
+        if let Some(outcome) = self.thing_hit((entity, number, attacker), target, damage_id, now_ms)
+        {
+            return outcome;
+        }
         if self
             .mobs
             .tree(target)
@@ -1451,6 +1478,7 @@ impl SimWorld {
                 row: &row,
                 reach_m,
                 rated: pace.input,
+                base_damage: pace.base_damage,
             };
             return self.pvp_hit(pvp, now_ms);
         }
@@ -1486,6 +1514,7 @@ impl SimWorld {
                 headshot: pace.headshot,
                 volume: pace.volume,
                 rated: pace.input,
+                base_damage: pace.base_damage,
                 pull_to: pace.pull_to,
                 distance_scale: pace.distance_scale,
             },
@@ -1571,6 +1600,37 @@ impl SimWorld {
         }
     }
 
+    /// the attack of `row` with `weapon` at its gear score, with the crit chance and multiplier `crit`
+    pub(super) fn weapon_attack(
+        &self,
+        entity: Entity,
+        (weapon, gear_score): (&WeaponRow, Option<u32>),
+        row: &AttackRow,
+        (crit_chance, crit_multiplier): (f64, f64),
+    ) -> PlayerAttack {
+        PlayerAttack {
+            base_damage: weapon.base_damage * gear_score.map_or(1.0, weapon_damage_scale),
+            coefficient: row.coefficient * self.shot_damage(weapon, row),
+            scaling: self.damage_scaling(entity, weapon),
+            can_crit: row.can_crit,
+            crit_chance,
+            crit_multiplier,
+        }
+    }
+
+    /// the share of a hit of `category` with `held` that the armor of a creature of `level` takes
+    pub(super) fn level_armor_share(
+        &self,
+        held: Option<(WeaponRow, u32)>,
+        level: u32,
+        category: DamageCategory,
+    ) -> f64 {
+        held.zip(self.combat.data.level(level))
+            .map_or(self.combat.armor_share, |((_, gear_score), level)| {
+                armor_share(mob_armor(level, category), gear_score)
+            })
+    }
+
     /// Lands one hit of `strike` at `now_ms`: rolls the damage of its weapon (else the config's)
     /// and row against the target's level, applies it here or sends it to the target's sim, and
     /// tells the attacker with the message `dealt` makes of the amount, the crit, the kill and the
@@ -1596,15 +1656,12 @@ impl SimWorld {
             headshot,
             volume,
             rated,
+            base_damage,
             pull_to,
             distance_scale,
         } = strike;
         let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
-        let plain_share = held
-            .zip(self.combat.data.level(view.level))
-            .map_or(self.combat.armor_share, |((_, gear_score), level)| {
-                armor_share(mob_armor(level, row.category), gear_score)
-            });
+        let plain_share = self.level_armor_share(held, view.level, row.category);
         // The mob's rend effects lower its armor (`PhysicalArmor`, `ElementalArmor`).
         let rend = self.mob_effects.get(&target).map_or(1.0, |effects| {
             effects.armor_scale(
@@ -1645,15 +1702,10 @@ impl SimWorld {
             },
             crit_multiplier + mods.crit_damage,
         );
-        let attack = PlayerAttack {
-            base_damage: weapon.base_damage
-                * held.map_or(1.0, |(_, gear_score)| weapon_damage_scale(gear_score)),
-            coefficient: row.coefficient * self.shot_damage(&weapon, row),
-            scaling: self.damage_scaling(entity, &weapon),
-            can_crit: row.can_crit,
-            crit_chance,
-            crit_multiplier,
-        };
+        let gear_score = held.map(|(_, gear_score)| gear_score);
+        let crit = (crit_chance, crit_multiplier);
+        let attack = self.weapon_attack(entity, (&weapon, gear_score), row, crit);
+        let attack = with_own_base(attack, base_damage);
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             vitals.last_attack_ms = Some(now_ms);
         }
@@ -2154,6 +2206,7 @@ impl SimWorld {
                         headshot: false,
                         volume: None,
                         rated: true,
+                        base_damage: None,
                         pull_to: None,
                         distance_scale: PLAIN_DAMAGE_FACTOR,
                     },
@@ -3353,7 +3406,7 @@ impl SimWorld {
 
     /// The crit chance and multiplier of player `entity`'s hits with `weapon`: the weapon's, plus
     /// its held effects' `CritChanceModifier` and `CritDamageModifier`.
-    fn player_crit(&self, entity: Entity, weapon: &WeaponRow) -> (f64, f64) {
+    pub(super) fn player_crit(&self, entity: Entity, weapon: &WeaponRow) -> (f64, f64) {
         let (chance, damage) = self
             .world
             .get::<Player>(entity)
@@ -3437,7 +3490,7 @@ impl SimWorld {
 
     /// The share the equip load of player `entity` adds to the damage of its hits
     /// (`EquipLoadDamageMult*`: light 0.15, medium 0, heavy -0.15 in build 25810808).
-    fn equip_load_damage(&self, entity: Entity) -> f64 {
+    pub(super) fn equip_load_damage(&self, entity: Entity) -> f64 {
         self.world
             .get::<Player>(entity)
             .and_then(|player| player.status_effects.equip_load())
@@ -4835,6 +4888,7 @@ pub(super) mod tests {
             "sub_id": 2,
             "alc_component": ALC_COMPONENT,
             "vitals_component": VITALS_COMPONENT,
+            "look_component": null,
             "first_members": [
                 first(
                     RECEIVER_COMPONENT,
@@ -4842,7 +4896,7 @@ pub(super) mod tests {
                 ),
                 first(
                     ALC_COMPONENT,
-                    &nw_messages::MemberState::Alc(nw_messages::AlcState::mob_at_rest(0)),
+                    &nw_messages::MemberState::Alc(nw_messages::AlcState::mob_at_rest(Some(0))),
                 ),
             ],
             "death_members": [],
@@ -6053,12 +6107,17 @@ pub(super) mod tests {
                 siphon: false,
                 blasts: Vec::new(),
                 ahead_box: None,
-                pulse: None,
+                slice_life_ms: None,
+                pulses: Vec::new(),
                 structures: false,
+                rain: None,
+                touch: None,
+                thrown: None,
             },
-            flies: false,
+            ranged: false,
             table: None,
             channel_s: None,
+            place: nw_content::combat::SpellPlace::default(),
         });
         world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
@@ -7341,6 +7400,25 @@ pub(super) mod tests {
     }
 
     /// retail: 248 of 250 fiends died of the hit of their own self destruct
+    /// retail (`Tempests_Heart-5f447d152b6eab98`, unix ms 1792088082662): Isabella takes hits again
+    /// 31 ms before her own hit kills her
+    #[test]
+    fn an_immune_mob_takes_no_hit_of_its_own() {
+        let mut world = fight();
+        let full = mob_health(&mut world);
+        let immune = crate::mobs::Invulnerable {
+            display_immune: true,
+        };
+        world.mobs.set_invulnerable(mob(), Some(immune));
+        let strike = test_strike();
+        let row = (strike.table.as_str(), strike.row.as_str());
+        assert_eq!(world.mob_self_hit(mob(), row, NOW), None);
+        assert_eq!(mob_health(&mut world), full);
+        world.mobs.set_invulnerable(mob(), None);
+        assert!(world.mob_self_hit(mob(), row, NOW).is_some());
+        assert!(mob_health(&mut world).current() < full.current());
+    }
+
     #[test]
     fn a_mob_dies_of_its_own_hit_and_the_player_takes_none() {
         const MAX_HITS: usize = 10_000;

@@ -2056,8 +2056,12 @@ mod tests {
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
-            pulse: None,
+            slice_life_ms: None,
+            pulses: Vec::new(),
             structures: false,
+            rain: None,
+            touch: None,
+            thrown: None,
         }
     }
 
@@ -3449,7 +3453,8 @@ mod tests {
             "ownership_component": 3,
             "position_component": null,
             "members": ["058331010341cd00"],
-            "unfilled": ["1:15"],
+            "health": {"state": "010f01ff41800000000000000000000000000000000000000000000000ff004180000000003f8000004b0000be8f7f33000000010010"},
+            "unfilled": [],
             "cards": 90
         }]}"#;
         /// the retail state before and after the time of its birth
@@ -3494,7 +3499,8 @@ mod tests {
             "ownership_component": 5,
             "position_component": null,
             "members": ["0983310103493c00"],
-            "unfilled": ["1:15"],
+            "health": {"state": "010f01ff45dc1161000000000000000000000000000000000000000000ff0045dc116100003f8000004b0000b267e85f0000003c1b83", "owner_share": 0.5},
+            "unfilled": [],
             "cards": 723
         }]}"#;
         /// 7042.5 health, 7043 shown

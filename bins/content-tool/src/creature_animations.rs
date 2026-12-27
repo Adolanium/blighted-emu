@@ -17,6 +17,7 @@ use nw_content::Tables;
 use nw_content::creature_animations::{CreatureRow, ReactionPace, Repulsor, tag_row};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
 use nw_content::player_attacks;
+use nw_content::spell_slices::SpellSlices;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, SLICE_SUB_ID, paths_of};
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{
@@ -158,6 +159,9 @@ pub enum CreatureAnimationsError {
     /// The mob prefab table cannot be read.
     #[error(transparent)]
     Prefabs(#[from] nw_content::mob_prefabs::MobPrefabsError),
+    /// the spell slice table cannot be read
+    #[error(transparent)]
+    Spells(#[from] nw_content::spell_slices::SpellSlicesError),
     /// An encounter slice has a part of a wrong form.
     #[error("{path}: {source}")]
     Script {
@@ -1271,8 +1275,8 @@ impl CreatureFiles {
     }
 }
 
-/// Builds the rows of the creatures of `prefabs` from `source`, with the weapon tags of
-/// `tables`.
+/// Builds the rows of the creatures of `prefabs` and of the things of `spells` that walk as they do
+/// from `source`, with the weapon tags of `tables`.
 ///
 /// # Errors
 ///
@@ -1280,10 +1284,14 @@ impl CreatureFiles {
 pub fn build_rows(
     source: &GameSource,
     game_dir: &Path,
-    prefabs: &MobPrefabs,
+    (prefabs, spells): (&MobPrefabs, &SpellSlices),
     tables: &Tables,
 ) -> Result<(Vec<CreatureRow>, CreatureAnimationsReport), ToolError> {
-    let assets: HashSet<AssetId> = prefabs.iter().map(|((_, asset), _)| asset).collect();
+    let assets: HashSet<AssetId> = prefabs
+        .iter()
+        .map(|((_, asset), _)| asset)
+        .chain(spells.walkers())
+        .collect();
     let mut report = CreatureAnimationsReport {
         assets: assets.len(),
         ..CreatureAnimationsReport::default()
@@ -1408,7 +1416,7 @@ pub fn build_rows(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_formats::objectstream::write_object_stream;
     use nw_world::prefab_slices::{ITEM_NAME_FIELD, ITEM_SLOT_FIELD_CRC};
 
@@ -1647,7 +1655,13 @@ mod tests {
 
     /// A hit volume component named `name` on joint `bone`: a capsule of core `core_m` along y
     /// when `core_m` is not zero, else a sphere, `offset` from the joint, with `flag` set.
-    fn hit_volume(name: &str, bone: &str, offset: Vec3, core_m: f32, flag: &str) -> Element {
+    pub(crate) fn hit_volume(
+        name: &str,
+        bone: &str,
+        offset: Vec3,
+        core_m: f32,
+        flag: &str,
+    ) -> Element {
         let mut fields = vec![Element::with_value(
             lowercase_crc32(RADIUS_FIELD),
             VOLUME_RADIUS_M.to_be_bytes().to_vec(),
@@ -1680,7 +1694,7 @@ mod tests {
         )
     }
 
-    const VOLUME_RADIUS_M: f32 = 0.2;
+    pub(crate) const VOLUME_RADIUS_M: f32 = 0.2;
     const TORSO_CORE_M: f32 = 0.5;
     const Y_AXIS: Vec3 = [0.0, 1.0, 0.0];
     const LONG_AXIS: f32 = 10.0;

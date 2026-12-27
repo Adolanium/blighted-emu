@@ -106,7 +106,7 @@ const PYLON_BODY: Capsule = Capsule {
 const MITIGATION: f64 = 0.35;
 const ARMOR: f64 = 496.0;
 /// The change flags of a hit on it (retail pylon `b25b6250…`).
-const HIT_CHANGE_FLAGS: u8 = 3;
+pub(super) const HIT_CHANGE_FLAGS: u8 = 3;
 
 /// The components of a pylon's slice that all kinds share.
 const VITALS_COMPONENT: u8 = 1;
@@ -122,9 +122,9 @@ const VITALS_STATE: &[u8] = &[
 const DAMAGE_RECEIVER_STATE: &[u8] = &[0x03, 0xb8, 0x17, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x20];
 
 /// A timed part of the slice: its component and how long it runs, s.
-type Timer = (u8, f32);
+pub(super) type Timer = (u8, f32);
 /// The timer of no run.
-const NOT_RUNNING_S: f32 = 0.0;
+pub(super) const NOT_RUNNING_S: f32 = 0.0;
 /// The first timed part of a slice.
 const FIRST_TIMER: u8 = 9;
 /// The longest life of a slice, which its own end is always before.
@@ -391,10 +391,13 @@ impl SimWorld {
         let area = SpellArea::new(caster, spell, at, now_ms, hit_amount);
         let slice = SpellSlice {
             asset: kind.asset,
-            spell_component: SPELL_COMPONENT,
+            spell_component: Some(SPELL_COMPONENT),
             ownership_component: Some(OWNERSHIP_COMPONENT),
             position_component: None,
             members: Vec::new(),
+            health: None,
+            walk: None,
+            shot: None,
             unfilled: Vec::new(),
         };
         let ends_ms = now_ms.saturating_add(LIFE_MS);
@@ -491,7 +494,7 @@ impl SimWorld {
 
     /// The timer `component` of the pylon `number` goes out with its new time and `sent`, and a
     /// later viewer gets it with `completed`.
-    fn change_timer(
+    pub(super) fn change_timer(
         &mut self,
         number: u64,
         (component, run_s): Timer,
@@ -697,7 +700,24 @@ impl SimWorld {
     /// The health of `pylon` is `health` now, and its viewers get it with `flags`.
     fn set_pylon_health(&mut self, pylon: &mut IcePylon, health: f32, flags: Option<u8>) {
         pylon.health = health;
-        let whole = pylon.vitals.slot_0.unwrap_or_default();
+        self.set_thing_health(
+            (pylon.number, u64::from(VITALS_COMPONENT)),
+            &mut pylon.vitals,
+            health,
+            flags,
+        );
+    }
+
+    /// The health of the thing `number` is `health` now: `vitals`, the state of its `component`,
+    /// takes it, and its viewers get it with `flags`.
+    pub(super) fn set_thing_health(
+        &mut self,
+        (number, component): (u64, u64),
+        vitals: &mut VitalsState,
+        health: f32,
+        flags: Option<u8>,
+    ) {
+        let whole = vitals.slot_0.unwrap_or_default();
         let change = VitalsSlot0 {
             health_amount: Some(health),
             health_change_flags: flags,
@@ -706,21 +726,22 @@ impl SimWorld {
                 .flatten(),
             ..VitalsSlot0::default()
         };
-        pylon.vitals.slot_0 = Some(VitalsSlot0 {
+        vitals.slot_0 = Some(VitalsSlot0 {
             health_amount: change.health_amount,
             vitals_data: change.vitals_data.or(whole.vitals_data),
             ..whole
         });
-        let member = vitals_member(pylon.vitals.clone());
-        let sent = vitals_member(VitalsState {
+        let member = |state| BundleMember {
+            component,
+            state: MemberState::Vitals(state),
+        };
+        let whole = member(vitals.clone());
+        let sent = member(VitalsState {
             slot_0: Some(change),
             slot_1: None,
         });
-        self.stations.change_camp(
-            pylon.number,
-            |members| put_member(members, member),
-            vec![sent],
-        );
+        self.stations
+            .change_camp(number, |members| put_member(members, whole), vec![sent]);
     }
 
     /// A hit of `attacker` for `amount`, before the pylon's own armor, lands on the pylon
@@ -886,11 +907,12 @@ mod tests {
             (spell(SHOT_SPELL, 0.0, 20.0, SHOT_ROW), true),
             (spell(BURST_SPELL, 3.0, 1.0, BURST_ROW), false),
         ]
-        .map(|(row, flies)| MobSpell {
+        .map(|(row, ranged)| MobSpell {
             row,
-            flies,
+            ranged,
             table: None,
             channel_s: None,
+            place: nw_content::combat::SpellPlace::default(),
         })
         .into();
         let mut combat = test_combat();

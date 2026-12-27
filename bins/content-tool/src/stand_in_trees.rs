@@ -35,6 +35,8 @@ use nw_ai::value::{CompareOp, Condition, ConditionGroup, NameId, Param, Value};
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
 use crate::measured_fights::{MeasuredAttack, MeasuredFight, measured_fight};
+use crate::player_attacks::CAST_CLIP;
+use crate::wipes::{Wipes, windows_of};
 
 /// Janszoon's missing tree.
 pub const JANSZOON_TREE: &str =
@@ -432,6 +434,16 @@ const END_TASK_MARKERS: [&str; 2] = ["_end_", "_outro_"];
 /// The longest such run: the fail timeout of the held trees' own (`Attack_Teleport_AOE_Loop`).
 const ATTACK_RUN_MOST_S: f32 = 5.0;
 
+/// the tree of the seraph's torrent, a thing of a spell; `Server.pak` lacks it
+const TORRENT_TREE: &str =
+    "sharedassets/ai/behaviortrees/inquisitor/inquisitor_seraphim_torrent_behavior.behaviortree";
+/// the tree of a ghost's swarm: one node that walks to its target
+const SWARM_TREE: &str = "sharedassets/ai/behaviortrees/ghost/plague_swarm_base.behaviortree";
+/// how fast the torrent goes to its player, more than the 5.0 of its slice's `RunToTarget`, so its
+/// tree sets it. Observed (retail, 33 torrents of five recordings, as
+/// `quest_28005-SQ-The-Heartless-Seraph`, unix ms 1792434556147): 5.7 to 6.7 m/s
+const TORRENT_MPS: f32 = 6.0;
+
 /// Standard `Server.pak` sub-trees reused by grid-built stand-in trees.
 const BASEAI_STUN: &str = "sharedassets/ai/behaviortrees/baseai/stun.behaviortree";
 const BASEAI_DISTANCE_LEASH: &str =
@@ -463,15 +475,14 @@ const NAV_WALK_TO_TARGET: &str = "WalkToTarget";
 const NAV_STRAFE: &str = "Strafe";
 
 /// Proc window kinds in a CAGE fragment variant that classify an attack action.
-const WINDOW_DAMAGE: &str = "CAGE-Damage";
-const WINDOW_RANGED: &str = "CAGE-RangedAttack";
-const WINDOW_SPELL: &str = "CAGE-CastSpell";
+pub(crate) const WINDOW_DAMAGE: &str = "CAGE-Damage";
+pub(crate) const WINDOW_RANGED: &str = "CAGE-RangedAttack";
 const WINDOW_HOMING: &str = "Homing";
 const PARAM_MAX_MOVE_DISTANCE: &str = "MaxMoveDistance";
 const PARAM_MOVE_TO_DISTANCE: &str = "MoveToDistance";
 const PARAM_SHAPE_RADIUS: &str = "MeleeAttackShapeRadius";
 /// The param of a `CAGE-Damage` clip that names its row in the creature's damage table.
-const PARAM_DAMAGE_ROW: &str = "DamageTableRow";
+pub(crate) const PARAM_DAMAGE_ROW: &str = "DamageTableRow";
 
 /// Action-list path fragment for shared non-attack baseai lists.
 const BASEAI_LIST_MARKER: &str = "baseai_";
@@ -577,7 +588,8 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 /// 2. Builds the tree of a creature with a measured retail fight from that
 ///    ([`measured_fight`]), `Server.pak`'s `baseai/` sub-trees and its own grid actions.
 /// 3. Binds known sibling trees from `Server.pak` ([`SIBLING_TREES`]).
-/// 4. For any remaining archetype whose grid holds at least one valid attack action for its
+/// 4. Gives the seraph's torrent the walk of a ghost's swarm at its own speed ([`TORRENT_TREE`]).
+/// 5. For any remaining archetype whose grid holds at least one valid attack action for its
 ///    default tags, builds a stand-in tree from `Server.pak`'s `baseai/` sub-trees and the
 ///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
 ///    creature families; `damage_tables`: the rows of each slice damage table).
@@ -592,7 +604,7 @@ pub fn fill_missing_trees(
     archetypes: &mut [Archetype],
     grids: &[Grid],
     actions: &[CageAction],
-    damage_tables: &[DamageTableRows],
+    (damage_tables, wipes): (&[DamageTableRows], &Wipes),
 ) -> Result<usize, DecodeError> {
     let rows_of_table: HashMap<NameId, HashSet<String>> = damage_tables
         .iter()
@@ -644,6 +656,11 @@ pub fn fill_missing_trees(
             filled += 1;
             continue;
         }
+        if first_path == TORRENT_TREE {
+            archetype.trees[0].tree = torrent_tree(decoder)?;
+            filled += usize::from(archetype.trees[0].tree.is_some());
+            continue;
+        }
         let Some(grid) = grid else {
             continue;
         };
@@ -654,7 +671,7 @@ pub fn fill_missing_trees(
             decoder,
             archetype,
             (grid, table_rows),
-            actions,
+            (actions, wipes),
             (&first_path, fight),
         )? {
             archetype.trees[0].tree = Some(tree_index);
@@ -662,6 +679,24 @@ pub fn fill_missing_trees(
         }
     }
     Ok(filled)
+}
+
+/// the tree of the torrent: the walk of [`SWARM_TREE`] at [`TORRENT_MPS`]; `None` without that tree
+fn torrent_tree(decoder: &mut TreeDecoder) -> Result<Option<u32>, DecodeError> {
+    let walk = decoder
+        .tree_by_path(SWARM_TREE)
+        .and_then(|(_, root)| decoder.node_of(root?))
+        .cloned();
+    let Some(mut walk) = walk else {
+        return Ok(None);
+    };
+    let NodeKind::Navigation(nav) = &mut walk.kind else {
+        return Ok(None);
+    };
+    nav.motion.max_speed = Param::literal(Value::Float(TORRENT_MPS));
+    nav.motion.sets_max_speed = true;
+    let root = decoder.intern_node(walk)?;
+    decoder.add_built_tree(TORRENT_TREE, root, 1).map(Some)
 }
 
 /// Attack tasks discovered from one archetype's grid for its default tags.
@@ -713,9 +748,10 @@ fn discover_grid_attacks(
     decoder: &TreeDecoder,
     archetype: &Archetype,
     (grid, table_rows): (&Grid, Option<&HashSet<String>>),
-    actions: &[CageAction],
+    (actions, wipes): (&[CageAction], &Wipes),
 ) -> GridAttacks {
     let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
+    let table = archetype.damage_table_id.map(|table| decoder.name(table));
     let mut melee = Vec::new();
     let mut ranged_or_spell = Vec::new();
     let mut max_reach: f32 = 0.0;
@@ -732,15 +768,12 @@ fn discover_grid_attacks(
         if no_standalone_attack(&task_lower) {
             continue;
         }
-        let Some(variant) = action.variant(&has_tag) else {
+        let Some(all_windows) = windows_of(action, &has_tag) else {
             continue;
         };
-        let weapon_variant = action.weapon_variant(&has_tag);
-        let all_windows: Vec<&ProcWindow> = variant
-            .windows
-            .iter()
-            .chain(weapon_variant.iter().flat_map(|wv| wv.windows.iter()))
-            .collect();
+        if wipes.any_in(|id| decoder.name(id), &all_windows, table) {
+            continue;
+        }
         if table_rows.is_some_and(|rows| strikes_outside_table(decoder, &all_windows, rows)) {
             continue;
         }
@@ -752,7 +785,7 @@ fn discover_grid_attacks(
         for window in all_windows {
             match decoder.name(window.kind) {
                 WINDOW_RANGED => has_ranged = true,
-                WINDOW_SPELL => has_spell = true,
+                CAST_CLIP => has_spell = true,
                 WINDOW_DAMAGE => {
                     has_damage = true;
                     for &(key, value) in &window.params {
@@ -1052,13 +1085,13 @@ fn build_grid_tree(
     decoder: &mut TreeDecoder,
     archetype: &Archetype,
     (grid, table_rows): (&Grid, Option<&HashSet<String>>),
-    actions: &[CageAction],
+    (actions, wipes): (&[CageAction], &Wipes),
     (missing_path, fight): (&str, Option<&MeasuredFight>),
 ) -> Result<Option<u32>, DecodeError> {
     let attacks = if fight.is_some() {
         GridAttacks::default()
     } else {
-        discover_grid_attacks(decoder, archetype, (grid, table_rows), actions)
+        discover_grid_attacks(decoder, archetype, (grid, table_rows), (actions, wipes))
     };
     if fight.is_none() && attacks.melee.is_empty() && attacks.ranged_or_spell.is_empty() {
         return Ok(None);
@@ -1820,7 +1853,13 @@ mod unit_tests {
             .map(str::to_owned)
             .into();
 
-        let attacks = discover_grid_attacks(&decoder, &archetype, (&grid, Some(&rows)), &actions);
+        let wipes = Wipes::default();
+        let attacks = discover_grid_attacks(
+            &decoder,
+            &archetype,
+            (&grid, Some(&rows)),
+            (&actions, &wipes),
+        );
         let mut melee = attacks.melee.clone();
         melee.sort_unstable();
         let mut kept = vec![swipe_task, heavy_task];
@@ -1831,7 +1870,8 @@ mod unit_tests {
             [shot_task],
             "a shot's row is left alone"
         );
-        let unknown_table = discover_grid_attacks(&decoder, &archetype, (&grid, None), &actions);
+        let unknown_table =
+            discover_grid_attacks(&decoder, &archetype, (&grid, None), (&actions, &wipes));
         assert_eq!(
             unknown_table.melee.len(),
             3,
@@ -1972,8 +2012,14 @@ mod unit_tests {
         ];
         archetypes[4].trees[0].tree = waiting;
 
-        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions, &[])
-            .expect("fill missing trees");
+        let filled = fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &grids,
+            &actions,
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
         assert_eq!(filled, 4);
         assert!(archetypes[4].trees[0].tree.is_some());
         assert_ne!(
@@ -2097,6 +2143,52 @@ mod unit_tests {
         assert_eq!(attack_parts(&decoder, grid, middle), [middle]);
     }
 
+    #[test]
+    fn the_torrent_walks_as_a_swarm_at_its_own_speed() {
+        let mut decoder = TreeDecoder::default();
+        let task = decoder.intern(TASK_MOVE_COMBAT);
+        let run = decoder.intern(NAV_RUN_TO_TARGET);
+        let nav = default_navigation(task, Some(run), task);
+        let walk = Node {
+            name: task,
+            utility: 0.0,
+            interruptable: true,
+            kind: NodeKind::Navigation(Box::new(nav)),
+        };
+        let root = decoder.intern_node(walk).expect("a node");
+        decoder
+            .add_built_tree(SWARM_TREE, root, 1)
+            .expect("the swarm's tree");
+        let mut archetypes = vec![empty_archetype(
+            &mut decoder,
+            "slices/characters/spellslices/torrent.dynamicslice",
+            TORRENT_TREE,
+            None,
+            &[],
+        )];
+        let filled = fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &[],
+            &[],
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
+        let (index, root) = decoder.tree_by_path(TORRENT_TREE).expect("its tree");
+        assert_eq!((filled, archetypes[0].trees[0].tree), (1, Some(index)));
+        let NodeKind::Navigation(own) =
+            &decoder.node_of(root.expect("a root")).expect("a node").kind
+        else {
+            panic!("a walk");
+        };
+        assert_eq!(own.motion.nav_config, Some(run));
+        assert_eq!(
+            own.motion.max_speed,
+            Param::literal(Value::Float(TORRENT_MPS))
+        );
+        assert!(own.motion.sets_max_speed);
+    }
+
     /// The Lost Legacy boss's instance tree is not in `Server.pak`; he runs his base tree, which
     /// picks its branch from his `Boss_Phase` (live 2026-12-19: he stood with no tree).
     #[test]
@@ -2126,8 +2218,14 @@ mod unit_tests {
             None,
             &["Lost_Monarch"],
         )];
-        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &[], &[], &[])
-            .expect("fill missing trees");
+        let filled = fill_missing_trees(
+            &mut decoder,
+            &mut archetypes,
+            &[],
+            &[],
+            (&[], &Wipes::default()),
+        )
+        .expect("fill missing trees");
         assert_eq!(filled, 1);
         assert_eq!(
             archetypes[0].trees[0].tree,
@@ -2138,17 +2236,20 @@ mod unit_tests {
 
 #[cfg(all(test, feature = "local-data"))]
 pub(crate) mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use nw_ai::decode::server_pak_entries;
     use nw_oodle::KrakenDecompressor;
 
     use super::*;
-    use crate::ai_data::DEFAULT_SERVER_PAK;
+    use crate::ai_data::{DEFAULT_SERVER_PAK, SERVER_PAK_ENV};
 
+    /// the trees of the game
     pub(crate) fn entries() -> Vec<(String, Vec<u8>)> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        server_pak_entries(&repo.join(DEFAULT_SERVER_PAK), &KrakenDecompressor).expect("Server.pak")
+        let pak = std::env::var_os(SERVER_PAK_ENV)
+            .map_or_else(|| repo.join(DEFAULT_SERVER_PAK), PathBuf::from);
+        server_pak_entries(&pak, &KrakenDecompressor).expect("Server.pak")
     }
 
     #[test]
@@ -2175,6 +2276,8 @@ pub(crate) mod tests {
         assert!(no_standalone_attack("inqcleric_ignite_end_cage_task"));
         assert!(!no_standalone_attack("inqcleric_ignite_start_cage_task"));
         assert!(!no_standalone_attack("inqcleric_overhead_cage_task"));
+        assert!(no_standalone_attack("encounterevent_sacrifice_cage_task"));
+        assert!(no_standalone_attack("victory_cage_task"));
     }
 
     /// Bug, grid trees 2026-12-26: the raid's soul harvesters, heiress and manager picked the

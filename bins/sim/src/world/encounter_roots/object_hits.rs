@@ -137,8 +137,8 @@ impl SimWorld {
     }
 
     /// The pellets of the spread shot `request` of the player of `shooter` that name a start
-    /// object that takes the players' hits, within `range_m` of the shooter, or a gate that does
-    /// ([`super::super::gates`]): each such object takes one hit of the shot's row `damage_id` (module doc).
+    /// object that takes the players' hits, within `range_m` of the shooter, a gate that does
+    /// ([`super::super::gates`]) or a spell's thing ([`super::super::spell_things`]): each such object takes one hit of the shot's row `damage_id` (module doc).
     pub(in crate::world) fn pellets_on_objects(
         &mut self,
         shooter: &ConnectionRef,
@@ -156,6 +156,11 @@ impl SimWorld {
             request
                 .pellet_hits()
                 .filter_map(|hit| self.gate_target_of(hit.facet_entity)),
+        );
+        objects.extend(
+            request
+                .pellet_hits()
+                .filter_map(|hit| self.thing_target_of(hit.facet_entity)),
         );
         objects.sort_unstable();
         objects.dedup();

@@ -147,7 +147,8 @@ struct PrefabRow {
     drawn_members: Vec<MemberRow>,
     #[serde(default)]
     effects_component: Option<u64>,
-    #[serde(default)]
+    /// always there, so a table from before it is refused
+    #[serde(deserialize_with = "Option::deserialize")]
     look_component: Option<u64>,
     /// The vitals row is the slice's own.
     #[serde(default)]
@@ -535,6 +536,21 @@ mod tests {
                 (lowercase_crc32("Test_Caster_60"), "Test_Minion"),
             ])
         );
+    }
+
+    #[test]
+    fn a_table_from_before_the_look_target_is_refused() {
+        let look = r#""look_component":4,"#;
+        let none = row(SAILOR_ASSET, "").replace(look, r#""look_component":null,"#);
+        assert_eq!(
+            table(&[none]).prefab(SAILOR).expect("row").look_component,
+            None
+        );
+        let old = row(SAILOR_ASSET, "").replace(look, "");
+        assert!(matches!(
+            MobPrefabs::parse(&format!("[{old}]")),
+            Err(MobPrefabsError::Json(_))
+        ));
     }
 
     #[test]

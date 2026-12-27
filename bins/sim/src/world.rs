@@ -224,6 +224,8 @@ mod social_states;
 mod soul_trials;
 mod spell_areas;
 mod spell_place;
+mod spell_things;
+mod spell_walkers;
 mod staff;
 mod stamina;
 mod standing;
@@ -1892,6 +1894,8 @@ pub struct SimWorld {
     effect_flights: Vec<abilities::EffectFlight>,
     /// The spell areas of player abilities, open or still to open.
     spell_areas: Vec<spell_areas::SpellArea>,
+    /// the spells that mobs threw, on their way
+    thrown_spells: Vec<spell_areas::ThrownSpell>,
     /// When the standing abilities were last tested ([`standing`]).
     standing_ms: u64,
     /// The players in the status effect areas of the level and of the open spell areas.
@@ -1904,6 +1908,10 @@ pub struct SimWorld {
     placed_traps: Vec<spell_areas::PlacedTrap>,
     /// The Ice Pylons of the players.
     ice_pylons: Vec<ice_pylons::IcePylon>,
+    /// The things of spells that players can break ([`spell_things`]).
+    spell_things: Vec<spell_things::SpellThing>,
+    /// the things of spells that walk ([`spell_walkers`])
+    spell_walkers: Vec<spell_walkers::SpellWalker>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
     /// The balls of the Fire Cannons on their way ([`gathering::wall_cannon`]).
@@ -2177,12 +2185,15 @@ impl SimWorld {
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
+            thrown_spells: Vec::new(),
             standing_ms: 0,
             effect_area_runs: effect_areas::EffectAreaRuns::default(),
             spell_area_mob_hits: Vec::new(),
             spell_entities: Vec::new(),
             placed_traps: Vec::new(),
             ice_pylons: Vec::new(),
+            spell_things: Vec::new(),
+            spell_walkers: Vec::new(),
             live_shots: Vec::new(),
             cannon_balls: Vec::new(),
             duels: duel::Duels::default(),
@@ -8315,7 +8326,7 @@ pub(crate) mod tests {
     ) -> crate::player_content::MobLooks {
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&format!(
             r#"[{{"vitals_id":{vitals_id},"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
                 "drawn_members":[],"body_s":{body_s},"skinned_body_s":{skinned_body_s}}}]"#
         ))
         .expect("table");
@@ -11772,7 +11783,7 @@ pub(crate) mod tests {
     fn the_ship_fight_shows_its_sailors_to_their_player_and_brings_two_more() {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
                 "drawn_members":[]}}]"#,
             encounter::tests::sailor_vitals()
         );
@@ -13785,7 +13796,7 @@ pub(crate) mod tests {
             .collect();
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
-                "alc_component":5,"vitals_component":9,
+                "alc_component":5,"vitals_component":9,"look_component":null,
                 "first_members":[{{"component":5,"class":{},"body":"{body}"}}],
                 "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB),

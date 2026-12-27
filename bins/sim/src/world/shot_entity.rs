@@ -146,6 +146,7 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
                 owner: change.owner.or(state.owner),
                 ranged_attack: change.ranged_attack.or(state.ranged_attack),
                 weapon_effect: change.weapon_effect.or(state.weapon_effect),
+                thrown_weapon: change.thrown_weapon.or(state.thrown_weapon),
                 damage_table: change.damage_table.or(state.damage_table),
                 damage_row: change.damage_row.or(state.damage_row),
             };
@@ -207,15 +208,15 @@ impl SimWorld {
         spawn: ProjectileSpawn,
         now_ms: u64,
     ) -> Option<(u64, [u8; RAW_ID_LEN])> {
-        self.spawn_projectile_with(spawn, Vec::new(), now_ms)
+        self.spawn_projectile_with(spawn, |_| Vec::new(), now_ms)
     }
 
-    /// [`SimWorld::spawn_projectile`] with the other states of its slice, `others` (a mob
-    /// projectile's ownership, [`super::mob_shot`]).
+    /// [`SimWorld::spawn_projectile`] with the other states of its slice, `others` by its
+    /// `GdeRef` (a mob projectile's ownership, [`super::mob_shot`]).
     pub(super) fn spawn_projectile_with(
         &mut self,
         spawn: ProjectileSpawn,
-        others: Vec<BundleMember>,
+        others: impl FnOnce([u8; RAW_ID_LEN]) -> Vec<BundleMember>,
         now_ms: u64,
     ) -> Option<(u64, [u8; RAW_ID_LEN])> {
         let muzzle = spawn.muzzle;
@@ -252,8 +253,9 @@ impl SimWorld {
             }
             // Retail: the members in component order (the grenadier bomb's ownership on 1
             // before its projectile state on 2, newchar-retail-2026-09-18 802.637 s).
-            members.extend(others);
+            members.extend(others(gde_ref));
             members.push(state_member(spawn.component, state));
+            members.sort_by_key(|member| member.component);
             Station {
                 gde_ref,
                 position: muzzle,
@@ -396,6 +398,12 @@ impl SimWorld {
             |members| merge_state(members, hit),
             vec![state_member(component, hit)],
         );
+    }
+
+    /// the shot entity of slot key `number` leaves the views at once
+    pub(super) fn end_shot_entity(&mut self, number: u64) {
+        self.live_shots.retain(|live| live.number != number);
+        self.stations.remove_camp(number);
     }
 
     /// Sends the time anchors that are due at `now_ms` and takes away the shot entities whose

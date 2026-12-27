@@ -73,6 +73,8 @@ const BLEND_ELEMENT: &str = "Blend";
 const EXIT_TIME_ATTRIBUTE: &str = "ExitTime";
 const PROCEDURAL_ELEMENT: &str = "Procedural";
 const TYPE_ATTRIBUTE: &str = "type";
+/// what parts the values of a parameter that is a list
+pub const PARAM_LIST_SEPARATOR: &str = ",";
 const PROCEDURAL_PARAMS: &str = "ProceduralParams";
 const VALUE_ATTRIBUTE: &str = "value";
 const ACTION_LIST_NAME_ATTRIBUTE: &str = "Name";
@@ -1204,7 +1206,8 @@ impl AnimClip {
 }
 
 impl ProcClip {
-    /// The value of parameter `key`; `None` when the clip has none.
+    /// The value of parameter `key`, a list joined by [`PARAM_LIST_SEPARATOR`]; `None` when the clip
+    /// has none.
     pub fn param(&self, key: &str) -> Option<&str> {
         self.params
             .iter()
@@ -1409,6 +1412,18 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
     Ok((clips, layer_end_s))
 }
 
+/// the value of the clip parameter `param`; the values of a list (`AITargetOffsetInMeters`), joined
+fn param_value(param: &Node) -> String {
+    let own = param.attribute(VALUE_ATTRIBUTE).map(str::to_owned);
+    own.unwrap_or_else(|| {
+        let values = param.children.iter();
+        let values: Vec<&str> = values
+            .filter_map(|element| element.attribute(VALUE_ATTRIBUTE))
+            .collect();
+        values.join(PARAM_LIST_SEPARATOR)
+    })
+}
+
 /// The clips of one `<ProcLayer>`: start times are the running sum of the blend exit times.
 fn layer_clips(layer: &Node, index: usize) -> Result<Vec<ProcClip>, MannequinError> {
     let mut time_s = 0.0;
@@ -1429,15 +1444,7 @@ fn layer_clips(layer: &Node, index: usize) -> Result<Vec<ProcClip>, MannequinErr
                     .iter()
                     .filter(|child| child.name == PROCEDURAL_PARAMS)
                     .flat_map(|params| &params.children)
-                    .map(|param| {
-                        (
-                            param.name.clone(),
-                            param
-                                .attribute(VALUE_ATTRIBUTE)
-                                .unwrap_or_default()
-                                .to_owned(),
-                        )
-                    })
+                    .map(|param| (param.name.clone(), param_value(param)))
                     .collect();
                 clips.push(ProcClip {
                     kind: kind.to_owned(),
@@ -4974,6 +4981,23 @@ mod tests {
 
     fn ms(seconds: f64) -> u64 {
         (seconds * MS_PER_SECOND).round() as u64
+    }
+
+    /// the clip of a boss that casts at its target: a list has one `Element` for each axis
+    #[test]
+    fn a_clip_parameter_that_is_a_list_keeps_all_its_values() {
+        let adb = AnimDatabase::parse(
+            r#"<AnimDB FragDef="x" TagDef="y"><FragmentList><Cast><Fragment BlendOutDuration="0.2" Tags="">
+<ProcLayer><Blend ExitTime="0" StartTime="0" Duration="0"/>
+<Procedural type="CAGE-CastSpell" contextType="CastSpellContext"><ProceduralParams>
+<AimAtTarget value="1"/><AITargetOffsetInMeters><Element value="0"/><Element value="0"/><Element value="-1"/></AITargetOffsetInMeters><Empty/>
+</ProceduralParams></Procedural></ProcLayer></Fragment></Cast></FragmentList></AnimDB>"#,
+        )
+        .expect("adb");
+        let clip = &adb.fragments[0].clips[0];
+        assert_eq!(clip.param("AimAtTarget"), Some("1"));
+        assert_eq!(clip.param("AITargetOffsetInMeters"), Some("0,0,-1"));
+        assert_eq!(clip.param("Empty"), Some(""));
     }
 
     #[test]

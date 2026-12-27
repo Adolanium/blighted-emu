@@ -71,6 +71,7 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
+use nw_formats::mannequin::PARAM_LIST_SEPARATOR;
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
@@ -290,6 +291,8 @@ const CAST_CLIP: &str = "CAGE-CastSpell";
 const SPELL_NAME_PARAM: &str = "SpellName";
 const AIM_AT_TARGET_PARAM: &str = "AIAimAtTarget";
 const PROJECTILE_SPEED_PARAM: &str = "ProjectileSpeed";
+const NO_VERTICAL_PARAM: &str = "AINoVerticalLaunchVelocity";
+const TARGET_OFFSET_PARAM: &str = "AITargetOffsetInMeters";
 /// The navigation config of a run (Observed: the boar's `Run` nodes name `RunToTarget`; retail
 /// boar runs reached 6.96 m/s, its maximum 7.0).
 const RUN_CONFIG: &str = "RunToTarget";
@@ -430,6 +433,8 @@ struct Names {
     spell_name: Option<NameId>,
     aim_at_target: Option<NameId>,
     projectile_speed: Option<NameId>,
+    no_vertical: Option<NameId>,
+    target_offset: Option<NameId>,
     run_config: Option<NameId>,
     flee_config: Option<NameId>,
     reset: Option<NameId>,
@@ -557,6 +562,8 @@ impl MobAi {
             spell_name: name(SPELL_NAME_PARAM),
             aim_at_target: name(AIM_AT_TARGET_PARAM),
             projectile_speed: name(PROJECTILE_SPEED_PARAM),
+            no_vertical: name(NO_VERTICAL_PARAM),
+            target_offset: name(TARGET_OFFSET_PARAM),
             run_config: name(RUN_CONFIG),
             flee_config: name(FLEE_CONFIG),
             reset: name(RESET_EFFECT),
@@ -1332,7 +1339,7 @@ fn once_each(windows: &[ProcWindow]) -> impl Iterator<Item = &ProcWindow> {
 }
 
 /// The point `distance` from `from` along yaw `yaw`.
-fn ahead(from: Position, yaw: f32, distance: f32) -> Position {
+pub(crate) fn ahead(from: Position, yaw: f32, distance: f32) -> Position {
     Position {
         x: from.x - yaw.sin() * distance,
         y: from.y + yaw.cos() * distance,
@@ -1470,8 +1477,19 @@ struct CastWindow {
     spell: NameId,
     /// `AIAimAtTarget`.
     aim: bool,
-    /// `ProjectileSpeed`, m/s.
-    speed_mps: f32,
+    throw: ThrowAim,
+}
+
+/// how a `CAGE-CastSpell` clip aims a spell that its mob throws
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ThrowAim {
+    /// `AILeadTargetMaxAngle` of a clip with `AILeadTarget`, rad: it aims where the target will be
+    pub lead_max_rad: Option<f32>,
+    /// `AINoVerticalLaunchVelocity`: it goes level
+    pub level: bool,
+    /// `AITargetOffsetInMeters`, seen from the mob: to the right of its target, behind it, up.
+    /// Observed (client data): 0 but for the sticky bombs of Crassus, `3,-6,0` and `-3,-9,0`
+    pub offset_m: [f32; 3],
 }
 
 /// A spell a mob's `CAGE-CastSpell` clip casts ([`nw_content::combat::MobSpell`]).
@@ -1483,8 +1501,10 @@ pub struct SpellCast {
     pub target: Option<(u64, Position)>,
     /// `AIAimAtTarget`: it opens on the target, not on the mob.
     pub aim: bool,
-    /// `ProjectileSpeed`: how fast a spell that flies gets there, m/s.
-    pub speed_mps: f32,
+    /// how it aims when the mob throws it
+    pub throw: ThrowAim,
+    /// the mob's weapon item, which a thrown spell can show
+    pub weapon: Option<String>,
     /// The unique id of the creature's damage table, for the spell's damage row.
     pub table: Option<String>,
 }
@@ -1497,6 +1517,15 @@ struct RangedWindow {
     lead: bool,
     lead_max_rad: f32,
     speed_mps: Option<f32>,
+}
+
+/// the three numbers of a clip parameter that is a list
+fn list_of(text: &str) -> Option<[f32; 3]> {
+    let numbers = text.split(PARAM_LIST_SEPARATOR);
+    let numbers: Vec<f32> = numbers
+        .map(|number| number.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    numbers.try_into().ok()
 }
 
 /// The projectile of a `CAGE-RangedAttack` clip, which the mob fires at its target.
@@ -3099,6 +3128,7 @@ impl MindState {
             return;
         };
         let table = arch.damage_table_id.map(|table| ai.name(table).to_owned());
+        let weapon = arch.weapon_item.map(|item| ai.name(item).to_owned());
         let own = self.target.zip(self.target_at);
         let placed = |targets: &[ActedOn]| -> Vec<(u64, Position)> {
             targets
@@ -3131,7 +3161,8 @@ impl MindState {
                         spell: ai.name(cast.spell).to_owned(),
                         target,
                         aim: cast.aim,
-                        speed_mps: cast.speed_mps,
+                        throw: cast.throw,
+                        weapon: weapon.clone(),
                         table: table.clone(),
                     };
                     // A spell that opens on the mob opens once.
@@ -3169,7 +3200,7 @@ impl MindState {
                     let strike = Strike {
                         table: table.clone(),
                         row: ai.name(row).to_owned(),
-                        weapon: arch.weapon_item.map(|item| ai.name(item).to_owned()),
+                        weapon: weapon.clone(),
                         shape,
                         ranged: ranged.map(|ranged| RangedClip {
                             attack: ai.name(ranged.attack).to_owned(),
@@ -3477,6 +3508,8 @@ impl MindState {
                 continue;
             };
             let text = |name| param_of(window, name).map(|value| ai.name(value).trim());
+            let is_on = |name| text(name) == Some(PARAM_TRUE);
+            let offset_m = text(ai.names.target_offset).and_then(list_of);
             // Seconds of a fragment.
             #[allow(
                 clippy::cast_possible_truncation,
@@ -3488,10 +3521,15 @@ impl MindState {
                 at_ms,
                 act: WindowAct::Cast(CastWindow {
                     spell,
-                    aim: text(ai.names.aim_at_target) == Some(PARAM_TRUE),
-                    speed_mps: text(ai.names.projectile_speed)
-                        .and_then(|speed| speed.parse::<f32>().ok())
-                        .unwrap_or(0.0),
+                    aim: is_on(ai.names.aim_at_target),
+                    throw: ThrowAim {
+                        lead_max_rad: text(ai.names.lead_max_angle)
+                            .and_then(|degrees| degrees.parse::<f32>().ok())
+                            .filter(|_| is_on(ai.names.lead_target))
+                            .map(f32::to_radians),
+                        level: is_on(ai.names.no_vertical),
+                        offset_m: offset_m.unwrap_or_default(),
+                    },
                 }),
             });
         }
@@ -5036,7 +5074,7 @@ impl TreeMind {
         self.state.stealthed = players;
     }
 
-    /// The players it spares ([`Self::spare`]).
+    /// a look over the leg it walks
     #[cfg(test)]
     pub fn walk_a_looked_leg(&mut self, at: Position) {
         let mut way = PathPlan::standing(at, at);
@@ -5060,6 +5098,7 @@ impl TreeMind {
             .is_some_and(|way| way.leg_look.is_some())
     }
 
+    /// The players it spares ([`Self::spare`]).
     #[cfg(test)]
     pub fn spared(&self) -> &[u64] {
         &self.state.spared

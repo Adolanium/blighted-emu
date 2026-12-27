@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
-use nw_content::player_abilities::{PulseVolume, SpellBlast, SpellRow, hits_in_own_volume};
+use nw_content::player_abilities::{SpellBlast, SpellRow, hits_in_own_volume, rain_shot};
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, DamageFalloff, Flight, HitCase, HitReaction,
     MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant, stance_tags,
@@ -47,7 +47,7 @@ use nw_formats::mannequin::{
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::skeleton::Skeleton;
-use nw_world::level_script::{SliceScript, slice_script};
+use nw_world::level_script::{ScriptEntity, SliceScript, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
 use crate::collision::{COLLISION_FILTERS_ENTRY, CollisionFilters};
@@ -60,6 +60,8 @@ use crate::melee_shapes::{
 };
 use crate::player_abilities::{AbilityRows, TRANSITION_CLIP};
 use crate::source::{GameSource, SourceError};
+use crate::spell_throws::{ThrownSources, is_of_a_mob, slice_split, thrown_attacks};
+use crate::spell_volumes::{SlicePulses, TimelineAssets, slice_pulses, timeline_paths};
 
 /// The root motion multiplier where no row of an attack's motion sets one.
 const DEFAULT_MOTION_MULTIPLIER: f32 = 1.0;
@@ -169,8 +171,8 @@ const VALUE_FIELD: &str = "value2";
 const MAX_RANGE_FIELD: &str = "m_maxrange";
 const RADIUS_FIELD: &str = "m_projectileradius";
 const HIT_SCAN_FIELD: &str = "m_ishitscan";
-const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
-const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
+pub(crate) const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
+pub(crate) const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
 const FIRE_PITCH_FIELD: &str = "m_projectilefireangleoffsetpitchdeg";
 const FALLOFF_START_FIELD: &str = "m_projectiledamagefalloffdist";
 const FALLOFF_LENGTH_FIELD: &str = "m_distforprojectiledamagefalloffmax";
@@ -267,10 +269,13 @@ pub struct AnimationSources {
     pub slice_lastings: HashMap<String, u64>,
     /// The damage volumes of the spell slices, by lowercase prefab path ([`slice_blasts`]).
     pub slice_blasts: HashMap<String, Vec<SpellBlast>>,
-    /// The volume with a beat of the spell slices, by lowercase prefab path ([`slice_pulse`]).
-    pub slice_pulses: HashMap<String, PulseVolume>,
+    /// What the damage volumes of the spell slices do, by lowercase prefab path
+    /// ([`read_slice_pulses`]).
+    pub slice_pulses: HashMap<String, SlicePulses>,
     /// the spell slices whose volume meets the structures of a fort, by lowercase prefab path
     pub structure_slices: BTreeSet<String>,
+    /// how the mobs throw their spells
+    pub thrown: ThrownSources,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
@@ -532,22 +537,36 @@ pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
         .unwrap_or_default()
 }
 
-/// The volume of the spell slice `script` that hits at a beat: the one on an entity that is on from
-/// the start and has a prism for its shape.
-fn slice_pulse(script: &SliceScript) -> Option<PulseVolume> {
-    script
-        .entities
+/// reads the timeline assets that the spell slices `slices` (by prefab) name from `source`, and
+/// gives the damage volumes of each slice that has some or that goes by itself
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the paks cannot be read.
+fn read_slice_pulses(
+    source: &GameSource,
+    slices: &HashMap<String, Element>,
+) -> Result<HashMap<String, SlicePulses>, ToolError> {
+    let paths: HashMap<String, String> = slices
+        .values()
+        .flat_map(timeline_paths)
+        .map(|path| (path.to_lowercase(), path))
+        .collect();
+    let mut assets = TimelineAssets::default();
+    source.for_each_entry(
+        |path| paths.contains_key(path),
+        |path, bytes| {
+            if let Some(root) = stream_root(&bytes) {
+                assets.take(&paths[path], &root);
+            }
+            Ok::<(), ToolError>(())
+        },
+    )?;
+    Ok(slices
         .iter()
-        .filter(|entity| !entity.inactive_at_load)
-        .find_map(|entity| {
-            let (pulse, prism) = (entity.pulse.as_ref()?, entity.prism.as_ref()?);
-            Some(PulseVolume {
-                every_ms: delay_ms(pulse.rate_s),
-                damage_row: pulse.row.clone(),
-                corners: prism.corners.clone(),
-                height_m: prism.height,
-            })
-        })
+        .map(|(prefab, root)| (prefab.clone(), slice_pulses(root, &assets)))
+        .filter(|(_, pulses)| *pulses != SlicePulses::default())
+        .collect())
 }
 
 /// The damage volumes of the spell slice `script`, in stream order: each explosion cast of an
@@ -805,7 +824,8 @@ pub struct BundleRows {
     /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read. The spells of
     /// [`hits_in_own_volume`] are read too: their slice says when they hit.
     area_spell_prefabs: BTreeSet<String>,
-    /// the prefabs of all `SpellData` rows: only their volumes are read
+    /// the prefabs of all `SpellData` rows and of the shots of their rains: only their volumes are
+    /// read
     spell_prefabs: BTreeSet<String>,
 }
 
@@ -906,7 +926,17 @@ impl BundleRows {
             .spell_data
             .iter()
             .flat_map(|table| &table.rows)
-            .filter_map(|row| row.spell_prefab_path.clone())
+            .flat_map(|row| {
+                let shot = rain_shot(row).map(|(_, prefab)| prefab.to_owned());
+                // the second spell of a mob's throw
+                let profile = row.ranged_attack_profile.as_deref();
+                let second = row
+                    .secondary_prefab_path
+                    .clone()
+                    .filter(|_| profile.is_some_and(is_of_a_mob));
+                [row.spell_prefab_path.clone(), shot, second]
+            })
+            .flatten()
             .filter(|prefab| !prefab.trim().is_empty())
             .collect();
         let mut weapon_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1958,11 +1988,13 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         slice_blasts: HashMap::new(),
         slice_pulses: HashMap::new(),
         structure_slices: BTreeSet::new(),
+        thrown: ThrownSources::default(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
+    let mut pulse_slices: HashMap<String, Element> = HashMap::new();
     let mut volume_filters: HashMap<String, Vec<String>> = HashMap::new();
     let mut filters = CollisionFilters::default();
     source.for_each_entry(
@@ -1992,6 +2024,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             } else if path == RANGED_ATTACK_DATABASE {
                 if let Some(root) = stream_root(&bytes) {
                     sources.ranged = ranged_attacks(&root);
+                    sources.thrown.attacks = thrown_attacks(&root);
                 }
             } else if path == COLLISION_FILTERS_ENTRY {
                 if let Some(root) = stream_root(&bytes) {
@@ -2007,18 +2040,15 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                         if let Some(flight) = slice_flight(&root) {
                             sources.flights.insert(prefab.clone(), flight);
                         }
+                        if let Some(split) = slice_split(&root) {
+                            sources.thrown.splits.insert(prefab.clone(), split);
+                        }
                         if let Some(lasting_ms) = slice_lasting_ms(&root) {
                             sources.slice_lastings.insert(prefab.clone(), lasting_ms);
                         }
                         let blasts = slice_blasts(&root);
                         if !blasts.is_empty() {
                             sources.slice_blasts.insert(prefab.clone(), blasts);
-                        }
-                        if let Some(pulse) = slice_script(&root)
-                            .ok()
-                            .and_then(|script| slice_pulse(&script))
-                        {
-                            sources.slice_pulses.insert(prefab.clone(), pulse);
                         }
                         let spawns = slice_spawns(&root);
                         if !spawns.is_empty() {
@@ -2027,6 +2057,13 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     }
                     if let Some(prefab) = spell_slices.get(path) {
                         volume_filters.insert(prefab.clone(), slice_filters(&root));
+                        let hits = |entity: &ScriptEntity| {
+                            entity.pulse.is_some() || !entity.bursts.is_empty()
+                        };
+                        if slice_script(&root).is_ok_and(|script| script.entities.iter().any(hits))
+                        {
+                            pulse_slices.insert(prefab.clone(), root);
+                        }
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -2074,6 +2111,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
+    sources.slice_pulses = read_slice_pulses(source, &pulse_slices)?;
     sources.structure_slices = volume_filters
         .into_iter()
         .filter(|(_, own)| own.iter().any(|filter| filters.meets_structures(filter)))
@@ -2248,6 +2286,7 @@ mod tests {
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
             structure_slices: BTreeSet::new(),
+            thrown: ThrownSources::default(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         }
@@ -2546,6 +2585,7 @@ mod tests {
             slice_blasts: HashMap::new(),
             slice_pulses: HashMap::new(),
             structure_slices: BTreeSet::new(),
+            thrown: ThrownSources::default(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
         };
@@ -2788,12 +2828,16 @@ mod tests {
             secondary: None,
             tertiary: None,
             slice_lasting_ms: None,
+            slice_life_ms: None,
             attach_to_owner: false,
             siphon: false,
             blasts: Vec::new(),
             ahead_box: None,
-            pulse: None,
+            pulses: Vec::new(),
             structures: false,
+            rain: None,
+            touch: None,
+            thrown: None,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {
@@ -3097,48 +3141,6 @@ mod tests {
         assert_eq!(
             slice_path("Items/Weapons/basic_arrow"),
             "slices/items/weapons/basic_arrow.dynamicslice"
-        );
-    }
-
-    /// The numbers of `undead_gravedigger_siphon`.
-    #[test]
-    fn a_volume_with_a_beat_and_a_prism_is_the_pulse_of_its_slice() {
-        use nw_world::effect_areas::PrismOutline;
-        use nw_world::level_script::{DamagePulse, ScriptEntity};
-        let corners = vec![[-0.25, 0.5], [0.25, 0.5], [1.25, 3.0], [-1.25, 3.0]];
-        let volume = ScriptEntity {
-            pulse: Some(DamagePulse {
-                rate_s: 0.35,
-                table: "UndeadGravediggerDamageTable".to_owned(),
-                row: "Undead_GraveDigger_Siphon".to_owned(),
-            }),
-            prism: Some(PrismOutline {
-                corners: corners.clone(),
-                height: 3.25,
-            }),
-            ..ScriptEntity::default()
-        };
-        let pulse_of = |volume: ScriptEntity| {
-            slice_pulse(&SliceScript {
-                entities: vec![volume],
-            })
-        };
-        assert_eq!(
-            pulse_of(volume.clone()),
-            Some(PulseVolume {
-                every_ms: 350,
-                damage_row: "Undead_GraveDigger_Siphon".to_owned(),
-                corners,
-                height_m: 3.25,
-            })
-        );
-        assert_eq!(
-            pulse_of(ScriptEntity {
-                inactive_at_load: true,
-                ..volume
-            }),
-            None,
-            "it is off"
         );
     }
 

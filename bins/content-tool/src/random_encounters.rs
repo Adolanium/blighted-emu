@@ -33,8 +33,8 @@ use crate::dungeon_scripts::{
 };
 use crate::error::ToolError;
 use crate::seasonal_spawns::area_spawner;
-use crate::slice_events::{ACTIVATE, event, field};
-use crate::tutorial_entities::{ENTER_EVENTS, VOLUME_EVENTS};
+use crate::slice_events::{ACTIVATE, Event};
+use crate::tutorial_entities::entered;
 use crate::world::{area_levels, area_postfixes};
 
 /// The most slices from a master's spawner to a scene's: the master names a category, whose
@@ -135,24 +135,12 @@ impl SpawnerFacts {
 /// `randomencounter_sulfurpool01_16bs_generic`, `02` and `05` activates each of their spawners as
 /// `encounter_trigger_volume` gets its first player; no other scene slice holds the component.
 fn entered_volumes(root: &Element) -> HashMap<u64, u64> {
-    let mut volumes = HashMap::new();
-    for part in slice_parts(root) {
-        if part.class != VOLUME_EVENTS {
-            continue;
-        }
-        let Some(volume) = part.entity_ref("m_detectionVolumeEntity") else {
-            continue;
-        };
-        let started = ENTER_EVENTS
-            .iter()
-            .filter_map(|name| part.field(name))
-            .flat_map(|list| &list.children)
-            .filter_map(|entry| event(field(entry, "m_event")?))
-            .filter(|event| event.kind == ACTIVATE)
-            .map(|event| (event.entity, volume));
-        volumes.extend(started);
-    }
-    volumes
+    let started = |(volume, sent): (u64, Vec<Event>)| {
+        let sent = sent.into_iter().filter(|event| event.kind == ACTIVATE);
+        sent.map(move |event| (event.entity, volume))
+    };
+    let parts = slice_parts(root);
+    parts.iter().filter_map(entered).flat_map(started).collect()
 }
 
 /// The mobs of `script` (a scene slice) placed in `frame`: each spawner entity with a vitals row,

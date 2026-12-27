@@ -99,6 +99,7 @@ pub mod shot_entities;
 pub mod skins;
 pub mod soul_trials;
 pub mod spell_slices;
+pub mod spell_throws;
 pub mod starter;
 pub mod starting_ranks;
 pub mod status_effects;

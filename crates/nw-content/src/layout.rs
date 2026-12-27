@@ -950,7 +950,11 @@ pub const STEPS: [StepSpec; 53] = [
         "creature-animations",
         StepLevels::None,
         &[StepFile::Build(CREATURE_ANIMATIONS)],
-        &[StepFile::Build(MOB_PREFABS), StepFile::Build(BUNDLE)],
+        &[
+            StepFile::Build(MOB_PREFABS),
+            StepFile::Build(SPELL_SLICES),
+            StepFile::Build(BUNDLE),
+        ],
     ),
     install_step(
         Step::HitVolumes,
@@ -1066,7 +1070,11 @@ pub const STEPS: [StepSpec; 53] = [
         command: "ai-data",
         levels: StepLevels::None,
         outputs: &[StepFile::Build(AI_DATA)],
-        inputs: &[StepFile::Build(CREATURE_ANIMATIONS)],
+        inputs: &[
+            StepFile::Build(CREATURE_ANIMATIONS),
+            StepFile::Build(PLAYER_ABILITIES),
+            StepFile::Build(BUNDLE),
+        ],
         needs_game_dir: true,
         needs_server_pak: true,
     },

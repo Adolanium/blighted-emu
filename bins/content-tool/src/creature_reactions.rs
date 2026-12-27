@@ -34,9 +34,9 @@ const CREATURE_TYPE_OPERAND: &str = "%Creature_Type%0";
 const ATTACK_TYPE_TEST: &str = "IfDamagedByAttackType";
 const ATTACK_TYPE_ATTRIBUTE: &str = "AttackType";
 /// The elements of the raw list that hold the push: `<Action Name>` and an activity's `<Default>`.
-const ACTION_ELEMENT: &str = "Action";
+pub(crate) const ACTION_ELEMENT: &str = "Action";
 const NAME_ATTRIBUTE: &str = "Name";
-const DEFAULT_ELEMENT: &str = "Default";
+pub(crate) const DEFAULT_ELEMENT: &str = "Default";
 const CONDITIONAL_ELEMENT: &str = "Conditional";
 const PERMILLE: f32 = 1_000.0;
 /// The status effect of a promoted elite: the `PromotedElite` case of the lists tests it, and the

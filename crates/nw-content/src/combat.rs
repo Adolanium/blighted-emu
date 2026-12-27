@@ -7,7 +7,7 @@
 //! row names the base type it varies. A type's mods are its own times the category mods of its
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
@@ -62,7 +62,13 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
         .map(|row| (row.spell_id.to_lowercase(), row))
         .collect();
     let plain = |row: &SpellData| {
-        SpellRow::of_data(row, None, None, [None, None], (None, Vec::new(), None))
+        SpellRow::of_data(
+            row,
+            None,
+            None,
+            [None, None],
+            (None, Vec::new(), Vec::new()),
+        )
     };
     let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
     tables
@@ -78,13 +84,40 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
                     inner(row.secondary_spell_id.as_deref()),
                     inner(row.tertiary_spell_id.as_deref()),
                 ],
-                (None, Vec::new(), None),
+                (None, Vec::new(), Vec::new()),
             ),
-            flies: row.ranged_attack_profile.is_some(),
+            ranged: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
             // A time of some seconds.
             channel_s: row.channel_time.map(|seconds| seconds as f32),
+            place: SpellPlace::of(row),
         })
+        .collect()
+}
+
+/// the item sheet of the AI
+const AI_ITEMS: &str = "MasterItemDefinitions_AI";
+/// the `AmmoType` of a weapon that throws itself
+const THROWN_AMMO: &str = "Thrown";
+
+/// the weapons of the AI in `tables` that throw themselves, each with its row
+fn thrown_weapons(tables: &Tables) -> Vec<(String, u32)> {
+    let thrown: BTreeSet<String> = tables
+        .weapon_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.ammo_type.as_deref() == Some(THROWN_AMMO))
+        .map(|row| row.weapon_id.to_lowercase())
+        .collect();
+    let sheets = tables.master_item_definitions.iter();
+    sheets
+        .filter(|table| table.unique_id == AI_ITEMS)
+        .flat_map(|table| (1..).zip(&table.rows))
+        .filter(|(_, row)| {
+            let stats = row.item_stats_ref.as_ref();
+            stats.is_some_and(|stats| thrown.contains(&stats.to_lowercase()))
+        })
+        .map(|(number, row)| (row.item_id.clone(), number))
         .collect()
 }
 
@@ -1228,13 +1261,72 @@ impl AttackRow {
 pub struct MobSpell {
     /// Its row, without a projectile flight (the ranged attack database is not in the tables).
     pub row: SpellRow,
-    /// It has a `RangedAttackProfile`: it flies from the creature to where it opens.
-    pub flies: bool,
+    /// it has a `RangedAttackProfile`: it opens on its target at once, however far, when the mob does
+    /// not throw it ([`SpellRow::thrown`]). Observed (retail, 3,900 casts of 63 spells): the card came
+    /// as long after the start of the action near the caster as 58 m away (a median 0.0 ms more for
+    /// each metre, where the `ProjectileSpeed` of 40 to 125 m/s of their clips would give 8 to 25)
+    pub ranged: bool,
     /// `DamageTable`: the unique id of the damage table its row is in, when it names one
     /// ([`CombatData::mob_spell_table`]).
     pub table: Option<String>,
     /// `ChannelTime`, seconds: a cast of this long pays its mana over it.
     pub channel_s: Option<f32>,
+    /// where it stands and what it goes with
+    pub place: SpellPlace,
+}
+
+/// where the area of a mob's spell stands and what it goes with
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpellPlace {
+    /// it opens on its caster, whatever the cast aims at. Observed (retail, 24,495 casts of 585
+    /// spells): an area with no `RangedAttackProfile` stood a median 0.0 m from its caster and the
+    /// offset, 6,780 casts on foes; one with a profile stood on its target, past its `CastDistance`
+    /// too (`AI_Evil_Knight_Fire_Champion_Eruption`: 1 m, at up to 25 m)
+    pub on_caster: bool,
+    /// how far from there it opens, m: to the right of the caster's look, along it, up. Observed
+    /// (retail): `AI_Evil_Knight_Fire_Champion_Execution` stood 3.3 m from its caster (`Y` 3.25);
+    /// the mines of `Acolyte_Summon_Mine_R` 0.9 m from their target and the offset turned by the
+    /// caster's look, 5.8 m by the target's
+    pub offset_m: [f32; 3],
+    /// `UseDirectTargetAsAttachOwner`: an attached one hangs on its target
+    pub on_target: bool,
+    /// `EndOnCasterDeath`. Observed (retail): 200 of 201 areas with it went within 0.3 s of the
+    /// death of their caster, 36 of 742 without it
+    pub ends_with_caster: bool,
+}
+
+/// the `CastingTypes` of an area that opens where it is cast
+const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
+/// the `CastingTypes` of a projectile
+const PROJECTILE_CAST: &str = "Projectile";
+
+impl SpellPlace {
+    fn of(row: &SpellData) -> Self {
+        let casts = |kind: &str| row.casting_types.as_deref() == Some(kind);
+        let on_caster = row.ranged_attack_profile.is_none() && AREA_CASTS.into_iter().any(casts);
+        let from_caster = [
+            row.char_rel_pos_offset_x,
+            row.char_rel_pos_offset_y,
+            row.char_rel_pos_offset_z,
+        ];
+        // a projectile that its own slice moves starts at its launch place
+        let of_launch = [
+            row.proj_pos_offset_x,
+            row.proj_pos_offset_y,
+            row.proj_pos_offset_z,
+        ]
+        .map(|offset| offset.filter(|_| on_caster && casts(PROJECTILE_CAST)));
+        // offsets of metres
+        let offset_m = std::array::from_fn(|axis| {
+            (from_caster[axis].unwrap_or_default() + of_launch[axis].unwrap_or_default()) as f32
+        });
+        Self {
+            on_caster,
+            offset_m,
+            on_target: row.use_direct_target_as_attach_owner == Some(true),
+            ends_with_caster: row.end_on_caster_death == Some(true),
+        }
+    }
 }
 
 /// The row ids a creature's strike row `damage_id` is read as in its own damage table, in order:
@@ -1262,6 +1354,8 @@ pub struct CombatSource {
     pub plain_types: Vec<String>,
     /// `VitalsLevelVariantData`: (id, base id).
     pub variants: Vec<(String, String)>,
+    /// `VitalsLevelVariantData`: (id, `Level`).
+    pub own_levels: Vec<(String, u32)>,
     /// `VitalsLevelData` by level.
     pub levels: Vec<(u32, LevelRow)>,
     /// `WeaponItemDefinitions` by id.
@@ -1288,6 +1382,9 @@ pub struct CombatSource {
     pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
+    /// the weapons of [`AI_ITEMS`] that throw themselves ([`THROWN_AMMO`]), each with its row there
+    /// from 1
+    pub thrown_weapons: Vec<(String, u32)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
     /// worn (a heart rune's `Ability_Rune_Detonate`).
     pub equip_abilities: Vec<(String, String)>,
@@ -1393,6 +1490,12 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .map(|row| (row.vitals_id.clone(), row.base_vitals_id.clone()))
+                .collect(),
+            own_levels: tables
+                .vitals_level_variant_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.vitals_id.clone(), u32::try_from(row.level?).ok()?)))
                 .collect(),
             levels: tables
                 .vitals_level_data
@@ -1600,6 +1703,7 @@ impl CombatSource {
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.item_id.clone(), row.item_stats_ref.clone()?)))
                 .collect(),
+            thrown_weapons: thrown_weapons(tables),
             attacks: tables
                 .damage_data
                 .iter()
@@ -1762,6 +1866,8 @@ pub enum CombatDataError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CombatData {
     mob_types: HashMap<u32, MobType>,
+    /// the level of each vitals row that has one
+    own_levels: HashMap<u32, u32>,
     levels: HashMap<u32, LevelRow>,
     weapon: WeaponRow,
     /// The row of the bare hands ([`UNARMED_WEAPON_ID`]); `None` when the tables lack it.
@@ -1772,6 +1878,8 @@ pub struct CombatData {
     item_armors: HashMap<String, ArmorRow>,
     /// The ranged attack profile of each weapon item that has one, by lower-case item id.
     item_ranged_profiles: HashMap<String, String>,
+    /// the row of each weapon that throws itself, by lower-case item id
+    thrown_weapons: HashMap<String, u32>,
     /// The damage factor of each ammo item, by lower-case item id.
     ammo_damage: HashMap<String, f64>,
     /// The affix of each status effect that adds damage to its holder's hits, by the CRC-32 of
@@ -2067,12 +2175,22 @@ impl CombatData {
         }
         Ok(Self {
             mob_types,
+            own_levels: source
+                .own_levels
+                .into_iter()
+                .map(|(id, level)| (lowercase_crc32(&id), level))
+                .collect(),
             levels: source.levels.into_iter().collect(),
             weapon,
             unarmed,
             item_weapons,
             item_armors,
             item_ranged_profiles,
+            thrown_weapons: source
+                .thrown_weapons
+                .iter()
+                .map(|(item, row)| (item.to_lowercase(), *row))
+                .collect(),
             ammo_damage,
             effect_affixes,
             perk_wards,
@@ -2127,6 +2245,11 @@ impl CombatData {
         self.mob_types.get(&vitals_crc)
     }
 
+    /// the level the row of a vitals id crc32 gives
+    pub fn own_level(&self, vitals_crc: u32) -> Option<u32> {
+        self.own_levels.get(&vitals_crc).copied()
+    }
+
     /// The weapon row of item `item_id` (its `ItemStatsRef`); `None` for an item that is no
     /// weapon. Case does not matter.
     pub fn weapon_of_item(&self, item_id: &str) -> Option<&WeaponRow> {
@@ -2145,6 +2268,11 @@ impl CombatData {
         self.item_ranged_profiles
             .get(&item_id.to_lowercase())
             .map(String::as_str)
+    }
+
+    /// the row of weapon item `item_id` in the item sheet of the AI, when it throws itself
+    pub fn thrown_weapon(&self, item_id: &str) -> Option<u32> {
+        self.thrown_weapons.get(&item_id.to_lowercase()).copied()
     }
 
     /// The damage factor (`DamageModifier`) of ammo item `ammo_id`, which multiplies each shot
@@ -2322,24 +2450,29 @@ impl CombatData {
 
     /// This data with the player's ability table `abilities`. A creature's spell of
     /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
-    /// it, and each its volume with a beat ([`SpellRow::pulse`]) and whether it meets a fort's
-    /// structures ([`SpellRow::structures`]); the rest of it stays as its
-    /// `SpellData` row makes it.
+    /// it, and each the damage volumes of its slice ([`SpellRow::pulses`], and the damage row that
+    /// it hits with beside them), whether it meets a fort's structures
+    /// ([`SpellRow::structures`]), its rain, its touch and how it is thrown; the rest of it stays
+    /// as its `SpellData` row makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
         let mut mob_spells = self.mob_spells;
         for row in &abilities.spells {
             let hits_by_slice = hits_in_own_volume(&row.id);
-            if !hits_by_slice && row.pulse.is_none() && !row.structures {
-                continue;
-            }
             if let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase()) {
                 if hits_by_slice {
                     spell.row.blasts.clone_from(&row.blasts);
                 }
-                spell.row.pulse.clone_from(&row.pulse);
+                if !row.pulses.is_empty() {
+                    spell.row.damage_row.clone_from(&row.damage_row);
+                }
+                spell.row.pulses.clone_from(&row.pulses);
+                spell.row.slice_life_ms = row.slice_life_ms;
                 spell.row.structures = row.structures;
+                spell.row.rain.clone_from(&row.rain);
+                spell.row.touch.clone_from(&row.touch);
+                spell.row.thrown.clone_from(&row.thrown);
             }
         }
         Self {
@@ -3062,6 +3195,35 @@ mod tests {
     const MOB_SPELL_ROW: &str = "Mushroom";
     const MOB_SPELL_RADIUS_M: f32 = 3.0;
 
+    /// The cells of four rows of build 25810808.
+    #[test]
+    fn an_area_without_a_ranged_profile_opens_on_its_caster() {
+        let of =
+            |cells: serde_json::Value| SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+        let slam = of(serde_json::json!({
+            "spell_id": "AI_Evil_Knight_Fire_Champion_Execution",
+            "casting_types": "AoE", "char_rel_pos_offset_y": 3.25, "cast_distance": 1.0,
+        }));
+        assert!(slam.on_caster && !slam.on_target && !slam.ends_with_caster);
+        assert_eq!(slam.offset_m, [0.0, 3.25, 0.0]);
+        let eruption = of(serde_json::json!({
+            "spell_id": "AI_Evil_Knight_Fire_Champion_Eruption", "casting_types": "AoE",
+            "ranged_attack_profile": "AI_Ranged_AOE", "end_on_caster_death": true,
+        }));
+        assert!(!eruption.on_caster && eruption.ends_with_caster);
+        let wave = of(serde_json::json!({
+            "spell_id": "AI_Thorpe_MistShockwave_Projectile_Cleave1",
+            "casting_types": "Projectile", "proj_pos_offset_x": 0.5, "proj_pos_offset_z": -0.85,
+        }));
+        assert!(wave.on_caster, "its slice moves it");
+        assert_eq!(wave.offset_m, [0.5, 0.0, -0.85]);
+        let fission = of(serde_json::json!({
+            "spell_id": "AI_PalatineArcher_Lost_Fission", "casting_types": "Direct",
+            "use_direct_target_as_attach_owner": true,
+        }));
+        assert!(!fission.on_caster && fission.on_target);
+    }
+
     fn mob_bomb() -> MobSpell {
         let row: crate::generated::SpellData = serde_json::from_value(serde_json::json!({
             "spell_id": MOB_SPELL,
@@ -3073,10 +3235,17 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new(), None)),
-            flies: row.ranged_attack_profile.is_some(),
+            row: SpellRow::of_data(
+                &row,
+                None,
+                None,
+                [None, None],
+                (None, Vec::new(), Vec::new()),
+            ),
+            ranged: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
             channel_s: None,
+            place: SpellPlace::of(&row),
         }
     }
 
@@ -3084,7 +3253,11 @@ mod tests {
     /// the creature's copy.
     #[test]
     fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
-        use crate::player_abilities::{PulseVolume, SpellBlast};
+        use crate::player_abilities::{
+            PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch, SpellBlast,
+            SpellProjectile,
+        };
+        use crate::spell_throws::{SpellThrow, ThrowStart};
         const BLAST: &str = "AI_Explosion";
         let named = |id: &str| {
             let mut spell = mob_bomb();
@@ -3099,10 +3272,54 @@ mod tests {
             on_impact: false,
         };
         let pulse = PulseVolume {
-            every_ms: 350,
+            every_ms: Some(350),
+            damage_table: None,
             damage_row: "Undead_GraveDigger_Siphon".to_owned(),
-            corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
-            height_m: 3.25,
+            base: PulseBase::Fixed(6_000),
+            from_ms: 0,
+            until_ms: None,
+            hits: PulseTargets::Players,
+            needs_sight: false,
+            unblockable: false,
+            shape: PulseShape::Prism {
+                corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
+                height_m: 3.25,
+            },
+            path: PulsePath::default(),
+        };
+        let touch = Box::new(SliceTouch {
+            from_ms: 0,
+            shape: PulseShape::OfItsSpell,
+            path: PulsePath::default(),
+            pulses: Vec::new(),
+            gone_ms: 500,
+        });
+        let projectile = SpellProjectile {
+            range_m: 100.0,
+            radius_m: 0.3,
+            flight: Some(crate::player_attacks::Flight {
+                base_speed_mps: 20.0,
+                extra_speed_mps: 0.0,
+                time_for_max_speed_s: 0.0,
+                gravity_mps2: 0.0,
+                lifetime_s: 5.0,
+                launch: None,
+            }),
+            falloff: None,
+        };
+        let thrown = SpellThrow {
+            attack: 63,
+            flight: projectile.flight.expect("a flight"),
+            range_m: 100.0,
+            radius_m: 0.1,
+            passes_bodies: true,
+            start: ThrowStart::Place([4.0, 0.0, 0.5]),
+            turn_rad: 0.0,
+            unaimed_pitch_rad: None,
+            half_box_m: [3.5, 1.2, 1.0],
+            names_spell: true,
+            second: None,
+            split: None,
         };
         let data = CombatData::build(
             CombatSource {
@@ -3116,8 +3333,11 @@ mod tests {
             spells: [BLAST, MOB_SPELL]
                 .map(|id| SpellRow {
                     blasts: vec![volume.clone()],
-                    pulse: Some(pulse.clone()),
+                    pulses: vec![pulse.clone()],
                     structures: true,
+                    touch: Some(touch.clone()),
+                    projectile: Some(projectile),
+                    thrown: Some(Box::new(thrown.clone())),
                     ..named(id).row
                 })
                 .to_vec(),
@@ -3127,15 +3347,17 @@ mod tests {
         assert_eq!(blasts(BLAST), [volume]);
         assert_eq!(blasts(MOB_SPELL), []);
         let spell = data.spell_by_id(MOB_SPELL).expect("spell");
-        assert_eq!(spell.row.pulse, Some(pulse));
+        assert_eq!(spell.row.pulses, [pulse]);
         assert!(spell.row.structures);
+        assert_eq!(spell.row.touch, Some(touch));
+        assert_eq!(spell.row.thrown.as_deref(), Some(&thrown));
     }
 
     #[test]
     fn a_creature_clip_finds_its_spell_by_name_in_any_case() {
         let data = CombatData::build(source(), &rows()).expect("data");
         let spell = data.spell_by_id("dryad_bomb").expect("spell");
-        assert!(spell.flies);
+        assert!(spell.ranged);
         assert_eq!(spell.row.damage_row.as_deref(), Some(MOB_SPELL_ROW));
         assert_eq!(spell.row.radius_m, Some(MOB_SPELL_RADIUS_M));
         assert_eq!(spell.row.status_effects, ["Slow", "Rooted"]);
@@ -3157,6 +3379,7 @@ mod tests {
             base_types: vec![("Boar_20".to_owned(), boar())],
             plain_types: vec!["Grunt".to_owned(), "Boar_20".to_owned()],
             variants: vec![("Boar_20_Elite".to_owned(), "Boar_20".to_owned())],
+            own_levels: vec![("Boar_20_Elite".to_owned(), LEVEL)],
             levels: vec![(
                 LEVEL,
                 LevelRow {
@@ -3218,6 +3441,7 @@ mod tests {
                 (CHEST_ITEM.to_owned(), CHEST_STATS.to_owned()),
                 (RUNE_ITEM.to_owned(), RUNE_STATS.to_owned()),
             ],
+            thrown_weapons: Vec::new(),
             armors: vec![(CHEST_STATS.to_owned(), CHEST)],
             attacks: [(LIGHT, 1.0, 0), (HEAVY, 1.2, 1), (PELLET, 0.19, 0)]
                 .map(|(id, coefficient, threat)| AttackRow {

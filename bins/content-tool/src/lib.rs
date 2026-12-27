@@ -75,6 +75,8 @@ pub mod slice_states;
 pub mod source;
 pub mod spawner_buckets;
 pub mod spell_slices;
+pub mod spell_throws;
+mod spell_volumes;
 pub mod stand_in_trees;
 pub mod station_buildings;
 pub mod store;
@@ -89,6 +91,7 @@ pub mod war_forts;
 pub mod water;
 pub mod way_map;
 mod way_pads;
+mod wipes;
 pub mod world;
 
 #[cfg(all(test, feature = "local-data"))]

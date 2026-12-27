@@ -41,7 +41,9 @@ use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, se
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
 use nw_ai::value::{CompareOp, Condition as FactTest, KeyId, NameId, Param, Value};
 use nw_content::Tables;
+use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
+use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::azcs::{decode_azcs, is_azcs};
@@ -80,6 +82,7 @@ use crate::player_attacks::{
 };
 use crate::source::GameSource;
 use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
+use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments};
@@ -1909,7 +1912,8 @@ fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataErro
 }
 
 /// Builds the AI data from `source` (the install at `game_dir`), the Server.pak at
-/// `server_pak`, the creature animation table `creatures` and the data tables `content`.
+/// `server_pak`, the creature animation table `creatures`, the data tables `content` and the spells
+/// of `abilities`.
 ///
 /// # Errors
 ///
@@ -1919,7 +1923,7 @@ pub fn build_ai_data(
     game_dir: &Path,
     server_pak: &Path,
     creatures: &[CreatureRow],
-    content: &Tables,
+    (content, abilities): (&Tables, &PlayerAbilities),
 ) -> Result<(AiData, AiDataReport), ToolError> {
     let mut report = AiDataReport::default();
     let mut decoder = TreeDecoder::default();
@@ -2313,7 +2317,10 @@ pub fn build_ai_data(
         &mut archetypes,
         &grids,
         &builder.actions,
-        &damage_table_rows,
+        (
+            &damage_table_rows,
+            &Wipes::of(&CombatSource::from_tables(content), abilities),
+        ),
     )
     .map_err(|source| AiDataError::Decode {
         path: "stand-in".to_owned(),

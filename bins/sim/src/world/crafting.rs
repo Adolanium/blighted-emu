@@ -212,6 +212,8 @@ pub(super) struct Stations {
     /// The state changes of camps for the viewers that have their card: by slot key, the
     /// changed members and the ticks left that send them.
     changes: BTreeMap<u64, (Vec<BundleMember>, u8)>,
+    /// the newest place of each camp that walks, and the ticks left that send it
+    moves: BTreeMap<u64, (BundleMember, u8)>,
 }
 
 /// The facing of a level station: the level data gives none, and the level's rest camps have
@@ -401,6 +403,7 @@ impl Stations {
             camps: BTreeMap::new(),
             camps_placed: 0,
             changes: BTreeMap::new(),
+            moves: BTreeMap::new(),
         }
     }
 
@@ -443,6 +446,7 @@ impl Stations {
     pub(super) fn remove_camp(&mut self, number: u64) {
         self.camps.remove(&number);
         self.changes.remove(&number);
+        self.moves.remove(&number);
     }
 
     /// Changes the camp or level station of slot key `number`: `merge` puts the change into its
@@ -469,13 +473,38 @@ impl Stations {
         *ticks = CHANGE_TICKS;
     }
 
+    /// the camp of slot key `number` walked to `position`: a new viewer gets the state `card`, and
+    /// the others `step`, the newest one only, for [`CHANGE_TICKS`] ticks
+    pub(super) fn move_camp(
+        &mut self,
+        number: u64,
+        position: Position,
+        card: BundleMember,
+        step: Option<BundleMember>,
+    ) {
+        let Some(camp) = self.camps.get_mut(&number) else {
+            return;
+        };
+        camp.position = position;
+        for member in &mut camp.members {
+            if member.component == card.component {
+                member.state = card.state.clone();
+            }
+        }
+        if let Some(step) = step {
+            self.moves.insert(number, (step, CHANGE_TICKS));
+        }
+    }
+
     /// Counts one tick off every state change that goes out; a change whose ticks are over
     /// goes out no more.
     pub(super) fn tick_changes(&mut self) {
-        self.changes.retain(|_, (_, ticks)| {
+        let goes_on = |ticks: &mut u8| {
             *ticks = ticks.saturating_sub(1);
             *ticks > 0
-        });
+        };
+        self.changes.retain(|_, (_, ticks)| goes_on(ticks));
+        self.moves.retain(|_, (_, ticks)| goes_on(ticks));
     }
 
     /// The slot keys of the stations within `radius_m` of `position`.
@@ -509,7 +538,18 @@ impl Stations {
         let members = if slot.new {
             station.members.clone()
         } else {
-            self.changes.get(&number)?.0.clone()
+            let changed = self.changes.get(&number).map(|(members, _)| members);
+            let moved = self.moves.get(&number).map(|(member, _)| member);
+            let members: Vec<_> = changed
+                .into_iter()
+                .flatten()
+                .chain(moved)
+                .cloned()
+                .collect();
+            if members.is_empty() {
+                return None;
+            }
+            members
         };
         Some(BundleGroup {
             interest: u64::from(slot.interest),

@@ -1991,6 +1991,15 @@ impl Mobs {
         self.live.get(&spawn_index(entity)?)?.tree()
     }
 
+    /// whether the collision of mob `entity` is of category `class` (`AI`, `AngryEarth`)
+    pub fn is_of_class(&self, entity: u64, class: &str) -> bool {
+        let own = self
+            .tree(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()));
+        own.zip(self.ai.data().name_id(class))
+            .is_some_and(|(own, class)| own.classes.contains(&class))
+    }
+
     /// The abilities the slice of mob `entity` gives it (`m_initialAbilities`), when it runs a
     /// tree.
     pub fn own_abilities(&self, entity: u64) -> impl Iterator<Item = &str> {
@@ -2342,6 +2351,13 @@ impl Mobs {
     /// The level of mob `entity`, when it lives here.
     pub fn level(&self, entity: u64) -> Option<u32> {
         self.spawn_of(spawn_index(entity)?).map(|spawn| spawn.level)
+    }
+
+    /// the level of mob `entity` when it stands above the one its own row gives
+    pub fn raised_level(&self, entity: u64) -> Option<u32> {
+        let spawn = self.spawn_of(spawn_index(entity)?)?;
+        let own = self.data.own_level(spawn.vitals_id)?;
+        (spawn.level > own).then_some(spawn.level)
     }
 
     /// The `vitals_id` (CRC-32 of the lowercase `VitalsID`) of mob `entity`, when it lives here.
@@ -2860,6 +2876,29 @@ impl Mobs {
                 mind.look_at_way_again();
             }
         }
+    }
+
+    /// steps `mind`, the mind of the walking thing `number` at `at` that is no mob of this list: it
+    /// goes its way over `ground` and sees the players of `seen`
+    pub fn step_apart(
+        &self,
+        mind: &mut TreeMind,
+        (number, at): (u64, &mut Position),
+        (ground, seen): (&(dyn Ground + Sync), &[Seen]),
+        now_ms: u64,
+    ) {
+        mind.set_stealthed(self.stealthed.clone());
+        let around = Surroundings {
+            now_ms,
+            seen,
+            ground,
+            health_share: 1.0,
+            entity: number,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        mind.step(&self.ai, at, &around);
     }
 
     /// The players that are stealthed now: a mob notices them from nearer

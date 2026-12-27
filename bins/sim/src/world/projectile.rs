@@ -907,6 +907,7 @@ impl SimWorld {
                     pull_to: None,
                     // Unknown whether a splash loses damage over distance: it keeps all
                     distance_scale: if flown_to { f64::from(kept) } else { 1.0 },
+                    base_damage: None,
                 };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);

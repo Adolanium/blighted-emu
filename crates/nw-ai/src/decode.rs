@@ -425,6 +425,11 @@ impl TreeDecoder {
         })
     }
 
+    /// the node `id`
+    pub fn node_of(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(usize::try_from(id).ok()?)
+    }
+
     /// Interns `ids` in the shared child-id table and returns its slice descriptor.
     ///
     /// # Errors

@@ -2157,12 +2157,17 @@ pub(super) mod tests {
                 siphon: false,
                 blasts: Vec::new(),
                 ahead_box: None,
-                pulse: None,
+                slice_life_ms: None,
+                pulses: Vec::new(),
                 structures: false,
+                rain: None,
+                touch: None,
+                thrown: None,
             },
-            flies: false,
+            ranged: false,
             table: None,
             channel_s: None,
+            place: nw_content::combat::SpellPlace::default(),
         });
         let mut combat = crate::combat::tests::test_combat();
         combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(

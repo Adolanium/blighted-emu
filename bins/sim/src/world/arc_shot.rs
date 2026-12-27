@@ -181,7 +181,7 @@ impl SimWorld {
             flying_ms: spawn.flying_ms,
         };
         let (entity, _) =
-            self.spawn_projectile_with(spawn, ownership.into_iter().collect(), now_ms)?;
+            self.spawn_projectile_with(spawn, |_| ownership.into_iter().collect(), now_ms)?;
         let hit = flight.hit(shooter.facet, self.ground.as_ref())?;
         #[allow(
             clippy::cast_possible_truncation,

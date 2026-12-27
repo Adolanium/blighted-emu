@@ -7413,7 +7413,7 @@ mod tests {
             }]);
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
                 "drawn_members":[]}}]"#,
             lowercase_crc32(TEST_MOB),
             hex::encode(PIG_ASSET)
