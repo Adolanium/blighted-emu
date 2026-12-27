@@ -1715,7 +1715,7 @@ pub struct Thought {
     /// The encounter events its tree sent (`EncounterEventDecorator`), for the encounter that
     /// spawned it (dungeon scripts).
     pub encounter_events: Vec<NameId>,
-    /// The mobs its tree spawned (`ExecuteSpawn`) or its attack called ([`called_beetle`]).
+    /// The mobs its tree spawned (`ExecuteSpawn`).
     pub summons: Vec<Summon>,
     /// The slice triggers its tree and its CAGE actions ran (`TriggerEntity`): each goes to
     /// its clients as a 3135 (oquests triggers note, section 1.3).
@@ -1878,7 +1878,7 @@ impl Others<'_> {
     };
 }
 
-/// A tree's `ExecuteSpawn` or an attack's call: `count` mobs of creature slice `asset` at `at` (the
+/// A tree's `ExecuteSpawn`: `count` mobs of creature slice `asset` at `at` (the
 /// node's `TargetPosBlackboardKey`), else at the summoner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summon {
@@ -6387,10 +6387,6 @@ impl TreeMind {
                         self.state.reaction_action = None;
                         self.state.end_triggers(TriggerOf::Reaction);
                     }
-                    let turn = || self.state.picks.unit();
-                    thought
-                        .summons
-                        .extend(called_beetle::called(ai, task, at, turn));
                     self.follow_triggers(ai, now_ms, others.held, thought);
                 }
                 Command::EndTask { slot } => {

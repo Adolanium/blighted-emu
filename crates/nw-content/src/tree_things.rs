@@ -321,10 +321,8 @@ pub const LANDING_CREATURES: [&str; 2] = [
 ];
 
 /// the creatures of an area spawner clip that our own code already brings, so their clips bring
-/// none: the beetle of a swarmancer (beside it on a side that no place of its slice gives) and
-/// the shadows of the adiana trial (on the timer of its script)
-pub const SPAWNED_BY_CODE: [&str; 3] = [
-    "slices/characters/withered_beetle_minion.dynamicslice",
+/// none: the shadows of the adiana trial (on the timer of its script)
+pub const SPAWNED_BY_CODE: [&str; 2] = [
     "slices/encounters/msq/ai_fl_adiana_shadow.dynamicslice",
     "slices/encounters/msq/ai_fl_adiana_shadow_phase2.dynamicslice",
 ];

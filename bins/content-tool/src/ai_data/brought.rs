@@ -289,16 +289,16 @@ mod tests {
     }
 
     /// `PRIEST_Summon_Hounds` names its hound with `UseAreaSpawner`, `IceDragon_Shatter` the
-    /// halves without; our own code brings the beetle of `Swarmancer_CommandMinion`
+    /// halves without; our own code brings the shadow of the adiana trial
     #[test]
     fn a_clip_names_a_creature() {
         const HOUND: &str = "slices/characters/priest_lesser_damned_hound.dynamicslice";
-        const BEETLE: &str = "slices/characters/withered_beetle_minion.dynamicslice";
+        const SHADOW: &str = SPAWNED_BY_CODE[0];
         const HALF: &str = "slices/characters/icedragon_shattered_left.dynamicslice";
         let mut build = Build::default();
         let (clip, param) = (build.name(SPAWN_SLICE_CLIP), build.name(SPAWN_SLICE_PARAM));
         let (area, on) = (build.name(SPAWN_SLICE_AREA), build.name(PARAM_ON));
-        let (hound, beetle) = (build.name(HOUND), build.name(BEETLE));
+        let (hound, shadow) = (build.name(HOUND), build.name(SHADOW));
         let half = build.name(HALF);
         let window = |params| ProcWindow {
             kind: clip,
@@ -308,10 +308,10 @@ mod tests {
             shapes: Vec::new(),
         };
         let by_area = |slice| window(vec![(param, slice), (area, on)]);
-        let windows = vec![by_area(hound), by_area(beetle), window(vec![(param, half)])];
+        let windows = vec![by_area(hound), by_area(shadow), window(vec![(param, half)])];
         let length = FragmentLength::Seconds(1.0);
         build.action("PRIEST_Summon_Hounds", length, Vec::new(), windows);
-        let creatures = HashSet::from([HOUND, BEETLE, HALF].map(str::to_owned));
+        let creatures = HashSet::from([HOUND, SHADOW, HALF].map(str::to_owned));
         let named = BTreeMap::from([(hound, HOUND.to_owned()), (half, HALF.to_owned())]);
         assert_eq!(named_things(&build.data, &creatures), named);
     }
