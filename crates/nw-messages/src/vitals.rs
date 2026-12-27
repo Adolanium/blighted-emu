@@ -176,6 +176,22 @@ impl VitalsData {
         b: 0,
         tail: CREATURE_DATA_TAIL,
     };
+
+    /// the block of a creature at death's door (retail: the tigers of Isabella, Yonas, the arms of
+    /// the leviathan): head 2 with health 0
+    pub const CREATURE_AT_DOOR: Self = Self {
+        head: DEATHS_DOOR_HEAD,
+        ..Self::DEAD
+    };
+
+    /// the block of a creature that died after `door_ms` at death's door (retail, Yonas:
+    /// `01 .. 00006cbc ff`, 27,836 ms after its health went to 0)
+    pub const fn creature_dead_after_door(door_ms: u64) -> Self {
+        Self {
+            b: door_ms,
+            ..Self::DEAD
+        }
+    }
 }
 
 /// The vitals state: slot 0 and slot 1, each when sent.
@@ -367,6 +383,18 @@ impl VitalsState {
     /// [`FIRST_DAMAGE_FLAGS`] (retail: every tutorial creature's first hit, `01 09 <health> 03`).
     pub fn creature_first_damage(health: u32) -> Self {
         Self::creature_change(health, Some(FIRST_DAMAGE_FLAGS))
+    }
+
+    /// a creature's life changed to `data`, with its health when that changed too
+    pub fn creature_life(health: Option<u32>, data: VitalsData) -> Self {
+        let change = Self::health_change(health.unwrap_or_default(), None, Some(data));
+        Self {
+            slot_0: change.slot_0.map(|slot| VitalsSlot0 {
+                health_amount: slot.health_amount.filter(|_| health.is_some()),
+                ..slot
+            }),
+            ..change
+        }
     }
 
     /// A change of a player's health to `health`, with `healthChangeFlags`
@@ -959,6 +987,30 @@ mod tests {
         assert_eq!(data.a, server_ms * NS_PER_MS);
         assert!(RETAIL_NS - data.a < NS_PER_MS);
         assert_eq!(VitalsData::creature_first(0, server_ms).head, DEAD_HEAD);
+    }
+
+    /// Retail, a tiger of Isabella (964, 1557.84 s): `01 85 00000000 02 <spawn> <ms> ff 10 01` as it
+    /// falls and `01 04 01 <spawn> 00000000000006aa ff` 1.7 s later. Its spawn time and the child
+    /// `invulnerability` (`10 01`) are not sent here.
+    #[test]
+    fn a_creature_at_the_door_has_its_own_head_and_its_death_the_time_there() {
+        const DOOR_MS: u64 = 0x6aa;
+        let bytes = |state: &VitalsState| {
+            let mut writer = Writer::new();
+            state.write(&mut writer).expect("it writes");
+            writer.into_bytes()
+        };
+        let door = VitalsState::creature_life(Some(0), VitalsData::CREATURE_AT_DOOR);
+        let door = bytes(&door);
+        assert_eq!(door[..7], [0x01, 0x05, 0, 0, 0, 0, DEATHS_DOOR_HEAD]);
+        assert_eq!(door.last(), Some(&CREATURE_DATA_TAIL));
+        let dead = VitalsData::creature_dead_after_door(DOOR_MS);
+        let dead = bytes(&VitalsState::creature_life(None, dead));
+        assert_eq!(dead[..3], [0x01, 0x04, DEAD_HEAD], "no health again");
+        assert_eq!(
+            dead[11..],
+            [0, 0, 0, 0, 0, 0, 0x06, 0xaa, CREATURE_DATA_TAIL]
+        );
     }
 
     #[test]
