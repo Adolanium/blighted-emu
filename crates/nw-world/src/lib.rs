@@ -51,6 +51,7 @@ pub mod stations;
 pub mod structure_boxes;
 pub mod territory_areas;
 pub mod time_of_day;
+pub mod timeline_moves;
 pub mod travel_slices;
 pub mod tutorial_level;
 pub mod water;
