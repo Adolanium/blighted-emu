@@ -44,10 +44,14 @@ const SWIM_MPS: f32 = 3.0;
 /// roads.
 const SWIM_COST: f32 = OFF_ROAD_COST * RUN_MPS / SWIM_MPS;
 /// How far round a place where the bot died its ways cost more, m, and by how many metres of road
-/// for each metre and death (our choice: a player goes round a camp that killed it. Live
+/// for each metre and such place (our choice: a player goes round a camp that killed it. Live
 /// 2026-12-26 02:51 to 03:20 UTC: 33 deaths on one road through a camp).
 const DEADLY_M: f32 = 40.0;
 const DEADLY_COST: f32 = 2.0;
+/// A death nearer than this to an old one is the same place, m, and how many places a bot keeps
+/// for each level, the last ones (our choice: the way finder reads them all for each floor).
+const DEADLY_APART_M: f32 = DEADLY_M / 2.0;
+const MOST_DEADLY: usize = 32;
 /// The cost of each closed side of a cell on the way, in metres of road (Inferred: a player keeps
 /// off walls and goes round rubble; live 2026-12-24: a bot that went over it got stuck between two
 /// rocks).
@@ -786,7 +790,8 @@ pub struct Way {
     walls: Vec<[f32; 2]>,
     /// The places closed from the start on the ways to the next goal.
     carried: Vec<[f32; 2]>,
-    /// The places where the bot died, each with its level.
+    /// The places where the bot died, each with its level: [`DEADLY_APART_M`] apart and at most
+    /// [`MOST_DEADLY`] in one level, the oldest first.
     deaths: Vec<(String, [f32; 2])>,
     /// When the bot used the door or tried the climb ahead last, ms.
     used_ms: Option<u64>,
@@ -859,8 +864,18 @@ impl Way {
 
     /// The bot died at `place` in `level`: its ways there keep off it from now on, where they can.
     pub fn died_at(&mut self, level: &str, place: [f32; 2]) {
-        self.deaths.push((level.to_owned(), place));
         self.goal = None;
+        let in_level = |(of, _): &(String, [f32; 2])| of == level;
+        let mut known = self.deaths.iter().filter(|death| in_level(death));
+        if known.any(|(_, old)| distance(*old, place) < DEADLY_APART_M) {
+            return;
+        }
+        if self.deaths.iter().filter(|death| in_level(death)).count() >= MOST_DEADLY
+            && let Some(oldest) = self.deaths.iter().position(in_level)
+        {
+            self.deaths.remove(oldest);
+        }
+        self.deaths.push((level.to_owned(), place));
     }
 
     /// Checks the walk of the bot with its feet at `feet` in `level` at `now_ms` against the map,
@@ -1568,6 +1583,29 @@ mod tests {
         assert!(way.deaths_here().is_empty());
         way.ground.level = "a".to_owned();
         assert_eq!(way.deaths_here(), [PLACE]);
+    }
+
+    #[test]
+    fn a_bot_keeps_one_death_for_each_place_and_the_last_places() {
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &land(&[]));
+        way.ground.level = "a".to_owned();
+        way.died_at("b", [0.0, 0.0]);
+        way.died_at("a", [0.0, 0.0]);
+        way.died_at("a", [DEADLY_APART_M - 1.0, 0.0]);
+        assert_eq!(way.deaths_here(), [[0.0, 0.0]], "one place");
+        let places = (1_u8..).map(|step| [f32::from(step) * DEADLY_APART_M, 0.0]);
+        let places: Vec<[f32; 2]> = places.take(MOST_DEADLY).collect();
+        for place in &places {
+            way.died_at("a", *place);
+        }
+        assert_eq!(way.deaths_here(), places, "the oldest went");
+        way.ground.level = "b".to_owned();
+        assert_eq!(
+            way.deaths_here(),
+            [[0.0, 0.0]],
+            "another level keeps its own"
+        );
     }
 
     #[test]
