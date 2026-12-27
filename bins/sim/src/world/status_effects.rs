@@ -1681,19 +1681,23 @@ impl StatusEffects {
             .sum()
     }
 
-    /// the sum over the held effects of `value`, each times its potency, held inside the
-    /// `ValueLimits` of their categories: the widest limit on a side counts for the whole sum,
-    /// and effects without a limit on that side widen it to their own sum
-    /// (`FUN_146835320`, `FUN_1467f13a0`, `FUN_146834bf0`)
+    /// the sum over the held effects of `value`, each times its potency, held inside one limit
+    /// from the `ValueLimits` of their categories: the first effect picks its side, a wider one
+    /// of that side takes its place, one of the other side does nothing. effects without a limit
+    /// count with their own sum (`FUN_146835320`, `FUN_1467f13a0`, `FUN_146834bf0`)
+    ///
+    /// the newest effect is the first (Inferred: under a food of 0.07 held before slows of -0.5
+    /// and -0.3 retail sent 0.5, not 0.27)
     ///
     /// Observed: a 0.5 haste gives a speed of 1.4 (531 changes of two recordings), slows of
     /// -0.07 (limit -0.5) and -0.6 (no limit) one of 0.4, a creature weakened by 0.86 hits for
     /// half, a rend of 1.11 leaves 0.3 of the armor
     fn limited_sum(&self, rules: &StatusEffectRules, value: LimitedValue) -> f64 {
         let mut whole = 0.0;
-        // below and above 0: the widest limit, and the sum of the effects without one
-        let mut sides = [(-1.0, None::<f64>, 0.0), (1.0, None, 0.0)];
-        for held in &self.held {
+        let mut limit = None::<f64>;
+        // the sums below and above 0 of the effects without a limit
+        let (mut free_below, mut free_above) = (0.0, 0.0);
+        for held in self.held.iter().rev() {
             let Some(rule) = rules.get(held.crc) else {
                 continue;
             };
@@ -1703,20 +1707,27 @@ impl StatusEffects {
             }
             let own = own * self.potency(rules, held, rule);
             whole += own;
-            for (sign, limit, free) in &mut sides {
-                let widest = rule.limits_of(value, *sign).map(f64::abs).reduce(f64::max);
-                if widest.is_none() && own * *sign > 0.0 {
-                    *free += own.abs();
+            let mut limits = rule.limits_of(value).peekable();
+            let free = limits.peek().is_none().then(|| {
+                let side = if own < 0.0 {
+                    &mut free_below
+                } else {
+                    &mut free_above
+                };
+                *side += own;
+                *side
+            });
+            for next in limits.chain(free) {
+                if limit.is_none_or(|limit| limit * next > 0.0 && next.abs() > limit.abs()) {
+                    limit = Some(next);
                 }
-                *limit = limit.iter().copied().chain(widest).reduce(f64::max);
             }
         }
-        for (sign, limit, free) in sides {
-            if let Some(limit) = limit {
-                whole = (whole * sign).min(limit.max(free)) * sign;
-            }
+        match limit {
+            Some(limit) if limit < 0.0 => whole.max(limit),
+            Some(limit) => whole.min(limit),
+            None => whole,
         }
-        whole
     }
 
     /// Keeps the held equip-load effects those of `load` (`EQUIP_LOAD_EFFECTS` with the load's
@@ -3357,8 +3368,12 @@ mod tests {
                 speed("AI_Cryptkeeper_ReaperEmbrace", "Slow", -0.5),
                 speed("LightChest", "Slow", -0.07),
                 speed("AI_Slime_Slow", "Debuff", -0.6),
+                speed("OutpostRush_FoodSpeed", "Haste", 0.07),
+                speed("Spear_Cyclone_Slow", "Slow", -0.3),
                 damage("Weak", "Debuff+Weaken", -0.86),
                 damage("Weak_Held", "NonDispellableWeaken", -0.2),
+                damage("Weak_Less", "Weaken", -0.3),
+                damage("Weak_Unclamped", "UnclampedWeaken", -0.3),
                 damage("Sandworm_Agitated", "Buff", 0.2),
                 armor("Armor_Rend", "ArmorRend", -0.96),
                 armor("Status_Flail_Trip_Rend", "Rend", -0.15),
@@ -3371,6 +3386,7 @@ mod tests {
                 limit("Slow", "MoveSpeedMod:-0.5"),
                 limit("Weaken", "DMGSlash:0.5"),
                 limit("NonDispellableWeaken", "DMGSlash:0.5"),
+                limit("UnclampedWeaken", "DMGSlash:0"),
                 limit("ArmorRend", "PhysicalArmor:-0.7"),
                 limit("Rend", "ABSSlash:-0.3"),
                 limit("Fortify", "ABSSlash:0.5"),
@@ -3384,7 +3400,7 @@ mod tests {
             }
             held
         };
-        let speeds: [(&[&str], u32); 5] = [
+        let speeds: [(&[&str], u32); 7] = [
             (&["Blunderbuss_Run_And_Gun"], 14_000),
             (
                 &[
@@ -3404,7 +3420,24 @@ mod tests {
             ),
             (&["AI_Cryptkeeper_ReaperEmbrace", "LightChest"], 5_000),
             // no limit of its own: it goes past the other's
-            (&["AI_Slime_Slow", "LightChest"], 4_000),
+            (&["LightChest", "AI_Slime_Slow"], 4_000),
+            // the newest picks the side of the one limit
+            (
+                &[
+                    "OutpostRush_FoodSpeed",
+                    "AI_Cryptkeeper_ReaperEmbrace",
+                    "Spear_Cyclone_Slow",
+                ],
+                5_000,
+            ),
+            (
+                &[
+                    "AI_Cryptkeeper_ReaperEmbrace",
+                    "Spear_Cyclone_Slow",
+                    "OutpostRush_FoodSpeed",
+                ],
+                2_700,
+            ),
         ];
         for (ids, speed) in speeds {
             assert_eq!(
@@ -3417,7 +3450,10 @@ mod tests {
         for ids in [
             &["Weak"][..],
             &["Weak", "Weak_Held"],
-            &["Weak", "Sandworm_Agitated"],
+            &["Sandworm_Agitated", "Weak"],
+            // a limit of 0 is none
+            &["Weak_Less", "Weak_Unclamped"],
+            &["Weak_Unclamped", "Weak_Less"],
         ] {
             near(holder(ids).damage_scale(&rules, SLASH), 0.5);
         }

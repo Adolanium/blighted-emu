@@ -751,11 +751,11 @@ impl StatusEffectRule {
         }
     }
 
-    /// the limits its categories give `value` on the side of `sign`
-    pub fn limits_of(&self, value: LimitedValue, sign: f64) -> impl Iterator<Item = f64> + '_ {
+    /// the limits its categories give `value`, below 0 a lower one, above 0 an upper one
+    pub fn limits_of(&self, value: LimitedValue) -> impl Iterator<Item = f64> + '_ {
         self.value_limits
             .iter()
-            .filter(move |(own, limit)| *own == value && limit * sign > 0.0)
+            .filter(move |(own, _)| *own == value)
             .map(|(_, limit)| *limit)
     }
 
@@ -1354,7 +1354,7 @@ impl StatusEffectRules {
     }
 }
 
-/// the limits of a `ValueLimits` cell, as sums
+/// the limits of a `ValueLimits` cell, as sums; a 0 is no limit (`FUN_1467f13a0` passes over it)
 fn value_limits(
     cell: &str,
     damage_types: &HashMap<String, (u8, DamageCategory)>,
@@ -1365,7 +1365,7 @@ fn value_limits(
             let (column, limit) = entry.split_once(LIMIT_VALUE_SEPARATOR)?;
             let value = LimitedValue::of(column.trim(), damage_type)?;
             let limit: f64 = limit.trim().parse().ok()?;
-            Some(match value {
+            (limit != 0.0).then_some(match value {
                 LimitedValue::Damage(_) => (value, limit - PLAIN_DAMAGE),
                 _ => (value, limit),
             })
@@ -1650,9 +1650,7 @@ mod tests {
             "a DMG limit is a multiple, a fishing limit has no rule"
         );
         let slash = LimitedValue::Damage(SLASH);
-        let limits = |sign| both.limits_of(slash, sign).collect::<Vec<_>>();
-        assert_eq!(limits(-1.0), [HALF]);
-        assert!(limits(1.0).is_empty());
+        assert_eq!(both.limits_of(slash).collect::<Vec<_>>(), [HALF]);
         assert!((both.limited(slash) + 0.8).abs() < f64::EPSILON);
         let bleed = rules.by_id("AI_Bleed_9").expect("rule");
         assert!(bleed.value_limits.is_empty());
