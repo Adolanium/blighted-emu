@@ -18576,16 +18576,20 @@ pub(crate) mod tests {
 
     /// Client trace of 2026-12-26, records 14596 to 14629: a player touched a goat of scale 1.3
     /// 1.45 m from its place, where its ball ends; the server let it to 1.06 m and pulled it.
+    /// Its own body (0.25 m) and the default one (0.5 m) both end inside the ball.
     #[test]
     fn a_player_running_at_a_goat_stops_at_its_ball() {
         /// The goat's ball (`slices/characters/goat.dynamicslice`).
         const AHEAD_MM: i32 = 150;
         const UP_MM: i32 = 500;
         const RADIUS_MM: u32 = 650;
+        const BODY_RADII_M: [f32; 2] = [0.25, 0.5];
         const STOP_SLACK_M: f32 = 0.05;
         let goat = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
         // the goat faces the player or looks away
-        for (facing, at_m) in [(1, 0.8), (-1, 0.5)] {
+        let ways = [(1, 0.8), (-1, 0.5)];
+        let cases = BODY_RADII_M.map(|radius_m| ways.map(|way| (radius_m, way)));
+        for (radius_m, (facing, at_m)) in cases.into_iter().flatten() {
             let mut world = world_for_a_run(0.0);
             let mob = crate::mobs::mob_entity(0);
             let yaw = world.mobs.facing(mob).expect("a tree");
@@ -18596,20 +18600,21 @@ pub(crate) mod tests {
                 middle_mm: [ahead[0] * facing, ahead[1] * facing, UP_MM],
                 radius_mm: RADIUS_MM,
             };
-            world
-                .mobs
-                .set_bodies(Arc::new(crate::mobs::MobBodies::default().with_repulsors(
-                    crate::mobs::ByLook::new([], [(goat, [ball][..].into())]),
-                )));
+            let own = crate::mobs::MobBody {
+                radius_m,
+                ..crate::mobs::DEFAULT_MOB_BODY
+            };
+            let balls = crate::mobs::ByLook::new([], [(goat, [ball][..].into())]);
+            let bodies = crate::mobs::MobBodies::new([], [(goat, own)]).with_repulsors(balls);
+            world.mobs.set_bodies(Arc::new(bodies));
             let scale = world.mobs.model_scale(mob);
-            // a hit on the goat still lands on the capsule it had
-            let struck_m = world.mobs.capsule(mob).radius_m;
-            assert_eq!(struck_m, crate::mobs::DEFAULT_MOB_CAPSULE.radius_m * scale);
+            // a hit on the goat still lands on its capsule
+            assert_eq!(world.mobs.capsule(mob).radius_m, radius_m * scale);
             let want_m = at_m * scale + nw_sim_core::character::PLAYER_RADIUS_M;
             let (closest, _) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
             assert!(
                 (closest - want_m).abs() < STOP_SLACK_M,
-                "facing {facing}: closest {closest} m, want {want_m} m"
+                "body {radius_m} facing {facing}: closest {closest} m, want {want_m} m"
             );
         }
     }

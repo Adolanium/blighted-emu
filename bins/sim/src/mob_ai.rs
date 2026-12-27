@@ -11570,9 +11570,17 @@ mod tests {
 
     /// Retail (recording 857): Isabella starts `Attack_Call_Volley` at 531.436 s, its clip
     /// `FireOrder` stands at 1.0333 s, and her cannons shoot at 532.519 s. The clip `Hold` names
-    /// no order that a tree waits for.
+    /// no order that a tree waits for. Her action list gives the same order behind that clip
+    /// (`IfMannequinMarker`), and then it goes out once.
     #[test]
     fn a_named_clip_calls_the_order_that_a_tree_waits_for() {
+        for in_list in [false, true] {
+            assert_fire_order_after_its_clip(in_list);
+        }
+    }
+
+    /// The order comes as its clip starts, once per attack; `in_list`: the action list gives it.
+    fn assert_fire_order_after_its_clip(in_list: bool) {
         const CALL_S: f32 = 0.3;
         const FIRE_ORDER: u32 = 370_240_638;
         const LONG_ENOUGH_MS: u64 = 5_000;
@@ -11609,6 +11617,10 @@ mod tests {
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
         let action = data.grids[0].action(task).expect("its action") as usize;
         data.cage_actions[action].variants[0].windows.extend(named);
+        if in_list {
+            let clip = CageCondition::Marker(name_in(&mut data, "FireOrder"));
+            data.cage_actions[action].orders = vec![(clip, FIRE_ORDER)];
+        }
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let ground = FlatGround(GROUND_Z);
@@ -11636,11 +11648,13 @@ mod tests {
             if started_ms.is_none() && mind.attacking() {
                 started_ms = Some(now_ms);
             }
-            calls.extend(thought.calls.into_iter().map(|order| (now_ms, order)));
+            let orders = thought.calls.into_iter().chain(mind.take_orders());
+            calls.extend(orders.map(|order| (now_ms, order)));
         }
         let (called_ms, order) = *calls.first().expect("it calls");
         assert_eq!(order, FIRE_ORDER);
         assert!(calls.iter().all(|(_, order)| *order == FIRE_ORDER));
+        assert!(calls.windows(2).all(|two| two[0].0 < two[1].0), "{calls:?}");
         let after_ms = called_ms - started_ms.expect("it attacks");
         assert!(after_ms.abs_diff(300) <= 33, "{after_ms}");
     }
