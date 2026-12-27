@@ -3324,6 +3324,7 @@ impl SimWorld {
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);
+            self.kill_credits.forget(entity);
         }
         for entity in self.mobs.take_slept() {
             self.mob_timelines.forget(entity);

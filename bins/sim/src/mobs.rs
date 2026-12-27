@@ -2939,7 +2939,15 @@ impl Mobs {
             }
             self.self_hits
                 .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
-            self.own_deaths.extend(step.death.map(|death| (mob, death)));
+            if let Some(death) = step.death {
+                if death.clears_credit && self.fails_way_home(step.index) {
+                    self.died(mob, now_ms);
+                    self.make_anew(step.index);
+                    self.reset.push(mob);
+                } else {
+                    self.own_deaths.push((mob, death));
+                }
+            }
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
             self.beam_orders
@@ -3158,7 +3166,8 @@ impl Mobs {
         arch.beams.iter().find(|beam| beam.name == name)
     }
 
-    /// The mobs that a move of theirs killed since the last call.
+    /// The mobs that a move of theirs killed since the last call, but no held one that found no way
+    /// home.
     pub fn take_own_deaths(&mut self) -> Vec<(u64, DeathActivity)> {
         std::mem::take(&mut self.own_deaths)
     }
@@ -3369,20 +3378,46 @@ impl Mobs {
         }
     }
 
+    /// Whether a move that kills mob `index` with its credit cleared is a held mob's
+    /// ([`Mobs::hold_gm`]) end after a failed way home (`Despawn`): it has no target. It then
+    /// comes anew at its spawn, as after a reset. Unknown: how a retail encounter takes such a
+    /// death (no recording shows it, and the client's `SliceDestroyedObjective` has no code that
+    /// counts). As a death it would end a stage as won after a wipe. A loot goblin at the end of
+    /// its life has a target: it dies.
+    fn fails_way_home(&self, index: u32) -> bool {
+        self.gm_held.contains(&index)
+            && self
+                .live
+                .get(&index)
+                .is_some_and(|mob| mob.target().is_none())
+    }
+
     /// Makes mob `index` anew at its spawn, asleep.
     fn make_anew_at_home(&mut self, index: u32) {
+        if self.make_anew(index) {
+            if let Some(mob) = self.live.get_mut(&index) {
+                mob.awake = false;
+            }
+            self.awake.remove(&index);
+            self.unsummon(index);
+        }
+    }
+
+    /// Makes mob `index` anew at its spawn, awake as it was; `false` without its spawn or rows.
+    fn make_anew(&mut self, index: u32) -> bool {
         let Some(spawn) = self.spawn_of(index).cloned() else {
-            return;
+            return false;
         };
         // The same mob comes home: it keeps its look.
         let look = self.asset(mob_entity(index));
-        if let Some(mob) = self.make(index, &spawn, look) {
-            tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
-            self.enter(index, mob);
-            self.awake.remove(&index);
-            self.respawned.push(mob_entity(index));
-            self.unsummon(index);
-        }
+        let Some(mut mob) = self.make(index, &spawn, look) else {
+            return false;
+        };
+        tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
+        mob.awake = self.awake.contains(&index);
+        self.enter(index, mob);
+        self.respawned.push(mob_entity(index));
+        true
     }
 
     /// The mobs that took a target this tick share it with the mobs of their slice's group aggro

@@ -7134,12 +7134,21 @@ mod tests {
     /// A world with a player in an open world encounter whose one stage waits for the deaths of
     /// its [`WAVE_MOBS`] mobs, and those mobs; their bodies stand `body_s` (`None`: no time).
     fn wave_world(body_s: Option<f32>) -> (SimWorld, Vec<u64>) {
+        wave_world_of(crate::combat::tests::test_combat(), body_s)
+    }
+
+    /// [`wave_world`] with the combat settings `combat`.
+    fn wave_world_of(
+        combat: crate::combat::CombatSettings,
+        body_s: Option<f32>,
+    ) -> (SimWorld, Vec<u64>) {
         use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
         use crate::world::tests::{
-            NOW, SERVER_TIME, admit_at, looks_with_body, table, world_with_spawns,
+            MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, looks_with_body, settings, table,
+            world_with_combat,
         };
         const PLAYER: u64 = 1;
-        let mut world = world_with_spawns(Vec::new());
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.set_table(&table(&["sim-a"])).expect("table");
         world
             .admit(&admit_at(PLAYER, 100.0, true), NOW, SERVER_TIME)
@@ -7263,6 +7272,54 @@ mod tests {
         run_wave(&mut world, open_rules().respawn_ms);
         for mob in mobs {
             assert_eq!(world.mobs.health(mob), None, "the reset takes the body");
+        }
+    }
+
+    /// The wave's mobs see no player, and a move of theirs kills them. A death that credits
+    /// nobody is their end after a failed way home: they stand at their spawns again and the
+    /// wave goes on. Another death counts.
+    #[test]
+    fn an_encounter_mob_that_finds_no_way_home_stands_again_and_its_wave_goes_on() {
+        use crate::combat::test_support::TEST_MOB;
+        use crate::mob_ai::test_support::{TEST_IDLE_TASK, test_ai_data, test_ai_with};
+        const DIES_AFTER_S: f32 = 5.0;
+        const DEATHS_MS: u64 = 6_000;
+        const AWAY_M: f32 = 3.0;
+        for (clears_credit, status) in [(true, StageStatus::Running), (false, StageStatus::Done)] {
+            let mut data = test_ai_data();
+            let task = data.name_id(TEST_IDLE_TASK).expect("the idle task");
+            let action = data.grids[0].action(task).expect("its action") as usize;
+            data.cage_actions[action].death = Some(nw_formats::mannequin::DeathActivity {
+                after_s: Some(DIES_AFTER_S),
+                clears_credit,
+            });
+            data.archetypes[0].ambient_vision = None;
+            let mut combat = crate::combat::tests::test_combat();
+            combat.ai = std::sync::Arc::new(test_ai_with(data, &[TEST_MOB]));
+            let (mut world, mobs) = wave_world_of(combat, None);
+            let homes: Vec<Position> = mobs
+                .iter()
+                .map(|mob| {
+                    let mob = world.mobs.get_mut(*mob).expect("mob");
+                    let home = mob.position;
+                    mob.position.x += AWAY_M;
+                    home
+                })
+                .collect();
+            run_wave(&mut world, DEATHS_MS);
+            assert_eq!(wave_status(&world), status, "clears {clears_credit}");
+            for (mob, home) in mobs.iter().zip(homes) {
+                let stands = world.mobs.health(*mob).is_some_and(|health| health > 0);
+                assert_eq!(stands, clears_credit);
+                assert_eq!(shows_body(&world, *mob), !clears_credit);
+                if clears_credit {
+                    let at = world.mobs.get(*mob).expect("mob").position;
+                    assert!(at.distance(home) < AWAY_M, "at its spawn: {at:?}");
+                }
+            }
+            if clears_credit {
+                assert_eq!(wave_living(&world), mobs);
+            }
         }
     }
 
