@@ -3326,6 +3326,14 @@
               "proof": "tests"
             },
             {
+              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (2026-12-27, written, not built and not tested). An effect that no hit gave takes no armor, as on retail.",
+              "proof": "code"
+            },
+            {
+              "check": "Many harmful ground areas of creatures do nothing to a player yet, such as the poison pool of the naga and the ice storm of the evil knight (2026-12-27, not done).",
+              "proof": "none"
+            },
+            {
               "check": "Status effects that fill or empty a meter tick it while held (the Fulgoris gas 5 blight a second, the corruption touches, the sandworm acid pools, the catacombs erosion potion and shrine). Built 2026-11-13; tests not run yet.",
               "proof": "tests"
             },
@@ -3457,6 +3465,10 @@
             },
             {
               "check": "A burn, poison or bleed does not end a downed player, and a siege weapon's shot does (2026-12-27, tests written, not run). Retail: none of 45 hits that ended a downed player was damage over time. The game data sets no such shot to spare a downed player.",
+              "proof": "code"
+            },
+            {
+              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (2026-12-27, written, not built and not tested). Retail: 143 of 150 deaths. Not done: the weapon, the effect, the company and the rank in the recap.",
               "proof": "code"
             },
             {
@@ -4259,7 +4271,7 @@
               "proof": "tests"
             },
             {
-              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (2026-12-27, written, not built and not tested). Not done: the eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
+              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (2026-12-27, written, not built and not tested). The eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
               "proof": "code"
             },
             {
@@ -4272,6 +4284,14 @@
             },
             {
               "check": "Goats, sheep, cows and about 100 more creatures have the body size of the game data, and a player runs through a creature that the game lets players pass (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "An effect that raises or lowers the most health of a creature works in a fight too: the creature keeps its share of health when the effect starts, and goes back when it ends (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (2026-12-27, written, not built and not tested).",
               "proof": "code"
             }
           ]
@@ -6615,6 +6635,10 @@
             {
               "check": "Not done: a group that enters an expedition without the matchmaking queue does not get the shared \"dungeon is open\" sign of its group.",
               "proof": "none"
+            },
+            {
+              "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (2026-12-27, written, not built and not tested).",
+              "proof": "code"
             }
           ]
         },
