@@ -3485,6 +3485,31 @@ mod tests {
         assert!(own.contains([0.5, 0.0, 0.0]) && !holds(&own, 0.0));
     }
 
+    /// the tower fight of 99A names its own engine cylinder, which has its middle on the floor;
+    /// the query shape beside it is an old capsule
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_tower_fight_holds_a_player_on_its_floor_by_its_named_cylinder() {
+        const TORMENT: &str =
+            "slices/worldevents/msq2_everfall/enc_quest_99a_msq_09_torment.dynamicslice";
+        const FLOOR: [f32; 3] = [9534.756, 4516.8745, 153.844_07];
+        const FEET_Z_M: f32 = 154.06;
+        const HALF_HEIGHT_M: f32 = 5.0;
+        let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
+        let bytes = index.read(TORMENT).expect("the slice");
+        let root = crate::world::stream_of(TORMENT, &bytes).expect("a slice");
+        let script = slice_script(&root).expect("a script");
+        let mut detecting = script.entities.iter().filter(|entity| entity.detects);
+        let arena = detecting.next().expect("its volume");
+        assert_eq!(arena.detection_shape_entity, Some(arena.id));
+        let place = nw_world::collision::place_of([0.0, 0.0, 0.0, 1.0], 1.0, FLOOR);
+        let volume = area_volume(&script, arena, |_| place).expect("a volume");
+        let holds = |z: f32| volume.contains([FLOOR[0], FLOOR[1], z]);
+        assert!(holds(FEET_Z_M), "{volume:?}");
+        assert!(holds(FLOOR[2] - HALF_HEIGHT_M + 0.1) && holds(FLOOR[2] + HALF_HEIGHT_M - 0.1));
+        assert!(!holds(FLOOR[2] - HALF_HEIGHT_M - 0.1) && !holds(FLOOR[2] + HALF_HEIGHT_M + 0.1));
+    }
+
     /// the lightning field gives its effect to a player under the foot of its prism
     #[test]
     fn an_area_that_ignores_the_height_takes_what_is_over_and_under_it() {

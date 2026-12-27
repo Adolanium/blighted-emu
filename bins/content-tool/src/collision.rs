@@ -1616,7 +1616,8 @@ fn variation_of(component: &Element, names: &Names) -> Variation {
 ///   `(max - min) * 0.5`, `FUN_143534110` with the constant 0.5 at `0x147f41308`, and makes the
 ///   physics box of the half sizes as they are);
 /// - axis-aligned box: `m_aabb`, its half size (the same physics box method);
-/// - cylinder: radius `m_radius` from the origin up `m_height`;
+/// - cylinder: radius `m_radius` from the origin up `m_height` (`FUN_14169ea40` gives
+///   `FUN_1410a1bf0` the points (0, 0, 0) and (0, 0, `m_height`), both times its own scale);
 /// - capsule: radius `m_radius` around a segment `m_height` long along `m_axis` (up when it is
 ///   zero); a capsule along x or y lies on the origin (its middle a radius up), any other stands
 ///   on it (its middle half the length and a radius up).
