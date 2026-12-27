@@ -799,6 +799,7 @@ impl SimWorld {
     pub(super) fn goes_to_door(&mut self, mob: u64, now_ms: u64) -> bool {
         let down = self.mobs.knock_down(mob, now_ms);
         if down {
+            self.kill_credits.fall(mob, self.last_now_ms);
             self.set_mob_life(mob, Life::DeathsDoor);
         }
         down
@@ -811,6 +812,8 @@ impl SimWorld {
         if let Some(killer) = self.last_credited(target) {
             self.mob_killed(target, killer, now_ms);
         }
+        // the next mob of its spawn has no fall
+        self.kill_credits.leave_door(target);
         AttackOutcome::Killed { target }
     }
 

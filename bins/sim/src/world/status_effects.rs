@@ -2463,6 +2463,7 @@ impl SimWorld {
             self.mob_effects.touch(mob);
         }
         for mob in self.mobs.take_risen() {
+            self.kill_credits.leave_door(mob);
             self.set_mob_life(mob, Life::Alive);
         }
         let mobs = &self.mobs;
