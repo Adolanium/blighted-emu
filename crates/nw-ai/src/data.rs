@@ -307,6 +307,13 @@ pub const NAMED_CLIP: &str = "CAGE-Named";
 /// The param of [`NAMED_CLIP`] with the marker's name.
 pub const NAMED_CLIP_NAME: &str = "Name";
 
+/// the clip that spawns a slice, and its params: the slice, the number of its place in the area
+/// spawner of the creature, and that only the clients spawn it
+pub const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
+pub const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
+pub const SPAWN_SLICE_PLACE: &str = "SpawnLocationOverrideIndex";
+pub const SPAWN_SLICE_ON_CLIENTS: &str = "SpawnOnClientsOnly";
+
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CageCondition {
@@ -1355,6 +1362,30 @@ pub struct ProjectileEntity {
     pub ownership_component: Option<u64>,
     /// What it spawns and hits with where it hits, when it names a slice with a damage area.
     pub impact: Option<ProjectileImpact>,
+    /// the slice asset of the thing that stands where it lands
+    /// ([`nw_content::tree_things::BROUGHT_THINGS`])
+    pub lands: Option<[u8; 16]>,
+}
+
+/// what the [`SPAWN_SLICE_CLIP`] clips of a creature bring and that is no creature
+/// ([`nw_content::tree_things::BROUGHT_THINGS`])
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BroughtThings {
+    /// its place in [`AiData::archetypes`]
+    pub archetype: u32,
+    /// the slice asset of each [`SPAWN_SLICE_PARAM`]
+    pub slices: Vec<(NameId, [u8; 16])>,
+    /// the places of its area spawner, by the number of [`SPAWN_SLICE_PLACE`]
+    pub places: Vec<BroughtPlace>,
+}
+
+/// a place in the slice of a creature
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BroughtPlace {
+    /// from the creature at size 1, m
+    pub at: [f32; 3],
+    /// its turn, radians
+    pub yaw_rad: f32,
 }
 
 /// The row ids of a damage table in sheet order: a row's index is its projectile state's
@@ -1410,6 +1441,8 @@ pub struct AiData {
     pub damage_table_rows: Vec<DamageTableRows>,
     /// The targeting profiles that the trees and the archetypes name.
     pub targeting_profiles: Vec<TargetingProfile>,
+    /// what the moves of the creatures bring
+    pub brought_things: Vec<BroughtThings>,
 }
 
 impl AiData {
@@ -2098,6 +2131,7 @@ mod tests {
                 stuck_lifetime_s: 0.7,
                 ownership_component: Some(1),
                 impact: None,
+                lands: None,
             }],
             ranged_attack_streams: vec![RangedAttackStream {
                 profile: 0,

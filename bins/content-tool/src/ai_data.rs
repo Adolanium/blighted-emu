@@ -21,6 +21,7 @@
 //! - Every targeting profile that a tree or a creature slice names ([`targeting`]).
 
 mod beams;
+mod brought;
 mod hearing;
 mod hit_shapes;
 pub(crate) mod launchers;
@@ -87,6 +88,7 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 use crate::wipes::Wipes;
 
 use self::beams::{SliceBeam, slice_beams};
+use self::brought::{brought_things, landing_thing};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
     LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
@@ -2507,7 +2509,9 @@ pub fn build_ai_data(
         projectile_entities: shots.entities,
         damage_table_rows,
         targeting_profiles,
+        brought_things: Vec::new(),
     };
+    data.brought_things = brought_things(source, &data, &mut report)?;
     let out_of_reach: Vec<OutOfReach> = data
         .archetypes
         .iter()
@@ -2821,17 +2825,17 @@ fn ranged_shots(
             (component, stuck_s),
             ownership,
             impact,
+            landing_thing(&root),
         ));
     }
     let impact_paths: HashSet<String> = projectiles
         .iter()
-        .filter_map(|(_, _, _, _, impact)| impact.as_ref().map(|impact| impact.path.clone()))
+        .filter_map(|(_, _, _, _, impact, _)| impact.as_ref().map(|impact| impact.path.clone()))
         .collect();
     let impact_bytes = read_entries(source, &impact_paths)?;
     let mut entities = Vec::new();
-    for (path, asset, (projectile_component, stuck_lifetime_s), ownership_component, impact) in
-        projectiles
-    {
+    for (path, asset, component, ownership_component, impact, lands) in projectiles {
+        let (projectile_component, stuck_lifetime_s) = component;
         let impact = impact.and_then(|impact| {
             let root = impact_bytes
                 .get(&impact.path)
@@ -2852,6 +2856,7 @@ fn ranged_shots(
             stuck_lifetime_s,
             ownership_component,
             impact,
+            lands,
         });
     }
     report.ranged_attacks = attacks.len();

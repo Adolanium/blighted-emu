@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use nw_ai::data::{SPAWN_SLICE_CLIP, SPAWN_SLICE_PARAM};
 use nw_content::Tables;
 use nw_content::measured::prefabs::TREE_SUMMONS;
 use nw_content::mob_prefabs::minion_vitals;
@@ -36,11 +37,9 @@ use crate::player_attacks::{CAST_CLIP, SPELL_NAME};
 use crate::source::GameSource;
 use crate::spell_slices::prefab_slice;
 
-/// The fragment clip that spawns a slice, its slice parameter, and the flag of a clip whose
-/// slice comes from an area spawner: a mob, not an aura or a shot (Observed: every summoned
-/// creature of the damned, brute, wolf and reindeer databases has it, no aura, shield or orb).
-const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
-const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
+/// The flag of a [`SPAWN_SLICE_CLIP`] whose slice comes from an area spawner: a mob, not an aura
+/// or a shot (Observed: every summoned creature of the damned, brute, wolf and reindeer databases
+/// has it, no aura, shield or orb).
 const AREA_SPAWNER_PARAM: &str = "UseAreaSpawner";
 const PARAM_ON: &str = "true";
 /// What parts the words of a vitals row name.

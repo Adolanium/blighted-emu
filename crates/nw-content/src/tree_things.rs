@@ -102,6 +102,43 @@ pub fn tree_thing_rows() -> &'static [SpellData] {
     &ROWS
 }
 
+/// what a move, a shot, a spell or a tree of a boss brings and that is no creature. it runs by the
+/// deeds of its own slice ([`crate::slice_signals`]), and so does all that it brings.
+///
+/// Observed (retail cards):
+/// - the sandworm (968): 32 acid spews, 10 short and 28 long pools of a bite, 5 times 8 spawners of
+///   her scorpions and one master of her targets in each last phase.
+/// - Commander Loth (889, 909, 939 and 990): 35 weak points of the third kind. the first and the
+///   fourth came in no recording; they stand in the same moves.
+/// - Fulgoris (548 and 1006): an unstable tissue 0 ms after its shot landed, her active ones, and
+///   those of the catacombs.
+/// - the restless priest (893, 943 and 950): his mines come out 60 to 68 ms after their spawner and
+///   outlive it.
+pub const BROUGHT_THINGS: [&str; 17] = [
+    "slices/arenas/events/sandworm/phase1/sandworm_arenaencounter_acid_spew.dynamicslice",
+    "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_devour_areadenial_short.dynamicslice",
+    "slices/arenas/events/sandworm/phase2/sandworm_arenaencounter_submerge_chomp.dynamicslice",
+    "slices/arenas/events/sandworm/phase3/sandworm_arenaencounter_wormpellet_projectile_targets_rapid_master.dynamicslice",
+    "slices/arenas/events/sandworm/pointspawner_1wp_angryearth_scorpion_sandworm.dynamicslice",
+    "slices/characters/spellslices/ice_torso_boss_weakpoint.dynamicslice",
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_3.dynamicslice",
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_4.dynamicslice",
+    "slices/characters/spellslices/fulgoris_active_tissue.dynamicslice",
+    "slices/characters/spellslices/fulgoris_unstable_tissue.dynamicslice",
+    "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_active_tissue.dynamicslice",
+    "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_unstable_tissue.dynamicslice",
+    "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_1.dynamicslice",
+    "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_2.dynamicslice",
+    "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_3.dynamicslice",
+    "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_4.dynamicslice",
+    "slices/characters/spellslices/corrupted_priest_doom_mine_spawner_5.dynamicslice",
+];
+
+/// whether `path` is one of [`BROUGHT_THINGS`]
+pub fn is_brought_thing(path: &str) -> bool {
+    BROUGHT_THINGS.contains(&path)
+}
+
 /// a tagged place that a tree of the game looks for and that no slice of the client holds
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacedMark {

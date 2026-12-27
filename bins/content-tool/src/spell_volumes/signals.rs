@@ -12,13 +12,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets};
 use nw_content::slice_signals::{
-    SignalArea, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop, SignalTimeline,
-    SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
+    SignalArea, SignalChoice, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop,
+    SignalTimeline, SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
 };
 use nw_formats::objectstream::Element;
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
 use nw_world::effect_areas::slice_areas;
-use nw_world::level_script::{SliceScript, SpawnerKind};
+use nw_world::level_script::{
+    AliasSlice, SPAWNER_SETTINGS_TYPE, ScriptEntity, SliceScript, SpawnerKind, Transform,
+    alias_slices,
+};
 use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER, VITALS};
 use nw_world::slice_components::{SlicePart, replicated_components};
 use nw_world::slice_data::GUID_LEN;
@@ -38,7 +41,7 @@ use crate::gatherable_states::{gatherable_states, way_events};
 use crate::slice_events::{
     ACTIVATE, DEACTIVATE, Event, EventSlice, Happening, TRIGGER, Timed, event, event_value,
 };
-use crate::slice_spawns::{SliceSpawner, SliceSpawns};
+use crate::slice_spawns::{SliceSpawner, SliceSpawns, spawn_places};
 use crate::slice_states::TIMELINE;
 use crate::tutorial_entities::{entered, left};
 use crate::war_forts::Slice;
@@ -52,11 +55,15 @@ const EVERY_MOB: &str = "AI";
 /// the signals of slices, by pak path
 pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
 
+/// the slices of alias assets, by the pak path of the alias
+type Aliases = HashMap<String, Vec<SignalChoice>>;
+
 /// the slices that the signals `signals` bring out
 pub(crate) fn brought_out(signals: &SignalsBySlice) -> BTreeSet<String> {
     let deeds = signals.values().flat_map(SliceSignals::all_deeds);
     let spawns = deeds.flat_map(|deeds| &deeds.spawns);
-    spawns.map(|spawn| spawn.slice.clone()).collect()
+    let choices = spawns.flat_map(SignalSpawn::choices);
+    choices.map(|choice| choice.slice.clone()).collect()
 }
 
 /// the signals of those of the slices `paths` that have a networked tag, whose spawners `spawns`
@@ -126,6 +133,7 @@ fn signals_of(
     for (path, root) in index.read_each(&entries, |path, bytes| stream_of(path, &bytes)) {
         assets.take(&named[&path], &root??);
     }
+    let aliases = aliases_of(index, spawns, &slices)?;
     slices
         .iter()
         .map(|slice| {
@@ -136,10 +144,52 @@ fn signals_of(
                 assets: &assets,
                 spawners: spawns.of(&slice.path),
                 slice_assets: spawns.assets(),
+                aliases: &aliases,
             };
             Ok((slice.path.clone(), reader.signals(&slice.root, whole)?))
         })
         .collect()
+}
+
+/// the slices of the alias assets that the spawners of `slices` name.
+///
+/// Observed (952, 17 waves): the storm of the brute admiral takes each wave from one alias, the four
+/// slices of it came 7, 5, 1 and 4 times
+fn aliases_of(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    slices: &[Slice],
+) -> Result<Aliases, ToolError> {
+    let entities = slices.iter().flat_map(|slice| &slice.script.entities);
+    let named: BTreeSet<&str> = entities
+        .filter_map(|entity| entity.spawner.as_ref()?.alias.as_ref())
+        .map(|alias| alias.path.as_str())
+        .collect();
+    let paths: Vec<String> = named.into_iter().map(str::to_owned).collect();
+    let assets = spawns.assets();
+    let by_guid: HashMap<&[u8; GUID_LEN], &String> =
+        assets.iter().map(|(path, guid)| (guid, path)).collect();
+    let mut aliases = Aliases::new();
+    for (path, root) in index.read_each(&paths, |path, bytes| stream_of(path, &bytes)) {
+        let entries = alias_slices(&root??).map_err(|source| ToolError::AliasEntries {
+            path: path.clone(),
+            source,
+        })?;
+        let choice = |entry: &AliasSlice| {
+            let stored = assets.get_key_value(&entry.slice.path);
+            let (slice, asset) = stored.or_else(|| {
+                let path = by_guid.get(&entry.slice.guid)?;
+                assets.get_key_value(*path)
+            })?;
+            Some(SignalChoice {
+                slice: slice.clone(),
+                asset: *asset,
+                share: entry.percent,
+            })
+        };
+        aliases.insert(path, entries.iter().filter_map(choice).collect());
+    }
+    Ok(aliases)
 }
 
 /// a slice, and what its signals are read with
@@ -149,6 +199,7 @@ struct SignalReader<'a> {
     assets: &'a TimelineAssets,
     spawners: &'a [SliceSpawner],
     slice_assets: &'a HashMap<String, [u8; GUID_LEN]>,
+    aliases: &'a Aliases,
 }
 
 /// a part that works while its entity and that of its volume are on
@@ -403,16 +454,12 @@ impl SignalReader<'_> {
                 .rules
                 .filter(|rules| rules.kind == SpawnerKind::Area)
                 .map_or(1, |rules| rules.live_count);
-            let of_entity = self
-                .spawners
-                .iter()
-                .filter(|spawner| spawner.entity == entity);
-            for spawner in of_entity {
-                let Some(asset) = self.slice_assets.get(&spawner.slice) else {
+            for (choices, places) in self.brought_by(own) {
+                let mut choices = choices.into_iter();
+                let Some(first) = choices.next() else {
                     continue;
                 };
-                let places: Vec<SignalPlace> = spawner
-                    .places
+                let places: Vec<SignalPlace> = places
                     .iter()
                     .map(|place| SignalPlace {
                         at: metres(place.translation),
@@ -422,8 +469,9 @@ impl SignalReader<'_> {
                 let most = u32::try_from(places.len()).unwrap_or(u32::MAX);
                 let spawn = SignalSpawn {
                     at_ms,
-                    slice: spawner.slice.clone(),
-                    asset: *asset,
+                    first,
+                    others: choices.collect(),
+                    stays: self.leaves_its_spawns(entity),
                     count: keeps.min(most),
                     places,
                     lap: laps.get(&(entity, at_ms)).copied(),
@@ -432,6 +480,49 @@ impl SignalReader<'_> {
             }
         }
         spawns
+    }
+
+    /// what the spawners of the entity `own` bring, one of the choices at each of the places
+    fn brought_by(&self, own: &ScriptEntity) -> Vec<(Vec<SignalChoice>, Vec<Transform>)> {
+        let spawners = self
+            .spawners
+            .iter()
+            .filter(|spawner| spawner.entity == own.id);
+        let of_slices = spawners.filter_map(|spawner| {
+            let choice = SignalChoice {
+                slice: spawner.slice.clone(),
+                asset: *self.slice_assets.get(&spawner.slice)?,
+                share: 0,
+            };
+            Some((vec![choice], spawner.places.clone()))
+        });
+        let rules = own.spawner.as_ref();
+        let of_alias = rules
+            .filter(|rules| rules.slice.is_none() && !rules.client_spawned)
+            .and_then(|rules| self.aliases.get(&rules.alias.as_ref()?.path))
+            .map(|choices| (choices.clone(), spawn_places(self.script, own)));
+        of_slices.chain(of_alias).collect()
+    }
+
+    /// whether what the spawner in `entity` brought stays as the slice goes. the settings of a
+    /// spawner say it (`m_destroySpawnsOnDestroyed`), and a prefab spawner without them says it
+    /// itself (`m_removeWhenSpawnerDestroyed`).
+    ///
+    /// Observed (retail): the mines of the restless priest outlive their spawner, the gas of a
+    /// tissue its tissue and the pool of a bite its chomp; the targets of the sandworm go with
+    /// their master, and the trap, the shield and the orb of Yonas with his root
+    fn leaves_its_spawns(&self, entity: u64) -> bool {
+        let own = self.slice.entities.get(&entity);
+        let parts = own.map_or(&[][..], |own| own.parts.as_slice());
+        let settings = parts
+            .iter()
+            .find(|part| part.class == SPAWNER_SETTINGS_TYPE);
+        match settings {
+            Some(settings) => !settings.flag("m_destroySpawnsOnDestroyed"),
+            None => !parts
+                .iter()
+                .any(|part| part.flag("m_removeWhenSpawnerDestroyed")),
+        }
     }
 
     /// the round that brings each trigger of an entity again, by the entity and the time of its
@@ -564,7 +655,8 @@ fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
 mod tests {
     use nw_content::dungeon_gates::StopPlace;
     use nw_world::level_script::{
-        DESTROY_GDE_TYPE, Geometry, ScriptEntity, Spawner, SpawnerRules, Transform, slice_script,
+        AssetRef, DESTROY_GDE_TYPE, Geometry, PREFAB_SPAWNER_TYPE, Spawner, SpawnerRules,
+        slice_script,
     };
     use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
 
@@ -657,14 +749,87 @@ mod tests {
         assets: &TimelineAssets,
         spawners: &[SliceSpawner],
     ) -> SliceSignals {
+        read_with(root, script, assets, spawners, &Aliases::new())
+    }
+
+    fn read_with(
+        root: &Element,
+        script: &SliceScript,
+        assets: &TimelineAssets,
+        spawners: &[SliceSpawner],
+        aliases: &Aliases,
+    ) -> SliceSignals {
         let reader = SignalReader {
             slice: EventSlice::new(root, script, &assets.layers).waking_children(),
             script,
             assets,
             spawners,
             slice_assets: &HashMap::from([(TRAP.to_owned(), TRAP_ASSET)]),
+            aliases,
         };
         reader.signals(root, true).expect("signals")
+    }
+
+    /// `admiralbrute_cannonstorm_wave`: a side takes its wave from an alias of four slices with 100
+    /// each. retail had all four (952)
+    #[test]
+    fn a_spawner_of_an_alias_brings_one_of_its_slices() {
+        const STORM: &str = "boss_aliases/storm.aliasasset";
+        const SHARE: u32 = 100;
+        let root = slice_of(vec![
+            (ROOT, true, vec![named("South", &[(NOW, TRIGGER)])]),
+            (NOW, true, vec![holds_nothing()]),
+        ]);
+        let (entity, waits) = waits(NOW);
+        let of_alias = Spawner {
+            alias: Some(AssetRef {
+                path: STORM.to_owned(),
+                ..AssetRef::default()
+            }),
+            ..waits
+        };
+        let script = script_with(&root, vec![(entity, of_alias)]);
+        let waves: Vec<SignalChoice> = [2_u8, 4, 6, 8]
+            .into_iter()
+            .map(|wave| SignalChoice {
+                slice: format!("slices/wave_{wave}.dynamicslice"),
+                asset: [wave; GUID_LEN],
+                share: SHARE,
+            })
+            .collect();
+        let aliases = Aliases::from([(STORM.to_owned(), waves.clone())]);
+        let assets = TimelineAssets::default();
+        let signals = read_with(&root, &script, &assets, &[], &aliases);
+        let [spawn] = signals.named[0].deeds.spawns.as_slice() else {
+            panic!("one spawn: {signals:?}");
+        };
+        assert_eq!((spawn.count, spawn.places.len()), (1, 1));
+        assert!(spawn.choices().eq(&waves));
+        let of_storm = SignalsBySlice::from([(String::new(), signals)]);
+        let all: BTreeSet<String> = waves.into_iter().map(|wave| wave.slice).collect();
+        assert_eq!(brought_out(&of_storm), all);
+    }
+
+    /// retail: the mines of the restless priest stand on as their spawner goes (893, 943 and 950),
+    /// the targets of the sandworm go with their master (968)
+    #[test]
+    fn a_spawn_stays_or_goes_as_its_spawner_says() {
+        let stays = |class, rule: &str, value: u8| {
+            let rule = element(rule, &[value], Vec::new());
+            let root = slice_of(vec![
+                (ROOT, true, vec![named("Drop", &[(NOW, TRIGGER)])]),
+                (NOW, true, vec![component(class, 0, vec![rule])]),
+            ]);
+            let script = script_with(&root, vec![waits(NOW)]);
+            let spawners = [brings(NOW, &[1.0])];
+            let signals = read(&root, &script, &TimelineAssets::default(), &spawners);
+            signals.named[0].deeds.spawns[0].stays
+        };
+        let (settings, prefab) = (SPAWNER_SETTINGS_TYPE, PREFAB_SPAWNER_TYPE);
+        assert!(stays(settings, "m_destroySpawnsOnDestroyed", 0));
+        assert!(!stays(settings, "m_destroySpawnsOnDestroyed", 1));
+        assert!(stays(prefab, "m_removeWhenSpawnerDestroyed", 0));
+        assert!(!stays(prefab, "m_removeWhenSpawnerDestroyed", 1));
     }
 
     /// `enc_quest_yonasboss01`: `YonasLocationStart` brings the trap at once and the shield after

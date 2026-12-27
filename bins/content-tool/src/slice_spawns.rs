@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use nw_world::level_script::{SliceScript, Transform, slice_script};
+use nw_world::level_script::{ScriptEntity, SliceScript, Transform, slice_script};
 use nw_world::slice_data::{GUID_LEN, MAX_SPAWN_DEPTH};
 
 use crate::collision::PakIndex;
@@ -233,28 +233,34 @@ fn spawners_of(
                 .as_ref()
                 .filter(|spawner| !spawner.client_spawned)?;
             let slice = spawner.slice.as_ref()?;
-            let at = if spawner.locations.is_empty() {
-                std::slice::from_ref(&entity.id)
-            } else {
-                &spawner.locations
-            };
             Some(SliceSpawner {
                 entity: entity.id,
                 slice: path_of(&slice.guid, &slice.path),
                 on_initialize: spawner.on_initialize,
                 persists: spawner.persists,
-                places: at
-                    .iter()
-                    .map(|id| script.spawned_placement_of(*id))
-                    .collect(),
+                places: spawn_places(script, entity),
             })
         })
         .collect()
 }
 
+/// Where the spawner of `entity` in `script` spawns: its own place, or each of its locations.
+pub(crate) fn spawn_places(script: &SliceScript, entity: &ScriptEntity) -> Vec<Transform> {
+    let locations = entity
+        .spawner
+        .as_ref()
+        .map(|spawner| &spawner.locations[..]);
+    locations
+        .filter(|locations| !locations.is_empty())
+        .unwrap_or(std::slice::from_ref(&entity.id))
+        .iter()
+        .map(|id| script.spawned_placement_of(*id))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use nw_world::level_script::{AssetRef, ScriptEntity, Spawner};
+    use nw_world::level_script::{AssetRef, Spawner};
 
     use super::*;
 

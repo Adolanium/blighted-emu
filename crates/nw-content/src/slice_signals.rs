@@ -161,11 +161,15 @@ pub struct SignalSpawn {
     /// when
     #[serde(default)]
     pub at_ms: u64,
-    /// the pak path
-    pub slice: String,
-    /// its asset
-    #[serde(with = "hex::serde")]
-    pub asset: [u8; ASSET_ID_LEN],
+    /// what comes out
+    #[serde(flatten)]
+    pub first: SignalChoice,
+    /// what can come out in its place, each by its share
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<SignalChoice>,
+    /// it stays as the slice goes that brings it, as the mine of the restless priest
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
     /// how many come out, each at a place of its own
     pub count: u32,
     /// where they can come out
@@ -173,6 +177,32 @@ pub struct SignalSpawn {
     /// the timeline that brings them again
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lap: Option<SignalLap>,
+}
+
+impl SignalSpawn {
+    /// the slices that it can bring
+    pub fn choices(&self) -> impl Iterator<Item = &SignalChoice> {
+        std::iter::once(&self.first).chain(&self.others)
+    }
+}
+
+/// a slice that can come out
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalChoice {
+    /// the pak path
+    pub slice: String,
+    /// its asset
+    #[serde(with = "hex::serde")]
+    pub asset: [u8; ASSET_ID_LEN],
+    /// its share among the choices
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub share: u32,
+}
+
+/// whether `share` is none
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde gives a reference")]
+const fn is_zero(share: &u32) -> bool {
+    *share == 0
 }
 
 /// a place in a slice

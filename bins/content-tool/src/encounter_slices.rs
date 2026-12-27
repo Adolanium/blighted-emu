@@ -10,8 +10,8 @@
 //!   spawner ([`nw_world::random_encounters::HoldingObject`], with its loot container) names
 //!   or that stands with an encounter ([`nw_world::dungeon_scripts::StandingMark`]),
 //!   and for each slice that these spawn or that a signal of a tree brings out
-//!   ([`crate::spell_volumes::signals`]), when it has a place component and no ALC (a slice
-//!   with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
+//!   ([`crate::spell_volumes::signals`]), and for the things of [`BROUGHT_THINGS`], when it has a
+//!   place component and no ALC (a slice with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
 //!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
 //!   `monolith`, whose root holds the manager, the place and the client's beam). An object that is itself an encounter which activates
 //!   at once runs its first stage (Observed: the four `enc_worldevent_brazier_off_to_on`
@@ -31,6 +31,7 @@ use nw_content::combat::{CombatData, CombatRows};
 use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
 use nw_content::service_table;
 use nw_content::town_props::{TownPropRow, TownPropsFile};
+use nw_content::tree_things::BROUGHT_THINGS;
 use nw_content::variation_rows::VariationRows;
 use nw_formats::asset_catalog::SLICES_FOLDER;
 use nw_formats::objectstream::lowercase_crc32;
@@ -195,7 +196,8 @@ pub fn build_encounter_slices(
     let roots: Vec<String> = named.encounters.keys().cloned().collect();
     let of_roots = SliceSpawns::of_starts(index, roots.iter().cloned())?;
     let root_signals = tagged_signals(index, &of_roots, &roots)?;
-    let brought = brought_out(&root_signals);
+    let mut brought = brought_out(&root_signals);
+    brought.extend(BROUGHT_THINGS.map(str::to_owned));
     named.objects.extend(brought.iter().cloned());
     let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
     let objects: Vec<String> = spawns.paths().map(str::to_owned).collect();
@@ -247,6 +249,12 @@ pub fn build_encounter_slices(
         Ok(file)
     };
     let mut missing = spawns.missing.clone();
+    // a slice of an alias that no slice names itself has no row
+    missing.extend(
+        brought_out(&object_signals)
+            .into_iter()
+            .filter(|path| !objects.contains(path)),
+    );
     missing.extend(
         named
             .encounters

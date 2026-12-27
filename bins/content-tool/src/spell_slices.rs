@@ -39,7 +39,7 @@ use nw_content::spell_slices::{
     SliceBody, SliceBreak, SliceHealthRow, SliceMark, SliceRun, SliceShot, SliceTimer, SliceWalk,
     SpellSliceFile, SpellSliceRow,
 };
-use nw_content::tree_things::{is_tree_thing_slice, tree_thing_rows};
+use nw_content::tree_things::{is_brought_thing, is_tree_thing_slice, tree_thing_rows};
 use nw_formats::asset_catalog::{DYNAMIC_SLICE_EXTENSION, SLICES_FOLDER};
 use nw_formats::mannequin::{CageGrid, parse_tree};
 use nw_formats::mannequin_motion::{CHARACTER_RELATIVE_MOVEMENT, MotionSetting, motion_setting};
@@ -70,7 +70,7 @@ use crate::slice_states::{
 };
 use crate::spell_throws::is_of_a_mob;
 use crate::spell_volumes::mob_category;
-use crate::spell_volumes::signals::tagged_signals;
+use crate::spell_volumes::signals::{tagged_signals, whole_signals};
 use crate::world::stream_of;
 
 /// The spell component (member class 2912).
@@ -329,9 +329,9 @@ fn slice_break(root: &Element) -> Option<SliceBreak> {
     })
 }
 
-/// the places where the tree of the thing `root` spawns: those of its area spawner that names no
-/// slice, as the nine of `naga_corrupted_ventmanager`
-fn spawn_marks(root: &Element) -> Vec<SliceMark> {
+/// the places where the tree or the clips of the thing `root` spawn: those of its area spawner that
+/// names no slice, as the nine of `naga_corrupted_ventmanager`
+pub(crate) fn spawn_marks(root: &Element) -> Vec<SliceMark> {
     let Ok(script) = slice_script(root) else {
         return Vec::new();
     };
@@ -548,8 +548,13 @@ pub fn build_spell_slices(
         .filter(|(_, row)| !row.nw_tags.is_empty())
         .map(|(path, _)| path.clone())
         .collect();
-    let spawns = SliceSpawns::of_starts(index, tagged.iter().cloned())?;
-    for (path, signals) in tagged_signals(index, &spawns, &tagged)? {
+    // the spawners of the mines of the restless priest bring them by themselves
+    let bring = rows.keys().filter(|path| is_brought_thing(path));
+    let bring: BTreeSet<String> = bring.cloned().collect();
+    let spawns = SliceSpawns::of_starts(index, tagged.iter().chain(&bring).cloned())?;
+    let mut signals = tagged_signals(index, &spawns, &tagged)?;
+    signals.extend(whole_signals(index, &spawns, bring)?);
+    for (path, signals) in signals {
         if let Some(row) = rows.get_mut(&path) {
             row.signals = signals;
         }
