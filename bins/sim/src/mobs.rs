@@ -2987,13 +2987,14 @@ impl Mobs {
         intents
     }
 
-    /// The moves that the falls of dead mobs wait for go on ([`TreeMind::step_last_move`]).
+    /// The moves that the falls of dead mobs wait for go on ([`TreeMind::step_last_move`]), at most
+    /// until the body goes.
     fn step_dying(&mut self, ground: &(dyn Ground + Sync), now_ms: u64) {
         let ai = Arc::clone(&self.ai);
         let mut dying = std::mem::take(&mut self.dying);
         dying.retain(|index| {
             let mob = self.live.get_mut(index);
-            let Some(mob) = mob.filter(|mob| mob.dead_since_ms.is_some()) else {
+            let Some(mob) = mob.filter(|mob| mob.dead_since_ms.is_some() && !mob.buried) else {
                 return false;
             };
             let Mind::Tree(mind) = &mut mob.mind else {
@@ -3617,6 +3618,14 @@ impl Mobs {
         None
     }
 
+    /// Whether a hit on mob `index` counts: none does on a dead one, on one that takes no hits now
+    /// ([`Mobs::set_invulnerable`]) or on one in a leash reset.
+    fn takes_hits(&self, index: u32) -> bool {
+        self.live.get(&index).is_some_and(|mob| {
+            mob.dead_since_ms.is_none() && !mob.health.is_dead() && !mob.returning(&self.ai)
+        }) && !self.invulnerable.contains_key(&index)
+    }
+
     /// `attacker` at `from` hit mob `entity` with `threat` at `now_ms`: whether the hit counts
     /// (a mob in a leash reset or dead takes none). It wakes.
     pub fn hurt(
@@ -3630,16 +3639,13 @@ impl Mobs {
         let Some(index) = spawn_index(entity) else {
             return false;
         };
+        if !self.takes_hits(index) {
+            return false;
+        }
         let ai = Arc::clone(&self.ai);
         let Some(mob) = self.live.get_mut(&index) else {
             return false;
         };
-        if mob.dead_since_ms.is_some()
-            || mob.health.is_dead()
-            || self.invulnerable.contains_key(&index)
-        {
-            return false;
-        }
         let counts = match &mut mob.mind {
             Mind::Tree(mind) => mind.hurt(&ai, attacker, from, threat),
             Mind::Chase(brain) => brain.hurt(attacker, threat, now_ms),
@@ -3791,7 +3797,8 @@ impl Mobs {
 
     /// An unblocked hit of stagger `stagger` from `from` (the attacker's position, when known)
     /// lands on mob `entity` at `now_ms`, with the status effects the sim holds on it
-    /// ([`TreeMind::grit_hit`]).
+    /// ([`TreeMind::grit_hit`]). One that counts ([`Mobs::takes_hits`]) may start a move of the mob
+    /// ([`TreeMind::start_hit_move`]).
     pub fn grit_hit(
         &mut self,
         entity: u64,
@@ -3799,13 +3806,19 @@ impl Mobs {
         from: Option<Position>,
         now_ms: u64,
     ) -> Option<GritHit> {
+        let index = spawn_index(entity)?;
+        let starter = from.filter(|_| self.takes_hits(index));
         let ai = Arc::clone(&self.ai);
         let held = self.held.get(&entity);
-        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index))?;
+        let mob = self.live.get_mut(&index)?;
         let Mind::Tree(mind) = &mut mob.mind else {
             return None;
         };
-        mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held)
+        let grit = mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held);
+        if let Some(from) = starter.filter(|_| grit.is_none()) {
+            mind.start_hit_move(&ai, (mob.position, from), now_ms, held);
+        }
+        grit
     }
 
     /// Whether the grit of mob `entity` is on at `now_ms` ([`TreeMind::grit_on`]).
@@ -5411,6 +5424,69 @@ mod tests {
             },
             facing: None,
         }
+    }
+
+    /// The one mob of [`crate::mob_ai::test_support::test_bomber_ai_data`], in its attack on the
+    /// player that stands before it at the time given with it.
+    fn bomber_in_its_blast() -> (Mobs, u64) {
+        const CLOSE_M: f32 = 2.0;
+        let data = crate::mob_ai::test_support::test_bomber_ai_data();
+        let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(COMMON_COMBAT));
+        let attacking = (0..3 * NEXT_PLAN_MS)
+            .step_by(TICK_MS as usize)
+            .find(|now| {
+                tick(&mut mobs, &[player_seen_at(0.0, CLOSE_M)], *now);
+                mobs.tree(mob_entity(0)).is_some_and(TreeMind::attacking)
+            })
+            .expect("it attacks");
+        (mobs, attacking)
+    }
+
+    /// Retail: 91 bombers that died in their own blast kept that action until their body went.
+    #[test]
+    fn a_mob_that_dies_in_its_own_blast_keeps_it_until_its_body_goes() {
+        /// `body_s` of the bomber slices
+        const BODY_MS: u64 = 7_000;
+        let bomber = mob_entity(0);
+        let shown = |mobs: &Mobs| {
+            let mind = mobs.tree(bomber).expect("a tree");
+            mind.shown().map(|shown| shown.action)
+        };
+        let (mut mobs, now_ms) = bomber_in_its_blast();
+        let blast = shown(&mobs);
+        assert!(blast.is_some());
+        mobs.died(bomber, now_ms);
+        run(&mut mobs, &[], now_ms + TICK_MS, now_ms + BODY_MS);
+        assert!(mobs.plays_last_move(bomber));
+        assert_eq!(shown(&mobs), blast, "no fall");
+        mobs.bury(bomber);
+        let gone_ms = now_ms + BODY_MS + TICK_MS;
+        run(&mut mobs, &[], gone_ms, gone_ms);
+        assert!(mobs.dying.is_empty(), "nothing goes on without a body");
+    }
+
+    #[test]
+    fn only_a_hit_that_counts_starts_the_blast_of_a_bomber() {
+        const STAGGER: f32 = 20.0;
+        const BEHIND: Position = Position {
+            y: SPAWN_PLACE.y - 2.0,
+            ..SPAWN_PLACE
+        };
+        let bomber = mob_entity(0);
+        let blasts = |change: fn(&mut Mobs)| {
+            let data = crate::mob_ai::test_support::test_bomber_ai_data();
+            let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(COMMON_COMBAT));
+            run(&mut mobs, &[], 0, TICK_MS);
+            change(&mut mobs);
+            mobs.grit_hit(bomber, STAGGER, Some(BEHIND), 2 * TICK_MS);
+            let mind = mobs.tree(bomber).expect("a tree");
+            mind.engine_fragment().is_some()
+        };
+        assert!(blasts(|_| ()));
+        assert!(!blasts(|mobs| {
+            mobs.set_invulnerable(mob_entity(0), Some(STANDS_UP));
+        }));
+        assert!(!blasts(|mobs| mobs.died(mob_entity(0), TICK_MS)), "dead");
     }
 
     #[test]

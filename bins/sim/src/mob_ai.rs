@@ -4893,8 +4893,7 @@ impl TreeMind {
     /// on, its stamina loses [`MobGuard::grit_loss`] of it (Observed: 3,427 of 40,765 own
     /// direct hits of the ledgers lowered a mob's child 44, on the slices that hold
     /// `AI_Enable_Stagger`), and a hit that leaves none starts its stagger
-    /// ([`Self::stagger`]). `None`: it has no stamina, or its grit is off; a hit may then start a
-    /// move ([`CageAction::hit_move`]).
+    /// ([`Self::stagger`]). `None`: it has no stamina, or its grit is off.
     pub fn grit_hit(
         &mut self,
         ai: &MobAi,
@@ -4904,9 +4903,6 @@ impl TreeMind {
         held: Option<&HeldEffects>,
     ) -> Option<GritHit> {
         if !self.grit_on(ai, now_ms, held) {
-            if let Some(from) = from {
-                self.start_hit_move(ai, (at, from), now_ms, held);
-            }
             return None;
         }
         let reduction = held.map_or(0.0, |held| held.stagger_reduction);
@@ -4925,9 +4921,9 @@ impl TreeMind {
 
     /// The hit from `from` starts the first move of the mob at `at` that it can start
     /// ([`CageAction::hit_move`]) at `now_ms`, with the effects `held`; a stun and a move of its
-    /// own hold it back. Observed (retail): also the hit that kills it (its health was 0 before the
-    /// move in 37 of 96 plays).
-    fn start_hit_move(
+    /// own hold it back, and its grit takes the hit instead ([`Self::grit_hit`]). Observed (retail):
+    /// also the hit that kills it (its health was 0 before the move in 37 of 96 plays).
+    pub fn start_hit_move(
         &mut self,
         ai: &MobAi,
         (at, from): (Position, Position),
@@ -4936,7 +4932,11 @@ impl TreeMind {
     ) {
         let moves = ai.hit_moves(self.state.archetype);
         let stunned = held.is_some_and(|held| !held.control.may_fight());
-        if moves.is_empty() || stunned || self.state.own_move.is_some() {
+        if moves.is_empty()
+            || stunned
+            || self.state.own_move.is_some()
+            || self.grit_on(ai, now_ms, held)
+        {
             return;
         }
         let side = self.hit_angle_deg(at, from);
@@ -6096,8 +6096,10 @@ impl TreeMind {
 
     /// The move that the fall of dead mob `entity` waits for goes on at `now_ms` over `ground`: its
     /// animation moves the body at `at` and its clips cast. A hit's move ends with its fragment; an
-    /// action of the tree stays, as no tree runs to end it. Observed (retail): a bomber went 1.4 to
-    /// 5.5 m in its `ExplosiveReaction`, most of it dead.
+    /// action of the tree stays until the body goes, as no tree runs to end it. Observed (retail): a
+    /// bomber went 1.4 to 5.5 m in its `ExplosiveReaction`, most of it dead; 91 that died in their own
+    /// blast, 15 of them by a hit before its time, showed no other action until their body went (85 of
+    /// them 6.7 to 7.6 s after the death, the slice says 7 s).
     pub fn step_last_move(
         &mut self,
         ai: &MobAi,
@@ -7677,7 +7679,8 @@ pub mod test_support {
     use nw_ai::value::{CompareOp, Value};
     use std::sync::Arc;
 
-    use nw_content::player_attacks::{Flight, ShapeKind, ShapePath};
+    use nw_content::player_attacks::{AttackMotion, Flight, ShapeKind, ShapePath};
+    use nw_formats::mannequin::DeathActivity;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::rigid::Rigid;
 
@@ -8197,6 +8200,87 @@ pub mod test_support {
         data
     }
 
+    /// The spell of the blast of [`test_bomber_ai_data`].
+    pub const TEST_BLAST_SPELL: &str = "Undead_BloatedCorpse_SelfDestruct";
+
+    /// The test AI data with a lit fuse and the actions `ExplosiveReaction` (a hit from behind starts
+    /// it, it kills the mob, its clip casts [`TEST_BLAST_SPELL`]) and `Death` of
+    /// `bomber_reaction.actionlist` (build 25810808), the last two of the data. The death waits for
+    /// that move and for the attack of the tree, which stands for `Spell_Bomber_Self_Destruct`.
+    pub fn test_bomber_ai_data() -> AiData {
+        const LENGTH_S: f32 = 1.666_666_6;
+        const EXIT_OFFSET_S: f32 = 0.3;
+        const BLAST_S: f32 = 0.5;
+        const FORWARD_M: f32 = 3.0;
+        let mut data = test_ai_data();
+        let [reaction, fragment, lit, fall, dead, attack] = [
+            "ExplosiveReaction",
+            "r_Explosive_B",
+            "LitFuse",
+            DEATH_ALIAS,
+            super::DEAD_TEST,
+            TEST_ATTACK_TASK,
+        ]
+        .map(|name| data.intern(name));
+        let [clip, param, blast] = [super::CAST_CLIP, super::SPELL_NAME_PARAM, TEST_BLAST_SPELL]
+            .map(|name| data.intern(name));
+        let any_side = |sides: [(i32, i32); 2]| {
+            let side = |(min_deg, max_deg)| CageCondition::DamagedByAngle { min_deg, max_deg };
+            CageCondition::Any(sides.map(side).to_vec())
+        };
+        let mut explodes = data.cage_actions[0].clone();
+        explodes.action = reaction;
+        explodes.fragment = fragment;
+        explodes.fragment_cases = Vec::new();
+        explodes.hit_move = true;
+        explodes.motion_multiplier = Some(1.0);
+        explodes.end_offset_s = Some(EXIT_OFFSET_S);
+        explodes.death = Some(DeathActivity {
+            after_s: Some(0.0),
+            clears_credit: false,
+        });
+        explodes.activation = Some(CageCondition::All(vec![
+            CageCondition::Damaged,
+            any_side([(135, 180), (-180, -135)]),
+            CageCondition::Tag(lit),
+        ]));
+        explodes.variants = vec![FragmentVariant {
+            tags: Vec::new(),
+            frag_tags: Vec::new(),
+            length: FragmentLength::Seconds(LENGTH_S),
+            windows: vec![ProcWindow {
+                kind: clip,
+                start_s: BLAST_S,
+                end_s: None,
+                params: vec![(param, blast)],
+                shapes: Vec::new(),
+            }],
+            root_motion: Some(AttackMotion {
+                step_ms: 1_000.0,
+                offsets: vec![[0.0, 0.0], [0.0, FORWARD_M]],
+                inherit_velocity: false,
+                inherit_max_mps: None,
+                decel_mps2: [0.0; 2],
+            }),
+        }];
+        let mut falls = data.cage_actions[0].clone();
+        falls.action = fall;
+        let not_in = [fragment, attack]
+            .map(|playing| CageCondition::Not(Box::new(CageCondition::FragmentPlaying(playing))));
+        falls.activation = Some(CageCondition::All(
+            [CageCondition::Other(dead)]
+                .into_iter()
+                .chain(not_in)
+                .collect(),
+        ));
+        let first = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.cage_actions.extend([explodes, falls]);
+        data.grids[0].actions = vec![(fall, first + 1), (reaction, first)];
+        data.grids[0].aliases = vec![(fall, fall)];
+        data.archetypes[0].default_tags = vec![lit];
+        data
+    }
+
     /// The test AI with the retail tick rates; the mobs of `vitals_ids` show the test slice.
     pub fn test_ai(vitals_ids: &[&str]) -> MobAi {
         test_ai_with(test_ai_data(), vitals_ids)
@@ -8293,8 +8377,9 @@ mod tests {
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
-        TEST_ASSET, TEST_ATTACK_S, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in,
-        test_ai, test_ai_data, test_ai_with, test_launcher, test_stagger_ai_data,
+        TEST_ASSET, TEST_ATTACK_S, TEST_ATTACK_TASK, TEST_BLAST_SPELL, TEST_HIT_S, TEST_MOB_ROW,
+        nearest_ally_in, test_ai, test_ai_data, test_ai_with, test_bomber_ai_data, test_launcher,
+        test_stagger_ai_data,
     };
     use super::*;
     use crate::mobs::MobBody;
@@ -12880,77 +12965,16 @@ mod tests {
     /// fall.
     #[test]
     fn a_bomber_hit_from_behind_blows_up_and_then_falls() {
-        const LENGTH_S: f32 = 1.666_666_6;
-        const EXIT_OFFSET_S: f32 = 0.3;
         const ENDS_MS: u64 = 1_367;
-        const BLAST_S: f32 = 0.5;
         const BLAST_MS: u64 = 500;
         const DIES_MS: u64 = 33;
-        const FORWARD_M: f32 = 3.0;
         const STAGGER: f32 = 20.0;
-        const BLAST: &str = "Undead_BloatedCorpse_SelfDestruct";
-        let mut data = test_ai_data();
-        let [reaction, fragment, lit, fall, dead] = [
-            "ExplosiveReaction",
-            "r_Explosive_B",
-            "LitFuse",
-            DEATH_ALIAS,
-            super::DEAD_TEST,
-        ]
-        .map(|name| name_in(&mut data, name));
-        let [clip, param, blast] =
-            [super::CAST_CLIP, super::SPELL_NAME_PARAM, BLAST].map(|name| name_in(&mut data, name));
-        let any_side = |sides: [(i32, i32); 2]| {
-            let side = |(min_deg, max_deg)| CageCondition::DamagedByAngle { min_deg, max_deg };
-            CageCondition::Any(sides.map(side).to_vec())
-        };
-        let mut explodes = data.cage_actions[0].clone();
-        explodes.action = reaction;
-        explodes.fragment = fragment;
-        explodes.fragment_cases = Vec::new();
-        explodes.hit_move = true;
-        explodes.motion_multiplier = Some(1.0);
-        explodes.end_offset_s = Some(EXIT_OFFSET_S);
-        explodes.death = Some(DeathActivity {
-            after_s: Some(0.0),
-            clears_credit: false,
-        });
-        explodes.activation = Some(CageCondition::All(vec![
-            CageCondition::Damaged,
-            any_side([(135, 180), (-180, -135)]),
-            CageCondition::Tag(lit),
-        ]));
-        explodes.variants = vec![FragmentVariant {
-            tags: Vec::new(),
-            frag_tags: Vec::new(),
-            length: FragmentLength::Seconds(LENGTH_S),
-            windows: vec![ProcWindow {
-                kind: clip,
-                start_s: BLAST_S,
-                end_s: None,
-                params: vec![(param, blast)],
-                shapes: Vec::new(),
-            }],
-            root_motion: Some(nw_content::player_attacks::AttackMotion {
-                step_ms: 1_000.0,
-                offsets: vec![[0.0, 0.0], [0.0, FORWARD_M]],
-                inherit_velocity: false,
-                inherit_max_mps: None,
-                decel_mps2: [0.0; 2],
-            }),
-        }];
-        let mut falls = data.cage_actions[0].clone();
-        falls.action = fall;
-        falls.activation = Some(CageCondition::All(vec![
-            CageCondition::Other(dead),
-            CageCondition::Not(Box::new(CageCondition::FragmentPlaying(fragment))),
-        ]));
-        let first = u32::try_from(data.cage_actions.len()).expect("action index");
-        data.cage_actions.extend([explodes, falls]);
-        data.grids[0].actions = vec![(fall, first + 1), (reaction, first)];
-        data.grids[0].aliases = vec![(fall, fall)];
+        let mut data = test_bomber_ai_data();
+        let fragment = name_in(&mut data, "r_Explosive_B");
+        let lit = std::mem::take(&mut data.archetypes[0].default_tags);
+        let first = u32::try_from(data.cage_actions.len() - 2).expect("action index");
         let unlit = test_ai_with(data.clone(), &[]);
-        data.archetypes[0].default_tags = vec![lit];
+        data.archetypes[0].default_tags = lit;
         let ai = test_ai_with(data, &[]);
         let ground = FlatGround(GROUND_Z);
         let beside = |north_m: f32| Position {
@@ -12959,7 +12983,11 @@ mod tests {
         };
         let (ahead, behind) = (beside(2.0), beside(-2.0));
         let hit = |ai: &MobAi, mind: &mut TreeMind, from| {
-            mind.grit_hit(ai, (START, Some(from)), 0, STAGGER, None);
+            assert_eq!(
+                mind.grit_hit(ai, (START, Some(from)), 0, STAGGER, None),
+                None
+            );
+            mind.start_hit_move(ai, (START, from), 0, None);
             mind.engine_fragment()
         };
         let bomber = |ai: &MobAi| TreeMind::new(ai, 0, START, 0.0, 1, None).expect("a tree");
@@ -12982,7 +13010,7 @@ mod tests {
         };
         assert_eq!(step(&mut mind, BLAST_MS - 1).0, Vec::<String>::new());
         let (spells, blast_at) = step(&mut mind, BLAST_MS);
-        assert_eq!(spells, [BLAST]);
+        assert_eq!(spells, [TEST_BLAST_SPELL]);
         assert!(blast_at.y > START.y + 1.0, "its fall goes on: {blast_at:?}");
         step(&mut mind, ENDS_MS - 1);
         assert!(mind.plays_last_move());
