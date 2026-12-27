@@ -1009,6 +1009,17 @@ impl NodeKind {
         )
     }
 
+    /// The conditions of a condition decorator.
+    pub fn gates(&self) -> Option<&Gates> {
+        match self {
+            Self::BlackboardCondition { gates, .. } | Self::DistanceCondition { gates, .. } => {
+                Some(gates)
+            }
+            Self::EntityQuery { params, .. } => Some(&params.gates),
+            _ => None,
+        }
+    }
+
     /// The children of a composite.
     pub fn children(&self) -> Option<Children> {
         match self {

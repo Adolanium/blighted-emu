@@ -35,8 +35,8 @@ use nw_ai::data::{
     RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
-use nw_ai::node::{AssetRef as AiAssetRef, NodeId};
-use nw_ai::value::{CompareOp, Condition as FactTest, NameId, Param, Value};
+use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
+use nw_ai::value::{CompareOp, Condition as FactTest, KeyId, NameId, Param, Value};
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
@@ -1708,37 +1708,52 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
     }
 }
 
-/// The tasks a tree can request, by name (literal tasks and tasks the archetype's config gives
-/// a keyed `ActionName`).
-fn tree_tasks(
-    data_nodes: &[nw_ai::node::Node],
-    child_ids: &[NodeId],
-    root: NodeId,
-    arch: &Archetype,
-) -> BTreeSet<NameId> {
-    let mut tasks = BTreeSet::new();
+/// The nodes under `root`, itself included, each once.
+fn tree_nodes<'a>(nodes: &'a [Node], child_ids: &[NodeId], root: NodeId) -> Vec<&'a NodeKind> {
+    let mut found = Vec::new();
     let mut stack = vec![root];
     let mut seen = HashSet::new();
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
-        let kind = &data_nodes[id as usize].kind;
-        if let Some(Param { key, value }) = kind.task() {
-            match (key.and_then(|key| arch.config_value(key)), value) {
-                (Some(Value::Text(task)), _) | (None, Some(Value::Text(task))) => {
-                    tasks.insert(task);
-                }
-                _ => {}
-            }
-        }
+        let kind = &nodes[id as usize].kind;
+        found.push(kind);
         stack.extend(kind.child());
         if let Some(children) = kind.children() {
             let first = children.first as usize;
             stack.extend_from_slice(&child_ids[first..first + children.count as usize]);
         }
     }
+    found
+}
+
+/// The tasks a tree can request, by name (literal tasks and tasks the archetype's config gives
+/// a keyed `ActionName`).
+fn tree_tasks(kinds: &[&NodeKind], arch: &Archetype) -> BTreeSet<NameId> {
+    let mut tasks = BTreeSet::new();
+    for Param { key, value } in kinds.iter().filter_map(|kind| kind.task()) {
+        match (key.and_then(|key| arch.config_value(key)), value) {
+            (Some(Value::Text(task)), _) | (None, Some(Value::Text(task))) => {
+                tasks.insert(task);
+            }
+            _ => {}
+        }
+    }
     tasks
+}
+
+/// The facts that the conditions of a tree with `AutoPlan` read.
+fn plan_facts(kinds: &[&NodeKind]) -> BTreeSet<KeyId> {
+    kinds
+        .iter()
+        .filter_map(|kind| kind.gates())
+        .flat_map(|gates| [&gates.entry, &gates.continuation, &gates.interrupt])
+        .flat_map(|group| &group.conditions)
+        .filter(|condition| condition.auto_plan)
+        .flat_map(|condition| [condition.left.key, condition.right.key])
+        .flatten()
+        .collect()
 }
 
 /// The pak path of the datasheet of a slice's `m_damageTable` (Observed: the slice names
@@ -2206,14 +2221,19 @@ pub fn build_ai_data(
                     .insert(trees.names[archetype.slice as usize].clone());
             }
         }
-        let root = archetype
-            .trees
-            .iter()
-            .find_map(|reference| reference.tree)
-            .and_then(|tree| trees.trees[tree as usize].root);
-        if let Some(root) = root {
+        let roots = archetype.trees.iter().filter_map(|reference| {
+            let tree = reference.tree?;
+            trees.trees[tree as usize].root
+        });
+        for root in roots {
+            let kinds = tree_nodes(&trees.nodes, &trees.child_ids, root);
+            for key in plan_facts(&kinds) {
+                if !archetype.auto_evaluate.contains(&key) {
+                    archetype.auto_evaluate.push(key);
+                }
+            }
             let grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
-            for task in tree_tasks(&trees.nodes, &trees.child_ids, root, archetype) {
+            for task in tree_tasks(&kinds, archetype) {
                 if grid.and_then(|grid| grid.action(task)).is_none() {
                     report
                         .missing_tasks
@@ -3489,6 +3509,35 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// A change of the fact of a condition with `AutoPlan` starts a new plan, of another does not.
+    #[test]
+    fn only_a_condition_with_auto_plan_names_facts_that_start_a_plan() {
+        use nw_ai::node::Gates;
+        use nw_ai::value::ConditionGroup;
+        let mut build = nw_ai::build::Build::default();
+        let idle = build.idle("Idle");
+        let far = build.gate("Target_Dist", CompareOp::GreaterThan, 1.0, idle);
+        let caged = build.condition("SE_Cage", CompareOp::Equal, 0.0);
+        let cage = caged.left.key.expect("a fact");
+        let root = build.node(NodeKind::BlackboardCondition {
+            child: Some(far),
+            gates: Box::new(Gates {
+                entry: ConditionGroup {
+                    any: false,
+                    conditions: vec![FactTest {
+                        auto_plan: true,
+                        ..caged
+                    }],
+                },
+                ..Gates::default()
+            }),
+        });
+        let data = build.finish(root);
+        let kinds = tree_nodes(&data.nodes, &data.child_ids, root);
+        assert_eq!(plan_facts(&kinds), BTreeSet::from([cage]));
+        assert_eq!(tree_tasks(&kinds, &data.archetypes[0]).len(), 1);
     }
 
     /// A cut of `evil_knights_longsword.grid` and `evil_knights_combat.actionlist` (build

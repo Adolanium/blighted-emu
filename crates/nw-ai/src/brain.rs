@@ -2959,6 +2959,34 @@ mod tests {
         assert_eq!(at_ms, Some(2 * PERIOD_MS), "{near:?}");
     }
 
+    /// A named fact that changes starts a plan at once, another waits for the second.
+    #[test]
+    fn a_watched_effect_starts_a_plan_at_once() {
+        const CHANGE_MS: u64 = 495;
+        let first_gore = |watched: bool| {
+            let mut build = Build::default();
+            let gore = build.gore("Gore");
+            let freed = build.gate("SE_Cage", CompareOp::Equal, 0.0, gore);
+            let idle = build.idle("Idle");
+            let root = build.selector(&[freed, idle]);
+            let cage = build.key("SE_Cage");
+            let mut data = build.finish(root);
+            data.archetypes[0]
+                .auto_evaluate
+                .extend(watched.then_some(cage));
+            let mut world = TestWorld {
+                effects: vec!["Cage".to_owned()],
+                ..TestWorld::default()
+            };
+            let mut mob = brain(&data);
+            starts(&data, &mut mob, &mut world, CHANGE_MS - TICK_MS);
+            world.effects.clear();
+            starts(&data, &mut mob, &mut world, 2 * PERIOD_MS)
+        };
+        assert_eq!(first_gore(true)[0], ("Gore".to_owned(), CHANGE_MS));
+        assert_eq!(first_gore(false)[0], ("Gore".to_owned(), PERIOD_MS));
+    }
+
     /// An action leaf the sim cannot run fails: its sequence does not go on, and no
     /// `Command::Action` goes out; one it runs goes out and the sequence goes on.
     #[test]

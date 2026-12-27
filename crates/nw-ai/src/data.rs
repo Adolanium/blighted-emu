@@ -104,7 +104,8 @@ pub struct Archetype {
     pub trees: Vec<TreeRef>,
     /// `m_configParams`: per-mob blackboard defaults.
     pub config: Vec<(KeyId, Value)>,
-    /// `m_autoEvaluateBlackboardVariables`.
+    /// The facts whose change starts a new plan: `m_autoEvaluateBlackboardVariables` and those of
+    /// the conditions of its trees with `AutoPlan`.
     pub auto_evaluate: Vec<KeyId>,
     /// `m_autoEvaluationFrequency` (seconds).
     pub auto_evaluation_s: Option<f32>,
