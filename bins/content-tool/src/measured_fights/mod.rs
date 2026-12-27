@@ -24,7 +24,7 @@ mod typhon;
 pub use empress::{Interlude, interlude};
 
 /// the fights that are not in [`table::MEASURED_FIGHTS`]
-const OWN_FIGHTS: [&MeasuredFight; 8] = [
+const OWN_FIGHTS: [&MeasuredFight; 10] = [
     &echidna::FIGHT,
     &twin_jesters::FIGHT,
     &empress::FIGHT,
@@ -32,6 +32,8 @@ const OWN_FIGHTS: [&MeasuredFight; 8] = [
     &empress::PEDESTAL_FIGHTS[1],
     &heiress::FIGHT,
     &heiress::MANAGER,
+    &lost_thorpe::RELIC,
+    &lost_thorpe::MANAGER,
     &typhon::FIGHT,
 ];
 
@@ -206,6 +208,21 @@ pub struct MeasuredFight {
     pub strafe_m: Option<(f32, f32)>,
 }
 
+/// the fight of the creatures of the missing tree `tree` that pick nothing and never run: a script
+/// of the sim orders all their moves
+const fn scripted(tree: &'static str) -> MeasuredFight {
+    MeasuredFight {
+        tree,
+        tag: None,
+        rounds: &[],
+        attacks: &[],
+        chained: 0.0,
+        pause_s: (1.0, 2.0),
+        run_m: (f32::MAX, 0.0),
+        strafe_m: None,
+    }
+}
+
 /// The measured fight of a creature with the missing tree `tree` and the tags of `has_tag`.
 pub fn measured_fight(
     tree: &str,
@@ -220,7 +237,6 @@ pub fn measured_fight(
 /// The timed moves of a creature with the missing tree `tree` that picks its attacks from its list.
 pub fn timed_rounds(tree: &str) -> &'static [MeasuredRound] {
     match tree {
-        lost_thorpe::TREE => &lost_thorpe::ROUNDS,
         monarch::TREE => &monarch::ROUNDS,
         _ => &[],
     }
@@ -319,23 +335,14 @@ mod tests {
         );
     }
 
-    /// Bug, 2026-12-26: he never recalled his relic. Without a bearer the recall fails; the other
-    /// end casts `AI_LostThorpe_RelicChannel_03`, which kills the raid.
+    /// their moves come from the script of the raid's fight; a manager that picks throws the players
+    /// off a relic that nobody recalls
     #[test]
-    fn lost_thorpe_recalls_his_relic_at_its_time_and_fails() {
-        let [recall] = timed_rounds(lost_thorpe::TREE) else {
-            panic!("the recall alone");
-        };
-        assert!(recall.first_s.is_some(), "not as the fight starts");
-        let [only] = recall.moves else {
-            panic!("one way");
-        };
-        assert_eq!(
-            only.tasks.last(),
-            Some(&"Attack_RelicRecall_Fail_CAGE_Task")
-        );
-        assert!(only.stands_s.is_some(), "he holds it for a time");
-        assert!(measured_fight(lost_thorpe::TREE, |_| true).is_none());
+    fn the_relic_and_the_manager_of_lost_thorpe_pick_nothing() {
+        for own in [lost_thorpe::RELIC, lost_thorpe::MANAGER] {
+            let fight = measured_fight(own.tree, |_| false).expect("a fight");
+            assert!(fight.attacks.is_empty() && fight.rounds.is_empty());
+        }
         assert!(timed_rounds("another").is_empty());
     }
 
@@ -386,9 +393,7 @@ mod tests {
 
     #[test]
     fn every_fight_can_be_played() {
-        for tree in [lost_thorpe::TREE, monarch::TREE] {
-            can_be_played(tree, timed_rounds(tree));
-        }
+        can_be_played(monarch::TREE, timed_rounds(monarch::TREE));
         for fight in table::MEASURED_FIGHTS.iter().chain(OWN_FIGHTS) {
             let (from_m, until_m) = fight.run_m;
             assert!(from_m > until_m, "{}: {:?}", fight.tree, fight.run_m);

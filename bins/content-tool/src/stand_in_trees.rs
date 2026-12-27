@@ -529,7 +529,7 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 ///
 /// The last four are orders of an encounter. Observed in the whole recordings: they come at a time
 /// of their own, never as a pick. `Lost_Thorpe` recalls his relic each 38 to 67 s (43 plays, middle
-/// 47 s; [`timed_rounds`] has it), a victory follows the death of the target.
+/// 47 s; a script of the sim orders them), a victory follows the death of the target.
 /// `Attack_Sacrifice_Wipe` and `Victory_Wipe` have the factor 999 against every player near,
 /// `Spell_Consume` hits the caster's own side.
 const NON_ATTACK_TASK_MARKERS: [&str; 28] = [
@@ -3690,8 +3690,8 @@ pub(crate) mod unit_tests {
         assert_eq!(leaps.count(), HITS, "each with a pick of its own");
     }
 
-    /// The raid boss `Lost_Thorpe`: his first recall comes about 9 s into the fight, not with its
-    /// start, and so in each next fight.
+    /// The raid boss `Lost_Heiress`: her dance comes at its time in the fight, not with its start, and
+    /// so in each next fight.
     #[test]
     fn the_first_move_of_a_round_waits_from_the_start_of_the_fight() {
         const FIRST_S: (f32, f32) = (8.0, 10.0);

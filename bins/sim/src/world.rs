@@ -197,6 +197,7 @@ mod quest_walk;
 mod queue;
 mod quick_course;
 mod raids;
+mod relic_fight;
 mod remote_now;
 mod repair;
 mod replica;
@@ -1848,6 +1849,8 @@ pub struct SimWorld {
     linked_bosses: linked_bosses::LinkedBosses,
     /// the raid's fight of the heiress and her guards ([`palatine_fight`])
     palatine_fights: palatine_fight::PalatineFights,
+    /// the raid's fight of Lost Thorpe for his relic ([`relic_fight`])
+    relic_fights: relic_fight::RelicFights,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
     /// What the timelines of harvested level entities still have to do to the solids
@@ -2163,6 +2166,7 @@ impl SimWorld {
             health_floors: health_floors::HealthFloors::default(),
             linked_bosses: linked_bosses::LinkedBosses::default(),
             palatine_fights: palatine_fight::PalatineFights::default(),
+            relic_fights: relic_fight::RelicFights::default(),
             nodes: Nodes::default(),
             timeline_steps: stated_solids::TimelineSteps::default(),
             stations,
@@ -3559,6 +3563,7 @@ impl SimWorld {
         self.tick_boss_fights(now_ms);
         self.tick_linked_bosses(now_ms);
         self.tick_palatine_fight(now_ms);
+        self.tick_relic_fight(now_ms);
         self.tick_boss_phases();
         groups.play(PlayGroup::Bosses);
         self.tick_dungeon_script(now_ms);

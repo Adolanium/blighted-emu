@@ -3499,11 +3499,14 @@ impl MindState {
         others: Others<'_>,
     ) -> Option<Vec<ActedOn>> {
         if let Some(called_at) = self.call.as_ref().and_then(|call| call.at) {
-            let player = others.seen.iter().find(|seen| seen.entity == called_at)?;
+            let player = others.seen.iter().find(|seen| seen.entity == called_at);
+            let foe = player.map(|player| (player.position, false));
+            let mob = || others.mobs.iter().find(|mob| mob.entity == called_at);
+            let (position, ally) = foe.or_else(|| mob().map(|mob| (mob.position, true)))?;
             return Some(vec![ActedOn {
-                entity: player.entity,
-                position: player.position,
-                ally: false,
+                entity: called_at,
+                position,
+                ally,
             }]);
         }
         let aim = self.aim?;

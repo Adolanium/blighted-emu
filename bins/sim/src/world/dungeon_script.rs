@@ -4243,6 +4243,7 @@ impl SimWorld {
         // The intro ends of the expedition bosses ([`super::linked_bosses`]).
         events.extend(self.linked_bosses.take_events());
         events.extend(self.palatine_fights.take_events());
+        events.extend(self.relic_fights.take_events());
         if !self.instance_sim {
             self.tick_world_events(events, now_ms);
             return;

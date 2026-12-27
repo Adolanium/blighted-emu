@@ -66,7 +66,7 @@ const CHAMPION: [&str; 1] = ["AI_Palatine_Champion"];
 /// 37.5 to 38.7 m from the mark of the heiress, 6 of 6
 const INTRO_REACH_M: f32 = 38.0;
 /// from her mark; the braziers around the arena stand up to 57 m from it
-const ARENA_REACH_M: f32 = 75.0;
+pub(super) const ARENA_REACH_M: f32 = 75.0;
 /// a guard kneels at this share of its health
 const KNEEL_SHARE: f64 = 0.5;
 /// the health a fallen guard keeps: at 0 our mob is dead (retail shows 0)
@@ -191,9 +191,9 @@ enum Order {
     Reset,
 }
 
-const HOLDS: (bool, bool) = (false, false);
-const FREES: (bool, bool) = (false, true);
-const WAITS_AND_FREES: (bool, bool) = (true, true);
+pub(super) const HOLDS: (bool, bool) = (false, false);
+pub(super) const FREES: (bool, bool) = (false, true);
+pub(super) const WAITS_AND_FREES: (bool, bool) = (true, true);
 
 const fn call(mob: u64, moves: &'static [&'static str], waits_and_frees: (bool, bool)) -> Order {
     Order::Call {
@@ -237,7 +237,7 @@ struct PalatineFight {
 }
 
 /// a time of `range` by `roll`, which gives a number below its own
-fn between((least, most): (u64, u64), roll: &mut impl FnMut(u32) -> u32) -> u64 {
+pub(super) fn between((least, most): (u64, u64), roll: &mut impl FnMut(u32) -> u32) -> u64 {
     least + u64::from(roll(u32::try_from(most - least + 1).unwrap_or(u32::MAX)))
 }
 
@@ -579,14 +579,27 @@ impl PalatineFights {
 }
 
 impl SimWorld {
-    pub(super) fn tick_palatine_fight(&mut self, now_ms: u64) {
-        let mobs: Vec<u64> = self
-            .instance_run
+    /// the mobs of the encounters of the raid; none in another game mode
+    pub(super) fn raid_mobs(&self) -> Vec<u64> {
+        self.instance_run
             .as_ref()
             .filter(|run| run.game_mode().starts_with(RAID_MODE_START))
             .and(self.dungeon_run.as_ref())
             .map(|run| run.mobs().collect())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// the first living one of `mobs` with the vitals row `row`
+    pub(super) fn living_of_row(&self, mobs: &[u64], row: &str) -> Option<u64> {
+        let row = lowercase_crc32(row);
+        mobs.iter().copied().find(|mob| {
+            self.mobs.vitals_of(*mob) == Some(row)
+                && self.mobs.health(*mob).is_some_and(|health| health > 0)
+        })
+    }
+
+    pub(super) fn tick_palatine_fight(&mut self, now_ms: u64) {
+        let mobs = self.raid_mobs();
         let known = self.palatine_fights.fight.as_ref().map(|fight| fight.cast);
         if known.is_some_and(|cast| cast.all().any(|mob| !mobs.contains(&mob))) {
             self.end_palatine_fight();
@@ -641,13 +654,7 @@ impl SimWorld {
 
     /// the living creatures of the fight among `mobs`, when all six are there
     fn palatine_cast(&self, mobs: &[u64]) -> Option<Cast> {
-        let of_row = |row: &str| {
-            let row = lowercase_crc32(row);
-            mobs.iter().copied().find(|mob| {
-                self.mobs.vitals_of(*mob) == Some(row)
-                    && self.mobs.health(*mob).is_some_and(|health| health > 0)
-            })
-        };
+        let of_row = |row: &str| self.living_of_row(mobs, row);
         let mut guards = [0; GUARD_COUNT];
         for (guard, row) in guards.iter_mut().zip(GUARDS) {
             *guard = of_row(row)?;

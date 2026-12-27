@@ -15,7 +15,7 @@
 //!
 //! Inferred: that a second dance would not come in a longer fight.
 
-use super::{MeasuredFight, MeasuredRound, RoundMove, attack};
+use super::{MeasuredFight, MeasuredRound, RoundMove, attack, scripted};
 
 const DANCE_RUN: &str = "Attack_DanceOfDeath_Loop_CAGE_Task";
 const DANCE_HIT: &str = "Attack_DanceOfDeath_Delivery_CAGE_Task";
@@ -90,17 +90,9 @@ pub(super) const FIGHT: MeasuredFight = MeasuredFight {
 };
 
 /// the manager picks nothing: his moves are the events that the script orders
-pub(super) const MANAGER: MeasuredFight = MeasuredFight {
-    tree: "sharedassets/ai/behaviortrees/palatines_and_heiress/heiresspg_encmanager_periodicalactions.behaviortree",
-    tag: None,
-    rounds: &[],
-    attacks: &[],
-    chained: 0.0,
-    pause_s: (1.0, 2.0),
-    // he never runs
-    run_m: (f32::MAX, 0.0),
-    strafe_m: None,
-};
+pub(super) const MANAGER: MeasuredFight = scripted(
+    "sharedassets/ai/behaviortrees/palatines_and_heiress/heiresspg_encmanager_periodicalactions.behaviortree",
+);
 
 #[cfg(test)]
 mod tests {

@@ -3006,15 +3006,7 @@ impl Mobs {
     /// signal goes to the slice of `target` ([`Mobs::take_signals`]).
     fn trigger_remote(&mut self, sender: u64, target: u64, trigger: NameId) {
         let name = self.ai.name(trigger);
-        let found: Vec<SliceTriggerRef> = self
-            .mind(target)
-            .and_then(|mind| self.ai.arch(mind.archetype()))
-            .map(|arch| {
-                arch.triggers_named(name, |id| self.ai.name(id))
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let found = self.slice_triggers_of(target, name);
         self.signals.push(RemoteSignal {
             sender,
             target,
@@ -3024,6 +3016,25 @@ impl Mobs {
         });
         self.triggers
             .extend(found.into_iter().map(|trigger| (target, trigger)));
+    }
+
+    /// the triggers `name` of the slice of mob `mob`
+    fn slice_triggers_of(&self, mob: u64, name: &str) -> Vec<SliceTriggerRef> {
+        self.mind(mob)
+            .and_then(|mind| self.ai.arch(mind.archetype()))
+            .map(|arch| {
+                arch.triggers_named(name, |id| self.ai.name(id))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// the script of a fight runs the triggers `name` of the slice of mob `mob`, as its missing tree
+    /// does
+    pub fn run_slice_triggers(&mut self, mob: u64, name: &str) {
+        let found = self.slice_triggers_of(mob, name);
+        self.run_own_triggers(mob, found, false);
     }
 
     /// `from` ran `triggers` of its own slice (`TriggerEntity`): each goes to the clients that show
