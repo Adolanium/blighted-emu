@@ -13,6 +13,11 @@
 //! - `Reaction_Knockdown`: an unblocked hit of power level 4 or more, not `Uninterruptible`, not
 //!   `Frozen`.
 //!
+//! A hit with no reaction (flag `08`, as each one that grit holds) starts neither, whatever its power
+//! level: the lists' damage tests fail on it by themselves. The one exception is the guard break,
+//! whose tests say `FailOnNoReactionDamage="false"`. The compiled script asks the same
+//! (`FUN_142179300`, `FUN_142178fd0`, `FUN_142179750`).
+//!
 //! Both clear the attack, aim, ability and quick slot inputs on their start, take
 //! `InstantSwap_Cooldown` off, put the sprint delay of the equip load on a melee hit that was not
 //! blocked, hold the movement keys (`CharacterRelativeMovement` speed 0) and move the body by
@@ -23,8 +28,9 @@
 //! start again at the fragment's `CanTransition` marker, else at its end.
 //!
 //! - `UpperBodyReaction` (additive, holds nothing): a blocked hit that kept the guard, a hit of
-//!   level 0 that broke no guard, a hit above level 0 while grit holds, or a hit of level 10
-//!   while a reaction plays. It plays in the fourth slot (`super::slayer`, `upper_reaction`).
+//!   level 0 that broke no guard, or a hit of level 10 while a reaction plays; never a hit with no
+//!   reaction, so its test for a hit above level 0 while grit holds never passes. It plays in the
+//!   fourth slot (`super::slayer`, `upper_reaction`).
 //!
 //! A dodge breaks a reaction out (`Dodge_Stunlock`) once the reaction count reached its
 //! breakout ([`ReactionCount`]). The level-10 breakout of `Reaction` (not `Equal 10` with
@@ -204,6 +210,8 @@ struct HitFacts {
     blocked: bool,
     /// The block took the last stamina.
     depleted: bool,
+    /// It plays no reaction (flag `08`): grit holds it, or the script says so.
+    no_reaction: bool,
     /// Grit is on with a value above 0.
     grit_holds: bool,
     /// Grit is on with a value of 0.
@@ -268,19 +276,21 @@ impl HitFacts {
     /// The full-body action a hit of `power_level` starts; `None`: none (an upper-body shake
     /// or nothing).
     fn action(self, power_level: u32) -> Option<ReactionAction> {
-        let not_blocked = !self.blocked;
+        let guard_broke = self.blocked && self.depleted;
+        let reacts = !self.no_reaction;
         if power_level >= KNOCKDOWN_POWER_LEVEL
-            && not_blocked
+            && reacts
+            && !self.blocked
             && !self.uninterruptible
             && !self.frozen
         {
             return Some(ReactionAction::Knockdown);
         }
-        let shakes = (self.blocked && self.depleted)
-            || (not_blocked && STAGGER_POWER_LEVELS.contains(&power_level))
-            || (power_level == GRIT_POWER_LEVEL && self.grit_broken);
+        let shakes = guard_broke
+            || (reacts && !self.blocked && STAGGER_POWER_LEVELS.contains(&power_level))
+            || (reacts && power_level == GRIT_POWER_LEVEL && self.grit_broken);
         let unresisted = !self.grit_holds || self.stunned;
-        let interruptible = !self.uninterruptible || (self.blocked && self.depleted);
+        let interruptible = !self.uninterruptible || (guard_broke && reacts);
         (shakes && unresisted && interruptible && !self.frozen).then_some(ReactionAction::Stagger)
     }
 
@@ -288,10 +298,10 @@ impl HitFacts {
     /// reaction (`UpperBodyReaction`'s activation).
     fn upper_body(self, power_level: u32) -> bool {
         let guard_broke = self.blocked && self.depleted;
-        (self.blocked && !self.depleted)
-            || (power_level == GRIT_POWER_LEVEL && !guard_broke)
-            || (power_level > GRIT_POWER_LEVEL && self.grit_holds)
-            || (power_level == BREAKOUT_POWER_LEVEL && self.reacting)
+        !self.no_reaction
+            && ((self.blocked && !self.depleted)
+                || (power_level == GRIT_POWER_LEVEL && !guard_broke)
+                || (power_level == BREAKOUT_POWER_LEVEL && self.reacting))
     }
 }
 
@@ -353,7 +363,7 @@ impl SimWorld {
             has(category::UNINTERRUPTIBLE),
             has(category::FROZEN),
         );
-        let grit_on = player.script.grit;
+        let (grit_on, reactions_off) = (player.script.grit, player.script.no_reaction);
         let tags = player.slayer.script_tags();
         let facing = player.view.map(|view| view.yaw);
         // The stance of the drawn weapon; a sheathed one plays the reactions of no weapon.
@@ -373,6 +383,8 @@ impl SimWorld {
         };
         let grit_left = grit_on.then(|| vitals.grit.take(blow.stagger, now_ms));
         let grit_value = vitals.grit.value_at(now_ms);
+        let grit_holds = grit_left.is_some_and(|left| left > 0.0);
+        let no_reaction = grit_holds || reactions_off;
         // The script runner's damage tests read every hit ([`Damage`]): its side in degrees
         // clockwise of the facing (`IfDamagedByAngle`: `damaged_right` is 45 to 135), its grit
         // (`m_setNoReactionWhenActive`: grit that holds plays no reaction). The sim marks no head
@@ -387,14 +399,15 @@ impl SimWorld {
             deflected: false,
             critical: blow.critical,
             ranged: blow.ranged,
-            no_reaction: grit_left.is_some_and(|left| left > 0.0),
+            no_reaction,
             hit_volume: None,
             angle_deg,
         };
         let hit = HitFacts {
             blocked: guard.is_some(),
             depleted: guard == Some(Guard::Broken),
-            grit_holds: grit_left.is_some_and(|left| left > 0.0),
+            no_reaction,
+            grit_holds,
             grit_broken: grit_left.is_some_and(|left| left <= 0.0),
             stunned,
             uninterruptible,
@@ -404,7 +417,7 @@ impl SimWorld {
         let action = hit.action(blow.power_level);
         let breakout = vitals.reaction_count.at(now_ms) + blow.breakout;
         vitals.reaction_count.count = breakout;
-        if hit.grit_holds {
+        if no_reaction {
             // no reaction starts: the script hears the hit in the next record and drops the count
             vitals
                 .reaction_count
@@ -439,14 +452,14 @@ impl SimWorld {
                 blocked: hit.blocked,
                 depleted_stamina: hit.depleted,
                 deflected: false,
-                no_reaction: hit.grit_holds || player.script.no_reaction,
+                no_reaction,
                 critical: blow.critical,
                 ranged: blow.ranged,
                 forced: blow.forced,
                 hit_volume: None,
                 angle_deg,
                 // retail: every hit that grit holds has it, 305 of 305
-                no_push: hit.grit_holds || player.script.no_reaction,
+                no_push: grit_holds || reactions_off,
                 way: at.map_or([0.0; 3], |at| way_of_hit(from, at)),
                 push_m,
                 push_decay,
@@ -508,11 +521,9 @@ impl SimWorld {
         };
         let melee_unblocked = !blow.ranged && guard.is_none();
         let Some(action) = action else {
-            // `UpperBodyReaction`: it plays its whole fragment, and none when grit holds
+            // `UpperBodyReaction`: it plays its whole fragment
             let end_after_ms = entry.length_ms;
-            if !hit.grit_holds
-                && let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
-            {
+            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
                 vitals.reaction_count.lasts_until(now_ms + end_after_ms);
             }
             tracing::debug!(
@@ -671,12 +682,20 @@ mod tests {
     const PLAIN: HitFacts = HitFacts {
         blocked: false,
         depleted: false,
+        no_reaction: false,
         grit_holds: false,
         grit_broken: false,
         stunned: false,
         uninterruptible: false,
         frozen: false,
         reacting: false,
+    };
+
+    /// A hit that grit holds: it plays no reaction.
+    const HELD: HitFacts = HitFacts {
+        no_reaction: true,
+        grit_holds: true,
+        ..PLAIN
     };
 
     #[test]
@@ -696,13 +715,16 @@ mod tests {
             .upper_body(0),
             "a guard break is the full reaction"
         );
+        for level in [0, 3] {
+            assert!(!HELD.upper_body(level), "no shake when grit holds");
+        }
         assert!(
-            HitFacts {
-                grit_holds: true,
-                ..PLAIN
+            !HitFacts {
+                blocked: true,
+                ..HELD
             }
-            .upper_body(3),
-            "grit holds the stagger to a shake"
+            .upper_body(2),
+            "nor behind a block"
         );
         let reacting = HitFacts {
             reacting: true,
@@ -737,24 +759,32 @@ mod tests {
             Some(ReactionAction::Stagger),
             "a guard break"
         );
-        let gritty = HitFacts {
-            grit_holds: true,
-            ..PLAIN
+        for level in [0, 3, 4, 5, BREAKOUT_POWER_LEVEL] {
+            assert_eq!(HELD.action(level), None, "grit holds level {level}");
+        }
+        let held_break = HitFacts {
+            blocked: true,
+            depleted: true,
+            ..HELD
         };
-        assert_eq!(gritty.action(3), None, "grit holds the stagger");
+        assert_eq!(held_break.action(2), None, "and a guard break");
         assert_eq!(
             HitFacts {
                 stunned: true,
-                ..gritty
+                ..held_break
             }
-            .action(3),
+            .action(2),
             Some(ReactionAction::Stagger),
-            "not while stunned"
+            "but not that one while stunned"
         );
         assert_eq!(
-            gritty.action(4),
-            Some(ReactionAction::Knockdown),
-            "grit holds no knockdown"
+            HitFacts {
+                no_reaction: true,
+                ..broken
+            }
+            .action(0),
+            Some(ReactionAction::Stagger),
+            "a guard break needs no reaction of the hit"
         );
         let grit_broken = HitFacts {
             grit_broken: true,

@@ -115,11 +115,13 @@ impl Damage {
     /// for an unblocked hit).
     #[must_use]
     pub fn answer(&self, test: &EngineTest) -> Option<bool> {
-        let on = |key: &str| {
-            test.attribute(key)
-                .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_TEXT))
-        };
-        let reacts = !on(FAIL_ON_NO_REACTION_ATTRIBUTE) || !self.no_reaction;
+        let is_true = |value: &str| value.eq_ignore_ascii_case(TRUE_TEXT);
+        let on = |key: &str| test.attribute(key).is_some_and(is_true);
+        // on unless the list says false: the constructors `FUN_142c04590` and `FUN_142c048a0`
+        let reacts = !self.no_reaction
+            || !test
+                .attribute(FAIL_ON_NO_REACTION_ATTRIBUTE)
+                .is_none_or(is_true);
         Some(match test.name.as_str() {
             DAMAGED_TEST => {
                 let volume = test
@@ -233,6 +235,9 @@ mod tests {
             ..plain.clone()
         };
         assert_eq!(gritted.answer(&reacting), Some(false));
+        assert_eq!(gritted.answer(&stagger), Some(false), "on by itself");
+        let any_hit = engine_test(DAMAGED_TEST, &[(FAIL_ON_NO_REACTION_ATTRIBUTE, "false")]);
+        assert_eq!(gritted.answer(&any_hit), Some(true), "the list says false");
         assert_eq!(plain.answer(&reacting), Some(true));
         let deflect = Damage {
             deflected: true,
