@@ -2232,7 +2232,7 @@ impl Character {
         });
         let now = match depth {
             _ if self.swimming => MountSurface::InDeepWater,
-            WaterDepth::Shallow => MountSurface::InShallowWater,
+            WaterDepth::Shallow | WaterDepth::Deep => MountSurface::InShallowWater,
             WaterDepth::VeryShallow => MountSurface::InVeryShallowWater,
             WaterDepth::None if self.on_road(ground) => MountSurface::OnRoad,
             WaterDepth::None => MountSurface::OffRoad,

@@ -11,15 +11,14 @@
 
 use crate::movement::{Ground, Position};
 
-/// The feet are at least this deep under the water for very shallow water, m (Observed: the
-/// feet depth under the level's water surface at retail's `waterDepth` changes between 0 and 1
-/// in 13 open-world captures, 163 changes: 0.20 m splits them with 8 on the wrong side, each a
-/// state whose place lagged the change).
-pub const VERY_SHALLOW_DEPTH_M: f32 = 0.20;
-/// The feet are at least this deep for shallow water, m. Retail's way out of the tutorial beach
-/// sent `waterDepth` 2 at 0.874 m and 1 at 0.842 m (newchar 2026-09-18). The wade used by
-/// movement is deeper than this byte.
-pub const SHALLOW_DEPTH_M: f32 = 0.874;
+// the client's own levels: `FUN_146a0eee0` reads them each step of its own player
+// (`FUN_144838490`), so a different level here takes the player back at the water's edge
+/// The feet are at least this deep under the water for very shallow water, m.
+pub const VERY_SHALLOW_DEPTH_M: f32 = 0.2;
+/// The feet are at least this deep for shallow water, m.
+pub const SHALLOW_DEPTH_M: f32 = 0.9;
+/// The feet are at least this deep for deep water, m.
+pub const DEEP_DEPTH_M: f32 = 1.8;
 /// The farthest ground distance the state holds, m (`FUN_142a2bc70` reads `distGround` as a
 /// byte over 0 to 10 m: range maximum `0x147f41134` 10.0, step `0x147f41088` 1/255).
 pub const GROUND_DISTANCE_MAX_M: f32 = 10.0;
@@ -27,8 +26,7 @@ pub const GROUND_DISTANCE_MAX_M: f32 = 10.0;
 const GROUND_DISTANCE_STEPS: f32 = 255.0;
 
 /// How deep the water at the feet is (the client's `WaterDepth` enum, `FUN_142c55fb0`: `None` 0,
-/// `VeryShallow` 1, `Shallow` 2, `Deep` 3). Retail's own states carry 0 to 2 only: 2 from
-/// [`SHALLOW_DEPTH_M`] down, in the sea while swimming and while wading alike.
+/// `VeryShallow` 1, `Shallow` 2, `Deep` 3). A swimmer floats in `Shallow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WaterDepth {
     /// No water, or less than [`VERY_SHALLOW_DEPTH_M`] over the feet.
@@ -36,14 +34,18 @@ pub enum WaterDepth {
     None,
     /// From [`VERY_SHALLOW_DEPTH_M`] to [`SHALLOW_DEPTH_M`].
     VeryShallow,
-    /// From [`SHALLOW_DEPTH_M`] down.
+    /// From [`SHALLOW_DEPTH_M`] to [`DEEP_DEPTH_M`].
     Shallow,
+    /// From [`DEEP_DEPTH_M`] down.
+    Deep,
 }
 
 impl WaterDepth {
     /// The depth of water `feet_depth_m` metres over the feet.
     pub fn of(feet_depth_m: f32) -> Self {
-        if feet_depth_m >= SHALLOW_DEPTH_M {
+        if feet_depth_m >= DEEP_DEPTH_M {
+            Self::Deep
+        } else if feet_depth_m >= SHALLOW_DEPTH_M {
             Self::Shallow
         } else if feet_depth_m >= VERY_SHALLOW_DEPTH_M {
             Self::VeryShallow
@@ -58,6 +60,7 @@ impl WaterDepth {
             Self::None => 0,
             Self::VeryShallow => 1,
             Self::Shallow => 2,
+            Self::Deep => 3,
         }
     }
 }
@@ -171,22 +174,20 @@ mod tests {
     }
 
     #[test]
-    fn the_retail_way_out_at_the_beach_steps_down_the_depths() {
-        // The same capture on the way out: 2 at a feet depth of 0.874 m, 1 at 0.842 m, 0 out of
-        // the water.
-        assert_eq!(WaterDepth::of(0.874), WaterDepth::Shallow);
-        assert_eq!(WaterDepth::of(0.842), WaterDepth::VeryShallow);
-        assert_eq!(WaterDepth::of(0.126), WaterDepth::None);
-        assert_eq!(WaterDepth::of(-1.0), WaterDepth::None);
-        assert_eq!(
-            [
-                WaterDepth::None,
-                WaterDepth::VeryShallow,
-                WaterDepth::Shallow
-            ]
-            .map(WaterDepth::wire),
-            [0, 1, 2]
-        );
+    fn the_depth_levels_are_the_client_s() {
+        let cases = [
+            (-1.0, WaterDepth::None, 0),
+            (0.199, WaterDepth::None, 0),
+            (0.2, WaterDepth::VeryShallow, 1),
+            (0.899, WaterDepth::VeryShallow, 1),
+            (0.9, WaterDepth::Shallow, 2),
+            (1.799, WaterDepth::Shallow, 2),
+            (1.8, WaterDepth::Deep, 3),
+        ];
+        for (depth, level, byte) in cases {
+            assert_eq!(WaterDepth::of(depth), level, "{depth}");
+            assert_eq!(level.wire(), byte, "{depth}");
+        }
     }
 
     #[test]

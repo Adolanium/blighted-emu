@@ -21,7 +21,7 @@
 //! client's own checks name each refusal, `genericinvitecommon.luac`). Inferred: retail refuses
 //! such a call with the same 2454. Observed: the client's check of an invite (`FUN_1433c2850`,
 //! refusal 13) takes the depth over the feet (`FUN_146a0eee0`), which is `Deep` from
-//! [`DEEP_WATER_M`]. A swimmer floats higher than that, so a duel is open to it.
+//! [`nw_sim_core::footing::DEEP_DEPTH_M`]. A swimmer floats higher than that, so a duel is open to it.
 //!
 //! A duel invite with the group forward type ([`GROUP_FORWARD`]) starts a group duel: each
 //! side is its player and that player's group mates here that pass the entry rules and stand
@@ -75,18 +75,14 @@ const NO_WATER: &str = "None";
 const VERY_SHALLOW_WATER: &str = "VeryShallow";
 const SHALLOW_WATER: &str = "Shallow";
 const DEEP_WATER: &str = "Deep";
-/// from this depth over the feet the client says `Deep`
-const DEEP_WATER_M: f32 = 1.8;
 
 /// the `WaterDepth` name of water `feet_depth_m` over the feet
 fn water_depth_name(feet_depth_m: f32) -> &'static str {
-    if feet_depth_m >= DEEP_WATER_M {
-        return DEEP_WATER;
-    }
     match WaterDepth::of(feet_depth_m) {
         WaterDepth::None => NO_WATER,
         WaterDepth::VeryShallow => VERY_SHALLOW_WATER,
         WaterDepth::Shallow => SHALLOW_WATER,
+        WaterDepth::Deep => DEEP_WATER,
     }
 }
 
@@ -504,6 +500,7 @@ mod tests {
 
     use nw_messages::p2p_trade::TradeMessage;
     use nw_sim_core::character::SWIM_DEPTH_M;
+    use nw_sim_core::footing::DEEP_DEPTH_M;
 
     use super::*;
     use crate::invite_rules::InviteRules;
@@ -843,7 +840,7 @@ mod tests {
         );
         let inviter = world.player_by_number(INVITER).expect("inviter");
         let invitee = world.player_by_number(INVITEE).expect("invitee");
-        put_under_water(&mut world, inviter, DEEP_WATER_M + 0.1);
+        put_under_water(&mut world, inviter, DEEP_DEPTH_M + 0.1);
         invite(&mut world, inviter, invitee, DUEL);
         assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
         assert!(invite_states(&world, invitee).is_empty());
