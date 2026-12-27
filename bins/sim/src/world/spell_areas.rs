@@ -754,6 +754,16 @@ impl SimWorld {
                 ends_with_reset: area.is_endless(),
                 ..area
             };
+            if area.ends_with_reset {
+                // a tree casts it again for its next target: it goes on once
+                let before = |_: &Mobs, old: &SpellArea| {
+                    old.ends_with_reset
+                        && old.source == mob
+                        && old.spell.id == area.spell.id
+                        && old.starts_ms < now_ms
+                };
+                self.end_mob_areas(before, now_ms);
+            }
             self.open_spell_area(match target {
                 Some((target, _)) => area.held_by(AreaHolder::Target(target)),
                 None => area,
@@ -1840,8 +1850,8 @@ pub(super) mod tests {
     const NOW: u64 = 5_000;
     const TARGET: u64 = 7;
 
-    /// a clip of the tree of the test mob casts `spell` at [`NOW`](crate::world::tests::NOW)
-    pub(super) fn tree_cast(world: &mut SimWorld, spell: &str) {
+    /// a clip of the tree of `mob` casts `spell` at `now_ms`
+    pub(super) fn tree_cast(world: &mut SimWorld, mob: u64, spell: &str, now_ms: u64) {
         let cast = SpellCast {
             spell: spell.to_owned(),
             target: None,
@@ -1850,8 +1860,7 @@ pub(super) mod tests {
             weapon: None,
             table: None,
         };
-        let mob = mob_buff_areas::tests::mob();
-        world.open_mob_casts(vec![(mob, cast)], crate::world::tests::NOW);
+        world.open_mob_casts(vec![(mob, cast)], now_ms);
     }
 
     fn cast(aim: bool) -> SpellCast {

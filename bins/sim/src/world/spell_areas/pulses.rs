@@ -763,7 +763,7 @@ mod tests {
     #[test]
     fn endless_beats_of_a_fight_end_with_the_reset_of_its_mob() {
         let mut world = boss_with(boss_spell(-1, vec![round(4.0)]));
-        tree_cast(&mut world, BOSS_SPELL);
+        tree_cast(&mut world, mob(), BOSS_SPELL, NOW);
         let near = off(mob_at(&world), [0.0, 2.0, 0.0]);
         stand(&mut world, near);
         assert_eq!(hit_ticks(&mut world, 0..1), [0]);

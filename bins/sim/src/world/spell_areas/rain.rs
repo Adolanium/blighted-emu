@@ -264,7 +264,7 @@ mod tests {
     /// a rain from [`NOW`] that a clip of the mob's tree cast
     fn raining_in_fight(duration_ms: i64, rain: SpellRain) -> SimWorld {
         let mut world = caster_of(rain_spell(duration_ms, rain));
-        tree_cast(&mut world, RAIN);
+        tree_cast(&mut world, mob(), RAIN, NOW);
         world
     }
 
@@ -356,6 +356,40 @@ mod tests {
             world.tick_spell_areas(NOW + at_ms);
             assert!(world.take_spell_area_mob_hits().is_empty(), "{at_ms}");
         }
+        assert!(world.spell_areas.is_empty());
+    }
+
+    /// the rains that stand: who cast each, and how long after [`NOW`]
+    fn rains(world: &SimWorld) -> Vec<(u64, u64)> {
+        let rains = world
+            .spell_areas
+            .iter()
+            .filter(|area| area.spell.id == RAIN);
+        rains
+            .map(|area| (area.source, area.starts_ms - NOW))
+            .collect()
+    }
+
+    /// a boss that changes its target casts its storm again: the first one goes
+    #[test]
+    fn a_mob_has_one_endless_rain_of_a_spell() {
+        const AGAIN_MS: u64 = 1_500;
+        let mut world = raining_in_fight(-1, rain(None, false));
+        run(&mut world, AGAIN_MS);
+        tree_cast(&mut world, mob(), RAIN, NOW + AGAIN_MS);
+        assert_eq!(rains(&world), [(mob(), AGAIN_MS)]);
+    }
+
+    #[test]
+    fn an_endless_rain_of_a_helper_ends_with_the_reset_of_its_boss() {
+        const HELPER: u32 = 1;
+        const FIGHT_MS: u64 = 1_500;
+        let mut world = caster_of(rain_spell(-1, rain(None, false)));
+        let helper = world.mobs.make_helper(HELPER, mob());
+        tree_cast(&mut world, helper, RAIN, NOW);
+        run(&mut world, FIGHT_MS);
+        assert_eq!(rains(&world), [(helper, 0)]);
+        reset_at(&mut world, FIGHT_MS);
         assert!(world.spell_areas.is_empty());
     }
 

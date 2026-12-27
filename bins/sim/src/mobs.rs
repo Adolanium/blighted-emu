@@ -3078,6 +3078,23 @@ impl Mobs {
             .any(|one| one == mob)
     }
 
+    /// a mob as the first of the spawn list, of index `index`, that the tree of `owner` made
+    #[cfg(test)]
+    pub fn make_helper(&mut self, index: u32, owner: u64) -> u64 {
+        let spawn = self.spawns.first().expect("a spawn").clone();
+        let mob = self.make(index, &spawn, None).expect("a mob");
+        self.enter(index, mob);
+        let summoned = Summoned {
+            owner,
+            spawn,
+            asset: [0; ASSET_ID_LEN],
+            stands_up_until_ms: None,
+            stood_up: false,
+        };
+        self.summoned.insert(index, summoned);
+        mob_entity(index)
+    }
+
     /// the mobs whose reset ended since the last call
     pub fn take_reset(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.reset)
@@ -4688,19 +4705,10 @@ mod tests {
 
     #[test]
     fn what_the_tree_of_a_mob_made_comes_from_it() {
-        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
-        let mut mobs = mobs(vec![spawn.clone()]);
-        let [boss, helper, helpers_helper, other] = [0, 1, 2, 3].map(mob_entity);
-        for (index, owner) in [(1, boss), (2, helper)] {
-            let summoned = Summoned {
-                owner,
-                spawn: spawn.clone(),
-                asset: [0; ASSET_ID_LEN],
-                stands_up_until_ms: None,
-                stood_up: false,
-            };
-            mobs.summoned.insert(index, summoned);
-        }
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        let (boss, other) = (mob_entity(0), mob_entity(3));
+        let helper = mobs.make_helper(1, boss);
+        let helpers_helper = mobs.make_helper(2, helper);
         assert!(mobs.comes_from(boss, boss));
         assert!(mobs.comes_from(helpers_helper, boss));
         assert!(!mobs.comes_from(boss, helper));
@@ -5997,6 +6005,10 @@ mod tests {
         assert!(
             at.horizontal_distance(home) <= AWAY_FROM_HOME_M,
             "at its spawn again: {at:?}"
+        );
+        assert!(
+            mobs.take_reset().contains(&mob_entity(0)),
+            "its fight is over: what it left goes"
         );
     }
 
