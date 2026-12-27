@@ -248,8 +248,6 @@ pub(crate) struct EventSlice<'a> {
     pub(crate) entities: BTreeMap<u64, EventEntity<'a>>,
     children: HashMap<u64, Vec<u64>>,
     layers: &'a HashMap<String, Vec<TimelineLayer>>,
-    /// a recursive activate turns on the children that are off too
-    wakes_children: bool,
 }
 
 impl<'a> EventSlice<'a> {
@@ -277,19 +275,6 @@ impl<'a> EventSlice<'a> {
             entities,
             children,
             layers,
-            wakes_children: false,
-        }
-    }
-
-    /// the slice, in which a recursive activate of an event turns on the children that are off too.
-    ///
-    /// Observed (retail): the eye of the leviathan's arm turns `Damage Ctrl` on as it dies, whose
-    /// three areas are off in the slice, and the effects of all three came 37 to 53 ms later (6 of
-    /// 6 eyes). what a clip of a timeline turns on is not observed and keeps the old rule.
-    pub(crate) fn waking_children(self) -> Self {
-        Self {
-            wakes_children: true,
-            ..self
         }
     }
 
@@ -480,10 +465,13 @@ impl<'a> EventSlice<'a> {
                 }
             }
         }
+        // Observed (retail): the eye of the leviathan's arm turns `Damage Ctrl` on as it dies,
+        // whose three areas are off in the slice, and the effects of all three came 37 to 53 ms
+        // later (6 of 6 eyes). what a clip of a timeline turns on is not observed and leaves the
+        // children that are off
         if recursive {
-            let wakes = self.wakes_children && !causes.by_clip;
             for child in self.children.get(&id).into_iter().flatten() {
-                if kind == ACTIVATE && !wakes && !self.entities[child].active {
+                if kind == ACTIVATE && causes.by_clip && !self.entities[child].active {
                     continue;
                 }
                 let next = Event {
@@ -769,7 +757,7 @@ pub(crate) mod tests {
     /// `corruptedleviathan_eyeball`: the areas under `Damage Ctrl` are off in the slice and come on
     /// with it
     #[test]
-    fn a_recursive_activate_wakes_the_children_that_are_off_when_asked() {
+    fn a_recursive_activate_wakes_the_children_that_are_off() {
         let parent = element("id", &FIRST.to_be_bytes(), Vec::new());
         let under_first = component(TIMELINE, 0, vec![element("m_parentId", &[], vec![parent])]);
         let root = slice_of(vec![
@@ -784,10 +772,9 @@ pub(crate) mod tests {
             recursive: true,
             local_player_only: false,
         };
-        let plain = EventSlice::new(&root, &script, &layers);
-        assert_eq!(plain.happens(on), [(reached(FIRST, ACTIVATE), 0.0)]);
+        let slice = EventSlice::new(&root, &script, &layers);
         assert_eq!(
-            plain.waking_children().happens(on),
+            slice.happens(on),
             [
                 (reached(FIRST, ACTIVATE), 0.0),
                 (reached(SECOND, ACTIVATE), 0.0),
