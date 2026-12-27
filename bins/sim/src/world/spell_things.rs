@@ -462,7 +462,7 @@ mod tests {
                 .any(|(target, ..)| *target == core),
             "a swing meets it"
         );
-        // the table has no order, and not every stance has a light attack
+        // not every stance has a light attack
         let row = test_stances()
             .iter()
             .find_map(|stance| Some(stance.attack(AttackKind::Light)?.damage_row.clone()))
