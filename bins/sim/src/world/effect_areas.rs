@@ -71,7 +71,7 @@ const NEVER_MS: u64 = u64::MAX;
 /// A character in an area, when the area next gives it its effects (server ms), and how many
 /// applications it gave since the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Inside<T> {
+pub(super) struct Inside<T> {
     who: T,
     next_ms: u64,
     given: u8,
@@ -79,7 +79,7 @@ struct Inside<T> {
 
 /// What one step of an area does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AreaStep<T> {
+pub(super) struct AreaStep<T> {
     /// The characters whose first application since their entry comes now: the area removes
     /// its `removes` from them, then gives them its effects.
     entered: Vec<T>,
@@ -165,7 +165,7 @@ fn yaw_place(at: [f32; 3], yaw_deg: f32) -> Affine {
 
 /// One step of an area with `rules` at `now_ms`, whose volume holds `present` now (module
 /// text).
-fn step<T: Copy + PartialEq>(
+pub(super) fn step<T: Copy + PartialEq>(
     inside: &mut Vec<Inside<T>>,
     present: &[T],
     rules: AreaRules,
@@ -209,6 +209,22 @@ fn step<T: Copy + PartialEq>(
         } else {
             Vec::new()
         },
+    }
+}
+
+impl<T: Copy> AreaStep<T> {
+    /// the same step for the characters that `to` knows
+    fn of_those<U>(&self, mut to: impl FnMut(T) -> Option<U>) -> AreaStep<U> {
+        let mut known = |whos: &[T]| whos.iter().filter_map(|who| to(*who)).collect();
+        let (entered, again) = (known(&self.entered), known(&self.again));
+        let lost = self.lost.iter();
+        AreaStep {
+            entered,
+            again,
+            lost: lost
+                .filter_map(|(who, given)| Some((to(*who)?, *given)))
+                .collect(),
+        }
     }
 }
 
@@ -476,17 +492,51 @@ impl SimWorld {
         done: &AreaStep<Entity>,
         now_ms: u64,
     ) {
+        self.give_players((&area.effects, &area.removes), source, done, now_ms);
+    }
+
+    /// step `done` of an area that gives `effects` and takes `removes`, for the players and the mobs
+    /// with the numbers in it; it applies as no one
+    pub(super) fn give_bodies(
+        &mut self,
+        (effects, removes): (&[String], &[String]),
+        done: &AreaStep<u64>,
+    ) {
+        let source = LEVEL_AREA_SOURCE;
+        let mobs = done.of_those(|who| self.mobs.get(who).map(|_| who));
+        for mob in &mobs.entered {
+            self.clear_spell_effects_on_mob(*mob, removes);
+        }
+        for mob in mobs.entered.iter().chain(&mobs.again) {
+            self.spell_effects_on_mob(*mob, effects, (source, 0.0), false);
+        }
+        for (mob, _) in mobs.lost.iter().filter(|(_, given)| *given > 0) {
+            self.clear_spell_effects_on_mob(*mob, effects);
+        }
+        let players = done.of_those(|who| self.player_by_number(who));
+        let now_ms = self.server_ms;
+        self.give_players((effects, removes), source, &players, now_ms);
+    }
+
+    /// step `done` of an area that gives `effects` of `source` and takes `removes`, for players
+    fn give_players(
+        &mut self,
+        (effects, removes): (&[String], &[String]),
+        source: u64,
+        done: &AreaStep<Entity>,
+        now_ms: u64,
+    ) {
         let content = Arc::clone(&self.content);
         for entity in &done.entered {
             if let Some(mut player) = self.world.get_mut::<Player>(*entity) {
-                for effect in &area.removes {
+                for effect in removes {
                     player.status_effects.remove(lowercase_crc32(effect));
                 }
             }
         }
         for entity in done.entered.iter().chain(&done.again) {
             if let Some(mut player) = self.world.get_mut::<Player>(*entity) {
-                for effect in &area.effects {
+                for effect in effects {
                     player.status_effects.add_by_id(
                         &content.status_effects,
                         effect,
@@ -499,7 +549,7 @@ impl SimWorld {
         }
         for (entity, given) in done.lost.iter().filter(|(_, given)| *given > 0) {
             if let Some(mut player) = self.world.get_mut::<Player>(*entity) {
-                for effect in &area.effects {
+                for effect in effects {
                     player
                         .status_effects
                         .withdraw(lowercase_crc32(effect), *given);

@@ -181,11 +181,41 @@ enum DueAct {
 
 /// Where a looped timeline is.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum LoopPlace {
+pub(super) enum LoopPlace {
     /// It plays since then, from there, seconds.
     Plays { since_ms: u64, at_s: f32 },
     /// It stands here, seconds.
     Stands { at_s: f32 },
+}
+
+impl LoopPlace {
+    /// from where a timeline of `length_s` that is at `own` goes on, seconds; `None`: it plays
+    pub(super) fn goes_on_s(own: Option<Self>, length_s: f32) -> Option<f32> {
+        match own {
+            Some(Self::Plays { .. }) => None,
+            Some(Self::Stands { at_s }) => Some(in_lap(at_s, length_s)),
+            None => Some(0.0),
+        }
+    }
+
+    /// where a timeline of `length_s` that is at `own` stands once it stops at `place` at `at_ms`,
+    /// seconds; `None` when its state does not change
+    pub(super) fn stops_s(
+        own: Option<Self>,
+        place: StopPlace,
+        length_s: f32,
+        at_ms: u64,
+    ) -> Option<f32> {
+        match (place, own) {
+            (StopPlace::Here, Some(Self::Plays { since_ms, at_s })) => {
+                let played_ms = at_ms.saturating_sub(since_ms);
+                Some(in_lap(at_s + seconds_of(played_ms), length_s))
+            }
+            (StopPlace::Off | StopPlace::Here, _) => None,
+            (StopPlace::Start, _) => Some(0.0),
+            (StopPlace::End, _) => Some(length_s),
+        }
+    }
 }
 
 /// How a gate's part is used: its gatherable's times.
@@ -643,11 +673,8 @@ impl LiveGate {
         length_s: f32,
         resumes: bool,
     ) -> Option<TimelineState> {
-        let at_s = match self.loops.get(&due.component).filter(|_| resumes) {
-            Some(LoopPlace::Plays { .. }) => return None,
-            Some(LoopPlace::Stands { at_s }) => in_lap(*at_s, length_s),
-            None => 0.0,
-        };
+        let own = self.loops.get(&due.component).filter(|_| resumes);
+        let at_s = LoopPlace::goes_on_s(own.copied(), length_s)?;
         let plays = LoopPlace::Plays {
             since_ms: due.due_ms,
             at_s,
@@ -663,19 +690,11 @@ impl LiveGate {
         length_s: f32,
         place: StopPlace,
     ) -> Option<TimelineState> {
-        let at_s = match (place, self.loops.get(&due.component)) {
-            (StopPlace::Off, _) => {
-                self.loops.remove(&due.component);
-                return None;
-            }
-            (StopPlace::Here, Some(LoopPlace::Plays { since_ms, at_s })) => {
-                let played_ms = due.due_ms.saturating_sub(*since_ms);
-                in_lap(at_s + seconds_of(played_ms), length_s)
-            }
-            (StopPlace::Here, _) => return None,
-            (StopPlace::Start, _) => 0.0,
-            (StopPlace::End, _) => length_s,
-        };
+        if place == StopPlace::Off {
+            self.loops.remove(&due.component);
+        }
+        let own = self.loops.get(&due.component).copied();
+        let at_s = LoopPlace::stops_s(own, place, length_s, due.due_ms)?;
         self.loops.insert(due.component, LoopPlace::Stands { at_s });
         Some(TimelineState::paused(self.version + 1, at_s))
     }

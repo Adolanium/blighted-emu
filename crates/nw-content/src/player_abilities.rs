@@ -60,7 +60,7 @@ struct FormNumber {
 }
 
 /// A `SpellData` row, as far as the server reads it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpellRow {
     /// `SpellID`.
     pub id: String,

@@ -997,6 +997,7 @@ impl SimWorld {
         if let Some(object) = object {
             self.gate_switch_used(object, number, false);
             self.encounter_objects.gather_started(object);
+            self.signal_thing_in_use(object, now_ms);
             self.loot_lock_used(object, true);
         }
     }
@@ -1751,7 +1752,9 @@ impl SimWorld {
                     let closed_ms = self.respawn_roll_ms(&gather.gatherable);
                     self.loot_lock_opened(object, now_ms, closed_ms);
                 } else if !self.catacomb_chest_opened(object) {
-                    self.encounter_objects.gathered(object, now_ms);
+                    if !self.signal_thing_gathered(object, now_ms) {
+                        self.encounter_objects.gathered(object, now_ms);
+                    }
                     self.gate_switch_used(object, gather.number, true);
                 }
             }

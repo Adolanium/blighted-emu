@@ -7,8 +7,13 @@
 //! The naga tells hers to go only as she dies, so ours goes with her death, and at the end of her
 //! reset too (our choice: her next fight makes a new one).
 
+use std::sync::Arc;
+
+use nw_content::slice_signals::SliceSignals;
 use nw_content::spell_slices::{SliceMark, SpellSlice};
 use nw_content::tree_things::tree_thing;
+use nw_formats::objectstream::lowercase_crc32;
+use nw_sim_core::Position;
 
 use super::SpellArea;
 use crate::mobs::{PlacedObject, SpawnMark, ThingOrder, turned_off};
@@ -20,6 +25,7 @@ impl SimWorld {
     pub(in crate::world) fn make_tree_things(&mut self, now_ms: u64) {
         for mob in self.mobs.take_reset() {
             self.end_tree_things(|area| area.source == mob, now_ms);
+            self.end_signals_of(mob, now_ms);
         }
         for order in self.mobs.take_thing_orders() {
             self.make_tree_thing(&order, now_ms);
@@ -51,6 +57,31 @@ impl SimWorld {
             made_by: Some(order.by),
             ..area
         });
+    }
+
+    /// where the thing `number` of a spell stands and its turn
+    pub(in crate::world) fn spell_thing_place(&self, number: u64) -> Option<(Position, f32)> {
+        let area = self.area_of_thing(number)?;
+        Some((area.centre, area.yaw))
+    }
+
+    /// what the signals do in the slice of the thing `number` of a spell
+    pub(in crate::world) fn spell_thing_signals(&self, number: u64) -> Option<Arc<SliceSignals>> {
+        let area = self.area_of_thing(number)?;
+        let spell = lowercase_crc32(&area.spell.id);
+        let slice = self.content.spell_slices.of(area.parent, spell)?;
+        (!slice.signals.is_empty()).then(|| Arc::new(slice.signals.clone()))
+    }
+
+    /// the area that the thing `number` shows
+    fn area_of_thing(&self, number: u64) -> Option<&SpellArea> {
+        let mut areas = self.spell_areas.iter();
+        areas.find(|area| area.entity == Some(number))
+    }
+
+    /// the areas that the thing `by` made go
+    pub(in crate::world) fn end_areas_by(&mut self, by: u64, now_ms: u64) {
+        self.end_tree_things(|area| area.made_by == Some(by), now_ms);
     }
 
     /// the things of trees that `ends` picks go
@@ -92,13 +123,10 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use nw_content::combat::SpellPlace;
     use nw_content::player_abilities::SpellRow;
     use nw_content::spell_slices::SpellSlices;
     use nw_content::tree_things::{TREE_THINGS, TreeThing};
-    use nw_formats::objectstream::lowercase_crc32;
 
     use super::super::tests::{MOB_AT, bomb, mob_spell, world_of};
     use super::*;

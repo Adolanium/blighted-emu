@@ -15,7 +15,9 @@
 //! `AI_Trial_Quest_Seraphim_Boss_Mute_Seraph_Cataclysm_FireAOE`; a player's
 //! `Rune_SpinningSwords_AttachedToPlayer` hit once, then each 0.7 s.
 
-use nw_content::player_abilities::{PulseBase, PulseShape, PulseTargets, PulseVolume, SliceTouch};
+use nw_content::player_abilities::{
+    PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+};
 use nw_content::status_effects::StatusEffectRule;
 use nw_formats::rigid::Rigid;
 use nw_sim_core::character::PLAYER_RADIUS_M;
@@ -233,7 +235,7 @@ impl SimWorld {
     }
 
     /// Whether mob `mob` is here and alive.
-    pub(super) fn mob_lives(&self, mob: u64) -> bool {
+    pub(in crate::world) fn mob_lives(&self, mob: u64) -> bool {
         self.mobs
             .get(mob)
             .is_some_and(|state| !state.health.is_dead())
@@ -282,7 +284,7 @@ impl SimWorld {
             .and_then(|at| Placed::of(&touch.shape, at, at))
             .is_some_and(|placed| {
                 !self
-                    .targets_met(area, &PulseTargets::Players, &placed)
+                    .targets_met(&area.caster, &PulseTargets::Players, &placed)
                     .is_empty()
             });
         if !met {
@@ -348,7 +350,7 @@ impl SimWorld {
                             )
                         })
                         .map(|placed| {
-                            let mut met = self.targets_met(area, &volume.hits, &placed);
+                            let mut met = self.targets_met(&area.caster, &volume.hits, &placed);
                             met.retain(|target| {
                                 !volume.needs_sight || self.is_seen_from(placed.at(), *target)
                             });
@@ -450,15 +452,66 @@ impl SimWorld {
         None
     }
 
-    /// The targets of `hits` for `area` that `placed` meets: its foes are the players for a mob,
+    /// the bodies of `hits` in the volume `shape` of a slice of the mobs that stands at `place`,
+    /// `on_ms` after it came on
+    pub(in crate::world) fn bodies_met(
+        &mut self,
+        (shape, path): (&PulseShape, &PulsePath),
+        hits: &PulseTargets,
+        (centre, yaw): (Position, f32),
+        on_ms: u64,
+    ) -> Vec<u64> {
+        let pose = path.pose_at(on_ms);
+        let at = pose.map(|pose| body_frame(centre, yaw).then_local(&pose));
+        let Some(placed) = at.and_then(|at| Placed::of(shape, at, at)) else {
+            return Vec::new();
+        };
+        self.targets_met(&AreaCaster::Mob { table: None }, hits, &placed)
+    }
+
+    /// `volume` of the slice of `thing`, which stands at `place`, comes on at `now_ms` for the mob
+    /// `caster`, whose hits it gives
+    pub(in crate::world) fn open_thing_pulse(
+        &mut self,
+        (caster, thing): (u64, u64),
+        place: (Position, f32),
+        volume: PulseVolume,
+        now_ms: u64,
+    ) {
+        if !self.mob_lives(caster) {
+            return;
+        }
+        let from_ms = volume.from_ms;
+        let lasting_ms = volume.until_ms.map(|until| until.saturating_sub(from_ms));
+        let volume = PulseVolume {
+            from_ms: 0,
+            until_ms: lasting_ms,
+            ..volume
+        };
+        let spell = SpellRow {
+            // one hit needs no time
+            slice_life_ms: lasting_ms.or(volume.every_ms.is_none().then_some(0)),
+            pulses: vec![volume],
+            ..SpellRow::default()
+        };
+        self.open_spell_area(SpellArea {
+            // its thing shows it
+            shown: true,
+            ends_with_caster: true,
+            made_by: Some(thing),
+            ..SpellArea::of_mob(caster, None, &spell, place, now_ms, 0.0)
+        });
+    }
+
+    /// The targets of `hits` for `caster` that `placed` meets: its foes are the players for a mob,
     /// the mobs and its PvP foes for a player.
     fn targets_met(
         &mut self,
-        area: &SpellArea,
+        caster: &AreaCaster,
         hits: &PulseTargets,
         placed: &Placed<'_>,
     ) -> Vec<u64> {
-        let player = match &area.caster {
+        let player = match caster {
             AreaCaster::Player { entity, .. } => Some(*entity),
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
         };
@@ -479,7 +532,7 @@ impl SimWorld {
                 );
                 met
             }
-            (PulseTargets::Things, _) => self.foe_things_met(&area.caster, meets),
+            (PulseTargets::Things, _) => self.foe_things_met(caster, meets),
             (PulseTargets::Players, Some(_)) => Vec::new(),
             (PulseTargets::Players | PulseTargets::Foes, None) => self
                 .players_met((placed.at(), placed.reach_m()), |feet| {

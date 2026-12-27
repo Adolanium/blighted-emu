@@ -35,9 +35,11 @@
 //! encounter's end takes them away.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
+use nw_content::slice_signals::SliceSignals;
 use nw_content::town_props::{TownProp, TownProps};
 use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
 use nw_messages::encounter_state::{
@@ -62,6 +64,7 @@ use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 use crate::mobs::turned_off;
 use crate::player_content::{MobLook, lore_title_key};
 
+use super::camps::put_member;
 use super::crafting::{CARD_COMPONENT, dynamic_ref};
 use super::dungeon_script::{
     EVENT_ACTIVATE, EVENT_DEACTIVATE, EVENT_TRIGGER, ObjectivePhase, TaskRun,
@@ -92,7 +95,7 @@ const POSITION_CLASS: u64 = 13;
 /// tick; a stage sends at most a few at once).
 const MAX_EVENT_CHANGES: usize = 16;
 /// The completion of a delayed event (retail `0583310103000001`: no delay left, completed).
-const DELAY_DONE: DelayedEventState = DelayedEventState {
+pub(super) const DELAY_DONE: DelayedEventState = DelayedEventState {
     total_delay_s: Some(0.0),
     completed: Some(true),
 };
@@ -127,6 +130,8 @@ struct Root {
     yaw_rad: f32,
     /// the objects of its encounter's marks, while it shows
     marks: Vec<u64>,
+    /// what the signals of the trees do in its slice
+    signals: Option<Arc<SliceSignals>>,
 }
 
 /// The objective of an encounter's root (encounter objectives note): the task tree of the
@@ -518,21 +523,27 @@ fn mined_layout(row: &TownProp, index: usize, at: [f32; 3], half_yaw: f32) -> Op
     })
 }
 
-impl Root {
-    /// The highest version of its timeline states (one counter per entity, Inferred).
-    fn timeline_version(&self) -> u64 {
-        self.members
-            .iter()
-            .filter_map(|member| match &member.state {
-                MemberState::Recorded { class, body } if *class == TIMELINE_TYPE_INDEX => {
-                    TimelineState::read(&mut Reader::new(body)).ok()?.version()
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or_default()
-    }
+/// The highest version of the timeline states of `members`, those of one entity (one counter per
+/// entity, Inferred).
+pub(super) fn timeline_version(members: &[BundleMember]) -> u64 {
+    members
+        .iter()
+        .filter_map(|member| match &member.state {
+            MemberState::Recorded { class, body } if *class == TIMELINE_TYPE_INDEX => {
+                TimelineState::read(&mut Reader::new(body)).ok()?.version()
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or_default()
+}
 
+/// the signals of `row`, when it has some
+fn signals_of(row: &TownProp) -> Option<Arc<SliceSignals>> {
+    (!row.signals.is_empty()).then(|| Arc::new(row.signals.clone()))
+}
+
+impl Root {
     /// `member` changes: a new viewer gets it in the spawn group, a viewer that has the root
     /// gets it once.
     fn change(&mut self, member: BundleMember) {
@@ -546,7 +557,7 @@ impl Root {
 
     /// Its timeline `component` starts or ends (`length_s` given) at its next version.
     fn play(&mut self, component: u64, length_s: Option<f32>) {
-        let version = self.timeline_version() + 1;
+        let version = timeline_version(&self.members) + 1;
         let state = match length_s {
             Some(length_s) => TimelineState::end(version, length_s),
             None => TimelineState::start(version),
@@ -703,6 +714,7 @@ impl EncounterRoots {
                     .map_or(position, |off| turned_off(position, yaw_rad, off)),
                 yaw_rad,
                 marks: Vec::new(),
+                signals: row.and_then(|row| signals_of(row)),
             });
         }
         roots
@@ -760,12 +772,53 @@ impl EncounterRoots {
         root.map_or_else(Vec::new, |root| std::mem::replace(&mut root.marks, marks))
     }
 
+    /// root `number`, while it shows
+    fn shown(&self, number: u64) -> Option<&Root> {
+        let index = number.checked_sub(ENCOUNTER_ROOT_ENTITY_BASE)?;
+        let root = self.roots.get(usize::try_from(index).ok()?)?;
+        root.shown.then_some(root)
+    }
+
     /// whether root `number` shows and has tags
     pub(super) fn is_tree_place(&self, number: u64) -> bool {
-        number
+        self.shown(number).is_some_and(|root| !root.tags.is_empty())
+    }
+
+    /// whether `number` is one of a root
+    pub(super) fn is_root(number: u64) -> bool {
+        (ENCOUNTER_ROOT_ENTITY_BASE..ENCOUNTER_OBJECT_ENTITY_BASE).contains(&number)
+    }
+
+    /// where root `number` stands and its turn, while it shows
+    pub(super) fn place_of(&self, number: u64) -> Option<(Position, f32)> {
+        self.shown(number).map(|root| (root.position, root.yaw_rad))
+    }
+
+    /// what the signals do in the slice of root `number`
+    pub(super) fn signals_of(&self, number: u64) -> Option<Arc<SliceSignals>> {
+        self.shown(number)?.signals.clone()
+    }
+
+    /// the members of root `number` that are not its encounter's
+    pub(super) fn members(&self, number: u64) -> Option<&[BundleMember]> {
+        self.shown(number).map(|root| root.members.as_slice())
+    }
+
+    /// the delayed events of `states` run or are done in root `number`. Observed (retail, the
+    /// leviathan, 5 of 5 recordings): the timelines `WaterLevel_UP` and `WaterLevel_DOWN` of a
+    /// root play and no state of them goes out
+    pub(super) fn change_timers(&mut self, number: u64, states: Vec<BundleMember>) {
+        let index = number
             .checked_sub(ENCOUNTER_ROOT_ENTITY_BASE)
-            .and_then(|index| self.roots.get(usize::try_from(index).ok()?))
-            .is_some_and(|root| root.shown && !root.tags.is_empty())
+            .and_then(|index| usize::try_from(index).ok());
+        let Some(root) = index.and_then(|index| self.roots.get_mut(index)) else {
+            return;
+        };
+        for state in states {
+            if matches!(state.state, MemberState::DelayedEvent(_)) {
+                root.change(state);
+            }
+        }
     }
 
     /// The root of encounter `encounter` tells the difficulty it runs at, when its slice has the
@@ -994,6 +1047,8 @@ struct ObjectKind {
     nw_tags: Vec<String>,
     /// where the tagged entity stands off the object's middle
     tag_off: Option<[f32; 3]>,
+    /// what the signals of the trees do in its slice
+    signals: Option<Arc<SliceSignals>>,
 }
 
 /// A delayed event of a start object that starts when the object breaks.
@@ -1411,9 +1466,14 @@ struct StartObject {
     slice: String,
     gde_ref: [u8; nw_messages::RAW_ID_LEN],
     position: Position,
+    /// its turn about the up axis
+    yaw_rad: f32,
     members: Vec<BundleMember>,
     /// Bumped by each change of its states after its spawn.
     version: u32,
+    /// for a slice with signals: the last version that every viewer got. its later changes go out
+    /// as one, as a gather and a signal can change it in one tick
+    settled: Option<u32>,
     /// It was gathered and stays, empty ([`EncounterObjects::deplete`]).
     depleted: bool,
     /// How a gather ends it, when it is not at once.
@@ -1431,6 +1491,13 @@ struct StartObject {
 }
 
 impl StartObject {
+    /// the change that comes next is its last one, or joins those that no viewer got yet
+    fn begin_change(&mut self) {
+        if self.settled.is_none_or(|settled| settled == self.version) {
+            self.changed.clear();
+        }
+    }
+
     /// Whether it is a whole object that takes the hits of `foe`.
     fn takes_hits_of(&self, foe: ObjectFoe) -> bool {
         self.defended
@@ -1449,7 +1516,8 @@ impl StartObject {
         let changes = run.due(now_ms);
         if !changes.is_empty() {
             merge_members(&mut self.members, &changes);
-            self.changed = changes;
+            self.begin_change();
+            self.changed.extend(changes);
             self.version += 1;
         }
         true
@@ -1493,7 +1561,7 @@ impl StartObject {
         if self.interact.is_none() {
             return;
         }
-        self.changed.clear();
+        self.begin_change();
         self.set_interact(change);
         self.version += 1;
     }
@@ -1501,7 +1569,7 @@ impl StartObject {
     /// Its whole vitals states of `components` (what a new viewer gets) take `change`'s health,
     /// and its `vitalsData` when `change` sets one; `change` on each of them is its last change.
     fn vitals_change(&mut self, components: &[u64], change: &VitalsState) {
-        self.changed.clear();
+        self.begin_change();
         for component in components {
             if let Some(BundleMember {
                 state:
@@ -1629,7 +1697,7 @@ impl StartObject {
             .take_while(|event| now_ms >= broken_at_ms.saturating_add(seconds_ms(event.delay_s)))
             .count();
         if due > 0 {
-            self.changed.clear();
+            self.begin_change();
             for event in &waiting[..due] {
                 self.delayed_event_change(event.component, DELAY_DONE);
             }
@@ -1705,6 +1773,7 @@ impl EncounterObjects {
                         lore_title: row.lore_title.clone(),
                         nw_tags: row.nw_tags.clone(),
                         tag_off: row.tag_off,
+                        signals: signals_of(row),
                     },
                 ))
             })
@@ -1806,6 +1875,7 @@ impl EncounterObjects {
                 lore_title: None,
                 nw_tags: Vec::new(),
                 tag_off: None,
+                signals: None,
             },
         );
     }
@@ -1849,14 +1919,17 @@ impl EncounterObjects {
             }))
             .collect();
         let [x, y, z] = at;
+        let [_, _, turn_z, turn_w] = turn;
         self.objects.insert(
             number,
             StartObject {
                 slice: slice.to_owned(),
                 gde_ref,
                 position: Position { x, y, z },
+                yaw_rad: 2.0 * turn_z.atan2(turn_w),
                 members,
                 version: 0,
+                settled: kind.signals.is_some().then_some(0),
                 depleted: false,
                 vanish: kind.vanish,
                 vanish_at_ms: None,
@@ -1887,7 +1960,7 @@ impl EncounterObjects {
         else {
             return false;
         };
-        object.changed.clear();
+        object.begin_change();
         for member in &mut object.members {
             if let MemberState::GatherableController(state) = &mut member.state {
                 state.gatherable_state = Some(DEPLETED_GATHERABLE_STATE);
@@ -1911,7 +1984,7 @@ impl EncounterObjects {
         else {
             return false;
         };
-        object.changed.clear();
+        object.begin_change();
         for member in &mut object.members {
             if let MemberState::GatherableController(state) = &mut member.state {
                 state.gatherable_state = Some(STANDING_GATHERABLE_STATE);
@@ -1992,7 +2065,7 @@ impl EncounterObjects {
             self.objects.remove(&number);
             return;
         };
-        object.changed.clear();
+        object.begin_change();
         let StartObject {
             members, changed, ..
         } = object;
@@ -2035,6 +2108,53 @@ impl EncounterObjects {
         self.now_ms = now_ms;
         self.objects
             .retain(|_, object| object.stays_at(now_ms) && object.plays(now_ms));
+    }
+
+    /// every viewer got the changes so far
+    pub(super) fn settle(&mut self) {
+        for object in self.objects.values_mut() {
+            if object.settled.is_some() {
+                object.settled = Some(object.version);
+            }
+        }
+    }
+
+    /// the parts `states` of object `number` change, the later one of a part over the one before it
+    pub(super) fn change_states(&mut self, number: u64, states: Vec<BundleMember>) {
+        let Some(object) = self.objects.get_mut(&number) else {
+            return;
+        };
+        object.begin_change();
+        for state in states {
+            put_member(&mut object.members, state.clone());
+            put_member(&mut object.changed, state);
+        }
+        object.version += 1;
+    }
+
+    /// what the signals do in the slice of object `number`
+    pub(super) fn signals_of(&self, number: u64) -> Option<Arc<SliceSignals>> {
+        let slice = self.slice_of(number)?;
+        self.kinds.get(slice)?.signals.clone()
+    }
+
+    /// what the signals do in the slice of asset `asset`
+    pub(super) fn signals_of_asset(&self, asset: &[u8; 16]) -> Option<Arc<SliceSignals>> {
+        let mut kinds = self.kinds.values();
+        let kind = kinds.find(|kind| kind.asset == *asset && kind.signals.is_some())?;
+        kind.signals.clone()
+    }
+
+    /// the states of object `number`
+    pub(super) fn members(&self, number: u64) -> Option<&[BundleMember]> {
+        let object = self.objects.get(&number)?;
+        Some(&object.members)
+    }
+
+    /// where object `number` stands, and its turn
+    pub(super) fn stance_of(&self, number: u64) -> Option<(Position, f32)> {
+        let object = self.objects.get(&number)?;
+        Some((object.position, object.yaw_rad))
     }
 
     /// A hit of `amount` on defended start object `number` at `now_ms`
@@ -2159,10 +2279,20 @@ impl EncounterObjects {
             .is_some_and(|kind| kind.defended.is_some())
     }
 
+    /// Whether slice `slice` stands as an object though its target names a mob: it takes hits, or a
+    /// signal makes it spawn or play. Observed (retail recordings 939 and 990, Commander Loth):
+    /// `ice_torso_boss_castspawner`, `ice_torso_boss_shatter_target` and `ice_torso_boss_bridge`
+    /// stand from the start of the fight and change with his signals alone; their targets name the
+    /// caster, the boulder and the bridge.
+    pub(super) fn stands_as_object(&self, slice: &str) -> bool {
+        let signals = self.kinds.get(slice).and_then(|kind| kind.signals.as_ref());
+        self.is_defended(slice) || signals.is_some_and(|signals| signals.makes_things())
+    }
+
     /// Whether a target of slice `slice` spawns a start object: a mob's slice does so only when
-    /// the object takes hits.
+    /// it stands as one ([`Self::stands_as_object`]).
     pub(super) fn spawns_object(&self, slice: &TargetSlice) -> bool {
-        self.is_defended(&slice.path) || (slice.mob.is_none() && self.is_kind(&slice.path))
+        self.stands_as_object(&slice.path) || (slice.mob.is_none() && self.is_kind(&slice.path))
     }
 
     /// Whether `entity` is a start object's number.

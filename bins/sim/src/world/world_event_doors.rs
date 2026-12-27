@@ -496,8 +496,8 @@ mod tests {
             self.objects.spawn(slice, at, yaw_deg)
         }
 
-        fn is_defended_object(&self, slice: &str) -> bool {
-            self.objects.is_defended(slice)
+        fn stands_as_object(&self, slice: &str) -> bool {
+            self.objects.stands_as_object(slice)
         }
 
         fn remove(&mut self, entity: u64) {

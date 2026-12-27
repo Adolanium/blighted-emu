@@ -47,6 +47,19 @@ pub struct ThingOrder {
     pub yaw_rad: f32,
 }
 
+/// a signal that a tree sent to a thing, which it found by its tag (`TriggerRemoteEntity`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSignal {
+    /// the mob or object whose tree sent it
+    pub sender: u64,
+    /// the mob, object, encounter root or thing of a spell that gets it
+    pub target: u64,
+    /// its name
+    pub name: String,
+    /// the clients get the 3135 of the target from [`Mobs::take_triggers`]
+    pub told: bool,
+}
+
 /// `off` metres from `at` in the frame of a thing turned `yaw_rad`
 pub fn turned_off(at: Position, yaw_rad: f32, off: [f32; 3]) -> Position {
     let (sin, cos) = yaw_rad.sin_cos();
@@ -262,6 +275,12 @@ impl Mobs {
             .retain(|entity, _| *entity >= PLACED_MARK_ENTITY_BASE || stands(*entity));
     }
 
+    /// the mob that `entity` fights for: the one an object comes from, else itself
+    pub fn master_of(&self, entity: u64) -> u64 {
+        let owner = self.objects.get(&entity).and_then(|object| object.owner);
+        owner.unwrap_or(entity)
+    }
+
     /// The objects that the slice of mob `owner` spawned.
     pub fn objects_of(&self, owner: u64) -> Vec<u64> {
         self.objects
@@ -368,7 +387,7 @@ impl Mobs {
         self.triggers
             .extend(sent.triggers.into_iter().map(|trigger| (from, trigger)));
         for (target, trigger) in sent.remote_triggers {
-            self.trigger_remote(target, trigger);
+            self.trigger_remote(from, target, trigger);
         }
         for fact in sent.remote_facts {
             if let Some(mind) = self.mind_mut(fact.mob) {

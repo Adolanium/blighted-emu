@@ -63,7 +63,7 @@ use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 use objects::{ObjectMind, Sent};
-pub use objects::{PlacedObject, SpawnMark, ThingOrder, turned_off};
+pub use objects::{PlacedObject, RemoteSignal, SpawnMark, ThingOrder, turned_off};
 
 mod comeback;
 mod companions;
@@ -960,6 +960,8 @@ pub struct Mobs {
     encounter_events: Vec<(u64, String)>,
     /// The slice triggers the mobs ran since the last [`Mobs::take_triggers`]: (mob, trigger).
     triggers: Vec<(u64, SliceTriggerRef)>,
+    /// the signals that trees sent since the last [`Mobs::take_signals`]
+    signals: Vec<RemoteSignal>,
     /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
     held: FxHashMap<u64, HeldEffects>,
     /// The players that are stealthed now ([`Mobs::set_stealthed`]).
@@ -1376,6 +1378,7 @@ impl Mobs {
             slept: Vec::new(),
             encounter_events: Vec::new(),
             triggers: Vec::new(),
+            signals: Vec::new(),
             held: FxHashMap::default(),
             stealthed: Vec::new(),
             status_changes: Vec::new(),
@@ -1589,6 +1592,17 @@ impl Mobs {
     /// The slice triggers the mobs ran since the last call: (mob, trigger).
     pub fn take_triggers(&mut self) -> Vec<(u64, SliceTriggerRef)> {
         std::mem::take(&mut self.triggers)
+    }
+
+    /// a tree sends `signal`
+    #[cfg(test)]
+    pub fn send_signal(&mut self, signal: RemoteSignal) {
+        self.signals.push(signal);
+    }
+
+    /// the signals that trees sent to others since the last call
+    pub fn take_signals(&mut self) -> Vec<RemoteSignal> {
+        std::mem::take(&mut self.signals)
     }
 
     /// The archetype of a mob of `spawn` shown with slice asset `asset` (else its vitals id's
@@ -1901,6 +1915,15 @@ impl Mobs {
         self.awake.remove(&index);
         self.leaves(entity);
         true
+    }
+
+    /// mob `entity` goes for good, when it is a GM mob or a summoned one
+    pub fn dismiss(&mut self, entity: u64) {
+        if !self.remove_gm(entity)
+            && let Some(index) = spawn_index(entity)
+        {
+            self.unsummon(index);
+        }
     }
 
     /// Every live mob (spawned, alive or waiting for its respawn), by entity number.
@@ -2425,23 +2448,38 @@ impl Mobs {
     /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
     fn summon(&mut self, owner: u64, summon: Summon, now_ms: u64) {
         let object = self.objects.get(&owner);
-        let summoner = object.and_then(|object| object.owner).unwrap_or(owner);
-        let (Some((caster, level)), Some(home)) = (
-            spawn_index(summoner)
-                .and_then(|index| self.spawn_of(index))
-                .map(|spawn| (spawn.vitals_id, spawn.level)),
-            object
-                .map(ObjectMind::at)
-                .or_else(|| Some(self.live.get(&spawn_index(owner)?)?.position)),
-        ) else {
+        let Some(home) = object
+            .map(ObjectMind::at)
+            .or_else(|| Some(self.live.get(&spawn_index(owner)?)?.position))
+        else {
             return;
         };
         let places = self.summon_places(owner, &summon, home);
-        let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset, caster) else {
+        self.bring_out(owner, summon.asset, places, now_ms);
+    }
+
+    /// what mob or object `owner` spawns, of slice asset `asset`, comes out at `places`, each with
+    /// its turn ([`Self::summon`])
+    pub fn bring_out(
+        &mut self,
+        owner: u64,
+        asset: [u8; ASSET_ID_LEN],
+        places: Vec<(Position, f32)>,
+        now_ms: u64,
+    ) {
+        let object = self.objects.get(&owner);
+        let summoner = object.and_then(|object| object.owner).unwrap_or(owner);
+        let Some((caster, level)) = spawn_index(summoner)
+            .and_then(|index| self.spawn_of(index))
+            .map(|spawn| (spawn.vitals_id, spawn.level))
+        else {
+            return;
+        };
+        let Some(vitals_id) = self.ai.summoned_vitals(&asset, caster) else {
             let thing = |(at, yaw_rad)| ThingOrder {
                 mob: summoner,
                 by: owner,
-                asset: summon.asset,
+                asset,
                 at,
                 yaw_rad,
             };
@@ -2460,7 +2498,7 @@ impl Mobs {
                 tracing::warn!(owner, "no free mob index in this sim's block");
                 return;
             };
-            let Some(mob) = self.make(index, &spawn, Some(summon.asset)) else {
+            let Some(mob) = self.make(index, &spawn, Some(asset)) else {
                 return;
             };
             self.extra.next = self.extra.after(index);
@@ -2475,7 +2513,7 @@ impl Mobs {
                 Summoned {
                     owner,
                     spawn,
-                    asset: summon.asset,
+                    asset,
                     stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
                     stood_up: false,
                 },
@@ -2855,8 +2893,9 @@ impl Mobs {
     }
 
     /// Another mob's tree runs the slice triggers named `trigger` on mob `target`
-    /// (`TriggerRemoteEntity`): each goes to the clients that show `target` as a 3135.
-    fn trigger_remote(&mut self, target: u64, trigger: NameId) {
+    /// (`TriggerRemoteEntity`): each goes to the clients that show `target` as a 3135, and the
+    /// signal goes to the slice of `target` ([`Mobs::take_signals`]).
+    fn trigger_remote(&mut self, sender: u64, target: u64, trigger: NameId) {
         let name = self.ai.name(trigger);
         let found: Vec<SliceTriggerRef> = self
             .mind(target)
@@ -2867,13 +2906,12 @@ impl Mobs {
                     .collect()
             })
             .unwrap_or_default();
-        if found.is_empty() {
-            tracing::debug!(
-                target,
-                trigger = name,
-                "remote trigger of no slice component"
-            );
-        }
+        self.signals.push(RemoteSignal {
+            sender,
+            target,
+            name: name.to_owned(),
+            told: !found.is_empty(),
+        });
         self.triggers
             .extend(found.into_iter().map(|trigger| (target, trigger)));
     }

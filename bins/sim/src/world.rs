@@ -217,6 +217,7 @@ mod shot_entity;
 mod siege_areas;
 mod siege_structures;
 mod slayer;
+mod slice_signals;
 mod slots;
 pub mod social;
 mod social_bus;
@@ -1910,6 +1911,8 @@ pub struct SimWorld {
     ice_pylons: Vec<ice_pylons::IcePylon>,
     /// The things of spells that players can break ([`spell_things`]).
     spell_things: Vec<spell_things::SpellThing>,
+    /// the things that a signal of a tree works on ([`slice_signals`])
+    signal_things: Vec<slice_signals::SignalThing>,
     /// the things of spells that walk ([`spell_walkers`])
     spell_walkers: Vec<spell_walkers::SpellWalker>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
@@ -2194,6 +2197,7 @@ impl SimWorld {
             placed_traps: Vec::new(),
             ice_pylons: Vec::new(),
             spell_things: Vec::new(),
+            signal_things: Vec::new(),
             spell_walkers: Vec::new(),
             live_shots: Vec::new(),
             cannon_balls: Vec::new(),
@@ -3311,7 +3315,19 @@ impl SimWorld {
     /// (Inferred: the captures hold one client each, so whether retail sends it to all of them is
     /// Unknown; oquests triggers note, section 1.3).
     fn send_mob_triggers(&mut self) {
-        let triggers = self.mobs.take_triggers();
+        let triggers = self.mobs.take_triggers().into_iter();
+        let addressed = triggers.map(|(mob, trigger)| {
+            let address = TriggerAddress {
+                child: trigger.child,
+                component: trigger.component,
+            };
+            (mob, address)
+        });
+        self.send_triggers(&addressed.collect::<Vec<_>>());
+    }
+
+    /// each trigger of `triggers` (3135) goes to every client that has the card of its entity
+    fn send_triggers(&mut self, triggers: &[(u64, TriggerAddress)]) {
         if triggers.is_empty() {
             return;
         }
@@ -3326,17 +3342,13 @@ impl SimWorld {
                 )
             })
             .collect();
-        for (mob, trigger) in triggers {
-            let address = TriggerAddress {
-                child: trigger.child,
-                component: trigger.component,
-            };
+        for (entity, address) in triggers {
             let message = ServerMessage::SyncExecuteEntities(SyncExecuteEntitiesMsg::of_facet(
-                address,
-                self.facet_of(mob),
+                *address,
+                self.facet_of(*entity),
             ));
             for (connection, shown) in &viewers {
-                if shown.contains(&mob) {
+                if shown.contains(entity) {
                     self.send_reliable(connection.clone(), &message);
                 }
             }
@@ -3508,6 +3520,7 @@ impl SimWorld {
         let mut swings = self.tick_mobs(now_ms);
         self.end_mob_ids();
         self.send_mob_triggers();
+        self.run_slice_signals(now_ms);
         swings.append(&mut self.scripted_swings);
         let intents = self.swings_landing(swings, now_ms, server_time);
         let mut mob_hits = self.mob_hits(intents, now_ms);
@@ -3607,6 +3620,7 @@ impl SimWorld {
         let bundles_started = Instant::now();
         let mut messages = self.take_messages();
         let bundled = self.bundles(now_ms, server_time)?;
+        self.encounter_objects.settle();
         messages.extend(bundled.outgoing);
         messages.append(&mut self.after_bundles);
         let parts = TickParts {

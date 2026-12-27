@@ -23,9 +23,9 @@
 use std::sync::Arc;
 
 use nw_bus::ConnectionRef;
-use nw_messages::ServerMessage;
 use nw_messages::combat::{DamageDealtMsg, DamageItem, HIT_TAG, NEUTRAL_SCALE};
 use nw_messages::spreadshot::SpreadshotRequestMsg;
+use nw_messages::{BundleMember, MemberState, ServerMessage};
 use nw_sim_core::{MobAttack, Position};
 
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -41,6 +41,16 @@ pub(in crate::world) const OBJECT_BODY: Capsule = Capsule {
     height_m: 1.2,
     half_line_m: crate::mobs::UPRIGHT,
 };
+
+/// the facet entity of the card among `members`
+fn facet_of_card(members: &[BundleMember]) -> Option<u64> {
+    members.iter().find_map(|member| match &member.state {
+        MemberState::GdeMetadata(card) => card
+            .gde_ref
+            .map(|gde_ref| nw_messages::facet_of_raw_id(&gde_ref)),
+        _ => None,
+    })
+}
 
 impl SimWorld {
     /// The start objects an attack of a player can meet: the whole ones that take the players'
@@ -187,6 +197,10 @@ impl SimWorld {
     pub(in crate::world) fn facet_of(&self, entity: u64) -> u64 {
         self.encounter_objects
             .facet_of(entity)
+            .or_else(|| {
+                let members = self.encounter_roots.members(entity);
+                facet_of_card(members.or_else(|| self.stations.members(entity))?)
+            })
             .unwrap_or_else(|| nw_messages::facet::facet_entity(entity))
     }
 }

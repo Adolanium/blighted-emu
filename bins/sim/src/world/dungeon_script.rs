@@ -206,10 +206,11 @@ pub(super) trait ScriptHost {
         at: [f32; 3],
         yaw_deg: f32,
     ) -> Option<u64>;
-    /// Whether slice `slice` is a start object that takes hits: it spawns as that object, also
-    /// where the mob prefab table names a mob of its slice (the Preiddeu Farms supplies
-    /// `DestructibleSupplies_A_12MB04`, whose break the object plays).
-    fn is_defended_object(&self, _slice: &str) -> bool {
+    /// Whether slice `slice` spawns as a start object, also where the mob prefab table names a mob
+    /// of its slice: one that takes hits (the Preiddeu Farms supplies
+    /// `DestructibleSupplies_A_12MB04`, whose break the object plays) or that the signals of a
+    /// tree make spawn or play (Commander Loth's caster spawner).
+    fn stands_as_object(&self, _slice: &str) -> bool {
         false
     }
     /// Whether slice `slice` is a start object that runs an encounter of its own: its card
@@ -2672,7 +2673,7 @@ fn spawn_one(
         .enumerate()
         .filter(|(_, slice)| of_difficulty(target, slice, difficulty))
         .filter_map(|(index, slice)| {
-            if host.is_defended_object(&slice.path) {
+            if host.stands_as_object(&slice.path) {
                 return None;
             }
             let mob = spawner_mob(encounter, slice, difficulty)?;
@@ -3992,8 +3993,8 @@ impl ScriptHost for SimHost<'_> {
         self.world.spawn_tree_object(slice, at, yaw_deg, None)
     }
 
-    fn is_defended_object(&self, slice: &str) -> bool {
-        self.world.encounter_objects.is_defended(slice)
+    fn stands_as_object(&self, slice: &str) -> bool {
+        self.world.encounter_objects.stands_as_object(slice)
     }
 
     fn is_encounter_object(&self, slice: &str) -> bool {

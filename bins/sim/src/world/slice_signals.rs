@@ -1,0 +1,1014 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! what a signal of a tree does in the slice that gets it ([`SliceSignals`]): that of Yonas
+//! brings out the trap and the shield, the spawner of the magma balls throws them, the water of the
+//! leviathan rises.
+//!
+//! a thing joins the list with its first signal, or as a signal brings it out; what a slice does by
+//! itself runs only for the things that a signal brought out.
+//!
+//! Observed (retail):
+//! - the states of the delayed events and timelines go out as they start and end, but a root sends
+//!   none for its timelines (the leviathan, 5 of 5 recordings).
+//! - a thing goes the tick after its last state: 16 to 20 ms after the end of its delayed event
+//!   (the shield and the core of Yonas, `ai_mammoth_force_plant`).
+//! - a gather starts the timeline of the shield of Yonas and stops it a tick later, at 0.03 s
+//!   (8 of 8), so nothing on its clips comes.
+//!
+//! our choice:
+//! - a dead or gone sender brings nothing more and hits nobody, and what it did to the root of its
+//!   encounter ends with it and with its reset.
+//! - a body that stands in a volume as that comes on counts as one that steps in.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nw_content::dungeon_gates::StopPlace;
+use nw_content::player_abilities::PulseVolume;
+use nw_content::slice_signals::{
+    SignalDeeds, SignalSpawn, SignalTimeline, SignalTimer, SignalTurn, SliceSignals,
+};
+use nw_messages::timeline_state::TimelineState;
+use nw_messages::{BundleMember, DelayedEventState, MemberState, TriggerAddress};
+use nw_sim_core::Position;
+use nw_world::effect_areas::AreaRules;
+
+use super::SimWorld;
+use super::camps::put_member;
+use super::effect_areas::{Inside, step};
+use super::encounter_roots::{DELAY_DONE, EncounterObjects, EncounterRoots, timeline_version};
+use super::gates::{LoopPlace, seconds_ms, timeline_member};
+use crate::mobs::turned_off;
+
+/// a thing that signals work on
+#[derive(Debug, Clone)]
+pub(super) struct SignalThing {
+    number: u64,
+    signals: Arc<SliceSignals>,
+    /// where it stands, and its turn
+    place: (Position, f32),
+    /// since when it is here
+    from_ms: u64,
+    /// the mob or object whose tree sent the last signal
+    sender: u64,
+    /// the thing that brought it out
+    by: Option<u64>,
+    /// what it still does
+    due: Vec<Due>,
+    /// where its timelines are, by component
+    plays: BTreeMap<u64, LoopPlace>,
+    /// since when its volumes are on, by entity
+    on: BTreeMap<u64, u64>,
+    /// the bodies in each of its watches
+    met: Vec<Vec<u64>>,
+    /// the bodies in each of its areas
+    inside: Vec<Vec<Inside<u64>>>,
+}
+
+/// what set something off
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// it came out
+    Loads,
+    /// the trigger of this component
+    Named(u64),
+    /// the watch at this place of the list
+    Watch(usize),
+    /// a gather that started
+    Gathering,
+    /// a gather that is done
+    Gathered,
+}
+
+/// something that a thing does later
+#[derive(Debug, Clone)]
+struct Due {
+    at_ms: u64,
+    source: Source,
+    deed: Deed,
+}
+
+#[derive(Debug, Clone)]
+enum Deed {
+    Timer(SignalTimer),
+    /// the delayed event of this component is done
+    TimerDone(u64),
+    /// it plays, and brings each of `laps` out that many ms after its start, round after round;
+    /// `brief`: it stops the tick after
+    Timeline {
+        timeline: SignalTimeline,
+        laps: Vec<(u64, SignalSpawn)>,
+        brief: bool,
+    },
+    TimelineEnd(SignalTimeline),
+    Stop {
+        component: u64,
+        place: StopPlace,
+    },
+    Turn(SignalTurn),
+    /// `again`: a round of its timeline brings it
+    Spawn {
+        spawn: SignalSpawn,
+        again: bool,
+    },
+    Pulse(PulseVolume),
+    Gone,
+}
+
+/// what a thing did in a tick
+#[derive(Debug, Default)]
+struct Done {
+    states: Vec<BundleMember>,
+    /// a hit opened
+    hits: bool,
+    gone: bool,
+    /// what came out
+    brought: Vec<SignalThing>,
+}
+
+impl SignalThing {
+    fn new(
+        number: u64,
+        signals: Arc<SliceSignals>,
+        place: (Position, f32),
+        (sender, by): (u64, Option<u64>),
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            number,
+            place,
+            from_ms: now_ms,
+            sender,
+            by,
+            due: Vec::new(),
+            plays: BTreeMap::new(),
+            on: BTreeMap::new(),
+            met: vec![Vec::new(); signals.watches.len()],
+            inside: vec![Vec::new(); signals.areas.len()],
+            signals,
+        }
+    }
+
+    /// `source` sets `deeds` off at `now_ms`; what it still owed from before drops, but not the
+    /// rounds of a timeline
+    fn start(&mut self, source: Source, deeds: &SignalDeeds, now_ms: u64) {
+        let of_round = |deed: &Deed| matches!(deed, Deed::Spawn { again: true, .. });
+        self.due
+            .retain(|due| due.source != source || of_round(&due.deed));
+        let brought_by = |spawn: &SignalSpawn, timeline: &SignalTimeline| {
+            let lap = spawn.lap.filter(|_| timeline.loops);
+            lap.is_some_and(|lap| lap.component == timeline.component)
+        };
+        let timers = deeds.timers.iter();
+        let mut owed: Vec<(u64, Deed)> = timers
+            .map(|timer| (timer.at_ms, Deed::Timer(*timer)))
+            .collect();
+        owed.extend(deeds.timelines.iter().map(|timeline| {
+            let spawns = deeds.spawns.iter();
+            let laps = spawns
+                .filter(|spawn| brought_by(spawn, timeline))
+                .map(|spawn| (spawn.at_ms.saturating_sub(timeline.at_ms), spawn.clone()))
+                .collect();
+            let play = Deed::Timeline {
+                timeline: *timeline,
+                laps,
+                brief: false,
+            };
+            (timeline.at_ms, play)
+        }));
+        owed.extend(deeds.stops.iter().map(|stop| {
+            let stops = Deed::Stop {
+                component: stop.component,
+                place: stop.place,
+            };
+            (stop.at_ms, stops)
+        }));
+        owed.extend(
+            deeds
+                .turns
+                .iter()
+                .map(|turn| (turn.at_ms, Deed::Turn(*turn))),
+        );
+        let once = deeds.spawns.iter().filter(|spawn| {
+            let mut timelines = deeds.timelines.iter();
+            !timelines.any(|timeline| brought_by(spawn, timeline))
+        });
+        owed.extend(once.map(|spawn| {
+            let comes = Deed::Spawn {
+                spawn: spawn.clone(),
+                again: false,
+            };
+            (spawn.at_ms, comes)
+        }));
+        let pulses = deeds.pulses.iter();
+        owed.extend(pulses.map(|volume| (volume.from_ms, Deed::Pulse(volume.clone()))));
+        owed.extend(deeds.gone_ms.map(|gone_ms| (gone_ms, Deed::Gone)));
+        for (after_ms, deed) in owed {
+            self.owe(source, now_ms.saturating_add(after_ms), deed);
+        }
+    }
+
+    fn owe(&mut self, source: Source, at_ms: u64, deed: Deed) {
+        self.due.push(Due {
+            at_ms,
+            source,
+            deed,
+        });
+    }
+
+    /// the first thing that is due by `now_ms`
+    fn next_due(&mut self, now_ms: u64) -> Option<Due> {
+        let due = self.due.iter().enumerate();
+        let (at, _) = due
+            .filter(|(_, due)| due.at_ms <= now_ms)
+            .min_by_key(|(_, due)| due.at_ms)?;
+        Some(self.due.remove(at))
+    }
+
+    /// `timeline` plays from `at_ms`; from where, seconds. `None`: it is one that goes round, and
+    /// plays already
+    fn play(
+        &mut self,
+        source: Source,
+        timeline: SignalTimeline,
+        laps: Vec<(u64, SignalSpawn)>,
+        at_ms: u64,
+    ) -> Option<f32> {
+        let component = timeline.component;
+        let own = self.plays.get(&component).copied();
+        // one that does not go round starts anew
+        let own = own.filter(|own| timeline.loops || matches!(own, LoopPlace::Stands { .. }));
+        let at_s = LoopPlace::goes_on_s(own, timeline.length_s)?;
+        let plays = LoopPlace::Plays {
+            since_ms: at_ms,
+            at_s,
+        };
+        self.plays.insert(component, plays);
+        self.drop_ends(component);
+        if !timeline.loops {
+            let ends_ms = at_ms.saturating_add(seconds_ms(timeline.length_s - at_s));
+            self.owe(source, ends_ms, Deed::TimelineEnd(timeline));
+        }
+        let played_ms = seconds_ms(at_s);
+        for (after_ms, spawn) in laps {
+            let round_ms = spawn.lap.map_or(0, |lap| lap.every_ms);
+            let in_ms = if after_ms < played_ms {
+                (after_ms + round_ms).saturating_sub(played_ms)
+            } else {
+                after_ms - played_ms
+            };
+            let comes = Deed::Spawn { spawn, again: true };
+            self.owe(source, at_ms.saturating_add(in_ms), comes);
+        }
+        Some(at_s)
+    }
+
+    /// the timeline `component` stops at `place` at `at_ms`; where it stands then, seconds. `None`
+    /// when its state does not change
+    fn stop(&mut self, component: u64, place: StopPlace, at_ms: u64) -> Option<f32> {
+        self.drop_ends(component);
+        let signals = Arc::clone(&self.signals);
+        let mut timelines = signals.all_deeds().flat_map(|deeds| &deeds.timelines);
+        let length_s = timelines
+            .find(|timeline| timeline.component == component)
+            .map_or(0.0, |timeline| timeline.length_s);
+        let own = self.plays.remove(&component);
+        let at_s = LoopPlace::stops_s(own, place, length_s, at_ms);
+        let stands = at_s.map(|at_s| LoopPlace::Stands { at_s });
+        // one that stands already stays there
+        let stands = stands.or(own.filter(|_| place != StopPlace::Off));
+        self.plays.extend(stands.map(|stands| (component, stands)));
+        at_s
+    }
+
+    /// the end and the rounds of the timeline `component` do not come
+    fn drop_ends(&mut self, component: u64) {
+        self.due.retain(|due| match &due.deed {
+            Deed::TimelineEnd(timeline) => timeline.component != component,
+            Deed::Spawn { spawn, again: true } => {
+                spawn.lap.is_none_or(|lap| lap.component != component)
+            }
+            _ => true,
+        });
+    }
+
+    /// the volume of `entity` comes on at `at_ms`; one that is on stays so
+    fn turn_on(&mut self, entity: u64, at_ms: u64) {
+        self.on.entry(entity).or_insert(at_ms);
+    }
+}
+
+impl SimWorld {
+    /// the signals that the trees sent this tick start, and the things do what is due by `now_ms`
+    pub(super) fn run_slice_signals(&mut self, now_ms: u64) {
+        let mut told = Vec::new();
+        for signal in self.mobs.take_signals() {
+            let Some(at) = self.signal_thing(signal.target, signal.sender, now_ms) else {
+                continue;
+            };
+            let thing = &mut self.signal_things[at];
+            thing.sender = signal.sender;
+            let signals = Arc::clone(&thing.signals);
+            for named in signals.named(&signal.name) {
+                if !signal.told {
+                    let address = TriggerAddress {
+                        child: named.child,
+                        component: named.component,
+                    };
+                    told.push((signal.target, address));
+                }
+                thing.start(Source::Named(named.component), &named.deeds, now_ms);
+            }
+        }
+        self.send_triggers(&told);
+        let mut kept = Vec::new();
+        let mut brought = Vec::new();
+        for mut thing in std::mem::take(&mut self.signal_things) {
+            let orphan = thing.by.is_some_and(|by| self.signal_place(by).is_none());
+            let of_nobody = EncounterRoots::is_root(thing.number) && !self.sender_stands(&thing);
+            let place = self.signal_place(thing.number);
+            let Some(place) = place.filter(|_| !orphan && !of_nobody) else {
+                if orphan {
+                    self.take_away(thing.number, now_ms);
+                }
+                self.end_signal_thing(&mut thing, now_ms);
+                continue;
+            };
+            thing.place = place;
+            let mut done = Done::default();
+            self.run_deeds(&mut thing, &mut done, now_ms);
+            if !done.gone {
+                self.step_watches(&mut thing, now_ms);
+                self.run_deeds(&mut thing, &mut done, now_ms);
+            }
+            self.show_states(thing.number, std::mem::take(&mut done.states));
+            brought.append(&mut done.brought);
+            if done.gone {
+                self.take_away(thing.number, now_ms);
+                self.end_signal_thing(&mut thing, now_ms);
+            } else {
+                self.step_signal_areas(&mut thing);
+                kept.push(thing);
+            }
+        }
+        kept.append(&mut brought);
+        self.signal_things = kept;
+    }
+
+    /// what the signals of mob `mob` did to the root of its encounter ends: it was reset
+    pub(super) fn end_signals_of(&mut self, mob: u64, now_ms: u64) {
+        let (mut ends, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.signal_things)
+            .into_iter()
+            .partition(|thing| {
+                EncounterRoots::is_root(thing.number) && self.mobs.master_of(thing.sender) == mob
+            });
+        self.signal_things = kept;
+        for thing in &mut ends {
+            self.end_signal_thing(thing, now_ms);
+        }
+    }
+
+    /// a player starts to gather the object `number` at `now_ms`
+    pub(super) fn signal_thing_in_use(&mut self, number: u64, now_ms: u64) {
+        let mut things = self.signal_things.iter_mut();
+        if let Some(thing) = things.find(|thing| thing.number == number) {
+            let signals = Arc::clone(&thing.signals);
+            for timeline in &signals.gathering.timelines {
+                let play = Deed::Timeline {
+                    timeline: *timeline,
+                    laps: Vec::new(),
+                    brief: true,
+                };
+                thing.owe(Source::Gathering, now_ms, play);
+            }
+        }
+    }
+
+    /// a player gathered the object `number` at `now_ms`; `false` when no signal brought it or a
+    /// gather does nothing in its slice.
+    ///
+    /// Observed (retail, the orb and the core of Yonas): it is emptied and goes as its slice says,
+    /// 8.0 and 7.0 s later at the longest
+    pub(super) fn signal_thing_gathered(&mut self, number: u64, now_ms: u64) -> bool {
+        let mut things = self.signal_things.iter_mut();
+        let thing = things
+            .find(|thing| thing.number == number)
+            .filter(|thing| !thing.signals.gathered.is_empty());
+        let Some(thing) = thing else {
+            return false;
+        };
+        let signals = Arc::clone(&thing.signals);
+        thing.start(Source::Gathered, &signals.gathered, now_ms);
+        self.encounter_objects.deplete(number);
+        true
+    }
+
+    /// the place in the list of the thing `number`, which joins it when its slice has signals. it
+    /// stands for some time already, so the volumes that its slice turns on are on
+    fn signal_thing(&mut self, number: u64, sender: u64, now_ms: u64) -> Option<usize> {
+        let mut things = self.signal_things.iter();
+        if let Some(at) = things.position(|thing| thing.number == number) {
+            return Some(at);
+        }
+        let place = self.signal_place(number)?;
+        let signals = self.signals_in(number)?;
+        let mut thing =
+            SignalThing::new(number, Arc::clone(&signals), place, (sender, None), now_ms);
+        let mut turns = signals.loads.turns.clone();
+        turns.sort_by_key(|turn| turn.at_ms);
+        for turn in turns {
+            if turn.on {
+                thing.turn_on(turn.entity, now_ms);
+            } else {
+                thing.on.remove(&turn.entity);
+            }
+        }
+        self.signal_things.push(thing);
+        Some(self.signal_things.len() - 1)
+    }
+
+    /// what the signals do in the slice of `number`: a root, an object, a mob or a thing of a spell
+    fn signals_in(&self, number: u64) -> Option<Arc<SliceSignals>> {
+        if EncounterRoots::is_root(number) {
+            self.encounter_roots.signals_of(number)
+        } else if EncounterObjects::is_object(number) {
+            self.encounter_objects.signals_of(number)
+        } else if let Some(asset) = self.mobs.asset(number) {
+            self.encounter_objects.signals_of_asset(&asset)
+        } else {
+            self.spell_thing_signals(number)
+        }
+    }
+
+    /// where `number` stands and its turn; `None` once it is gone, or dead
+    fn signal_place(&self, number: u64) -> Option<(Position, f32)> {
+        if EncounterRoots::is_root(number) {
+            self.encounter_roots.place_of(number)
+        } else if EncounterObjects::is_object(number) {
+            self.encounter_objects.stance_of(number)
+        } else if let Some(mob) = self.mobs.get(number) {
+            let yaw_rad = self.mobs.facing(number).unwrap_or_default();
+            (!mob.health.is_dead()).then_some((mob.position, yaw_rad))
+        } else {
+            self.spell_thing_place(number)
+        }
+    }
+
+    /// whether the mob or object that sent the last signal of `thing` is still here
+    fn sender_stands(&self, thing: &SignalThing) -> bool {
+        self.signal_place(self.mobs.master_of(thing.sender))
+            .is_some()
+    }
+
+    /// `number` goes, as its slice ends itself; a root stays with its encounter
+    fn take_away(&mut self, number: u64, now_ms: u64) {
+        if EncounterObjects::is_object(number) {
+            self.encounter_objects.remove(number);
+        } else if self.mobs.get(number).is_some() {
+            self.mobs.dismiss(number);
+        } else {
+            self.end_evicted_instances(&[number], now_ms);
+        }
+    }
+
+    /// the areas and the hits of `thing` end
+    fn end_signal_thing(&mut self, thing: &mut SignalThing, now_ms: u64) {
+        for entity in std::mem::take(&mut thing.on).into_keys() {
+            self.close_signal_areas(thing, entity);
+        }
+        self.end_areas_by(thing.number, now_ms);
+    }
+
+    /// `thing` does what is due by `now_ms`
+    fn run_deeds(&mut self, thing: &mut SignalThing, done: &mut Done, now_ms: u64) {
+        while let Some(due) = thing.next_due(now_ms) {
+            let (source, at_ms) = (due.source, due.at_ms);
+            // its card has what starts with it
+            let on_card = source == Source::Loads && at_ms == thing.from_ms;
+            match due.deed {
+                Deed::Timer(timer) => {
+                    thing.due.retain(|due| {
+                        let Deed::TimerDone(component) = due.deed else {
+                            return true;
+                        };
+                        component != timer.component
+                    });
+                    if timer.runs_s > 0.0 {
+                        let done_ms = at_ms.saturating_add(seconds_ms(timer.runs_s));
+                        thing.owe(source, done_ms, Deed::TimerDone(timer.component));
+                    }
+                    if !on_card {
+                        let runs = DelayedEventState {
+                            total_delay_s: Some(timer.runs_s),
+                            completed: None,
+                        };
+                        put_member(&mut done.states, timer_member(timer.component, runs));
+                    }
+                }
+                Deed::TimerDone(component) => {
+                    put_member(&mut done.states, timer_member(component, DELAY_DONE));
+                }
+                Deed::Timeline {
+                    timeline,
+                    laps,
+                    brief,
+                } => {
+                    let from_s = thing.play(source, timeline, laps, at_ms);
+                    if brief {
+                        let stops = Deed::Stop {
+                            component: timeline.component,
+                            place: StopPlace::Here,
+                        };
+                        thing.owe(source, now_ms + 1, stops);
+                    }
+                    if let Some(from_s) = from_s.filter(|_| !on_card) {
+                        self.show_timeline(thing, done, timeline.component, |version| {
+                            TimelineState::resumed(version, from_s)
+                        });
+                    }
+                }
+                Deed::TimelineEnd(timeline) => {
+                    thing.plays.remove(&timeline.component);
+                    self.show_timeline(thing, done, timeline.component, |version| {
+                        TimelineState::end(version, timeline.length_s)
+                    });
+                }
+                Deed::Stop { component, place } => {
+                    if let Some(at_s) = thing.stop(component, place, at_ms) {
+                        self.show_timeline(thing, done, component, |version| {
+                            TimelineState::paused(version, at_s)
+                        });
+                    }
+                }
+                Deed::Turn(turn) if turn.on => thing.turn_on(turn.entity, at_ms),
+                Deed::Turn(turn) => {
+                    thing.on.remove(&turn.entity);
+                    self.close_signal_areas(thing, turn.entity);
+                }
+                Deed::Spawn { spawn, again } => {
+                    let round_ms = spawn.lap.map(|lap| lap.every_ms).filter(|_| again);
+                    self.bring_spawn(thing, &spawn, &mut done.brought, now_ms);
+                    if let Some(round_ms) = round_ms.filter(|round_ms| *round_ms > 0) {
+                        let comes = Deed::Spawn { spawn, again };
+                        thing.owe(source, at_ms.saturating_add(round_ms), comes);
+                    }
+                }
+                Deed::Pulse(volume) => {
+                    let caster = self.mobs.master_of(thing.sender);
+                    self.open_thing_pulse((caster, thing.number), thing.place, volume, now_ms);
+                    done.hits = true;
+                }
+                // its last state and hit come first
+                Deed::Gone if done.hits || !done.states.is_empty() => {
+                    thing.owe(source, now_ms + 1, Deed::Gone);
+                }
+                Deed::Gone => {
+                    done.gone = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// the timeline `component` of `thing` gets the state that `state` makes of its next version
+    fn show_timeline(
+        &self,
+        thing: &SignalThing,
+        done: &mut Done,
+        component: u64,
+        state: impl FnOnce(u64) -> TimelineState,
+    ) {
+        let number = thing.number;
+        let members = if EncounterRoots::is_root(number) {
+            self.encounter_roots.members(number)
+        } else if EncounterObjects::is_object(number) {
+            self.encounter_objects.members(number)
+        } else {
+            self.stations.members(number)
+        };
+        let shown = timeline_version(members.unwrap_or_default());
+        let version = shown.max(timeline_version(&done.states)) + 1;
+        if let Some(member) = timeline_member(component, &state(version)) {
+            put_member(&mut done.states, member);
+        }
+    }
+
+    /// the clients get the new `states` of `number`; a mob shows none
+    fn show_states(&mut self, number: u64, states: Vec<BundleMember>) {
+        if states.is_empty() {
+            return;
+        }
+        if EncounterRoots::is_root(number) {
+            self.encounter_roots.change_timers(number, states);
+        } else if EncounterObjects::is_object(number) {
+            self.encounter_objects.change_states(number, states);
+        } else if self.has_spell_entity(number) {
+            let whole = states.clone();
+            let merge = |members: &mut Vec<BundleMember>| {
+                for state in whole {
+                    put_member(members, state);
+                }
+            };
+            self.stations.change_camp(number, merge, states);
+        }
+    }
+
+    /// what `spawn` of `thing` names comes out, each at a free place; the objects among them join
+    /// `brought`
+    fn bring_spawn(
+        &mut self,
+        thing: &SignalThing,
+        spawn: &SignalSpawn,
+        brought: &mut Vec<SignalThing>,
+        now_ms: u64,
+    ) {
+        if spawn.places.is_empty() || !self.sender_stands(thing) {
+            return;
+        }
+        let (at, yaw_rad) = thing.place;
+        let mut free = Vec::new();
+        let mut creatures = Vec::new();
+        for _ in 0..spawn.count {
+            if free.is_empty() {
+                free.clone_from(&spawn.places);
+            }
+            let choices = u32::try_from(free.len()).unwrap_or(u32::MAX);
+            let place = free.swap_remove(self.dice.below(choices) as usize);
+            let at = turned_off(at, yaw_rad, place.at);
+            let yaw_rad = yaw_rad + place.yaw_rad;
+            if !self.encounter_objects.is_kind(&spawn.slice) {
+                let floor_m = self.mob_ground.floor_at(at.x, at.y, at.z);
+                let z = floor_m.unwrap_or(at.z);
+                creatures.push((Position { z, ..at }, yaw_rad));
+                continue;
+            }
+            let stands = [at.x, at.y, at.z];
+            let Some(number) =
+                self.spawn_tree_object(&spawn.slice, stands, yaw_rad.to_degrees(), None)
+            else {
+                continue;
+            };
+            let signals = self.encounter_objects.signals_of(number);
+            let signals = signals.unwrap_or_default();
+            let from = (thing.sender, Some(thing.number));
+            let mut own =
+                SignalThing::new(number, Arc::clone(&signals), (at, yaw_rad), from, now_ms);
+            own.start(Source::Loads, &signals.loads, now_ms);
+            brought.push(own);
+        }
+        if !creatures.is_empty() {
+            self.mobs
+                .bring_out(thing.sender, spawn.asset, creatures, now_ms);
+        }
+    }
+
+    /// the watches of `thing` that are on see who steps in and out
+    fn step_watches(&mut self, thing: &mut SignalThing, now_ms: u64) {
+        let signals = Arc::clone(&thing.signals);
+        for (index, watch) in signals.watches.iter().enumerate() {
+            let Some(on_ms) = thing.on.get(&watch.entity) else {
+                thing.met[index].clear();
+                continue;
+            };
+            let on_ms = now_ms.saturating_sub(*on_ms);
+            let volume = (&watch.shape, &watch.path);
+            let now = self.bodies_met(volume, &watch.hits, thing.place, on_ms);
+            let before = std::mem::replace(&mut thing.met[index], now.clone());
+            let (from, to) = if watch.on_exit {
+                (now, before)
+            } else {
+                (before, now)
+            };
+            if to.iter().any(|body| !from.contains(body)) {
+                thing.start(Source::Watch(index), &watch.deeds, now_ms);
+            }
+        }
+    }
+
+    /// the areas of `thing` that are on give their effects to who stands in them
+    fn step_signal_areas(&mut self, thing: &mut SignalThing) {
+        let signals = Arc::clone(&thing.signals);
+        for (index, area) in signals.areas.iter().enumerate() {
+            let Some(on_ms) = thing.on.get(&area.entity) else {
+                continue;
+            };
+            let on_ms = self.last_now_ms.saturating_sub(*on_ms);
+            let volume = (&area.shape, &area.path);
+            let present = self.bodies_met(volume, &area.hits, thing.place, on_ms);
+            self.step_signal_area(thing, index, &present);
+        }
+    }
+
+    /// the areas of `entity` in the slice of `thing` go off: nobody stands in them any more
+    fn close_signal_areas(&mut self, thing: &mut SignalThing, entity: u64) {
+        let signals = Arc::clone(&thing.signals);
+        let areas = signals.areas.iter().enumerate();
+        for (index, _) in areas.filter(|(_, area)| area.entity == entity) {
+            self.step_signal_area(thing, index, &[]);
+        }
+    }
+
+    /// the bodies `present` stand in the area at `index` of `thing` now
+    fn step_signal_area(&mut self, thing: &mut SignalThing, index: usize, present: &[u64]) {
+        let signals = Arc::clone(&thing.signals);
+        let area = &signals.areas[index];
+        let rules = AreaRules {
+            remove_on_exit: area.remove_on_exit,
+            initial_delay_ms: area.initial_delay_ms,
+            reapply_ms: area.reapply_ms,
+        };
+        let done = step(&mut thing.inside[index], present, rules, self.server_ms);
+        self.give_bodies((&area.effects, &area.removes), &done);
+    }
+}
+
+/// the state `state` of the delayed event `component`
+fn timer_member(component: u64, state: DelayedEventState) -> BundleMember {
+    BundleMember {
+        component,
+        state: MemberState::DelayedEvent(state),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::player_abilities::{PulseShape, PulseTargets};
+    use nw_content::player_attacks::ShapeKind;
+    use nw_content::town_props::TownProps;
+
+    use super::super::spell_areas::tests::{MOB_AT, world_of};
+    use super::super::tests::{NOW, join, test_spawn};
+    use super::*;
+    use crate::combat::test_support::test_source;
+    use crate::mobs::{RemoteSignal, mob_entity};
+
+    const STAGE: &str = "slices/stage.dynamicslice";
+    const TRAP: &str = "slices/trap.dynamicslice";
+    const SHIELD: &str = "slices/shield.dynamicslice";
+    const PLAYER: u64 = 7;
+    /// a tick
+    const TICK_MS: u64 = 33;
+
+    /// a world with a mob, whose objects are the slices of `kinds` with their signals
+    fn world_with(kinds: &[(&str, serde_json::Value)]) -> SimWorld {
+        let props: Vec<_> = kinds
+            .iter()
+            .zip(1_u8..)
+            .map(|((slice, signals), number)| {
+                serde_json::json!({
+                    "asset": asset(number),
+                    "slice": slice,
+                    "members": [],
+                    "signals": signals,
+                })
+            })
+            .collect();
+        let table = serde_json::json!({ "props": props }).to_string();
+        let mut world = world_of(test_source(), test_spawn(MOB_AT.x));
+        let table = TownProps::parse(&table).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+        world
+    }
+
+    fn asset(number: u8) -> String {
+        hex::encode([number; 16])
+    }
+
+    /// `slice` of asset `number` comes out in the middle at `at_ms`
+    fn spawn(slice: &str, number: u8, at_ms: u64) -> serde_json::Value {
+        serde_json::json!({
+            "at_ms": at_ms,
+            "slice": slice,
+            "asset": asset(number),
+            "count": 1,
+            "places": [{ "at": [1.0, 0.0, 0.0], "yaw_rad": 0.0 }],
+        })
+    }
+
+    /// a trigger `name` that does `deeds`
+    fn named(name: &str, component: u64, deeds: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "name": name, "child": 1, "component": component, "deeds": deeds })
+    }
+
+    /// an object of slice `slice` at the mob
+    fn place(world: &mut SimWorld, slice: &str) -> u64 {
+        let at = [MOB_AT.x, MOB_AT.y, MOB_AT.z];
+        world
+            .spawn_tree_object(slice, at, 0.0, None)
+            .expect("an object")
+    }
+
+    /// the mob sends `name` to `target` at `now_ms`
+    fn signal(world: &mut SimWorld, target: u64, name: &str, now_ms: u64) {
+        world.mobs.send_signal(RemoteSignal {
+            sender: mob_entity(0),
+            target,
+            name: name.to_owned(),
+            told: false,
+        });
+        world.run_slice_signals(now_ms);
+    }
+
+    /// the things that `by` brought out
+    fn brought(world: &SimWorld, by: u64) -> Vec<u64> {
+        let things = world.signal_things.iter();
+        things
+            .filter(|thing| thing.by == Some(by))
+            .map(|thing| thing.number)
+            .collect()
+    }
+
+    /// the state of `component` of object `number`
+    fn state(world: &SimWorld, number: u64, component: u64) -> Option<MemberState> {
+        let members = world.encounter_objects.members(number)?;
+        let mut members = members.iter();
+        members
+            .find(|member| member.component == component)
+            .map(|member| member.state.clone())
+    }
+
+    fn timeline(component: u64, state: &TimelineState) -> Option<MemberState> {
+        timeline_member(component, state).map(|member| member.state)
+    }
+
+    /// retail (8 of 8 rounds): the trap of Yonas came with the signal and the shield 3.0 s later,
+    /// and its delayed event ran for that time
+    #[test]
+    fn a_signal_brings_the_trap_at_once_and_the_shield_three_seconds_later() {
+        const DELAY: u64 = 9;
+        let deeds = serde_json::json!({
+            "timers": [{ "component": DELAY, "runs_s": 3.0 }],
+            "spawns": [spawn(TRAP, 2, 0), spawn(SHIELD, 3, 3_000)],
+        });
+        let stage = serde_json::json!({ "named": [named("YonasLocationStart", 4, &deeds)] });
+        let none = serde_json::json!({});
+        let mut world = world_with(&[(STAGE, stage), (TRAP, none.clone()), (SHIELD, none)]);
+        let number = place(&mut world, STAGE);
+        signal(&mut world, number, "yonaslocationstart", NOW);
+        let trap = brought(&world, number);
+        assert_eq!(trap.len(), 1);
+        assert_eq!(world.encounter_objects.slice_of(trap[0]), Some(TRAP));
+        let runs = DelayedEventState {
+            total_delay_s: Some(3.0),
+            completed: None,
+        };
+        let delay = |world: &SimWorld| state(world, number, DELAY);
+        assert_eq!(delay(&world), Some(MemberState::DelayedEvent(runs)));
+        world.run_slice_signals(NOW + 2_999);
+        assert_eq!(brought(&world, number), trap);
+        world.run_slice_signals(NOW + 3_000);
+        let both = brought(&world, number);
+        assert_eq!(both.len(), 2);
+        assert_eq!(delay(&world), Some(MemberState::DelayedEvent(DELAY_DONE)));
+        // what it brought goes with it
+        world.encounter_objects.remove(number);
+        world.run_slice_signals(NOW + 3_000 + TICK_MS);
+        assert!(world.signal_things.is_empty());
+        assert!(!both.iter().any(|own| world.encounter_objects.stands(*own)));
+    }
+
+    /// retail (`evil_knight_fire_champion_magmaball_spawner`, 1782922201141 and 1792321105151):
+    /// balls at 0.1, 8.1, 16.1, 24.1 and 33.8 s after the signal
+    #[test]
+    fn a_timeline_that_goes_round_brings_the_magma_balls_again() {
+        const RETAIL_MS: [u64; 5] = [100, 8_100, 16_100, 24_100, 33_800];
+        const RETAIL_STEP_MS: u64 = 100;
+        const STEP_MS: u64 = 10;
+        let round = |at_ms: u64| {
+            let mut ball = spawn(TRAP, 2, at_ms);
+            ball["lap"] = serde_json::json!({ "component": 3, "every_ms": 25_750 });
+            ball
+        };
+        let deeds = serde_json::json!({
+            "timelines": [{ "component": 3, "length_s": 25.75, "loops": true }],
+            "spawns": [spawn(TRAP, 2, 100), round(8_100), round(16_100), round(24_100)],
+        });
+        let stage = serde_json::json!({ "named": [named("StartSpawning", 4, &deeds)] });
+        let mut world = world_with(&[(STAGE, stage), (TRAP, serde_json::json!({}))]);
+        let number = place(&mut world, STAGE);
+        signal(&mut world, number, "StartSpawning", NOW);
+        let mut came = Vec::new();
+        let mut before = 0;
+        for after_ms in (0..=34_000).step_by(10) {
+            world.run_slice_signals(NOW + after_ms);
+            let now = brought(&world, number).len();
+            came.extend((before..now).map(|_| after_ms));
+            before = now;
+        }
+        assert_eq!(came.len(), RETAIL_MS.len());
+        for (ours, retail) in came.iter().zip(RETAIL_MS) {
+            assert!(
+                ours.abs_diff(retail) <= RETAIL_STEP_MS + STEP_MS,
+                "{ours} for {retail}"
+            );
+        }
+        // who asked for them is gone
+        let left = world.signal_things.len();
+        world.signal_things[0].sender = u64::MAX;
+        world.run_slice_signals(NOW + 42_000);
+        assert_eq!(world.signal_things.len(), left);
+    }
+
+    /// retail (`ai_mammoth_force_plant`, 1796240530384): its delayed event was done 0.51 s after
+    /// `Interrupt`, and it went a tick later
+    #[test]
+    fn a_thing_goes_the_tick_after_its_last_state() {
+        let deeds = serde_json::json!({
+            "timers": [{ "component": 5, "runs_s": 0.5 }],
+            "gone_ms": 500,
+        });
+        let plant = serde_json::json!({ "named": [named("Interrupt", 4, &deeds)] });
+        let mut world = world_with(&[(TRAP, plant)]);
+        let number = place(&mut world, TRAP);
+        signal(&mut world, number, "Interrupt", NOW);
+        world.run_slice_signals(NOW + 500);
+        let done = Some(MemberState::DelayedEvent(DELAY_DONE));
+        assert_eq!(state(&world, number, 5), done);
+        world.run_slice_signals(NOW + 500 + TICK_MS);
+        assert!(!world.encounter_objects.stands(number));
+        assert!(world.signal_things.is_empty());
+    }
+
+    /// retail (8 of 8, 754 at 1790446257041): the gather of the shield of Yonas starts its timeline
+    /// and stops it at 0.03 s, so the hit at 3.0 s does not come
+    #[test]
+    fn a_gather_starts_the_timeline_of_the_shield_and_stops_it_a_tick_later() {
+        const TIMELINE: u64 = 5;
+        let play = serde_json::json!([{ "component": TIMELINE, "length_s": 10.0 }]);
+        let shield = serde_json::json!({
+            "named": [named("Destroy", 4, &serde_json::json!({ "gone_ms": 0 }))],
+            "gathering": { "timelines": play, "gone_ms": 3_000 },
+            "gathered": { "gone_ms": 200 },
+        });
+        let deeds = serde_json::json!({ "spawns": [spawn(SHIELD, 2, 0)] });
+        let stage = serde_json::json!({ "named": [named("Shield", 4, &deeds)] });
+        let mut world = world_with(&[(STAGE, stage), (SHIELD, shield)]);
+        let number = place(&mut world, STAGE);
+        signal(&mut world, number, "Shield", NOW);
+        let shield = brought(&world, number)[0];
+        world.signal_thing_in_use(shield, NOW);
+        world.run_slice_signals(NOW + TICK_MS);
+        let plays = timeline(TIMELINE, &TimelineState::start(1));
+        assert_eq!(state(&world, shield, TIMELINE), plays);
+        world.run_slice_signals(NOW + 2 * TICK_MS);
+        let paused = state(&world, shield, TIMELINE);
+        assert_ne!(paused, plays);
+        world.run_slice_signals(NOW + 3_000 + TICK_MS);
+        assert!(world.encounter_objects.stands(shield));
+        assert_eq!(state(&world, shield, TIMELINE), paused);
+        // a done gather does what the slice says
+        let gathered_ms = NOW + 4_000;
+        assert!(world.signal_thing_gathered(shield, gathered_ms));
+        world.run_slice_signals(gathered_ms + 199);
+        assert!(world.encounter_objects.stands(shield));
+        world.run_slice_signals(gathered_ms + 200);
+        assert!(!world.encounter_objects.stands(shield));
+        assert!(!world.signal_thing_gathered(number, gathered_ms));
+    }
+
+    /// retail (the leviathan, 5 of 5): `WaterLevel_UP` turns the high water on, `WaterLevel_DOWN`
+    /// turns it off
+    #[test]
+    fn an_area_holds_who_stands_in_it_while_a_signal_has_it_on() {
+        const WATER: u64 = 11;
+        let turn = |on: bool| serde_json::json!({ "turns": [{ "entity": WATER, "on": on }] });
+        let water = serde_json::json!({
+            "named": [
+                named("WaterLevel_UP", 4, &turn(true)),
+                named("WaterLevel_DOWN", 5, &turn(false)),
+            ],
+            "areas": [{
+                "entity": WATER,
+                "effects": ["AI_CorruptedLeviathan_IchorDrown"],
+                "remove_on_exit": true,
+                "reapply_ms": 250,
+                "hits": PulseTargets::Players,
+                "shape": PulseShape::Solid(ShapeKind::Sphere { radius_m: 50.0 }),
+            }],
+        });
+        let mut world = world_with(&[(STAGE, water)]);
+        join(&mut world, PLAYER, MOB_AT.x);
+        let number = place(&mut world, STAGE);
+        let held = |world: &SimWorld| world.signal_things[0].inside[0].len();
+        signal(&mut world, number, "WaterLevel_UP", NOW);
+        assert_eq!(held(&world), 1);
+        signal(&mut world, number, "WaterLevel_DOWN", NOW + TICK_MS);
+        assert_eq!(held(&world), 0);
+    }
+
+    /// retail (939 and 990): the caster spawner and the bridge of Commander Loth stand as objects
+    /// though their targets name mobs; his weak point, which only goes, is a mob
+    #[test]
+    fn a_slice_whose_signal_makes_something_stands_as_an_object() {
+        let spawns = serde_json::json!({ "spawns": [spawn(TRAP, 2, 2_000)] });
+        let plays = serde_json::json!({ "timelines": [{ "component": 9, "length_s": 3.9 }] });
+        let goes = serde_json::json!({ "gone_ms": 500 });
+        let kind = |deeds| serde_json::json!({ "named": [named("Enable_Spawn", 4, &deeds)] });
+        let world = world_with(&[
+            (STAGE, kind(spawns)),
+            (SHIELD, kind(plays)),
+            (TRAP, kind(goes)),
+        ]);
+        let stands = |slice| world.encounter_objects.stands_as_object(slice);
+        assert_eq!([STAGE, SHIELD, TRAP].map(stands), [true, true, false]);
+    }
+}
