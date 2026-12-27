@@ -543,7 +543,10 @@ fn is_darkness_event(path: &str) -> bool {
 /// Whether `path` is a catacombs gameplay tile: its alias slots (`EncounterNamedEnemy`,
 /// `EncounterBoss`, `EncounterHazard`, `Hallway`) spawn one of their entries per run (Observed:
 /// `CATACOMBS2` shows `dg_enc_catacombs_namedenemy_werebeast` and `_warden`, two entries of
-/// `catacombs_gameplay_tile_namedenemy.aliasasset`, in two named rooms).
+/// `catacombs_gameplay_tile_namedenemy.aliasasset`, in two named rooms) at the slot's
+/// own place (Observed: the ten catacombs captures hold 273 mobs of `tile1_c`, `tile2_c`,
+/// `tile3_c` and their `a` variants, whose slots stand 8 to 12 m beside the middle of the tile;
+/// none starts within 2 m of that middle).
 fn is_catacomb_tile(path: &str) -> bool {
     path.starts_with(CATACOMB_TILE_FOLDER)
 }
@@ -1605,14 +1608,17 @@ pub fn build_level(
             (is_breach_group(script) || is_catacomb_tile(script))
                 && alias.path.ends_with(ALIAS_SUFFIX)
         }) {
-            let places = spawn_points(&level_script, entity.id)
-                .map(|point| placement.then(&level_script.placement_of(point)))
-                .collect::<Vec<_>>();
-            let places = if places.is_empty() {
-                vec![own_place]
-            } else {
-                places
-            };
+            // a tile's slot has no spawn points, the tile's other entities are not its places
+            let mut places = Vec::new();
+            if is_breach_group(script) {
+                places.extend(
+                    spawn_points(&level_script, entity.id)
+                        .map(|point| placement.then(&level_script.placement_of(point))),
+                );
+            }
+            if places.is_empty() {
+                places.push(own_place);
+            }
             let group = area_group(script, entity);
             for choice in read_alias(source, &alias.path, &mut report.missing_slices)? {
                 let path = source.asset_path(&choice.slice)?;
@@ -5929,13 +5935,18 @@ mod tests {
 
     /// The encounters of [`MASTER`] of `source`, placed at [`PLACE`].
     fn area_group_encounters(source: &mut impl SliceSource) -> Vec<Encounter> {
+        encounters_of(source, MASTER)
+    }
+
+    /// The encounters of the slice `script` of `source`, placed at [`PLACE`].
+    fn encounters_of(source: &mut impl SliceSource, script: &str) -> Vec<Encounter> {
         let place = Transform {
             translation: PLACE.map(f64::from),
             ..Transform::default()
         };
         build_level(
             source,
-            MASTER,
+            script,
             place,
             MobSources {
                 levels: &HashMap::new(),
@@ -5950,6 +5961,37 @@ mod tests {
         .expect("build")
         .expect("level")
         .encounters
+    }
+
+    /// `tile1_c_gameplay`: its slot `Hallway` spawns an alias 8 m beside the middle of the tile.
+    #[test]
+    fn an_alias_slot_of_a_tile_stands_at_its_own_place() {
+        const TILE: &str = "slices/catacombs/gameplay/tiles/test_gameplay.dynamicslice";
+        const SLOT: [f32; 3] = [-8.0, 0.0, 0.0];
+        let Slices(plain) = level();
+        let Slices(mut slices) =
+            area_group_level(group_alias(GROUP_ALIAS), plain[ENCOUNTER].clone());
+        let slot = typed(
+            named(
+                "element",
+                vec![asset("m_sliceAsset", 0, ""), group_alias(GROUP_ALIAS)],
+            ),
+            PREFAB_SPAWNER_TYPE,
+        );
+        slices.insert(
+            TILE.to_owned(),
+            slice(vec![
+                entity(1, "Tile", vec![transform(NO_PARENT, [0.0; 3])]),
+                entity(2, "Hallway", vec![transform(1, SLOT), slot]),
+                entity(3, "Folder", vec![transform(1, [5.0; 3])]),
+            ]),
+        );
+
+        let encounters = encounters_of(&mut Slices(slices), TILE);
+
+        let places: Vec<[f32; 3]> = encounters.iter().map(|one| one.position).collect();
+        let slot = [PLACE[0] + SLOT[0], PLACE[1], PLACE[2]];
+        assert_eq!(places, [slot, slot], "one per alias entry, at the slot");
     }
 
     /// The Weaver's Fen group (`..._WeaversFen_3526710220`): each encounter of its alias at each of

@@ -133,8 +133,8 @@ pub struct PropGate {
 }
 
 /// One encounter a slot may spawn, with its weight: how many entries of the slot's alias name
-/// its slice (Observed: `catacombs_gameplay_tile_boss.aliasasset` names its 25 encounter slices
-/// 144 times in all; one entry for a slot of one slice).
+/// its slice (Observed: the three tile aliases, `boss`, `hallway` and `namedenemy`, name their
+/// 8, 5 and 6 slices once each, all with the same `Percent`; one entry for a slot of one slice).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TileEncounter {
     /// The entries naming it.
