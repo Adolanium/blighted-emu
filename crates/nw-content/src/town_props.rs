@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{BuildFile, ContentLayout};
+use crate::slice_signals::SliceSignals;
 
 /// The bytes of an asset id.
 pub const ASSET_ID_LEN: usize = 16;
@@ -88,6 +89,9 @@ pub struct TownPropRow {
     /// where the tagged entity stands off the slice's middle, metres; none for one at the middle
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_off: Option<[f32; 3]>,
+    /// what the signals of the trees do in its slice
+    #[serde(default, skip_serializing_if = "SliceSignals::is_empty")]
+    pub signals: SliceSignals,
 }
 
 /// The crafting station, at one tier, whose slice spawns a prop.
@@ -121,6 +125,8 @@ pub struct TownProp {
     pub nw_tags: Vec<String>,
     /// where the tagged entity stands off the slice's middle, metres
     pub tag_off: Option<[f32; 3]>,
+    /// what the signals of the trees do in its slice
+    pub signals: SliceSignals,
 }
 
 /// The props of a level.
@@ -179,6 +185,7 @@ impl TownProps {
                     lore_title: row.lore_title.clone(),
                     nw_tags: row.nw_tags.clone(),
                     tag_off: row.tag_off,
+                    signals: row.signals.clone(),
                 })
             })
             .collect::<Result<_, TownPropsError>>()?;

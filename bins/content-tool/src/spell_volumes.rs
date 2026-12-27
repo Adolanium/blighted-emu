@@ -12,6 +12,8 @@
 //! trigger, by a delayed event (`AnubianGuardian_Horus_Boss_Explosion` 1.0 s, 50 of 51) or by a
 //! timeline (`AI_Mordred_Ritual` 7.4 to 7.5 s for a clip at 7.387 s).
 
+pub(crate) mod signals;
+
 use std::collections::{BTreeSet, HashMap};
 
 use nw_content::generated::SpellData;
@@ -277,8 +279,18 @@ fn removal_s(script: &SliceScript, happens: &[Timed]) -> Option<f32> {
 }
 
 impl<'a> Played<'a> {
+    /// as it plays from its start
     fn of(slice: &EventSlice<'_>, script: &'a SliceScript, assets: &'a TimelineAssets) -> Self {
-        let happens = slice.loads();
+        Self::with(slice, script, assets, slice.loads())
+    }
+
+    /// as `happens` makes it play
+    fn with(
+        slice: &EventSlice<'_>,
+        script: &'a SliceScript,
+        assets: &'a TimelineAssets,
+        happens: Vec<Timed>,
+    ) -> Self {
         let removed_s = removal_s(script, &happens);
         let mut movers = Vec::new();
         for (what, starts_s) in &happens {

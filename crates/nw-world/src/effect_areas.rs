@@ -290,6 +290,8 @@ impl EffectAreas {
 /// A `PersistentAreaStatusEffect` component of a slice, before its volume is placed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SliceArea {
+    /// the entity that holds the component: the area gives its effects while this one is on
+    pub entity: u64,
     /// The entity of its detection volume (`m_detectionEntity`).
     pub detection_entity: u64,
     /// Its effects.
@@ -499,6 +501,7 @@ fn slice_area(
         .transpose()?
         .unwrap_or(owner);
     Ok(Some(SliceArea {
+        entity: owner,
         detection_entity,
         effects,
         removes,
@@ -637,6 +640,7 @@ mod tests {
         assert_eq!(
             areas,
             vec![SliceArea {
+                entity: OWNER,
                 detection_entity: DETECTOR,
                 effects: vec!["AI_Fulgoris_Gas".to_owned()],
                 removes: Vec::new(),

@@ -72,6 +72,8 @@ const FTUE_ISLAND: ComponentClass = uuid(0xb81f_c7b9_aeda_482e_80b6_3cee_5d74_8a
 const TRIGGER_LIST: ComponentClass = uuid(0x25fe_653b_f9e1_493a_b760_4dbf_3ade_560f);
 /// The event lists of a [`VOLUME_EVENTS`] component for a target that comes in.
 const ENTER_EVENTS: [&str; 2] = ["m_eventsOnFirstEnter", "m_eventsOnEnter"];
+/// that for each target that goes out
+const EXIT_EVENTS: [&str; 1] = ["m_eventsOnExit"];
 /// The start of an island's body: slot 0, its first four children.
 const ISLAND_HEAD: [u8; 2] = [0x01, 0x0f];
 /// The end of an island's body: region x 0, y 0, and size 2048 (Inferred: the tutorial's one
@@ -122,10 +124,20 @@ type Result<T> = std::result::Result<T, TutorialEntitiesError>;
 /// The volume that `part` watches, and what it sends as a target comes in; `None` when it is no
 /// [`VOLUME_EVENTS`] component or names no volume.
 pub(crate) fn entered(part: &SlicePart<'_>) -> Option<(u64, Vec<Event>)> {
+    volume_events(part, &ENTER_EVENTS)
+}
+
+/// the same as a target goes out
+pub(crate) fn left(part: &SlicePart<'_>) -> Option<(u64, Vec<Event>)> {
+    volume_events(part, &EXIT_EVENTS)
+}
+
+/// The volume that `part` watches, and what its lists `lists` send.
+fn volume_events(part: &SlicePart<'_>, lists: &[&str]) -> Option<(u64, Vec<Event>)> {
     if part.class != VOLUME_EVENTS {
         return None;
     }
-    let lists = ENTER_EVENTS.iter().filter_map(|name| part.field(name));
+    let lists = lists.iter().filter_map(|name| part.field(name));
     let sent = lists
         .flat_map(|list| &list.children)
         .filter_map(|entry| event(field(entry, "m_event")?))

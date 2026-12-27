@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! what the named triggers of a placed slice do on the server. the tree of a mob sends one to a
+//! thing by its tag (`TriggerRemoteEntity`): the fire naga to her vents, Yonas to his encounter.
+//!
+//! Observed (retail, 27 kinds of slice): each such signal goes to the clients as a 3135, and what
+//! hangs on the trigger comes after it: `YonasLocationStart` brings the trap at once and the shield
+//! 3.0 s later (8 of 8), `Interrupt` ends `ai_mammoth_force_plant` 0.5 s later.
+
+use serde::{Deserialize, Serialize};
+
+use crate::dungeon_gates::StopPlace;
+use crate::player_abilities::{PulsePath, PulseShape, PulseTargets, PulseVolume};
+
+/// the signals of a slice, and what it does by itself
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SliceSignals {
+    /// its named triggers, in slice order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<SliceSignal>,
+    /// what it does from its card on
+    #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
+    pub loads: SignalDeeds,
+    /// as a player starts to gather it
+    #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
+    pub gathering: SignalDeeds,
+    /// as a player has gathered it
+    #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
+    pub gathered: SignalDeeds,
+    /// the volumes that do something as a body steps in or out
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<SignalWatch>,
+    /// the volumes that give status effects
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<SignalArea>,
+}
+
+impl SliceSignals {
+    /// whether the slice has no named trigger and does nothing by itself
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// the triggers named `name`, in any case
+    pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a SliceSignal> {
+        self.named
+            .iter()
+            .filter(move |signal| signal.name.eq_ignore_ascii_case(name))
+    }
+
+    /// every list of deeds it has
+    pub fn all_deeds(&self) -> impl Iterator<Item = &SignalDeeds> {
+        let named = self.named.iter().map(|signal| &signal.deeds);
+        let watched = self.watches.iter().map(|watch| &watch.deeds);
+        [&self.loads, &self.gathering, &self.gathered]
+            .into_iter()
+            .chain(named)
+            .chain(watched)
+    }
+}
+
+/// a named trigger of a slice (`TriggerEntityComponent`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceSignal {
+    /// its name
+    pub name: String,
+    /// its entity, as the 3135 names it
+    pub child: u64,
+    /// its component
+    pub component: u64,
+    /// what it does on the server
+    #[serde(default, skip_serializing_if = "SignalDeeds::is_empty")]
+    pub deeds: SignalDeeds,
+}
+
+/// what a signal does; the times are ms after it
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignalDeeds {
+    /// the delayed events that start to run
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timers: Vec<SignalTimer>,
+    /// the timelines that play
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<SignalTimeline>,
+    /// the timelines that stop
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<SignalStop>,
+    /// the slices that come out
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawns: Vec<SignalSpawn>,
+    /// the damage volumes that hit
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulses: Vec<PulseVolume>,
+    /// the watches and areas that go on and off
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<SignalTurn>,
+    /// when the slice goes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<u64>,
+}
+
+impl SignalDeeds {
+    /// whether it does nothing
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// a delayed event that starts to run
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalTimer {
+    /// its component
+    pub component: u64,
+    /// when it starts
+    #[serde(default)]
+    pub at_ms: u64,
+    /// how long it runs, seconds
+    pub runs_s: f32,
+}
+
+/// a timeline that plays
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalTimeline {
+    /// its component
+    pub component: u64,
+    /// when it starts
+    #[serde(default)]
+    pub at_ms: u64,
+    /// how long it is, seconds
+    pub length_s: f32,
+    /// it goes round until something stops it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loops: bool,
+}
+
+/// a timeline that goes round and stops
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalStop {
+    /// its component
+    pub component: u64,
+    /// when
+    #[serde(default)]
+    pub at_ms: u64,
+    /// where it stands then
+    pub place: StopPlace,
+}
+
+/// slices that come out
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalSpawn {
+    /// when
+    #[serde(default)]
+    pub at_ms: u64,
+    /// the pak path
+    pub slice: String,
+    /// how many come out, each at a place of its own
+    pub count: u32,
+    /// where they can come out
+    pub places: Vec<SignalPlace>,
+    /// the timeline that brings them again
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lap: Option<SignalLap>,
+}
+
+/// a place in a slice
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalPlace {
+    /// from the place of the slice, m
+    pub at: [f32; 3],
+    /// its turn, radians
+    pub yaw_rad: f32,
+}
+
+/// a timeline that goes round, and how long one round is.
+///
+/// Observed (retail, `evil_knight_fire_champion_magmaball_spawner`, 1782922201141 and
+/// 1792321105151): balls at 0.1, 8.1, 16.1, 24.1 and 33.8 s after `StartSpawning`; the clips stand
+/// at 8, 16 and 24 s of 25.75 s
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalLap {
+    /// the component of the timeline
+    pub component: u64,
+    /// ms
+    pub every_ms: u64,
+}
+
+/// a watch or an area that goes on or off
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalTurn {
+    /// its entity
+    pub entity: u64,
+    /// when
+    #[serde(default)]
+    pub at_ms: u64,
+    /// on, else off
+    pub on: bool,
+}
+
+/// a volume that does something as a body steps in or out (`DetectionVolumeEventComponent`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalWatch {
+    /// its entity
+    pub entity: u64,
+    /// whose body
+    pub hits: PulseTargets,
+    /// it does it as the body steps out, else in
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_exit: bool,
+    /// its shape
+    pub shape: PulseShape,
+    /// where it is
+    #[serde(default)]
+    pub path: PulsePath,
+    /// what it does then
+    pub deeds: SignalDeeds,
+}
+
+/// a volume that gives status effects (`PersistentAreaStatusEffect`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalArea {
+    /// its entity
+    pub entity: u64,
+    /// the effects it gives
+    pub effects: Vec<String>,
+    /// the effects it takes from who steps in
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removes: Vec<String>,
+    /// who leaves it loses the effects
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_on_exit: bool,
+    /// from the step in to the first effects, ms
+    #[serde(default)]
+    pub initial_delay_ms: u64,
+    /// from one time to the next, ms; 0: one time
+    #[serde(default)]
+    pub reapply_ms: u64,
+    /// who takes them
+    pub hits: PulseTargets,
+    /// its shape
+    pub shape: PulseShape,
+    /// where it is
+    #[serde(default)]
+    pub path: PulsePath,
+}

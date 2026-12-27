@@ -72,6 +72,27 @@ impl SliceSpawns {
         index: &PakIndex,
         starts: impl IntoIterator<Item = String>,
     ) -> Result<Self, ToolError> {
+        Self::read_to(index, starts, usize::MAX)
+    }
+
+    /// The spawners of the slices at `starts` alone, not of what they spawn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when the asset catalog or a slice cannot be read.
+    pub fn of_starts(
+        index: &PakIndex,
+        starts: impl IntoIterator<Item = String>,
+    ) -> Result<Self, ToolError> {
+        Self::read_to(index, starts, 1)
+    }
+
+    /// [`Self::read`], at most `rounds` spawns deep.
+    fn read_to(
+        index: &PakIndex,
+        starts: impl IntoIterator<Item = String>,
+        rounds: usize,
+    ) -> Result<Self, ToolError> {
         let paths = SlicePaths {
             by_guid: index
                 .slice_assets(ANY_FOLDER)?
@@ -81,7 +102,10 @@ impl SliceSpawns {
         };
         let mut spawns = Self::default();
         let mut next: BTreeSet<String> = starts.into_iter().collect();
-        while !next.is_empty() {
+        for _ in 0..rounds {
+            if next.is_empty() {
+                break;
+            }
             let wanted: Vec<String> = std::mem::take(&mut next).into_iter().collect();
             let read = index.read_each(&wanted, |path, bytes| {
                 let root = slice_root(path, bytes)?;

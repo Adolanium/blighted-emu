@@ -9,7 +9,8 @@
 //! - **Objects.** One row for each slice that a target, a tile slot, a seasonal group or a held
 //!   spawner ([`nw_world::random_encounters::HoldingObject`], with its loot container) names
 //!   or that stands with an encounter ([`nw_world::dungeon_scripts::StandingMark`]),
-//!   and for each slice that these spawn, when it has a place component and no ALC (a slice
+//!   and for each slice that these spawn or that a signal of a tree brings out
+//!   ([`crate::spell_volumes::signals`]), when it has a place component and no ALC (a slice
 //!   with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
 //!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
 //!   `monolith`, whose root holds the manager, the place and the client's beam). An object that is itself an encounter which activates
@@ -61,6 +62,7 @@ use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
 };
+use crate::spell_volumes::signals::{SignalsBySlice, brought_out, tagged_signals, whole_signals};
 use crate::war_forts::Slice;
 
 /// a tag this near to the middle of its slice is at the middle
@@ -189,8 +191,17 @@ pub fn build_encounter_slices(
     tables: &Tables,
     layout: &ContentLayout,
 ) -> Result<EncounterSlicesReport, ToolError> {
-    let named = Named::of(layout)?;
+    let mut named = Named::of(layout)?;
+    let roots: Vec<String> = named.encounters.keys().cloned().collect();
+    let of_roots = SliceSpawns::of_starts(index, roots.iter().cloned())?;
+    let root_signals = tagged_signals(index, &of_roots, &roots)?;
+    let brought = brought_out(&root_signals);
+    named.objects.extend(brought.iter().cloned());
     let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
+    let objects: Vec<String> = spawns.paths().map(str::to_owned).collect();
+    let mut object_signals = tagged_signals(index, &spawns, &objects)?;
+    let starts = &brought | &brought_out(&object_signals);
+    object_signals.extend(whole_signals(index, &spawns, starts)?);
     let rows = Rows {
         variants: VariationRows::from_tables(tables),
         vitals: object_vitals(tables, None)?,
@@ -208,7 +219,10 @@ pub fn build_encounter_slices(
         mobs: named.mobs,
     };
     let assets = index.slice_assets(SLICES_FOLDER)?;
-    let table = |paths: Vec<String>, of: SliceMembers| -> Result<TownPropsFile, ToolError> {
+    let table = |paths: Vec<String>,
+                 of: SliceMembers,
+                 mut signals: SignalsBySlice|
+     -> Result<TownPropsFile, ToolError> {
         let mut file = TownPropsFile::default();
         for (path, slice) in index.read_each(&paths, Slice::read) {
             let slice = slice??;
@@ -217,6 +231,7 @@ pub fn build_encounter_slices(
             };
             file.props.push(TownPropRow {
                 asset: hex::encode(asset),
+                signals: signals.remove(&path).unwrap_or_default(),
                 slice: Some(path),
                 members: members
                     .iter()
@@ -243,20 +258,12 @@ pub fn build_encounter_slices(
         missing,
         ..EncounterSlicesReport::default()
     };
-    let files: [(_, _, SliceMembers); 2] = [
-        (
-            ENCOUNTER_ROOTS,
-            named.encounters.into_keys().collect(),
-            root_members,
-        ),
-        (
-            ENCOUNTER_OBJECTS,
-            spawns.paths().map(str::to_owned).collect(),
-            object_members,
-        ),
+    let files: [(_, _, SliceMembers, _); 2] = [
+        (ENCOUNTER_ROOTS, roots, root_members, root_signals),
+        (ENCOUNTER_OBJECTS, objects, object_members, object_signals),
     ];
-    for (place, (file, paths, of)) in files.into_iter().enumerate() {
-        let table = table(paths, of)?;
+    for (place, (file, paths, of, signals)) in files.into_iter().enumerate() {
+        let table = table(paths, of, signals)?;
         report.paths[place] = layout.file(file);
         report.rows[place] = table.props.len();
         service_table::write(&table, &report.paths[place])?;

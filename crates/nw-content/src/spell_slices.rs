@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, SPELL_SLICES};
+use crate::slice_signals::SliceSignals;
 use crate::town_props::ASSET_ID_LEN;
 
 /// A bad table file.
@@ -102,6 +103,9 @@ pub struct SpellSliceRow {
     /// where the things that its tree makes come out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<SliceMark>,
+    /// what the signals of the trees do in it, for a slice with a tag
+    #[serde(default, skip_serializing_if = "SliceSignals::is_empty")]
+    pub signals: SliceSignals,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -232,6 +236,8 @@ pub struct SpellSlice {
     pub nw_tags: Vec<String>,
     /// where the things that its tree makes come out
     pub marks: Vec<SliceMark>,
+    /// what the signals of the trees do in it
+    pub signals: SliceSignals,
     /// Its live states that no table fills (`component:class`).
     pub unfilled: Vec<String>,
 }
@@ -306,6 +312,7 @@ impl SpellSlices {
                         shot: row.shot,
                         nw_tags: row.nw_tags.clone(),
                         marks: row.marks.clone(),
+                        signals: row.signals.clone(),
                         unfilled: row.unfilled.clone(),
                     },
                 ))

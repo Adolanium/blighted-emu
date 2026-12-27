@@ -34,6 +34,7 @@ use nw_content::layout::{ContentLayout, SPELL_SLICES};
 use nw_content::measured::prefabs::{MEASURED_SPELL_SIDES, MeasuredSide};
 use nw_content::player_abilities::rain_shot;
 use nw_content::service_table;
+use nw_content::slice_signals::SliceSignals;
 use nw_content::spell_slices::{
     SliceBody, SliceBreak, SliceHealthRow, SliceMark, SliceRun, SliceShot, SliceTimer, SliceWalk,
     SpellSliceFile, SpellSliceRow,
@@ -62,12 +63,14 @@ use crate::encounter_slices::{RowVitals, object_vitals};
 use crate::error::ToolError;
 use crate::melee_shapes::MS_PER_SECOND;
 use crate::slice_events::{EventSlice, Happening, event, field};
+use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     BEAM_ATTACK, EVENT_TIMELINE, TEMPORARY_AFFILIATION, TIMELINE, member, rest_members,
     temporary_affiliations,
 };
 use crate::spell_throws::is_of_a_mob;
 use crate::spell_volumes::mob_category;
+use crate::spell_volumes::signals::tagged_signals;
 use crate::world::stream_of;
 
 /// The spell component (member class 2912).
@@ -418,6 +421,7 @@ fn slice_row(path: &str, root: &Element, rows: &HealthRows) -> Result<SpellSlice
         } else {
             Vec::new()
         },
+        signals: SliceSignals::default(),
         unfilled: vitals.into_iter().collect(),
     })
 }
@@ -538,6 +542,17 @@ pub fn build_spell_slices(
         Ok::<_, ToolError>(slice_row(path, &stream_of(path, &bytes)?, &health)?)
     }) {
         rows.insert(path, read.map_err(crate::source::SourceError::from)??);
+    }
+    let tagged: Vec<String> = rows
+        .iter()
+        .filter(|(_, row)| !row.nw_tags.is_empty())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let spawns = SliceSpawns::of_starts(index, tagged.iter().cloned())?;
+    for (path, signals) in tagged_signals(index, &spawns, &tagged)? {
+        if let Some(row) = rows.get_mut(&path) {
+            row.signals = signals;
+        }
     }
     let walking = |(path, row): (&String, &SpellSliceRow)| row.walk.as_ref().map(|_| path.clone());
     let walkers: Vec<String> = rows.iter().filter_map(walking).collect();

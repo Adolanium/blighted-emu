@@ -60,6 +60,7 @@ use crate::dungeon_gates::listed_encounters;
 use crate::object_scripts::object_encounters;
 use crate::random_encounters::held_by_entity;
 use crate::roads::without_azcs;
+use crate::slice_events::event_value;
 use crate::world::{area_levels, area_postfixes};
 
 /// The pak folder of the catacombs gameplay tiles.
@@ -3228,23 +3229,6 @@ fn sibling_mob(
             buckets: None,
         })
     })
-}
-
-/// The `EventType` value of `event`.
-const fn event_value(event: nw_world::slice_triggers::TriggerEvent) -> u32 {
-    use nw_world::slice_triggers::TriggerEvent;
-    /// `EventType` values (`slice_triggers`).
-    const TRIGGER: u32 = 0;
-    const UNTRIGGER: u32 = 1;
-    const ACTIVATE: u32 = 2;
-    const DEACTIVATE: u32 = 3;
-    match event {
-        TriggerEvent::Trigger => TRIGGER,
-        TriggerEvent::UnTrigger => UNTRIGGER,
-        TriggerEvent::Activate => ACTIVATE,
-        TriggerEvent::Deactivate => DEACTIVATE,
-        TriggerEvent::Unnamed(value) => value,
-    }
 }
 
 #[cfg(test)]

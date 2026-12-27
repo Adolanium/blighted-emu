@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! what the named triggers of the tagged slices do on the server ([`SliceSignals`]), and what the
+//! slices that they bring out do by themselves.
+//!
+//! a trigger sends its events (`m_entitiesToTrigger`) and [`EventSlice::happens`] follows them: a
+//! delayed event starts, a timeline plays, a spawner that waits for its trigger spawns, a volume
+//! hits or watches, the slice goes. Observed (retail): the times of the clips and delays are those
+//! of the states and cards that came (`firenaga_flamevent_spawner`, `magmaball_spawner`,
+//! `enc_quest_yonasboss01`, `ice_torso_boss_bridge`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use nw_content::player_abilities::{PulsePath, PulseShape, PulseTargets};
+use nw_content::slice_signals::{
+    SignalArea, SignalDeeds, SignalLap, SignalPlace, SignalSpawn, SignalStop, SignalTimeline,
+    SignalTimer, SignalTurn, SignalWatch, SliceSignal, SliceSignals,
+};
+use nw_formats::objectstream::Element;
+use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
+use nw_world::effect_areas::slice_areas;
+use nw_world::level_script::{SliceScript, SpawnerKind};
+use nw_world::prefab_slices::{ALC, GATHERABLE_CONTROLLER};
+use nw_world::slice_components::{SlicePart, replicated_components};
+use nw_world::slice_triggers::{TriggeredEntity, slice_triggers};
+
+use super::{
+    Played, TimelineAssets, removal_s, rigid_of, shape_of, targets_of, timeline_paths, whole_ms,
+};
+use crate::ai_data::launchers::metres;
+use crate::ai_data::nw_tags;
+use crate::collision::PakIndex;
+use crate::dungeon_scripts::affine_of;
+use crate::effect_areas::EffectAreasBuildError;
+use crate::error::ToolError;
+use crate::gatherable_states::{gatherable_states, way_events};
+use crate::slice_events::{
+    ACTIVATE, DEACTIVATE, Event, EventSlice, Happening, TRIGGER, Timed, event, event_value,
+};
+use crate::slice_spawns::{SliceSpawner, SliceSpawns};
+use crate::slice_states::TIMELINE;
+use crate::tutorial_entities::{entered, left};
+use crate::war_forts::Slice;
+use crate::world::stream_of;
+
+/// the signals of slices, by pak path
+pub(crate) type SignalsBySlice = BTreeMap<String, SliceSignals>;
+
+/// the slices that the signals `signals` bring out
+pub(crate) fn brought_out(signals: &SignalsBySlice) -> BTreeSet<String> {
+    let deeds = signals.values().flat_map(SliceSignals::all_deeds);
+    let spawns = deeds.flat_map(|deeds| &deeds.spawns);
+    spawns.map(|spawn| spawn.slice.clone()).collect()
+}
+
+/// the signals of those of the slices `paths` that have a networked tag, whose spawners `spawns`
+/// holds
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when a slice or a timeline cannot be read.
+pub(crate) fn tagged_signals(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    paths: &[String],
+) -> Result<SignalsBySlice, ToolError> {
+    let is_tagged = |slice: &Slice| !nw_tags(&slice.root).is_empty();
+    signals_of(index, spawns, paths, is_tagged, false)
+}
+
+/// what the slices `starts`, and those that they bring out, do by themselves; a creature does
+/// nothing here
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when a slice or a timeline cannot be read.
+pub(crate) fn whole_signals(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    starts: BTreeSet<String>,
+) -> Result<SignalsBySlice, ToolError> {
+    let is_thing = |slice: &Slice| {
+        let components = replicated_components(&slice.root);
+        !components.iter().any(|component| component.class == ALC)
+    };
+    let mut all = SignalsBySlice::new();
+    let mut next = starts;
+    while !next.is_empty() {
+        let paths: Vec<String> = next.into_iter().collect();
+        let read = signals_of(index, spawns, &paths, is_thing, true)?;
+        next = brought_out(&read);
+        all.extend(read);
+        next.retain(|path| !all.contains_key(path));
+    }
+    Ok(all)
+}
+
+/// the signals of those of the slices `paths` that `wanted` picks; `whole`: with what each does by
+/// itself
+fn signals_of(
+    index: &PakIndex,
+    spawns: &SliceSpawns,
+    paths: &[String],
+    wanted: impl Fn(&Slice) -> bool + Sync,
+    whole: bool,
+) -> Result<SignalsBySlice, ToolError> {
+    let mut slices = Vec::new();
+    for (_, read) in index.read_each(paths, |path, bytes| {
+        Slice::read(path, bytes).map(|slice| Some(slice).filter(&wanted))
+    }) {
+        slices.extend(read??);
+    }
+    let named: HashMap<String, String> = slices
+        .iter()
+        .flat_map(|slice| timeline_paths(&slice.root))
+        .map(|path| (path.to_lowercase(), path))
+        .collect();
+    let entries: Vec<String> = named.keys().cloned().collect();
+    let mut assets = TimelineAssets::default();
+    for (path, root) in index.read_each(&entries, |path, bytes| stream_of(path, &bytes)) {
+        assets.take(&named[&path], &root??);
+    }
+    slices
+        .iter()
+        .map(|slice| {
+            let reader = SignalReader {
+                slice: EventSlice::new(&slice.root, &slice.script, &assets.layers),
+                script: &slice.script,
+                assets: &assets,
+                spawners: spawns.of(&slice.path),
+            };
+            Ok((slice.path.clone(), reader.signals(&slice.root, whole)?))
+        })
+        .collect()
+}
+
+/// a slice, and what its signals are read with
+struct SignalReader<'a> {
+    slice: EventSlice<'a>,
+    script: &'a SliceScript,
+    assets: &'a TimelineAssets,
+    spawners: &'a [SliceSpawner],
+}
+
+/// a part that works while its entity and that of its volume are on
+#[derive(Clone, Copy)]
+struct Switched {
+    entity: u64,
+    volume: u64,
+}
+
+impl SignalReader<'_> {
+    /// the signals of the slice, whose ObjectStream root is `root`; `whole`: with what it does by
+    /// itself
+    fn signals(&self, root: &Element, whole: bool) -> Result<SliceSignals, ToolError> {
+        let areas = slice_areas(root).map_err(EffectAreasBuildError::from)?;
+        let mut switched: Vec<Switched> = areas
+            .iter()
+            .map(|area| Switched {
+                entity: area.entity,
+                volume: area.detection_entity,
+            })
+            .collect();
+        let watched = self.watched();
+        switched.extend(watched.iter().map(|(own, _, _)| *own));
+        let loads = self.slice.loads();
+        let at_start: BTreeSet<u64> = loads
+            .iter()
+            .filter_map(|(what, at_s)| match what {
+                Happening::Reached {
+                    entity,
+                    kind: ACTIVATE,
+                } if *at_s <= 0.0 => Some(*entity),
+                _ => None,
+            })
+            .collect();
+        let after = |events: Vec<Event>| {
+            let happens = events.into_iter().flat_map(|sent| self.slice.happens(sent));
+            self.deeds(happens.collect(), &switched, &at_start)
+        };
+        // a slice with a trigger that has no name runs none, as in the ai data
+        let triggers = slice_triggers(root).unwrap_or_default();
+        let named = triggers.into_iter().map(|trigger| {
+            let events = trigger.entities.iter().map(event_of).collect();
+            SliceSignal {
+                child: trigger.main ^ trigger.owner,
+                component: trigger.component,
+                deeds: after(events),
+                name: trigger.name,
+            }
+        });
+        let mut signals = SliceSignals {
+            named: named.collect(),
+            watches: watched
+                .into_iter()
+                .filter_map(|(own, on_exit, events)| self.watch(own, on_exit, after(events)))
+                .collect(),
+            ..SliceSignals::default()
+        };
+        if whole {
+            signals.loads = self.deeds(loads, &switched, &at_start);
+            signals.gathering = after(self.gathering_starts());
+            let states = gatherable_states(&self.slice, |_| true);
+            signals.gathered = after(way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE));
+        }
+        signals.areas = areas
+            .into_iter()
+            .filter_map(|area| {
+                let (hits, shape, path) = self.volume(area.detection_entity)?;
+                Some(SignalArea {
+                    entity: area.entity,
+                    effects: area.effects,
+                    removes: area.removes,
+                    remove_on_exit: area.rules.remove_on_exit,
+                    initial_delay_ms: area.rules.initial_delay_ms,
+                    reapply_ms: area.rules.reapply_ms,
+                    hits,
+                    shape,
+                    path,
+                })
+            })
+            .collect();
+        Ok(only_switched_on(signals))
+    }
+
+    /// the volume events of the slice: what switches each, whether it waits for a step out, and
+    /// what it sends
+    fn watched(&self) -> Vec<(Switched, bool, Vec<Event>)> {
+        let parts = self.slice.entities.values().flat_map(|own| &own.parts);
+        parts
+            .flat_map(|part| {
+                let own = |on_exit: bool, sends: Option<(u64, Vec<Event>)>| {
+                    let (volume, events) = sends?;
+                    let entity = part.entity_id;
+                    let sends = !events.is_empty();
+                    sends.then_some((Switched { entity, volume }, on_exit, events))
+                };
+                [own(false, entered(part)), own(true, left(part))]
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// the volume event switched by `own`, which does `deeds`; `None` when it does nothing on the
+    /// server or its volume has no shape
+    fn watch(&self, own: Switched, on_exit: bool, deeds: SignalDeeds) -> Option<SignalWatch> {
+        let (hits, shape, path) = self.volume(own.volume).filter(|_| !deeds.is_empty())?;
+        Some(SignalWatch {
+            entity: own.entity,
+            hits,
+            on_exit,
+            shape,
+            path,
+            deeds,
+        })
+    }
+
+    /// who the detection volume of the entity `id` takes, its shape, and where it is; `None` for one
+    /// without a shape
+    fn volume(&self, id: u64) -> Option<(PulseTargets, PulseShape, PulsePath)> {
+        let entity = self.script.entity(id)?;
+        let (shape, local) = shape_of(entity);
+        let place = rigid_of(&affine_of(&self.script.spawned_placement_of(id)));
+        let path = PulsePath {
+            poses: vec![place.then_local(&local)],
+            ..PulsePath::default()
+        };
+        let hits = targets_of(&entity.detection_filter);
+        (shape != PulseShape::OfItsSpell).then_some((hits, shape, path))
+    }
+
+    /// what the gatherables of the slice send as a gather starts
+    fn gathering_starts(&self) -> Vec<Event> {
+        let parts = self.slice.entities.values().flat_map(|own| &own.parts);
+        parts
+            .filter(|part| part.class == GATHERABLE_CONTROLLER)
+            .filter_map(|part| event(part.field("m_gatheringStartEvent")?))
+            .collect()
+    }
+
+    /// what `happens` comes to on the server. `switched` are the parts to tell of, `at_start` the
+    /// entities that are on from the start
+    fn deeds(
+        &self,
+        happens: Vec<Timed>,
+        switched: &[Switched],
+        at_start: &BTreeSet<u64>,
+    ) -> SignalDeeds {
+        let gone_s = removal_s(self.script, &happens);
+        let happens: Vec<Timed> = happens
+            .into_iter()
+            .filter(|(_, at_s)| gone_s.is_none_or(|gone_s| *at_s <= gone_s))
+            .collect();
+        let played = Played::with(&self.slice, self.script, self.assets, happens);
+        let volumes = played.volumes().into_iter().map(|own| own.volume);
+        let mut deeds = SignalDeeds {
+            spawns: self.spawns(&played.happens),
+            pulses: volumes
+                .filter(|volume| volume.shape != PulseShape::OfItsSpell)
+                .collect(),
+            turns: turns(&played.happens, switched, at_start),
+            gone_ms: gone_s.map(whole_ms),
+            ..SignalDeeds::default()
+        };
+        for (what, at_s) in &played.happens {
+            let at_ms = whole_ms(*at_s);
+            match *what {
+                // one that never ends runs no time
+                Happening::DelayStarts { component, delay_s } if delay_s >= 0.0 => {
+                    let timer = SignalTimer {
+                        component,
+                        at_ms,
+                        runs_s: delay_s,
+                    };
+                    push_new(&mut deeds.timers, timer);
+                }
+                Happening::Timeline(start) => {
+                    let (length_s, loops) = self.timeline(start.component);
+                    let timeline = SignalTimeline {
+                        component: start.component,
+                        at_ms,
+                        length_s,
+                        loops,
+                    };
+                    push_new(&mut deeds.timelines, timeline);
+                }
+                Happening::TimelineStops { component, at } => {
+                    let stop = SignalStop {
+                        component,
+                        at_ms,
+                        place: at,
+                    };
+                    push_new(&mut deeds.stops, stop);
+                }
+                _ => {}
+            }
+        }
+        deeds.timers.retain(|timer| timer.component > 0);
+        deeds.timelines.retain(|timeline| timeline.component > 0);
+        deeds.stops.retain(|stop| stop.component > 0);
+        deeds
+    }
+
+    /// how long the timeline of the component `component` is, seconds, and whether it goes round
+    fn timeline(&self, component: u64) -> (f32, bool) {
+        let mut parts = self.slice.entities.values().flat_map(|own| &own.parts);
+        let part = parts.find(|part| part.class == TIMELINE && index_of(part) == Some(component));
+        part.map_or((0.0, false), |part| {
+            (self.slice.round(part).1, part.flag("LOOP"))
+        })
+    }
+
+    /// the slices that come out in `happens`. a spawner that waits for its trigger spawns with it,
+    /// one that spawns by itself as its entity comes on.
+    fn spawns(&self, happens: &[Timed]) -> Vec<SignalSpawn> {
+        let laps = self.laps(happens);
+        let mut spawns = Vec::new();
+        for (what, at_s) in happens {
+            let Happening::Reached { entity, kind } = *what else {
+                continue;
+            };
+            let Some(own) = self.script.entity(entity) else {
+                continue;
+            };
+            let Some(rules) = own.spawner.as_ref() else {
+                continue;
+            };
+            let on_enable = own.rules.is_some_and(|rules| rules.spawn_on_enable);
+            let comes_out = match kind {
+                TRIGGER => rules.on_trigger,
+                ACTIVATE => rules.on_initialize || on_enable,
+                _ => false,
+            };
+            if !comes_out {
+                continue;
+            }
+            let at_ms = whole_ms(*at_s);
+            let keeps = own
+                .rules
+                .filter(|rules| rules.kind == SpawnerKind::Area)
+                .map_or(1, |rules| rules.live_count);
+            let of_entity = self
+                .spawners
+                .iter()
+                .filter(|spawner| spawner.entity == entity);
+            for spawner in of_entity {
+                let places: Vec<SignalPlace> = spawner
+                    .places
+                    .iter()
+                    .map(|place| SignalPlace {
+                        at: metres(place.translation),
+                        yaw_rad: place.facing_rad(),
+                    })
+                    .collect();
+                let most = u32::try_from(places.len()).unwrap_or(u32::MAX);
+                let spawn = SignalSpawn {
+                    at_ms,
+                    slice: spawner.slice.clone(),
+                    count: keeps.min(most),
+                    places,
+                    lap: laps.get(&(entity, at_ms)).copied(),
+                };
+                push_new(&mut spawns, spawn);
+            }
+        }
+        spawns
+    }
+
+    /// the round that brings each trigger of an entity again, by the entity and the time of its
+    /// first trigger
+    fn laps(&self, happens: &[Timed]) -> BTreeMap<(u64, u64), SignalLap> {
+        let mut laps = BTreeMap::new();
+        for (what, starts_s) in happens {
+            let Happening::Plays {
+                entity,
+                part,
+                loops: true,
+            } = *what
+            else {
+                continue;
+            };
+            let Some(part) = self.slice.entities[&entity].parts.get(part) else {
+                continue;
+            };
+            let Some(component) = index_of(part) else {
+                continue;
+            };
+            let (round, length_s) = self.slice.round(part);
+            let lap = SignalLap {
+                component,
+                every_ms: whole_ms(length_s),
+            };
+            for (what, at_s) in round.into_iter().filter(|_| lap.every_ms > 0) {
+                if let Happening::Reached { entity, .. } = what {
+                    laps.insert((entity, whole_ms(starts_s + at_s)), lap);
+                }
+            }
+        }
+        laps
+    }
+}
+
+/// the event of an entry of a named trigger
+fn event_of(sent: &TriggeredEntity) -> Event {
+    Event {
+        entity: sent.entity,
+        kind: event_value(sent.event),
+        recursive: sent.apply_recursively,
+        local_player_only: sent.local_player_only,
+    }
+}
+
+/// the component of `part`, as its states name it; `None` for one that sends none
+fn index_of(part: &SlicePart<'_>) -> Option<u64> {
+    let index = part.number("m_replicationIndex")?;
+    (index > 0).then_some(u64::from(index))
+}
+
+/// `new` joins `list` when it is not there yet
+fn push_new<T: PartialEq>(list: &mut Vec<T>, new: T) {
+    if !list.contains(&new) {
+        list.push(new);
+    }
+}
+
+/// when each of `switched` goes on and off in `happens`; `at_start` are the entities that are on
+/// from the start of the slice
+fn turns(happens: &[Timed], switched: &[Switched], at_start: &BTreeSet<u64>) -> Vec<SignalTurn> {
+    let is_on = |id: u64, by_s: f32| {
+        let comes_on = |(what, at_s): &Timed| {
+            let on = Happening::Reached {
+                entity: id,
+                kind: ACTIVATE,
+            };
+            *what == on && *at_s <= by_s
+        };
+        at_start.contains(&id) || happens.iter().any(comes_on)
+    };
+    let mut turns = Vec::new();
+    for own in switched {
+        for (what, at_s) in happens {
+            let Happening::Reached { entity, kind } = *what else {
+                continue;
+            };
+            if entity != own.entity && entity != own.volume {
+                continue;
+            }
+            let on = match kind {
+                ACTIVATE if is_on(own.entity, *at_s) && is_on(own.volume, *at_s) => true,
+                DEACTIVATE => false,
+                _ => continue,
+            };
+            let turn = SignalTurn {
+                entity: own.entity,
+                at_ms: whole_ms(*at_s),
+                on,
+            };
+            push_new(&mut turns, turn);
+        }
+    }
+    turns
+}
+
+/// `signals` without the watches and areas that nothing of it turns on, and without the turns of
+/// what is not there
+fn only_switched_on(mut signals: SliceSignals) -> SliceSignals {
+    let turned_on: BTreeSet<u64> = signals
+        .all_deeds()
+        .flat_map(|deeds| &deeds.turns)
+        .filter(|turn| turn.on)
+        .map(|turn| turn.entity)
+        .collect();
+    signals
+        .watches
+        .retain(|own| turned_on.contains(&own.entity));
+    signals.areas.retain(|own| turned_on.contains(&own.entity));
+    let watches = signals.watches.iter().map(|own| own.entity);
+    let there: BTreeSet<u64> = watches
+        .chain(signals.areas.iter().map(|own| own.entity))
+        .collect();
+    let named = signals.named.iter_mut().map(|own| &mut own.deeds);
+    let watched = signals.watches.iter_mut().map(|own| &mut own.deeds);
+    let own = [
+        &mut signals.loads,
+        &mut signals.gathering,
+        &mut signals.gathered,
+    ];
+    for deeds in own.into_iter().chain(named).chain(watched) {
+        deeds.turns.retain(|turn| there.contains(&turn.entity));
+    }
+    signals
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::dungeon_gates::StopPlace;
+    use nw_world::level_script::{
+        DESTROY_GDE_TYPE, Geometry, ScriptEntity, Spawner, SpawnerRules, Transform, slice_script,
+    };
+    use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
+
+    use super::*;
+    use crate::slice_events::UNTRIGGER;
+    use crate::slice_events::tests::{CLIP_S, DELAY_S, LAP_S, delay, looped, triggers};
+    use crate::slice_states::tests::{component, element, slice_of};
+    use crate::tutorial_entities::VOLUME_EVENTS;
+
+    const ROOT: u64 = 1;
+    const NOW: u64 = 2;
+    const LATER: u64 = 3;
+    const GOES: u64 = 4;
+    const VOLUME: u64 = 5;
+    const TRIGGER_ID: u64 = 0x0db2_7d1c_ed36_c354;
+    const TRAP: &str = "slices/trap.dynamicslice";
+    const RADIUS_M: f32 = 4.0;
+
+    /// the named trigger `name` that sends `sends`: an entity and what happens to it
+    fn named(name: &str, sends: &[(u64, u32)]) -> Element {
+        let entry = |(entity, kind): &(u64, u32)| {
+            let id = element("id", &entity.to_be_bytes(), Vec::new());
+            let to = element("EntityId", &[], vec![id]);
+            element(
+                "element",
+                &[],
+                vec![
+                    element("m_entityRef", &[], vec![to]),
+                    element("m_type", &kind.to_be_bytes(), Vec::new()),
+                    element("m_applyRecursively", &[0], Vec::new()),
+                    element("m_localPlayerOnly", &[0], Vec::new()),
+                ],
+            )
+        };
+        let entries = sends.iter().map(entry).collect();
+        component(
+            TRIGGER_ENTITY_COMPONENT_TYPE,
+            0,
+            vec![
+                element("Id", &TRIGGER_ID.to_be_bytes(), Vec::new()),
+                element("m_triggerName", name.as_bytes(), Vec::new()),
+                element("m_entitiesToTrigger", &[], entries),
+            ],
+        )
+    }
+
+    /// a spawner that waits for its trigger, in the entity `entity`
+    fn waits(entity: u64) -> (u64, Spawner) {
+        let spawner = Spawner {
+            on_trigger: true,
+            ..Spawner::default()
+        };
+        (entity, spawner)
+    }
+
+    /// the script of `root` with the spawners `waiting` in it
+    fn script_with(root: &Element, waiting: Vec<(u64, Spawner)>) -> SliceScript {
+        let mut script = slice_script(root).expect("script");
+        for (id, spawner) in waiting {
+            let own = script.entities.iter_mut().find(|own| own.id == id);
+            own.expect("entity").spawner = Some(spawner);
+        }
+        script
+    }
+
+    /// what the spawner in `entity` spawns, `places` metres to the east
+    fn brings(entity: u64, places: &[f64]) -> SliceSpawner {
+        let place = |x: &f64| Transform {
+            translation: [*x, 0.0, 0.0],
+            ..Transform::default()
+        };
+        SliceSpawner {
+            entity,
+            slice: TRAP.to_owned(),
+            on_initialize: false,
+            persists: false,
+            places: places.iter().map(place).collect(),
+        }
+    }
+
+    fn read(
+        root: &Element,
+        script: &SliceScript,
+        assets: &TimelineAssets,
+        spawners: &[SliceSpawner],
+    ) -> SliceSignals {
+        let reader = SignalReader {
+            slice: EventSlice::new(root, script, &assets.layers),
+            script,
+            assets,
+            spawners,
+        };
+        reader.signals(root, true).expect("signals")
+    }
+
+    /// `enc_quest_yonasboss01`: `YonasLocationStart` brings the trap at once and the shield after
+    /// the delay (8 of 8 in retail)
+    #[test]
+    fn a_signal_brings_one_slice_at_once_and_one_after_its_delay() {
+        let root = slice_of(vec![
+            (
+                ROOT,
+                true,
+                vec![
+                    named("YonasLocationStart", &[(NOW, TRIGGER), (ROOT, TRIGGER)]),
+                    delay(9, "m_startDelayOnTrigger", Some(LATER)),
+                ],
+            ),
+            (NOW, true, Vec::new()),
+            (LATER, true, Vec::new()),
+        ]);
+        let script = script_with(&root, vec![waits(NOW), waits(LATER)]);
+        let spawners = [brings(NOW, &[2.0]), brings(LATER, &[3.0])];
+        let signals = read(&root, &script, &TimelineAssets::default(), &spawners);
+        let [signal] = signals.named.as_slice() else {
+            panic!("one trigger: {signals:?}");
+        };
+        assert_eq!((signal.child, signal.component), (0, TRIGGER_ID));
+        let out: Vec<_> = signal
+            .deeds
+            .spawns
+            .iter()
+            .map(|spawn| (spawn.at_ms, spawn.count, spawn.places[0].at, spawn.lap))
+            .collect();
+        assert_eq!(
+            out,
+            [
+                (0, 1, [2.0, 0.0, 0.0], None),
+                (whole_ms(DELAY_S), 1, [3.0, 0.0, 0.0], None),
+            ]
+        );
+        let timer = SignalTimer {
+            component: 9,
+            at_ms: 0,
+            runs_s: DELAY_S,
+        };
+        assert_eq!(signal.deeds.timers, [timer]);
+        assert_eq!(signal.deeds.gone_ms, None);
+        assert!(signals.loads.is_empty(), "a spawner that waits stays shut");
+        let of_root = SignalsBySlice::from([(String::new(), signals)]);
+        assert_eq!(brought_out(&of_root), BTreeSet::from([TRAP.to_owned()]));
+    }
+
+    /// `evil_knight_fire_champion_magmaball_spawner`: the clips of a timeline that goes round bring
+    /// a ball each round, until the untrigger stops it
+    #[test]
+    fn a_timeline_that_goes_round_brings_its_slices_each_round() {
+        const COMPONENT: u32 = 6;
+        let (timeline, layers) = looped(COMPONENT, NOW);
+        let root = slice_of(vec![
+            (
+                ROOT,
+                true,
+                vec![
+                    named("StartSpawning", &[(ROOT, TRIGGER)]),
+                    named("StopSpawning", &[(ROOT, UNTRIGGER)]),
+                    timeline,
+                ],
+            ),
+            (NOW, true, Vec::new()),
+        ]);
+        let script = script_with(&root, vec![waits(NOW)]);
+        let assets = TimelineAssets {
+            layers,
+            ..TimelineAssets::default()
+        };
+        let signals = read(&root, &script, &assets, &[brings(NOW, &[1.0])]);
+        let [start, stop] = signals.named.as_slice() else {
+            panic!("two triggers: {signals:?}");
+        };
+        let lap = SignalLap {
+            component: u64::from(COMPONENT),
+            every_ms: whole_ms(LAP_S),
+        };
+        let out: Vec<_> = start
+            .deeds
+            .spawns
+            .iter()
+            .map(|own| (own.at_ms, own.lap))
+            .collect();
+        assert_eq!(out, [(whole_ms(CLIP_S), Some(lap))]);
+        let plays = SignalTimeline {
+            component: u64::from(COMPONENT),
+            at_ms: 0,
+            length_s: LAP_S,
+            loops: true,
+        };
+        assert_eq!(start.deeds.timelines, [plays]);
+        let stops = SignalStop {
+            component: u64::from(COMPONENT),
+            at_ms: 0,
+            place: StopPlace::Here,
+        };
+        assert_eq!(stop.deeds.stops, [stops]);
+        assert!(stop.deeds.spawns.is_empty());
+    }
+
+    /// `ice_torso_boss_shatter_target`: an area spawner keeps `m_liveCount` things on its places
+    #[test]
+    fn an_area_spawner_brings_as_many_as_it_keeps() {
+        let root = slice_of(vec![
+            (ROOT, true, vec![named("Drop", &[(NOW, TRIGGER)])]),
+            (NOW, true, Vec::new()),
+        ]);
+        let mut script = script_with(&root, vec![waits(NOW)]);
+        let mut count = |live_count| {
+            let own = script.entities.iter_mut().find(|own| own.id == NOW);
+            own.expect("entity").rules = Some(SpawnerRules {
+                kind: SpawnerKind::Area,
+                live_count,
+                respawn_s: [0.0; 2],
+                spawn_on_enable: false,
+                respawn_after_death: false,
+                maintain_population: false,
+            });
+            let spawners = [brings(NOW, &[-3.0, 0.0, 3.0])];
+            let signals = read(&root, &script, &TimelineAssets::default(), &spawners);
+            signals.named[0].deeds.spawns[0].count
+        };
+        assert_eq!(count(2), 2);
+        assert_eq!(count(5), 3, "no more than it has places");
+    }
+
+    /// `yonascave_orb_interact`: it goes as a player steps out, once its volume is on. a watch that
+    /// nothing turns on is left out
+    #[test]
+    fn a_step_out_ends_the_slice_once_the_watch_is_on() {
+        let entry = element("element", &[], vec![triggers("m_event", GOES)]);
+        let watched = element("id", &VOLUME.to_be_bytes(), Vec::new());
+        let leaves = component(
+            VOLUME_EVENTS,
+            1,
+            vec![
+                element("m_detectionVolumeEntity", &[], vec![watched]),
+                element("m_eventsOnExit", &[], vec![entry]),
+            ],
+        );
+        let signals = |active: bool| {
+            let root = slice_of(vec![
+                (ROOT, active, vec![leaves.clone()]),
+                (VOLUME, true, Vec::new()),
+                (GOES, true, vec![component(DESTROY_GDE_TYPE, 3, Vec::new())]),
+            ]);
+            let mut script = slice_script(&root).expect("script");
+            for own in &mut script.entities {
+                if own.id == VOLUME {
+                    *own = ScriptEntity {
+                        id: VOLUME,
+                        detects: true,
+                        detection_filter: "OnlyPlayerTarget".to_owned(),
+                        shape: Some(Geometry::Sphere { radius: RADIUS_M }),
+                        ..ScriptEntity::default()
+                    };
+                }
+            }
+            read(&root, &script, &TimelineAssets::default(), &[])
+        };
+        let on = signals(true);
+        let [watch] = on.watches.as_slice() else {
+            panic!("one watch: {on:?}");
+        };
+        assert!(watch.on_exit);
+        assert_eq!(watch.hits, PulseTargets::Players);
+        assert_eq!(watch.deeds.gone_ms, Some(0));
+        let turn = SignalTurn {
+            entity: ROOT,
+            at_ms: 0,
+            on: true,
+        };
+        assert_eq!(on.loads.turns, [turn]);
+        assert!(signals(false).is_empty());
+    }
+}
