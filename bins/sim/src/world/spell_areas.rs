@@ -898,8 +898,9 @@ impl SimWorld {
                 ends_with_reset: true,
                 ..area
             };
-            if area.rains_on() {
-                // a tree casts it again for its next target: it goes on once. A beat area stays,
+            if area.rains_on() || (area.ends_with_reset && area.spell.attach_to_owner) {
+                // a tree casts it again for its next target: a rain and a beat area on the caster
+                // itself (`AI_GraveDigger_Siphon`) go on once. A beat area at its own place stays,
                 // its first hit may not have come yet
                 let before = |_: &Mobs, old: &SpellArea| {
                     old.ends_with_reset
@@ -1507,7 +1508,9 @@ impl SimWorld {
         let brings_ms = Some(brings_ms).filter(|brings_ms| *brings_ms > 0);
         let brings = brings_ms.map(|brings_ms| now_ms.saturating_add(brings_ms));
         // with no `Duration` it goes when its slice removes itself, after its area too
-        let own_ms = row.slice_life_ms.filter(|_| !is_timed);
+        let own_ms = row
+            .slice_life_ms
+            .filter(|_| !is_timed && !row.keeps_old_life);
         let own = own_ms.map(|own_ms| area.starts_ms.saturating_add(own_ms));
         area.ends_ms.max(brings.max(own).unwrap_or_default())
     }
@@ -1529,10 +1532,10 @@ impl SimWorld {
         let born = states.first().cloned();
         states.extend(rest_states(&slice)?);
         let gone_ms = area.ends_ms.max(area.thing_ends_ms);
-        let until_ms = if gone_ms > area.starts_ms {
-            gone_ms
+        let until_ms = if area.spell.keeps_old_life || gone_ms <= area.starts_ms {
+            gone_ms.max(area.starts_ms.saturating_add(ONE_PASS_ENTITY_MS))
         } else {
-            area.starts_ms.saturating_add(ONE_PASS_ENTITY_MS)
+            gone_ms
         };
         // the end of its volumes or its trail takes it down
         let until_ms = if area.stands_open() {
@@ -2194,6 +2197,7 @@ pub(super) mod tests {
             ahead_box: None,
             slice_life_ms: None,
             areas_from_ms: None,
+            keeps_old_life: false,
             pulses: Vec::new(),
             structures: false,
             spares_downed: false,
@@ -2477,15 +2481,18 @@ pub(super) mod tests {
         join(&mut world, PLAYER, MOB_AT.x);
         Arc::make_mut(&mut world.content).spell_slices =
             nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
-        for (duration_ms, slice_life_ms, goes_ms) in [
-            (i64::try_from(SHORT_MS).expect("ms"), None, SHORT_MS),
-            (-1, Some(LIFE_MS), LIFE_MS),
-            (-1, None, ONE_PASS_ENTITY_MS),
+        let short_ms = i64::try_from(SHORT_MS).expect("ms");
+        for (duration_ms, slice_life_ms, keeps_old_life, goes_ms) in [
+            (short_ms, None, false, SHORT_MS),
+            (-1, Some(LIFE_MS), false, LIFE_MS),
+            (-1, None, false, ONE_PASS_ENTITY_MS),
+            (short_ms, None, true, ONE_PASS_ENTITY_MS),
         ] {
             let spell = SpellRow {
                 id: "VoidGauntlet_DrainingTether".to_owned(),
                 duration_ms: Some(duration_ms),
                 slice_life_ms,
+                keeps_old_life,
                 ..bomb("Enemy")
             };
             world.spell_entities.clear();

@@ -407,6 +407,28 @@ mod tests {
         assert_eq!(hits, [HIT_MS, tick(AGAIN_MS) + HIT_MS].map(tick));
     }
 
+    /// `AI_GraveDigger_Siphon` hits each 350 ms and goes with its caster: two would hit twice
+    #[test]
+    fn an_endless_beat_area_on_its_caster_goes_on_once() {
+        const AGAIN_MS: u64 = 1_000;
+        let siphon = |attached: bool| SpellRow {
+            pulses: vec![PulseVolume {
+                every_ms: Some(350),
+                ..hit(0, 2.0)
+            }],
+            attach_to_owner: attached,
+            ..spell(RAIN, None, -1, &[])
+        };
+        let casts = |attached: bool| {
+            let mut world = caster_of(siphon(attached));
+            tree_cast(&mut world, mob(), RAIN, NOW);
+            tree_cast(&mut world, mob(), RAIN, NOW + AGAIN_MS);
+            rains(&world)
+        };
+        assert_eq!(casts(true), [(mob(), AGAIN_MS)]);
+        assert_eq!(casts(false), [(mob(), 0), (mob(), AGAIN_MS)]);
+    }
+
     #[test]
     fn an_endless_rain_of_a_helper_ends_with_the_reset_of_its_boss() {
         const HELPER: u32 = 1;

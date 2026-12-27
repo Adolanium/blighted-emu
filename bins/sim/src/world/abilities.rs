@@ -2058,6 +2058,7 @@ mod tests {
             ahead_box: None,
             slice_life_ms: None,
             areas_from_ms: None,
+            keeps_old_life: false,
             pulses: Vec::new(),
             structures: false,
             spares_downed: false,
