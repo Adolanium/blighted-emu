@@ -42,7 +42,7 @@
 //! The areas that a creature carries ([`nw_world::effect_areas::EffectAreas::creatures`]) go with it
 //! while it lives. **Observed** (retail): the ticks of the poison of an earth wolf name that wolf as
 //! the attacker and take the 2.0 % of the row's own share, nothing for its damage. **Inferred**: the
-//! time of an area that its slice turns on later counts from when a player comes near its creature.
+//! time of an area that its slice turns on later counts from when its creature wakes.
 //!
 //! **Inferred**: an area without a reapplication delay gives its effects once per entry; a
 //! player that leaves an area with `m_removeOnExit` (every level area found), dies in it, or
@@ -58,6 +58,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::MobGhost;
 use nw_formats::objectstream::{UUID_SIZE, lowercase_crc32};
 use nw_formats::rigid::Rigid;
 use nw_sim_core::Position;
@@ -129,7 +130,7 @@ type Carrier = (u64, [u8; UUID_SIZE]);
 /// the players in the areas that a creature carries
 #[derive(Debug, Clone)]
 struct CarriedRuns {
-    /// since when a player is near it
+    /// since when it is awake
     since_ms: u64,
     /// by area of its slice
     runs: Vec<Vec<Inside<Entity>>>,
@@ -241,7 +242,7 @@ pub(super) struct EffectAreaRuns {
     stages: Vec<OpenStage>,
     /// The open areas of placed slices, in the order they opened.
     slices: Vec<OpenSlice>,
-    /// those of the living creatures near players
+    /// those of the living creatures that are awake
     carried: BTreeMap<Carrier, CarriedRuns>,
     /// The handles of slices and the numbers of spell areas given so far.
     handles: u64,
@@ -486,28 +487,29 @@ impl SimWorld {
         }
     }
 
-    /// one step of the areas that the living creatures near `players` carry. a creature that dies or
-    /// goes, or that nobody is near any more, takes back what they gave
+    /// one step of the areas that the living creatures carry, for `players`. some reach far: 50 m
+    /// the cold of the ice guardian's trial. a creature that dies, goes or sleeps takes back what
+    /// they gave
     fn step_carried_areas(&mut self, players: &[(Entity, Position)], now_ms: u64) {
         let content = Arc::clone(&self.content);
         let areas = &content.effect_areas;
         if areas.creatures.is_empty() {
             return;
         }
-        let mut near = BTreeMap::new();
-        for (_, at) in players {
-            let mobs = self.mobs.awake_near(*at).into_iter();
-            near.extend(mobs.filter_map(|(mob, place, lives)| lives.then_some((mob, place))));
-        }
+        let shown = |(mob, place, state): (u64, Position, MobGhost)| {
+            let look = content.mob_looks.look(state.vitals_id, state.asset)?;
+            Some((mob, place, look.asset.id))
+        };
+        let carriers: Vec<(u64, Position, [u8; UUID_SIZE])> = self
+            .mobs
+            .awake_states()
+            .filter(|(_, _, state)| state.health > 0)
+            .filter_map(shown)
+            .filter(|(_, _, slice)| !areas.of_creature(*slice).is_empty())
+            .collect();
         let mut known = std::mem::take(&mut self.effect_area_runs.carried);
-        for (mob, place) in near {
-            let Some(slice) = self.shown_slice(mob) else {
-                continue;
-            };
+        for (mob, place, slice) in carriers {
             let own = areas.of_creature(slice);
-            if own.is_empty() {
-                continue;
-            }
             let frame = body_frame(place, self.mobs.facing(mob).unwrap_or_default());
             let mut carried = known.remove(&(mob, slice)).unwrap_or_else(|| CarriedRuns {
                 since_ms: now_ms,
@@ -527,13 +529,6 @@ impl SimWorld {
                 self.close_effect_area(area, Application::plain(mob), run, now_ms);
             }
         }
-    }
-
-    /// the slice that mob `mob` shows
-    fn shown_slice(&self, mob: u64) -> Option<[u8; UUID_SIZE]> {
-        let vitals_id = self.mobs.vitals_of(mob)?;
-        let looks = &self.content.mob_looks;
-        Some(looks.look(vitals_id, self.mobs.asset(mob))?.asset.id)
     }
 
     /// the spell areas and the ice pylons open at `now_ms` whose slice has effect areas
@@ -911,19 +906,16 @@ mod tests {
         (world, entity)
     }
 
-    /// the poison around an earth wolf goes with it and ends at its death
-    #[test]
-    fn a_creature_carries_its_area_until_it_dies() {
+    /// [`world_with_effect`] with one awake mob, whose slice has an area of `radius` metres for
+    /// everybody and one for its friends
+    fn world_with_carrier(radius: f32) -> (SimWorld, Entity, u64) {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
         use nw_world::effect_areas::CreatureSlice;
 
-        use crate::world::tests::{CELL_M, NOW, looks_with_body, table, test_spawn};
-        const MOB_X: f32 = CELL_M / 2.0;
-        const RADIUS_M: f32 = 1.7;
+        use crate::world::tests::{CELL_M, looks_with_body, table, test_spawn};
         const BODY_S: f32 = 100.0;
-        const LETHAL: u32 = 100_000;
-        let spawn = test_spawn(MOB_X);
+        let spawn = test_spawn(CELL_M / 2.0);
         let looks = looks_with_body(spawn.vitals_id, BODY_S, BODY_S);
         let slice = looks.look(spawn.vitals_id, None).expect("a look").asset.id;
         let mob = crate::mobs::mob_entity(0);
@@ -935,7 +927,7 @@ mod tests {
             effects: vec![CORRUPTION_EFFECT.to_owned()],
             removes: Vec::new(),
             volume: Detector {
-                shape: Geometry::Sphere { radius: RADIUS_M },
+                shape: Geometry::Sphere { radius },
                 place: IDENTITY_AFFINE,
             },
             rules: CORRUPTION,
@@ -943,36 +935,58 @@ mod tests {
             plays: None,
             boxed: false,
         };
-        let own = vec![area(AreaTargets::All), area(AreaTargets::Friends)];
-        let creatures = &mut content.effect_areas.creatures;
-        creatures.insert(CreatureSlice(slice), own);
+        content.effect_areas.creatures.insert(
+            CreatureSlice(slice),
+            vec![area(AreaTargets::All), area(AreaTargets::Friends)],
+        );
         world.mobs.wake(mob);
-        let held_at = |world: &mut SimWorld, away_m: f32| {
-            let at = world.mobs.get(mob).expect("the mob").position;
-            let beside = Position {
-                x: at.x + away_m,
-                ..at
-            };
-            let limits = world.settings.limits;
-            world.world.get_mut::<Body>(entity).expect("body").motion =
-                crate::world::Motion::new(beside, NOW, &limits);
-            world.tick_effect_areas();
-            applications(world, entity)
+        (world, entity, mob)
+    }
+
+    /// the applications that the player `entity` holds after a step `away_m` east of `mob`
+    fn held_beside(world: &mut SimWorld, (entity, mob): (Entity, u64), away_m: f32) -> Option<u8> {
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let beside = Position {
+            x: at.x + away_m,
+            ..at
         };
-        assert_eq!(held_at(&mut world, RADIUS_M + 0.1), None);
+        let limits = world.settings.limits;
+        world.world.get_mut::<Body>(entity).expect("body").motion =
+            crate::world::Motion::new(beside, crate::world::tests::NOW, &limits);
+        world.tick_effect_areas();
+        applications(world, entity)
+    }
+
+    /// the poison around an earth wolf goes with it and ends at its death
+    #[test]
+    fn a_creature_carries_its_area_until_it_dies() {
+        const RADIUS_M: f32 = 1.7;
+        const LETHAL: u32 = 100_000;
+        let (mut world, entity, mob) = world_with_carrier(RADIUS_M);
+        let pair = (entity, mob);
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M + 0.1), None);
         assert_eq!(
-            held_at(&mut world, RADIUS_M - 0.1),
+            held_beside(&mut world, pair, RADIUS_M - 0.1),
             Some(1),
             "the area for its friends takes no player"
         );
-        world.mobs.get_mut(mob).expect("the mob").position.x += 1.0;
-        assert_eq!(held_at(&mut world, RADIUS_M - 0.1), Some(1));
-        assert_eq!(held_at(&mut world, RADIUS_M - 1.1), Some(1));
-        assert_eq!(held_at(&mut world, RADIUS_M + 0.1), None, "it left");
-        assert_eq!(held_at(&mut world, 0.0), Some(1));
-        world.apply_hit(mob, PLAYER, LETHAL, 0, NOW);
+        world.mobs.get_mut(mob).expect("the mob").position.x += 10.0;
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M - 0.1), Some(1));
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M + 0.1), None);
+        assert_eq!(held_beside(&mut world, pair, 0.0), Some(1));
+        world.apply_hit(mob, PLAYER, LETHAL, 0, crate::world::tests::NOW);
         assert!(world.mobs.get(mob).is_some(), "its body lies there still");
-        assert_eq!(held_at(&mut world, 0.0), None);
+        assert_eq!(held_beside(&mut world, pair, 0.0), None);
+    }
+
+    /// the cold of the ice guardian's trial fills its hall
+    #[test]
+    fn a_wide_carried_area_reaches_a_far_player() {
+        const RADIUS_M: f32 = 50.0;
+        let (mut world, entity, mob) = world_with_carrier(RADIUS_M);
+        let pair = (entity, mob);
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M - 1.0), Some(1));
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M + 1.0), None);
     }
 
     const SETUP: &str = "Setup";
