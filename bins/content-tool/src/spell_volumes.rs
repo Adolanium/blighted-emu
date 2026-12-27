@@ -27,7 +27,7 @@ use nw_formats::rnr::Affine;
 use nw_world::camps::VITALS;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
-use nw_world::effect_areas::{AreaPlay, AreaTurn, SliceArea};
+use nw_world::effect_areas::{AreaPlay, AreaTurn, SliceArea, TriggerTurn};
 use nw_world::level_script::timeline_asset_layers;
 use nw_world::level_script::{
     ScriptEntity, SliceScript, TimelineLayer, Transform, VolumeDamage, slice_script,
@@ -273,37 +273,57 @@ pub(crate) fn area_plays(
     areas.iter().map(play).collect()
 }
 
-/// what the changes of state of the gate slice `root` (its `script`) do to `areas`, its effect areas
-/// that detect themselves; [`AreaTurn::area`] is the place in `areas`
+/// what the changes of state and the named triggers of the gate slice `root` (its `script`) do to
+/// `areas`, its effect areas that detect themselves; [`AreaTurn::area`] and [`TriggerTurn::area`]
+/// are the place in `areas`
 pub(crate) fn area_turns(
     root: &Element,
     script: &SliceScript,
     assets: &TimelineAssets,
     areas: &[SliceArea],
-) -> Vec<AreaTurn> {
+) -> (Vec<AreaTurn>, Vec<TriggerTurn>) {
     let slice = EventSlice::new(root, script, &assets.layers);
     let mut turns = Vec::new();
     for (from, to, happens) in state_changes(&slice) {
-        for (what, at_s) in happens {
-            let Happening::Reached {
-                entity,
-                kind: kind @ (ACTIVATE | DEACTIVATE),
-            } = what
-            else {
-                continue;
-            };
-            let own = areas.iter().enumerate();
-            let own = own.filter(|(_, area)| [area.entity, area.detection_entity] == [entity; 2]);
-            turns.extend(own.map(|(area, _)| AreaTurn {
-                from,
-                to,
-                area,
-                at_ms: whole_ms(at_s),
-                on: kind == ACTIVATE,
-            }));
-        }
+        let turned = turned_in(happens, areas).into_iter();
+        turns.extend(turned.map(|(area, at_ms, on)| AreaTurn {
+            from,
+            to,
+            area,
+            at_ms,
+            on,
+        }));
     }
-    turns
+    let mut trigger_turns = Vec::new();
+    for (trigger, happens) in slice.named_triggers() {
+        let turned = turned_in(happens, areas).into_iter();
+        trigger_turns.extend(turned.map(|(area, at_ms, on)| TriggerTurn {
+            trigger: trigger.clone(),
+            area,
+            at_ms,
+            on,
+        }));
+    }
+    (turns, trigger_turns)
+}
+
+/// the `areas` that detect themselves and go on or off in `happens`: the place of each, when, ms,
+/// and whether it goes on
+fn turned_in(happens: Vec<Timed>, areas: &[SliceArea]) -> Vec<(usize, u64, bool)> {
+    let mut turned = Vec::new();
+    for (what, at_s) in happens {
+        let Happening::Reached {
+            entity,
+            kind: kind @ (ACTIVATE | DEACTIVATE),
+        } = what
+        else {
+            continue;
+        };
+        let own = areas.iter().enumerate();
+        let own = own.filter(|(_, area)| [area.entity, area.detection_entity] == [entity; 2]);
+        turned.extend(own.map(|(area, _)| (area, whole_ms(at_s), kind == ACTIVATE)));
+    }
+    turned
 }
 
 /// what the volumes of `entity` that leave a downed player be hit with

@@ -47,7 +47,8 @@
 //! ([`crate::asset_solids`]; level-collision note section 5.2): the bridges the players cross,
 //! the blockers and doors that stop them. So do its slice's effect areas ([`super::effect_areas`]):
 //! an ice vent's cold, a brazier's cleansing; and a change of its state can turn one on
-//! ([`nw_world::effect_areas::AreaTurn`]). The areas of the level script's own slice are there as
+//! ([`nw_world::effect_areas::AreaTurn`]), and so can a named trigger of the slice that a fight
+//! sends ([`SimWorld::trigger_gate`]: the lava of Isabella's arena rises). The areas of the level script's own slice are there as
 //! long as the level's gates are, on or off as the script last switched each by its name.
 
 use std::collections::BTreeMap;
@@ -584,6 +585,16 @@ impl LiveGate {
                 },
             }));
         self.run_timelines(now_ms)
+    }
+
+    /// the trigger `name` of its slice comes at `now_ms`: the states of the timelines that start now
+    fn trigger(&mut self, name: &str, now_ms: u64) -> Vec<BundleMember> {
+        let own = self.def.triggers.iter().filter(|own| own.name == name);
+        let plays: Vec<(u64, f32)> = own
+            .flat_map(|own| &own.plays)
+            .map(|play| (play.component, play.delay_s))
+            .collect();
+        self.play(self.parts.len(), &plays, now_ms)
     }
 
     /// The states of the timelines that start or stop by `now_ms`.
@@ -1648,6 +1659,29 @@ impl SimWorld {
         self.dungeon_gates = Some(gates);
     }
 
+    /// the standing gates `name` get the trigger `trigger` of their slice at `now_ms`: it starts
+    /// timelines and turns areas on and off
+    pub(super) fn trigger_gate(&mut self, name: &str, trigger: &str, now_ms: u64) {
+        let Some(mut gates) = self.dungeon_gates.take() else {
+            return;
+        };
+        let content = Arc::clone(&self.content);
+        let name = lowercase_crc32(name);
+        let mut changes = Vec::new();
+        let named = gates.gates.iter_mut().enumerate();
+        for (gate, live) in named.filter(|(_, live)| live.present && live.name == name) {
+            change(&mut changes, gate, live.trigger(trigger, now_ms));
+            if let Some(open) = live.areas {
+                let turns = content
+                    .effect_areas
+                    .trigger_turns_of(&live.def.slice, trigger);
+                self.turn_slice_areas(open.handle, &turns);
+            }
+        }
+        self.dungeon_gates = Some(gates);
+        self.apply_gate_changes(changes);
+    }
+
     /// `gates` with the health of those that take hits and the volumes attacks meet, on `level`.
     fn with_health(&self, mut gates: LevelGates, level: &GateLevel) -> LevelGates {
         for live in &mut gates.gates {
@@ -2061,7 +2095,7 @@ fn part_use(gatherables: &Gatherables, name: &str) -> Option<PartUse> {
 
 #[cfg(test)]
 pub(in crate::world) mod tests {
-    use nw_content::dungeon_gates::{GateTimeline, StateStop, UsePlay};
+    use nw_content::dungeon_gates::{GateTimeline, GateTrigger, StateStop, UsePlay};
 
     use super::super::crafting::{CARD_COMPONENT, Stations};
     use super::super::slots::Slot;
@@ -2924,7 +2958,7 @@ pub(in crate::world) mod tests {
     fn a_gates_ground_gives_its_effect_only_while_the_gate_stands() {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::{AreaRules, AreaTargets, AreaTurn, EffectArea};
+        use nw_world::effect_areas::{AreaRules, AreaTargets, AreaTurn, EffectArea, TriggerTurn};
 
         use crate::world::Motion;
         use crate::world::afflictions::tests::effect_row;
@@ -3011,6 +3045,49 @@ pub(in crate::world) mod tests {
         gates.gates[0].present = false;
         gates.gates[0].spawn(Some(HEALTHY_GATHERABLE));
         assert_eq!(cold(&mut world), Some(1), "another one, closed");
+        let ends = TriggerTurn {
+            trigger: "Rise_1".to_owned(),
+            area: 0,
+            at_ms: 0,
+            on: false,
+        };
+        let turns = &mut Arc::make_mut(&mut world.content).effect_areas.trigger_turns;
+        turns.insert(level.gates[0].slice.clone(), vec![ends]);
+        world.trigger_gate(&level.gates[0].name, "Rise_2", NOW);
+        assert_eq!(cold(&mut world), Some(1), "another trigger");
+        world.trigger_gate(&level.gates[0].name, "Rise_1", NOW);
+        assert_eq!(cold(&mut world), None);
+    }
+
+    /// the lava of Isabella's arena: `Rise_1` plays its first timeline once to its end (4.065 s)
+    #[test]
+    fn a_trigger_of_a_gate_plays_its_timelines() {
+        let (mut gates, _) = closed(&level());
+        let live = &mut gates.gates[0];
+        live.def.triggers = vec![GateTrigger {
+            name: "Rise_1".to_owned(),
+            plays: vec![UsePlay {
+                component: OPEN_TIMELINE,
+                delay_s: 0.0,
+            }],
+        }];
+        let version = live.version;
+        assert!(live.trigger("Rise_2", NOW).is_empty(), "another trigger");
+        let started = live.trigger("Rise_1", NOW);
+        assert_eq!(
+            body_of(&started, OPEN_TIMELINE),
+            body(&TimelineState::start(version + 1))
+        );
+        let timelines = live.def.timelines.iter();
+        let length_s = timelines
+            .filter(|timeline| timeline.component == OPEN_TIMELINE)
+            .map(|timeline| timeline.length_s)
+            .sum();
+        let ended = live.run_timelines(NOW + seconds_ms(length_s));
+        assert_eq!(
+            body_of(&ended, OPEN_TIMELINE),
+            body(&TimelineState::end(version + 2, length_s))
+        );
     }
 
     #[test]

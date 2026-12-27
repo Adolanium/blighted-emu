@@ -11,8 +11,8 @@
 //!   areas have `OnlyPlayerTarget`; those of `AICast` or `Structure` never touch one);
 //! - its entity and its detection entity are on ([`SliceScript::is_on_at_load`]); for a slice that
 //!   something casts or spawns, from and until its own events turn them on and off ([`area_plays`]);
-//!   one of a level script's slice or of a gate's slice may also wait for the script or for the
-//!   gate's state ([`AreaPlay::WAITS`]);
+//!   one of a level script's slice or of a gate's slice may also wait for the script, for the
+//!   gate's state or for a named trigger of the gate ([`AreaPlay::WAITS`]);
 //! - no rule of the server's own gives the effect ([`OWN_RULES`]), and for a spell not the row of
 //!   the spell itself, which gives it to those it hits.
 //!
@@ -56,7 +56,7 @@ use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
 use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
 use nw_world::effect_areas::{
     AreaPlay, AreaTurn, EffectArea, EffectAreas, EffectAreasError, ScriptArea, SliceArea,
-    StageAreas, slice_areas,
+    StageAreas, TriggerTurn, slice_areas,
 };
 use nw_world::level_script::{
     ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, Transform, slice_script,
@@ -148,6 +148,8 @@ pub struct EffectAreasReport {
     pub script_areas: BTreeMap<String, usize>,
     /// the slices with areas that a gate's state turns on or off
     pub turned_slices: usize,
+    /// those with areas that a named trigger of the gate turns on or off
+    pub triggered_slices: usize,
     /// The spells with areas kept.
     pub spells: usize,
     /// The areas the encounter stages of the placed slices spawn, by level.
@@ -332,33 +334,50 @@ fn script_areas(
 }
 
 /// the areas of the slice `root`, which something spawns, in its own space, that `keep` keeps, each
-/// with the time it is on and its way; for a `gate`, those too that its states turn on, and what its
-/// states do
+/// with the time it is on and its way; for a `gate`, those too that its states and named triggers
+/// turn on, and what those do
 fn spawned_slice_areas(
     root: &Element,
     assets: &TimelineAssets,
     gate: bool,
     keep: &KeepRule,
     tally: &mut Tally,
-) -> Result<(Vec<EffectArea>, Vec<AreaTurn>), EffectAreasBuildError> {
+) -> Result<SpawnedAreas, EffectAreasBuildError> {
     let areas = slice_areas(root)?;
     let script = slice_script(root)?;
     let mut plays = area_plays(root, &script, assets, &areas);
-    let mut turns = if gate {
+    let (mut turns, mut trigger_turns) = if gate {
         area_turns(root, &script, assets, &areas)
     } else {
-        Vec::new()
+        Default::default()
     };
-    for turn in turns.iter().filter(|turn| turn.on) {
-        plays[turn.area].get_or_insert(AreaPlay::WAITS);
+    let of_states = turns.iter().map(|turn| (turn.area, turn.on));
+    let of_triggers = trigger_turns.iter().map(|turn| (turn.area, turn.on));
+    for (area, _) in of_states.chain(of_triggers).filter(|(_, on)| *on) {
+        plays[area].get_or_insert(AreaPlay::WAITS);
     }
     let kept = areas_of((areas, plays), &script, Stands::Spawned, keep, tally);
-    turns.retain_mut(|turn| {
-        let at = kept.iter().position(|(area, _)| *area == turn.area);
-        turn.area = at.unwrap_or_default();
+    let moves = |area: &mut usize| {
+        let at = kept.iter().position(|(own, _)| own == area);
+        *area = at.unwrap_or_default();
         at.is_some()
-    });
-    Ok((areas_only(kept), turns))
+    };
+    turns.retain_mut(|turn| moves(&mut turn.area));
+    trigger_turns.retain_mut(|turn| moves(&mut turn.area));
+    Ok(SpawnedAreas {
+        areas: areas_only(kept),
+        turns,
+        trigger_turns,
+    })
+}
+
+/// the areas of a slice that something spawns ([`spawned_slice_areas`])
+struct SpawnedAreas {
+    areas: Vec<EffectArea>,
+    /// what the changes of state of a gate do to them
+    turns: Vec<AreaTurn>,
+    /// what the named triggers of a gate do to them
+    trigger_turns: Vec<TriggerTurn>,
 }
 
 /// The areas of the spell slice `root`, in its own space, that `keep` keeps, each with the time it
@@ -821,15 +840,19 @@ pub fn build_effect_areas(
     let (with_areas, assets) = slices_with_areas(index, &paths, &mut report)?;
     for (path, root) in with_areas {
         let gate = of_gates.contains(path.as_str());
-        let (areas, turns) = spawned_slice_areas(&root, &assets, gate, &keep, &mut report.tally)?;
-        if !turns.is_empty() {
-            file.turns.insert(path.clone(), turns);
+        let own = spawned_slice_areas(&root, &assets, gate, &keep, &mut report.tally)?;
+        if !own.turns.is_empty() {
+            file.turns.insert(path.clone(), own.turns);
         }
-        if !areas.is_empty() {
-            file.slices.insert(path, areas);
+        if !own.trigger_turns.is_empty() {
+            file.trigger_turns.insert(path.clone(), own.trigger_turns);
+        }
+        if !own.areas.is_empty() {
+            file.slices.insert(path, own.areas);
         }
     }
     report.turned_slices = file.turns.len();
+    report.triggered_slices = file.trigger_turns.len();
     let path = layout.file(EFFECT_AREAS);
     file.write(&path)?;
     if EffectAreas::load(layout)? != file {
@@ -1177,7 +1200,7 @@ mod tests {
     #[test]
     fn a_spawned_slices_area_stands_at_its_spawner() {
         const SCALE: f32 = 0.5;
-        let (areas, turns) = spawned_slice_areas(
+        let own = spawned_slice_areas(
             &chunk("ApplyBlight", &[]),
             &TimelineAssets::default(),
             true,
@@ -1185,9 +1208,10 @@ mod tests {
             &mut Tally::default(),
         )
         .expect("areas");
-        assert!(turns.is_empty(), "it has no states");
+        assert!(own.turns.is_empty(), "it has no states");
+        assert!(own.trigger_turns.is_empty(), "and no triggers");
         let place = place_of([0.0, 0.0, 0.0, 1.0], SCALE, [100.0, 0.0, 0.0]);
-        let area = areas[0].placed(&place);
+        let area = own.areas[0].placed(&place);
         let edge = RADIUS_M * SCALE;
         assert!(area.contains([100.0 + edge - 0.1, 0.0, 0.0]));
         assert!(!area.contains([100.0 + edge + 0.1, 0.0, 0.0]));

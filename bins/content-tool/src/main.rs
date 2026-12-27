@@ -1613,7 +1613,7 @@ fn print_migration(plan: &MigratePlan) {
 fn print_effect_areas(report: &EffectAreasReport) {
     println!(
         "{}: {} slices read, level areas {:?} (from spawners {:?}), script areas {:?}, {} slices \
-         with areas that a gate turns, stage areas {:?}, {} spells with areas, {} areas whose \
+         with areas that a gate turns, {} that its triggers turn, stage areas {:?}, {} spells with areas, {} areas whose \
          volume does not read",
         report.path.display(),
         report.slices,
@@ -1621,6 +1621,7 @@ fn print_effect_areas(report: &EffectAreasReport) {
         report.started_areas,
         report.script_areas,
         report.turned_slices,
+        report.triggered_slices,
         report.stage_areas,
         report.spells,
         report.tally.unread_volumes

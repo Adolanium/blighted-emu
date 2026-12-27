@@ -16,7 +16,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use nw_content::dungeon_gates::{GateBox, GateBreak, GatePart, StatePlay, StateStop, UsePlay};
+use nw_content::dungeon_gates::{
+    GateBox, GateBreak, GatePart, GateTrigger, StatePlay, StateStop, UsePlay,
+};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, LOCKED_GATHERABLE};
 use nw_world::level_script::{
@@ -28,7 +30,9 @@ use nw_world::slice_components::SlicePart;
 use nw_world::travel_slices::descendants;
 
 use crate::dungeon_scripts::position_of;
-use crate::slice_events::{Event, EventSlice, Timed, TimelineStart, event, field, number};
+use crate::slice_events::{
+    Event, EventSlice, Timed, TimelineStart, event, field, number, timelines_in,
+};
 use crate::structure_boxes::structure_boxes;
 
 /// The component of a state entity.
@@ -213,7 +217,26 @@ pub(crate) fn gate_break<'a>(
     })
 }
 
-/// The first start of each timeline of `starts`, after the start of a use or a death.
+/// the named triggers of the slice `root`, read as `script`, that start a timeline the server
+/// controls; `layers` as for [`gate_parts`]
+pub(crate) fn gate_triggers(
+    root: &Element,
+    script: &SliceScript,
+    layers: &HashMap<String, Vec<TimelineLayer>>,
+) -> Vec<GateTrigger> {
+    let slice = EventSlice::new(root, script, layers);
+    slice
+        .named_triggers()
+        .into_iter()
+        .map(|(name, happens)| GateTrigger {
+            name,
+            plays: use_plays(timelines_in(happens)),
+        })
+        .filter(|trigger| !trigger.plays.is_empty())
+        .collect()
+}
+
+/// The first start of each timeline of `starts`, after the start of a use, a death or a trigger.
 fn use_plays(starts: Vec<Start>) -> Vec<UsePlay> {
     first_of_each(starts)
         .map(|(start, delay_s)| UsePlay {

@@ -48,7 +48,7 @@ use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
     DungeonScriptsBuildError, PakSlices, SliceSource, placed_scripts, position_of, read_script,
 };
-use crate::gatherable_states::{gate_break, gate_parts};
+use crate::gatherable_states::{gate_break, gate_parts, gate_triggers};
 use crate::object_scripts::{object_encounters, object_script};
 use crate::plant_gatherables::variation_gatherables;
 use crate::slice_events::SliceTimelines;
@@ -267,10 +267,11 @@ impl Reader<'_> {
             )?,
             None => None,
         };
-        let (mut parts, breaks) = root.map_or_else(Default::default, |root| {
+        let (mut parts, breaks, triggers) = root.map_or_else(Default::default, |root| {
             (
                 gate_parts(&root, spawned, &self.assets.layers, spawns.placed),
                 gate_break(&root, spawned, &self.assets.layers, spawns.placed).filter(|_| !acts),
+                gate_triggers(&root, spawned, &self.assets.layers),
             )
         });
         let variation = node.map(|(variation, gatherable)| {
@@ -290,6 +291,7 @@ impl Reader<'_> {
             interact_component,
             parts,
             breaks,
+            triggers,
             variation,
             creature: vitals.filter(|_| acts).map(str::to_owned),
             object: object.map(Box::new),

@@ -304,6 +304,19 @@ pub struct AreaTurn {
     pub on: bool,
 }
 
+/// what a named trigger of a gate's slice does to an area of the slice
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerTurn {
+    /// the name of the trigger (`m_triggerName`)
+    pub trigger: String,
+    /// the area, by its place in [`EffectAreas::slices`]
+    pub area: usize,
+    /// so long after the trigger, ms
+    pub at_ms: u64,
+    /// it goes on; otherwise off
+    pub on: bool,
+}
+
 /// The effect areas of the levels and of the spell slices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EffectAreas {
@@ -324,6 +337,9 @@ pub struct EffectAreas {
     /// what the changes of state of a gate do to the areas of its slice, by the slice's pak path
     #[serde(default)]
     pub turns: BTreeMap<String, Vec<AreaTurn>>,
+    /// what the named triggers of a gate's slice do to its areas, by the slice's pak path
+    #[serde(default)]
+    pub trigger_turns: BTreeMap<String, Vec<TriggerTurn>>,
     /// the areas of each level script's slice, by its lower-case pak path
     #[serde(default)]
     pub scripts: BTreeMap<String, Vec<ScriptArea>>,
@@ -378,6 +394,16 @@ impl EffectAreas {
     /// What the changes of state of a gate do to the areas of its slice `path`.
     pub fn turns_of(&self, path: &str) -> &[AreaTurn] {
         self.turns.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// what trigger `trigger` of the gate slice `path` does to the slice's areas: the area by its
+    /// place, how long after the trigger, ms, and whether it goes on
+    pub fn trigger_turns_of(&self, path: &str, trigger: &str) -> Vec<(usize, u64, bool)> {
+        let turns = self.trigger_turns.get(path).into_iter().flatten();
+        turns
+            .filter(|turn| turn.trigger == trigger)
+            .map(|turn| (turn.area, turn.at_ms, turn.on))
+            .collect()
     }
 
     /// The areas of encounter slice, stage spawn slice or gate slice `path`, in its own space.
