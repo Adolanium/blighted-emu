@@ -61,6 +61,7 @@ use crate::objectives::KillTypes;
 use crate::random_encounters::throw_succeeds;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use comeback::{Comeback, Waiting, ZoneVisits};
+use hung::{Hang, Perch};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 pub use objects::{LetGo, OwnThing, PlacedObject, RemoteSignal, SpawnMark, ThingOrder, turned_off};
@@ -69,6 +70,7 @@ use objects::{ObjectMind, Sent};
 mod comeback;
 mod companions;
 mod handover;
+mod hung;
 mod live;
 mod objects;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
@@ -1235,6 +1237,8 @@ struct Summoned {
     stood_up: bool,
     /// It is a player's kill ([`Mobs::note_killed`]).
     killed: bool,
+    /// how it hangs on its owner, for one that does ([`hung`])
+    hang: Option<Hang>,
 }
 
 /// A living creature that the tree of a mob brought out.
@@ -1266,6 +1270,8 @@ struct TickView<'a> {
     stealthed: &'a [u64],
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
+    /// where the hanging creatures are
+    perches: &'a FxHashMap<u32, Perch>,
 }
 
 /// The share of its health bar that `mob` has, 0 to 1.
@@ -1322,10 +1328,15 @@ impl TickView<'_> {
         {
             return step;
         }
-        let seen = self.seen(index, mob.position);
+        let mut seen = self.seen(index, mob.position);
         step.sleeps = seen.is_empty();
         if !step.sleeps {
             mob.near_ms = self.now_ms;
+        }
+        let perch = self.perches.get(&index);
+        // our choice: a hanging creature starts no fight by itself, its owner does
+        if perch.is_some_and(|perch| !perch.owner_fights) {
+            seen.clear();
         }
         if matches!(mob.mind, Mind::Tree(_)) {
             mob.land(self.ground);
@@ -1354,7 +1365,11 @@ impl TickView<'_> {
                 .collect(),
         );
         mind.count_minions(self.minions.get(&mob_entity(index)).copied().unwrap_or(0));
-        let mut thought = mind.step(self.ai, &mut mob.position, &around);
+        let mut at = perch.map_or(mob.position, |perch| perch.foot);
+        let mut thought = mind.step(self.ai, &mut at, &around);
+        if perch.is_none() {
+            mob.position = at;
+        }
         step.sleeps &= mind.target().is_none();
         if thought.healed {
             mob.health.refill();
@@ -2287,15 +2302,20 @@ impl Mobs {
     /// balls that push a player off ([`MobBodies::repulsors`]). A ball is as wide at each of its
     /// heights as at its middle, which lies beside the middle line of the player's capsule. A mob
     /// of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
+    /// what hangs on a mob pushes nobody (our choice): the body of the mob does.
     pub fn bodies_facing(
         &self,
         entity: u64,
         place: Position,
         yaw: Option<f32>,
     ) -> impl Iterator<Item = CharacterBody> + '_ {
-        let (balls, with_capsule) = self
-            .bodies
-            .repulsors(self.vitals_of(entity), self.asset(entity));
+        let hangs = spawn_index(entity).is_some_and(|index| self.owner_of_hung(index).is_some());
+        let (balls, with_capsule) = if hangs {
+            (&[][..], false)
+        } else {
+            self.bodies
+                .repulsors(self.vitals_of(entity), self.asset(entity))
+        };
         let capsule = with_capsule.then(|| {
             self.capsule_facing(entity, yaw)
                 .body_at(self.centre_facing(entity, place, yaw))
@@ -2615,33 +2635,52 @@ impl Mobs {
                 yaw_rad,
                 ..VitalsSpawn::default()
             };
-            let Some(index) = self.free_extra_index() else {
-                tracing::warn!(owner, "no free mob index in this sim's block");
+            if self
+                .bring_one(owner, spawn, (asset, None), now_ms)
+                .is_none()
+            {
                 return;
-            };
-            let Some(mob) = self.make(index, &spawn, Some(asset)) else {
-                return;
-            };
-            self.extra.next = self.extra.after(index);
-            let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
-            if stands_up_ms.is_some() {
-                self.invulnerable.insert(index, STANDS_UP);
             }
-            self.enter(index, mob);
-            self.wake_index(index);
-            self.summoned.insert(
-                index,
-                Summoned {
-                    owner,
-                    spawn,
-                    asset,
-                    stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
-                    goes_ms: called_life_ms(&asset).map(|life_ms| now_ms + life_ms),
-                    stood_up: false,
-                    killed: false,
-                },
-            );
         }
+    }
+
+    /// `owner` brings the mob of `spawn` that shows slice asset `asset`, awake; it hangs on the
+    /// owner by `hang`: its number
+    fn bring_one(
+        &mut self,
+        owner: u64,
+        spawn: VitalsSpawn,
+        (asset, hang): ([u8; ASSET_ID_LEN], Option<Hang>),
+        now_ms: u64,
+    ) -> Option<u64> {
+        let Some(index) = self.free_extra_index() else {
+            tracing::warn!(owner, "no free mob index in this sim's block");
+            return None;
+        };
+        let mut mob = self.make(index, &spawn, Some(asset))?;
+        // what hangs on a joint is never put on the floor
+        mob.grounded |= hang.is_some();
+        self.extra.next = self.extra.after(index);
+        let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
+        if stands_up_ms.is_some() {
+            self.invulnerable.insert(index, STANDS_UP);
+        }
+        self.enter(index, mob);
+        self.wake_index(index);
+        self.summoned.insert(
+            index,
+            Summoned {
+                owner,
+                spawn,
+                asset,
+                stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
+                goes_ms: called_life_ms(&asset).map(|life_ms| now_ms + life_ms),
+                stood_up: false,
+                killed: false,
+                hang,
+            },
+        );
+        Some(mob_entity(index))
     }
 
     /// The summoned mobs whose stand-up is over by `now_ms` go on, and those that kill themselves
@@ -2691,11 +2730,11 @@ impl Mobs {
             .is_some_and(|summoned| summoned.killed)
     }
 
-    /// The living creatures that trees brought out.
+    /// The living creatures that trees brought out; what hangs on a mob is a part of it.
     pub(super) fn brought_creatures(&self) -> Vec<BroughtCreature> {
         self.summoned
             .iter()
-            .filter(|(index, _)| self.is_alive(**index))
+            .filter(|(index, summoned)| summoned.hang.is_none() && self.is_alive(**index))
             .map(|(index, summoned)| BroughtCreature {
                 owner: summoned.owner,
                 entity: mob_entity(*index),
@@ -2709,7 +2748,7 @@ impl Mobs {
     fn living_minions(&self) -> FxHashMap<u64, u32> {
         let mut minions = FxHashMap::default();
         for (index, summoned) in &self.summoned {
-            if self.is_alive(*index) {
+            if summoned.hang.is_none() && self.is_alive(*index) {
                 *minions.entry(summoned.owner).or_insert(0) += 1;
             }
         }
@@ -2901,6 +2940,7 @@ impl Mobs {
         clock.mob(MobPart::Answers);
         let near = self.near_mobs();
         let minions = self.living_minions();
+        let perches = self.perches();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
@@ -2954,6 +2994,7 @@ impl Mobs {
                 held: &self.held,
                 stealthed: &self.stealthed,
                 paths: self.paths.as_ref(),
+                perches: &perches,
             };
             let fighting = trees
                 .iter()
@@ -3010,6 +3051,7 @@ impl Mobs {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
         }
         clock.mob(MobPart::Chase);
+        self.carry_hung(now_ms);
         intents
     }
 
@@ -3396,6 +3438,12 @@ impl Mobs {
         {
             return;
         }
+        if let Some(owner) = self.owner_of_hung(index) {
+            if !self.is_awake(owner) {
+                self.doze(index);
+            }
+            return;
+        }
         let away = self.live.get(&index).is_some_and(|mob| {
             mob.dead_since_ms.is_none()
                 && self.spawn_of(index).is_some_and(|spawn| {
@@ -3416,11 +3464,16 @@ impl Mobs {
             self.make_anew_at_home(index);
             return;
         }
+        self.doze(index);
+        self.unsummon(index);
+    }
+
+    /// Mob `index` thinks no more until it wakes.
+    fn doze(&mut self, index: u32) {
         if let Some(mob) = self.live.get_mut(&index) {
             mob.awake = false;
             self.awake.remove(&index);
             self.slept.push(mob_entity(index));
-            self.unsummon(index);
         }
     }
 
@@ -3638,6 +3691,13 @@ impl Mobs {
         if counts {
             mob.awake = true;
             self.awake.insert(index);
+            // a hit on what hangs on a mob starts the fight of the mob
+            if let Some(owner) = self.owner_of_hung(index)
+                && self.target(owner).is_none()
+                && self.invulnerable(owner).is_none()
+            {
+                self.provoke(owner, attacker, now_ms);
+            }
         }
         counts
     }
@@ -3652,11 +3712,14 @@ impl Mobs {
         }
     }
 
-    /// The dead world and GM mobs whose corpse is still shown, with when they died.
+    /// The dead world and GM mobs whose corpse is still shown, with when they died. what hangs on a
+    /// mob goes with the body of that.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.live.iter().filter_map(|(index, mob)| {
             let died_ms = mob.dead_since_ms.filter(|_| !mob.buried)?;
-            (!self.personal.contains_key(index)).then(|| (mob_entity(*index), died_ms))
+            let is_free =
+                !self.personal.contains_key(index) && self.owner_of_hung(*index).is_none();
+            is_free.then(|| (mob_entity(*index), died_ms))
         })
     }
 

@@ -7,7 +7,7 @@
 //! entity in the slice (the invasion cannons' 7.25 m ahead and 8.85 m up), raised by
 //! `m_defaultFireAngleDeg`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nw_ai::data::{
     DelayedEvent, Launcher, LauncherField, LauncherHit, LauncherImpact, LauncherShot, OwnLauncher,
@@ -34,7 +34,7 @@ use super::{
 use crate::collision::{CollisionFilters, SliceEntities};
 use crate::error::ToolError;
 use crate::player_attacks::{ammo_slice, slice_flight};
-use crate::slice_states::{LINKED, TRANSFORM_LINK};
+use crate::slice_states::{ComponentClass, LINKED, TRANSFORM_LINK, TRANSFORM_LINK_CHILD};
 use crate::source::GameSource;
 use crate::war_forts::{DAMAGE_VOLUME, EXPLOSION, SPHERE_SHAPE, Slice, damage_of, index_of};
 
@@ -213,54 +213,80 @@ pub(crate) fn metres(place: [f64; 3]) -> [f32; 3] {
     place.map(|along| along as f32)
 }
 
-/// The slices of `spawns` that are things with a networked tag, by path; a creature and the point
-/// spawner of one are none (`ancientguardian_mage_named_09fl06` brings three panthers). One that
-/// does not read is listed in the report.
-pub(super) fn tagged_slices<'a>(
+/// what a slice that a creature brings is
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OwnSlice {
+    is_creature: bool,
+    /// as [`OwnLink::stays_on_body`]
+    stays_on_body: bool,
+}
+
+/// The slices of `spawns` that are things with a networked tag, or creatures that hang on a joint,
+/// by path. a creature that stands by itself and the point spawner of one are none
+/// (`ancientguardian_mage_named_09fl06` brings three panthers). One that does not read is listed in
+/// the report.
+pub(super) fn own_slices<'a>(
     source: &GameSource,
     spawns: impl Iterator<Item = &'a OwnSpawn>,
     report: &mut AiDataReport,
-) -> Result<BTreeSet<String>, ToolError> {
+) -> Result<BTreeMap<String, OwnSlice>, ToolError> {
     let paths = spawns.map(|spawn| spawn.slice.path.clone()).collect();
     Ok(slices(source, paths, report)?
         .into_iter()
-        .filter(|(_, slice)| is_tagged_thing(&slice.root))
-        .map(|(path, _)| path)
+        .filter_map(|(path, slice)| Some((path, own_slice(&slice.root)?)))
         .collect())
 }
 
-fn is_tagged_thing(root: &Element) -> bool {
-    let lives = [ALC, POINT_SPAWNER_TYPE];
-    !nw_tags(root).is_empty()
-        && lives
-            .iter()
-            .all(|class| components_of(root, class).is_empty())
+fn own_slice(root: &Element) -> Option<OwnSlice> {
+    let has = |class: ComponentClass| !components_of(root, &class).is_empty();
+    let hangs = slice_parts(root)
+        .into_iter()
+        .find(|part| part.class == TRANSFORM_LINK_CHILD);
+    let is_creature = has(ALC);
+    let is_own = if is_creature {
+        hangs.is_some()
+    } else {
+        !has(POINT_SPAWNER_TYPE) && !nw_tags(root).is_empty()
+    };
+    is_own.then(|| OwnSlice {
+        is_creature,
+        stays_on_body: hangs.is_some_and(|part| !part.flag("m_destroySelfWithParentDeath")),
+    })
 }
 
-/// Those of `spawns` that are one of `launchers` or one of the slices `tagged`, each with its link.
+/// Those of `spawns` that are one of `launchers` or one of the slices `things`, each with the place
+/// of its joint.
 ///
 /// Observed: Isabella's slice has one area spawner that comes on with her, with three places and
 /// the cannon of the dynasty shipyard, and retail (recordings 857, 957, 964) showed three cannons
 /// from the start of her fight.
 pub(super) fn own_launchers(
-    spawns: &[(OwnSpawn, Option<OwnLink>)],
+    spawns: &[(OwnSpawn, Option<[f32; 3]>)],
     launchers: &[SliceLauncher],
-    tagged: &BTreeSet<String>,
+    things: &BTreeMap<String, OwnSlice>,
     decoder: &mut TreeDecoder,
 ) -> Vec<OwnLauncher> {
     spawns
         .iter()
-        .filter_map(|(spawn, link)| {
+        .filter_map(|(spawn, joint)| {
             let launcher = launchers.iter().find(|one| one.asset == spawn.slice.guid);
-            let path = launcher
-                .map(|one| &one.path)
-                .or_else(|| tagged.get(&spawn.slice.path))?;
+            let own = things.get(&spawn.slice.path);
+            let is_creature = own.is_some_and(|own| own.is_creature);
+            if launcher.is_none() && (own.is_none() || is_creature && joint.is_none()) {
+                return None;
+            }
+            let link = spawn.hook.as_ref().zip(*joint);
             Some(OwnLauncher {
-                slice: decoder.intern(path),
+                slice: decoder.intern(launcher.map_or(&spawn.slice.path, |one| &one.path)),
                 at: spawn.at,
                 yaw_rad: spawn.yaw_rad,
                 scale: spawn.scale,
-                link: *link,
+                link: link.map(|(hook, body)| OwnLink {
+                    index: hook.index,
+                    body,
+                    stays_on_body: own.is_some_and(|own| own.stays_on_body),
+                }),
+                creature: is_creature.then_some(spawn.slice.guid),
             })
         })
         .collect()
@@ -712,21 +738,83 @@ mod tests {
         assert!(link(false).is_empty());
     }
 
+    /// a slice with a tag and with the component `class` when there is one; `dies_with_owner` of one
+    /// that hangs on a joint
+    fn tagged(class: Option<[u8; GUID_LEN]>, dies_with_owner: Option<bool>) -> Element {
+        let tag = element("element", b"FireNaga_Target", Vec::new());
+        let tags = element(NW_TAGS, &[], vec![tag]);
+        let own = class.map(|class| component(class, 0, Vec::new()));
+        let hangs = dies_with_owner.map(|dies| {
+            let field = flag("m_destroySelfWithParentDeath", dies);
+            component(TRANSFORM_LINK_CHILD, 0, vec![field])
+        });
+        let parts = [component(NW_TAG_COMPONENT_TYPE, 0, vec![tags])];
+        slice_of(vec![(
+            ROOT,
+            true,
+            parts.into_iter().chain(own).chain(hangs).collect(),
+        )])
+    }
+
     #[test]
-    fn a_creature_and_a_spawner_of_one_are_no_things() {
-        let slice = |class: Option<[u8; GUID_LEN]>| {
-            let tag = element("element", b"FireNaga_Target", Vec::new());
-            let tags = element(NW_TAGS, &[], vec![tag]);
-            let tagged = component(NW_TAG_COMPONENT_TYPE, 0, vec![tags]);
-            let own = class.map(|class| component(class, 0, Vec::new()));
-            slice_of(vec![(
-                ROOT,
-                true,
-                own.into_iter().chain([tagged]).collect(),
-            )])
+    fn a_creature_that_stands_and_a_spawner_of_one_are_no_own_things() {
+        let thing = own_slice(&tagged(None, None)).expect("a thing");
+        assert!(!thing.is_creature && !thing.stays_on_body);
+        assert_eq!(own_slice(&tagged(Some(ALC), None)), None);
+        assert_eq!(own_slice(&tagged(Some(POINT_SPAWNER_TYPE), None)), None);
+    }
+
+    /// the focus of the mammoth goes as he dies (937, 971), the flower of the broodmother stays on
+    /// her body (981, 999, 1018), and so do the eyes of the leviathan (404, 1028)
+    #[test]
+    fn a_creature_on_a_joint_comes_with_its_owner() {
+        const PLACE: [f32; 3] = [0.0, 0.34, 7.24];
+        let own = |class, dies| own_slice(&tagged(class, Some(dies))).expect("it hangs");
+        let (focus, flower) = (own(Some(ALC), true), own(Some(ALC), false));
+        assert!(focus.is_creature && !focus.stays_on_body);
+        assert!(flower.is_creature && flower.stays_on_body);
+        let eye = own(None, false);
+        assert!(!eye.is_creature && eye.stays_on_body);
+
+        let spawn = OwnSpawn {
+            slice: AssetRef {
+                guid: VENT_ASSET,
+                path: VENT.to_owned(),
+            },
+            at: [0.0; 3],
+            yaw_rad: 0.0,
+            scale: None,
+            hook: Some(Hook {
+                index: 0,
+                attachment: "FocusAttach".to_owned(),
+            }),
         };
-        assert!(is_tagged_thing(&slice(None)));
-        assert!(!is_tagged_thing(&slice(Some(ALC))));
-        assert!(!is_tagged_thing(&slice(Some(POINT_SPAWNER_TYPE))));
+        let things = BTreeMap::from([(VENT.to_owned(), focus)]);
+        let brings = |spawn: OwnSpawn, joint| {
+            own_launchers(&[(spawn, joint)], &[], &things, &mut TreeDecoder::default())
+        };
+        let hung = brings(spawn.clone(), Some(PLACE));
+        let [hung] = hung.as_slice() else {
+            panic!("one creature: {hung:?}");
+        };
+        assert_eq!(hung.creature, Some(VENT_ASSET));
+        assert_eq!(
+            hung.link,
+            Some(OwnLink {
+                index: 0,
+                body: PLACE,
+                stays_on_body: false,
+            })
+        );
+        assert_eq!(
+            brings(
+                OwnSpawn {
+                    hook: None,
+                    ..spawn
+                },
+                None
+            ),
+            []
+        );
     }
 }

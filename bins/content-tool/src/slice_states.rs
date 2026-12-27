@@ -92,6 +92,8 @@ pub const MARKER: ComponentClass = uuid(0x9802_1a39_d35a_423d_bdcd_86aa_c61c_620
 pub const TEMPORARY_AFFILIATION: ComponentClass = uuid(0x171f_a882_c8af_41df_bd19_09cb_bfeb_1c1c);
 /// The transform link component: the slices that hang on joints of the creature (member class 5980).
 pub const TRANSFORM_LINK: ComponentClass = uuid(0x7f24_ebe2_1729_4d59_9ef1_937d_d5bf_7654);
+/// what hangs on a joint of another entity (`Javelin::TransformLinkChildComponent`)
+pub const TRANSFORM_LINK_CHILD: ComponentClass = uuid(0x96e1_730a_ad0f_4aa6_a198_cb28_f771_7d66);
 /// The joints of a transform link, and the attachment and the slice of each.
 pub(crate) const LINKED: &str = "m_attachmentDatas";
 

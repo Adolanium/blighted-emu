@@ -327,7 +327,7 @@ impl SimWorld {
             let pose = MobPose {
                 position,
                 fighting: self.mobs.fighting(entity).unwrap_or(false),
-                dead: state.health == 0,
+                dead: state.health == 0 || self.mobs.died_ms(entity).is_some(),
                 target,
                 phase_two: self.mobs.phase_two(entity).is_some(),
                 tree: tree_pose(

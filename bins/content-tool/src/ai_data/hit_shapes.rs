@@ -119,11 +119,15 @@ impl HitBody<'_> {
     }
 
     /// where the attachment `name` of the character is as the body starts to play `played`, in the
-    /// creature's root space, metres
+    /// creature's root space, metres. a name of no attachment is that of a joint: the flower of the
+    /// hercyne broodmother hangs on `flower_c0_0_jnt`
     pub(super) fn attachment_at(&self, name: &str, played: PlayedClip<'_>) -> Option<Vec3> {
-        let hook = self.caster.definition.bone_attachment(name)?;
-        let offset = hook.relative.translation;
-        let clip = joint_clip(hook.bone.as_deref()?, offset, [0.0; 3], POINT_M);
+        let (joint, offset) = match self.caster.definition.bone_attachment(name) {
+            Some(hook) => (hook.bone.as_deref()?, hook.relative.translation),
+            None => (name, [0.0; 3]),
+        };
+        self.caster.skeleton.joint(joint)?;
+        let clip = joint_clip(joint, offset, [0.0; 3], POINT_M);
         Some(self.starts(&clip, &[played])?.translation)
     }
 

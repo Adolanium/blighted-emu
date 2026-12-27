@@ -225,6 +225,9 @@ pub struct OwnLauncher {
     pub scale: Option<f32>,
     /// how it hangs on the creature; `None` for one that stands
     pub link: Option<OwnLink>,
+    /// the slice asset of one that is a creature: the focus of the mammoth of First Light, the
+    /// flower and the ooze of the hercyne broodmother
+    pub creature: Option<[u8; 16]>,
 }
 
 /// How a thing hangs on a joint of the creature that brought it (`TransformLinkComponent`). its own
@@ -235,6 +238,9 @@ pub struct OwnLink {
     pub index: u32,
     /// where its body is in the space of the creature, metres
     pub body: [f32; 3],
+    /// it stays on the dead body of the creature and goes with that (`m_destroySelfWithParentDeath`
+    /// is off): the flower of the broodmother, not her ooze
+    pub stays_on_body: bool,
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs

@@ -127,6 +127,8 @@ pub struct OwnThing {
     pub scale: Option<f32>,
     /// how it hangs on the mob, its body in the frame of the mob
     pub link: Option<OwnLink>,
+    /// the slice asset of one that is a creature
+    pub creature: Option<[u8; ASSET_ID_LEN]>,
 }
 
 /// An object as the trees see it.
@@ -395,6 +397,7 @@ impl Mobs {
                     body: grown(link.body),
                     ..link
                 }),
+                creature: own.creature,
             })
             .collect()
     }
@@ -1024,6 +1027,7 @@ mod tests {
             yaw_rad: 0.5,
             scale: None,
             link: None,
+            creature: None,
         }];
         let looks = LookAssets::from([(lowercase_crc32(TEST_MOB), CANNON)]);
         let west = std::f32::consts::FRAC_PI_2;
@@ -1064,10 +1068,12 @@ mod tests {
             yaw_rad: 0.0,
             scale,
             link,
+            creature: None,
         };
         let link = OwnLink {
             index: 2,
             body: VENT,
+            stays_on_body: false,
         };
         data.archetypes[0].own_launchers = vec![
             own(VENT, None, None),

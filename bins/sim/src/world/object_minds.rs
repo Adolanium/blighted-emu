@@ -9,6 +9,7 @@
 //! Observed (recordings 857, 957 and 964): three cannons stand from the start of Isabella's
 //! fight to its end.
 
+use nw_messages::{RAW_ID_LEN, raw_id_of_entity};
 use nw_sim_core::Position;
 use nw_world::dungeon_scripts::StandingMark;
 
@@ -83,7 +84,9 @@ impl SimWorld {
     /// what the slice of the new mob `mob` sets up stands or hangs on it.
     ///
     /// Observed: three eyes come 34 to 82 ms after each arm of the leviathan (404), at the place and
-    /// the level of the arm; a vent and its target come 0 to 165 ms after the fire naga (581).
+    /// the level of the arm; a vent and its target come 0 to 165 ms after the fire naga (581). the
+    /// focus of the mammoth and the flower of the broodmother are creatures
+    /// ([`crate::mobs::Mobs::hang_creature`]).
     pub(super) fn set_up_own_things(&mut self, mob: u64) {
         let things = self.mobs.own_things(mob);
         let stand = things
@@ -95,6 +98,16 @@ impl SimWorld {
 
     /// `own` of the slice of `mob` stands or hangs on it: its number
     fn set_up_own_thing(&mut self, mob: u64, own: &OwnThing) -> Option<u64> {
+        if own.creature.is_some() {
+            let creature = self.mobs.hang_creature(mob, own, self.last_now_ms);
+            tracing::debug!(
+                mob,
+                slice = own.slice,
+                ?creature,
+                "a creature hangs on a mob"
+            );
+            return creature;
+        }
         let place = [own.at.x, own.at.y, own.at.z];
         let yaw_deg = own.yaw_rad.to_degrees();
         let thing = self.spawn_tree_object(&own.slice, place, yaw_deg, Some(mob));
@@ -125,8 +138,7 @@ impl SimWorld {
         if let Some(last) = hung.iter().map(|(joint, _)| *joint).max() {
             let mut ids = vec![None; last + 1];
             for (joint, thing) in hung {
-                let card = thing.and_then(|thing| self.encounter_objects.card_id_of(thing));
-                ids[joint] = card.map(|(id, _)| id);
+                ids[joint] = thing.and_then(|thing| self.card_id_of_own(thing));
             }
             let changes = old.map_or(0, |old| old.changes + 1);
             self.mob_links.insert(mob, MobLinks { ids, changes });
@@ -134,6 +146,13 @@ impl SimWorld {
         if !stand.is_empty() {
             self.own_things.insert(mob, stand);
         }
+    }
+
+    /// the id on the card of the own thing or creature `own` of a mob
+    fn card_id_of_own(&self, own: u64) -> Option<[u8; RAW_ID_LEN]> {
+        let card = self.encounter_objects.card_id_of(own);
+        card.map(|(id, _)| id)
+            .or_else(|| self.mobs.get(own).map(|_| raw_id_of_entity(own)))
     }
 
     /// mob `mob` was reset: new ones take the place of its own things that a hit or a signal
@@ -145,8 +164,11 @@ impl SimWorld {
     pub(super) fn renew_own_things(&mut self, mob: u64) {
         let things = self.mobs.own_things(mob);
         let mut stand = self.own_things.get(&mob).cloned().unwrap_or_default();
-        let is_changed =
-            |thing: &u64| self.encounter_objects.was_hurt(*thing) || self.has_signal_thing(*thing);
+        let is_changed = |thing: &u64| {
+            self.encounter_objects.was_hurt(*thing)
+                || self.has_signal_thing(*thing)
+                || self.mobs.was_hurt(*thing)
+        };
         let changed: Vec<usize> = (0..stand.len().min(things.len()))
             .filter(|at| stand[*at].as_ref().is_some_and(is_changed))
             .collect();
@@ -156,6 +178,7 @@ impl SimWorld {
         for at in changed {
             if let Some(old) = stand[at] {
                 self.encounter_objects.remove(old);
+                self.mobs.dismiss(old);
             }
             stand[at] = self.set_up_own_thing(mob, &things[at]);
         }
@@ -204,7 +227,9 @@ impl SimWorld {
     /// what the slice of mob `mob` set up goes with it
     pub(super) fn take_own_things_of(&mut self, mob: u64) {
         self.mob_links.remove(&mob);
-        self.own_things.remove(&mob);
+        for own in self.own_things.remove(&mob).into_iter().flatten().flatten() {
+            self.mobs.dismiss(own);
+        }
         for entity in self.mobs.objects_of(mob) {
             self.encounter_objects.remove(entity);
         }
@@ -225,9 +250,11 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use nw_ai::data::{OwnLauncher, OwnLink};
+    use nw_ai::data::{Creature, OwnLauncher, OwnLink};
+    use nw_formats::objectstream::lowercase_crc32;
 
     use super::super::encounter_roots::EncounterObjects;
     use super::super::encounter_roots::tests::{EYE_SLICE, eye_table};
@@ -235,6 +262,7 @@ mod tests {
     use super::super::tests::{NOW, test_spawn};
     use super::*;
     use crate::combat::test_support::{TEST_MOB, test_source};
+    use crate::mob_ai::SliceVitals;
     use crate::mob_ai::test_support::{test_ai_data, test_ai_with};
     use crate::mobs::mob_entity;
 
@@ -253,7 +281,9 @@ mod tests {
             link: Some(OwnLink {
                 index,
                 body: [0.0, 1.0, 3.5],
+                stays_on_body: true,
             }),
+            creature: None,
         };
         data.archetypes[0].own_launchers = (0..EYES).map(eye).collect();
         let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
@@ -302,5 +332,61 @@ mod tests {
         world.renew_own_things(arm);
         assert_eq!(eyes(&world), after, "a second reset finds them whole");
         assert_eq!(world.mob_links[&arm].changes, 1);
+    }
+
+    /// retail (999, a wipe): the new broodmother came with a new, whole flower; her joint names it
+    #[test]
+    fn a_creature_on_a_joint_is_on_the_card_and_whole_after_the_reset() {
+        const FLOWER: [u8; 16] = [0xb8; 16];
+        let mother = mob_entity(0);
+        let mut data = test_ai_data();
+        let slice = data.intern("slices/flower.dynamicslice");
+        let archetype = u32::try_from(data.archetypes.len()).expect("a few");
+        data.archetypes.push(data.archetypes[0].clone());
+        data.creatures.push(Creature {
+            asset: FLOWER,
+            archetype,
+        });
+        data.archetypes[0].own_launchers = vec![OwnLauncher {
+            slice,
+            at: [0.0; 3],
+            yaw_rad: 0.0,
+            scale: None,
+            link: Some(OwnLink {
+                index: 0,
+                body: [-0.15, -0.7, 2.92],
+                stays_on_body: true,
+            }),
+            creature: Some(FLOWER),
+        }];
+        let rows = [(lowercase_crc32(TEST_MOB), FLOWER, true)];
+        let ai = test_ai_with(data, &[TEST_MOB])
+            .with_slice_vitals(SliceVitals::of(rows, HashMap::new()));
+        let mut world = world_with_ai(test_source(), test_spawn(MOB_AT.x), Arc::new(ai));
+        world.set_up_own_things(mother);
+        let flower = |world: &SimWorld| world.own_things[&mother][0].expect("a flower");
+        let first = flower(&world);
+        assert_eq!(
+            world.mob_links[&mother].ids,
+            [Some(raw_id_of_entity(first))]
+        );
+
+        world.renew_own_things(mother);
+        assert_eq!(flower(&world), first, "a whole one stays");
+        let mob = world.mobs.get_mut(first).expect("the flower");
+        mob.health.take(1);
+        world.renew_own_things(mother);
+        let second = flower(&world);
+        assert_ne!(second, first);
+        assert!(world.mobs.get(first).is_none());
+        assert!(!world.mobs.was_hurt(second));
+        assert_eq!(
+            world.mob_links[&mother].ids,
+            [Some(raw_id_of_entity(second))]
+        );
+        assert_eq!(world.mob_links[&mother].changes, 1);
+
+        world.take_own_things_of(mother);
+        assert!(world.mobs.get(second).is_none());
     }
 }

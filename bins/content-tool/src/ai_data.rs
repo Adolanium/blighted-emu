@@ -35,9 +35,9 @@ use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
     Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EntityTrigger,
     FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
-    OutOfReach, OwnLink, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice,
-    RangedAttack, RangedAttackStream, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SliceTriggerRef,
-    TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
+    RangedAttackStream, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SliceTriggerRef, TagActivity,
+    TagCase, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -92,8 +92,8 @@ use self::beams::{SliceBeam, slice_beams};
 use self::brought::{brought_things, comes_with, hit_thing, landing_thing};
 use self::hit_shapes::{BodyKey, HitBodies, HitBody, HitShapes, damage_fragments, fragment_start};
 use self::launchers::{
-    LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_spawns,
-    tagged_slices,
+    LAUNCHER_SLICES, OwnSpawn, ShotNames, SliceLauncher, launchers, own_launchers, own_slices,
+    own_spawns,
 };
 use self::targeting::targeting_profiles;
 
@@ -102,7 +102,12 @@ use self::targeting::targeting_profiles;
 ///
 /// Observed (404): the lines of sight of the 16 hits on the eyes of both arms pass 0.4 m from the
 /// eyes of its first pose, 0.8 m at the most; they pass 13 m from those of the bind pose.
-const HANGING_FRAGMENT: &str = "Tethered_Idle";
+///
+/// A creature without it hangs its things as it stands in a fight. Observed (retail, in the frame of
+/// the owner in `Combat_Idle`: right, forward, up): the focus of the mammoth of First Light at (0.0,
+/// 0.34, 7.24) (937, 971), the flower of the hercyne broodmother at (-0.15, -0.7, 2.92) (981, 999,
+/// 1018); in her `Intro_Idle` it is 5.6 m behind her and 15.3 m up.
+const HANGING_FRAGMENTS: [&str; 2] = ["Tethered_Idle", "Combat_Idle"];
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
 pub const DEFAULT_SERVER_PAK: &str = "local-data/server-pak/Server.pak";
@@ -2164,7 +2169,7 @@ pub fn build_ai_data(
                 .filter(|slice| slice.own_spawns.iter().any(|spawn| spawn.hook.is_some()))
                 .filter_map(|slice| adbs.get(slice.animation_database.as_ref()?))
                 .flat_map(|database| &database.fragments)
-                .filter(|fragment| fragment.name == HANGING_FRAGMENT),
+                .filter(|fragment| HANGING_FRAGMENTS.contains(&fragment.name.as_str())),
         )
         .flat_map(|fragment| fragment.anim_layers.iter().flatten())
         .map(|clip| clip.name.to_lowercase())
@@ -2184,7 +2189,7 @@ pub fn build_ai_data(
     let mut grids: Vec<Grid> = Vec::new();
     let mut grid_index: HashMap<GridKey, u32> = HashMap::new();
     let mut archetypes: Vec<Archetype> = Vec::new();
-    let mut spawns_of: Vec<Vec<(OwnSpawn, Option<OwnLink>)>> = Vec::new();
+    let mut spawns_of: Vec<Vec<(OwnSpawn, Option<[f32; 3]>)>> = Vec::new();
     let mut archetype_of_slice: HashMap<String, u32> = HashMap::new();
     for (path, slice) in &slices {
         let weapon_adb = weapon_adbs.get(path);
@@ -2356,25 +2361,27 @@ pub fn build_ai_data(
         );
         archetypes.push(archetype);
         let body = hit_bodies.body(&body_key);
-        let hangs = database(&adbs, slice.animation_database.as_deref())
-            .and_then(|(_, adb)| fragment_start(adb, HANGING_FRAGMENT, &lengths, &roots));
+        let hangs = database(&adbs, slice.animation_database.as_deref()).and_then(|(_, adb)| {
+            HANGING_FRAGMENTS
+                .iter()
+                .find_map(|fragment| fragment_start(adb, fragment, &lengths, &roots))
+        });
         let mut spawns = Vec::new();
         for spawn in &slice.own_spawns {
-            let link = spawn.hook.as_ref().map(|hook| {
+            let place = spawn.hook.as_ref().map(|hook| {
                 let (clip, file) = hangs.as_ref()?;
-                let at = body
-                    .as_ref()?
-                    .attachment_at(&hook.attachment, (clip, *file))?;
-                Some(OwnLink {
-                    index: hook.index,
-                    body: at,
-                })
+                body.as_ref()?
+                    .attachment_at(&hook.attachment, (clip, *file))
             });
-            match link {
+            match place {
                 None => spawns.push((spawn.clone(), None)),
-                Some(Some(link)) => spawns.push((spawn.clone(), Some(link))),
+                Some(Some(at)) => spawns.push((spawn.clone(), Some(at))),
                 Some(None) => {
-                    let reason = format!("no {HANGING_FRAGMENT}: nothing hangs on it");
+                    let joint = spawn.hook.as_ref().map(|hook| hook.attachment.as_str());
+                    let reason = format!(
+                        "no place for {} in {HANGING_FRAGMENTS:?}: nothing hangs on it",
+                        joint.unwrap_or_default()
+                    );
                     report.skipped.insert(format!("{path}: links"), reason);
                 }
             }
@@ -2389,9 +2396,9 @@ pub fn build_ai_data(
     };
     let launchers = launchers(source, &names, &filters, &mut decoder, &mut report)?;
     let all_spawns = spawns_of.iter().flatten().map(|(spawn, _)| spawn);
-    let tagged = tagged_slices(source, all_spawns, &mut report)?;
+    let things = own_slices(source, all_spawns, &mut report)?;
     for (archetype, spawns) in archetypes.iter_mut().zip(&spawns_of) {
-        archetype.own_launchers = own_launchers(spawns, &launchers, &tagged, &mut decoder);
+        archetype.own_launchers = own_launchers(spawns, &launchers, &things, &mut decoder);
     }
     let damage_table_rows = table_rows(&mut decoder, tables.into_values());
     for archetype in &mut archetypes {

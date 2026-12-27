@@ -5608,6 +5608,12 @@ impl TreeMind {
         self.state.turned = true;
     }
 
+    /// its owner carried it: its home is at `home` and it faces `yaw`
+    pub const fn carried(&mut self, home: Position, yaw: f32) {
+        self.state.spawn = home;
+        self.face(yaw);
+    }
+
     /// Whether it faces another way than north: its spawner does, or it turned or moved since its
     /// spawn.
     pub const fn turned(&self) -> bool {
