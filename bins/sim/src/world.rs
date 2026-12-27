@@ -3627,6 +3627,7 @@ impl SimWorld {
             .map(|(player, body, _)| Seen {
                 entity: player.number,
                 position: body.motion.position(),
+                facing: player.body_facing(),
             });
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
         let next_door = ghosts
@@ -3640,6 +3641,7 @@ impl SimWorld {
             .map(|ghost| Seen {
                 entity: ghost.entity,
                 position: ghost.position,
+                facing: ghost.player.as_ref().and_then(|player| player.facing),
             });
         own.chain(next_door).collect()
     }

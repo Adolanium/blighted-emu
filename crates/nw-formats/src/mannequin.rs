@@ -1003,6 +1003,15 @@ impl GridList {
     pub fn names(&self, name: &str) -> bool {
         self.aliased.iter().any(|action| action.name == name)
     }
+
+    /// Whether the creature may play action `name`: its `<AliasMap>` names it in any case, as
+    /// `FUN_142a4f6c0` compares. Observed (retail): the cryptkeepers played
+    /// `GraveDigger_WalkBackFar` 29 times, which their grid writes `Gravedigger_WalkBackFar`.
+    pub fn plays(&self, name: &str) -> bool {
+        self.aliased
+            .iter()
+            .any(|action| action.name.eq_ignore_ascii_case(name))
+    }
 }
 
 /// The names of `list`, split at `separator`, trimmed, the empty ones left out.
@@ -2020,6 +2029,28 @@ impl ValueCompare {
             Self::Below => value < limit,
             Self::AtMost => value <= limit,
             Self::Equal => value == limit,
+        }
+    }
+
+    /// Whether `value` compares with `limit` so in the client's value tests. Observed (slot 18
+    /// of each test's vtable: `IfStaminaValue` `FUN_142c4d6c0`, `IfManaValue` `FUN_142c36250`,
+    /// `IfHealthPercentage` `FUN_142c24650`, `IfOnRoad` `FUN_142c41000`, `IfMountStamina`
+    /// `FUN_142c3b070`, `IfGritValue` `FUN_142c1daf0`): each compares in `f32` within
+    /// [`f32::EPSILON`] (`DAT_147f41070`): `Equal` is `|value - number| <= eps`, `LessThan`
+    /// `value < number - eps`, `LessThanOrEqual` `value < number + eps`, `GreaterThan`
+    /// `number + eps < value`, `GreaterThanOrEqual` `number - eps < value` (the `Equal` of
+    /// `IfHealthPercentage` leaves out its two bounds: no other value differs). So a stamina
+    /// share of 0.999999 is not `Equal 1.00`, and a share of 0.004 is not
+    /// `LessThanOrEqual 0.00`. `IfAmmoLoaded` (`FUN_142bed070`) compares whole counts, which
+    /// this rule compares the same.
+    #[must_use]
+    pub fn holds_value(self, value: f32, limit: f32) -> bool {
+        match self {
+            Self::Equal => (value - limit).abs() <= f32::EPSILON,
+            Self::Below => value < limit - f32::EPSILON,
+            Self::AtMost => value < limit + f32::EPSILON,
+            Self::Above => limit + f32::EPSILON < value,
+            Self::AtLeast => limit - f32::EPSILON < value,
         }
     }
 }

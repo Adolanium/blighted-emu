@@ -33,6 +33,9 @@
 //! - `Spawn_Pos`, `Last_Damage_Pos`, `Full_Body_Reaction`, `Waypoint_Pos`, `Waypoint_Duration`.
 //! - `Passive`: the slice's `Is_Passive` (Inferred: the boar's `IsPassive?` branch reads
 //!   `Passive`, its slice sets `Is_Passive`).
+//! - `Orientation_Delta`: the turn from the mob's facing to the target's, in degrees (0: both face
+//!   the same way).
+//! - `Minion_Count`: the living mobs that its own tree called.
 //! - Every other engine key is not set: its value is Unknown, and the trees then read their
 //!   fallback or the slice config (for example `Leash_Time_Limit`: the cvar values are Unknown,
 //!   so the leash takes the branch without a time limit).
@@ -44,7 +47,7 @@ mod called_beetle;
 mod walk_start;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use nw_content::player_attacks::ShapePath;
@@ -53,26 +56,29 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, FragmentVariant, Hearing, HitFacts,
-    MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
+    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectActivity, FragmentVariant,
+    Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, ProcWindow,
+    SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
     EntityQueryParams, NodeId, NodeKind, PositionType, SelectPositionParams, TagOperation,
 };
 use nw_ai::rng::Rng48;
-use nw_ai::value::{Blackboard, KeyId, NameId, Param, Value};
+use nw_ai::value::{Blackboard, Condition as FactTest, KeyId, NameId, Param, Value};
 use nw_content::combat::{MobGuard, PLAIN_SCALE, StealthSenses};
 use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
+use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_REACH_M, Leg, MAX_STEP_DOWN_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan,
     PathPool, WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
+    walled,
 };
 use nw_sim_core::{
     CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
@@ -112,6 +118,14 @@ const HEARING_SAMPLE_MS: u64 = 500;
 /// last reachable answer; the player rule (memory "mob chase fallback") is never to drop a close
 /// player. Design choice: the immediate vicinity ([`IMMEDIATE_VICINITY_M`]).
 const CLOSE_TARGET_M: f32 = IMMEDIATE_VICINITY_M;
+/// How late a mob knows its target's place, ms: its tree reads the distance and the angle to the
+/// place the target had this long ago. Observed (23 kinds of retail mobs whose tree runs beyond a
+/// limit and fights within it, 2,271 choices after an attack): a player who had stepped over the
+/// limit less than 0.25 s before was never run after (0 of 46, then 2 of 60), one who had done so
+/// 0.6 s before was, as often as one farther out. The age that sorts the choices best is 0.3 s, in
+/// each half of the recordings, and for the player who recorded as for the others (findings
+/// `2026-12-26-mob-trees-against-the-client.md`, section 17). Unknown: how retail does it.
+const SEEN_LATE_MS: u64 = 300;
 /// Longest time one AI step may move a mob, so a stalled tick never makes it jump (our
 /// engineering limit).
 const MAX_STEP_MS: u64 = 1_000;
@@ -502,6 +516,9 @@ pub struct MobAi {
     body_radii: Vec<f32>,
     /// The orders that the named clips call ([`called_orders`]).
     called_orders: HashMap<NameId, u32>,
+    /// For each archetype, the moves of its own of its grid ([`CageAction::own_move`]), in the
+    /// grid's order.
+    own_moves: Vec<Vec<u32>>,
 }
 
 impl MobAi {
@@ -565,6 +582,12 @@ impl MobAi {
                 *radius = Some(radius.map_or(kind, |known| known.min(kind)));
             }
         }
+        let own_moves = runtime
+            .data()
+            .archetypes
+            .iter()
+            .map(|arch| own_moves_of(runtime.data(), arch))
+            .collect();
         Self {
             runtime,
             names,
@@ -578,6 +601,7 @@ impl MobAi {
                 .into_iter()
                 .map(|radius| radius.unwrap_or(MOB_BODY.radius_m))
                 .collect(),
+            own_moves,
         }
     }
 
@@ -719,7 +743,8 @@ impl MobAi {
             .named(name?)
     }
 
-    /// The actions of archetype `archetype`'s grid that the engine starts by their condition.
+    /// The actions of archetype `archetype`'s grid that the engine starts by their condition, but
+    /// its own moves ([`Self::own_moves`]).
     fn engine_started(&self, archetype: u32) -> Vec<u32> {
         let data = self.data();
         self.arch(archetype)
@@ -731,10 +756,18 @@ impl MobAi {
                     .filter(|action| {
                         data.cage_actions
                             .get(*action as usize)
-                            .is_some_and(|cage| cage.activation.is_some())
+                            .is_some_and(|cage| cage.activation.is_some() && !cage.own_move)
                     })
                     .collect()
             })
+    }
+
+    /// The moves of its own ([`CageAction::own_move`]) of archetype `archetype`, in the order of
+    /// its grid.
+    fn own_moves(&self, archetype: u32) -> &[u32] {
+        self.own_moves
+            .get(archetype as usize)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The action of archetype `archetype`'s grid whose alias is `alias`.
@@ -1660,14 +1693,16 @@ impl HeldEffects {
     }
 }
 
-/// Those a mob's tree can act on in one step, and the mob's own entity.
-#[derive(Debug, Clone, Copy)]
+/// Those a mob's tree can act on in one step, the mob's own entity and the ground under them.
+#[derive(Clone, Copy)]
 struct Others<'a> {
     entity: u64,
     /// The living players near it ([`Surroundings::seen`]).
     seen: &'a [Seen],
     /// The living mobs ([`Surroundings::mobs`]).
     mobs: &'a [NearMob],
+    /// The level's ground; `None` in a step of the engine's own actions.
+    ground: Option<&'a (dyn Ground + Sync)>,
 }
 
 impl Others<'_> {
@@ -1676,6 +1711,7 @@ impl Others<'_> {
         entity: 0,
         seen: &[],
         mobs: &[],
+        ground: None,
     };
 }
 
@@ -1737,6 +1773,8 @@ pub struct TreeMind {
 #[derive(Debug, Clone)]
 struct MindState {
     archetype: u32,
+    /// How many of the mobs its tree spawned still live.
+    minions: u32,
     /// The body radius of its walk map ([`MobAi::body_radius_m`]).
     body_radius_m: f32,
     spawn: Position,
@@ -1783,6 +1821,8 @@ struct MindState {
     trail: Vec<Position>,
     target: Option<u64>,
     target_at: Option<Position>,
+    /// Where its target stood when, back to the place it knows now ([`SEEN_LATE_MS`]).
+    target_places: VecDeque<(u64, Position)>,
     threat: Threat,
     /// Its group gave it a target to take ([`TreeMind::share_target`]): a target taken so is
     /// not shared on ([`Thought::acquired`]).
@@ -1833,9 +1873,18 @@ struct MindState {
     engine_runs: Vec<EngineRun>,
     /// The action of the reaction that plays (the grid's `Reaction`, or a broken guard's).
     reaction_action: Option<u32>,
-    /// The stagger that plays, as its replicated animation shows it, and the fragment its
-    /// `ChangeActionFragment` chose by the side of the hit ([`TreeMind::stagger`]).
-    staggered: Option<(Shown, NameId)>,
+    /// The move the engine plays in place of the tree's, as its replicated animation shows it,
+    /// with its fragment: the stagger (the fragment its `ChangeActionFragment` chose by the side
+    /// of the hit, [`TreeMind::stagger`]) or a move of its own ([`TreeMind::start_own_move`]).
+    engine_move: Option<(Shown, NameId)>,
+    /// The move of its own that plays ([`CageAction::own_move`]).
+    own_move: Option<u32>,
+    /// The status effect activities of the move that plays, when it has some.
+    effect_run: Option<EffectRun>,
+    /// Its own moves that played and whose tests have held since.
+    own_moves_done: Vec<u32>,
+    /// Its share of its health, as of its last step.
+    health_share: f32,
     /// The node that plays its stun ([`CageAction::is_stun`]).
     stun_slot: Option<Slot>,
     /// The end of that stun: the fragment that plays in place of the loop and when the tree goes
@@ -1909,6 +1958,15 @@ enum TargetReason {
 struct EngineRun {
     action: u32,
     tags_on: Vec<bool>,
+}
+
+/// The play `serial` ([`Shown::serial`]) of a move with status effect activities
+/// ([`CageAction::effects`]), and which of them are on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EffectRun {
+    action: u32,
+    serial: u32,
+    on: Vec<bool>,
 }
 
 /// A mob's guard stamina.
@@ -1999,11 +2057,15 @@ struct Perceived {
 
 #[derive(Debug, Clone, Copy)]
 struct TargetView {
+    /// Where it stands now.
     position: Position,
+    /// How far off and at which angle the mob knows it ([`SEEN_LATE_MS`]).
     distance_m: f32,
     angle_deg: f32,
     visible: bool,
     reachable: bool,
+    /// Where it faces (yaw), when known.
+    facing: Option<f32>,
 }
 
 /// The step of the search for the place of the walk map nearest a point (the map's own cell).
@@ -2155,7 +2217,12 @@ impl MindState {
     /// and a move to a place (`to_a_place`: a waypoint, its home) that stands at the end of a
     /// way that does not reach it has failed, so that its tree picks again (a move to its
     /// route's point arrives at the end of a way to the reachable place nearest the point
-    /// before that, [`RouteWalk::reached`]). Without it a move
+    /// before that, [`RouteWalk::reached`]). A move to or from its target has failed when the
+    /// searches find no whole way: each retail walk node that says so has `GiveUpBehavior`
+    /// `Fail`. Observed in the retail fights: 59 of 23,598 walks stood within 0.5 m for a second
+    /// or longer, half of them for 1.4 s at the most, and 32 of the 59 then began a new walk.
+    /// The retail server's own time is Unknown (the client has the names of its settings,
+    /// `javelin-server.ai-stuck-detection-*`, and no values). Without it a move
     /// whose every step found a free side step never searched a way and went on against the
     /// solid, and a patrol mob at the end of a partial way stood for good (live 2026-11-26
     /// 01:49:18 to 01:54:40: a patrol mob of a beach camp in `PatrolMove` for 322 s with no
@@ -2227,7 +2294,11 @@ impl MindState {
             self.next_path_ms = 0;
         }
         let has_way = self.plan_way(ai, around, at, goal);
-        to_a_place && !has_way && self.no_way_to == Some(goal)
+        if to_a_place {
+            !has_way && self.no_way_to == Some(goal)
+        } else {
+            self.path_misses > 0
+        }
     }
 
     /// Ends the longer wait that searches to a place far from `goal` made (a chase before the
@@ -2555,6 +2626,15 @@ impl MindState {
         }
     }
 
+    /// An action puts status effect `effect` on the mob (`on`), for the world to hold, or takes
+    /// it off, also when its slice gave it (`AI_Enable_Stagger`).
+    fn change_effect(&mut self, effect: NameId, on: bool) {
+        if !on {
+            self.statuses.retain(|known| *known != effect);
+        }
+        self.status_changes.push((effect, on));
+    }
+
     /// The attack it plays ends: its damage windows, its homing clips and its root motion with
     /// it.
     fn end_attack(&mut self) {
@@ -2710,23 +2790,20 @@ impl MindState {
         if flees || self.passes_bodies(now_ms) {
             return to;
         }
-        let own = CharacterBody {
-            x: from.x,
-            y: from.y,
-            feet_m: from.z,
-            radius_m: self.body.radius_m * self.scale,
-            height_m: DEFAULT_MOB_CAPSULE.height_m,
-            half_line_m: to_world(yaw, self.body.half_line_m.map(|metres| metres * self.scale)),
-        };
-        let player_height_m = CapsuleShape::Default.height_m();
         let reached = players
             .iter()
             .map(|player| player.position)
-            .filter(|place| own.spans(place.z, place.z + player_height_m));
+            .filter(|place| self.reaches_in_height(from, *place));
         target
             .into_iter()
             .chain(reached)
             .fold(to, |end, body| self.short_of(from, end, body, yaw))
+    }
+
+    /// Whether its capsule at `at` reaches the height of a player's body at `place`.
+    fn reaches_in_height(&self, at: Position, place: Position) -> bool {
+        place.z <= at.z + DEFAULT_MOB_CAPSULE.height_m
+            && place.z + CapsuleShape::Default.height_m() >= at.z
     }
 
     fn motion_goal(&self) -> Option<Position> {
@@ -2868,13 +2945,15 @@ impl MindState {
             // > 6`) took the risen of archetype 530 home 4.47 m from its spawn by `LeashOrDie`
             // (node 219) again and again, `since_reachable_ms=None` (live 2026-11-12 13:23:58).
             self.reachable_ms = self.target.map(|_| around.now_ms);
+            self.target_places.clear();
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         let target = self.target.and_then(near).map(|player| {
             let position = self.manual.unwrap_or(player.position);
-            let distance_m = position.horizontal_distance(at);
-            let gap = yaw_gap(self.yaw, yaw_toward(at, position));
-            let reachable = distance_m <= CLOSE_TARGET_M
+            let known = self.known_place(around.now_ms, position);
+            let distance_m = known.horizontal_distance(at);
+            let gap = yaw_gap(self.yaw, yaw_toward(at, known));
+            let reachable = position.horizontal_distance(at) <= CLOSE_TARGET_M
                 || self
                     .reach
                     .and_then(|check| check.answer(at, position))
@@ -2902,6 +2981,7 @@ impl MindState {
                 angle_deg: gap.to_degrees(),
                 visible: combat.is_none_or(|(_, distance)| distance_m <= distance),
                 reachable,
+                facing: player.facing,
             }
         });
         self.target_at = target.map(|target| target.position);
@@ -2916,6 +2996,30 @@ impl MindState {
         Perceived { target, nearest_m }
     }
 
+    /// The place its target had [`SEEN_LATE_MS`] ago, straight between two steps; a new target's
+    /// first place until then. `position` is where it stands now.
+    fn known_place(&mut self, now_ms: u64, position: Position) -> Position {
+        self.target_places.push_back((now_ms, position));
+        let then = now_ms.saturating_sub(SEEN_LATE_MS);
+        while self.target_places.get(1).is_some_and(|next| next.0 <= then) {
+            self.target_places.pop_front();
+        }
+        match (self.target_places.front(), self.target_places.get(1)) {
+            (Some(&(from_ms, from)), Some(&(to_ms, to))) if from_ms < then => {
+                // Milliseconds between two steps.
+                #[allow(clippy::cast_precision_loss, reason = "milliseconds between two steps")]
+                let share = (then - from_ms) as f32 / (to_ms - from_ms) as f32;
+                Position {
+                    x: from.x + (to.x - from.x) * share,
+                    y: from.y + (to.y - from.y) * share,
+                    z: from.z + (to.z - from.z) * share,
+                }
+            }
+            (Some(&(_, first)), _) => first,
+            (None, _) => position,
+        }
+    }
+
     /// The world view of this state.
     fn view<'a>(&'a self, ai: &'a MobAi, at: Position, now_ms: u64, passive: bool) -> View<'a> {
         View {
@@ -2925,7 +3029,7 @@ impl MindState {
             now_ms,
             passive,
             target: None,
-            health_share: 1.0,
+            health_share: self.health_share,
             ground: None,
             picks: Cell::new(self.picks),
             node_picks: RefCell::new(self.node_picks.clone()),
@@ -3145,7 +3249,20 @@ impl MindState {
                 shown.turn_rad = Some(turn_rad);
             }
         }
-        self.open_windows(ai, tags, cage, now_ms, done_at_ms, false);
+        self.open_body(ai, tags, cage, now_ms, done_at_ms);
+    }
+
+    /// The damage windows of `cage`, which starts at `now_ms` and ends at `ends_ms`, open, and
+    /// its animation moves the body.
+    fn open_body(
+        &mut self,
+        ai: &MobAi,
+        tags: &[NameId],
+        cage: &CageAction,
+        now_ms: u64,
+        ends_ms: Option<u64>,
+    ) {
+        self.open_windows(ai, tags, cage, now_ms, ends_ms, false);
         // The body entry it plays, as its windows ([`Self::open_windows`]).
         self.root = cage.motion_multiplier.and_then(|multiplier| {
             let motion = cage
@@ -3711,6 +3828,39 @@ impl MindState {
         }
     }
 
+    /// Whether the mob at `at` stands where a run to its target ends: within `arrival_m` of the
+    /// distances from it at which the run picks its place, or of where the two bodies meet
+    /// ([`Self::short_of`]). A boss as wide as the ice golem meets the player over 2 m away, farther
+    /// than its run picks its place: it began its run again in every tick.
+    ///
+    /// Not at a target on a ledge over it or behind a wall: that run may have a way to walk.
+    fn stands_at_target(
+        &self,
+        ai: &MobAi,
+        at: Position,
+        around: Option<Around>,
+        arrival_m: f32,
+        ground: &dyn Ground,
+    ) -> bool {
+        let Some(target_at) = self.target_at else {
+            return false;
+        };
+        if !self.reaches_in_height(at, target_at) || walled(ground, at, target_at) {
+            return false;
+        }
+        let (nearest_m, farthest_m) = around
+            .and_then(|around| around.params(ai, self.archetype))
+            .map_or((0.0, 0.0), |params| pick_range(params, &NoBoard));
+        let (away_m, arrival_m) = (
+            f64::from(at.horizontal_distance(target_at)),
+            f64::from(arrival_m),
+        );
+        (nearest_m - arrival_m..=farthest_m + arrival_m).contains(&away_m) || {
+            let met = self.short_of(at, target_at, target_at, yaw_toward(at, target_at));
+            f64::from(met.horizontal_distance(at)) <= arrival_m
+        }
+    }
+
     /// A point around `anchor` that `params` pick (a navigation config's
     /// `m_selectPositionParams`: the boar's `RunToTarget` picks 1.5 to 2 m from its target), with
     /// the mob at `at`; the pick reads only the params' own values.
@@ -3731,6 +3881,7 @@ impl MindState {
                 angle_deg: 0.0,
                 visible: true,
                 reachable: true,
+                facing: None,
             });
             let picked = view.select_position(params, &NoBoard).map(position_of);
             (picked, view.picks.get())
@@ -3803,6 +3954,7 @@ impl TreeMind {
             brain,
             state: MindState {
                 archetype,
+                minions: 0,
                 body_radius_m: ai.body_radius_m(archetype),
                 spawn,
                 yaw,
@@ -3830,6 +3982,7 @@ impl TreeMind {
                 trail: Vec::new(),
                 target: None,
                 target_at: None,
+                target_places: VecDeque::new(),
                 threat: Threat::default(),
                 shared: false,
                 locked: false,
@@ -3866,7 +4019,11 @@ impl TreeMind {
                 status_changes: Vec::new(),
                 engine_runs: Vec::new(),
                 reaction_action: None,
-                staggered: None,
+                engine_move: None,
+                own_move: None,
+                effect_run: None,
+                own_moves_done: Vec::new(),
+                health_share: 1.0,
                 stun_slot: None,
                 stun_end: None,
                 guard: None,
@@ -4037,13 +4194,15 @@ impl TreeMind {
     /// It holds `AI_Enable_Stagger` at `now_ms` while it holds the effects `held`: no hit starts
     /// a full-body reaction on it, also not the one that staggers it or a later one during the
     /// stagger (Observed: 173 of 174 retail hits that started `Reaction_Staggered` started no
-    /// `Reaction`; 63 of 67 later ones did not).
+    /// `Reaction`; 63 of 67 later ones did not). Nor does one while it plays a move of its own:
+    /// the reaction table of that move is empty ([`CageAction::own_move`]).
     pub fn holds_stagger(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
-        self.with_cage(ai, now_ms, held, |mob| {
-            ai.names
-                .enable_stagger
-                .is_some_and(|effect| (mob.has_effect)(effect))
-        })
+        self.state.own_move.is_some()
+            || self.with_cage(ai, now_ms, held, |mob| {
+                ai.names
+                    .enable_stagger
+                    .is_some_and(|effect| (mob.has_effect)(effect))
+            })
     }
 
     /// An unblocked hit of stagger `stagger` from `from` (the attacker's position, when known)
@@ -4125,14 +4284,14 @@ impl TreeMind {
                     .any(|marker| (mob.has_marker)(*marker))
         });
         let stunned = held.is_some_and(|held| !held.control.may_fight());
-        if !free || stunned || self.state.reaction_action == Some(action) {
+        if !free || stunned || self.state.engine_move.is_some() {
             return false;
         }
         self.state.reaction_until_ms =
             Some(now_ms + length_ms.saturating_sub(STAGGER_EXIT_OFFSET_MS));
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.state.serial = self.state.serial.wrapping_add(1);
-        self.state.staggered = Some((
+        self.state.engine_move = Some((
             Shown {
                 action,
                 started_ms: now_ms,
@@ -4186,8 +4345,7 @@ impl TreeMind {
         let tags = self.brain.tags();
         let has_tag = |tag: NameId| tags.contains(&tag);
         let shown = self
-            .state
-            .shown
+            .shown()
             .and_then(|shown| Some((data.cage_actions.get(shown.action as usize)?, shown)));
         let has_marker = |marker: NameId| {
             let (Some((cage, shown)), Some(clip), Some(param)) =
@@ -4229,6 +4387,13 @@ impl TreeMind {
             stunned: held.is_some_and(|held| held.control.stunned),
             power_level: None,
         };
+        // The facts of the action lists are its own keys, none of them a distance.
+        let holds_fact = |condition: &FactTest| {
+            let view = self
+                .state
+                .view(ai, self.state.spawn, now_ms, self.passive(ai));
+            self.brain.holds(&ai.runtime, &view, condition)
+        };
         with(&MobCage {
             has_tag: &has_tag,
             has_marker: &has_marker,
@@ -4236,6 +4401,8 @@ impl TreeMind {
             plays_fragment: &plays_fragment,
             holds_test: &holds_test,
             hit,
+            health_share: Some(self.state.health_share),
+            holds_fact: &holds_fact,
             hit_angle_deg,
         })
     }
@@ -4358,6 +4525,187 @@ impl TreeMind {
         self.guard_step(ai, now_ms, held);
     }
 
+    /// The moves of its own ([`CageAction::own_move`]) of the mob at `at` at `now_ms`, with the
+    /// effects `held`: while one plays, its status effect branches follow its markers; else the
+    /// first of its grid whose tests hold starts. A move starts once for each time its tests come
+    /// to hold (Observed: retail mobs played each at most once in a fight for each share it names;
+    /// ours: `Kneeling_Start` of the Palatine guards also waits for a `Phase2` that the encounter
+    /// sets).
+    fn run_own_moves(
+        &mut self,
+        ai: &MobAi,
+        at: Position,
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+        thought: &mut Thought,
+    ) {
+        if self.state.own_move.is_some() {
+            self.follow_effects(ai, now_ms, held);
+            return;
+        }
+        let own_moves = ai.own_moves(self.state.archetype);
+        if own_moves.is_empty() || self.state.engine_move.is_some() {
+            return;
+        }
+        let ready: Vec<u32> = self.with_cage(ai, now_ms, held, |mob| {
+            own_moves
+                .iter()
+                .copied()
+                .filter(|action| {
+                    ai.cage_action(*action)
+                        .and_then(|cage| cage.activation.as_ref())
+                        .is_some_and(|condition| condition.holds_with(mob))
+                })
+                .collect()
+        });
+        self.state
+            .own_moves_done
+            .retain(|action| ready.contains(action));
+        let next = ready
+            .into_iter()
+            .find(|action| !self.state.own_moves_done.contains(action));
+        if let Some(action) = next {
+            self.state.own_moves_done.push(action);
+            self.start_own_move(ai, at, now_ms, action, thought);
+            self.follow_effects(ai, now_ms, held);
+        }
+    }
+
+    /// The move of its own `action` of the mob at `at` starts at `now_ms`, when the length of its
+    /// fragment is known: a reaction that plays ends, the tree's plan stops, its tags apply, its
+    /// triggers run, its damage windows open and its animation moves the body, until its fragment
+    /// is done ([`CageAction::end_offset_s`]).
+    fn start_own_move(
+        &mut self,
+        ai: &MobAi,
+        at: Position,
+        now_ms: u64,
+        action: u32,
+        thought: &mut Thought,
+    ) {
+        let Some(cage) = ai.cage_action(action) else {
+            return;
+        };
+        let (Some(length_ms), Some(offset_s)) =
+            (self.entry_length_ms(&cage.variants), cage.end_offset_s)
+        else {
+            return;
+        };
+        if let Some(reaction) = self.state.reaction_action {
+            self.reaction(ai, at, now_ms, reaction, None);
+        }
+        // An offset of a few seconds.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "an offset of a few seconds"
+        )]
+        let offset_ms = (offset_s * MS_PER_SECOND_F32).round() as u64;
+        let ends_ms = now_ms + length_ms.saturating_sub(offset_ms);
+        self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
+        self.start_triggers(ai, cage, thought);
+        self.state.reaction_until_ms = Some(ends_ms);
+        self.state.own_move = Some(action);
+        self.state.serial = self.state.serial.wrapping_add(1);
+        self.state.engine_move = Some((
+            Shown {
+                action,
+                started_ms: now_ms,
+                serial: self.state.serial,
+                turn_rad: None,
+            },
+            cage.fragment,
+        ));
+        self.state.stop_moving();
+        self.state.end_attack();
+        self.state.turn = None;
+        self.state
+            .open_body(ai, self.brain.tags(), cage, now_ms, Some(ends_ms));
+        tracing::debug!(
+            archetype = self.state.archetype,
+            action = ai.name(cage.action),
+            "mob move of its own"
+        );
+    }
+
+    /// The status effect branches of the move of its own that plays follow their conditions: one
+    /// that comes on applies its changes on enter, one that goes off those on exit. The world
+    /// puts each effect on the mob or takes it off whole (no action of build 25810808 with such a
+    /// move takes one stack only).
+    fn follow_effects(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
+        let playing = self
+            .state
+            .own_move
+            .and(self.state.engine_move)
+            .map(|(shown, _)| shown);
+        if self.state.effect_run.as_ref().map(|run| run.serial) != playing.map(|play| play.serial) {
+            self.end_effects(ai);
+        }
+        let Some((play, cage)) = playing
+            .and_then(|play| Some((play, ai.cage_action(play.action)?)))
+            .filter(|(_, cage)| !cage.effects.is_empty())
+        else {
+            return;
+        };
+        let on: Vec<bool> = self.with_cage(ai, now_ms, held, |mob| {
+            cage.effects
+                .iter()
+                .map(|activity| activity.condition.holds_with(mob))
+                .collect()
+        });
+        self.set_effects(play.action, play.serial, &cage.effects, on);
+    }
+
+    /// The move with status effect activities that played has ended: those that are on go off.
+    fn end_effects(&mut self, ai: &MobAi) {
+        let Some(run) = &self.state.effect_run else {
+            return;
+        };
+        let (action, serial) = (run.action, run.serial);
+        if let Some(cage) = ai.cage_action(action) {
+            self.set_effects(
+                action,
+                serial,
+                &cage.effects,
+                vec![false; cage.effects.len()],
+            );
+        }
+        self.state.effect_run = None;
+    }
+
+    /// The branches `on` of `effects`, those of the play `serial` of `action`, are on from now on.
+    fn set_effects(&mut self, action: u32, serial: u32, effects: &[EffectActivity], on: Vec<bool>) {
+        let was = self
+            .state
+            .effect_run
+            .take()
+            .map_or_else(|| vec![false; on.len()], |run| run.on);
+        for ((activity, was), now) in effects.iter().zip(was).zip(&on) {
+            if was != *now {
+                let changes = if *now {
+                    &activity.on_enter
+                } else {
+                    &activity.on_exit
+                };
+                for (effect, on) in changes {
+                    self.state.change_effect(*effect, *on);
+                }
+            }
+        }
+        self.state.effect_run = Some(EffectRun { action, serial, on });
+    }
+
+    /// The `TriggerEntity` activities of `cage` run as it starts, each when the conditions of its
+    /// branches hold.
+    fn start_triggers(&self, ai: &MobAi, cage: &CageAction, thought: &mut Thought) {
+        let has_tag = |tag| self.brain.tags().contains(&tag);
+        for trigger in &cage.triggers {
+            if trigger.condition.holds(&has_tag) {
+                self.trigger(ai, trigger.trigger, thought);
+            }
+        }
+    }
+
     /// The guard's regen at `now_ms` (none while a running engine action holds it; faster by
     /// the `StaminaRate` of the status effects `held`, [`MobGuard::regen_with`]) and the block
     /// state.
@@ -4457,19 +4805,19 @@ impl TreeMind {
         self.state.target
     }
 
-    /// The action it plays: its stagger while one plays, else its tree's action.
+    /// The action it plays: the engine's while one plays, else its tree's action.
     pub fn shown(&self) -> Option<Shown> {
         self.state
-            .staggered
+            .engine_move
             .map(|(shown, _)| shown)
             .or(self.state.shown)
     }
 
-    /// The fragment that plays in place of its action's own: its stagger's ([`Self::stagger`]) or
-    /// the end of its stun ([`Self::end_stun`]).
-    pub fn changed_fragment(&self) -> Option<NameId> {
+    /// The fragment that plays in place of its action's own: that of the move the engine plays
+    /// ([`Self::stagger`], [`Self::start_own_move`]) or the end of its stun ([`Self::end_stun`]).
+    pub fn engine_fragment(&self) -> Option<NameId> {
         self.state
-            .staggered
+            .engine_move
             .map(|(_, fragment)| fragment)
             .or(self.state.stun_end.map(|(fragment, _)| fragment))
     }
@@ -4798,12 +5146,18 @@ impl TreeMind {
         hit: Option<HitFacts>,
     ) {
         let playing = hit.is_some();
+        if playing && let Some(own) = self.state.own_move {
+            self.reaction(ai, at, now_ms, own, None);
+        }
         self.state.next_tick_ms = 0;
         self.state.reaction_action = playing.then_some(action);
-        if Some(action) == ai.named(self.state.archetype, ai.names.stagger) {
-            if !playing {
-                self.state.staggered = None;
+        if !playing {
+            self.state.engine_move = None;
+            if self.state.own_move.take().is_some() {
+                self.end_effects(ai);
             }
+        }
+        if Some(action) == ai.named(self.state.archetype, ai.names.stagger) {
             // `ModifyStatusEffects`: the tracker on enter, off on exit; `ResetStamina` on exit.
             if let Some(tracker) = ai.names.stagger_tracker {
                 self.state.status_changes.push((tracker, playing));
@@ -4840,6 +5194,9 @@ impl TreeMind {
         state.stop_moving();
         state.end_attack();
         state.shown = None;
+        state.engine_move = None;
+        state.own_move = None;
+        state.effect_run = None;
         state.engine_runs.clear();
         state.blocking = false;
         state.target = None;
@@ -4865,6 +5222,11 @@ impl TreeMind {
         self.due(now_ms) && (self.state.target.is_some() || self.state.threat.top(now_ms).is_some())
     }
 
+    /// `minions` of the mobs its tree spawned still live.
+    pub fn count_minions(&mut self, minions: u32) {
+        self.state.minions = minions;
+    }
+
     /// One step at `around.now_ms` of the mob at `at`: it perceives, its damage windows hit,
     /// and when its tick is due it moves, turns and its tree thinks.
     pub fn step(&mut self, ai: &MobAi, at: &mut Position, around: &Surroundings<'_>) -> Thought {
@@ -4876,6 +5238,7 @@ impl TreeMind {
         };
         let now_ms = around.now_ms;
         let mut thought = Thought::default();
+        self.state.health_share = around.health_share;
         self.state.fit_to_map(around.ground);
         if self
             .state
@@ -4909,6 +5272,7 @@ impl TreeMind {
             }
         }
         self.end_stun(ai, now_ms, around.held);
+        self.run_own_moves(ai, *at, now_ms, around.held, &mut thought);
         let had = self.state.target;
         let passive = self.passive(ai);
         let perceived = self.state.perceive(ai, *at, passive, around);
@@ -4932,6 +5296,7 @@ impl TreeMind {
             entity: around.entity,
             seen: around.seen,
             mobs: around.mobs,
+            ground: Some(around.ground),
         };
         self.state.drop_old_picks(now_ms);
         let acted_on = self.state.acted_on(ai, *at, now_ms, others);
@@ -4969,14 +5334,19 @@ impl TreeMind {
                 .home_in(ai, at, target_at, around.seen, around.ground, now_ms, true);
         }
         // A plan that ends at once after an action of the sim is planned again after the
-        // action ([`Brain::tick`]).
-        for _ in 0..MAX_PLANS_PER_TICK {
+        // action ([`Brain::tick`]). A move of its own keeps the tree still
+        // ([`CageAction::own_move`]).
+        let plans = if self.state.own_move.is_some() {
+            0
+        } else {
+            MAX_PLANS_PER_TICK
+        };
+        for _ in 0..plans {
             let mut out = Vec::new();
             let (picks, node_picks, again) = {
                 let mut view = self.state.view(ai, *at, now_ms, passive);
                 view.scope = RefCell::default();
                 view.target = perceived.target;
-                view.health_share = around.health_share;
                 view.ground = Some(around.ground);
                 view.others = others;
                 view.held = around.held;
@@ -5180,15 +5550,8 @@ impl TreeMind {
                     thought
                         .summons
                         .extend(called_beetle::called(ai, task, at, turn));
-                    // The action's `TriggerEntity` activities run as it starts, each when the
-                    // conditions of its branches hold.
-                    if let Some(cage) = ai.data().cage_actions.get(action as usize) {
-                        let has_tag = |tag| tags.contains(&tag);
-                        for trigger in &cage.triggers {
-                            if trigger.condition.holds(&has_tag) {
-                                self.trigger(ai, trigger.trigger, thought);
-                            }
-                        }
+                    if let Some(cage) = ai.cage_action(action) {
+                        self.start_triggers(ai, cage, thought);
                     }
                 }
                 Command::EndTask { slot } => {
@@ -5231,6 +5594,27 @@ impl TreeMind {
                         }
                         _ => false,
                     };
+                    // A run to a target that the mob already stands at is done at once too.
+                    // Observed: with the player under 1.75 m away (the runs pick a place up to
+                    // 1.5 m from it) 52 of 1,392 retail attacks were followed by a run and 1,340
+                    // by the next attack, and from 3 m on 260 of 835 by a run; of 29,299 attacks
+                    // 133 were followed by a run of under 0.35 s and an attack.
+                    if matches!(destination, Destination::Target)
+                        && !flees
+                        && others.ground.is_some_and(|ground| {
+                            self.state.stands_at_target(
+                                ai,
+                                at,
+                                config_index.map(Around::Config),
+                                steering.arrival_m,
+                                ground,
+                            )
+                        })
+                    {
+                        self.state.stop_moving();
+                        self.brain.report_motion(slot, MotionOutcome::Arrived);
+                        continue;
+                    }
                     // A point the node picked around the target is picked again as the target
                     // moves, as the config's point of a move to the target is. Kept as it was
                     // picked, the mob ran to where the player had been and hit the air (live
@@ -5635,6 +6019,21 @@ impl TreeMind {
     }
 }
 
+/// The moves of its own ([`CageAction::own_move`]) of the grid of `arch`, in the grid's order.
+fn own_moves_of(data: &AiData, arch: &Archetype) -> Vec<u32> {
+    arch.grid
+        .and_then(|grid| data.grids.get(grid as usize))
+        .into_iter()
+        .flat_map(|grid| &grid.actions)
+        .map(|(_, action)| *action)
+        .filter(|action| {
+            data.cage_actions
+                .get(*action as usize)
+                .is_some_and(|cage| cage.own_move)
+        })
+        .collect()
+}
+
 /// The steering of a node that does not move.
 const STANDING: Steering = Steering {
     max_speed_mps: 0.0,
@@ -5919,6 +6318,13 @@ impl World for View<'_> {
             }
             EngineKey::TargetDist => Value::Float(target?.distance_m),
             EngineKey::TargetAngle => Value::Float(target?.angle_deg),
+            // Where the target faces against the mob: near 0 when it runs away in front of it.
+            // Observed (`chasemoves.py`): the bears' `Attack_Lunge_Chase`, in the branch that
+            // wants this within 45 degrees, played with the player running within 34 degrees of
+            // the bear's facing in 8 of 8 plays of the plain bear.
+            EngineKey::OrientationDelta => {
+                Value::Float(yaw_gap(state.yaw, target?.facing?).to_degrees())
+            }
             EngineKey::TargetPos | EngineKey::TargetLastKnownPos => vec3(target?.position),
             EngineKey::TargetVisible => Value::Bool(target.is_some_and(|target| target.visible)),
             EngineKey::TargetReachable | EngineKey::TargetDirectlyReachable => {
@@ -5939,6 +6345,9 @@ impl World for View<'_> {
                 Value::Float(since as f32 / MS_PER_S)
             }
             EngineKey::HealthPercent => Value::Float(self.health_share * PERCENT),
+            // Observed: retail swamp shamans play `Shaman_Swamp_Summon_Minion_Single`, in the
+            // branch that wants a count of exactly 1.
+            EngineKey::MinionCount => Value::Int(i64::from(state.minions)),
             EngineKey::SpawnPos => vec3(state.spawn),
             EngineKey::LastDamagePos => vec3(state.last_damage?),
             EngineKey::FullBodyReaction => {
@@ -6167,6 +6576,20 @@ impl World for View<'_> {
         true
     }
 
+    fn open_above(&self, from: [f32; 3], height_m: f32) -> bool {
+        let Some(ground) = self.ground else {
+            return true;
+        };
+        let up = |z_m| Position {
+            z: from[2] + z_m,
+            ..position_of(from)
+        };
+        // From over the floor that the feet stand on.
+        ground
+            .first_solid(up(FLOOR_RAY_ABOVE_M), up(height_m.max(FLOOR_RAY_ABOVE_M)))
+            .is_none()
+    }
+
     fn nav_clearance(&self, direction_deg: f64, distance: f64, _from_wall: f64) -> bool {
         let Some(ground) = self.ground else {
             return true;
@@ -6190,13 +6613,7 @@ impl World for View<'_> {
             position_of(self.position(params.origin)?),
             position_of(self.position(params.anchor)?),
         );
-        let number = |plain: &Param, keyed: &Param| {
-            if keyed.is_unset() {
-                plain.number(&board)
-            } else {
-                keyed.number(&board)
-            }
-        };
+        let number = |plain, keyed| pick_number(plain, keyed, board);
         let direction = params.direction.number(&board).unwrap_or(0.0);
         // A small whole number.
         #[allow(clippy::cast_possible_truncation, reason = "a small whole number")]
@@ -6208,8 +6625,7 @@ impl World for View<'_> {
         let start = number(&params.start_angle, &params.start_angle_param).unwrap_or(0.0);
         let stop = number(&params.stop_angle, &params.stop_angle_param).unwrap_or(0.0);
         let span = (stop - start).rem_euclid(FULL_TURN_DEG);
-        let range_min = number(&params.range_min, &params.range_min_param).unwrap_or(0.0);
-        let range_max = number(&params.range_max, &params.range_max_param).unwrap_or(0.0);
+        let (range_min, range_max) = pick_range(params, board);
         let attempts = number(&params.max_attempts, &params.max_attempts_param)
             .unwrap_or(1.0)
             .max(1.0);
@@ -6269,6 +6685,24 @@ impl World for View<'_> {
         }
         None
     }
+}
+
+/// A number of a place pick: its keyed value when the data sets one, else its plain one.
+fn pick_number(plain: &Param, keyed: &Param, board: &dyn Blackboard) -> Option<f64> {
+    if keyed.is_unset() {
+        plain.number(&board)
+    } else {
+        keyed.number(&board)
+    }
+}
+
+/// The least and the greatest distance from its origin at which `params` pick a place.
+fn pick_range(params: &SelectPositionParams, board: &dyn Blackboard) -> (f64, f64) {
+    let number = |plain, keyed| pick_number(plain, keyed, board).unwrap_or(0.0);
+    (
+        number(&params.range_min, &params.range_min_param),
+        number(&params.range_max, &params.range_max_param),
+    )
 }
 
 /// A small test AI (feature `test-util`): one archetype whose tree walks home in a leash reset
@@ -6628,6 +7062,8 @@ pub mod test_support {
             activation: None,
             deactivation: None,
             end_offset_s: None,
+            own_move: false,
+            effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -6735,6 +7171,8 @@ pub mod test_support {
             activation: None,
             deactivation: None,
             end_offset_s: None,
+            own_move: false,
+            effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -7264,6 +7702,7 @@ mod tests {
         let near = [Seen {
             entity: OTHER_ENTITY,
             position: ahead(AWAY_M),
+            facing: None,
         }];
         for (target, seen, turned_rad) in [
             (ahead(AWAY_M), &[][..], 1.0),
@@ -7414,6 +7853,7 @@ mod tests {
             [Seen {
                 entity: PLAYER_ENTITY,
                 position,
+                facing: None,
             }]
         };
         let stop = mind
@@ -7610,6 +8050,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let around = |now_ms| Surroundings {
             now_ms,
@@ -7730,6 +8171,7 @@ mod tests {
             let seen = player.map(|position| Seen {
                 entity: 7,
                 position,
+                facing: None,
             });
             let mut mind =
                 TreeMind::new(&ai, 0, START, yaw_toward(START, goal), 1, None).expect("a tree");
@@ -7953,6 +8395,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let pool = PathPool::new(std::sync::Arc::new(TwoWalls), 1, PATH_ASK_LIFE).expect("a pool");
         let around = |now_ms| Surroundings {
@@ -8018,6 +8461,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(14.0),
+            facing: None,
         }];
         let pool = PathPool::new(std::sync::Arc::new(Walled), 1, life).expect("a pool");
         let around = |now_ms| Surroundings {
@@ -8329,7 +8773,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_move_searches_again_and_a_move_to_a_place_at_a_partial_way_s_end_fails() {
+    fn a_stalled_move_searches_again_and_fails_where_no_way_leads_on() {
         let ai = test_ai(&[]);
         let goal = east(14.0);
         let around = |now_ms| Surroundings {
@@ -8384,6 +8828,22 @@ mod tests {
         assert!(
             chase.state.path.is_some_and(|plan| plan.complete),
             "a new way around the walls"
+        );
+        // A chase that no way leads on fails, so that its tree picks again.
+        let mut closed = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let closed_in = |now_ms| Surroundings {
+            ground: &Walled,
+            ..around(now_ms)
+        };
+        assert!(
+            !closed
+                .state
+                .stalled(&ai, &closed_in(0), START, Some(goal), false)
+        );
+        assert!(
+            closed
+                .state
+                .stalled(&ai, &closed_in(STALL_MS), START, Some(goal), false)
         );
         // A mob that moves on has not stalled.
         let mut moving = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
@@ -8622,6 +9082,7 @@ mod tests {
                 [Seen {
                     entity: RUNNER,
                     position: east(metres),
+                    facing: None,
                 }]
             };
             let step_m = speed_mps * HEARING_SAMPLE_MS as f32 / MS_PER_S;
@@ -8661,6 +9122,7 @@ mod tests {
             let seen = [Seen {
                 entity: HIDER,
                 position: east(metres),
+                facing: None,
             }];
             let mut at = START;
             mind.step(&ai, &mut at, &alone_with(0, &seen, &ground));
@@ -8690,6 +9152,7 @@ mod tests {
             [Seen {
                 entity: HIDER,
                 position: east(metres),
+                facing: None,
             }]
         };
         mind.state.hears(hearing, START, &step(2.0), 0);
@@ -9009,6 +9472,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let around = |now_ms| Surroundings {
             now_ms,
@@ -9253,6 +9717,7 @@ mod tests {
             entity: OWN,
             seen: &[],
             mobs: &tagged,
+            ground: None,
         };
         // The planner asks inside the node's scope.
         let acts = |view: &View<'_>, node: NodeId| {
@@ -9330,6 +9795,7 @@ mod tests {
                     x: START.x + distance_m,
                     ..START
                 },
+                facing: None,
             }]
         };
         let passes = |seen: &[Seen], radius: f32| {
@@ -9352,6 +9818,33 @@ mod tests {
         assert!(
             !passes(&player_at(150.0), 0.0),
             "a radius of 0 is the limit of 200 m"
+        );
+    }
+
+    /// Its tree knows the target where it stood 0.3 s ago; a new target at once.
+    #[test]
+    fn a_mob_knows_its_targets_place_late() {
+        let data = test_ai_data();
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let off = |distance_m: f32| Position {
+            x: START.x + distance_m,
+            ..START
+        };
+        let known = |mind: &mut TreeMind, now_ms: u64, distance_m: f32| {
+            mind.state
+                .known_place(now_ms, off(distance_m))
+                .horizontal_distance(START)
+        };
+        assert!((known(&mut mind, 1_000, 2.0) - 2.0).abs() < 0.01, "new");
+        assert!((known(&mut mind, 1_100, 5.0) - 2.0).abs() < 0.01);
+        assert!((known(&mut mind, 1_000 + SEEN_LATE_MS, 5.0) - 2.0).abs() < 0.01);
+        assert!((known(&mut mind, 1_050 + SEEN_LATE_MS, 5.0) - 3.5).abs() < 0.01);
+        assert!((known(&mut mind, 1_100 + SEEN_LATE_MS, 9.0) - 5.0).abs() < 0.01);
+        assert_eq!(
+            mind.state.target_places.len(),
+            4,
+            "it keeps no older place than it needs"
         );
     }
 
@@ -9426,6 +9919,7 @@ mod tests {
             entity: 6,
             seen: &[],
             mobs: &tagged,
+            ground: None,
         };
         assert_eq!(view.entities_with_tag("BurstReady"), 1);
         view.scope_targets(Some(tracker));
@@ -9581,6 +10075,7 @@ mod tests {
             let seen = [Seen {
                 entity: PLAYER,
                 position: east(1.0),
+                facing: None,
             }];
             let thought = mind.step(
                 &ai,
@@ -9984,7 +10479,7 @@ mod tests {
                         == Some(GritHit::Staggered)
                 })
                 .expect("the hits stagger it");
-            let fragment = mind.changed_fragment();
+            let fragment = mind.engine_fragment();
             assert_eq!(
                 mind.shown().map(|shown| shown.action),
                 ai.named(0, ai.names.stagger),
@@ -9996,7 +10491,7 @@ mod tests {
             mind.step(&ai, &mut at, &around(end_ms));
             let full_at_end = mind.guard_stamina() == Some(GUARD.stamina_max);
             assert!(empty_before && full_at_end, "its fragment's length ends it");
-            assert_eq!(mind.changed_fragment(), None, "it shows no more");
+            assert_eq!(mind.engine_fragment(), None, "it shows no more");
             fragment
         };
         let ahead = Position {
@@ -10010,6 +10505,113 @@ mod tests {
         assert_eq!(staggered_by(Some(ahead), FRONT_S), Some(front));
         assert_eq!(staggered_by(Some(behind), BACK_S), Some(back));
         assert_eq!(staggered_by(None, TEST_STAGGER_S), Some(own_fragment));
+    }
+
+    /// A move of its own starts when its health test comes to hold, takes the place of the
+    /// tree's move and holds off reactions and staggers until its fragment is done, with its tags
+    /// and status effects on its start and end; it starts once for each time its tests come to
+    /// hold (the dryad soldier's `Dryad_Soldier_Empower` at 0.66 of its health, 43 times in
+    /// retail fights, once in each).
+    #[test]
+    fn a_mob_plays_its_own_move_once_as_its_health_comes_down_to_the_share_it_names() {
+        use nw_ai::data::{CageCondition, EffectActivity, TagActivity, TagCase, TagEffect};
+        use nw_formats::mannequin::ValueCompare;
+
+        use super::test_support::{test_ai_with, test_stagger_ai_data};
+        const SHARE: f32 = 0.66;
+        const HEALED: f32 = 1.0;
+        const LENGTH_S: f32 = 2.0;
+        const EXIT_OFFSET_S: f32 = 0.5;
+        const STARTS_MS: u64 = 1_000;
+        const ENDS_MS: u64 = STARTS_MS + 1_500;
+        const LATER_MS: u64 = 60_000;
+        let mut data = test_stagger_ai_data();
+        let mut name = |text: &str| {
+            data.names.push(text.to_owned());
+            u32::try_from(data.names.len() - 1).expect("name id")
+        };
+        let (own, tag, effect) = (
+            name("Dryad_Soldier_Empower"),
+            name("Empowered"),
+            name("SoldierEmpowerAbsorb"),
+        );
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        let mut cage = data.cage_actions[0].clone();
+        cage.action = own;
+        cage.fragment = own;
+        cage.fragment_cases = Vec::new();
+        cage.variants = vec![FragmentVariant {
+            tags: Vec::new(),
+            frag_tags: Vec::new(),
+            length: FragmentLength::Seconds(LENGTH_S),
+            windows: Vec::new(),
+            root_motion: None,
+        }];
+        cage.activation = Some(CageCondition::HealthShare {
+            compare: ValueCompare::AtMost,
+            share: SHARE,
+        });
+        cage.end_offset_s = Some(EXIT_OFFSET_S);
+        cage.tags = vec![TagActivity {
+            condition: CageCondition::True,
+            cases: vec![(
+                CageCondition::True,
+                TagCase {
+                    tag,
+                    on_enter: TagEffect::NoEffect,
+                    on_exit: TagEffect::Set,
+                    delay_s: 0.0,
+                },
+            )],
+        }];
+        cage.own_move = true;
+        cage.effects = vec![EffectActivity {
+            condition: CageCondition::True,
+            on_enter: vec![(effect, true)],
+            on_exit: vec![(effect, false)],
+        }];
+        data.cage_actions.push(cage);
+        let grid = data.archetypes[0].grid.expect("a grid") as usize;
+        data.grids[grid].actions.push((own, index));
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let around = |now_ms, health_share| Surroundings {
+            now_ms,
+            seen: &[],
+            ground: &ground,
+            health_share,
+            entity: 1,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.step(&ai, &mut at, &around(0, SHARE + 0.01));
+        assert_eq!(mind.engine_fragment(), None, "above the share");
+        mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
+        assert_eq!(mind.engine_fragment(), Some(own));
+        assert_eq!(mind.shown().map(|shown| shown.action), Some(index));
+        assert_eq!(mind.take_status_changes(), [(effect, true)]);
+        assert!(
+            !mind.brain.tags().contains(&tag),
+            "its tag comes on its end"
+        );
+        assert!(
+            mind.holds_stagger(&ai, STARTS_MS, None),
+            "no hit reels it meanwhile"
+        );
+        mind.step(&ai, &mut at, &around(ENDS_MS - 1, SHARE));
+        assert_eq!(mind.engine_fragment(), Some(own), "to its fragment's end");
+        mind.step(&ai, &mut at, &around(ENDS_MS, SHARE));
+        assert_eq!(mind.engine_fragment(), None);
+        assert_eq!(mind.take_status_changes(), [(effect, false)]);
+        assert!(mind.brain.tags().contains(&tag));
+        mind.step(&ai, &mut at, &around(LATER_MS, SHARE / 2.0));
+        assert_eq!(mind.engine_fragment(), None, "its test held all the time");
+        mind.step(&ai, &mut at, &around(LATER_MS + 1_000, HEALED));
+        mind.step(&ai, &mut at, &around(LATER_MS + 2_000, SHARE));
+        assert_eq!(mind.engine_fragment(), Some(own), "healed and hurt again");
     }
 
     /// One retail guard sequence: the attacker's weapon, its blocked hits (seconds after the
@@ -10196,6 +10798,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(1.0),
+            facing: None,
         }];
         let around = |held| Surroundings {
             now_ms: 0,
@@ -10344,6 +10947,7 @@ mod tests {
             angle_deg: 0.0,
             visible: true,
             reachable: true,
+            facing: None,
         });
         let score = view
             .engine_value(EngineKey::TargetScore)
@@ -10361,6 +10965,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(5.0),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10384,6 +10989,7 @@ mod tests {
         let close = [Seen {
             entity: 7,
             position: east(1.0),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10394,6 +11000,7 @@ mod tests {
         let far = [Seen {
             entity: 7,
             position: east(CLOSE_TARGET_M + 2.0),
+            facing: None,
         }];
         let mut behind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut there = START;
@@ -10412,6 +11019,7 @@ mod tests {
         let own = [Seen {
             entity: OWN,
             position: east(5.0),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10428,6 +11036,7 @@ mod tests {
             Seen {
                 entity: FOE,
                 position: east(6.0),
+                facing: None,
             },
         ];
         mind.step(&ai, &mut at, &alone_with(3 * NOW_MS, &both, &Wall));
@@ -10563,6 +11172,225 @@ mod tests {
         assert_eq!(at, START);
     }
 
+    /// A tree that calls helpers while it has none calls no more while one lives.
+    #[test]
+    fn a_mob_with_a_living_helper_calls_no_other() {
+        const CALL_TASK: &str = "Summon_CAGE_Task";
+        const FIGHT_TASK: &str = "Attack_Swipe_CAGE_Task";
+        let mut build = nw_ai::build::Build::default();
+        let call = build.gore(CALL_TASK);
+        let alone = build.gate("Minion_Count", nw_ai::value::CompareOp::LessThan, 1.0, call);
+        let swipe = build.gore(FIGHT_TASK);
+        let root = build.selector(&[alone, swipe]);
+        let ai = MobAi::new(build.finish(root), AiRates::default(), LookAssets::new());
+        let shown = |minions: u32| {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.count_minions(minions);
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &[], &FlatGround(GROUND_Z)));
+            let action = mind.state.shown.expect("a move").action;
+            ai.name(ai.cage_action(action).expect("its action").action)
+                .to_owned()
+        };
+        assert_eq!(shown(0), CALL_TASK);
+        assert_eq!(shown(1), FIGHT_TASK);
+    }
+
+    /// A player that runs away in front of the mob faces as the mob does; one that fights it
+    /// faces against it.
+    #[test]
+    fn a_player_that_runs_away_is_chased() {
+        const CHASE_TASK: &str = "Attack_Chase_CAGE_Task";
+        const FIGHT_TASK: &str = "Attack_Swipe_CAGE_Task";
+        const PLAYER_M: f32 = 2.0;
+        /// The angle under which the wolves', risen's and hounds' trees call it a chase.
+        const CHASE_DEG: f32 = 45.0;
+        let mut build = nw_ai::build::Build::default();
+        let bite = build.gore(CHASE_TASK);
+        let behind = build.gate(
+            "Orientation_Delta",
+            nw_ai::value::CompareOp::LessThan,
+            CHASE_DEG,
+            bite,
+        );
+        let swipe = build.gore(FIGHT_TASK);
+        let fight = build.selector(&[behind, swipe]);
+        let root = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, fight);
+        let mut data = build.finish(root);
+        data.archetypes[0].ambient_vision = Some(nw_ai::data::Vision {
+            angle_deg: 360.0,
+            distance_m: super::test_support::TEST_SIGHT_M,
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let away = yaw_toward(START, east(PLAYER_M));
+        let shown = |facing: f32| {
+            let seen = [Seen {
+                entity: 7,
+                position: east(PLAYER_M),
+                facing: Some(facing),
+            }];
+            let mut mind = TreeMind::new(&ai, 0, START, away, 1, None).expect("a tree");
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &FlatGround(GROUND_Z)));
+            let action = mind.state.shown.expect("a move").action;
+            ai.name(ai.cage_action(action).expect("its action").action)
+                .to_owned()
+        };
+        assert_eq!(shown(away), CHASE_TASK, "its back to the mob");
+        let against = away + std::f32::consts::PI;
+        assert_eq!(shown(against), FIGHT_TASK, "its face to the mob");
+    }
+
+    /// A run to a player already in the distances where the run ends, or against the mob's body, is
+    /// done at once and shows no move, as on retail; a run to a player farther off shows.
+    #[test]
+    fn a_run_to_a_player_it_stands_at_shows_no_move() {
+        use super::test_support::{TEST_SIGHT_M, exact_pick};
+        const RUN_TASK: &str = "Move_Combat_CAGE_Task";
+        const RANGE_M: (f32, f32) = (1.0, 1.5);
+        const ARRIVAL_M: f32 = 0.2;
+        const SLIM_M: f32 = 0.4;
+        const WIDE_M: f32 = 2.0;
+        let runs = |player_m: f32, body_m: f32| {
+            let mut build = nw_ai::build::Build::default();
+            let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
+            let fight = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, run);
+            let stand = build.idle("Idle_Task");
+            let root = build.selector(&[fight, stand]);
+            let mut data = build.finish(root);
+            let metres = |value: f32| Param::literal(Value::Float(value));
+            if let NodeKind::Navigation(nav) = &mut data.nodes[run as usize].kind {
+                nav.motion.arrival_threshold = metres(ARRIVAL_M);
+            }
+            let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+            let arch = &mut data.archetypes[0];
+            arch.nav_configs.push(NavConfig {
+                select_position: Some(SelectPositionParams {
+                    origin: PositionType::Target,
+                    range_min: metres(RANGE_M.0),
+                    range_max: metres(RANGE_M.1),
+                    ..exact_pick()
+                }),
+                ..nw_ai::build::run_config(kind)
+            });
+            arch.ambient_vision = Some(nw_ai::data::Vision {
+                angle_deg: 360.0,
+                distance_m: TEST_SIGHT_M,
+            });
+            let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+            let ground = FlatGround(GROUND_Z);
+            let seen = [Seen {
+                entity: 7,
+                position: east(player_m),
+                facing: None,
+            }];
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.set_body(MobBody {
+                radius_m: body_m,
+                ..DEFAULT_MOB_BODY
+            });
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &ground));
+            mind.state.motion.is_some()
+        };
+        assert!(!runs(RANGE_M.0, SLIM_M));
+        assert!(!runs(RANGE_M.1 + ARRIVAL_M / 2.0, SLIM_M));
+        assert!(runs(RANGE_M.1 + ARRIVAL_M * 2.0, SLIM_M));
+        let met_m = WIDE_M + PLAYER_RADIUS_M;
+        assert!(!runs(met_m + ARRIVAL_M / 2.0, WIDE_M));
+        assert!(runs(met_m + ARRIVAL_M * 2.0, WIDE_M));
+    }
+
+    /// A tree that only runs to its target, to a place 1 to 1.5 m behind it.
+    fn runs_behind_its_target() -> MobAi {
+        use super::test_support::{TEST_SIGHT_M, exact_pick};
+        const BEHIND_DEG: f32 = 180.0;
+        let metres = |value: f32| Param::literal(Value::Float(value));
+        let mut build = nw_ai::build::Build::default();
+        let run = build.navigation("Move_Combat_CAGE_Task", Some(RUN_CONFIG));
+        let mut data = build.finish(run);
+        let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+        let arch = &mut data.archetypes[0];
+        arch.nav_configs.push(NavConfig {
+            select_position: Some(SelectPositionParams {
+                origin: PositionType::Target,
+                range_min: metres(1.0),
+                range_max: metres(1.5),
+                start_angle: metres(BEHIND_DEG),
+                stop_angle: metres(BEHIND_DEG),
+                ..exact_pick()
+            }),
+            ..nw_ai::build::run_config(kind)
+        });
+        arch.ambient_vision = Some(nw_ai::data::Vision {
+            angle_deg: 360.0,
+            distance_m: TEST_SIGHT_M,
+        });
+        MobAi::new(data, AiRates::default(), LookAssets::new())
+    }
+
+    /// A player on a ledge over the mob is near on the map only: the run to it goes on.
+    #[test]
+    fn a_run_to_a_player_on_a_ledge_over_the_mob_is_not_done_at_once() {
+        const LEDGE_M: [f32; 2] = [2.5, 5.0];
+        let ai = runs_behind_its_target();
+        let runs = |rise_m: f32| {
+            let seen = [Seen {
+                entity: 7,
+                position: Position {
+                    z: GROUND_Z + rise_m,
+                    ..east(1.0)
+                },
+                facing: None,
+            }];
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let mut at = START;
+            mind.step(&ai, &mut at, &alone_with(0, &seen, &FlatGround(GROUND_Z)));
+            mind.state.motion.is_some()
+        };
+        assert!(!runs(0.0), "on its own floor");
+        for rise_m in LEDGE_M {
+            assert!(runs(rise_m), "{rise_m} m over it");
+        }
+    }
+
+    /// A player right behind a thin wall is near on the map only: the mob walks round the wall.
+    #[test]
+    fn a_mob_walks_round_a_thin_wall_to_a_player_right_behind_it() {
+        /// Flat ground with a wall 0.3 to 0.4 m east of [`START`], 1.5 m to each side.
+        struct ThinWall;
+        const WALL_M: [f32; 2] = [0.3, 0.4];
+        const HALF_WIDTH_M: f32 = 1.5;
+        impl Ground for ThinWall {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn blocked(&self, from: Position, to: Position) -> bool {
+                let near = from.x.min(to.x) - START.x;
+                let far = from.x.max(to.x) - START.x;
+                let beside = |at: Position| (at.y - START.y).abs() <= HALF_WIDTH_M;
+                far >= WALL_M[0] && near <= WALL_M[1] && beside(from) && beside(to)
+            }
+        }
+        const STEP_MS: usize = 33;
+        const UNTIL_MS: u64 = 20_000;
+        let ai = runs_behind_its_target();
+        let player = east(1.4);
+        let seen = [Seen {
+            entity: 7,
+            position: player,
+            facing: None,
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let round = (0..UNTIL_MS).step_by(STEP_MS).any(|now_ms| {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ThinWall));
+            !walled(&ThinWall, at, player)
+        });
+        assert!(round, "it stands at {at:?}");
+    }
+
     /// A run to a point that the node picks around the target goes where the target goes
     /// (live 2026-11-23: a skeleton ran to the player's place of 3 s before and hit the air).
     #[test]
@@ -10604,6 +11432,7 @@ mod tests {
             [Seen {
                 entity: 7,
                 position,
+                facing: None,
             }]
         };
         let first = east(PLAYER_M);
@@ -10655,6 +11484,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(PLAYER_M),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10748,6 +11578,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10804,6 +11635,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: player,
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10856,6 +11688,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(PLAYER_M),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let mut at = START;
@@ -10933,6 +11766,7 @@ mod tests {
             let seen = [Seen {
                 entity: 7,
                 position: east(out_m + PLAYER_AHEAD_M),
+                facing: None,
             }];
             (0..STEPS).any(|step| {
                 mind.step(&ai, &mut at, &alone_with(step * STEP_MS, &seen, &ground));
@@ -11112,6 +11946,7 @@ mod tests {
         let seen = [Seen {
             entity: 7,
             position: east(SWIMMER_M),
+            facing: None,
         }];
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let (mut at, mut farthest_m) = (START, 0.0f32);

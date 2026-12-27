@@ -10,9 +10,9 @@
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
-use nw_sim_core::{Ground, Position, Seen, SpatialGrid};
+use nw_sim_core::{Ground, Position, Seen};
 
-use super::Mobs;
+use super::{Mobs, PlayerGrid, seen_of};
 use crate::mob_ai::{MobAi, NearMob, RemoteFact, Surroundings, Thought, TreeMind};
 
 /// An object that a [`Mobs`] takes in.
@@ -200,7 +200,7 @@ impl Mobs {
     /// The trees of the objects with a player within `wake_m` run at `now_ms`.
     pub(super) fn step_objects(
         &mut self,
-        players: &SpatialGrid<u64>,
+        players: &PlayerGrid,
         near: &[NearMob],
         ground: &(dyn Ground + Sync),
         (wake_m, now_ms): (f32, u64),
@@ -210,7 +210,7 @@ impl Mobs {
             let seen: Vec<Seen> = players
                 .near(object.at)
                 .filter(|(_, position)| position.horizontal_distance(object.at) <= wake_m)
-                .map(|(entity, position)| Seen { entity, position })
+                .map(seen_of)
                 .collect();
             if seen.is_empty() {
                 continue;

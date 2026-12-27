@@ -115,6 +115,7 @@ fn waits(play: &Play, mut mobs: Mobs) -> HashMap<u32, u64> {
             player = Some(Seen {
                 entity: PLAYER,
                 position: *at,
+                facing: None,
             });
         }
         while let Some((index, death)) = deaths.next_if(|(_, death)| death.died_ms <= now_ms) {
@@ -122,7 +123,7 @@ fn waits(play: &Play, mut mobs: Mobs) -> HashMap<u32, u64> {
         }
         let mut grid = SpatialGrid::new(comeback::NEAR_M).expect("grid");
         if let Some(player) = &player {
-            grid.insert(player.entity, player.position);
+            grid.insert((player.entity, player.facing), player.position);
         }
         // a look in each step: the look of each second would add up to 1 s
         mobs.respawn_look = None;

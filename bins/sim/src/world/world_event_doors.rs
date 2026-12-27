@@ -33,9 +33,9 @@
 //! spawner's respawn, [`super::dungeon_script`]).
 //!
 //! **The stronghold siren** (Observed, retail `Playthrough_Part_18` 4558.190 s; the slice
-//! `slices/worldevents/elite_stronghold_siege/siren/enc_worldevent_stronghold_siren`): no client
-//! data places it, so the content tool places it at its retail root
-//! (`RETAIL_PLACED_ENCOUNTERS` of the content tool). Its two doors are no entities of their own:
+//! `slices/worldevents/elite_stronghold_siege/siren/enc_worldevent_stronghold_siren`): a siren
+//! spawner of the world file spawns it through a container, which the content tool does not follow,
+//! so the tool places it at its retail root (`RETAIL_PLACED_ENCOUNTERS`). Its two doors are no entities of their own:
 //! they are the slice's `Door_Teleport` entities, members 67 and 71 of the root group, `Closed`,
 //! and a player passes them by the door interaction (kind 67, [`super::travel`]).
 //!

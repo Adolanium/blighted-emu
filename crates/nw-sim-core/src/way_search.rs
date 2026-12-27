@@ -52,6 +52,10 @@ pub const ON_FLOOR_M: f32 = 0.5;
 const MAX_STEP_RISE_M: f32 = 0.6;
 /// How uneven the floor past an edge may be, m (our engineering limit).
 const EDGE_TOP_M: f32 = 0.05;
+/// A slope limit from here on (degrees) is no limit: it is a wall or an overhang. Four sirens have
+/// 110 and a flower that hangs from the ceiling 180, whose tangents are below 0 and at 0: with
+/// those the sirens took no step on flat floor, and retail's walk.
+const UPRIGHT_DEG: f32 = 90.0;
 /// A way serves a goal this near the goal it was searched for, m (our engineering limit: about a
 /// navigation config's pick around its target).
 pub const PATH_GOAL_SLACK_M: f32 = 3.0;
@@ -100,7 +104,8 @@ fn height_over(floor: Option<f32>, z: f32) -> f32 {
 /// the body stands as [`height_after_move`] puts it (on the floor near its height; where the
 /// level has no height or its ground lies far below, it keeps its height), and the rise between
 /// two steps must stay within
-/// `max_slope_deg` (the slice's `m_maxSlope`; no limit without one) and below
+/// `max_slope_deg` (the slice's `m_maxSlope`; no limit without one or from [`UPRIGHT_DEG`] on) and
+/// below
 /// [`MAX_STEP_RISE_M`], no wall may stand at knee height between two steps, and no step may go
 /// from a place where a mob may stand to one where it may not ([`Ground::no_stand`]: a solid, a
 /// navigation mark, deep water; a mob already in such a place walks out; the walk map is asked
@@ -163,7 +168,9 @@ impl LineStart {
             reason = "a line of tens of metres"
         )]
         let steps = (length / FLOOR_STEP_M).ceil().max(1.0) as u32;
-        let max_rise = max_slope_deg.map(|slope| slope.to_radians().tan());
+        let max_rise = max_slope_deg
+            .filter(|slope| *slope < UPRIGHT_DEG)
+            .map(|slope| slope.to_radians().tan());
         // The last place of the line where a mob may stand, and the open place beyond the ring
         // of the walk map that the line is in ([`ring_end`]).
         let mut open_at = last;
@@ -299,18 +306,21 @@ fn floor_step(
     if z - last.z > MAX_STEP_RISE_M {
         return None;
     }
-    // A wall at knee height stops the line, as it stops a pushed body (mob ground height
-    // note: 13 of 14,548 live mob moves went into a solid, one 4 times next to a crate).
+    (!walled(ground, last, stand)).then_some(stand)
+}
+
+/// Whether a wall stands at knee height between the feet places `from` and `to`. It stops a mob's
+/// line, as it stops a pushed body (mob ground height note: 13 of 14,548 live mob moves went into
+/// a solid, one 4 times next to a crate).
+pub fn walled(ground: &dyn Ground, from: Position, to: Position) -> bool {
     let knee = |at: Position| Position {
         z: at.z + STEP_UP_M,
         ..at
     };
-    let (from, to) = (knee(last), knee(stand));
+    let (from, to) = (knee(from), knee(to));
     // A body inside a closed solid meets that solid's faces from behind on its way out: only a
     // face it enters from outside is a wall for it.
-    let walled =
-        ground.blocked(from, to) && !(ground.inside_solid(from) && ground.wall(from, to).is_none());
-    (!walled).then_some(stand)
+    ground.blocked(from, to) && !(ground.inside_solid(from) && ground.wall(from, to).is_none())
 }
 
 /// The floor at the ground point `(x, y)` for a step of a body at `last`: the highest that the
@@ -1141,6 +1151,15 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Position {
         Position { x, y, z: GROUND_Z }
+    }
+
+    /// The slope limits of the slices: most mobs 70, the sirens 110, a flower on the ceiling 180.
+    #[test]
+    fn a_slope_limit_past_upright_is_no_limit() {
+        for slope in [70.0, 110.0, 180.0] {
+            let end = floor_line(&Walls(Vec::new()), at(0.0, 0.0), at(5.0, 0.0), Some(slope));
+            assert_eq!(end, Some(at(5.0, 0.0)), "{slope}");
+        }
     }
 
     /// Flat ground with walls: a mob may not stand inside any of `walls` (x and y ranges).

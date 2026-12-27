@@ -343,6 +343,7 @@ mod tests {
             let seen = [Seen {
                 entity: 7,
                 position: goal,
+                facing: None,
             }];
             mind.step(
                 &ai,

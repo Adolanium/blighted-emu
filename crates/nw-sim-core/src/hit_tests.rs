@@ -164,16 +164,7 @@ impl Damage {
 }
 
 /// Whether `value` compares with the test's number (attribute `number`) as its comparison
-/// (attribute `comparison`) says; false without a number. Observed (the client's value tests,
-/// slot 18 of each test's vtable: `IfStaminaValue` `FUN_142c4d6c0`, `IfManaValue`
-/// `FUN_142c36250`, `IfHealthPercentage` `FUN_142c24650`, `IfOnRoad` `FUN_142c41000`,
-/// `IfMountStamina` `FUN_142c3b070`, `IfGritValue` `FUN_142c1daf0`): each compares in `f32`
-/// within [`f32::EPSILON`] (`DAT_147f41070`): `Equal` is `|value - number| <= eps`, `LessThan`
-/// `value < number - eps`, `LessThanOrEqual` `value < number + eps`, `GreaterThan`
-/// `number + eps < value`, `GreaterThanOrEqual` `number - eps < value` (the `Equal` of
-/// `IfHealthPercentage` leaves out its two bounds: no other value differs). So a stamina share
-/// of 0.999999 is not `Equal 1.00`, and a share of 0.004 is not `LessThanOrEqual 0.00`.
-/// `IfAmmoLoaded` (`FUN_142bed070`) compares whole counts, which this rule compares the same.
+/// (attribute `comparison`) says ([`ValueCompare::holds_value`]); false without a number.
 fn compare_value(test: &EngineTest, comparison: &str, number: &str, value: f64) -> bool {
     let Some(limit) = test
         .attribute(number)
@@ -182,14 +173,7 @@ fn compare_value(test: &EngineTest, comparison: &str, number: &str, value: f64) 
         return false;
     };
     // The client's values are `f32`.
-    let value = value as f32;
-    match ValueCompare::of(test.attribute(comparison)) {
-        ValueCompare::Equal => (value - limit).abs() <= f32::EPSILON,
-        ValueCompare::Below => value < limit - f32::EPSILON,
-        ValueCompare::AtMost => value < limit + f32::EPSILON,
-        ValueCompare::Above => limit + f32::EPSILON < value,
-        ValueCompare::AtLeast => limit - f32::EPSILON < value,
-    }
+    ValueCompare::of(test.attribute(comparison)).holds_value(value as f32, limit)
 }
 
 #[cfg(test)]
