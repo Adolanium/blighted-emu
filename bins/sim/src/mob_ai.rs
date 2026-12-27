@@ -1313,7 +1313,12 @@ fn steer_along(
         }
         None => {
             mover.speed_mps = 0.0;
-            false
+            // On the last place of its way it is at its goal: without this it stood there for one
+            // think more, which with the wait for the next move was 0.66 s at a patrol's point
+            // (retail 0 to 0.37 s).
+            plan.complete
+                && plan.walked()
+                && mover.position.horizontal_distance(goal) <= steering.arrival_m
         }
     }
 }
@@ -8923,6 +8928,39 @@ mod tests {
 
     /// Game VM 2026-11-28: a full pool dropped 98 of 100 asks as too old, the mobs got no
     /// answer and each asked again every second.
+    /// A mob that comes to the last place of its way, its goal, arrives in that step.
+    #[test]
+    fn a_mob_on_the_last_place_of_its_way_has_arrived() {
+        const ARRIVAL_M: f32 = 0.1;
+        const BEFORE_M: f32 = 0.4;
+        const DT_S: f32 = 0.363;
+        let steering = Steering {
+            max_speed_mps: 2.0,
+            min_speed_mps: 2.0,
+            acceleration_mps2: 10.0,
+            deceleration_mps2: 10.0,
+            turn_rate_deg_s: 720.0,
+            arrival_m: ARRIVAL_M,
+        };
+        let goal = east(3.0);
+        let arrives = |complete, goal_now| {
+            let mut mover = Mover {
+                position: east(3.0 - BEFORE_M),
+                yaw: 0.0,
+                speed_mps: 2.0,
+            };
+            let mut path = Some(PathPlan {
+                points: vec![goal],
+                complete,
+                ..PathPlan::standing(START, goal)
+            });
+            steer_along(&mut path, false, &mut mover, goal_now, &steering, DT_S)
+        };
+        assert!(arrives(true, goal), "at its goal");
+        assert!(!arrives(false, goal), "a partial way ends by its own rule");
+        assert!(!arrives(true, east(4.0)), "the goal went on");
+    }
+
     #[test]
     fn way_searches_that_get_no_answer_come_less_and_less_often() {
         let (asks, misses) = walled_searches(std::time::Duration::ZERO);
