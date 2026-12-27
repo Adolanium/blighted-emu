@@ -2779,8 +2779,6 @@ mod tests {
         assert_eq!(ends(&held), Some(START_MS + 6_000));
     }
 
-    /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test
-    /// (`playeractions_sprint.actionlist`), holds for its time and stops at its end.
     /// retail: no over-time hit reached a downed player in 371 stays, 69 of which one began
     #[test]
     fn a_downed_player_takes_no_damage_over_time() {
@@ -2806,6 +2804,8 @@ mod tests {
         assert!(world.take_messages().is_empty());
     }
 
+    /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test
+    /// (`playeractions_sprint.actionlist`), holds for its time and stops at its end.
     #[test]
     fn a_player_in_god_mode_takes_no_damage_over_time() {
         use crate::world::admin::GodMode;
